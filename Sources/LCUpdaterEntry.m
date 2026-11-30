@@ -7,6 +7,9 @@
 #import "LCUpdaterUI.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -73,61 +76,98 @@ static NSString *LCEntryDataPath(void) {
 
 #pragma mark - Icon
 
-static UIImage *LCEntryDrawIcon(BOOL dark) {
-    const CGFloat size = 180.0;
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 1.0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    if (!ctx) {
-        UIGraphicsEndImageContext();
-        return nil;
-    }
-    UIColor *top = dark ? [UIColor colorWithRed:0.14 green:0.32 blue:0.82 alpha:1.0]
-                        : [UIColor colorWithRed:0.20 green:0.44 blue:1.00 alpha:1.0];
-    UIColor *bottom = dark ? [UIColor colorWithRed:0.08 green:0.18 blue:0.52 alpha:1.0]
-                           : [UIColor colorWithRed:0.10 green:0.28 blue:0.82 alpha:1.0];
-    CGRect rect = CGRectMake(0, 0, size, size);
-    UIBezierPath *rounded = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:40.0];
-    [rounded addClip];
+// Constructor-safe icon writer: CoreGraphics + ImageIO only. UIKit
+// (UIGraphics, UIImage, UIColor, SF Symbols) must not run before UIApplicationMain.
+static void LCAddRoundedRect(CGMutablePathRef path, CGRect rect, CGFloat radius) {
+    CGFloat x = rect.origin.x;
+    CGFloat y = rect.origin.y;
+    CGFloat w = rect.size.width;
+    CGFloat h = rect.size.height;
+    CGPathMoveToPoint(path, NULL, x + radius, y);
+    CGPathAddArcToPoint(path, NULL, x + w, y, x + w, y + h, radius);
+    CGPathAddArcToPoint(path, NULL, x + w, y + h, x, y + h, radius);
+    CGPathAddArcToPoint(path, NULL, x, y + h, x, y, radius);
+    CGPathAddArcToPoint(path, NULL, x, y, x + w, y, radius);
+    CGPathCloseSubpath(path);
+}
+
+static BOOL LCEntryWritePNGAtPath(NSString *path, BOOL dark) {
+    const size_t size = 180;
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    if (!space) {
+        return NO;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(NULL, size, size, 8, 0, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx) {
+        CGColorSpaceRelease(space);
+        return NO;
+    }
+
+    CGMutablePathRef clip = CGPathCreateMutable();
+    LCAddRoundedRect(clip, CGRectMake(0, 0, (CGFloat)size, (CGFloat)size), 40.0);
+    CGContextAddPath(ctx, clip);
+    CGContextClip(ctx);
+    CGPathRelease(clip);
+
+    // Bitmap contexts have the origin at the bottom-left.
+    CGFloat components[8];
+    if (dark) {
+        components[0] = 0.08; components[1] = 0.18; components[2] = 0.52; components[3] = 1.0;
+        components[4] = 0.14; components[5] = 0.32; components[6] = 0.82; components[7] = 1.0;
+    } else {
+        components[0] = 0.10; components[1] = 0.28; components[2] = 0.82; components[3] = 1.0;
+        components[4] = 0.20; components[5] = 0.44; components[6] = 1.00; components[7] = 1.0;
+    }
     CGFloat locations[2] = {0.0, 1.0};
-    NSArray *colors = @[(__bridge id)top.CGColor, (__bridge id)bottom.CGColor];
-    CGGradientRef gradient = CGGradientCreateWithColors(space, (__bridge CFArrayRef)colors, locations);
+    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, components, locations, 2);
     if (gradient) {
-        CGContextDrawLinearGradient(ctx, gradient, CGPointMake(size * 0.5, 0), CGPointMake(size * 0.5, size), 0);
+        CGContextDrawLinearGradient(ctx, gradient, CGPointMake((CGFloat)size / 2.0, 0), CGPointMake((CGFloat)size / 2.0, (CGFloat)size), 0);
         CGGradientRelease(gradient);
     }
-    CGColorSpaceRelease(space);
 
-    UIImage *symbol = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
-    if (!symbol) {
-        symbol = [UIImage systemImageNamed:@"arrow.clockwise"];
+    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+    CGContextSetLineWidth(ctx, 11.0);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    CGContextSetLineJoin(ctx, kCGLineJoinRound);
+    CGFloat cx = (CGFloat)size / 2.0;
+    CGFloat cy = (CGFloat)size / 2.0;
+    CGFloat radius = 38.0;
+    CGContextAddArc(ctx, cx, cy, radius, (CGFloat)(-M_PI * 0.20), (CGFloat)(M_PI * 1.45), 0);
+    CGContextStrokePath(ctx);
+
+    // Arrow head at the end of the arc.
+    CGFloat angle = (CGFloat)(M_PI * 1.45);
+    CGFloat tipX = cx + radius * (CGFloat)cos(angle);
+    CGFloat tipY = cy + radius * (CGFloat)sin(angle);
+    CGFloat dir = angle + (CGFloat)(M_PI * 0.5);
+    CGFloat back = 16.0;
+    CGFloat side = 11.0;
+    CGContextMoveToPoint(ctx, tipX, tipY);
+    CGContextAddLineToPoint(ctx, tipX - back * (CGFloat)cos(dir) + side * (CGFloat)cos(dir + (CGFloat)M_PI_2),
+                            tipY - back * (CGFloat)sin(dir) + side * (CGFloat)sin(dir + (CGFloat)M_PI_2));
+    CGContextAddLineToPoint(ctx, tipX - back * (CGFloat)cos(dir) - side * (CGFloat)cos(dir + (CGFloat)M_PI_2),
+                            tipY - back * (CGFloat)sin(dir) - side * (CGFloat)sin(dir + (CGFloat)M_PI_2));
+    CGContextClosePath(ctx);
+    CGContextFillPath(ctx);
+
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(space);
+    if (!image) {
+        return NO;
     }
-    if (symbol) {
-        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:78 weight:UIImageSymbolWeightBold];
-        UIImage *configured = [symbol imageByApplyingSymbolConfiguration:config] ?: symbol;
-        UIImage *white = [configured imageWithTintColor:[UIColor whiteColor] renderingMode:UIImageRenderingModeAlwaysOriginal];
-        CGSize symbolSize = white.size;
-        if (symbolSize.width < 1 || symbolSize.height < 1) {
-            symbolSize = CGSizeMake(96, 96);
-        }
-        CGFloat scale = MIN(96.0 / symbolSize.width, 96.0 / symbolSize.height);
-        CGSize draw = CGSizeMake(symbolSize.width * scale, symbolSize.height * scale);
-        CGRect frame = CGRectMake((size - draw.width) / 2.0, (size - draw.height) / 2.0 - 2.0, draw.width, draw.height);
-        [white drawInRect:frame];
-    } else {
-        [[UIColor whiteColor] setStroke];
-        UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:CGPointMake(size / 2.0, size / 2.0)
-                                                           radius:38.0
-                                                       startAngle:(-M_PI * 0.15)
-                                                         endAngle:(M_PI * 1.55)
-                                                        clockwise:YES];
-        arc.lineWidth = 10.0;
-        arc.lineCapStyle = kCGLineCapRound;
-        [arc stroke];
+
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
+    BOOL ok = NO;
+    if (dest) {
+        CGImageDestinationAddImage(dest, image, NULL);
+        ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
     }
-    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return image;
+    CGImageRelease(image);
+    return ok;
 }
 
 static void LCEntryWriteIconIfNeeded(NSString *bundlePath, NSString *name, BOOL dark) {
@@ -135,11 +175,7 @@ static void LCEntryWriteIconIfNeeded(NSString *bundlePath, NSString *name, BOOL 
     if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
         return;
     }
-    UIImage *image = LCEntryDrawIcon(dark);
-    NSData *data = image ? UIImagePNGRepresentation(image) : nil;
-    if (data) {
-        [data writeToFile:path atomically:YES];
-    }
+    LCEntryWritePNGAtPath(path, dark);
 }
 
 #pragma mark - Bundle on disk
@@ -242,22 +278,6 @@ static void LCUpdaterRequestOpenManager(void) {
     }
 }
 
-static BOOL LCShouldSwallowDefaultsWrite(NSString *key, id object) {
-    if (![key isKindOfClass:[NSString class]]) {
-        return NO;
-    }
-    if ([key isEqualToString:@"selected"] || [key isEqualToString:@"LCLaunchExtensionBundleID"]) {
-        return LCUpdaterIsEntryIdentifier(object);
-    }
-    if ([key isEqualToString:@"selectedContainer"] || [key isEqualToString:@"LCLaunchExtensionContainerName"]) {
-        if ([LCSafeString(object) isEqualToString:LCUpdaterEntryDataUUID]) {
-            return YES;
-        }
-        return LCEntryPendingLaunch;
-    }
-    return NO;
-}
-
 static BOOL LCShouldInterceptLaunch(NSString * _Nullable displayName) {
     if (LCEntryPendingLaunch) {
         return YES;
@@ -273,24 +293,11 @@ static BOOL LCShouldInterceptLaunch(NSString * _Nullable displayName) {
 
 #pragma mark - Hooks
 
-static void (*LCOrigSetObjectForKey)(id, SEL, id, id) = NULL;
 static BOOL (*LCOrigLaunchClassic)(id, SEL, NSUInteger) = NULL;
 static BOOL (*LCOrigLaunchURL)(id, SEL, id) = NULL;
 static void (*LCOrigLaunchMultitask)(id, SEL, id, id) = NULL;
 typedef void (*LCPatchExecIMP)(id, SEL, id, id, BOOL);
 static LCPatchExecIMP LCOrigPatchExec = NULL;
-
-static void LCHookedSetObjectForKey(id self, SEL sel, id object, id key) {
-    if (LCShouldSwallowDefaultsWrite(LCSafeString(key), object)) {
-        if ([LCSafeString(key) isEqualToString:@"selected"] || [LCSafeString(key) isEqualToString:@"LCLaunchExtensionBundleID"]) {
-            LCUpdaterRequestOpenManager();
-        }
-        return;
-    }
-    if (LCOrigSetObjectForKey) {
-        LCOrigSetObjectForKey(self, sel, object, key);
-    }
-}
 
 static BOOL LCHookedLaunchClassic(id self, SEL sel, NSUInteger classicMode) {
     if (LCShouldInterceptLaunch(nil)) {
@@ -379,8 +386,8 @@ void LCUpdaterInstallLaunchHooks(void) {
     }
     LCHooksInstalled = YES;
 
-    LCReplaceMethod([NSUserDefaults class], YES, @selector(setObject:forKey:), (IMP)LCHookedSetObjectForKey, (void **)&LCOrigSetObjectForKey);
-
+    // Do not swizzle NSUserDefaults (class cluster; used heavily during UI startup).
+    // Launch intercept + clearing `selected` is sufficient and safe.
     Class shared = NSClassFromString(@"LCSharedUtils");
     LCReplaceMethod(shared, NO, NSSelectorFromString(@"launchToGuestAppWithClassicMode:"), (IMP)LCHookedLaunchClassic, (void **)&LCOrigLaunchClassic);
     LCReplaceMethod(shared, NO, NSSelectorFromString(@"launchToGuestAppWithURL:"), (IMP)LCHookedLaunchURL, (void **)&LCOrigLaunchURL);

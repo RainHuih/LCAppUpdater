@@ -2,7 +2,7 @@
 
 LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件库、管理 JSON 源和 GitHub 仓库源，并一键交给 LiveContainer 原生安装流程（含「替换 / 安装为新 App」对话框，替换时会保留数据）。
 
-版本：1.1.0　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.1.1　许可：MIT　最低系统：iOS 15+　架构：arm64
 
 ## 功能
 
@@ -71,7 +71,8 @@ cd LCAppUpdater
 1. 用系统 **文件** App 打开 LiveContainer 的容器。
 2. 进入 **Documents → Tweaks**。
 3. 删除 `LCAppUpdater.dylib`（或先改名为 `LCAppUpdater.dylib.disabled`）。
-4. 重新打开 LiveContainer。
+4. 如仍无法启动，再删除 `Documents/Applications/LCAppUpdater.app`（本插件的虚拟入口，删除后下次成功启动会自动重建）。
+5. 重新打开 LiveContainer。
 
 JSON 源缓存位于 `Library/Caches/AltStoreSourceCache/`（与 LiveContainer 共用）。GitHub 源缓存位于 `Library/Caches/LCAppUpdater/github/`。
 
@@ -79,6 +80,6 @@ JSON 源缓存位于 `Library/Caches/AltStoreSourceCache/`（与 LiveContainer �
 
 - 仅在 LiveContainer **宿主 UI** 中运行。进入访客 App 或 LiveProcess 时会立即退出，避免干扰子应用。
 - 不修改 LiveContainer 源码，也不使用脆弱的 SwiftUI 私有 Hook。
-- 「软件源更新」是写在 `Documents/Applications/LCAppUpdater.app` 下的虚拟应用条目（`com.lcappupdater.entry`）。LiveContainer 扫描 `*.app` 时不会校验可执行文件，因此它会作为普通应用图标出现。插件在构造函数里（早于 LC 扫描应用列表）创建该条目，并通过 Objective-C 方法拦截 `NSUserDefaults` 的 `selected` 写入、`LCSharedUtils launchToGuestApp…`、`LCUtils launchMultitaskGuestApp…` 以及签名流程，从而打开本界面而不是重启进访客应用。
+- 「软件源更新」是写在 `Documents/Applications/LCAppUpdater.app` 下的虚拟应用条目（`com.lcappupdater.entry`）。LiveContainer 扫描 `*.app` 时不会校验可执行文件，因此它会作为普通应用图标出现。插件在构造函数里（早于 LC 扫描应用列表）用 Foundation / CoreGraphics 创建该条目（不会在 UIApplication 启动前调用 UIKit），并通过 Objective-C 方法拦截 `LCSharedUtils launchToGuestApp…`、`LCUtils launchMultitaskGuestApp…` 以及签名流程；若即将启动的是本入口，会先清除 `selected` 再打开本界面，而不是重启进访客应用。不会 hook `NSUserDefaults`。
 - 本插件扫描已安装应用时会忽略这个虚拟条目，避免它出现在更新列表里。
 - 本项目为原创代码，MIT 许可，未复制其他 AGPL 项目的源码。
