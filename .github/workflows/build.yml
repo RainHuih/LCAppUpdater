@@ -1,0 +1,74 @@
+name: Build LCAppUpdater dylib
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Compile iOS arm64 dylib
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          chmod +x Build/build.sh
+          Build/build.sh dist/LCAppUpdater.dylib
+
+      - name: Verify binary
+        run: |
+          set -euo pipefail
+          test -s dist/LCAppUpdater.dylib
+          file dist/LCAppUpdater.dylib
+          xcrun lipo -info dist/LCAppUpdater.dylib
+          xcrun otool -L dist/LCAppUpdater.dylib
+          file dist/LCAppUpdater.dylib | grep -q "arm64"
+          file dist/LCAppUpdater.dylib | grep -qi "dynamically linked shared library\|Mach-O"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LCAppUpdater-dylib
+          path: dist/LCAppUpdater.dylib
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Attach dylib to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: LCAppUpdater-dylib
+          path: dist
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          BINARY="dist/LCAppUpdater.dylib"
+          test -s "$BINARY"
+          NOTES="Verified iOS arm64 LCAppUpdater.dylib from ${GITHUB_SHA}."
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$BINARY" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$BINARY" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "LCAppUpdater ${TAG}" \
+              --notes "$NOTES"
+          fi
