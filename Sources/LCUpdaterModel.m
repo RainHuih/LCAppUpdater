@@ -4,7 +4,7 @@
 #import "LCUpdaterModel.h"
 #import <CommonCrypto/CommonDigest.h>
 
-NSString * const LCUpdaterVersion = @"1.2.0";
+NSString * const LCUpdaterVersion = @"1.2.1";
 NSString * const LCUpdaterJSONSourceDefaultsKey = @"LCAltStoreSourceURLs";
 NSString * const LCUpdaterGitHubReposDefaultsKey = @"LCAppUpdaterGitHubRepos";
 NSString * const LCUpdaterGitHubTokenDefaultsKey = @"LCAppUpdaterGitHubToken";

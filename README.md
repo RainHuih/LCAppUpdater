@@ -2,7 +2,7 @@
 
 LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件库、管理 JSON 源和 GitHub 仓库源，并一键交给 LiveContainer 原生安装流程（含「替换 / 安装为新 App」对话框，替换时会保留数据）。
 
-版本：1.2.0　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.2.1　许可：MIT　最低系统：iOS 15+　架构：arm64
 
 ## 功能
 
@@ -28,7 +28,7 @@ LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` �
 1. 把本项目推到一个 GitHub 仓库。
 2. 打开仓库的 **Actions** 标签，等待 **Build LCAppUpdater dylib** 工作流完成。
 3. 在这次运行的 **Artifacts** 中下载 `LCAppUpdater-dylib`，解压得到 `LCAppUpdater.dylib`。
-4. 若推送了 `v*` 标签（例如 `v1.2.0`），工作流还会把 `LCAppUpdater.dylib` 挂到对应的 GitHub Release 上，供插件自更新使用。
+4. 若推送了 `v*` 标签（例如 `v1.2.1`），工作流还会把 `LCAppUpdater.dylib` 挂到对应的 GitHub Release 上，供插件自更新使用。
 
 也可以在 Actions 页手动运行 **workflow_dispatch**。
 
