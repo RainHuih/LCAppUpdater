@@ -5,11 +5,9 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterUI.h"
+#import "LCUpdaterEntryIconData.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <CoreGraphics/CoreGraphics.h>
-#import <ImageIO/ImageIO.h>
-#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -20,6 +18,7 @@ NSString * const LCUpdaterEntryDataUUID = @"LCAppUpdaterData";
 NSString * const LCUpdaterShowFloatingButtonDefaultsKey = @"LCAppUpdaterShowFloatingButton";
 
 static const NSInteger kLCUpdaterEntryPatchRevision = 7;
+static const NSInteger kLCUpdaterIconRevision = 2;
 
 static BOOL LCEntryPendingLaunch = NO;
 static BOOL LCHooksInstalled = NO;
@@ -76,106 +75,30 @@ static NSString *LCEntryDataPath(void) {
 
 #pragma mark - Icon
 
-// Constructor-safe icon writer: CoreGraphics + ImageIO only. UIKit
-// (UIGraphics, UIImage, UIColor, SF Symbols) must not run before UIApplicationMain.
-static void LCAddRoundedRect(CGMutablePathRef path, CGRect rect, CGFloat radius) {
-    CGFloat x = rect.origin.x;
-    CGFloat y = rect.origin.y;
-    CGFloat w = rect.size.width;
-    CGFloat h = rect.size.height;
-    CGPathMoveToPoint(path, NULL, x + radius, y);
-    CGPathAddArcToPoint(path, NULL, x + w, y, x + w, y + h, radius);
-    CGPathAddArcToPoint(path, NULL, x + w, y + h, x, y + h, radius);
-    CGPathAddArcToPoint(path, NULL, x, y + h, x, y, radius);
-    CGPathAddArcToPoint(path, NULL, x, y, x + w, y, radius);
-    CGPathCloseSubpath(path);
+// LiveContainer's LCAppInfo -iconIsDarkIcon: only looks for
+// LCAppIconLight.png / LCAppIconDark.png in the .app folder. If a file
+// exists but cannot be decoded, LC falls back to Icon Services (which
+// needs CFBundleIcons) and then overwrites the cache. We therefore:
+//   1) write known-good embedded PNGs (not runtime CoreGraphics),
+//   2) also write CFBundleIcons files as a fallback,
+//   3) bump LCAppUpdaterIconRevision so existing v1.1.1 caches are replaced.
+
+static BOOL LCEntryWriteBytes(NSString *path, const unsigned char *bytes, unsigned int length) {
+    if (!path.length || !bytes || length == 0) {
+        return NO;
+    }
+    NSData *data = [NSData dataWithBytes:bytes length:length];
+    return [data writeToFile:path atomically:YES];
 }
 
-static BOOL LCEntryWritePNGAtPath(NSString *path, BOOL dark) {
-    const size_t size = 180;
-    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-    if (!space) {
-        return NO;
-    }
-    CGContextRef ctx = CGBitmapContextCreate(NULL, size, size, 8, 0, space, kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    if (!ctx) {
-        CGColorSpaceRelease(space);
-        return NO;
-    }
-
-    CGMutablePathRef clip = CGPathCreateMutable();
-    LCAddRoundedRect(clip, CGRectMake(0, 0, (CGFloat)size, (CGFloat)size), 40.0);
-    CGContextAddPath(ctx, clip);
-    CGContextClip(ctx);
-    CGPathRelease(clip);
-
-    // Bitmap contexts have the origin at the bottom-left.
-    CGFloat components[8];
-    if (dark) {
-        components[0] = 0.08; components[1] = 0.18; components[2] = 0.52; components[3] = 1.0;
-        components[4] = 0.14; components[5] = 0.32; components[6] = 0.82; components[7] = 1.0;
-    } else {
-        components[0] = 0.10; components[1] = 0.28; components[2] = 0.82; components[3] = 1.0;
-        components[4] = 0.20; components[5] = 0.44; components[6] = 1.00; components[7] = 1.0;
-    }
-    CGFloat locations[2] = {0.0, 1.0};
-    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, components, locations, 2);
-    if (gradient) {
-        CGContextDrawLinearGradient(ctx, gradient, CGPointMake((CGFloat)size / 2.0, 0), CGPointMake((CGFloat)size / 2.0, (CGFloat)size), 0);
-        CGGradientRelease(gradient);
-    }
-
-    CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
-    CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-    CGContextSetLineWidth(ctx, 11.0);
-    CGContextSetLineCap(ctx, kCGLineCapRound);
-    CGContextSetLineJoin(ctx, kCGLineJoinRound);
-    CGFloat cx = (CGFloat)size / 2.0;
-    CGFloat cy = (CGFloat)size / 2.0;
-    CGFloat radius = 38.0;
-    CGContextAddArc(ctx, cx, cy, radius, (CGFloat)(-M_PI * 0.20), (CGFloat)(M_PI * 1.45), 0);
-    CGContextStrokePath(ctx);
-
-    // Arrow head at the end of the arc.
-    CGFloat angle = (CGFloat)(M_PI * 1.45);
-    CGFloat tipX = cx + radius * (CGFloat)cos(angle);
-    CGFloat tipY = cy + radius * (CGFloat)sin(angle);
-    CGFloat dir = angle + (CGFloat)(M_PI * 0.5);
-    CGFloat back = 16.0;
-    CGFloat side = 11.0;
-    CGContextMoveToPoint(ctx, tipX, tipY);
-    CGContextAddLineToPoint(ctx, tipX - back * (CGFloat)cos(dir) + side * (CGFloat)cos(dir + (CGFloat)M_PI_2),
-                            tipY - back * (CGFloat)sin(dir) + side * (CGFloat)sin(dir + (CGFloat)M_PI_2));
-    CGContextAddLineToPoint(ctx, tipX - back * (CGFloat)cos(dir) - side * (CGFloat)cos(dir + (CGFloat)M_PI_2),
-                            tipY - back * (CGFloat)sin(dir) - side * (CGFloat)sin(dir + (CGFloat)M_PI_2));
-    CGContextClosePath(ctx);
-    CGContextFillPath(ctx);
-
-    CGImageRef image = CGBitmapContextCreateImage(ctx);
-    CGContextRelease(ctx);
-    CGColorSpaceRelease(space);
-    if (!image) {
-        return NO;
-    }
-
-    NSURL *url = [NSURL fileURLWithPath:path];
-    CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, NULL);
-    BOOL ok = NO;
-    if (dest) {
-        CGImageDestinationAddImage(dest, image, NULL);
-        ok = CGImageDestinationFinalize(dest);
-        CFRelease(dest);
-    }
-    CGImageRelease(image);
-    return ok;
-}
-
-static void LCEntryWriteIconIfNeeded(NSString *bundlePath, NSString *name, BOOL dark) {
-    NSString *path = [bundlePath stringByAppendingPathComponent:name];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        return;
-    }
-    LCEntryWritePNGAtPath(path, dark);
+static void LCEntryWriteAllIcons(NSString *bundlePath) {
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"LCAppIconLight.png"], kLCEntryIconLight180, kLCEntryIconLight180Len);
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"LCAppIconDark.png"], kLCEntryIconDark180, kLCEntryIconDark180Len);
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"AppIcon.png"], kLCEntryIconLight180, kLCEntryIconLight180Len);
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"AppIcon@2x.png"], kLCEntryIconLight120, kLCEntryIconLight120Len);
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"AppIcon@3x.png"], kLCEntryIconLight180, kLCEntryIconLight180Len);
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"AppIcon60x60@2x.png"], kLCEntryIconLight120, kLCEntryIconLight120Len);
+    LCEntryWriteBytes([bundlePath stringByAppendingPathComponent:@"AppIcon60x60@3x.png"], kLCEntryIconLight180, kLCEntryIconLight180Len);
 }
 
 #pragma mark - Bundle on disk
@@ -207,6 +130,13 @@ void LCUpdaterEnsureEntryApp(void) {
     info[@"CFBundlePackageType"] = @"APPL";
     info[@"CFBundleInfoDictionaryVersion"] = @"6.0";
     info[@"MinimumOSVersion"] = @"15.0";
+    info[@"CFBundleIconFile"] = @"AppIcon";
+    info[@"CFBundleIcons"] = @{
+        @"CFBundlePrimaryIcon": @{
+            @"CFBundleIconName": @"AppIcon",
+            @"CFBundleIconFiles": @[@"AppIcon60x60", @"AppIcon"]
+        }
+    };
     // Intentionally no CFBundleExecutable — this is a virtual entry, not a guest binary.
     [info writeToFile:infoPath atomically:YES];
 
@@ -232,11 +162,20 @@ void LCUpdaterEnsureEntryApp(void) {
     if (LCSafeString(lc[@"remark"]).length == 0) {
         lc[@"remark"] = LCEntryDefaultRemark(0);
     }
+    NSInteger iconRevision = [lc[@"LCAppUpdaterIconRevision"] integerValue];
+    BOOL upgradeIcons = iconRevision < kLCUpdaterIconRevision;
+    if (upgradeIcons) {
+        lc[@"LCAppUpdaterIconRevision"] = @(kLCUpdaterIconRevision);
+    }
     // Do not force isHidden=NO if the user hid the icon; they can unhide it in LC.
     [lc writeToFile:lcPath atomically:YES];
 
-    LCEntryWriteIconIfNeeded(bundlePath, @"LCAppIconLight.png", NO);
-    LCEntryWriteIconIfNeeded(bundlePath, @"LCAppIconDark.png", YES);
+    NSString *lightPath = [bundlePath stringByAppendingPathComponent:@"LCAppIconLight.png"];
+    BOOL missingIcon = ![[NSFileManager defaultManager] fileExistsAtPath:lightPath]
+        || [[[NSFileManager defaultManager] attributesOfItemAtPath:lightPath error:nil] fileSize] < 64;
+    if (upgradeIcons || missingIcon) {
+        LCEntryWriteAllIcons(bundlePath);
+    }
 }
 
 void LCUpdaterUpdateEntryRemark(NSUInteger updateCount) {

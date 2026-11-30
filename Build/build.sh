@@ -25,7 +25,6 @@ xcrun clang \
   -framework UIKit \
   -framework QuartzCore \
   -framework CoreGraphics \
-  -framework ImageIO \
   -install_name '@rpath/LCAppUpdater.dylib' \
   "$ROOT"/Sources/*.m \
   -o "$OUT"

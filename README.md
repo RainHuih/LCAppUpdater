@@ -2,7 +2,7 @@
 
 LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件库、管理 JSON 源和 GitHub 仓库源，并一键交给 LiveContainer 原生安装流程（含「替换 / 安装为新 App」对话框，替换时会保留数据）。
 
-版本：1.1.1　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.1.2　许可：MIT　最低系统：iOS 15+　架构：arm64
 
 ## 功能
 
