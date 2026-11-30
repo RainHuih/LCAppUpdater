@@ -2,9 +2,10 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterModel.h"
+#import "LCUpdaterLocalization.h"
 #import <CommonCrypto/CommonDigest.h>
 
-NSString * const LCUpdaterVersion = @"1.2.2";
+NSString * const LCUpdaterVersion = @"1.2.3";
 NSString * const LCUpdaterJSONSourceDefaultsKey = @"LCAltStoreSourceURLs";
 NSString * const LCUpdaterGitHubReposDefaultsKey = @"LCAppUpdaterGitHubRepos";
 NSString * const LCUpdaterGitHubTokenDefaultsKey = @"LCAppUpdaterGitHubToken";
@@ -265,13 +266,13 @@ BOOL LCVersionIsOlder(NSString *installed, NSString *installedBuild, NSString *l
         [parts addObject:self.remark];
     }
     if (self.isShared) {
-        [parts addObject:@"共享"];
+        [parts addObject:LCLocalized(@"共享")];
     }
     if (self.isHidden) {
-        [parts addObject:@"已隐藏"];
+        [parts addObject:LCLocalized(@"已隐藏")];
     }
     if (self.isLocked) {
-        [parts addObject:@"已锁定"];
+        [parts addObject:LCLocalized(@"已锁定")];
     }
     return [parts componentsJoinedByString:@" · "];
 }
@@ -287,7 +288,7 @@ BOOL LCVersionIsOlder(NSString *installed, NSString *installedBuild, NSString *l
         [text appendFormat:@" · %@", self.assetName];
     }
     if (self.prerelease) {
-        [text appendString:@" · 预发布"];
+        [text appendString:LCLocalized(@" · 预发布")];
     }
     return text;
 }

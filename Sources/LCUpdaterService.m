@@ -4,6 +4,7 @@
 #import "LCUpdaterService.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterEntry.h"
+#import "LCUpdaterLocalization.h"
 #import <UIKit/UIKit.h>
 
 @interface LCUpdaterService ()
@@ -294,13 +295,13 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 }
 
 - (NSError *)errorWithCode:(NSInteger)code message:(NSString *)message {
-    return [NSError errorWithDomain:@"LCAppUpdater" code:code userInfo:@{NSLocalizedDescriptionKey: message ?: @"未知错误"}];
+    return [NSError errorWithDomain:@"LCAppUpdater" code:code userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"未知错误")}];
 }
 
 - (NSError *)addJSONSourceURLString:(NSString *)raw {
     NSString *text = [LCSafeString(raw) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) {
-        return [self errorWithCode:1 message:@"请输入源地址。"];
+        return [self errorWithCode:1 message:LCLocalized(@"请输入源地址。")];
     }
     if ([text hasPrefix:@"/"]) {
         text = [NSURL fileURLWithPath:text].absoluteString;
@@ -310,12 +311,12 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         url = LCSafeURL([@"https://" stringByAppendingString:text], nil);
     }
     if (!url) {
-        return [self errorWithCode:2 message:@"不是有效的 URL。"];
+        return [self errorWithCode:2 message:LCLocalized(@"不是有效的 URL。")];
     }
     NSArray<NSURL *> *existing = [self jsonSourceURLs];
     for (NSURL *item in existing) {
         if ([item.absoluteString isEqualToString:url.absoluteString]) {
-            return [self errorWithCode:3 message:@"这个 JSON 源已经添加过了。"];
+            return [self errorWithCode:3 message:LCLocalized(@"这个 JSON 源已经添加过了。")];
         }
     }
     NSMutableArray<NSURL *> *next = [existing mutableCopy];
@@ -345,12 +346,12 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     NSString *owner = nil;
     NSString *repoName = nil;
     if (![LCGitHubRepo parseInput:input owner:&owner repo:&repoName]) {
-        return [self errorWithCode:4 message:@"无法识别为 GitHub 仓库链接，请使用 https://github.com/owner/repo 或 owner/repo。"];
+        return [self errorWithCode:4 message:LCLocalized(@"无法识别为 GitHub 仓库链接，请使用 https://github.com/owner/repo 或 owner/repo。")];
     }
     for (LCGitHubRepo *existing in [self gitHubRepos]) {
         if ([existing.owner.lowercaseString isEqualToString:owner.lowercaseString] &&
             [existing.repo.lowercaseString isEqualToString:repoName.lowercaseString]) {
-            return [self errorWithCode:5 message:@"这个 GitHub 仓库已经添加过了。"];
+            return [self errorWithCode:5 message:LCLocalized(@"这个 GitHub 仓库已经添加过了。")];
         }
     }
     LCGitHubRepo *repo = [[LCGitHubRepo alloc] init];
@@ -542,7 +543,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 - (NSArray<LCSourceApp *> *)appsFromSourceJSON:(NSDictionary *)json baseURL:(NSURL *)baseURL status:(LCSourceStatus *)status {
     NSString *name = LCSafeString(json[@"name"]);
     if (name.length == 0) {
-        name = baseURL.host.length ? baseURL.host : (baseURL.absoluteString ?: @"未命名源");
+        name = baseURL.host.length ? baseURL.host : (baseURL.absoluteString ?: LCLocalized(@"未命名源"));
     }
     status.name = name;
     NSMutableArray<LCSourceApp *> *apps = [NSMutableArray array];
@@ -580,7 +581,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 
 - (NSArray<LCSourceApp *> *)loadJSONSource:(NSURL *)url status:(LCSourceStatus *)status {
     status.url = url;
-    status.name = url.host.length ? url.host : (url.absoluteString ?: @"JSON 源");
+    status.name = url.host.length ? url.host : (url.absoluteString ?: LCLocalized(@"JSON 源"));
     status.isGitHub = NO;
     status.apps = @[];
     NSHTTPURLResponse *response = nil;
@@ -598,7 +599,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             data = cached;
             fromCache = YES;
         } else {
-            status.errorMessage = error.localizedDescription ?: @"无法下载软件源。";
+            status.errorMessage = error.localizedDescription ?: LCLocalized(@"无法下载软件源。");
             return @[];
         }
     }
@@ -615,7 +616,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             }
         }
         if (!dict) {
-            status.errorMessage = @"源不是有效的 AltStore JSON。";
+            status.errorMessage = LCLocalized(@"源不是有效的 AltStore JSON。");
             return @[];
         }
     }
@@ -625,7 +626,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     status.usedCache = fromCache;
     status.lastRefresh = [NSDate date];
     if (fromCache && error) {
-        status.errorMessage = [NSString stringWithFormat:@"网络失败，已使用缓存。%@", error.localizedDescription ?: @""];
+        status.errorMessage = LCLocalizedFormat(@"网络失败，已使用缓存。%@", error.localizedDescription ?: @"");
     }
     return [self appsFromSourceJSON:dict baseURL:url status:status];
 }
@@ -660,11 +661,11 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     if (response.statusCode >= 400) {
         NSString *message = [NSString stringWithFormat:@"GitHub HTTP %ld", (long)response.statusCode];
         if (response.statusCode == 404) {
-            message = @"找不到这个仓库，或 Releases 未公开。";
+            message = LCLocalized(@"找不到这个仓库，或 Releases 未公开。");
         } else if (response.statusCode == 401) {
-            message = @"GitHub Token 无效，请在源管理中重新填写。";
+            message = LCLocalized(@"GitHub Token 无效，请在源管理中重新填写。");
         } else if (response.statusCode == 403) {
-            message = token.length ? @"GitHub API 被拒绝，请检查 Token 权限。" : @"GitHub API 频率受限（未登录每小时 60 次）。建议在源管理中添加 Token。";
+            message = token.length ? LCLocalized(@"GitHub API 被拒绝，请检查 Token 权限。") : LCLocalized(@"GitHub API 频率受限（未登录每小时 60 次）。建议在源管理中添加 Token。");
         }
         error = [self errorWithCode:response.statusCode message:message];
         data = nil;
@@ -675,14 +676,14 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             data = cached;
             fromCache = YES;
         } else {
-            status.errorMessage = error.localizedDescription ?: @"无法获取 GitHub Releases。";
+            status.errorMessage = error.localizedDescription ?: LCLocalized(@"无法获取 GitHub Releases。");
             return @[];
         }
     }
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     NSArray *releases = LCSafeArray(json);
     if (!releases) {
-        status.errorMessage = @"无法解析 GitHub Releases。";
+        status.errorMessage = LCLocalized(@"无法解析 GitHub Releases。");
         return @[];
     }
     if (!fromCache && cacheURL && data.length) {
@@ -691,7 +692,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     status.usedCache = fromCache;
     status.lastRefresh = [NSDate date];
     if (fromCache && error) {
-        status.errorMessage = [NSString stringWithFormat:@"网络失败，已使用缓存。%@", error.localizedDescription ?: @""];
+        status.errorMessage = LCLocalizedFormat(@"网络失败，已使用缓存。%@", error.localizedDescription ?: @"");
     }
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     for (id item in releases) {
@@ -751,7 +752,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     }
     if (versions.count == 0) {
         if (!status.errorMessage.length) {
-            status.errorMessage = @"这个仓库的 Releases 里没有 .ipa 文件。";
+            status.errorMessage = LCLocalized(@"这个仓库的 Releases 里没有 .ipa 文件。");
         }
         status.appCount = 0;
         return @[];

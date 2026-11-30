@@ -3,6 +3,7 @@
 
 #import "LCUpdaterSelfUpdate.h"
 #import "LCUpdaterCore.h"
+#import "LCUpdaterLocalization.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterService.h"
 #import <objc/message.h>
@@ -47,7 +48,7 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
 @end
 
 static NSError *LCUpdateError(NSString *message) {
-    return [NSError errorWithDomain:@"LCAppUpdater.SelfUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: @"更新失败"}];
+    return [NSError errorWithDomain:@"LCAppUpdater.SelfUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"更新失败")}];
 }
 
 static NSString *LCNormalizeRepo(NSString *input) {
@@ -174,15 +175,15 @@ static NSString *LCStripTag(NSString *tag) {
 
 - (NSString *)messageForStatus:(NSInteger)status tokenPresent:(BOOL)tokenPresent {
     if (status == 401 || status == 403) {
-        return tokenPresent ? @"GitHub Token 无效或权限不足。请在设置中更换一个具备 Contents: Read 权限的 Token。" : @"该仓库可能是私有的，请在设置中填写 GitHub Token。";
+        return tokenPresent ? LCLocalized(@"GitHub Token 无效或权限不足。请在设置中更换一个具备 Contents: Read 权限的 Token。") : LCLocalized(@"该仓库可能是私有的，请在设置中填写 GitHub Token。");
     }
     if (status == 404) {
-        return tokenPresent ? @"没有找到该仓库的 Release，或 Token 无权访问。请先推送 v* 标签以发布 LCAppUpdater.dylib，或检查仓库名。" : @"未找到插件更新（私有仓库未登录时会返回 404）。请到设置中填写 GitHub Token，或将仓库设为公开并发布 Release。";
+        return tokenPresent ? LCLocalized(@"没有找到该仓库的 Release，或 Token 无权访问。请先推送 v* 标签以发布 LCAppUpdater.dylib，或检查仓库名。") : LCLocalized(@"未找到插件更新（私有仓库未登录时会返回 404）。请到设置中填写 GitHub Token，或将仓库设为公开并发布 Release。");
     }
     if (status == 429) {
-        return @"GitHub API 请求过于频繁，请稍后再试或填写 Token。";
+        return LCLocalized(@"GitHub API 请求过于频繁，请稍后再试或填写 Token。");
     }
-    return [NSString stringWithFormat:@"检查更新失败（HTTP %ld）。", (long)status];
+    return LCLocalizedFormat(@"检查更新失败（HTTP %ld）。", (long)status);
 }
 
 - (LCUpdaterSelfUpdateInfo *)infoFromReleaseJSON:(NSDictionary *)json {
@@ -311,7 +312,7 @@ static NSString *LCStripTag(NSString *tag) {
             }
             LCUpdaterSelfUpdateInfo *info = [self infoFromReleaseJSON:json];
             if (!info) {
-                finish(nil, LCUpdateError(@"最新 Release 中没有 LCAppUpdater.dylib。请确认 GitHub Actions 已把产物挂到 Release 上。"));
+                finish(nil, LCUpdateError(LCLocalized(@"最新 Release 中没有 LCAppUpdater.dylib。请确认 GitHub Actions 已把产物挂到 Release 上。")));
                 return;
             }
             finish(info, nil);
@@ -347,17 +348,17 @@ static NSString *LCStripTag(NSString *tag) {
         });
     };
     if (!LCUpdaterIsHostUI()) {
-        done(NO, @"请在 LiveContainer 主界面中更新插件。", NO);
+        done(NO, LCLocalized(@"请在 LiveContainer 主界面中更新插件。"), NO);
         return;
     }
     LCUpdaterSelfUpdateInfo *info = self.latestInfo;
     if (!info.isNewer || (!info.apiAssetURL && !info.browserDownloadURL)) {
-        done(NO, @"没有可安装的新版本。请先检查更新。", NO);
+        done(NO, LCLocalized(@"没有可安装的新版本。请先检查更新。"), NO);
         return;
     }
     NSString *destination = [self installedDylibPath];
     if (destination.length == 0) {
-        done(NO, @"未在 Documents/Tweaks 中找到 LCAppUpdater.dylib。请先通过 Tweaks 页面导入一次。", NO);
+        done(NO, LCLocalized(@"未在 Documents/Tweaks 中找到 LCAppUpdater.dylib。请先通过 Tweaks 页面导入一次。"), NO);
         return;
     }
     Class utils = NSClassFromString(@"LCUtils");
@@ -370,7 +371,7 @@ static NSString *LCStripTag(NSString *tag) {
     NSString *pass = canSign ? LCSafeString(((LCIdImp)objc_msgSend)(shared, passSel)) : nil;
     BOOL readyToSign = canSign && [cert isKindOfClass:[NSData class]] && cert.length > 0 && pass.length > 0;
     if (!readyToSign) {
-        done(NO, @"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。", NO);
+        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
         return;
     }
 
@@ -386,11 +387,11 @@ static NSString *LCStripTag(NSString *tag) {
             return;
         }
         if (!LCUpdaterDataIsMachODylib(data)) {
-            done(NO, @"下载内容不是有效的 arm64 Mach-O 插件（可能是登录页或错误 JSON）。为避免损坏 LiveContainer，已取消替换。", NO);
+            done(NO, LCLocalized(@"下载内容不是有效的 arm64 Mach-O 插件（可能是登录页或错误 JSON）。为避免损坏 LiveContainer，已取消替换。"), NO);
             return;
         }
         if (info.size && info.size.longLongValue > 0 && (int64_t)data.length != info.size.longLongValue) {
-            done(NO, @"下载大小与 GitHub Release 声明的不一致，已取消替换。", NO);
+            done(NO, LCLocalized(@"下载大小与 GitHub Release 声明的不一致，已取消替换。"), NO);
             return;
         }
         if (progress) {
@@ -414,13 +415,13 @@ static NSString *LCStripTag(NSString *tag) {
     NSString *temporary = [destination stringByAppendingFormat:@".%@.tmp", NSUUID.UUID.UUIDString];
     NSError *ioError = nil;
     if (![fm copyItemAtPath:destination toPath:backup error:&ioError]) {
-        completion(NO, ioError.localizedDescription ?: @"无法备份当前插件，已取消更新。", NO);
+        completion(NO, ioError.localizedDescription ?: LCLocalized(@"无法备份当前插件，已取消更新。"), NO);
         return;
     }
     if (![binary writeToFile:temporary options:NSDataWritingAtomic error:&ioError]) {
         [fm removeItemAtPath:backup error:nil];
         [fm removeItemAtPath:temporary error:nil];
-        completion(NO, ioError.localizedDescription ?: @"无法写入临时文件。", NO);
+        completion(NO, ioError.localizedDescription ?: LCLocalized(@"无法写入临时文件。"), NO);
         return;
     }
     struct stat info;
@@ -431,7 +432,7 @@ static NSString *LCStripTag(NSString *tag) {
         rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
         [fm removeItemAtPath:temporary error:nil];
         [fm removeItemAtPath:backup error:nil];
-        completion(NO, @"替换插件失败，旧插件未被覆盖。", NO);
+        completion(NO, LCLocalized(@"替换插件失败，旧插件未被覆盖。"), NO);
         return;
     }
 
@@ -446,29 +447,29 @@ static NSString *LCStripTag(NSString *tag) {
             BOOL valid = success && LCUpdaterDataIsMachODylib(onDisk);
             if (valid) {
                 [fm removeItemAtPath:backup error:nil];
-                completion(YES, [NSString stringWithFormat:@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", self.latestInfo.version ?: @"新版本"], YES);
+                completion(YES, LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", self.latestInfo.version ?: LCLocalized(@"新版本")), YES);
                 return;
             }
             BOOL restored = rename(backup.fileSystemRepresentation, destination.fileSystemRepresentation) == 0;
             if (!restored) {
-                completion(NO, [NSString stringWithFormat:@"自动签名失败，且回滚未成功。备份仍在：%@", backup], NO);
+                completion(NO, LCLocalizedFormat(@"自动签名失败，且回滚未成功。备份仍在：%@", backup), NO);
                 return;
             }
             [fm removeItemAtPath:backup error:nil];
-            completion(NO, [NSString stringWithFormat:@"自动签名失败，已恢复旧插件。%@", signError.localizedDescription ?: @"请检查 LiveContainer 的签名证书。"], NO);
+            completion(NO, LCLocalizedFormat(@"自动签名失败，已恢复旧插件。%@", signError.localizedDescription ?: LCLocalized(@"请检查 LiveContainer 的签名证书。")), NO);
         });
     };
     @try {
         ((LCSignFilesImp)objc_msgSend)(utils, signSel, @[[NSURL fileURLWithPath:destination]], signedResult);
     } @catch (NSException *exception) {
-        signedResult(NO, LCUpdateError(@"LC 签名接口执行异常。"));
+        signedResult(NO, LCUpdateError(LCLocalized(@"LC 签名接口执行异常。")));
     }
 }
 
 - (BOOL)restartLiveContainer:(NSError **)error {
     if (!LCUpdaterIsHostUI()) {
         if (error) {
-            *error = LCUpdateError(@"仅能在 LiveContainer 主界面重启。");
+            *error = LCUpdateError(LCLocalized(@"仅能在 LiveContainer 主界面重启。"));
         }
         return NO;
     }
@@ -476,7 +477,7 @@ static NSString *LCStripTag(NSString *tag) {
     SEL launcher = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
     if (!shared || ![shared respondsToSelector:launcher]) {
         if (error) {
-            *error = LCUpdateError(@"当前 LiveContainer 不提供自动重启接口，请手动从多任务中划掉后再打开。");
+            *error = LCUpdateError(LCLocalized(@"当前 LiveContainer 不提供自动重启接口，请手动从多任务中划掉后再打开。"));
         }
         return NO;
     }
@@ -493,7 +494,7 @@ static NSString *LCStripTag(NSString *tag) {
         accepted = NO;
     }
     if (!accepted && error) {
-        *error = LCUpdateError(@"未能发起自动重启，请手动关闭并重新打开 LiveContainer。");
+        *error = LCUpdateError(LCLocalized(@"未能发起自动重启，请手动关闭并重新打开 LiveContainer。"));
     }
     return accepted;
 }

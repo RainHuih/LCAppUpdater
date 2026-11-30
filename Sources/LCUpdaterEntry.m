@@ -3,6 +3,7 @@
 
 #import "LCUpdaterEntry.h"
 #import "LCUpdaterCore.h"
+#import "LCUpdaterLocalization.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterUI.h"
 #import "LCUpdaterEntryIconData.h"
@@ -17,7 +18,7 @@ NSString * const LCUpdaterEntryDisplayName = @"软件源更新";
 NSString * const LCUpdaterEntryDataUUID = @"LCAppUpdaterData";
 NSString * const LCUpdaterShowFloatingButtonDefaultsKey = @"LCAppUpdaterShowFloatingButton";
 
-static const NSInteger kLCUpdaterEntryPatchRevision = 7;
+static const NSInteger kLCUpdaterEntryPatchRevision = 8;
 static const NSInteger kLCUpdaterIconRevision = 2;
 
 static BOOL LCEntryPendingLaunch = NO;
@@ -105,9 +106,9 @@ static void LCEntryWriteAllIcons(NSString *bundlePath) {
 
 static NSString *LCEntryDefaultRemark(NSUInteger updateCount) {
     if (updateCount == 0) {
-        return @"管理软件源与更新";
+        return LCLocalized(@"管理软件源与更新");
     }
-    return [NSString stringWithFormat:@"有 %lu 个更新", (unsigned long)updateCount];
+    return LCLocalizedFormat(@"有 %lu 个更新", (unsigned long)updateCount);
 }
 
 void LCUpdaterEnsureEntryApp(void) {
@@ -120,10 +121,12 @@ void LCUpdaterEnsureEntryApp(void) {
 
     NSString *infoPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
     NSMutableDictionary *info = [[NSMutableDictionary alloc] initWithContentsOfFile:infoPath] ?: [NSMutableDictionary dictionary];
-    info[@"CFBundleDisplayName"] = LCUpdaterEntryDisplayName;
-    info[@"CFBundleName"] = LCUpdaterEntryDisplayName;
+    NSString *displayName = LCLocalized(LCUpdaterEntryDisplayName);
+    info[@"CFBundleDisplayName"] = displayName;
+    info[@"CFBundleName"] = displayName;
     info[@"CFBundleIdentifier"] = LCUpdaterEntryBundleIdentifier;
-    if (![info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]]) {
+    if (![info[@"CFBundleShortVersionString"] isKindOfClass:[NSString class]] ||
+        ![info[@"CFBundleShortVersionString"] isEqualToString:LCUpdaterVersion]) {
         info[@"CFBundleShortVersionString"] = LCUpdaterVersion;
     }
     info[@"CFBundleVersion"] = info[@"CFBundleVersion"] ?: @"1";
@@ -155,7 +158,7 @@ void LCUpdaterEnsureEntryApp(void) {
     lc[@"LCContainers"] = @[
         @{
             @"folderName": LCUpdaterEntryDataUUID,
-            @"name": LCUpdaterEntryDisplayName
+            @"name": displayName
         }
     ];
     lc[@"LCAppUpdaterEntry"] = @YES;
@@ -224,7 +227,9 @@ static BOOL LCShouldInterceptLaunch(NSString * _Nullable displayName) {
     if (LCUpdaterIsEntryIdentifier([[NSUserDefaults standardUserDefaults] stringForKey:@"selected"])) {
         return YES;
     }
-    if (displayName.length && [displayName isEqualToString:LCUpdaterEntryDisplayName]) {
+    NSString *localizedName = LCLocalized(LCUpdaterEntryDisplayName);
+    if (displayName.length &&
+        ([displayName isEqualToString:LCUpdaterEntryDisplayName] || [displayName isEqualToString:localizedName])) {
         return YES;
     }
     return NO;
