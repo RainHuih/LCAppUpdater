@@ -4,7 +4,7 @@
 #import "LCUpdaterModel.h"
 #import <CommonCrypto/CommonDigest.h>
 
-NSString * const LCUpdaterVersion = @"1.2.1";
+NSString * const LCUpdaterVersion = @"1.2.2";
 NSString * const LCUpdaterJSONSourceDefaultsKey = @"LCAltStoreSourceURLs";
 NSString * const LCUpdaterGitHubReposDefaultsKey = @"LCAppUpdaterGitHubRepos";
 NSString * const LCUpdaterGitHubTokenDefaultsKey = @"LCAppUpdaterGitHubToken";
@@ -332,6 +332,13 @@ BOOL LCVersionIsOlder(NSString *installed, NSString *installedBuild, NSString *l
 @end
 
 @implementation LCSourceStatus
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _apps = @[];
+    }
+    return self;
+}
 @end
 
 @implementation LCGitHubRepo
@@ -461,6 +468,8 @@ BOOL LCVersionIsOlder(NSString *installed, NSString *installedBuild, NSString *l
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _installedApps = @[];
+        _unmatchedApps = @[];
         _updates = @[];
         _upToDate = @[];
         _library = @[];

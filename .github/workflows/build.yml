@@ -18,6 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x Build/build.sh
+          sh Tests/run_tests.sh
           Build/build.sh dist/LCAppUpdater.dylib
 
       - name: Verify binary

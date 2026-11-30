@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#import "LCUpdaterMachO.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -37,8 +38,5 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSelfUpdateDidChangeNotification;
 
 - (BOOL)restartLiveContainer:(NSError * _Nullable * _Nullable)error;
 @end
-
-/// YES when `data` looks like a non-empty Mach-O / fat binary, not HTML/JSON.
-BOOL LCUpdaterDataIsMachODylib(NSData *data);
 
 NS_ASSUME_NONNULL_END

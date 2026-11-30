@@ -16,6 +16,9 @@ static const NSTimeInterval kRequestTimeout = 25.0;
 @implementation LCUpdaterService {
     NSURLSession *_session;
     NSObject *_persistLock;
+    dispatch_queue_t _refreshStateQueue;
+    BOOL _refreshing;
+    NSMutableArray *_refreshWaiters;
 }
 
 + (instancetype)sharedService {
@@ -36,6 +39,8 @@ static const NSTimeInterval kRequestTimeout = 25.0;
         config.HTTPAdditionalHeaders = @{@"User-Agent": kUserAgent};
         _session = [NSURLSession sessionWithConfiguration:config];
         _persistLock = [[NSObject alloc] init];
+        _refreshStateQueue = dispatch_queue_create("com.lcappupdater.refresh", DISPATCH_QUEUE_SERIAL);
+        _refreshWaiters = [NSMutableArray array];
     }
     return self;
 }
@@ -569,6 +574,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         [apps addObject:app];
     }
     status.appCount = apps.count;
+    status.apps = apps;
     return apps;
 }
 
@@ -576,6 +582,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     status.url = url;
     status.name = url.host.length ? url.host : (url.absoluteString ?: @"JSON 源");
     status.isGitHub = NO;
+    status.apps = @[];
     NSHTTPURLResponse *response = nil;
     NSError *error = nil;
     NSData *data = [self fetchURL:url headers:nil response:&response error:&error];
@@ -633,6 +640,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     status.isGitHub = YES;
     status.gitHubFullName = repo.fullName;
     status.boundBundleIdentifier = repo.bundleIdentifier;
+    status.apps = @[];
     NSURL *api = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/%@/releases?per_page=20",
                                        [repo.owner stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]],
                                        [repo.repo stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]]]];
@@ -763,7 +771,8 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     app.isGitHub = YES;
     app.gitHubFullName = repo.fullName;
     status.appCount = 1;
-    return @[app];
+    status.apps = @[app];
+    return status.apps;
 }
 
 - (NSString *)normalizedName:(NSString *)name {
@@ -791,10 +800,8 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     NSMutableArray<LCInstalledApp *> *fuzzy = [NSMutableArray array];
     for (LCInstalledApp *app in installed) {
         NSString *name = [self normalizedName:app.displayName];
-        NSString *last = [self normalizedName:app.bundleIdentifier.pathExtension.length ? app.bundleIdentifier.pathExtension : app.bundleIdentifier];
-        // bundle IDs use dots, not path extensions — take the last component.
         NSString *lastComponent = [[app.bundleIdentifier componentsSeparatedByString:@"."] lastObject];
-        last = [self normalizedName:lastComponent];
+        NSString *last = [self normalizedName:lastComponent];
         if ([name isEqualToString:target] || [last isEqualToString:target]) {
             if (exact && ![exact.bundleIdentifier.lowercaseString isEqualToString:app.bundleIdentifier.lowercaseString]) {
                 // Ambiguous exact matches.
@@ -822,13 +829,29 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 #pragma mark - Matching
 
 - (void)refreshAllWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        LCUpdaterSnapshot *snapshot = [self buildSnapshot];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.latestSnapshot = snapshot;
-            if (completion) {
-                completion(snapshot);
-            }
+    dispatch_async(_refreshStateQueue, ^{
+        if (completion) {
+            [self->_refreshWaiters addObject:[completion copy]];
+        }
+        if (self->_refreshing) {
+            return;
+        }
+        self->_refreshing = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            LCUpdaterSnapshot *snapshot = [self buildSnapshot];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.latestSnapshot = snapshot;
+                dispatch_async(self->_refreshStateQueue, ^{
+                    self->_refreshing = NO;
+                    NSArray *waiters = [self->_refreshWaiters copy];
+                    [self->_refreshWaiters removeAllObjects];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        for (void (^block)(LCUpdaterSnapshot *) in waiters) {
+                            block(snapshot);
+                        }
+                    });
+                });
+            });
         });
     });
 }
@@ -879,6 +902,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 
     NSMutableArray<LCAppUpdateMatch *> *updates = [NSMutableArray array];
     NSMutableArray<LCAppUpdateMatch *> *upToDate = [NSMutableArray array];
+    NSMutableArray<LCInstalledApp *> *unmatched = [NSMutableArray array];
 
     for (LCInstalledApp *app in installed) {
         NSMutableArray<LCSourceApp *> *matches = [NSMutableArray array];
@@ -891,6 +915,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             }
         }
         if (matches.count == 0) {
+            [unmatched addObject:app];
             continue;
         }
         NSMutableArray<LCSourceVersion *> *allVersions = [NSMutableArray array];
@@ -977,6 +1002,8 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     }
 
     LCUpdaterSnapshot *snapshot = [[LCUpdaterSnapshot alloc] init];
+    snapshot.installedApps = installed;
+    snapshot.unmatchedApps = unmatched;
     snapshot.updates = updates;
     snapshot.upToDate = upToDate;
     snapshot.library = library;

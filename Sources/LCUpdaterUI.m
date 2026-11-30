@@ -81,7 +81,13 @@ static const CGFloat kCellMargin = 16.0;
 static const CGFloat kCellPaddingY = 12.0;
 static const CGFloat kIconTextGap = 12.0;
 static const CGFloat kTextButtonGap = 10.0;
-static NSString * const LCUpdaterRequestAddSourceNotification = @"LCUpdaterRequestAddSource";
+static NSString * const LCUpdaterSnapshotDidRefreshNotification = @"LCUpdaterSnapshotDidRefresh";
+static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourcesDidChange";
+
+@class LCUpdaterAddSourceViewController;
+@class LCUpdaterSourceDetailViewController;
+
+static void LCUpdaterPresentAddSource(UIViewController *host);
 
 static UIFont *LCScaledFont(CGFloat size, UIFontWeight weight) {
     UIFont *font = [UIFont systemFontOfSize:size weight:weight];
@@ -163,10 +169,8 @@ static void LCStylePillButton(UIButton *button, NSString *title, LCPillStyle sty
     button.titleLabel.minimumScaleFactor = 0.8;
     button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
-    button.contentEdgeInsets = UIEdgeInsetsZero;
     button.layer.cornerRadius = kActionPillRadius;
     button.clipsToBounds = YES;
-    button.adjustsImageWhenHighlighted = NO;
     if (style == LCPillStylePrimary) {
         button.backgroundColor = [UIColor systemBlueColor];
         [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -293,6 +297,126 @@ static void LCApplyIcon(UIImageView *view, UIImage *icon) {
     LCApplyIconBorder(view);
 }
 
+#pragma mark - Remote icon cache
+
+@interface LCUpdaterIconLoader : NSObject
++ (instancetype)sharedLoader;
+- (void)loadIconURL:(NSURL *)url completion:(void (^)(UIImage * _Nullable image))completion;
+@end
+
+@implementation LCUpdaterIconLoader {
+    NSCache<NSString *, UIImage *> *_memory;
+    NSURLSession *_session;
+    dispatch_queue_t _queue;
+    NSMutableDictionary<NSString *, NSMutableArray *> *_pending;
+    NSString *_diskDirectory;
+}
+
++ (instancetype)sharedLoader {
+    static LCUpdaterIconLoader *instance;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        instance = [[LCUpdaterIconLoader alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _memory = [[NSCache alloc] init];
+        _memory.countLimit = 200;
+        _pending = [NSMutableDictionary dictionary];
+        _queue = dispatch_queue_create("com.lcappupdater.icons", DISPATCH_QUEUE_SERIAL);
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.timeoutIntervalForRequest = 15;
+        config.timeoutIntervalForResource = 30;
+        _session = [NSURLSession sessionWithConfiguration:config];
+        NSURL *caches = [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+        NSString *directory = [[caches URLByAppendingPathComponent:@"LCAppUpdater" isDirectory:YES] URLByAppendingPathComponent:@"icons" isDirectory:YES].path;
+        [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
+        _diskDirectory = directory;
+    }
+    return self;
+}
+
+- (NSString *)diskPathForKey:(NSString *)key {
+    return [_diskDirectory stringByAppendingPathComponent:[LCSHA256Hex(key) stringByAppendingString:@".img"]];
+}
+
+- (void)deliverImage:(UIImage *)image toBlocks:(NSArray *)blocks {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^block)(UIImage *) in blocks) {
+            block(image);
+        }
+    });
+}
+
+- (void)resolveURL:(NSURL *)url key:(NSString *)key data:(NSData *)data error:(NSError *)error {
+    UIImage *image = nil;
+    if (!error && data.length > 0 && data.length <= 5 * 1024 * 1024) {
+        image = [UIImage imageWithData:data];
+        if (image) {
+            [_memory setObject:image forKey:key];
+            [data writeToFile:[self diskPathForKey:key] atomically:YES];
+        }
+    }
+    dispatch_async(_queue, ^{
+        NSArray *blocks = [self->_pending[key] copy];
+        [self->_pending removeObjectForKey:key];
+        [self deliverImage:image toBlocks:blocks ?: @[]];
+    });
+}
+
+- (void)loadIconURL:(NSURL *)url completion:(void (^)(UIImage *))completion {
+    if (![url isKindOfClass:[NSURL class]] || url.absoluteString.length == 0) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(nil);
+            });
+        }
+        return;
+    }
+    NSString *key = url.absoluteString;
+    dispatch_async(_queue, ^{
+        UIImage *cached = [self->_memory objectForKey:key];
+        if (cached) {
+            [self deliverImage:cached toBlocks:completion ? @[completion] : @[]];
+            return;
+        }
+        NSData *diskData = [NSData dataWithContentsOfFile:[self diskPathForKey:key]];
+        if (diskData.length) {
+            UIImage *diskImage = [UIImage imageWithData:diskData];
+            if (diskImage) {
+                [self->_memory setObject:diskImage forKey:key];
+                [self deliverImage:diskImage toBlocks:completion ? @[completion] : @[]];
+                return;
+            }
+        }
+        NSMutableArray *waiters = self->_pending[key];
+        if (waiters) {
+            if (completion) {
+                [waiters addObject:[completion copy]];
+            }
+            return;
+        }
+        waiters = [NSMutableArray array];
+        if (completion) {
+            [waiters addObject:[completion copy]];
+        }
+        self->_pending[key] = waiters;
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.timeoutInterval = 15;
+        [request setValue:@"LCAppUpdater/1.0 (LiveContainer; iOS)" forHTTPHeaderField:@"User-Agent"];
+        NSURLSessionDataTask *task = [self->_session dataTaskWithRequest:request completionHandler:^(NSData *data, __unused NSURLResponse *response, NSError *error) {
+            [self resolveURL:url key:key data:data error:error];
+        }];
+        [task resume];
+    });
+}
+
+@end
+
 static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
     if (!url) {
         return;
@@ -331,6 +455,106 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
     tableView.tableHeaderView = header;
 }
 
+#pragma mark - Shared snapshot helpers
+
+static NSUInteger LCUpdaterSourceWarningCount(LCUpdaterSnapshot *snapshot) {
+    NSUInteger count = 0;
+    for (LCSourceStatus *status in snapshot.jsonStatuses) {
+        if (status.errorMessage.length || status.usedCache) {
+            count++;
+        }
+    }
+    for (LCSourceStatus *status in snapshot.gitHubStatuses) {
+        if (status.errorMessage.length || status.usedCache) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void LCUpdaterRefreshAfterSourceChange(void) {
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSourcesDidChangeNotification object:nil];
+    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
+    }];
+}
+
+static LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) {
+        return nil;
+    }
+    NSArray *matches = [(snapshot.updates ?: @[]) arrayByAddingObjectsFromArray:snapshot.upToDate ?: @[]];
+    for (LCAppUpdateMatch *match in matches) {
+        if ([match.installed.bundleIdentifier caseInsensitiveCompare:bundleIdentifier] == NSOrderedSame) {
+            return match;
+        }
+    }
+    return nil;
+}
+
+static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+    if (bundleIdentifier.length == 0) {
+        return nil;
+    }
+    for (LCInstalledApp *app in snapshot.installedApps) {
+        if ([app.bundleIdentifier caseInsensitiveCompare:bundleIdentifier] == NSOrderedSame) {
+            return app;
+        }
+    }
+    return nil;
+}
+
+static UIView *LCMakeSourceWarningHeader(CGFloat width, NSUInteger warningCount, void (^handler)(void)) {
+    if (warningCount == 0) {
+        return nil;
+    }
+    UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
+    config.image = [UIImage systemImageNamed:@"exclamationmark.triangle.fill"];
+    config.title = [NSString stringWithFormat:@"%lu 个软件源异常/缓存，结果可能不是最新", (unsigned long)warningCount];
+    config.imagePadding = 8;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(10, 12, 10, 12);
+    config.baseForegroundColor = [UIColor labelColor];
+    button.configuration = config;
+    button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    button.titleLabel.font = LCScaledFont(13, UIFontWeightMedium);
+    button.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
+    button.layer.cornerRadius = 10;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
+    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        if (handler) {
+            handler();
+        }
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [wrap addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [button.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
+        [button.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [button.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
+        [button.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
+    ]];
+    return wrap;
+}
+
+@interface LCUpdaterInstalledGroup : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSArray *items;
+@end
+
+@implementation LCUpdaterInstalledGroup
+@end
+
+@interface LCUpdaterSourceAppsSection : NSObject
+@property (nonatomic, strong) LCSourceStatus *status;
+@property (nonatomic, copy) NSArray<LCSourceApp *> *apps;
+@end
+
+@implementation LCUpdaterSourceAppsSection
+@end
+
 #pragma mark - App row cell
 
 @interface LCUpdaterAppCell : UITableViewCell
@@ -341,7 +565,10 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
 @property (nonatomic, strong) UILabel *sourceLabel;
 @property (nonatomic, strong) UIButton *actionButton;
 @property (nonatomic, copy) void (^actionHandler)(void);
+@property (nonatomic, strong) NSLayoutConstraint *actionWidthConstraint;
+@property (nonatomic, copy) NSString *iconToken;
 - (void)applyIcon:(UIImage *)icon;
+- (void)applyIconURL:(NSURL *)iconURL;
 - (void)setActionTitle:(NSString *)title style:(LCPillStyle)style;
 - (void)configureTitle:(NSString *)title
            versionFrom:(NSString *)from
@@ -389,6 +616,12 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
         _sourceLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _actionButton = LCMakePillButton(@"更新", LCPillStylePrimary);
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
+        for (NSLayoutConstraint *constraint in _actionButton.constraints) {
+            if (constraint.firstAttribute == NSLayoutAttributeWidth) {
+                _actionWidthConstraint = constraint;
+                break;
+            }
+        }
         UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _versionLabel, _subtitleLabel, _sourceLabel]];
         text.axis = UILayoutConstraintAxisVertical;
         text.spacing = 5.0;
@@ -425,7 +658,24 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
     }
 }
 - (void)applyIcon:(UIImage *)icon {
+    self.iconToken = nil;
     LCApplyIcon(self.iconView, icon);
+}
+- (void)applyIconURL:(NSURL *)iconURL {
+    NSString *token = iconURL.absoluteString;
+    self.iconToken = token;
+    LCApplyIcon(self.iconView, nil);
+    if (token.length == 0) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterIconLoader sharedLoader] loadIconURL:iconURL completion:^(UIImage *image) {
+        LCUpdaterAppCell *cell = weakSelf;
+        if (!cell || ![cell.iconToken isEqualToString:token]) {
+            return;
+        }
+        LCApplyIcon(cell.iconView, image);
+    }];
 }
 - (void)setActionTitle:(NSString *)title style:(LCPillStyle)style {
     LCStylePillButton(self.actionButton, title, style);
@@ -446,25 +696,30 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
     self.subtitleLabel.hidden = secondary.length == 0;
     self.sourceLabel.text = source.length ? source : nil;
     self.sourceLabel.hidden = source.length == 0;
-    if (actionTitle.length) {
+    BOOL hasAction = actionTitle.length > 0;
+    if (hasAction) {
         [self setActionTitle:actionTitle style:style];
         self.actionButton.alpha = 1.0;
         self.actionButton.enabled = YES;
     } else {
-        [self setActionTitle:@"安装" style:LCPillStyleNeutral];
         self.actionButton.alpha = 0.0;
         self.actionButton.enabled = NO;
     }
+    self.actionButton.hidden = !hasAction;
+    self.actionWidthConstraint.constant = hasAction ? kActionPillWidth : 0;
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.actionHandler = nil;
+    self.iconToken = nil;
     self.iconView.image = nil;
     self.iconView.tintColor = nil;
     self.actionButton.hidden = NO;
     self.actionButton.alpha = 1.0;
     self.actionButton.enabled = YES;
     self.actionButton.transform = CGAffineTransformIdentity;
+    self.actionWidthConstraint.constant = kActionPillWidth;
+    self.accessoryType = UITableViewCellAccessoryNone;
 }
 @end
 
@@ -553,13 +808,19 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
 
 #pragma mark - Source row cell
 
+typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
+    LCUpdaterSourceHealthHealthy = 0,
+    LCUpdaterSourceHealthCached,
+    LCUpdaterSourceHealthFailed
+};
+
 @interface LCUpdaterSourceCell : UITableViewCell
 @property (nonatomic, strong) UIView *statusDot;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UILabel *detailLabel;
 - (void)setGitHubBadge:(BOOL)github;
-- (void)setHealthy:(BOOL)healthy;
+- (void)setHealth:(LCUpdaterSourceHealth)health;
 - (void)setTypeBadge:(NSString *)text color:(UIColor *)color;
 @end
 
@@ -621,8 +882,14 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
     (void)color;
     [self setGitHubBadge:github];
 }
-- (void)setHealthy:(BOOL)healthy {
-    self.statusDot.backgroundColor = healthy ? [UIColor systemGreenColor] : [UIColor systemRedColor];
+- (void)setHealth:(LCUpdaterSourceHealth)health {
+    UIColor *color = [UIColor systemGreenColor];
+    if (health == LCUpdaterSourceHealthCached) {
+        color = [UIColor systemOrangeColor];
+    } else if (health == LCUpdaterSourceHealthFailed) {
+        color = [UIColor systemRedColor];
+    }
+    self.statusDot.backgroundColor = color;
 }
 @end
 
@@ -710,7 +977,10 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
 @interface LCUpdaterVersionsViewController : UITableViewController
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp * _Nullable)installed
-                     versions:(NSArray<LCSourceVersion *> *)versions;
+                     versions:(NSArray<LCSourceVersion *> *)versions
+                        match:(LCAppUpdateMatch * _Nullable)match
+           bundleIdentifier:(NSString * _Nullable)bundleIdentifier
+                      iconURL:(NSURL * _Nullable)iconURL;
 @end
 
 @interface LCUpdaterAddSourceViewController : UITableViewController
@@ -724,7 +994,13 @@ static void LCSizeTableHeader(UITableView *tableView, UIView *header) {
 @end
 
 
-static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalledApp *installed) {
+static UIView *LCMakeAppSummaryHeader(CGFloat width,
+                                      NSString *name,
+                                      LCInstalledApp *installed,
+                                      LCAppUpdateMatch *match,
+                                      NSString *bundleIdentifier,
+                                      NSURL *iconURL,
+                                      NSArray<LCSourceVersion *> *versions) {
     UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -733,6 +1009,14 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = LCMakeAppIconView();
     LCApplyIcon(icon, installed.icon);
+    if (!installed.icon && iconURL.absoluteString.length) {
+        __weak UIImageView *weakIcon = icon;
+        [[LCUpdaterIconLoader sharedLoader] loadIconURL:iconURL completion:^(UIImage *image) {
+            if (image) {
+                LCApplyIcon(weakIcon, image);
+            }
+        }];
+    }
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
     title.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -747,16 +1031,58 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
     bundle.numberOfLines = 2;
     bundle.adjustsFontForContentSizeCategory = YES;
     bundle.lineBreakMode = NSLineBreakByTruncatingMiddle;
-    bundle.text = installed.bundleIdentifier.length ? installed.bundleIdentifier : @"尚未安装";
+    if (installed) {
+        bundle.text = installed.secondaryLabel.length ? installed.secondaryLabel : @"应用信息不可用";
+    } else if (bundleIdentifier.length) {
+        bundle.text = [NSString stringWithFormat:@"%@ · 尚未安装", bundleIdentifier];
+    } else {
+        bundle.text = @"尚未安装";
+    }
     UILabel *version = [[UILabel alloc] init];
     version.translatesAutoresizingMaskIntoConstraints = NO;
     version.font = LCScaledMono(13, UIFontWeightMedium);
     version.textColor = [UIColor secondaryLabelColor];
     version.adjustsFontForContentSizeCategory = YES;
     version.text = installed.version.length ? [NSString stringWithFormat:@"已安装 %@", installed.version] : @"当前未安装此应用";
-    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, bundle, version]];
+    UILabel *status = [[UILabel alloc] init];
+    status.translatesAutoresizingMaskIntoConstraints = NO;
+    status.font = LCScaledFont(13, UIFontWeightSemibold);
+    status.adjustsFontForContentSizeCategory = YES;
+    status.numberOfLines = 2;
+    if (installed && match.hasUpdate && match.sourceApp.latestVersion.displayVersion.length) {
+        status.text = [NSString stringWithFormat:@"可更新到 %@", match.sourceApp.latestVersion.displayVersion];
+        status.textColor = [UIColor systemBlueColor];
+    } else if (installed && versions.count > 0) {
+        status.text = @"已是最新版本";
+        status.textColor = [UIColor systemGreenColor];
+    } else if (installed) {
+        status.text = @"未匹配软件源";
+        status.textColor = [UIColor systemOrangeColor];
+    } else {
+        status.text = @"可从下方列表选择版本安装";
+        status.textColor = [UIColor secondaryLabelColor];
+    }
+    NSMutableOrderedSet<NSString *> *sourceNames = [NSMutableOrderedSet orderedSet];
+    for (LCSourceVersion *item in versions) {
+        if (item.sourceName.length) {
+            [sourceNames addObject:item.sourceName];
+        }
+    }
+    if (sourceNames.count == 0 && match.sourceApp.sourceName.length) {
+        [sourceNames addObject:match.sourceApp.sourceName];
+    }
+    UILabel *sources = [[UILabel alloc] init];
+    sources.translatesAutoresizingMaskIntoConstraints = NO;
+    sources.font = LCScaledFont(12, UIFontWeightRegular);
+    sources.textColor = [UIColor secondaryLabelColor];
+    sources.adjustsFontForContentSizeCategory = YES;
+    sources.numberOfLines = 2;
+    sources.lineBreakMode = NSLineBreakByTruncatingTail;
+    sources.text = sourceNames.count ? [NSString stringWithFormat:@"来源：%@", [sourceNames.array componentsJoinedByString:@"、"]] : nil;
+    sources.hidden = sources.text.length == 0;
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, bundle, version, status, sources]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 5;
+    text.spacing = 4;
     text.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:icon];
     [card addSubview:text];
@@ -785,15 +1111,24 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
     NSString *_pageTitle;
     LCInstalledApp *_installed;
     NSArray<LCSourceVersion *> *_versions;
+    LCAppUpdateMatch *_match;
+    NSString *_bundleIdentifier;
+    NSURL *_iconURL;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
-                     versions:(NSArray<LCSourceVersion *> *)versions {
+                     versions:(NSArray<LCSourceVersion *> *)versions
+                        match:(LCAppUpdateMatch *)match
+           bundleIdentifier:(NSString *)bundleIdentifier
+                      iconURL:(NSURL *)iconURL {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _pageTitle = [title copy];
         _installed = installed;
         _versions = [versions copy] ?: @[];
+        _match = match;
+        _bundleIdentifier = [bundleIdentifier copy];
+        _iconURL = iconURL;
     }
     return self;
 }
@@ -816,7 +1151,14 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
     }
 }
 - (void)reloadAppHeader {
-    LCSizeTableHeader(self.tableView, LCMakeAppSummaryHeader(self.tableView.bounds.size.width, _pageTitle, _installed));
+    LCSizeTableHeader(self.tableView,
+                      LCMakeAppSummaryHeader(self.tableView.bounds.size.width,
+                                             _pageTitle,
+                                             _installed,
+                                             _match,
+                                             _bundleIdentifier,
+                                             _iconURL,
+                                             _versions));
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return _versions.count > 0 ? (NSInteger)_versions.count : 1;
@@ -827,7 +1169,11 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (_versions.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
-        [empty configureSymbol:@"clock" title:@"没有可安装的版本" detail:@"这个应用在当前软件源里还没有可下载的 IPA。" actionTitle:nil];
+        if (_installed) {
+            [empty configureSymbol:@"questionmark.circle" title:@"未匹配软件源" detail:@"没有找到这个包名对应的 JSON 源或已绑定 GitHub 仓库。" actionTitle:nil];
+        } else {
+            [empty configureSymbol:@"clock" title:@"没有可安装的版本" detail:@"这个应用在当前软件源里还没有可下载的 IPA。" actionTitle:nil];
+        }
         return empty;
     }
     LCUpdaterVersionCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ver" forIndexPath:indexPath];
@@ -896,7 +1242,14 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
     if (!_snapshot) {
         [self manualRefresh];
     }
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:@"LCUpdaterSnapshotDidRefresh" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *header = self.tableView.tableHeaderView;
+    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+        [self refreshWarningHeader];
+    }
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -912,9 +1265,21 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
     _snapshot = snapshot;
     [_refresh endRefreshing];
+    [self refreshWarningHeader];
     [self.tableView reloadData];
     NSUInteger count = snapshot.updateCount;
     self.tabBarItem.badgeValue = count > 0 ? [NSString stringWithFormat:@"%lu", (unsigned long)count] : nil;
+}
+- (void)refreshWarningHeader {
+    CGFloat width = self.tableView.bounds.size.width ?: self.view.bounds.size.width;
+    __weak typeof(self) weakSelf = self;
+    UIView *header = LCMakeSourceWarningHeader(width, LCUpdaterSourceWarningCount(_snapshot), ^{
+        [weakSelf openSourceManagement];
+    });
+    LCSizeTableHeader(self.tableView, header);
+}
+- (void)openSourceManagement {
+    self.tabBarController.selectedIndex = 3;
 }
 - (void)manualRefresh {
     [_refresh beginRefreshing];
@@ -925,50 +1290,52 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"LCUpdaterSnapshotDidRefresh" object:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
-- (NSArray<LCAppUpdateMatch *> *)matchesInSection:(NSInteger)section {
-    if (section == 0) {
-        return _snapshot.updates ?: @[];
-    }
-    return _snapshot.upToDate ?: @[];
-}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 1;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    NSUInteger count = [self matchesInSection:section].count;
+    NSUInteger count = _snapshot.updates.count;
     return count > 0 ? (NSInteger)count : 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) {
-        return [NSString stringWithFormat:@"可更新 · %lu", (unsigned long)(_snapshot.updates.count)];
-    }
-    return [NSString stringWithFormat:@"已安装 · %lu", (unsigned long)(_snapshot.upToDate.count)];
+    return [NSString stringWithFormat:@"可更新 · %lu", (unsigned long)(_snapshot.updates.count)];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSArray<LCAppUpdateMatch *> *items = [self matchesInSection:indexPath.section];
+    NSArray<LCAppUpdateMatch *> *items = _snapshot.updates ?: @[];
     if (items.count == 0) {
-        LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty"];
-        if (!empty) {
-            empty = [[LCUpdaterEmptyCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"empty"];
-        }
-        if (indexPath.section == 0) {
-            [empty configureSymbol:@"checkmark.circle" title:@"暂无可用更新" detail:@"下拉即可重新检查软件源。" actionTitle:@"刷新检查"];
-            __weak typeof(self) weakSelf = self;
+        LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        __weak typeof(self) weakSelf = self;
+        if (!_snapshot) {
+            [empty configureSymbol:@"arrow.clockwise" title:@"正在检查更新" detail:@"正在读取已安装应用和软件源…" actionTitle:nil];
+        } else if (_snapshot.jsonStatuses.count == 0 && _snapshot.gitHubStatuses.count == 0) {
+            [empty configureSymbol:@"tray.and.arrow.down" title:@"还没有软件源" detail:@"添加 JSON 源或 GitHub 仓库后即可检查更新。" actionTitle:@"添加软件源"];
+            empty.actionHandler = ^{
+                LCUpdaterPresentAddSource(weakSelf);
+            };
+        } else if (LCUpdaterSourceWarningCount(_snapshot) > 0) {
+            [empty configureSymbol:@"exclamationmark.triangle" title:@"软件源状态有异常" detail:@"部分源无法读取或已回退缓存，更新结果可能不是最新。" actionTitle:@"查看源管理"];
+            empty.actionHandler = ^{
+                [weakSelf openSourceManagement];
+            };
+        } else {
+            [empty configureSymbol:@"checkmark.circle" title:@"暂无可用更新" detail:@"没有应用需要更新，或还没有匹配到软件源。" actionTitle:@"刷新检查"];
             empty.actionHandler = ^{
                 [weakSelf manualRefresh];
             };
-        } else {
-            [empty configureSymbol:@"apps.iphone" title:@"没有已匹配的应用" detail:@"把 GitHub 仓库绑定到已安装应用后，即可在这里查看或重装。" actionTitle:nil];
         }
         return empty;
     }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     LCAppUpdateMatch *match = items[indexPath.row];
-    [cell applyIcon:match.installed.icon];
+    if (match.installed.icon) {
+        [cell applyIcon:match.installed.icon];
+    } else {
+        [cell applyIconURL:match.sourceApp.iconURL];
+    }
     [cell configureTitle:match.installed.displayName
              versionFrom:match.installed.version ?: @"?"
                versionTo:(match.sourceApp.latestVersion.displayVersion ?: @"?")
@@ -986,36 +1353,313 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
         }
         LCDismissAndInstall(controller, downloadURL);
     };
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSArray<LCAppUpdateMatch *> *items = [self matchesInSection:indexPath.section];
+    NSArray<LCAppUpdateMatch *> *items = _snapshot.updates ?: @[];
     if (indexPath.row >= (NSInteger)items.count) {
         return;
     }
     LCAppUpdateMatch *match = items[indexPath.row];
     LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:@"历史版本"
                                                                                         installed:match.installed
-                                                                                         versions:match.allVersions];
+                                                                                         versions:match.allVersions
+                                                                                            match:match
+                                                                                 bundleIdentifier:match.installed.bundleIdentifier
+                                                                                          iconURL:match.sourceApp.iconURL];
+    [self.navigationController pushViewController:page animated:YES];
+}
+@end
+
+#pragma mark - Installed tab
+
+static BOOL LCUpdaterStringContainsQuery(NSString *value, NSString *query) {
+    return query.length == 0 || [value.lowercaseString containsString:query];
+}
+
+static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query) {
+    return LCUpdaterStringContainsQuery(match.installed.displayName, query) ||
+           LCUpdaterStringContainsQuery(match.installed.bundleIdentifier, query) ||
+           LCUpdaterStringContainsQuery(match.sourceApp.sourceName, query);
+}
+
+@interface LCUpdaterInstalledViewController : UITableViewController <UISearchResultsUpdating>
+@end
+
+@implementation LCUpdaterInstalledViewController {
+    LCUpdaterSnapshot *_snapshot;
+    UIRefreshControl *_refresh;
+    UISearchController *_search;
+    NSArray<LCUpdaterInstalledGroup *> *_groups;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"已安装";
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", @"关闭", self, @selector(close));
+    self.navigationItem.rightBarButtonItem = LCSymbolBarItem(@"arrow.clockwise", @"刷新", self, @selector(manualRefresh));
+    _search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    _search.searchResultsUpdater = self;
+    _search.obscuresBackgroundDuringPresentation = NO;
+    _search.automaticallyShowsCancelButton = YES;
+    _search.searchBar.placeholder = @"搜索应用、包名或来源";
+    _search.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    self.navigationItem.searchController = _search;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+    _refresh = [[UIRefreshControl alloc] init];
+    [_refresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = _refresh;
+    [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
+    [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 88;
+    [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
+    if (!_snapshot) {
+        [self manualRefresh];
+    }
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *header = self.tableView.tableHeaderView;
+    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+        [self refreshWarningHeader];
+    }
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)close {
+    [self.tabBarController dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)snapshotArrived:(NSNotification *)note {
+    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
+        [self applySnapshot:note.object];
+    }
+}
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    _snapshot = snapshot;
+    [_refresh endRefreshing];
+    [self rebuildGroups];
+    [self refreshWarningHeader];
+    [self.tableView reloadData];
+}
+- (void)rebuildGroups {
+    NSString *query = [_search.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+    NSMutableArray<LCUpdaterInstalledGroup *> *groups = [NSMutableArray array];
+    NSMutableArray *updates = [NSMutableArray array];
+    NSMutableArray *latest = [NSMutableArray array];
+    NSMutableArray *unmatched = [NSMutableArray array];
+    for (LCAppUpdateMatch *match in _snapshot.updates) {
+        if (LCUpdaterMatchMatchesQuery(match, query)) {
+            [updates addObject:match];
+        }
+    }
+    for (LCAppUpdateMatch *match in _snapshot.upToDate) {
+        if (LCUpdaterMatchMatchesQuery(match, query)) {
+            [latest addObject:match];
+        }
+    }
+    for (LCInstalledApp *app in _snapshot.unmatchedApps) {
+        BOOL matches = LCUpdaterStringContainsQuery(app.displayName, query) ||
+                       LCUpdaterStringContainsQuery(app.bundleIdentifier, query) ||
+                       LCUpdaterStringContainsQuery(app.remark, query);
+        if (matches) {
+            [unmatched addObject:app];
+        }
+    }
+    if (updates.count) {
+        LCUpdaterInstalledGroup *group = [[LCUpdaterInstalledGroup alloc] init];
+        group.title = [NSString stringWithFormat:@"可更新 · %lu", (unsigned long)updates.count];
+        group.items = updates;
+        [groups addObject:group];
+    }
+    if (latest.count) {
+        LCUpdaterInstalledGroup *group = [[LCUpdaterInstalledGroup alloc] init];
+        group.title = [NSString stringWithFormat:@"已是最新 · %lu", (unsigned long)latest.count];
+        group.items = latest;
+        [groups addObject:group];
+    }
+    if (unmatched.count) {
+        LCUpdaterInstalledGroup *group = [[LCUpdaterInstalledGroup alloc] init];
+        group.title = [NSString stringWithFormat:@"未匹配软件源 · %lu", (unsigned long)unmatched.count];
+        group.items = unmatched;
+        [groups addObject:group];
+    }
+    _groups = groups;
+}
+- (void)refreshWarningHeader {
+    CGFloat width = self.tableView.bounds.size.width ?: self.view.bounds.size.width;
+    __weak typeof(self) weakSelf = self;
+    UIView *header = LCMakeSourceWarningHeader(width, LCUpdaterSourceWarningCount(_snapshot), ^{
+        weakSelf.tabBarController.selectedIndex = 3;
+    });
+    LCSizeTableHeader(self.tableView, header);
+}
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    [self rebuildGroups];
+    [self.tableView reloadData];
+}
+- (void)manualRefresh {
+    [_refresh beginRefreshing];
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
+        [controller applySnapshot:snapshot];
+    }];
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (!_snapshot || _snapshot.installedApps.count == 0 || _groups.count == 0) {
+        return 1;
+    }
+    return (NSInteger)_groups[section].items.count;
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (_snapshot.installedApps.count > 0 && _groups.count > 0) ? (NSInteger)_groups.count : 1;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (_groups.count == 0) {
+        return nil;
+    }
+    return _groups[section].title;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (!_snapshot || _snapshot.installedApps.count == 0 || _groups.count == 0) {
+        LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        if (!_snapshot) {
+            [empty configureSymbol:@"arrow.clockwise" title:@"正在读取应用" detail:@"正在扫描 LiveContainer 中已安装的应用…" actionTitle:nil];
+        } else if (_snapshot.installedApps.count == 0) {
+            [empty configureSymbol:@"apps.iphone" title:@"没有已安装的应用" detail:@"安装应用后会显示在这里。" actionTitle:nil];
+        } else {
+            [empty configureSymbol:@"magnifyingglass" title:@"没有匹配的应用" detail:@"清空搜索或换一个关键词。" actionTitle:nil];
+        }
+        return empty;
+    }
+    id item = _groups[indexPath.section].items[indexPath.row];
+    LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    if ([item isKindOfClass:[LCAppUpdateMatch class]]) {
+        LCAppUpdateMatch *match = (LCAppUpdateMatch *)item;
+        if (match.installed.icon) {
+            [cell applyIcon:match.installed.icon];
+        } else {
+            [cell applyIconURL:match.sourceApp.iconURL];
+        }
+        NSString *versionTo = match.hasUpdate ? match.sourceApp.latestVersion.displayVersion : match.installed.version;
+        [cell configureTitle:match.installed.displayName
+                 versionFrom:match.hasUpdate ? (match.installed.version ?: @"?") : nil
+                   versionTo:versionTo ?: @"?"
+               emphasizeNew:match.hasUpdate
+                  secondary:match.installed.secondaryLabel
+                     source:match.sourceApp.sourceName
+                actionTitle:nil
+                actionStyle:LCPillStyleNeutral];
+    } else {
+        LCInstalledApp *app = (LCInstalledApp *)item;
+        [cell applyIcon:app.icon];
+        [cell configureTitle:app.displayName
+                 versionFrom:nil
+                   versionTo:app.version ?: @"?"
+               emphasizeNew:NO
+                  secondary:app.secondaryLabel
+                     source:nil
+                actionTitle:nil
+                actionStyle:LCPillStyleNeutral];
+    }
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (_groups.count == 0 || indexPath.section >= (NSInteger)_groups.count ||
+        indexPath.row >= (NSInteger)_groups[indexPath.section].items.count) {
+        return;
+    }
+    id item = _groups[indexPath.section].items[indexPath.row];
+    LCInstalledApp *installed = nil;
+    LCAppUpdateMatch *match = nil;
+    NSArray<LCSourceVersion *> *versions = @[];
+    if ([item isKindOfClass:[LCAppUpdateMatch class]]) {
+        match = (LCAppUpdateMatch *)item;
+        installed = match.installed;
+        versions = match.allVersions;
+    } else {
+        installed = (LCInstalledApp *)item;
+    }
+    LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:installed.displayName
+                                                                                        installed:installed
+                                                                                         versions:versions
+                                                                                            match:match
+                                                                                 bundleIdentifier:installed.bundleIdentifier
+                                                                                          iconURL:match ? match.sourceApp.iconURL : nil];
     [self.navigationController pushViewController:page animated:YES];
 }
 @end
 
 #pragma mark - Browse tab
 
+static void LCUpdaterConfigureSourceAppCell(LCUpdaterAppCell *cell,
+                                            LCSourceApp *app,
+                                            LCUpdaterSnapshot *snapshot,
+                                            UIViewController *controller) {
+    LCAppUpdateMatch *match = LCUpdaterMatchForBundleIdentifier(snapshot, app.bundleIdentifier);
+    LCInstalledApp *installed = match.installed ?: LCUpdaterInstalledAppForBundleIdentifier(snapshot, app.bundleIdentifier);
+    if (installed.icon) {
+        [cell applyIcon:installed.icon];
+    } else {
+        [cell applyIconURL:app.iconURL];
+    }
+    NSString *secondary = app.bundleIdentifier.length ? app.bundleIdentifier : (app.isGitHub ? @"未绑定包名（仍可浏览并安装 Release）" : nil);
+    BOOL canInstall = app.latestVersion.downloadURL != nil;
+    NSString *actionTitle = nil;
+    LCPillStyle style = LCPillStylePrimary;
+    if (canInstall) {
+        if (match.hasUpdate) {
+            actionTitle = @"更新";
+        } else if (installed) {
+            actionTitle = @"重装";
+            style = LCPillStyleNeutral;
+        } else {
+            actionTitle = @"安装";
+        }
+    }
+    [cell configureTitle:app.name
+             versionFrom:nil
+               versionTo:app.latestVersion.displayVersion ?: @"无可用版本"
+           emphasizeNew:match.hasUpdate
+              secondary:secondary
+                 source:app.sourceName
+            actionTitle:actionTitle
+            actionStyle:style];
+    __weak UIViewController *weakController = controller;
+    NSURL *downloadURL = app.latestVersion.downloadURL;
+    cell.actionHandler = ^{
+        UIViewController *host = weakController;
+        if (host && downloadURL) {
+            LCDismissAndInstall(host, downloadURL);
+        }
+    };
+}
+
 @interface LCUpdaterBrowseViewController : UITableViewController <UISearchResultsUpdating>
 @end
 
 @implementation LCUpdaterBrowseViewController {
     LCUpdaterSnapshot *_snapshot;
-    NSArray<LCSourceApp *> *_filtered;
+    NSArray<LCUpdaterSourceAppsSection *> *_sections;
     UISearchController *_search;
     UIRefreshControl *_refresh;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"软件库";
+    self.title = @"软件源";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", @"关闭", self, @selector(close));
     self.navigationItem.rightBarButtonItem = LCSymbolBarItem(@"arrow.clockwise", @"刷新", self, @selector(manualRefresh));
@@ -1036,7 +1680,7 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 108;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:@"LCUpdaterSnapshotDidRefresh" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -1063,103 +1707,128 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"LCUpdaterSnapshotDidRefresh" object:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
 - (void)applyFilter {
     NSString *query = [_search.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
-    NSArray<LCSourceApp *> *all = _snapshot.library ?: @[];
-    if (query.length == 0) {
-        _filtered = all;
-    } else {
-        NSMutableArray *list = [NSMutableArray array];
-        for (LCSourceApp *app in all) {
-            if ([app.name.lowercaseString containsString:query] ||
-                [app.bundleIdentifier.lowercaseString containsString:query] ||
-                [app.sourceName.lowercaseString containsString:query] ||
-                [app.gitHubFullName.lowercaseString containsString:query]) {
-                [list addObject:app];
+    NSArray *sources = [(_snapshot.jsonStatuses ?: @[]) arrayByAddingObjectsFromArray:_snapshot.gitHubStatuses ?: @[]];
+    sources = [sources sortedArrayUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    NSMutableArray<LCUpdaterSourceAppsSection *> *sections = [NSMutableArray array];
+    for (LCSourceStatus *status in sources) {
+        NSArray *apps = [status.apps sortedArrayUsingComparator:^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
+            return [a.name localizedStandardCompare:b.name];
+        }];
+        if (query.length) {
+            NSMutableArray *filtered = [NSMutableArray array];
+            for (LCSourceApp *app in apps) {
+                if (LCUpdaterStringContainsQuery(app.name, query) ||
+                    LCUpdaterStringContainsQuery(app.bundleIdentifier, query) ||
+                    LCUpdaterStringContainsQuery(app.sourceName, query) ||
+                    LCUpdaterStringContainsQuery(app.gitHubFullName, query)) {
+                    [filtered addObject:app];
+                }
+            }
+            apps = filtered;
+            if (apps.count == 0) {
+                continue;
             }
         }
-        _filtered = list;
+        LCUpdaterSourceAppsSection *section = [[LCUpdaterSourceAppsSection alloc] init];
+        section.status = status;
+        section.apps = apps;
+        [sections addObject:section];
     }
+    _sections = sections;
     [self.tableView reloadData];
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
     [self applyFilter];
 }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return _sections.count > 0 ? (NSInteger)_sections.count : 1;
+}
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (_filtered.count == 0) {
+    if (_sections.count == 0) {
         return 1;
     }
-    return (NSInteger)_filtered.count;
+    NSUInteger count = _sections[section].apps.count;
+    return count > 0 ? (NSInteger)count : 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (_search.searchBar.text.length > 0) {
-        return [NSString stringWithFormat:@"搜索结果 · %lu", (unsigned long)_filtered.count];
+    if (_sections.count == 0) {
+        return nil;
     }
-    return [NSString stringWithFormat:@"软件库 · %lu", (unsigned long)_filtered.count];
+    LCSourceStatus *status = _sections[section].status;
+    NSString *type = status.isGitHub ? @"GitHub" : @"JSON";
+    NSString *state = @"";
+    if (status.errorMessage.length) {
+        state = status.usedCache ? @" · 缓存" : @" · 异常";
+    }
+    return [NSString stringWithFormat:@"%@ · %@ · %lu 个应用%@",
+            status.name, type, (unsigned long)_sections[section].apps.count, state];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (_sections.count == 0) {
+        return nil;
+    }
+    LCSourceStatus *status = _sections[section].status;
+    return status.errorMessage.length ? status.errorMessage : nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (_filtered.count == 0) {
+    if (_sections.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
         BOOL searching = _search.searchBar.text.length > 0;
         __weak typeof(self) weakSelf = self;
-        if (searching) {
+        if (!_snapshot) {
+            [empty configureSymbol:@"arrow.clockwise" title:@"正在加载软件源" detail:@"正在读取所有 JSON 源和 GitHub Releases…" actionTitle:nil];
+        } else if (searching) {
             [empty configureSymbol:@"magnifyingglass" title:@"没有匹配的应用" detail:@"试试其他关键词，或清空搜索。" actionTitle:nil];
-        } else {
-            [empty configureSymbol:@"square.grid.2x2" title:@"软件库还是空的" detail:@"先在「源管理」中添加 JSON 源或 GitHub 仓库。" actionTitle:@"添加软件源"];
+        } else if (_snapshot.jsonStatuses.count == 0 && _snapshot.gitHubStatuses.count == 0) {
+            [empty configureSymbol:@"tray.full" title:@"软件源还是空的" detail:@"添加 JSON 源或 GitHub 仓库后，应用会按来源显示在这里。" actionTitle:@"添加软件源"];
             empty.actionHandler = ^{
-                weakSelf.tabBarController.selectedIndex = 2;
-                [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterRequestAddSourceNotification object:nil];
+                LCUpdaterPresentAddSource(weakSelf);
             };
+        } else {
+            [empty configureSymbol:@"tray.full" title:@"没有可浏览的应用" detail:@"软件源没有返回应用，请检查源状态。" actionTitle:nil];
+        }
+        return empty;
+    }
+    LCUpdaterSourceAppsSection *section = _sections[indexPath.section];
+    if (section.apps.count == 0) {
+        LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        LCSourceStatus *status = section.status;
+        if (status.errorMessage.length) {
+            [empty configureSymbol:@"exclamationmark.triangle" title:@"此源加载失败" detail:status.errorMessage actionTitle:nil];
+        } else {
+            [empty configureSymbol:@"tray" title:@"此源没有应用" detail:@"源返回的内容中没有可安装的 IPA。" actionTitle:nil];
         }
         return empty;
     }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
-    LCSourceApp *app = _filtered[indexPath.row];
-    [cell applyIcon:nil];
-    NSString *secondary = app.bundleIdentifier.length ? app.bundleIdentifier : (app.isGitHub ? @"未绑定包名（仍可浏览并安装 Release）" : nil);
-    BOOL canInstall = app.latestVersion.downloadURL != nil;
-    [cell configureTitle:app.name
-             versionFrom:nil
-               versionTo:app.latestVersion.displayVersion ?: @"无可用版本"
-           emphasizeNew:NO
-              secondary:secondary
-                 source:app.sourceName
-            actionTitle:canInstall ? @"安装" : nil
-            actionStyle:LCPillStylePrimary];
-    __weak typeof(self) weakSelf = self;
-    NSURL *downloadURL = app.latestVersion.downloadURL;
-    cell.actionHandler = ^{
-        LCUpdaterBrowseViewController *controller = weakSelf;
-        if (!controller) {
-            return;
-        }
-        LCDismissAndInstall(controller, downloadURL);
-    };
+    LCSourceApp *app = section.apps[indexPath.row];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    LCUpdaterConfigureSourceAppCell(cell, app, _snapshot, self);
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.row >= (NSInteger)_filtered.count) {
+    if (_sections.count == 0 || indexPath.section >= (NSInteger)_sections.count ||
+        indexPath.row >= (NSInteger)_sections[indexPath.section].apps.count) {
         return;
     }
-    LCSourceApp *app = _filtered[indexPath.row];
-    LCInstalledApp *installed = nil;
-    if (app.bundleIdentifier.length) {
-        NSArray *all = [(_snapshot.updates ?: @[]) arrayByAddingObjectsFromArray:_snapshot.upToDate ?: @[]];
-        for (LCAppUpdateMatch *match in all) {
-            if ([match.installed.bundleIdentifier caseInsensitiveCompare:app.bundleIdentifier] == NSOrderedSame) {
-                installed = match.installed;
-                break;
-            }
-        }
-    }
+    LCSourceApp *app = _sections[indexPath.section].apps[indexPath.row];
+    LCAppUpdateMatch *match = LCUpdaterMatchForBundleIdentifier(_snapshot, app.bundleIdentifier);
+    LCInstalledApp *installed = match.installed ?: LCUpdaterInstalledAppForBundleIdentifier(_snapshot, app.bundleIdentifier);
     LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
                                                                                         installed:installed
-                                                                                         versions:app.versions];
+                                                                                         versions:app.versions
+                                                                                            match:match
+                                                                                 bundleIdentifier:app.bundleIdentifier
+                                                                                          iconURL:app.iconURL];
     [self.navigationController pushViewController:page animated:YES];
 }
 @end
@@ -1325,10 +1994,19 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width, NSString *name, LCInstalled
         return;
     }
     [self dismissViewControllerAnimated:YES completion:^{
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"LCUpdaterSourcesDidChange" object:nil];
+        LCUpdaterRefreshAfterSourceChange();
     }];
 }
 @end
+
+static void LCUpdaterPresentAddSource(UIViewController *host) {
+    if (!host) {
+        return;
+    }
+    LCUpdaterAddSourceViewController *page = [[LCUpdaterAddSourceViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
+    [host presentViewController:nav animated:YES completion:nil];
+}
 
 #pragma mark - Token
 
@@ -1534,7 +2212,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         return @"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。";
     }
     if (section == 2) {
-        return @"默认通过应用列表中的「软件源更新」图标进入本界面。点「运行」会打开源管理，而不会启动访客应用。也可长按底部标签栏打开。悬浮按钮默认关闭，可在此重新打开。";
+        return @"默认通过应用列表中的「软件源更新」图标打开本插件（默认进入「更新」页），而不会启动访客应用。也可长按底部标签栏打开。悬浮按钮默认关闭，可在此重新打开。";
     }
     return @"LCAppUpdater 以 MIT 许可发布，仅在 LiveContainer 宿主界面中运行。";
 }
@@ -1774,7 +2452,63 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
 
 #pragma mark - Sources tab
 
+static LCUpdaterSourceHealth LCUpdaterSourceHealthForStatus(LCSourceStatus *status) {
+    NSUInteger appCount = status.apps.count ?: status.appCount;
+    if (status.errorMessage.length && appCount == 0) {
+        return LCUpdaterSourceHealthFailed;
+    }
+    if (status.errorMessage.length || status.usedCache) {
+        return LCUpdaterSourceHealthCached;
+    }
+    return LCUpdaterSourceHealthHealthy;
+}
+
+static LCGitHubRepo *LCUpdaterRepoForStatus(LCSourceStatus *status) {
+    if (!status.isGitHub || status.gitHubFullName.length == 0) {
+        return nil;
+    }
+    for (LCGitHubRepo *repo in [[LCUpdaterService sharedService] gitHubRepos]) {
+        if ([repo.fullName caseInsensitiveCompare:status.gitHubFullName] == NSOrderedSame) {
+            return repo;
+        }
+    }
+    return nil;
+}
+
+static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
+                                           LCSourceStatus *status,
+                                           LCGitHubRepo *repo,
+                                           void (^completion)(void)) {
+    NSString *title = status.isGitHub ? @"删除 GitHub 仓库源？" : @"删除 JSON 软件源？";
+    NSString *message = status.isGitHub
+        ? @"只会从本插件删除这个仓库；删除后不再参与更新检查。"
+        : @"这个地址会同时从 LiveContainer 的源列表中移除。";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除" style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        if (status.isGitHub) {
+            LCGitHubRepo *target = repo ?: LCUpdaterRepoForStatus(status);
+            if (target) {
+                [[LCUpdaterService sharedService] removeGitHubRepo:target];
+            }
+        } else if (status.url) {
+            [[LCUpdaterService sharedService] removeJSONSourceURL:status.url];
+        }
+        if (completion) {
+            completion();
+        }
+    }]];
+    [host presentViewController:alert animated:YES completion:nil];
+}
+
+@interface LCUpdaterSourceDetailViewController : UITableViewController
+- (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo * _Nullable)repo;
+@end
+
 @interface LCUpdaterSourcesViewController : UITableViewController
+- (void)removeSourceFromDisplay:(LCSourceStatus *)status;
 @end
 
 @implementation LCUpdaterSourcesViewController {
@@ -1795,10 +2529,9 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     [_refresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:@"LCUpdaterSnapshotDidRefresh" object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:@"LCUpdaterSourcesDidChange" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(requestAddSource) name:LCUpdaterRequestAddSourceNotification object:nil];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 88;
     [self refreshSelfUpdateBanner];
@@ -1817,17 +2550,6 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     UIView *banner = LCUpdaterMakeSelfUpdateBanner(self, self.tableView.bounds.size.width ?: self.view.bounds.size.width);
     LCSizeTableHeader(self.tableView, banner);
 }
-- (void)requestAddSource {
-    if (!self.viewIfLoaded.window) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.viewIfLoaded.window) {
-                [self addSource];
-            }
-        });
-        return;
-    }
-    [self addSource];
-}
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
@@ -1839,17 +2561,54 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     [self.navigationController pushViewController:page animated:YES];
 }
 - (void)addSource {
-    LCUpdaterAddSourceViewController *page = [[LCUpdaterAddSourceViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
-    [self presentViewController:nav animated:YES completion:nil];
-}
-- (void)sourcesChanged {
-    [self manualRefresh];
+    LCUpdaterPresentAddSource(self);
 }
 - (void)snapshotArrived:(NSNotification *)note {
     if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
         [self applySnapshot:note.object];
     }
+}
+- (void)sourcesChanged {
+    [_refresh beginRefreshing];
+    [self.tableView reloadData];
+}
+- (void)removeSourceFromDisplay:(LCSourceStatus *)status {
+    if (!_snapshot || !status) {
+        return;
+    }
+    BOOL (^matches)(LCSourceStatus *) = ^BOOL(LCSourceStatus *item) {
+        if (item.isGitHub || status.isGitHub) {
+            return item.isGitHub == status.isGitHub &&
+                [item.gitHubFullName caseInsensitiveCompare:status.gitHubFullName] == NSOrderedSame;
+        }
+        return [item.url.absoluteString isEqualToString:status.url.absoluteString];
+    };
+    NSMutableArray<LCSourceStatus *> *json = [_snapshot.jsonStatuses mutableCopy] ?: [NSMutableArray array];
+    NSMutableArray<LCSourceStatus *> *github = [_snapshot.gitHubStatuses mutableCopy] ?: [NSMutableArray array];
+    NSMutableArray<LCSourceStatus *> *keepJSON = [NSMutableArray array];
+    NSMutableArray<LCSourceStatus *> *keepGitHub = [NSMutableArray array];
+    for (LCSourceStatus *item in json) {
+        if (!matches(item)) {
+            [keepJSON addObject:item];
+        }
+    }
+    for (LCSourceStatus *item in github) {
+        if (!matches(item)) {
+            [keepGitHub addObject:item];
+        }
+    }
+    LCUpdaterSnapshot *display = [[LCUpdaterSnapshot alloc] init];
+    display.installedApps = _snapshot.installedApps;
+    display.unmatchedApps = _snapshot.unmatchedApps;
+    display.updates = _snapshot.updates;
+    display.upToDate = _snapshot.upToDate;
+    display.library = _snapshot.library;
+    display.jsonStatuses = keepJSON;
+    display.gitHubStatuses = keepGitHub;
+    display.refreshedAt = _snapshot.refreshedAt;
+    display.updateCount = _snapshot.updateCount;
+    _snapshot = display;
+    [self.tableView reloadData];
 }
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
     _snapshot = snapshot;
@@ -1865,7 +2624,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"LCUpdaterSnapshotDidRefresh" object:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
@@ -1898,8 +2657,8 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         NSString *refresh = _snapshot.refreshedAt ? [NSString stringWithFormat:@"上次刷新：%@", LCFormatDate(_snapshot.refreshedAt)] : @"尚未刷新";
         return [NSString stringWithFormat:@"%@\nGitHub Token：%@", refresh, token.length ? @"已配置" : @"未配置（每小时限 60 次）"];
     }
-    if (section == 2) {
-        return @"点按仓库可查看 Releases，或将其绑定到已安装应用的包名，以便参与更新检查。";
+    if (section == 1 || section == 2) {
+        return @"绿点正常，橙点使用缓存，红点加载失败。点按来源进入详情，可查看应用、绑定仓库或删除来源。";
     }
     return nil;
 }
@@ -1913,7 +2672,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         NSUInteger json = _snapshot.jsonStatuses.count;
         NSUInteger gh = _snapshot.gitHubStatuses.count;
         cell.textLabel.text = [NSString stringWithFormat:@"%lu 个 JSON 源 · %lu 个 GitHub 仓库", (unsigned long)json, (unsigned long)gh];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"软件库 %lu 个应用 · %lu 个可更新",
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"软件源 %lu 个应用 · %lu 个可更新",
                                      (unsigned long)_snapshot.library.count, (unsigned long)_snapshot.updateCount];
         return cell;
     }
@@ -1936,7 +2695,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     cell.titleLabel.text = status.name;
     BOOL github = indexPath.section == 2;
     [cell setGitHubBadge:github];
-    [cell setHealthy:status.errorMessage.length == 0];
+    [cell setHealth:LCUpdaterSourceHealthForStatus(status)];
     NSMutableArray *lines = [NSMutableArray array];
     if (status.url.absoluteString.length) {
         [lines addObject:status.url.absoluteString];
@@ -1959,7 +2718,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         [lines addObject:status.errorMessage];
     }
     cell.detailLabel.text = [lines componentsJoinedByString:@"\n"];
-    cell.detailLabel.textColor = status.errorMessage.length ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+    cell.detailLabel.textColor = (status.errorMessage.length || status.usedCache) ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
     return cell;
 }
 
@@ -1974,122 +2733,265 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     if (editingStyle != UITableViewCellEditingStyleDelete) {
         return;
     }
-    if (indexPath.section == 1) {
-        LCSourceStatus *status = _snapshot.jsonStatuses[indexPath.row];
-        [[LCUpdaterService sharedService] removeJSONSourceURL:status.url];
-    } else if (indexPath.section == 2) {
-        LCSourceStatus *status = _snapshot.gitHubStatuses[indexPath.row];
-        LCGitHubRepo *repo = nil;
-        for (LCGitHubRepo *item in [[LCUpdaterService sharedService] gitHubRepos]) {
-            if ([item.fullName isEqualToString:status.gitHubFullName]) {
-                repo = item;
-                break;
-            }
-        }
-        if (repo) {
-            [[LCUpdaterService sharedService] removeGitHubRepo:repo];
-        }
+    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    if (indexPath.row >= (NSInteger)items.count) {
+        return;
     }
-    [self manualRefresh];
+    LCSourceStatus *status = items[indexPath.row];
+    LCGitHubRepo *repo = indexPath.section == 2 ? LCUpdaterRepoForStatus(status) : nil;
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterConfirmSourceDeletion(self, status, repo, ^{
+        [weakSelf removeSourceFromDisplay:status];
+        LCUpdaterRefreshAfterSourceChange();
+    });
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2) {
-        NSArray<LCSourceStatus *> *items = _snapshot.gitHubStatuses;
-        if (indexPath.row >= (NSInteger)items.count) {
-            return;
-        }
-        LCSourceStatus *status = items[indexPath.row];
-        LCSourceApp *app = nil;
-        for (LCSourceApp *item in _snapshot.library) {
-            if (item.isGitHub && [item.gitHubFullName isEqualToString:status.gitHubFullName]) {
-                app = item;
-                break;
-            }
-        }
-        LCGitHubRepo *repo = nil;
-        for (LCGitHubRepo *item in [[LCUpdaterService sharedService] gitHubRepos]) {
-            if ([item.fullName isEqualToString:status.gitHubFullName]) {
-                repo = item;
-                break;
-            }
-        }
-        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:status.name
-                                                                       message:status.gitHubFullName
-                                                                preferredStyle:UIAlertControllerStyleActionSheet];
-        if (app.versions.count) {
-            __weak typeof(self) weakSelf = self;
-            [sheet addAction:[UIAlertAction actionWithTitle:@"查看 Releases" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                LCUpdaterSourcesViewController *controller = weakSelf;
-                if (!controller) {
-                    return;
-                }
-                LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
-                                                                                                    installed:nil
-                                                                                                     versions:app.versions];
-                [controller.navigationController pushViewController:page animated:YES];
-            }]];
-        }
-        if (repo) {
-            __weak typeof(self) weakSelf = self;
-            [sheet addAction:[UIAlertAction actionWithTitle:@"绑定已安装应用" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                LCUpdaterSourcesViewController *controller = weakSelf;
-                if (!controller) {
-                    return;
-                }
-                NSArray *installed = [[LCUpdaterService sharedService] scanInstalledApps];
-                LCUpdaterBindViewController *page = [[LCUpdaterBindViewController alloc] initWithRepo:repo installed:installed];
-                [controller.navigationController pushViewController:page animated:YES];
-            }]];
-        }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-        UIPopoverPresentationController *popover = sheet.popoverPresentationController;
-        popover.sourceView = tableView;
-        popover.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
-        [self presentViewController:sheet animated:YES completion:nil];
+    if (indexPath.section == 0) {
         return;
     }
+    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    if (indexPath.row >= (NSInteger)items.count) {
+        return;
+    }
+    LCSourceStatus *status = items[indexPath.row];
+    LCGitHubRepo *repo = indexPath.section == 2 ? LCUpdaterRepoForStatus(status) : nil;
+    LCUpdaterSourceDetailViewController *page = [[LCUpdaterSourceDetailViewController alloc] initWithStatus:status repo:repo];
+    [self.navigationController pushViewController:page animated:YES];
+}
+@end
+
+#pragma mark - Source detail
+
+@implementation LCUpdaterSourceDetailViewController {
+    LCSourceStatus *_status;
+    LCGitHubRepo *_repo;
+    LCUpdaterSnapshot *_snapshot;
+    UIRefreshControl *_refresh;
+}
+- (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo *)repo {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _status = status;
+        _repo = repo;
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = _status.name.length ? _status.name : @"来源详情";
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 76;
+    [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
+    [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
+    _refresh = [[UIRefreshControl alloc] init];
+    [_refresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = _refresh;
+    [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    BOOL bindingChanged = _status.isGitHub && _repo &&
+        ![_repo.bundleIdentifier ?: @"" isEqualToString:_status.boundBundleIdentifier ?: @""];
+    [self refreshRepo];
+    [self.tableView reloadData];
+    if (bindingChanged) {
+        [self manualRefresh];
+    }
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)snapshotArrived:(NSNotification *)note {
+    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
+        [self applySnapshot:note.object];
+    }
+}
+- (BOOL)statusMatches:(LCSourceStatus *)status {
+    if (_status.isGitHub) {
+        return [status.gitHubFullName caseInsensitiveCompare:_status.gitHubFullName] == NSOrderedSame;
+    }
+    return [status.url.absoluteString isEqualToString:_status.url.absoluteString];
+}
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    _snapshot = snapshot;
+    [_refresh endRefreshing];
+    NSArray<LCSourceStatus *> *items = _status.isGitHub ? snapshot.gitHubStatuses : snapshot.jsonStatuses;
+    for (LCSourceStatus *status in items) {
+        if ([self statusMatches:status]) {
+            _status = status;
+            break;
+        }
+    }
+    self.title = _status.name.length ? _status.name : @"来源详情";
+    [self refreshRepo];
+    [self.tableView reloadData];
+}
+- (void)refreshRepo {
+    if (_status.isGitHub) {
+        for (LCGitHubRepo *repo in [[LCUpdaterService sharedService] gitHubRepos]) {
+            if ([repo.fullName caseInsensitiveCompare:_status.gitHubFullName] == NSOrderedSame) {
+                _repo = repo;
+                return;
+            }
+        }
+    } else {
+        _repo = nil;
+    }
+}
+- (NSArray<LCInstalledApp *> *)installedApps {
+    NSArray *apps = _snapshot.installedApps;
+    return apps ?: [[LCUpdaterService sharedService] scanInstalledApps];
+}
+- (void)manualRefresh {
+    [_refresh beginRefreshing];
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        LCUpdaterSourceDetailViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
+        [controller applySnapshot:snapshot];
+    }];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 3;
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) {
+        return 2;
+    }
+    if (section == 1) {
+        return _status.isGitHub ? 2 : 1;
+    }
+    return _status.apps.count > 0 ? (NSInteger)_status.apps.count : 1;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"来源信息";
+    }
+    if (section == 1) {
+        return @"管理";
+    }
+    return [NSString stringWithFormat:@"应用 · %lu", (unsigned long)_status.apps.count];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return _status.errorMessage.length ? _status.errorMessage : nil;
+    }
+    if (section == 1 && _status.isGitHub) {
+        return @"绑定后，这个仓库会按应用的包名参与更新检查。";
+    }
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"info"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"info"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        }
+        cell.textLabel.font = LCScaledFont(15, UIFontWeightMedium);
+        cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.numberOfLines = 2;
+        if (indexPath.row == 0) {
+            cell.textLabel.text = _status.isGitHub ? @"仓库" : @"地址";
+            cell.detailTextLabel.text = _status.isGitHub ? _status.gitHubFullName : _status.url.absoluteString;
+        } else {
+            cell.textLabel.text = @"状态";
+            NSString *state = @"正常";
+            if (_status.usedCache) {
+                state = @"已使用缓存";
+            } else if (_status.errorMessage.length) {
+                state = @"加载失败";
+            }
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %lu 个应用", state, (unsigned long)_status.apps.count];
+        }
+        return cell;
+    }
     if (indexPath.section == 1) {
-        NSArray<LCSourceStatus *> *items = _snapshot.jsonStatuses;
-        if (indexPath.row >= (NSInteger)items.count) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"manage"];
+            cell.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
+            cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
+        }
+        cell.textLabel.textColor = [UIColor labelColor];
+        cell.detailTextLabel.text = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        if (_status.isGitHub && indexPath.row == 0) {
+            cell.textLabel.text = @"绑定已安装应用";
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.detailTextLabel.text = _repo.bundleIdentifier.length ? _repo.bundleIdentifier : @"未绑定";
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cell.textLabel.text = _status.isGitHub ? @"删除仓库" : @"删除此源";
+            cell.textLabel.textColor = [UIColor systemRedColor];
+        }
+        return cell;
+    }
+    if (_status.apps.count == 0) {
+        LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        if (_status.errorMessage.length) {
+            [empty configureSymbol:@"exclamationmark.triangle" title:@"此源加载失败" detail:_status.errorMessage actionTitle:nil];
+        } else {
+            [empty configureSymbol:@"tray" title:@"此源没有应用" detail:@"来源中没有可安装的 IPA。" actionTitle:nil];
+        }
+        return empty;
+    }
+    LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    LCSourceApp *app = _status.apps[indexPath.row];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    LCUpdaterConfigureSourceAppCell(cell, app, _snapshot, self);
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1) {
+        if (_status.isGitHub && indexPath.row == 0) {
+            if (_repo) {
+                LCUpdaterBindViewController *page = [[LCUpdaterBindViewController alloc] initWithRepo:_repo installed:[self installedApps]];
+                [self.navigationController pushViewController:page animated:YES];
+            } else {
+                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"仓库源不存在"
+                                                                               message:@"这个 GitHub 仓库已不在源列表中，请返回后刷新。"
+                                                                        preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [self presentViewController:alert animated:YES completion:nil];
+            }
             return;
         }
-        LCSourceStatus *status = items[indexPath.row];
-        NSMutableArray<LCSourceApp *> *apps = [NSMutableArray array];
-        for (LCSourceApp *item in _snapshot.library) {
-            if (!item.isGitHub && [item.sourceURL.absoluteString isEqualToString:status.url.absoluteString]) {
-                [apps addObject:item];
+        __weak typeof(self) weakSelf = self;
+        LCSourceStatus *status = _status;
+        LCUpdaterConfirmSourceDeletion(self, status, _repo, ^{
+            for (UIViewController *controller in weakSelf.navigationController.viewControllers) {
+                if ([controller isKindOfClass:[LCUpdaterSourcesViewController class]]) {
+                    [(LCUpdaterSourcesViewController *)controller removeSourceFromDisplay:status];
+                    break;
+                }
             }
-        }
-        if (apps.count == 1) {
-            LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:apps[0].name
-                                                                                                installed:nil
-                                                                                                 versions:apps[0].versions];
-            [self.navigationController pushViewController:page animated:YES];
-            return;
-        }
-        if (apps.count > 1) {
-            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:status.name
-                                                                           message:@"选择要查看的应用"
-                                                                    preferredStyle:UIAlertControllerStyleActionSheet];
-            __weak typeof(self) weakSelf = self;
-            for (LCSourceApp *app in apps) {
-                [sheet addAction:[UIAlertAction actionWithTitle:app.name style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-                    LCUpdaterSourcesViewController *controller = weakSelf;
-                    if (!controller) {
-                        return;
-                    }
-                    LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
-                                                                                                        installed:nil
-                                                                                                         versions:app.versions];
-                    [controller.navigationController pushViewController:page animated:YES];
-                }]];
-            }
-            [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-            sheet.popoverPresentationController.sourceView = tableView;
-            sheet.popoverPresentationController.sourceRect = [tableView rectForRowAtIndexPath:indexPath];
-            [self presentViewController:sheet animated:YES completion:nil];
-        }
+            LCUpdaterRefreshAfterSourceChange();
+            [weakSelf.navigationController popViewControllerAnimated:YES];
+        });
+        return;
+    }
+    if (indexPath.section == 2 && _status.apps.count > 0) {
+        LCSourceApp *app = _status.apps[indexPath.row];
+        LCAppUpdateMatch *match = LCUpdaterMatchForBundleIdentifier(_snapshot, app.bundleIdentifier);
+        LCInstalledApp *installed = match.installed ?: LCUpdaterInstalledAppForBundleIdentifier(_snapshot, app.bundleIdentifier);
+        LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
+                                                                                            installed:installed
+                                                                                             versions:app.versions
+                                                                                                match:match
+                                                                                     bundleIdentifier:app.bundleIdentifier
+                                                                                              iconURL:app.iconURL];
+        [self.navigationController pushViewController:page animated:YES];
     }
 }
 @end
@@ -2383,7 +3285,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     if (![LCUpdaterService sharedService].latestSnapshot) {
         [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-            [[NSNotificationCenter defaultCenter] postNotificationName:@"LCUpdaterSnapshotDidRefresh" object:snapshot];
+            [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         }];
     }
     [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:NO completion:nil];
@@ -2393,21 +3295,26 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     UITabBarController *tabs = [[UITabBarController alloc] init];
     tabs.restorationIdentifier = @"LCUpdaterRoot";
     LCUpdaterUpdatesViewController *updates = [[LCUpdaterUpdatesViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    LCUpdaterInstalledViewController *installed = [[LCUpdaterInstalledViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     LCUpdaterBrowseViewController *browse = [[LCUpdaterBrowseViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     LCUpdaterSourcesViewController *sources = [[LCUpdaterSourcesViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     UIImage *img0 = [UIImage systemImageNamed:@"arrow.down.circle"];
     UIImage *img1 = [UIImage systemImageNamed:@"square.grid.2x2"];
     UIImage *img2 = [UIImage systemImageNamed:@"tray.full"];
+    UIImage *img3 = [UIImage systemImageNamed:@"slider.horizontal.3"];
     updates.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"更新" image:img0 tag:0];
-    browse.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"软件库" image:img1 tag:1];
-    sources.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"源管理" image:img2 tag:2];
+    installed.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"已安装" image:img1 tag:1];
+    browse.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"软件源" image:img2 tag:2];
+    sources.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"源管理" image:img3 tag:3];
     UINavigationController *n1 = [[UINavigationController alloc] initWithRootViewController:updates];
-    UINavigationController *n2 = [[UINavigationController alloc] initWithRootViewController:browse];
-    UINavigationController *n3 = [[UINavigationController alloc] initWithRootViewController:sources];
+    UINavigationController *n2 = [[UINavigationController alloc] initWithRootViewController:installed];
+    UINavigationController *n3 = [[UINavigationController alloc] initWithRootViewController:browse];
+    UINavigationController *n4 = [[UINavigationController alloc] initWithRootViewController:sources];
     n1.navigationBar.prefersLargeTitles = YES;
     n2.navigationBar.prefersLargeTitles = YES;
     n3.navigationBar.prefersLargeTitles = YES;
-    tabs.viewControllers = @[n1, n2, n3];
+    n4.navigationBar.prefersLargeTitles = YES;
+    tabs.viewControllers = @[n1, n2, n3, n4];
     if (_badgeCount > 0) {
         updates.tabBarItem.badgeValue = [NSString stringWithFormat:@"%lu", (unsigned long)_badgeCount];
     }

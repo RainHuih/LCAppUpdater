@@ -17,17 +17,6 @@ NSString * const LCUpdaterSelfUpdateRepoDefaultsKey = @"LCAppUpdaterSelfUpdateRe
 NSString * const LCUpdaterSelfUpdateDefaultRepo = @"RainHuih/LCAppUpdater";
 NSString * const LCUpdaterSelfUpdateDidChangeNotification = @"LCUpdaterSelfUpdateDidChange";
 
-static const uint32_t kMHMagic64 = 0xfeedfacf;
-static const uint32_t kMHCigam64 = 0xcffaedfe;
-static const uint32_t kMHMagic32 = 0xfeedface;
-static const uint32_t kMHCigam32 = 0xcefaedfe;
-static const uint32_t kFatMagic = 0xcafebabe;
-static const uint32_t kFatCigam = 0xbebafeca;
-static const uint32_t kFatMagic64 = 0xcafebabf;
-static const uint32_t kFatCigam64 = 0xbfbafeca;
-static const uint32_t kMHDylib = 6;
-static const uint32_t kCPUTypeARM64 = 0x0100000c;
-
 typedef id (*LCIdImp)(id, SEL);
 typedef id (*LCSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *));
 typedef BOOL (*LCLaunchClassicImp)(id, SEL, BOOL);
@@ -56,51 +45,6 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     completionHandler(next);
 }
 @end
-
-static uint32_t LCSwapU32(uint32_t value, BOOL swap) {
-    if (!swap) {
-        return value;
-    }
-    return ((value & 0xff000000) >> 24) |
-           ((value & 0x00ff0000) >> 8) |
-           ((value & 0x0000ff00) << 8) |
-           ((value & 0x000000ff) << 24);
-}
-
-BOOL LCUpdaterDataIsMachODylib(NSData *data) {
-    if (![data isKindOfClass:[NSData class]] || data.length < 256 || data.length > 32 * 1024 * 1024) {
-        return NO;
-    }
-    const unsigned char *bytes = data.bytes;
-    if (bytes[0] == '<' || bytes[0] == '{' || bytes[0] == '[') {
-        return NO;
-    }
-    uint32_t magic = 0;
-    memcpy(&magic, bytes, sizeof(magic));
-    if (magic == kFatMagic || magic == kFatCigam || magic == kFatMagic64 || magic == kFatCigam64) {
-        return YES;
-    }
-    BOOL is64 = (magic == kMHMagic64 || magic == kMHCigam64);
-    if (!is64) {
-        return NO;
-    }
-    BOOL swap = (magic == kMHCigam64);
-    if (data.length >= 16) {
-        uint32_t cputype = 0;
-        uint32_t filetype = 0;
-        memcpy(&cputype, bytes + 4, 4);
-        memcpy(&filetype, bytes + 12, 4);
-        cputype = LCSwapU32(cputype, swap);
-        filetype = LCSwapU32(filetype, swap);
-        if (filetype != kMHDylib) {
-            return NO;
-        }
-        if ((cputype & 0x00ffffff) != (kCPUTypeARM64 & 0x00ffffff) && cputype != kCPUTypeARM64) {
-            return NO;
-        }
-    }
-    return YES;
-}
 
 static NSError *LCUpdateError(NSString *message) {
     return [NSError errorWithDomain:@"LCAppUpdater.SelfUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: @"更新失败"}];

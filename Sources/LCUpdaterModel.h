@@ -100,6 +100,7 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @property (nonatomic, strong) NSURL *url;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, assign) NSUInteger appCount;
+@property (nonatomic, copy) NSArray<LCSourceApp *> *apps;
 @property (nonatomic, copy, nullable) NSString *errorMessage;
 @property (nonatomic, assign) BOOL usedCache;
 @property (nonatomic, strong, nullable) NSDate *lastRefresh;
@@ -121,6 +122,8 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @end
 
 @interface LCUpdaterSnapshot : NSObject
+@property (nonatomic, copy) NSArray<LCInstalledApp *> *installedApps;
+@property (nonatomic, copy) NSArray<LCInstalledApp *> *unmatchedApps;
 @property (nonatomic, copy) NSArray<LCAppUpdateMatch *> *updates;
 @property (nonatomic, copy) NSArray<LCAppUpdateMatch *> *upToDate;
 @property (nonatomic, copy) NSArray<LCSourceApp *> *library;
