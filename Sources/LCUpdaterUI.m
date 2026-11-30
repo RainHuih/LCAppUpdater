@@ -5,6 +5,7 @@
 #import "LCUpdaterEntry.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterService.h"
+#import "LCUpdaterSelfUpdate.h"
 #import <objc/runtime.h>
 
 static const CGFloat kPillHeight = 40.0;
@@ -1026,20 +1027,130 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
 
 #pragma mark - Token
 
+
+#pragma mark - Plugin self-update helpers
+
+static void LCUpdaterShowRestartPrompt(UIViewController *host, NSString *message) {
+    UIViewController *presenter = LCUpdaterHostTopViewController() ?: host;
+    if (!presenter) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"需要重启"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"立即重启" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSError *error = nil;
+        if (![[LCUpdaterSelfUpdate sharedUpdater] restartLiveContainer:&error]) {
+            UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;
+            UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"未能自动重启"
+                                                                         message:error.localizedDescription ?: @"请从多任务中划掉 LiveContainer 后再打开。"
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+            [fail addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [top presentViewController:fail animated:YES completion:nil];
+        }
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+static void LCUpdaterStartPluginInstall(UIViewController *host) {
+    UIViewController *presenter = LCUpdaterHostTopViewController() ?: host;
+    if (!presenter) {
+        return;
+    }
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:@"正在更新插件"
+                                                                  message:@"正在下载、校验并重新签名 LCAppUpdater.dylib…"
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [presenter presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterSelfUpdate sharedUpdater] installLatestWithProgress:nil completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+            [wait dismissViewControllerAnimated:YES completion:^{
+                UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;
+                if (success && needsRestart) {
+                    LCUpdaterShowRestartPrompt(top, message);
+                    return;
+                }
+                UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? @"更新完成" : @"更新失败"
+                                                                                message:message
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                [result addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+                [top presentViewController:result animated:YES completion:nil];
+            }];
+        }];
+    }];
+}
+
+static void LCUpdaterPresentPluginUpdate(UIViewController *host) {
+    UIViewController *presenter = LCUpdaterHostTopViewController() ?: host;
+    LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+    if (!presenter || !info.isNewer) {
+        return;
+    }
+    NSString *notes = info.notes.length ? info.notes : @"该版本没有提供更新说明。";
+    if (notes.length > 1500) {
+        notes = [[notes substringToIndex:1500] stringByAppendingString:@"…"];
+    }
+    NSString *body = [NSString stringWithFormat:@"当前版本 %@，新版本 %@。\n\n%@", LCUpdaterVersion, info.version, notes];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"发现插件更新"
+                                                                   message:body
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"立即更新" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        LCUpdaterStartPluginInstall(presenter);
+    }]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
+    LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+    if (!info.isNewer) {
+        return nil;
+    }
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 68)];
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = YES;
+    button.frame = CGRectMake(20, 8, MAX(width - 40, 1), 52);
+    button.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    button.layer.cornerRadius = 12;
+    button.layer.cornerCurve = kCACornerCurveContinuous;
+    button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.titleLabel.numberOfLines = 2;
+    button.titleLabel.textAlignment = NSTextAlignmentCenter;
+    [button setTitle:[NSString stringWithFormat:@"发现插件新版本 %@  ·  查看", info.version] forState:UIControlStateNormal];
+    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
+        LCUpdaterPresentPluginUpdate(host);
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [header addSubview:button];
+    return header;
+}
+
 @implementation LCUpdaterTokenViewController {
     UITextField *_field;
+    UITextField *_repoField;
     UISwitch *_floatingSwitch;
+    NSString *_statusMessage;
+    BOOL _checkingUpdate;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"设置";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"保存" style:UIBarButtonItemStyleDone target:self action:@selector(save)];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"t"];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)selfUpdateChanged {
+    [self.tableView reloadData];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    return 4;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 1) {
+        return [LCUpdaterSelfUpdate sharedUpdater].latestInfo.isNewer ? 4 : 3;
+    }
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -1047,21 +1158,114 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
         return @"Personal Access Token";
     }
     if (section == 1) {
+        return @"插件更新";
+    }
+    if (section == 2) {
         return @"入口";
     }
     return nil;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"未配置 Token 时，GitHub API 限制为每小时 60 次请求。建议创建一个仅具备 public_repo 或 Contents: Read 权限的 Token。Token 保存在 LiveContainer 的 UserDefaults 中，请勿使用高权限令牌。";
+        return @"未配置 Token 时，GitHub API 限制为每小时 60 次请求。本仓库若为私有，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。";
     }
     if (section == 1) {
+        LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+        if (_statusMessage.length) {
+            return _statusMessage;
+        }
+        if (info.isNewer && info.notes.length) {
+            NSString *notes = info.notes;
+            if (notes.length > 400) {
+                notes = [[notes substringToIndex:400] stringByAppendingString:@"…"];
+            }
+            return notes;
+        }
+        return @"默认从 RainHuih/LCAppUpdater 的 GitHub Releases 检查 LCAppUpdater.dylib。若你 fork 或迁移了仓库，可在此修改。更新会原子替换 Tweaks 目录中的插件并用 LiveContainer 证书重新签名，随后需重启才能生效。";
+    }
+    if (section == 2) {
         return @"默认通过应用列表中的「软件源更新」图标进入本界面。点「运行」会打开源管理，而不会启动访客应用。也可长按底部标签栏打开。悬浮按钮默认关闭，可在此重新打开。";
     }
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 1) {
+        if (indexPath.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ver"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ver"];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+            cell.textLabel.text = @"当前版本";
+            cell.detailTextLabel.text = LCUpdaterVersion;
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"repo"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"repo"];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+            if (!_repoField) {
+                _repoField = [[UITextField alloc] initWithFrame:CGRectZero];
+                _repoField.translatesAutoresizingMaskIntoConstraints = NO;
+                _repoField.placeholder = LCUpdaterSelfUpdateDefaultRepo;
+                _repoField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                _repoField.autocorrectionType = UITextAutocorrectionTypeNo;
+                _repoField.keyboardType = UIKeyboardTypeURL;
+                _repoField.clearButtonMode = UITextFieldViewModeWhileEditing;
+                _repoField.text = [LCUpdaterSelfUpdate sharedUpdater].repositoryFullName;
+                [cell.contentView addSubview:_repoField];
+                [NSLayoutConstraint activateConstraints:@[
+                    [_repoField.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+                    [_repoField.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+                    [_repoField.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+                    [_repoField.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
+                    [_repoField.heightAnchor constraintGreaterThanOrEqualToConstant:28]
+                ]];
+            } else if (_repoField.superview != cell.contentView) {
+                [_repoField removeFromSuperview];
+                [cell.contentView addSubview:_repoField];
+                [NSLayoutConstraint activateConstraints:@[
+                    [_repoField.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+                    [_repoField.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+                    [_repoField.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:12],
+                    [_repoField.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-12],
+                    [_repoField.heightAnchor constraintGreaterThanOrEqualToConstant:28]
+                ]];
+            }
+            return cell;
+        }
+        if (indexPath.row == 2) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"chk"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"chk"];
+            }
+            cell.textLabel.text = _checkingUpdate ? @"正在检查…" : @"检查插件更新";
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+            if (info && !info.isNewer) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"已是最新版本 %@", info.version];
+            } else if (info.isNewer) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"发现新版本 %@", info.version];
+            } else {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"仓库 %@", [LCUpdaterSelfUpdate sharedUpdater].repositoryFullName];
+            }
+            cell.detailTextLabel.numberOfLines = 2;
+            cell.selectionStyle = _checkingUpdate ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+            return cell;
+        }
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"inst"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"inst"];
+        }
+        LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+        cell.textLabel.text = @"立即更新";
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"下载并替换为 %@", info.version ?: @"新版本"];
+        return cell;
+    }
+    if (indexPath.section == 2) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"float"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"float"];
@@ -1079,7 +1283,7 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
         _floatingSwitch.on = LCUpdaterFloatingButtonEnabled();
         return cell;
     }
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"clear"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"clear"];
@@ -1113,17 +1317,64 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2) {
+    if (indexPath.section == 1 && indexPath.row == 2 && !_checkingUpdate) {
+        [self checkPluginUpdate];
+        return;
+    }
+    if (indexPath.section == 1 && indexPath.row == 3) {
+        [self persistRepo];
+        LCUpdaterPresentPluginUpdate(self);
+        return;
+    }
+    if (indexPath.section == 3) {
         [[LCUpdaterService sharedService] setGitHubToken:nil];
         _field.text = nil;
         [self.navigationController popViewControllerAnimated:YES];
     }
+}
+- (void)persistRepo {
+    NSString *repo = _repoField.text.length ? _repoField.text : LCUpdaterSelfUpdateDefaultRepo;
+    [LCUpdaterSelfUpdate sharedUpdater].repositoryFullName = repo;
+    _repoField.text = [LCUpdaterSelfUpdate sharedUpdater].repositoryFullName;
+}
+- (void)checkPluginUpdate {
+    [self persistRepo];
+    _checkingUpdate = YES;
+    _statusMessage = @"正在检查更新…";
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:YES completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_checkingUpdate = NO;
+        if (error) {
+            controller->_statusMessage = error.localizedDescription;
+            [controller.tableView reloadData];
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"检查更新失败"
+                                                                           message:error.localizedDescription
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            [controller presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+        if (info.isNewer) {
+            controller->_statusMessage = [NSString stringWithFormat:@"发现新版本 %@。", info.version];
+            [controller.tableView reloadData];
+            LCUpdaterPresentPluginUpdate(controller);
+            return;
+        }
+        controller->_statusMessage = [NSString stringWithFormat:@"已是最新版本 %@。", LCUpdaterVersion];
+        [controller.tableView reloadData];
+    }];
 }
 - (void)toggleFloating:(UISwitch *)sender {
     LCUpdaterSetFloatingButtonEnabled(sender.isOn);
 }
 - (void)save {
     [[LCUpdaterService sharedService] setGitHubToken:_field.text];
+    [self persistRepo];
     [self.navigationController popViewControllerAnimated:YES];
 }
 @end
@@ -1153,6 +1404,26 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:@"LCUpdaterSnapshotDidRefresh" object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:@"LCUpdaterSourcesDidChange" object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
+    [self refreshSelfUpdateBanner];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *header = self.tableView.tableHeaderView;
+    if (header) {
+        CGFloat width = self.tableView.bounds.size.width;
+        if (fabs(header.frame.size.width - width) > 0.5) {
+            header.frame = CGRectMake(0, 0, width, header.frame.size.height);
+            self.tableView.tableHeaderView = header;
+        }
+    }
+}
+- (void)selfUpdateChanged {
+    [self refreshSelfUpdateBanner];
+}
+- (void)refreshSelfUpdateBanner {
+    UIView *banner = LCUpdaterMakeSelfUpdateBanner(self, self.tableView.bounds.size.width ?: self.view.bounds.size.width);
+    self.tableView.tableHeaderView = banner;
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -1712,6 +1983,7 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
             [[NSNotificationCenter defaultCenter] postNotificationName:@"LCUpdaterSnapshotDidRefresh" object:snapshot];
         }];
     }
+    [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:NO completion:nil];
 }
 
 - (UITabBarController *)makeTabBar {

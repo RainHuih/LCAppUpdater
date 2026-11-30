@@ -63,7 +63,14 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           BINARY="dist/LCAppUpdater.dylib"
           test -s "$BINARY"
-          NOTES="Verified iOS arm64 LCAppUpdater.dylib from ${GITHUB_SHA}."
+          NOTES="$(cat <<EOF
+LCAppUpdater ${TAG}（arm64 dylib）。
+
+提交：${GITHUB_SHA}
+
+把 LCAppUpdater.dylib 导入 LiveContainer 的全局 Tweaks 并签名后，在设置中打开「向LiveContainer加载模块」，彻底重启即可使用。已安装旧版本的用户可在「源管理 → 设置」中检查插件更新。
+EOF
+)"
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" "$BINARY" --repo "$GITHUB_REPOSITORY" --clobber
           else

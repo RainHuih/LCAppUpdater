@@ -4,6 +4,7 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterUI.h"
+#import "LCUpdaterSelfUpdate.h"
 #import "LCUpdaterEntry.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -156,6 +157,12 @@ NSString *LCUpdaterHomePath(void) {
     LCUpdaterAttachFallbackGestures();
     [[LCUpdaterUI sharedUI] installOverlay];
     [self refreshInBackground];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!LCUpdaterIsHostUI()) {
+            return;
+        }
+        [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:NO completion:nil];
+    });
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     NSArray<NSNotificationName> *names = @[
         UIApplicationDidBecomeActiveNotification,

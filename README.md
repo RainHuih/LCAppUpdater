@@ -2,7 +2,7 @@
 
 LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件库、管理 JSON 源和 GitHub 仓库源，并一键交给 LiveContainer 原生安装流程（含「替换 / 安装为新 App」对话框，替换时会保留数据）。
 
-版本：1.1.2　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.2.0　许可：MIT　最低系统：iOS 15+　架构：arm64
 
 ## 功能
 
@@ -17,6 +17,7 @@ LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` �
 - **应用列表入口**：在 LiveContainer 的「应用」列表（以及使用同一应用列表的网格布局插件，如 LCGridLayout）中显示一个名为「软件源更新」的原生 App 图标。点「运行」会打开本插件的源管理界面，而**不会**启动访客应用。有可用更新时，图标下方备注会显示「有 N 个更新」。
 - 悬浮「更新」按钮默认关闭。如需使用，可在本插件「源管理 → 设置」中打开；可拖动并吸附左右边缘，红点显示可更新数量。也可长按 LiveContainer 底部标签栏打开本界面。
 - 安装时会先关闭本插件界面，再通过 `livecontainer://install?url=…`（失败时回退 `InstallAppNotification`）交给 LiveContainer 处理，**不会自行覆盖安装包**。
+- **插件自更新**：在「源管理 → 设置」可检查并安装 LCAppUpdater 自身的新版本。默认从 `RainHuih/LCAppUpdater` 的 GitHub Releases 下载 `LCAppUpdater.dylib`（仓库名可改）。若仓库是私有的，未填写 Token 时检查会得到 404，需要在设置中填写具备 Contents: Read 权限的 GitHub Token（沿用已有的 `LCAppUpdaterGitHubToken`）。下载后会先校验 Mach-O，再原子替换 `Documents/Tweaks/LCAppUpdater.dylib`，并用 LiveContainer 的 ZSign 重新签名，然后提示重启。打开本界面时会在后台自动检查；若有新版本，会在「源管理」顶部显示横幅。
 
 ## 如何编译 `.dylib`
 
@@ -27,7 +28,7 @@ LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` �
 1. 把本项目推到一个 GitHub 仓库。
 2. 打开仓库的 **Actions** 标签，等待 **Build LCAppUpdater dylib** 工作流完成。
 3. 在这次运行的 **Artifacts** 中下载 `LCAppUpdater-dylib`，解压得到 `LCAppUpdater.dylib`。
-4. 若推送了 `v*` 标签（例如 `v1.0.0`），工作流还会把 dylib 挂到对应的 GitHub Release 上。
+4. 若推送了 `v*` 标签（例如 `v1.2.0`），工作流还会把 `LCAppUpdater.dylib` 挂到对应的 GitHub Release 上，供插件自更新使用。
 
 也可以在 Actions 页手动运行 **workflow_dispatch**。
 
@@ -61,7 +62,8 @@ cd LCAppUpdater
 - **添加源**：在「源管理」点右上角 `+`。粘贴 JSON 地址或 GitHub 链接，插件会提示将添加为哪一类。
 - **JSON 源**会同步进 LiveContainer 自带的「源」列表；在本插件里删除，也会从 LC 的列表中移除。
 - **GitHub 源**只由本插件管理。建议把仓库绑定到对应已安装应用，更新检测会更准确。
-- **设置**（源管理右上角齿轮）：可填写 GitHub Token，以及可选打开悬浮按钮。Token 建议使用权限尽量小的 fine-grained token，保存在 LiveContainer 的 `UserDefaults`（键名 `LCAppUpdaterGitHubToken`），不是钥匙串。
+- **设置**（源管理右上角齿轮）：可填写 GitHub Token、插件更新仓库，以及可选打开悬浮按钮。Token 建议使用权限尽量小的 fine-grained token（对私有仓库至少需要 Contents: Read），保存在 LiveContainer 的 `UserDefaults`（键名 `LCAppUpdaterGitHubToken`），不是钥匙串。
+- **检查插件更新**：打开「源管理 → 设置」的「插件更新」分组，可见当前版本。点「检查插件更新」。若仓库是私有的且未填写 Token，界面会提示去填写 Token，或将仓库设为公开并发布 Release。发现新版本后可阅读说明并点「立即更新」。插件会把新的 `.dylib` 下载到临时文件、确认是 Mach-O 后再替换，并用 LC 证书签名。完成后需重启 LiveContainer 才会加载新插件。
 - 点「更新 / 安装 / 重装」后，会关闭本界面并唤起 LiveContainer 原生安装流程。若该包名已安装，LC 会询问「替换」或「安装为新 App」。选择替换会保留原有数据容器。
 
 ## 故障恢复
