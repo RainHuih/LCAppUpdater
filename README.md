@@ -1,8 +1,18 @@
 # LCAppUpdater
 
-LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并一键交给 LiveContainer 原生安装流程（含「替换 / 安装为新 App」对话框，替换时会保留数据）。
+> 个人研究、自用的 Vibe Coding 作品，不是正式发行版，也不承诺兼容性、稳定性或长期维护。
+
+这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
 版本：1.2.2　许可：MIT　最低系统：iOS 15+　架构：arm64
+
+## 项目说明
+
+- 本项目仅用于个人研究、学习和自用测试，不是面向普通用户的产品。
+- 本项目是一个 Vibe Coding 作品，主要通过 AI 协作完成代码编写、审查和迭代，功能以个人实际使用为准。
+- 仓库公开主要用于备份、记录和方便自己换设备后继续折腾，不代表推荐他人安装或使用。
+- 不保证适配所有 LiveContainer 版本、iOS 版本或第三方插件组合，也不提供技术支持。
+- 使用前请自行备份数据并评估风险；因使用本项目造成的任何问题由使用者自行承担。
 
 ## 功能
 
@@ -91,4 +101,4 @@ JSON 源缓存位于 `Library/Caches/AltStoreSourceCache/`（与 LiveContainer �
 - 多个页面共用同一套刷新状态：刷新进行中再次触发只会合并等待，不会重复请求所有软件源。
 - 「软件源更新」是写在 `Documents/Applications/LCAppUpdater.app` 下的虚拟应用条目（`com.lcappupdater.entry`）。LiveContainer 扫描 `*.app` 时不会校验可执行文件，因此它会作为普通应用图标出现。插件在构造函数里（早于 LC 扫描应用列表）用 Foundation / CoreGraphics 创建该条目（不会在 UIApplication 启动前调用 UIKit），并通过 Objective-C 方法拦截 `LCSharedUtils launchToGuestApp…`、`LCUtils launchMultitaskGuestApp…` 以及签名流程；若即将启动的是本入口，会先清除 `selected` 再打开本界面，而不是重启进访客应用。不会 hook `NSUserDefaults`。
 - 本插件扫描已安装应用时会忽略这个虚拟条目，避免它出现在更新列表里。
-- 本项目为原创代码，MIT 许可，未复制其他 AGPL 项目的源码。
+- 本项目为个人研究、自用的 Vibe Coding 代码，MIT 许可，未复制其他 AGPL 项目的源码。
