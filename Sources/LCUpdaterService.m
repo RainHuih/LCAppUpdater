@@ -3,7 +3,6 @@
 
 #import "LCUpdaterService.h"
 #import "LCUpdaterCore.h"
-#import "LCUpdaterEntry.h"
 #import "LCUpdaterLocalization.h"
 #import <UIKit/UIKit.h>
 
@@ -157,9 +156,6 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
                 bundle = LCSafeString(info[@"CFBundleIdentifier"]);
             }
             if (bundle.length == 0) {
-                continue;
-            }
-            if (LCUpdaterIsEntryApp(bundle, entry)) {
                 continue;
             }
             NSString *version = LCSafeString(info[@"CFBundleShortVersionString"]);

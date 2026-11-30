@@ -206,7 +206,6 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"立即更新": @"Update Now",
             @"立即重启": @"Restart Now",
             @"管理": @"Manage",
-            @"管理软件源与更新": @"Manage sources and updates",
             @"绑定后，这个仓库会按应用的包名参与更新检查。": @"After binding, this repository participates in update checks using the app's bundle ID.",
             @"绑定后，这个仓库的 Releases 会按该包名参与更新检查。": @"After binding, this repository's Releases participate in update checks using that bundle ID.",
             @"绑定已安装应用": @"Bind Installed App",
@@ -226,7 +225,6 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"请输入源地址。": @"Enter a source URL.",
             @"软件源 %lu 个应用 · %lu 个可更新": @"%lu source apps · %lu update(s)",
             @"软件源": @"Sources",
-            @"软件源更新": @"Source Updates",
             @"软件源没有返回应用，请检查源状态。": @"The sources did not return any apps. Check their status.",
             @"软件源状态有异常": @"Source Status Warning",
             @"软件源还是空的": @"No Sources Yet",
@@ -246,8 +244,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"隐藏更新按钮": @"Hide Update Button",
             @"需要重启": @"Restart Required",
             @"默认从 RainHuih/LCAppUpdater 的 GitHub Releases 检查 LCAppUpdater.dylib。若你 fork 或迁移了仓库，可在此修改。更新会原子替换 Tweaks 目录中的插件并用 LiveContainer 证书重新签名，随后需重启才能生效。": @"By default, LCAppUpdater.dylib is checked against GitHub Releases in RainHuih/LCAppUpdater. Change the repository here if you use a fork or mirror. Updates atomically replace the tweak in Tweaks, re-sign it with LiveContainer's certificate, and require a restart.",
-            @"默认关闭，入口是应用列表里的图标": @"Off by default; use the Apps-list icon to open the plugin",
-            @"默认通过应用列表中的「软件源更新」图标打开本插件（默认进入「更新」页），而不会启动访客应用。也可长按底部标签栏打开。悬浮按钮默认关闭，可在此重新打开。": @"Open the plugin from the “Source Updates” icon in the Apps list (it opens on Updates) without launching a guest app. You can also long-press LiveContainer's tab bar. The floating button is off by default and can be re-enabled here.",
+            @"默认开启，仅在 LiveContainer 的「应用」页显示": @"On by default; shown only on LiveContainer's Apps page",
+            @"在 LiveContainer 的「应用」页显示悬浮图标按钮，点按打开本插件；离开该页后会自动隐藏。悬浮按钮默认开启；关闭后仍可长按底部标签栏打开。": @"Shows a floating icon button on LiveContainer's Apps page. Tap it to open the plugin; it hides when you leave the page. The button is on by default. If disabled, you can still long-press LiveContainer's tab bar to open the plugin.",
             @"管理 JSON 源、GitHub 仓库和源状态": @"Manage JSON sources, GitHub repositories, and source status",
             @"应用、包名、来源": @"apps, bundle IDs, or sources"
         };

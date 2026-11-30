@@ -8,6 +8,7 @@
 #import "LCUpdaterService.h"
 #import "LCUpdaterSelfUpdate.h"
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 
 static const CGFloat kFloatingButtonMargin = 10.0;
@@ -53,6 +54,72 @@ static NSString * const kPillYKey = @"LCAppUpdater.pillY";
     self.alpha = highlighted ? 0.78 : 1.0;
 }
 @end
+
+static NSString *LCUpdaterAppListTitle(void) {
+    Class defaults = [NSUserDefaults class];
+    SEL selector = NSSelectorFromString(@"lcMainBundle");
+    if (![defaults respondsToSelector:selector]) {
+        return @"My Apps";
+    }
+    NSBundle *bundle = ((id (*)(id, SEL))objc_msgSend)(defaults, selector);
+    if (![bundle isKindOfClass:[NSBundle class]]) {
+        return @"My Apps";
+    }
+    NSString *title = [bundle localizedStringForKey:@"lc.appList.myApps" value:@"My Apps" table:nil];
+    return title.length ? title : @"My Apps";
+}
+
+static UIViewController *LCUpdaterFindAppListController(UIViewController *controller) {
+    if (!controller || !controller.isViewLoaded || !controller.view.window || controller.view.hidden) {
+        return nil;
+    }
+    if ([controller isKindOfClass:[UITabBarController class]]) {
+        return LCUpdaterFindAppListController(((UITabBarController *)controller).selectedViewController);
+    }
+    if ([controller isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)controller;
+        UIViewController *top = nav.topViewController;
+        NSString *title = top.navigationItem.title ?: nav.navigationBar.topItem.title;
+        NSString *className = NSStringFromClass(top.class);
+        BOOL isHosting = [className containsString:@"HostingController"];
+        BOOL titleMatches = [title isEqualToString:LCUpdaterAppListTitle()] || title.length == 0;
+        return nav.viewControllers.count == 1 && isHosting && titleMatches ? top : nil;
+    }
+    for (UIViewController *child in controller.childViewControllers) {
+        UIViewController *found = LCUpdaterFindAppListController(child);
+        if (found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+static BOOL LCUpdaterIsAppListVisible(void) {
+    if (!LCUpdaterIsHostUI()) {
+        return NO;
+    }
+    UIWindowScene *scene = LCUpdaterActiveScene();
+    if (!scene) {
+        return NO;
+    }
+    UIWindow *host = nil;
+    for (UIWindow *window in scene.windows) {
+        if (window.hidden || !window.rootViewController || window.windowLevel != UIWindowLevelNormal) {
+            continue;
+        }
+        if ([window isKindOfClass:NSClassFromString(@"LCUpdaterPassThroughWindow")]) {
+            continue;
+        }
+        host = window;
+        if (window.isKeyWindow) {
+            break;
+        }
+    }
+    if (!host || host.rootViewController.presentedViewController) {
+        return NO;
+    }
+    return LCUpdaterFindAppListController(host.rootViewController) != nil;
+}
 
 #pragma mark - Helpers
 
@@ -2370,7 +2437,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         return LCLocalized(@"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。");
     }
     if (section == 3) {
-        return LCLocalized(@"默认通过应用列表中的「软件源更新」图标打开本插件（默认进入「更新」页），而不会启动访客应用。也可长按底部标签栏打开。悬浮按钮默认关闭，可在此重新打开。");
+        return LCLocalized(@"在 LiveContainer 的「应用」页显示悬浮图标按钮，点按打开本插件；离开该页后会自动隐藏。悬浮按钮默认开启；关闭后仍可长按底部标签栏打开。");
     }
     return LCLocalized(@"LCAppUpdater 以 MIT 许可发布，仅在 LiveContainer 宿主界面中运行。");
 }
@@ -2538,7 +2605,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         [self styleSettingsCell:cell];
         cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
         cell.textLabel.text = LCLocalized(@"显示悬浮按钮");
-        cell.detailTextLabel.text = LCLocalized(@"默认关闭，入口是应用列表里的图标");
+        cell.detailTextLabel.text = LCLocalized(@"默认开启，仅在 LiveContainer 的「应用」页显示");
         if (!_floatingSwitch && [cell.accessoryView isKindOfClass:[UISwitch class]]) {
             _floatingSwitch = (UISwitch *)cell.accessoryView;
         }
@@ -3192,7 +3259,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 @property (nonatomic, strong) LCUpdaterPassThroughWindow *window;
 @property (nonatomic, strong) UIView *pill;
 @property (nonatomic, strong) UILabel *badge;
+@property (nonatomic, strong) NSTimer *visibilityTimer;
 @property (nonatomic, assign) BOOL hiddenUntilRelaunch;
+@property (nonatomic, assign) BOOL overlayVisible;
 @property (nonatomic, assign) NSUInteger badgeCount;
 @end
 
@@ -3247,10 +3316,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         window.rootViewController = root;
         _window = window;
         [self buildPillInView:view];
-        window.hidden = NO;
-    } else {
-        [self layoutPillInBounds:_window.bounds animated:NO];
+        window.hidden = YES;
     }
+    [self startVisibilityTimer];
 }
 
 - (void)buildPillInView:(UIView *)view {
@@ -3390,11 +3458,42 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 
 - (void)removeOverlay {
+    [self stopVisibilityTimer];
     _window.hidden = YES;
     _window.rootViewController = nil;
     _window = nil;
     _pill = nil;
     _badge = nil;
+    _overlayVisible = NO;
+}
+
+- (void)startVisibilityTimer {
+    [self stopVisibilityTimer];
+    __weak typeof(self) weakSelf = self;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(__unused NSTimer *timer) {
+        [weakSelf updateOverlayVisibility];
+    }];
+    timer.tolerance = 0.04;
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    _visibilityTimer = timer;
+    [self updateOverlayVisibility];
+}
+
+- (void)stopVisibilityTimer {
+    [_visibilityTimer invalidate];
+    _visibilityTimer = nil;
+}
+
+- (void)updateOverlayVisibility {
+    if (!_window) {
+        return;
+    }
+    BOOL visible = !self.hiddenUntilRelaunch && LCUpdaterFloatingButtonEnabled() && LCUpdaterIsAppListVisible();
+    _window.hidden = !visible;
+    if (visible && !_overlayVisible) {
+        [self layoutPillInBounds:_window.bounds animated:NO];
+    }
+    _overlayVisible = visible;
 }
 
 - (void)hidePillUntilNextLaunch {
@@ -3420,7 +3519,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     }
     _badgeCount = snapshot.updateCount;
     [self updateBadgeLabel];
-    LCUpdaterUpdateEntryRemark(_badgeCount);
     if (_pill && _window) {
         [self layoutPillInBounds:_window.bounds animated:YES];
     }
@@ -3459,6 +3557,8 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         [host.tabBarController.restorationIdentifier isEqualToString:@"LCUpdaterRoot"]) {
         return;
     }
+    _window.hidden = YES;
+    _overlayVisible = NO;
     UITabBarController *tabs = [self makeTabBar];
     tabs.modalPresentationStyle = UIModalPresentationPageSheet;
     if (@available(iOS 15.0, *)) {
