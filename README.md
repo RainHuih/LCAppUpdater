@@ -4,7 +4,7 @@
 
 这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
-版本：1.2.3　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.2.4　许可：MIT　最低系统：iOS 15+　架构：arm64
 
 ## 项目说明
 
@@ -30,7 +30,7 @@
   - 可选配置 GitHub Personal Access Token，避免未登录时每小时 60 次的 API 限制。
   - 点按来源进入独立详情页，可查看源内应用、绑定/解绑 GitHub 仓库或删除来源；删除前会确认。
 - **应用列表入口**：在 LiveContainer 的「应用」列表（以及使用同一应用列表的网格布局插件，如 LCGridLayout）中显示一个名为「软件源更新」的原生 App 图标。点「运行」会打开本插件界面，而**不会**启动访客应用。有可用更新时，图标下方备注会显示「有 N 个更新」。
-- 悬浮「更新」按钮默认关闭。如需使用，可在本插件「设置 → 界面与显示」中打开；可拖动并吸附左右边缘，红点显示可更新数量。也可长按 LiveContainer 底部标签栏打开本界面。
+- 悬浮「更新」按钮默认关闭。如需使用，可在本插件「设置 → 界面与显示」中打开；采用紧凑的纯图标按钮，不显示文字，默认停在右侧偏上以避开 LCGridLayout 的右下角按钮，可拖动并吸附左右边缘，有更新时用角标显示数量。也可长按 LiveContainer 底部标签栏打开本界面。
 - 安装时会先关闭本插件界面，再通过 `livecontainer://install?url=…`（失败时回退 `InstallAppNotification`）交给 LiveContainer 处理，**不会自行覆盖安装包**。
 - **插件自更新**：在「设置 → 插件更新」可检查并安装 LCAppUpdater 自身的新版本。默认从 `RainHuih/LCAppUpdater` 的 GitHub Releases 下载 `LCAppUpdater.dylib`（仓库名可改）。若仓库是私有的，未填写 Token 时检查会得到 404，需要在设置中填写具备 Contents: Read 权限的 GitHub Token（沿用已有的 `LCAppUpdaterGitHubToken`）。下载后会严格校验是否为 arm64 dylib（fat binary 也必须有有效的 arm64 dylib slice），再原子替换 `Documents/Tweaks/LCAppUpdater.dylib`，并用 LiveContainer 的 ZSign 重新签名，然后提示重启。打开本界面时会在后台自动检查；若有新版本，会在「源管理」顶部显示横幅。
 
@@ -43,7 +43,7 @@
 1. 把本项目推到一个 GitHub 仓库。
 2. 打开仓库的 **Actions** 标签，等待 **Build LCAppUpdater dylib** 工作流完成。
 3. 在这次运行的 **Artifacts** 中下载 `LCAppUpdater-dylib`，解压得到 `LCAppUpdater.dylib`。
-4. 若推送了 `v*` 标签（例如 `v1.2.3`），工作流还会把 `LCAppUpdater.dylib` 挂到对应的 GitHub Release 上，供插件自更新使用。
+4. 若推送了 `v*` 标签（例如 `v1.2.4`），工作流还会把 `LCAppUpdater.dylib` 挂到对应的 GitHub Release 上，供插件自更新使用。
 
 也可以在 Actions 页手动运行 **workflow_dispatch**。
 

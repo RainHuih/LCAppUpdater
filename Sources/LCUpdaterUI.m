@@ -10,8 +10,9 @@
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 
-static const CGFloat kPillHeight = 40.0;
-static const CGFloat kPillMargin = 8.0;
+static const CGFloat kFloatingButtonMargin = 10.0;
+static const CGFloat kFloatingButtonBottomClearance = 72.0;
+static const CGFloat kFloatingButtonSize = 36.0;
 static NSString * const kPillSideKey = @"LCAppUpdater.pillSnapRight";
 static NSString * const kPillYKey = @"LCAppUpdater.pillY";
 
@@ -35,6 +36,21 @@ static NSString * const kPillYKey = @"LCAppUpdater.pillY";
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *target = [super hitTest:point withEvent:event];
     return target == self ? nil : target;
+}
+@end
+
+@interface LCUpdaterFloatingButton : UIButton
+@end
+
+@implementation LCUpdaterFloatingButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat extraY = MAX(0.0, (44.0 - CGRectGetHeight(self.bounds)) / 2.0);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -6.0, -extraY), point);
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.78 : 1.0;
 }
 @end
 
@@ -3175,7 +3191,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 @interface LCUpdaterUI ()
 @property (nonatomic, strong) LCUpdaterPassThroughWindow *window;
 @property (nonatomic, strong) UIView *pill;
-@property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *badge;
 @property (nonatomic, assign) BOOL hiddenUntilRelaunch;
 @property (nonatomic, assign) NSUInteger badgeCount;
@@ -3239,50 +3254,49 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 
 - (void)buildPillInView:(UIView *)view {
-    UIView *pill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 92, kPillHeight)];
-    if (@available(iOS 13.0, *)) {
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-        blur.frame = pill.bounds;
-        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        blur.layer.cornerRadius = kPillHeight / 2.0;
-        blur.clipsToBounds = YES;
-        [pill addSubview:blur];
-    } else {
-        pill.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.72];
-    }
-    pill.layer.cornerRadius = kPillHeight / 2.0;
+    LCUpdaterFloatingButton *pill = [LCUpdaterFloatingButton buttonWithType:UIButtonTypeSystem];
+    pill.frame = CGRectMake(0, 0, kFloatingButtonSize, kFloatingButtonSize);
+    pill.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.94];
+    pill.layer.cornerRadius = kFloatingButtonSize / 2.0;
+    pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+    pill.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18].CGColor;
     pill.layer.shadowColor = [UIColor blackColor].CGColor;
-    pill.layer.shadowOpacity = 0.22;
-    pill.layer.shadowRadius = 8;
-    pill.layer.shadowOffset = CGSizeMake(0, 2);
+    pill.layer.shadowOpacity = 0.18;
+    pill.layer.shadowRadius = 7;
+    pill.layer.shadowOffset = CGSizeMake(0, 3);
     pill.userInteractionEnabled = YES;
+    pill.accessibilityTraits = UIAccessibilityTraitButton;
 
-    UILabel *title = [[UILabel alloc] init];
-    title.text = LCLocalized(@"更新");
-    title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    title.textAlignment = NSTextAlignmentCenter;
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-    [pill addSubview:title];
+    UIImageSymbolConfiguration *symbolConfig = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"arrow.down.circle.fill" withConfiguration:symbolConfig]];
+    icon.tintColor = UIColor.whiteColor;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:icon];
 
     UILabel *badge = [[UILabel alloc] init];
-    badge.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightBold];
+    badge.font = [UIFont monospacedDigitSystemFontOfSize:9 weight:UIFontWeightBold];
     badge.textColor = UIColor.whiteColor;
     badge.backgroundColor = [UIColor systemRedColor];
     badge.textAlignment = NSTextAlignmentCenter;
     badge.layer.cornerRadius = 9;
+    badge.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+    badge.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.72].CGColor;
     badge.clipsToBounds = YES;
     badge.hidden = YES;
     badge.translatesAutoresizingMaskIntoConstraints = NO;
     [pill addSubview:badge];
 
     [NSLayoutConstraint activateConstraints:@[
-        [title.centerXAnchor constraintEqualToAnchor:pill.centerXAnchor constant:-4],
-        [title.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
-        [badge.leadingAnchor constraintEqualToAnchor:title.trailingAnchor constant:4],
-        [badge.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [icon.centerXAnchor constraintEqualToAnchor:pill.centerXAnchor],
+        [icon.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:19],
+        [icon.heightAnchor constraintEqualToConstant:19],
+        [badge.topAnchor constraintEqualToAnchor:pill.topAnchor constant:-3],
+        [badge.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:3],
+        [badge.widthAnchor constraintEqualToConstant:18],
         [badge.heightAnchor constraintEqualToConstant:18],
-        [badge.widthAnchor constraintGreaterThanOrEqualToConstant:18],
-        [badge.trailingAnchor constraintLessThanOrEqualToAnchor:pill.trailingAnchor constant:-8]
     ]];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(presentManager)];
@@ -3295,7 +3309,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     [pill addGestureRecognizer:hold];
     [view addSubview:pill];
     _pill = pill;
-    _titleLabel = title;
     _badge = badge;
     [self updateBadgeLabel];
     [self layoutPillInBounds:view.bounds animated:NO];
@@ -3309,24 +3322,22 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (@available(iOS 11.0, *)) {
         insets = _window.safeAreaInsets;
     }
-    CGFloat width = 96;
-    if (_badgeCount > 0) {
-        width = _badgeCount > 9 ? 108 : 100;
-    }
-    CGFloat height = kPillHeight;
-    CGFloat minY = insets.top + kPillMargin;
-    CGFloat maxY = CGRectGetHeight(bounds) - insets.bottom - height - kPillMargin;
-    if (maxY < minY) {
-        maxY = minY;
-    }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL snapRight = YES;
     if ([defaults objectForKey:kPillSideKey]) {
         snapRight = [defaults boolForKey:kPillSideKey];
     }
+    CGFloat width = kFloatingButtonSize;
+    CGFloat height = kFloatingButtonSize;
+    CGFloat minY = insets.top + kFloatingButtonMargin;
+    CGFloat bottomClearance = snapRight ? kFloatingButtonBottomClearance : kFloatingButtonMargin;
+    CGFloat maxY = CGRectGetHeight(bounds) - insets.bottom - height - bottomClearance;
+    if (maxY < minY) {
+        maxY = minY;
+    }
     CGFloat y = [defaults objectForKey:kPillYKey] ? [defaults floatForKey:kPillYKey] : (minY + (maxY - minY) * 0.28);
     y = MIN(MAX(y, minY), maxY);
-    CGFloat x = snapRight ? (CGRectGetWidth(bounds) - insets.right - width - kPillMargin) : (insets.left + kPillMargin);
+    CGFloat x = snapRight ? (CGRectGetWidth(bounds) - insets.right - width - kFloatingButtonMargin) : (insets.left + kFloatingButtonMargin);
     CGRect frame = CGRectMake(x, y, width, height);
     void (^apply)(void) = ^{
         self.pill.frame = frame;
@@ -3383,7 +3394,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     _window.rootViewController = nil;
     _window = nil;
     _pill = nil;
-    _titleLabel = nil;
     _badge = nil;
 }
 
@@ -3425,8 +3435,10 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         _badge.text = nil;
     } else {
         _badge.hidden = NO;
-        _badge.text = _badgeCount > 99 ? @"99+" : [NSString stringWithFormat:@" %lu ", (unsigned long)_badgeCount];
+        _badge.text = _badgeCount > 99 ? @"99+" : [NSString stringWithFormat:@"%lu", (unsigned long)_badgeCount];
     }
+    _pill.accessibilityLabel = _badgeCount == 0 ? LCLocalized(@"更新") : LCLocalizedFormat(@"有 %lu 个更新", _badgeCount);
+    _pill.accessibilityHint = LCLocalized(@"轻触打开更新界面，拖动调整位置，长按隐藏");
 }
 
 - (void)presentManager {

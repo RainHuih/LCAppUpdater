@@ -195,6 +195,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"添加软件源": @"Add Source",
             @"清空搜索或换一个关键词。": @"Clear the search or try another keyword.",
             @"清除 Token": @"Clear Token",
+            @"轻触打开更新界面，拖动调整位置，长按隐藏": @"Tap to open updates. Drag to move. Long-press to hide.",
             @"源不是有效的 AltStore JSON。": @"The source is not valid AltStore JSON.",
             @"源管理": @"Source Management",
             @"源返回的内容中没有可安装的 IPA。": @"The source did not return any installable IPA.",
