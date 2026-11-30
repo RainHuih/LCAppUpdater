@@ -2,7 +2,7 @@
 
 LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件库、管理 JSON 源和 GitHub 仓库源，并一键交给 LiveContainer 原生安装流程（含「替换 / 安装为新 App」对话框，替换时会保留数据）。
 
-版本：1.0.0　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.1.0　许可：MIT　最低系统：iOS 15+　架构：arm64
 
 ## 功能
 
@@ -14,7 +14,8 @@ LiveContainer 的宿主侧源管理与更新插件。把 `LCAppUpdater.dylib` �
   - 添加时自动识别类型。若一个 Release 含多个 IPA，会分别列出供选择。
   - 可将 GitHub 仓库绑定到已安装应用的 `bundleIdentifier`；未绑定时会按名称做模糊匹配，以参与更新检查。
   - 可选配置 GitHub Personal Access Token，避免未登录时每小时 60 次的 API 限制。
-- 悬浮「更新」按钮：可拖动并吸附左右边缘，红点显示可更新数量；长按可在本次启动中隐藏。
+- **应用列表入口**：在 LiveContainer 的「应用」列表（以及使用同一应用列表的网格布局插件，如 LCGridLayout）中显示一个名为「软件源更新」的原生 App 图标。点「运行」会打开本插件的源管理界面，而**不会**启动访客应用。有可用更新时，图标下方备注会显示「有 N 个更新」。
+- 悬浮「更新」按钮默认关闭。如需使用，可在本插件「源管理 → 设置」中打开；可拖动并吸附左右边缘，红点显示可更新数量。也可长按 LiveContainer 底部标签栏打开本界面。
 - 安装时会先关闭本插件界面，再通过 `livecontainer://install?url=…`（失败时回退 `InstallAppNotification`）交给 LiveContainer 处理，**不会自行覆盖安装包**。
 
 ## 如何编译 `.dylib`
@@ -49,16 +50,18 @@ cd LCAppUpdater
 4. 打开 **设置**，连点底部版本号 **5 次**，进入 Developer Settings。
 5. 打开 **向LiveContainer加载模块**（`Load Tweaks to LiveContainer Itself` / `LCLoadTweaksToSelf`）。
 6. **彻底退出** LiveContainer（从多任务中划掉），再重新打开。
-7. 在 LiveContainer 主界面应看到可拖动的「更新」悬浮按钮。点开即可使用。
+7. 重新打开后，在 LiveContainer 的**应用列表**中应看到名为「软件源更新」的图标。点「运行」即可打开源管理与更新界面。
 
 请注意：打开「向LiveContainer加载模块」后，**全局 Tweaks 目录里所有合格模块都会加载进 LC 主界面**。不兼容的模块可能导致 LC 无法启动。
 
 ## 使用说明
 
+- **打开本插件**：在应用列表中点「软件源更新」的运行按钮。也可以长按底部标签栏。请勿对该图标开启 JIT，也无需改动它的数据容器或其他启动选项。
+- 如果误删了「软件源更新」图标，彻底退出并重新打开 LiveContainer 后会自动重建。请不要把它当成普通访客应用来签名或导出。
 - **添加源**：在「源管理」点右上角 `+`。粘贴 JSON 地址或 GitHub 链接，插件会提示将添加为哪一类。
 - **JSON 源**会同步进 LiveContainer 自带的「源」列表；在本插件里删除，也会从 LC 的列表中移除。
 - **GitHub 源**只由本插件管理。建议把仓库绑定到对应已安装应用，更新检测会更准确。
-- **GitHub Token**（可选）：源管理右上角齿轮。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 `UserDefaults`（键名 `LCAppUpdaterGitHubToken`），不是钥匙串。
+- **设置**（源管理右上角齿轮）：可填写 GitHub Token，以及可选打开悬浮按钮。Token 建议使用权限尽量小的 fine-grained token，保存在 LiveContainer 的 `UserDefaults`（键名 `LCAppUpdaterGitHubToken`），不是钥匙串。
 - 点「更新 / 安装 / 重装」后，会关闭本界面并唤起 LiveContainer 原生安装流程。若该包名已安装，LC 会询问「替换」或「安装为新 App」。选择替换会保留原有数据容器。
 
 ## 故障恢复
@@ -75,5 +78,7 @@ JSON 源缓存位于 `Library/Caches/AltStoreSourceCache/`（与 LiveContainer �
 ## 技术说明
 
 - 仅在 LiveContainer **宿主 UI** 中运行。进入访客 App 或 LiveProcess 时会立即退出，避免干扰子应用。
-- 不修改 LiveContainer 源码，也不使用脆弱的 SwiftUI 私有 Hook。界面为 UIKit 叠加窗口 + 模态页。
+- 不修改 LiveContainer 源码，也不使用脆弱的 SwiftUI 私有 Hook。
+- 「软件源更新」是写在 `Documents/Applications/LCAppUpdater.app` 下的虚拟应用条目（`com.lcappupdater.entry`）。LiveContainer 扫描 `*.app` 时不会校验可执行文件，因此它会作为普通应用图标出现。插件在构造函数里（早于 LC 扫描应用列表）创建该条目，并通过 Objective-C 方法拦截 `NSUserDefaults` 的 `selected` 写入、`LCSharedUtils launchToGuestApp…`、`LCUtils launchMultitaskGuestApp…` 以及签名流程，从而打开本界面而不是重启进访客应用。
+- 本插件扫描已安装应用时会忽略这个虚拟条目，避免它出现在更新列表里。
 - 本项目为原创代码，MIT 许可，未复制其他 AGPL 项目的源码。

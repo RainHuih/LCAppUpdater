@@ -4,6 +4,7 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterUI.h"
+#import "LCUpdaterEntry.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -151,6 +152,8 @@ NSString *LCUpdaterHomePath(void) {
         return;
     }
     _started = YES;
+    LCUpdaterEnsureEntryApp();
+    LCUpdaterAttachFallbackGestures();
     [[LCUpdaterUI sharedUI] installOverlay];
     [self refreshInBackground];
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
@@ -168,6 +171,7 @@ NSString *LCUpdaterHomePath(void) {
             if (!core || !LCUpdaterIsHostUI()) {
                 return;
             }
+            LCUpdaterAttachFallbackGestures();
             [[LCUpdaterUI sharedUI] installOverlay];
             if (![name isEqualToString:UIWindowDidBecomeVisibleNotification]) {
                 [core refreshInBackground];
@@ -195,6 +199,7 @@ NSString *LCUpdaterHomePath(void) {
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        LCUpdaterUpdateEntryRemark(snapshot.updateCount);
     }];
 }
 
@@ -205,6 +210,12 @@ static void LCAppUpdaterEntry(void) {
     if (!LCUpdaterIsHostUI()) {
         return;
     }
+    // TweakLoader is dlopened after LiveContainerSwiftUI.framework but BEFORE
+    // LiveContainerSwiftUIMain(). Creating the virtual .app here means LC's
+    // Apps-list scan in LiveContainerSwiftUIApp.init will pick it up immediately.
+    LCUpdaterInstallLaunchHooks();
+    LCUpdaterClearStaleEntrySelection();
+    LCUpdaterEnsureEntryApp();
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!LCUpdaterIsHostUI()) {
             return;

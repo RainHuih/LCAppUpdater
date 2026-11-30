@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterUI.h"
+#import "LCUpdaterEntry.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterService.h"
 #import <objc/runtime.h>
@@ -723,30 +724,58 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
 
 @implementation LCUpdaterTokenViewController {
     UITextField *_field;
+    UISwitch *_floatingSwitch;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"GitHub Token";
+    self.title = @"设置";
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"保存" style:UIBarButtonItemStyleDone target:self action:@selector(save)];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"t"];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 3;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? @"Personal Access Token" : nil;
+    if (section == 0) {
+        return @"Personal Access Token";
+    }
+    if (section == 1) {
+        return @"入口";
+    }
+    return nil;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return @"未配置 Token 时，GitHub API 限制为每小时 60 次请求。建议创建一个仅具备 public_repo 或 Contents: Read 权限的 Token。Token 保存在 LiveContainer 的 UserDefaults 中，请勿使用高权限令牌。";
     }
+    if (section == 1) {
+        return @"默认通过应用列表中的「软件源更新」图标进入本界面。点「运行」会打开源管理，而不会启动访客应用。也可长按底部标签栏打开。悬浮按钮默认关闭，可在此重新打开。";
+    }
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 1) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"float"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"float"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            _floatingSwitch = [[UISwitch alloc] init];
+            [_floatingSwitch addTarget:self action:@selector(toggleFloating:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = _floatingSwitch;
+        }
+        cell.textLabel.text = @"显示悬浮按钮";
+        cell.detailTextLabel.text = @"默认关闭，入口是应用列表里的图标";
+        cell.detailTextLabel.numberOfLines = 2;
+        if (!_floatingSwitch && [cell.accessoryView isKindOfClass:[UISwitch class]]) {
+            _floatingSwitch = (UISwitch *)cell.accessoryView;
+        }
+        _floatingSwitch.on = LCUpdaterFloatingButtonEnabled();
+        return cell;
+    }
+    if (indexPath.section == 2) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"clear"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"clear"];
@@ -780,11 +809,14 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 1) {
+    if (indexPath.section == 2) {
         [[LCUpdaterService sharedService] setGitHubToken:nil];
         _field.text = nil;
         [self.navigationController popViewControllerAnimated:YES];
     }
+}
+- (void)toggleFloating:(UISwitch *)sender {
+    LCUpdaterSetFloatingButtonEnabled(sender.isOn);
 }
 - (void)save {
     [[LCUpdaterService sharedService] setGitHubToken:_field.text];
@@ -1107,7 +1139,14 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
         });
         return;
     }
-    if (!LCUpdaterIsHostUI() || self.hiddenUntilRelaunch) {
+    if (!LCUpdaterIsHostUI()) {
+        return;
+    }
+    if (!LCUpdaterFloatingButtonEnabled()) {
+        [self removeOverlay];
+        return;
+    }
+    if (self.hiddenUntilRelaunch) {
         return;
     }
     UIWindowScene *scene = LCUpdaterActiveScene();
@@ -1279,12 +1318,27 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
     }
 }
 
-- (void)hidePillUntilNextLaunch {
-    self.hiddenUntilRelaunch = YES;
+- (void)removeOverlay {
     _window.hidden = YES;
     _window.rootViewController = nil;
     _window = nil;
     _pill = nil;
+    _titleLabel = nil;
+    _badge = nil;
+}
+
+- (void)hidePillUntilNextLaunch {
+    self.hiddenUntilRelaunch = YES;
+    [self removeOverlay];
+}
+
+- (void)reloadOverlayPreference {
+    if (LCUpdaterFloatingButtonEnabled()) {
+        self.hiddenUntilRelaunch = NO;
+        [self installOverlay];
+    } else {
+        [self removeOverlay];
+    }
 }
 
 - (void)updateBadgeWithSnapshot:(LCUpdaterSnapshot *)snapshot {
@@ -1296,6 +1350,7 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
     }
     _badgeCount = snapshot.updateCount;
     [self updateBadgeLabel];
+    LCUpdaterUpdateEntryRemark(_badgeCount);
     if (_pill && _window) {
         [self layoutPillInBounds:_window.bounds animated:YES];
     }
