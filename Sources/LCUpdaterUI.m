@@ -357,6 +357,48 @@ static NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to,
     return text;
 }
 
+// 1.5.2: render Markdown release notes with the iOS 15+ built-in parser
+// (NSAttributedString -initWithMarkdownString:). GitHub release bodies
+// are Markdown; showing them as plain text left "##", "-" and "**"
+// visible. Returns nil for empty text or a parse failure, so callers
+// fall back to plain text. maxFontSize caps heading sizes (the cell
+// preview is 13pt; pass 0 for no cap on the full page). textColor may
+// be nil to leave the parser's default.
+static NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor) {
+    NSString *text = [notes stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0) {
+        return nil;
+    }
+    NSError *error = nil;
+    NSAttributedString *parsed = [[NSAttributedString alloc] initWithMarkdownString:text options:nil baseURL:nil error:&error];
+    if (!parsed || parsed.length == 0) {
+        return nil;
+    }
+    NSMutableAttributedString *out = [parsed mutableCopy];
+    NSRange full = NSMakeRange(0, out.length);
+    if (maxFontSize > 0) {
+        NSMutableArray *oversized = [NSMutableArray array];
+        [out enumerateAttribute:NSFontAttributeName inRange:full options:0 usingBlock:^(id value, NSRange range, BOOL *stop) {
+            UIFont *font = (UIFont *)value;
+            if ([font isKindOfClass:[UIFont class]] && font.pointSize > maxFontSize) {
+                [oversized addObject:@{ @"range": [NSValue valueWithRange:range], @"font": font }];
+            }
+        }];
+        for (NSDictionary *entry in oversized) {
+            NSRange range = [entry[@"range"] rangeValue];
+            UIFont *font = entry[@"font"];
+            UIFont *capped = [UIFont fontWithDescriptor:[font.fontDescriptor fontDescriptorWithSize:maxFontSize] size:maxFontSize];
+            if (capped) {
+                [out addAttribute:NSFontAttributeName value:capped range:range];
+            }
+        }
+    }
+    if (textColor) {
+        [out addAttribute:NSForegroundColorAttributeName value:textColor range:full];
+    }
+    return out;
+}
+
 static NSAttributedString *LCNotesAttributedString(NSString *notes) {
     NSString *text = [notes stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) {
@@ -364,6 +406,10 @@ static NSAttributedString *LCNotesAttributedString(NSString *notes) {
     }
     if (text.length > 480) {
         text = [[text substringToIndex:480] stringByAppendingString:@"…"];
+    }
+    NSAttributedString *parsed = LCMarkdownAttributedString(text, 13.0, [UIColor secondaryLabelColor]);
+    if (parsed) {
+        return parsed;
     }
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
     style.lineSpacing = 3.0;
@@ -723,7 +769,9 @@ static BOOL LCUpdaterInstallNextPendingFromController(UIViewController *controll
 }
 
 // Full release notes in a scrollable view — never truncated to a footer.
-static void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString *notes) {
+// markdown=YES renders GitHub release bodies as Markdown (headings,
+// bold, lists, links); NO keeps plain prose (e.g. the Token help).
+static void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString *notes, BOOL markdown) {
     UIViewController *presenter = host ?: LCUpdaterHostTopViewController();
     if (!presenter) { return; }
     UIViewController *page = [[UIViewController alloc] init];
@@ -736,7 +784,17 @@ static void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, N
     textView.textColor = [UIColor labelColor];
     textView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
-    textView.text = notes.length ? notes : LCLocalized(@"该版本没有提供更新说明。");
+    NSString *plain = notes.length ? notes : LCLocalized(@"该版本没有提供更新说明。");
+    if (markdown) {
+        NSAttributedString *parsed = LCMarkdownAttributedString(plain, 0, [UIColor labelColor]);
+        if (parsed) {
+            textView.attributedText = parsed;
+        } else {
+            textView.text = plain;
+        }
+    } else {
+        textView.text = plain;
+    }
     [page.view addSubview:textView];
     [NSLayoutConstraint activateConstraints:@[
         [textView.leadingAnchor constraintEqualToAnchor:page.view.leadingAnchor],
@@ -3232,6 +3290,12 @@ static void LCUpdaterPresentPluginUpdate(UIViewController *host) {
     if (notes.length > 1500) {
         notes = [[notes substringToIndex:1500] stringByAppendingString:@"…"];
     }
+    // 1.5.2: the alert is plain text, so strip the Markdown markers
+    // (same parser as the full notes page; falls back to raw on failure).
+    NSAttributedString *parsedNotes = LCMarkdownAttributedString(notes, 0, nil);
+    if (parsedNotes.length) {
+        notes = parsedNotes.string;
+    }
     NSString *body = LCLocalizedFormat(@"当前版本 %@，新版本 %@。\n\n%@", LCUpdaterVersion, info.version, notes);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"发现插件更新")
                                                                    message:body
@@ -3242,7 +3306,7 @@ static void LCUpdaterPresentPluginUpdate(UIViewController *host) {
         NSString *fullNotes = info.notes;
         NSString *notesTitle = LCLocalizedFormat(@"更新说明 · %@", info.version ?: @"");
         [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"查看完整说明") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            LCUpdaterPresentFullNotes(presenter, notesTitle, fullNotes);
+            LCUpdaterPresentFullNotes(presenter, notesTitle, fullNotes, YES);
         }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"立即更新") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
@@ -3736,7 +3800,7 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     }
     if (indexPath.section == 1 && indexPath.row == 1) {
         LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-        LCUpdaterPresentFullNotes(self, LCLocalizedFormat(@"更新说明 · %@", info.version ?: @""), info.notes);
+        LCUpdaterPresentFullNotes(self, LCLocalizedFormat(@"更新说明 · %@", info.version ?: @""), info.notes, YES);
         return;
     }
     if (indexPath.section == 2 && indexPath.row == 1 && !_testingToken) {
@@ -3754,7 +3818,7 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         // 1.5.1: the full Token explanation moved off the footer onto
         // this detail page; the footer stays one short line.
         LCUpdaterPresentFullNotes(self, LCLocalized(@"Token 说明"),
-            LCLocalized(@"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。"));
+            LCLocalized(@"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。"), NO);
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
