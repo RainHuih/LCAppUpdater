@@ -186,7 +186,9 @@ static NSString *LCStripTag(NSString *tag) {
     return LCLocalizedFormat(@"检查更新失败（HTTP %ld）。", (long)status);
 }
 
-- (LCUpdaterSelfUpdateInfo *)infoFromReleaseJSON:(NSDictionary *)json {
+- (LCUpdaterSelfUpdateInfo *)infoFromReleaseJSON:(NSDictionary *)json
+                                       assetName:(NSString *)assetName
+                                installedVersion:(NSString *)installedVersion {
     if (!LCSafeDictionary(json)) {
         return nil;
     }
@@ -204,7 +206,11 @@ static NSString *LCStripTag(NSString *tag) {
         if (![name.lowercaseString hasSuffix:@".dylib"]) {
             continue;
         }
-        if ([name isEqualToString:@"LCAppUpdater.dylib"]) {
+        if (assetName.length && [name isEqualToString:assetName]) {
+            chosen = asset;
+            break;
+        }
+        if (!assetName.length && [name isEqualToString:@"LCAppUpdater.dylib"]) {
             chosen = asset;
             break;
         }
@@ -222,7 +228,11 @@ static NSString *LCStripTag(NSString *tag) {
     info.browserDownloadURL = LCSafeURL(chosen[@"browser_download_url"], nil);
     info.apiAssetURL = LCSafeURL(chosen[@"url"], nil);
     info.size = LCSafeNumber(chosen[@"size"]);
-    info.isNewer = LCVersionIsOlder(self.installedVersion, nil, info.version, nil);
+    // An empty installed version means "unknown": the latest Release counts
+    // as available and the UI says so instead of claiming an upgrade.
+    info.isNewer = installedVersion.length == 0
+        ? YES
+        : LCVersionIsOlder(installedVersion, nil, info.version, nil);
     return info;
 }
 
@@ -293,7 +303,7 @@ static NSString *LCStripTag(NSString *tag) {
                         if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
                             continue;
                         }
-                        found = [self infoFromReleaseJSON:item];
+                        found = [self infoFromReleaseJSON:item assetName:nil installedVersion:self.installedVersion];
                         if (found) {
                             break;
                         }
@@ -310,7 +320,7 @@ static NSString *LCStripTag(NSString *tag) {
                 finish(nil, LCUpdateError([self messageForStatus:status tokenPresent:token]));
                 return;
             }
-            LCUpdaterSelfUpdateInfo *info = [self infoFromReleaseJSON:json];
+            LCUpdaterSelfUpdateInfo *info = [self infoFromReleaseJSON:json assetName:nil installedVersion:self.installedVersion];
             if (!info) {
                 finish(nil, LCUpdateError(LCLocalized(@"最新 Release 中没有 LCAppUpdater.dylib。请确认 GitHub Actions 已把产物挂到 Release 上。")));
                 return;
@@ -336,6 +346,84 @@ static NSString *LCStripTag(NSString *tag) {
         completion(json, status, nil);
     }];
     [task resume];
+}
+
+- (void)downloadDataFromURL:(NSURL *)url
+                     accept:(NSString *)accept
+                 completion:(void (^)(NSData *, NSInteger, NSError *))completion {
+    NSURLRequest *request = [self requestForURL:url accept:accept];
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        if (completion) {
+            completion(data, http.statusCode, error);
+        }
+    }];
+    [task resume];
+}
+
+- (void)fetchLatestReleaseForRepo:(NSString *)repo
+                        assetName:(NSString *)assetName
+                 installedVersion:(NSString *)installedVersion
+                       completion:(void (^)(LCUpdaterSelfUpdateInfo *, NSError *))completion {
+    NSString *normalized = LCNormalizeRepo(repo);
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", normalized]];
+    void (^finishOnMain)(LCUpdaterSelfUpdateInfo *, NSError *) = ^(LCUpdaterSelfUpdateInfo *info, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(info, err);
+            }
+        });
+    };
+    __weak typeof(self) weakSelf = self;
+    [self fetchJSON:url completion:^(id json, NSInteger status, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            finishOnMain(nil, LCUpdateError(LCLocalized(@"更新失败")));
+            return;
+        }
+        BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
+        if (error && !json) {
+            finishOnMain(nil, error);
+            return;
+        }
+        if (status == 404) {
+            // "latest" 404s when the newest Release is a draft or a
+            // pre-release: fall back to the newest non-draft Release.
+            NSURL *listURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=8", normalized]];
+            [strongSelf fetchJSON:listURL completion:^(id list, NSInteger listStatus, NSError *listError) {
+                if (listStatus >= 400 || ![list isKindOfClass:[NSArray class]]) {
+                    finishOnMain(nil, listError ?: LCUpdateError([strongSelf messageForStatus:listStatus ?: status tokenPresent:token]));
+                    return;
+                }
+                LCUpdaterSelfUpdateInfo *found = nil;
+                for (NSDictionary *item in (NSArray *)list) {
+                    if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
+                        continue;
+                    }
+                    found = [strongSelf infoFromReleaseJSON:item assetName:assetName installedVersion:installedVersion];
+                    if (found) {
+                        break;
+                    }
+                }
+                if (!found) {
+                    finishOnMain(nil, LCUpdateError(LCLocalized(@"没有找到该仓库的 Release，或 Token 无权访问。")));
+                    return;
+                }
+                finishOnMain(found, nil);
+            }];
+            return;
+        }
+        if (status >= 400 || !LCSafeDictionary(json)) {
+            finishOnMain(nil, LCUpdateError([strongSelf messageForStatus:status tokenPresent:token]));
+            return;
+        }
+        LCUpdaterSelfUpdateInfo *info = [strongSelf infoFromReleaseJSON:json assetName:assetName installedVersion:installedVersion];
+        if (!info) {
+            finishOnMain(nil, LCUpdateError(LCLocalized(@"最新 Release 中没有可用的 .dylib 产物。")));
+            return;
+        }
+        finishOnMain(info, nil);
+    }];
 }
 
 - (void)installLatestWithProgress:(void (^)(int64_t, int64_t))progress
@@ -400,15 +488,62 @@ static NSString *LCStripTag(NSString *tag) {
                 progress(size, size);
             });
         }
-        [self replaceAndSign:data destination:destination signer:utils signSelector:signSel completion:done];
+        NSString *successMessage = LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", self.latestInfo.version ?: LCLocalized(@"新版本"));
+        [self replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:done];
     }];
     [task resume];
+}
+
+- (void)installDylibData:(NSData *)data
+           toDestination:(NSString *)destination
+            versionLabel:(NSString *)version
+            needsRestart:(BOOL)needsRestart
+              completion:(void (^)(BOOL, NSString *, BOOL))completion {
+    void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(ok, message, restart);
+            }
+        });
+    };
+    if (!LCUpdaterIsHostUI()) {
+        done(NO, LCLocalized(@"请在 LiveContainer 主界面中更新插件。"), NO);
+        return;
+    }
+    if (!data.length || !LCUpdaterDataIsMachODylib(data)) {
+        done(NO, LCLocalized(@"下载内容不是有效的 arm64 Mach-O 插件（可能是登录页或错误 JSON）。为避免损坏 LiveContainer，已取消替换。"), NO);
+        return;
+    }
+    if (!destination.length || ![[NSFileManager defaultManager] fileExistsAtPath:destination]) {
+        done(NO, LCLocalized(@"找不到要替换的插件文件。"), NO);
+        return;
+    }
+    Class utils = NSClassFromString(@"LCUtils");
+    Class shared = NSClassFromString(@"LCSharedUtils");
+    SEL signSel = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
+    SEL certSel = NSSelectorFromString(@"certificateData");
+    SEL passSel = NSSelectorFromString(@"certificatePassword");
+    BOOL canSign = utils && shared && [utils respondsToSelector:signSel] && [utils respondsToSelector:certSel] && [shared respondsToSelector:passSel];
+    NSData *cert = canSign ? ((LCIdImp)objc_msgSend)(utils, certSel) : nil;
+    NSString *pass = canSign ? LCSafeString(((LCIdImp)objc_msgSend)(shared, passSel)) : nil;
+    BOOL readyToSign = canSign && [cert isKindOfClass:[NSData class]] && cert.length > 0 && pass.length > 0;
+    if (!readyToSign) {
+        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
+        return;
+    }
+    NSString *label = version.length ? version : LCLocalized(@"新版本");
+    NSString *successMessage = needsRestart
+        ? LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", label)
+        : LCLocalizedFormat(@"已更新到 %@ 并完成签名。下次启动对应 App 时生效。", label);
+    [self replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:needsRestart completion:done];
 }
 
 - (void)replaceAndSign:(NSData *)binary
            destination:(NSString *)destination
                 signer:(Class)utils
           signSelector:(SEL)signSel
+        successMessage:(NSString *)successMessage
+          needsRestart:(BOOL)needsRestart
             completion:(void (^)(BOOL, NSString *, BOOL))completion {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *backup = [destination stringByAppendingFormat:@".%@.rollback", NSUUID.UUID.UUIDString];
@@ -447,7 +582,7 @@ static NSString *LCStripTag(NSString *tag) {
             BOOL valid = success && LCUpdaterDataIsMachODylib(onDisk);
             if (valid) {
                 [fm removeItemAtPath:backup error:nil];
-                completion(YES, LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", self.latestInfo.version ?: LCLocalized(@"新版本")), YES);
+                completion(YES, successMessage, needsRestart);
                 return;
             }
             BOOL restored = rename(backup.fileSystemRepresentation, destination.fileSystemRepresentation) == 0;
