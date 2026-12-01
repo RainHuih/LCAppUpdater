@@ -737,6 +737,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
             info.sourceFingerprint = [LCUpdaterTweakManager fingerprintForSource:source];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (!info || error) {
+                [self discardCachedUpdateResultsForRelativePath:item.relativePath];
+            }
             if (completion) {
                 completion(info, error);
             }
@@ -1000,7 +1003,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
             NSError *debError = nil;
             NSArray<NSString *> *extracted = LCUpdaterDebExtractDylibs(data, &debError);
             if (!extracted) {
-                done(NO, debError ?: LCLocalized(@"无法解包 .deb 文件。"));
+                NSString *message = debError.localizedDescription;
+                done(NO, message.length ? message : LCLocalized(@"无法解包 .deb 文件。"));
                 return;
             }
             NSString *wanted = [item.displayName lowercaseString];
@@ -1081,6 +1085,11 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                 return;
             }
             NSString *sha = LCSHA256HexOfData(data);
+            if (info.releaseInfo.assetSHA256.length &&
+                [sha caseInsensitiveCompare:info.releaseInfo.assetSHA256] != NSOrderedSame) {
+                done(NO, LCLocalized(@"下载内容与 GitHub Release 声明的 SHA-256 不一致，已取消替换。"), NO);
+                return;
+            }
             [[LCUpdaterSelfUpdate sharedUpdater] installDylibData:data
                                                     toDestination:item.fullPath
                                                      versionLabel:info.version

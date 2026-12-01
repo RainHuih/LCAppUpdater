@@ -40,23 +40,25 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSelfUpdateDidChangeNotification;
                      accept:(nullable NSString *)accept
                  completion:(void (^)(NSData * _Nullable data, NSInteger status, NSError * _Nullable error))completion;
 
-/// Fetch the latest Release of an arbitrary GitHub repo, preferring the
-/// .dylib asset named `assetName` (or, when nil, the asset named
-/// `preferredAssetName` — the tweak's own file name — or the only .dylib
-/// asset). When several .dylib assets match nothing, the completion gets
-/// an error instead of silently taking the first one (1.5.11: one repo
-/// can hold several tweaks). isNewer is computed against
-/// `installedVersion`; an empty installed version means "unknown — the
-/// latest Release is available".
+/// Find the newest applicable Release for one `.dylib` in an arbitrary
+/// GitHub repo. The asset is resolved by exact `assetName`, then by the
+/// tweak's own `preferredAssetName`, then by a single distinct .dylib in
+/// the scanned history. Stable Releases win over pre-releases; a
+/// pre-release is used only when no stable Release contains the asset.
+/// The release history is scanned newest-first, up to 500 entries.
+/// Successful pages are reused for up to 60 seconds and concurrent page
+/// requests for the same repository/token are coalesced.
+/// isNewer is computed against `installedVersion`; an empty installed
+/// version means "unknown — the selected Release is available".
 - (void)fetchLatestReleaseForRepo:(NSString *)repo
                         assetName:(nullable NSString *)assetName
                preferredAssetName:(nullable NSString *)preferredAssetName
                  installedVersion:(nullable NSString *)installedVersion
                        completion:(void (^)(LCUpdaterSelfUpdateInfo * _Nullable info, NSError * _Nullable error))completion;
 
-/// .dylib asset names of a repo's latest Release, for the asset picker in
-/// the update-source editor (1.5.11). An empty array means the latest
-/// Release has no .dylib asset. Completion runs on the main queue.
+/// Unique .dylib asset names across a repo's scanned Release history, for
+/// the asset picker in the update-source editor. An empty array means no
+/// .dylib asset was found. Completion runs on the main queue.
 - (void)fetchDylibAssetNamesForRepo:(NSString *)repo
                          completion:(void (^)(NSArray<NSString *> * _Nullable names, NSError * _Nullable error))completion;
 

@@ -570,7 +570,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             if (![sourceApp.sourceURL.absoluteString isEqualToString:url]) {
                 continue;
             }
-            if (appName.length && ![sourceApp.name caseInsensitiveCompare:appName] == NSOrderedSame) {
+            if (appName.length && [sourceApp.name caseInsensitiveCompare:appName] != NSOrderedSame) {
                 continue;
             }
             return sourceApp;

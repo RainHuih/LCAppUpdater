@@ -2,7 +2,8 @@
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${TMPDIR:-/tmp}/lcappupdater-macho-tests"
+MACHO_OUT="${TMPDIR:-/tmp}/lcappupdater-macho-tests"
+RELEASE_OUT="${TMPDIR:-/tmp}/lcappupdater-release-tests"
 
 xcrun clang \
   -fobjc-arc \
@@ -10,6 +11,16 @@ xcrun clang \
   -I "$ROOT/Sources" \
   "$ROOT/Sources/LCUpdaterMachO.m" \
   "$ROOT/Tests/LCUpdaterMachOTests.m" \
-  -o "$OUT"
+  -o "$MACHO_OUT"
 
-"$OUT"
+"$MACHO_OUT"
+
+xcrun clang \
+  -fobjc-arc \
+  -framework Foundation \
+  -I "$ROOT/Sources" \
+  "$ROOT/Sources/LCUpdaterReleaseSelection.m" \
+  "$ROOT/Tests/LCUpdaterReleaseSelectionTests.m" \
+  -o "$RELEASE_OUT"
+
+"$RELEASE_OUT"

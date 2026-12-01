@@ -5,6 +5,7 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterModel.h"
+#import "LCUpdaterReleaseSelection.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterTweaks.h"
 #import <objc/message.h>
@@ -23,6 +24,14 @@ NSString * const LCUpdaterSelfUpdateDidChangeNotification = @"LCUpdaterSelfUpdat
 typedef id (*LCIdImp)(id, SEL);
 typedef id (*LCSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *));
 typedef BOOL (*LCLaunchClassicImp)(id, SEL, BOOL);
+
+static const NSUInteger LCUpdaterReleasePageSize = 100;
+static const NSUInteger LCUpdaterReleaseMaxPages = 5;
+static const NSTimeInterval LCUpdaterReleasePageCacheTTL = 60;
+static const NSUInteger LCUpdaterReleasePageCacheLimit = 200;
+
+typedef void (^LCUpdaterReleasePageCompletion)(NSArray<NSDictionary *> * _Nullable releases,
+                                               NSError * _Nullable error);
 
 @implementation LCUpdaterSelfUpdateInfo
 @end
@@ -172,6 +181,22 @@ static NSString *LCStripTag(NSString *tag) {
     return text ?: @"";
 }
 
+@interface LCUpdaterSelfUpdate ()
+- (void)fetchReleasesForRepo:(NSString *)repo
+                    decision:(BOOL (^ _Nullable)(NSArray<NSDictionary *> *releases))decision
+                  completion:(void (^)(NSArray<NSDictionary *> * _Nullable releases, NSError * _Nullable error))completion;
+- (void)fetchReleasePageForRepo:(NSString *)repo
+                           page:(NSUInteger)page
+                    accumulated:(NSMutableArray<NSDictionary *> *)accumulated
+                       decision:(BOOL (^ _Nullable)(NSArray<NSDictionary *> *releases))decision
+                     completion:(void (^)(NSArray<NSDictionary *> * _Nullable releases, NSError * _Nullable error))completion;
+- (void)loadReleasePageForRepo:(NSString *)repo
+                          page:(NSUInteger)page
+                    completion:(LCUpdaterReleasePageCompletion)completion;
+- (LCUpdaterSelfUpdateInfo *)infoFromSelection:(LCUpdaterReleaseSelection *)selection
+                              installedVersion:(NSString *)installedVersion;
+@end
+
 @implementation LCUpdaterSelfUpdate {
     NSURLSession *_session;
     LCUpdaterAuthRedirector *_redirector;
@@ -182,6 +207,11 @@ static NSString *LCStripTag(NSString *tag) {
     // 1.5.7: the download session for an in-flight self-update install,
     // kept until the download finishes (the delegate reports progress).
     NSURLSession *_installSession;
+    // Release pagination is shared by every tweak in a bulk check. Cache
+    // raw pages (not the selected asset) so callers with different asset
+    // names or pagination stop rules still make their own decisions.
+    NSMutableDictionary<NSString *, NSDictionary *> *_releasePageCache;
+    NSMutableDictionary<NSString *, NSMutableArray<LCUpdaterReleasePageCompletion> *> *_releasePageWaiters;
 }
 
 + (instancetype)sharedUpdater {
@@ -203,6 +233,8 @@ static NSString *LCStripTag(NSString *tag) {
         _session = [NSURLSession sessionWithConfiguration:config delegate:_redirector delegateQueue:nil];
         _queue = dispatch_queue_create("com.lcappupdater.selfupdate", DISPATCH_QUEUE_SERIAL);
         _pending = [NSMutableArray array];
+        _releasePageCache = [NSMutableDictionary dictionary];
+        _releasePageWaiters = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -500,13 +532,199 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     [task resume];
 }
 
+- (LCUpdaterSelfUpdateInfo *)infoFromSelection:(LCUpdaterReleaseSelection *)selection
+                              installedVersion:(NSString *)installedVersion {
+    NSDictionary *release = selection.releaseJSON;
+    NSDictionary *asset = selection.asset;
+    NSString *tag = LCSafeString(release[@"tag_name"]);
+    if (tag.length == 0) {
+        return nil;
+    }
+    LCUpdaterSelfUpdateInfo *info = [[LCUpdaterSelfUpdateInfo alloc] init];
+    info.tagName = tag;
+    info.version = LCStripTag(tag);
+    info.notes = LCSafeString(release[@"body"]);
+    info.browserDownloadURL = LCSafeURL(asset[@"browser_download_url"], nil);
+    info.apiAssetURL = LCSafeURL(asset[@"url"], nil);
+    info.size = LCSafeNumber(asset[@"size"]);
+    NSString *digest = LCSafeString(asset[@"digest"]);
+    if ([digest hasPrefix:@"sha256:"]) {
+        info.assetSHA256 = [digest substringFromIndex:@"sha256:".length];
+    }
+    info.isNewer = installedVersion.length == 0
+        ? YES
+        : LCVersionIsOlder(installedVersion, nil, info.version, nil);
+    return info;
+}
+
+- (void)fetchReleasesForRepo:(NSString *)repo
+                    decision:(BOOL (^)(NSArray<NSDictionary *> *))decision
+                  completion:(void (^)(NSArray<NSDictionary *> *, NSError *))completion {
+    NSMutableArray<NSDictionary *> *accumulated = [NSMutableArray array];
+    [self fetchReleasePageForRepo:repo
+                             page:1
+                      accumulated:accumulated
+                         decision:decision
+                       completion:completion];
+}
+
+- (void)fetchReleasePageForRepo:(NSString *)repo
+                           page:(NSUInteger)page
+                    accumulated:(NSMutableArray<NSDictionary *> *)accumulated
+                       decision:(BOOL (^)(NSArray<NSDictionary *> *))decision
+                     completion:(void (^)(NSArray<NSDictionary *> *, NSError *))completion {
+    if (page > LCUpdaterReleaseMaxPages) {
+        completion([accumulated copy], nil);
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [self loadReleasePageForRepo:repo page:page completion:^(NSArray<NSDictionary *> *items, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            completion(nil, LCUpdateError(LCLocalized(@"更新失败")));
+            return;
+        }
+        if (error) {
+            completion(nil, error);
+            return;
+        }
+        [accumulated addObjectsFromArray:items ?: @[]];
+        NSArray<NSDictionary *> *snapshot = [accumulated copy];
+        BOOL finished = snapshot.count < LCUpdaterReleasePageSize ||
+                        page >= LCUpdaterReleaseMaxPages ||
+                        (decision && decision(snapshot));
+        if (finished) {
+            completion(snapshot, nil);
+            return;
+        }
+        [strongSelf fetchReleasePageForRepo:repo
+                                       page:page + 1
+                                accumulated:accumulated
+                                   decision:decision
+                                 completion:completion];
+    }];
+}
+
+- (NSString *)releasePageCacheKeyForRepo:(NSString *)repo page:(NSUInteger)page {
+    NSString *token = [[LCUpdaterService sharedService] gitHubToken] ?: @"";
+    NSString *auth = token.length ? LCSHA256Hex(token) : @"anonymous";
+    return [NSString stringWithFormat:@"%@|%lu|%@",
+            repo.lowercaseString, (unsigned long)page, auth];
+}
+
+- (void)pruneReleasePageCacheLocked {
+    if (_releasePageCache.count <= LCUpdaterReleasePageCacheLimit) {
+        return;
+    }
+    NSDate *now = [NSDate date];
+    NSMutableArray<NSString *> *remove = [NSMutableArray array];
+    for (NSString *key in _releasePageCache) {
+        NSDate *stored = _releasePageCache[key][@"date"];
+        if (![stored isKindOfClass:[NSDate class]] ||
+            [now timeIntervalSinceDate:stored] > LCUpdaterReleasePageCacheTTL) {
+            [remove addObject:key];
+        }
+    }
+    [_releasePageCache removeObjectsForKeys:remove];
+    if (_releasePageCache.count <= LCUpdaterReleasePageCacheLimit) {
+        return;
+    }
+    for (NSString *key in _releasePageCache.allKeys) {
+        [_releasePageCache removeObjectForKey:key];
+        if (_releasePageCache.count <= LCUpdaterReleasePageCacheLimit) {
+            break;
+        }
+    }
+}
+
+- (void)loadReleasePageForRepo:(NSString *)repo
+                          page:(NSUInteger)page
+                    completion:(LCUpdaterReleasePageCompletion)completion {
+    NSString *key = [self releasePageCacheKeyForRepo:repo page:page];
+    NSArray<NSDictionary *> *cached = nil;
+    BOOL isLeader = NO;
+    @synchronized (self) {
+        NSDictionary *entry = _releasePageCache[key];
+        NSDate *stored = entry[@"date"];
+        NSArray<NSDictionary *> *items = entry[@"items"];
+        if ([stored isKindOfClass:[NSDate class]] &&
+            [items isKindOfClass:[NSArray class]] &&
+            [[NSDate date] timeIntervalSinceDate:stored] <= LCUpdaterReleasePageCacheTTL) {
+            cached = items;
+        } else if (entry) {
+            [_releasePageCache removeObjectForKey:key];
+        }
+        if (!cached) {
+            NSMutableArray<LCUpdaterReleasePageCompletion> *waiters = _releasePageWaiters[key];
+            if (!waiters) {
+                waiters = [NSMutableArray array];
+                _releasePageWaiters[key] = waiters;
+                isLeader = YES;
+            }
+            if (completion) {
+                [waiters addObject:[completion copy]];
+            }
+        }
+    }
+    if (cached) {
+        if (completion) {
+            completion(cached, nil);
+        }
+        return;
+    }
+    if (!isLeader) {
+        return;
+    }
+
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/releases?per_page=%lu&page=%lu",
+        repo, (unsigned long)LCUpdaterReleasePageSize, (unsigned long)page]];
+    __weak typeof(self) weakSelf = self;
+    [self fetchJSON:url completion:^(id json, NSInteger status, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        NSMutableArray<NSDictionary *> *items = nil;
+        NSError *pageError = nil;
+        BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
+        if (error && !json) {
+            pageError = error;
+        } else if (status >= 400 || ![json isKindOfClass:[NSArray class]]) {
+            pageError = LCUpdateError([strongSelf messageForStatus:status tokenPresent:token]);
+        } else {
+            items = [NSMutableArray array];
+            for (id item in (NSArray *)json) {
+                if ([item isKindOfClass:[NSDictionary class]]) {
+                    [items addObject:(NSDictionary *)item];
+                }
+            }
+        }
+        NSArray<LCUpdaterReleasePageCompletion> *waiters = nil;
+        @synchronized (strongSelf) {
+            waiters = [strongSelf->_releasePageWaiters[key] copy];
+            [strongSelf->_releasePageWaiters removeObjectForKey:key];
+            if (items) {
+                strongSelf->_releasePageCache[key] = @{
+                    @"date": [NSDate date],
+                    @"items": [items copy],
+                };
+                [strongSelf pruneReleasePageCacheLocked];
+            }
+        }
+        NSArray<NSDictionary *> *result = items ? [items copy] : nil;
+        for (LCUpdaterReleasePageCompletion waiter in waiters) {
+            waiter(result, pageError);
+        }
+    }];
+}
+
 - (void)fetchLatestReleaseForRepo:(NSString *)repo
                         assetName:(NSString *)assetName
                preferredAssetName:(NSString *)preferredAssetName
                  installedVersion:(NSString *)installedVersion
                        completion:(void (^)(LCUpdaterSelfUpdateInfo *, NSError *))completion {
     NSString *normalized = LCNormalizeRepo(repo);
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", normalized]];
     void (^finishOnMain)(LCUpdaterSelfUpdateInfo *, NSError *) = ^(LCUpdaterSelfUpdateInfo *info, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -515,70 +733,50 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         });
     };
     __weak typeof(self) weakSelf = self;
-    [self fetchJSON:url completion:^(id json, NSInteger status, NSError *error) {
+    BOOL (^stopWhenStableMatch)(NSArray<NSDictionary *> *) = ^BOOL(NSArray<NSDictionary *> *releases) {
+        // Do not let the single-asset fallback stop pagination: a page may
+        // contain only one distinct .dylib while the tweak's preferred name
+        // appears in an older Release on a later page.
+        LCUpdaterReleaseSelection *selection = LCUpdaterSelectReleaseForDylib(
+            releases, assetName, preferredAssetName, NO);
+        return selection != nil && !selection.isPrerelease;
+    };
+    [self fetchReleasesForRepo:normalized decision:stopWhenStableMatch completion:^(NSArray<NSDictionary *> *releases, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) {
             finishOnMain(nil, LCUpdateError(LCLocalized(@"更新失败")));
             return;
         }
-        BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
-        if (error && !json) {
+        if (error) {
             finishOnMain(nil, error);
             return;
         }
-        if (status == 404) {
-            // "latest" 404s when the newest Release is a draft or a
-            // pre-release: fall back to the newest non-draft Release.
-            NSURL *listURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=8", normalized]];
-            [strongSelf fetchJSON:listURL completion:^(id list, NSInteger listStatus, NSError *listError) {
-                if (listStatus >= 400 || ![list isKindOfClass:[NSArray class]]) {
-                    finishOnMain(nil, listError ?: LCUpdateError([strongSelf messageForStatus:listStatus ?: status tokenPresent:token]));
-                    return;
-                }
-                LCUpdaterSelfUpdateInfo *found = nil;
-                NSError *ambiguousError = nil;
-                for (NSDictionary *item in (NSArray *)list) {
-                    if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
-                        continue;
-                    }
-                    found = [strongSelf infoFromReleaseJSON:item assetName:assetName preferredAssetName:preferredAssetName installedVersion:installedVersion];
-                    if (found) {
-                        break;
-                    }
-                    // Do not skip an ambiguous newest release in favour of
-                    // an older one: several .dylibs with nothing to pick
-                    // by is an error the user must resolve, not a reason
-                    // to offer a stale version.
-                    if (LCUpdaterDylibAssetsInReleaseJSON(item).count > 1) {
-                        ambiguousError = LCUpdateError(LCLocalized(@"这个 Release 里有多个 .dylib，请在更新源里指定资源名。"));
-                        break;
-                    }
-                }
-                if (ambiguousError) {
-                    finishOnMain(nil, ambiguousError);
-                    return;
-                }
-                if (!found) {
-                    finishOnMain(nil, LCUpdateError(LCLocalized(@"没有找到该仓库的 Release，或 Token 无权访问。")));
-                    return;
-                }
-                finishOnMain(found, nil);
-            }];
-            return;
-        }
-        if (status >= 400 || !LCSafeDictionary(json)) {
-            finishOnMain(nil, LCUpdateError([strongSelf messageForStatus:status tokenPresent:token]));
-            return;
-        }
-        LCUpdaterSelfUpdateInfo *info = [strongSelf infoFromReleaseJSON:json assetName:assetName preferredAssetName:preferredAssetName installedVersion:installedVersion];
-        if (!info) {
-            // Several .dylibs with nothing to pick by is a different
-            // problem from "no .dylib at all": say so, so the user can
-            // specify the asset name instead of retrying blindly.
-            NSString *message = LCUpdaterDylibAssetsInReleaseJSON(json).count > 1
-                ? LCLocalized(@"这个 Release 里有多个 .dylib，请在更新源里指定资源名。")
-                : LCLocalized(@"最新 Release 中没有可用的 .dylib 产物。");
+        LCUpdaterReleaseSelection *selection = LCUpdaterSelectReleaseForDylib(
+            releases ?: @[], assetName, preferredAssetName, YES);
+        if (!selection) {
+            NSArray<NSString *> *names = LCUpdaterDylibAssetNamesInReleases(releases ?: @[]);
+            NSString *message = nil;
+            if (names.count == 0) {
+                message = LCLocalized(@"Release 历史中没有 .dylib 产物。");
+            } else if (assetName.length) {
+                message = LCLocalizedFormat(
+                    @"最近 %lu 个 Release 中没有找到资源名 %@。请检查资源名或仓库。",
+                    (unsigned long)(LCUpdaterReleasePageSize * LCUpdaterReleaseMaxPages),
+                    assetName);
+            } else if (preferredAssetName.length) {
+                message = LCLocalizedFormat(
+                    @"Release 历史里有多个 .dylib，且没有找到与“%@”同名的资源；请在更新源中指定资源名。",
+                    preferredAssetName);
+            } else {
+                message = LCLocalized(@"Release 历史里有多个 .dylib，请在更新源中指定资源名。");
+            }
             finishOnMain(nil, LCUpdateError(message));
+            return;
+        }
+        LCUpdaterSelfUpdateInfo *info = [strongSelf infoFromSelection:selection
+                                                    installedVersion:installedVersion];
+        if (!info) {
+            finishOnMain(nil, LCUpdateError(LCLocalized(@"没有找到可用的 .dylib Release。")));
             return;
         }
         finishOnMain(info, nil);
@@ -588,7 +786,6 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 - (void)fetchDylibAssetNamesForRepo:(NSString *)repo
                          completion:(void (^)(NSArray<NSString *> *, NSError *))completion {
     NSString *normalized = LCNormalizeRepo(repo);
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", normalized]];
     void (^finishOnMain)(NSArray<NSString *> *, NSError *) = ^(NSArray<NSString *> *names, NSError *err) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -596,54 +793,12 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             }
         });
     };
-    __weak typeof(self) weakSelf = self;
-    [self fetchJSON:url completion:^(id json, NSInteger status, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) {
-            finishOnMain(nil, LCUpdateError(LCLocalized(@"更新失败")));
-            return;
-        }
-        if (error && !json) {
+    [self fetchReleasesForRepo:normalized decision:nil completion:^(NSArray<NSDictionary *> *releases, NSError *error) {
+        if (error) {
             finishOnMain(nil, error);
             return;
         }
-        void (^pickFromJSON)(id) = ^(id releaseJSON) {
-            NSMutableArray<NSString *> *names = [NSMutableArray array];
-            for (NSDictionary *asset in LCUpdaterDylibAssetsInReleaseJSON(LCSafeDictionary(releaseJSON))) {
-                NSString *name = LCSafeString(asset[@"name"]);
-                if (name.length) {
-                    [names addObject:name];
-                }
-            }
-            finishOnMain(names, nil);
-        };
-        if (status == 404) {
-            // Same fallback as fetchLatestReleaseForRepo: "latest" 404s
-            // when the newest Release is a draft or a pre-release.
-            NSURL *listURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=8", normalized]];
-            [strongSelf fetchJSON:listURL completion:^(id list, NSInteger listStatus, NSError *listError) {
-                if (listStatus >= 400 || ![list isKindOfClass:[NSArray class]]) {
-                    BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
-                    finishOnMain(nil, listError ?: LCUpdateError([strongSelf messageForStatus:listStatus ?: status tokenPresent:token]));
-                    return;
-                }
-                for (NSDictionary *item in (NSArray *)list) {
-                    if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
-                        continue;
-                    }
-                    pickFromJSON(item);
-                    return;
-                }
-                finishOnMain(@[], nil);
-            }];
-            return;
-        }
-        if (status >= 400 || !LCSafeDictionary(json)) {
-            BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
-            finishOnMain(nil, LCUpdateError([strongSelf messageForStatus:status tokenPresent:token]));
-            return;
-        }
-        pickFromJSON(json);
+        finishOnMain(LCUpdaterDylibAssetNamesInReleases(releases ?: @[]), nil);
     }];
 }
 
@@ -723,15 +878,20 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             done(NO, LCLocalized(@"下载大小与 GitHub Release 声明的不一致，已取消替换。"), NO);
             return;
         }
+        NSString *payloadSHA = LCSHA256HexOfData(data);
+        if (info.assetSHA256.length &&
+            [payloadSHA caseInsensitiveCompare:info.assetSHA256] != NSOrderedSame) {
+            done(NO, LCLocalized(@"下载内容与 GitHub Release 声明的 SHA-256 不一致，已取消替换。"), NO);
+            return;
+        }
         if (progress) {
             int64_t size = (int64_t)data.length;
             dispatch_async(dispatch_get_main_queue(), ^{
                 progress(size, size);
             });
         }
-        NSString *successMessage = LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", strongSelf.latestInfo.version ?: LCLocalized(@"新版本"));
-        NSString *installedVersion = strongSelf.latestInfo.version;
-        NSString *payloadSHA = LCSHA256HexOfData(data);
+        NSString *installedVersion = info.version;
+        NSString *successMessage = LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", installedVersion.length ? installedVersion : LCLocalized(@"新版本"));
         [strongSelf replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:^(BOOL ok, NSString *message, BOOL restart) {
             if (ok) {
                 // 1.5.10: tell the Tweaks tab the plugin is now the new

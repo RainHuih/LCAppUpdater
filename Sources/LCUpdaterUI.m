@@ -284,6 +284,11 @@ static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourc
 @property (nonatomic, copy, nullable) void (^onSaved)(void);
 @end
 
+@interface LCUpdaterTweakManageViewController : UITableViewController
+- (instancetype)initWithItem:(LCUpdaterTweakItem *)item onChange:(void (^)(void))onChange;
+- (void)refreshFromDisk;
+@end
+
 @interface LCUpdaterTweaksViewController : UITableViewController <UIDocumentPickerDelegate>
 - (instancetype)initWithFolder:(nullable NSString *)relativeFolderPath;
 @end
@@ -2143,6 +2148,10 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
 @interface LCUpdaterInstalledViewController : UITableViewController <UISearchResultsUpdating>
 @end
 
+@interface LCUpdaterInstalledManageViewController : UITableViewController
+- (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch * _Nullable)match;
+@end
+
 @implementation LCUpdaterInstalledViewController {
     LCUpdaterSnapshot *_snapshot;
     UIRefreshControl *_refresh;
@@ -2301,7 +2310,7 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
     id item = _groups[indexPath.section].items[indexPath.row];
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    // 1.5.0: compact rows — bundle ID moves to the Manage sheet / Versions
+    // 1.5.0: compact rows — bundle ID moves to the Manage page / Versions
     // page; every row gets a 管理 pill.
     if ([item isKindOfClass:[LCAppUpdateMatch class]]) {
         LCAppUpdateMatch *match = (LCAppUpdateMatch *)item;
@@ -2321,12 +2330,10 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
                 actionStyle:LCPillStyleNeutral];
         [cell setActionAccessibilityLabel:LCLocalizedFormat(@"管理 %@", match.installed.displayName)];
         __weak typeof(self) weakSelf = self;
-        __weak LCUpdaterAppCell *weakCell = cell;
         cell.actionHandler = ^{
             LCUpdaterInstalledViewController *controller = weakSelf;
-            LCUpdaterAppCell *tappedCell = weakCell;
-            if (controller && tappedCell) {
-                [controller showManageSheetForApp:match.installed match:match indexPath:[controller.tableView indexPathForCell:tappedCell]];
+            if (controller) {
+                [controller showManagePageForApp:match.installed match:match];
             }
         };
     } else {
@@ -2342,106 +2349,22 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
                 actionStyle:LCPillStyleNeutral];
         [cell setActionAccessibilityLabel:LCLocalizedFormat(@"管理 %@", app.displayName)];
         __weak typeof(self) weakSelf = self;
-        __weak LCUpdaterAppCell *weakCell = cell;
         cell.actionHandler = ^{
             LCUpdaterInstalledViewController *controller = weakSelf;
-            LCUpdaterAppCell *tappedCell = weakCell;
-            if (controller && tappedCell) {
-                [controller showManageSheetForApp:app match:nil indexPath:[controller.tableView indexPathForCell:tappedCell]];
+            if (controller) {
+                [controller showManagePageForApp:app match:nil];
             }
         };
     }
     return cell;
 }
-/// 1.5.1: compact Manage sheet — at most 4 actions + Cancel. Version
-/// history lives on the row tap (Versions page) and Copy bundle ID moved
-/// there too, so the sheet keeps only: update / reinstall / bind / uninstall.
-- (void)showManageSheetForApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match indexPath:(NSIndexPath *)indexPath {
-    NSString *message = LCLocalizedFormat(@"%@ · %@", app.version ?: @"?", app.bundleIdentifier ?: @"");
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:app.displayName
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    if (indexPath) {
-        sheet.popoverPresentationController.sourceView = self.tableView;
-        sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
-    }
-    __weak typeof(self) weakSelf = self;
-    if (match && match.hasUpdate) {
-        LCSourceVersion *latest = match.sourceApp.latestVersion;
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalizedFormat(@"更新到 %@", latest.displayVersion ?: @"")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (!controller || !latest.downloadURL) {
-                return;
-            }
-            LCUpdaterConfirmInstall(controller, app.displayName, app.version, latest.displayVersion, latest, LCLocalized(@"更新"), ^{
-                LCDismissAndInstall(controller, latest.downloadURL);
-            });
-        }]];
-    }
-    // Reinstall: the exact installed version when the source still lists
-    // it, otherwise the latest version. Unmatched apps have no download
-    // URL, so they get no reinstall action.
-    LCSourceVersion *reinstall = nil;
-    if (match) {
-        for (LCSourceVersion *version in match.allVersions) {
-            if ([version matchesInstalled:app]) {
-                reinstall = version;
-                break;
-            }
-        }
-        if (!reinstall) {
-            reinstall = match.sourceApp.latestVersion;
-        }
-    }
-    if (reinstall && reinstall.downloadURL) {
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重装")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (!controller) {
-                return;
-            }
-            LCUpdaterConfirmInstall(controller, app.displayName, app.version, reinstall.displayVersion, reinstall, LCLocalized(@"重装"), ^{
-                LCDismissAndInstall(controller, reinstall.downloadURL);
-            });
-        }]];
-    }
-    // 1.5.1: bind an update source. Unmatched apps get "绑定更新源";
-    // binding-derived matches get "更换绑定" (unbind lives inside the
-    // picker). Auto-matched apps need none of these.
-    if (!match) {
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"绑定更新源")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller showBindPickerForApp:app indexPath:indexPath];
-            }
-        }]];
-    } else if (match.bound) {
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"更换绑定")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller showBindPickerForApp:app indexPath:indexPath];
-            }
-        }]];
-    }
-    if (!app.isShared) {
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"卸载")
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller confirmUninstallApp:app];
-            }
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
+/// 1.5.12: Manage now opens a page instead of a system action sheet, so app
+/// details, update state, binding state and destructive actions have room to
+/// breathe. Tapping the row itself still opens version history.
+- (void)showManagePageForApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
+    LCUpdaterInstalledManageViewController *page =
+        [[LCUpdaterInstalledManageViewController alloc] initWithApp:app match:match];
+    [self.navigationController pushViewController:page animated:YES];
 }
 
 /// Normalized name for bind-candidate matching: lowercase, alphanumeric
@@ -2462,238 +2385,6 @@ static NSString *LCBindNormalizedName(NSString *name) {
     return out;
 }
 
-/// 1.5.1: bind picker — candidate source apps from the current snapshot
-/// that plausibly ARE this app: same bundle ID, same normalized name, or
-/// no bundle ID at all (JSON apps without one can never match by
-/// themselves). One candidate → confirm; several → pick; none → manual
-/// entry of a GitHub repo or JSON source URL.
-- (void)showBindPickerForApp:(LCInstalledApp *)app indexPath:(NSIndexPath *)indexPath {
-    NSArray<LCSourceApp *> *library = _snapshot.library ?: @[];
-    NSString *wantedName = LCBindNormalizedName(app.displayName);
-    NSMutableArray<LCSourceApp *> *candidates = [NSMutableArray array];
-    for (LCSourceApp *sourceApp in library) {
-        BOOL sameID = sourceApp.bundleIdentifier.length &&
-            [sourceApp.bundleIdentifier caseInsensitiveCompare:app.bundleIdentifier] == NSOrderedSame;
-        BOOL sameName = wantedName.length && [LCBindNormalizedName(sourceApp.name) isEqualToString:wantedName];
-        BOOL noID = sourceApp.bundleIdentifier.length == 0;
-        if (sameID || sameName || noID) {
-            [candidates addObject:sourceApp];
-        }
-    }
-    BOOL hasBinding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:app.bundleIdentifier] != nil;
-    if (candidates.count == 0) {
-        if (!hasBinding) {
-            [self showManualBindEntryForApp:app];
-            return;
-        }
-        // No candidates but a binding exists: still offer unbind + manual.
-    } else if (candidates.count == 1 && !hasBinding) {
-        [self confirmBindApp:app toSourceApp:candidates.firstObject];
-        return;
-    }
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定更新源")
-                                                                   message:app.displayName
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    if (indexPath) {
-        sheet.popoverPresentationController.sourceView = self.tableView;
-        sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
-    }
-    __weak typeof(self) weakSelf = self;
-    for (LCSourceApp *candidate in candidates) {
-        NSString *title = candidate.sourceName.length
-            ? [NSString stringWithFormat:@"%@ · %@", candidate.name, candidate.sourceName]
-            : candidate.name;
-        [sheet addAction:[UIAlertAction actionWithTitle:title
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller confirmBindApp:app toSourceApp:candidate];
-            }
-        }]];
-    }
-    if (hasBinding) {
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"解除绑定")
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller unbindApp:app];
-            }
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"手动输入…")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (controller) {
-            [controller showManualBindEntryForApp:app];
-        }
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-
-- (void)confirmBindApp:(LCInstalledApp *)app toSourceApp:(LCSourceApp *)sourceApp {
-    NSString *detail = sourceApp.sourceName.length
-        ? [NSString stringWithFormat:@"%@ · %@", sourceApp.name, sourceApp.sourceName]
-        : sourceApp.name;
-    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定更新源？")
-                                                                     message:[NSString stringWithFormat:@"%@\n%@", app.displayName, detail]
-                                                              preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"绑定") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (controller) {
-            [controller bindApp:app toSourceApp:sourceApp];
-        }
-    }]];
-    [self presentViewController:confirm animated:YES completion:nil];
-}
-
-- (void)bindApp:(LCInstalledApp *)app toSourceApp:(LCSourceApp *)sourceApp {
-    NSMutableDictionary *binding = [NSMutableDictionary dictionary];
-    if (sourceApp.isGitHub) {
-        binding[@"kind"] = @"github";
-        binding[@"repo"] = sourceApp.gitHubFullName ?: @"";
-        binding[@"sourceName"] = sourceApp.sourceName ?: @"";
-    } else {
-        binding[@"kind"] = @"json";
-        binding[@"url"] = sourceApp.sourceURL.absoluteString ?: @"";
-        binding[@"sourceName"] = sourceApp.sourceName ?: @"";
-    }
-    binding[@"appName"] = sourceApp.name ?: @"";
-    [[LCUpdaterService sharedService] saveAppBinding:binding forBundleIdentifier:app.bundleIdentifier];
-    [self manualRefresh];
-}
-
-/// Manual bind entry: a GitHub repo (owner/repo or link) or a JSON source
-/// URL. The source is added with the existing add-source validation and
-/// only then is the binding saved; on error nothing is saved.
-- (void)showManualBindEntryForApp:(LCInstalledApp *)app {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定更新源")
-                                                                   message:LCLocalized(@"输入 GitHub 仓库（owner/repo）或 JSON 源地址。会先添加为软件源，再绑定到这个应用。")
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = LCLocalized(@"owner/repo 或 https://example.com/apps.json");
-        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
-        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        textField.autocorrectionType = UITextAutocorrectionTypeNo;
-        textField.keyboardType = UIKeyboardTypeURL;
-    }];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"绑定") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        NSString *input = alert.textFields.firstObject.text;
-        if (!controller || !input.length) {
-            return;
-        }
-        LCUpdaterService *service = [LCUpdaterService sharedService];
-        NSMutableDictionary *binding = [NSMutableDictionary dictionary];
-        if ([LCUpdaterService inputLooksLikeGitHubRepo:input]) {
-            NSString *owner = nil;
-            NSString *repoName = nil;
-            if (![LCGitHubRepo parseInput:input owner:&owner repo:&repoName]) {
-                [controller showBindError:LCLocalized(@"无法识别为 GitHub 仓库链接，请使用 https://github.com/owner/repo 或 owner/repo。")];
-                return;
-            }
-            NSError *addError = [service addGitHubRepoFromInput:input];
-            if (addError && addError.code != 5) { // 5 = already added: fine, bind to it
-                [controller showBindError:addError.localizedDescription];
-                return;
-            }
-            binding[@"kind"] = @"github";
-            binding[@"repo"] = [NSString stringWithFormat:@"%@/%@", owner, repoName];
-            binding[@"sourceName"] = [NSString stringWithFormat:@"GitHub · %@/%@", owner, repoName];
-        } else {
-            NSError *addError = [service addJSONSourceURLString:input];
-            if (addError && addError.code != 3) { // 3 = already added: fine, bind to it
-                [controller showBindError:addError.localizedDescription];
-                return;
-            }
-            NSURL *url = LCSafeURL([input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]], nil);
-            binding[@"kind"] = @"json";
-            binding[@"url"] = url.absoluteString ?: input;
-            binding[@"sourceName"] = url.absoluteString ?: input;
-        }
-        binding[@"appName"] = app.displayName ?: @"";
-        [service saveAppBinding:binding forBundleIdentifier:app.bundleIdentifier];
-        [controller manualRefresh];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-/// Unbind: remove the entry; the app returns to unmatched.
-- (void)unbindApp:(LCInstalledApp *)app {
-    [[LCUpdaterService sharedService] removeAppBindingForBundleIdentifier:app.bundleIdentifier];
-    [self manualRefresh];
-}
-
-- (void)showBindError:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定失败")
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-/// 1.5.0: two-step uninstall — confirm, then (when data containers
-/// exist) ask whether to delete app data too.
-- (void)confirmUninstallApp:(LCInstalledApp *)app {
-    NSArray<NSString *> *containers = [[LCUpdaterService sharedService] dataContainerPathsForApp:app];
-    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"卸载 %@？", app.displayName)
-                                                                     message:LCLocalized(@"这会删除应用本身。LiveContainer 的应用列表在下次打开时刷新。")
-                                                              preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"卸载") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (!controller) {
-            return;
-        }
-        if (containers.count == 0) {
-            [controller runUninstallApp:app deleteData:NO];
-            return;
-        }
-        UIAlertController *data = [UIAlertController alertControllerWithTitle:LCLocalized(@"同时删除应用数据？")
-                                                                      message:LCLocalizedFormat(@"找到 %lu 个数据目录（存档、设置等）。删除后无法恢复；钥匙串里的残留项无法从插件中清除。", (unsigned long)containers.count)
-                                                               preferredStyle:UIAlertControllerStyleAlert];
-        [data addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保留数据") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller runUninstallApp:app deleteData:NO];
-            }
-        }]];
-        [data addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除数据") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller) {
-                [controller runUninstallApp:app deleteData:YES];
-            }
-        }]];
-        [controller presentViewController:data animated:YES completion:nil];
-    }]];
-    [self presentViewController:confirm animated:YES completion:nil];
-}
-
-- (void)runUninstallApp:(LCInstalledApp *)app deleteData:(BOOL)deleteData {
-    __weak typeof(self) weakSelf = self;
-    [[LCUpdaterService sharedService] uninstallInstalledApp:app deleteData:deleteData completion:^(BOOL success, NSString *message) {
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (!controller) {
-            return;
-        }
-        UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"已卸载") : LCLocalized(@"卸载失败")
-                                                                        message:message
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
-        [controller presentViewController:result animated:YES completion:nil];
-        if (success) {
-            [controller manualRefresh];
-        }
-    }];
-}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (_groups.count == 0 || indexPath.section >= (NSInteger)_groups.count ||
@@ -2719,6 +2410,735 @@ static NSString *LCBindNormalizedName(NSString *name) {
                                                                                           iconURL:match ? match.sourceApp.iconURL : nil];
     [self.navigationController pushViewController:page animated:YES];
 }
+@end
+
+typedef NS_ENUM(NSInteger, LCUpdaterManageSectionKind) {
+    LCUpdaterManageSectionActions = 0,
+    LCUpdaterManageSectionSource,
+    LCUpdaterManageSectionInfo,
+    LCUpdaterManageSectionDanger,
+};
+
+typedef NS_ENUM(NSInteger, LCUpdaterManageActionRow) {
+    LCUpdaterManageActionUpdate = 0,
+    LCUpdaterManageActionReinstall,
+};
+
+typedef NS_ENUM(NSInteger, LCUpdaterManageSourceRow) {
+    LCUpdaterManageSourceStatus = 0,
+    LCUpdaterManageSourceBind,
+    LCUpdaterManageSourceChange,
+    LCUpdaterManageSourceUnbind,
+};
+
+static BOOL LCUpdaterSameInstalledApp(LCInstalledApp *a, LCInstalledApp *b) {
+    if (!a || !b) {
+        return NO;
+    }
+    if (a == b) {
+        return YES;
+    }
+    if (a.bundlePath.length && b.bundlePath.length) {
+        return [a.bundlePath isEqualToString:b.bundlePath];
+    }
+    NSString *aFolder = a.folderName ?: @"";
+    NSString *bFolder = b.folderName ?: @"";
+    return a.bundleIdentifier.length && b.bundleIdentifier.length &&
+        [a.bundleIdentifier caseInsensitiveCompare:b.bundleIdentifier] == NSOrderedSame &&
+        [aFolder isEqualToString:bFolder];
+}
+
+static NSString *LCUpdaterBindingDisplayName(NSDictionary *binding) {
+    NSString *name = LCSafeString(binding[@"sourceName"]);
+    if (name.length) {
+        return name;
+    }
+    name = LCSafeString(binding[@"repo"]);
+    if (name.length) {
+        return name;
+    }
+    return LCSafeString(binding[@"url"]) ?: @"";
+}
+
+static void LCUpdaterStyleManageCell(UITableViewCell *cell,
+                                     NSString *symbol,
+                                     UIColor *tint,
+                                     UIColor *titleColor) {
+    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
+    cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    cell.textLabel.textColor = titleColor ?: [UIColor labelColor];
+    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
+    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    if (symbol.length) {
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
+        cell.imageView.image = [UIImage systemImageNamed:symbol withConfiguration:config];
+        cell.imageView.tintColor = tint ?: [UIColor systemBlueColor];
+    } else {
+        cell.imageView.image = nil;
+        cell.imageView.tintColor = nil;
+    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+}
+
+@implementation LCUpdaterInstalledManageViewController {
+    LCInstalledApp *_app;
+    LCAppUpdateMatch *_match;
+    LCUpdaterSnapshot *_snapshot;
+    NSDictionary<NSString *, id> *_binding;
+    NSMutableArray<NSNumber *> *_sections;
+}
+
+- (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _app = app;
+        _match = match;
+        _snapshot = [LCUpdaterService sharedService].latestSnapshot;
+        _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:app.bundleIdentifier];
+        _sections = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LCLocalized(@"管理");
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 60;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(snapshotArrived:)
+                                                 name:LCUpdaterSnapshotDidRefreshNotification
+                                               object:nil];
+    [self applySnapshot:_snapshot];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *header = self.tableView.tableHeaderView;
+    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+        [self refreshHeader];
+    }
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)snapshotArrived:(NSNotification *)note {
+    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
+        [self applySnapshot:note.object];
+    }
+}
+
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    if (snapshot) {
+        _snapshot = snapshot;
+        for (LCInstalledApp *app in snapshot.installedApps) {
+            if (LCUpdaterSameInstalledApp(app, _app)) {
+                _app = app;
+                break;
+            }
+        }
+        _match = nil;
+        NSMutableArray<LCAppUpdateMatch *> *matches = [NSMutableArray array];
+        [matches addObjectsFromArray:snapshot.updates ?: @[]];
+        [matches addObjectsFromArray:snapshot.upToDate ?: @[]];
+        for (LCAppUpdateMatch *match in matches) {
+            if (LCUpdaterSameInstalledApp(match.installed, _app)) {
+                _match = match;
+                _app = match.installed;
+                break;
+            }
+        }
+    }
+    _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:_app.bundleIdentifier];
+    [self rebuildSections];
+    [self refreshHeader];
+    [self.tableView reloadData];
+}
+
+- (void)rebuildSections {
+    [_sections removeAllObjects];
+    if ([self actionRows].count) {
+        [_sections addObject:@(LCUpdaterManageSectionActions)];
+    }
+    [_sections addObject:@(LCUpdaterManageSectionSource)];
+    if (_app.bundleIdentifier.length) {
+        [_sections addObject:@(LCUpdaterManageSectionInfo)];
+    }
+    if (!_app.isShared) {
+        [_sections addObject:@(LCUpdaterManageSectionDanger)];
+    }
+}
+
+- (LCUpdaterManageSectionKind)sectionKind:(NSInteger)section {
+    return (LCUpdaterManageSectionKind)_sections[section].integerValue;
+}
+
+- (LCSourceVersion *)updateVersion {
+    if (!_match.hasUpdate) {
+        return nil;
+    }
+    LCSourceVersion *latest = _match.sourceApp.latestVersion;
+    return latest.downloadURL ? latest : nil;
+}
+
+- (LCSourceVersion *)reinstallVersion {
+    if (!_match) {
+        return nil;
+    }
+    LCSourceVersion *selected = nil;
+    for (LCSourceVersion *version in _match.allVersions) {
+        if ([version matchesInstalled:_app]) {
+            selected = version;
+            break;
+        }
+    }
+    if (!selected) {
+        selected = _match.sourceApp.latestVersion;
+    }
+    return selected.downloadURL ? selected : nil;
+}
+
+- (NSArray<NSNumber *> *)actionRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+    if ([self updateVersion]) {
+        [rows addObject:@(LCUpdaterManageActionUpdate)];
+    }
+    if ([self reinstallVersion]) {
+        [rows addObject:@(LCUpdaterManageActionReinstall)];
+    }
+    return rows;
+}
+
+- (NSArray<NSNumber *> *)sourceRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray arrayWithObject:@(LCUpdaterManageSourceStatus)];
+    BOOL bound = _match.bound || (!_match && _binding != nil);
+    if (bound) {
+        [rows addObject:@(LCUpdaterManageSourceChange)];
+        [rows addObject:@(LCUpdaterManageSourceUnbind)];
+    } else if (!_match && _app.bundleIdentifier.length) {
+        [rows addObject:@(LCUpdaterManageSourceBind)];
+    }
+    return rows;
+}
+
+- (void)refreshHeader {
+    CGFloat width = self.tableView.bounds.size.width ?: self.view.bounds.size.width;
+    UIView *header = LCMakeAppSummaryHeader(width,
+                                            _app.displayName,
+                                            _app,
+                                            _match,
+                                            _app.bundleIdentifier,
+                                            _match.sourceApp.iconURL,
+                                            _match.allVersions ?: @[]);
+    LCSizeTableHeader(self.tableView, header);
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return (NSInteger)_sections.count;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sectionKind:section]) {
+        case LCUpdaterManageSectionActions:
+            return (NSInteger)[self actionRows].count;
+        case LCUpdaterManageSectionSource:
+            return (NSInteger)[self sourceRows].count;
+        case LCUpdaterManageSectionInfo:
+        case LCUpdaterManageSectionDanger:
+            return 1;
+    }
+    return 0;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sectionKind:section]) {
+        case LCUpdaterManageSectionActions:
+            return LCLocalized(@"更新与安装");
+        case LCUpdaterManageSectionSource:
+            return LCLocalized(@"更新源");
+        case LCUpdaterManageSectionInfo:
+            return LCLocalized(@"应用信息");
+        case LCUpdaterManageSectionDanger:
+            return LCLocalized(@"危险操作");
+    }
+    return nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sectionKind:section]) {
+        case LCUpdaterManageSectionSource: {
+            if (_match.bound) {
+                return LCLocalized(@"已手动绑定这个更新源。");
+            }
+            if (!_match && _binding) {
+                return LCLocalized(@"已保存的绑定源当前不可用，请更换或解除绑定。");
+            }
+            if (_match) {
+                return LCLocalized(@"按包名自动匹配更新源。");
+            }
+            return LCLocalized(@"未匹配更新源。");
+        }
+        case LCUpdaterManageSectionInfo:
+            return _app.isShared
+                ? LCLocalized(@"共享应用不提供卸载。")
+                : LCLocalized(@"点按包名可复制。");
+        default:
+            return nil;
+    }
+}
+
+- (NSString *)sourceStatusTitle {
+    if (_match.bound) {
+        return LCLocalized(@"已绑定");
+    }
+    if (!_match && _binding) {
+        return LCLocalized(@"绑定失效");
+    }
+    if (_match) {
+        return LCLocalized(@"自动匹配");
+    }
+    return LCLocalized(@"未绑定");
+}
+
+- (NSString *)sourceStatusDetail {
+    if (_match.bound) {
+        return LCUpdaterBindingDisplayName(_binding).length
+            ? LCUpdaterBindingDisplayName(_binding)
+            : (_match.sourceApp.sourceName ?: @"");
+    }
+    if (!_match && _binding) {
+        return LCUpdaterBindingDisplayName(_binding);
+    }
+    if (_match) {
+        return _match.sourceApp.sourceName ?: @"";
+    }
+    return LCLocalized(@"未绑定");
+}
+
+- (UITableViewCell *)actionCellForTableView:(UITableView *)tableView
+                                        row:(LCUpdaterManageActionRow)row {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-action"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"manage-action"];
+    }
+    LCSourceVersion *version = row == LCUpdaterManageActionUpdate
+        ? [self updateVersion]
+        : [self reinstallVersion];
+    NSString *title = row == LCUpdaterManageActionUpdate
+        ? LCLocalizedFormat(@"更新到 %@", version.displayVersion ?: @"?")
+        : LCLocalized(@"重装");
+    NSMutableArray<NSString *> *meta = [NSMutableArray array];
+    if (version.displayVersion.length) {
+        [meta addObject:version.displayVersion];
+    }
+    NSString *size = LCFormatSize(version.size);
+    if (size.length) {
+        [meta addObject:size];
+    }
+    NSString *date = LCFormatDate(version.releaseDate);
+    if (date.length) {
+        [meta addObject:date];
+    }
+    LCUpdaterStyleManageCell(cell,
+                             row == LCUpdaterManageActionUpdate ? @"arrow.down.circle" : @"arrow.clockwise",
+                             [UIColor systemBlueColor],
+                             [UIColor systemBlueColor]);
+    cell.textLabel.text = title;
+    cell.detailTextLabel.text = [meta componentsJoinedByString:@" · "];
+    return cell;
+}
+
+- (UITableViewCell *)sourceCellForTableView:(UITableView *)tableView
+                                        row:(LCUpdaterManageSourceRow)row {
+    if (row == LCUpdaterManageSourceStatus) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-source-status"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                          reuseIdentifier:@"manage-source-status"];
+        }
+        LCUpdaterStyleManageCell(cell, @"link", [UIColor secondaryLabelColor], [UIColor labelColor]);
+        cell.textLabel.text = LCLocalized(@"当前更新源");
+        NSString *statusTitle = [self sourceStatusTitle];
+        NSString *statusDetail = [self sourceStatusDetail];
+        cell.detailTextLabel.text = statusDetail.length
+            ? [NSString stringWithFormat:@"%@ · %@", statusTitle, statusDetail]
+            : statusTitle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-source-action"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"manage-source-action"];
+    }
+    BOOL destructive = row == LCUpdaterManageSourceUnbind;
+    NSString *symbol = row == LCUpdaterManageSourceBind ? @"plus.circle"
+        : (row == LCUpdaterManageSourceChange ? @"arrow.triangle.2.circlepath" : @"minus.circle");
+    NSString *title = row == LCUpdaterManageSourceBind ? LCLocalized(@"绑定更新源")
+        : (row == LCUpdaterManageSourceChange ? LCLocalized(@"更换绑定") : LCLocalized(@"解除绑定"));
+    LCUpdaterStyleManageCell(cell,
+                             symbol,
+                             destructive ? [UIColor systemRedColor] : [UIColor systemBlueColor],
+                             destructive ? [UIColor systemRedColor] : [UIColor systemBlueColor]);
+    cell.textLabel.text = title;
+    cell.detailTextLabel.text = row == LCUpdaterManageSourceBind
+        ? LCLocalized(@"从软件源选择，或手动输入仓库/地址。")
+        : LCUpdaterBindingDisplayName(_binding);
+    return cell;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    switch ([self sectionKind:indexPath.section]) {
+        case LCUpdaterManageSectionActions: {
+            NSArray<NSNumber *> *rows = [self actionRows];
+            return [self actionCellForTableView:tableView
+                                            row:(LCUpdaterManageActionRow)rows[indexPath.row].integerValue];
+        }
+        case LCUpdaterManageSectionSource: {
+            NSArray<NSNumber *> *rows = [self sourceRows];
+            return [self sourceCellForTableView:tableView
+                                            row:(LCUpdaterManageSourceRow)rows[indexPath.row].integerValue];
+        }
+        case LCUpdaterManageSectionInfo: {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-copy"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                              reuseIdentifier:@"manage-copy"];
+            }
+            LCUpdaterStyleManageCell(cell, @"doc.on.doc", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+            cell.textLabel.text = LCLocalized(@"复制包名");
+            cell.detailTextLabel.text = _app.bundleIdentifier;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        case LCUpdaterManageSectionDanger: {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-danger"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                              reuseIdentifier:@"manage-danger"];
+            }
+            LCUpdaterStyleManageCell(cell, @"trash", [UIColor systemRedColor], [UIColor systemRedColor]);
+            cell.textLabel.text = LCLocalized(@"卸载");
+            return cell;
+        }
+    }
+    return [[UITableViewCell alloc] init];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    LCUpdaterLightHaptic();
+    switch ([self sectionKind:indexPath.section]) {
+        case LCUpdaterManageSectionActions: {
+            NSArray<NSNumber *> *rows = [self actionRows];
+            LCUpdaterManageActionRow row =
+                (LCUpdaterManageActionRow)rows[indexPath.row].integerValue;
+            LCSourceVersion *version = row == LCUpdaterManageActionUpdate
+                ? [self updateVersion]
+                : [self reinstallVersion];
+            if (!version.downloadURL) {
+                return;
+            }
+            NSString *action = row == LCUpdaterManageActionUpdate
+                ? LCLocalized(@"更新")
+                : LCLocalized(@"重装");
+            __weak typeof(self) weakSelf = self;
+            LCUpdaterConfirmInstall(self, _app.displayName, _app.version,
+                                    version.displayVersion, version, action, ^{
+                LCUpdaterInstalledManageViewController *controller = weakSelf;
+                if (controller) {
+                    LCDismissAndInstall(controller, version.downloadURL);
+                }
+            });
+            return;
+        }
+        case LCUpdaterManageSectionSource: {
+            NSArray<NSNumber *> *rows = [self sourceRows];
+            LCUpdaterManageSourceRow row =
+                (LCUpdaterManageSourceRow)rows[indexPath.row].integerValue;
+            if (row == LCUpdaterManageSourceStatus) {
+                return;
+            }
+            if (row == LCUpdaterManageSourceBind || row == LCUpdaterManageSourceChange) {
+                [self showBindPickerForApp:_app indexPath:indexPath];
+            } else if (row == LCUpdaterManageSourceUnbind) {
+                [self unbindApp:_app];
+            }
+            return;
+        }
+        case LCUpdaterManageSectionInfo:
+            [UIPasteboard generalPasteboard].string = _app.bundleIdentifier;
+            [self showManageAlertWithTitle:LCLocalized(@"已复制")
+                                   message:_app.bundleIdentifier
+                                      popOnOK:NO];
+            return;
+        case LCUpdaterManageSectionDanger:
+            [self confirmUninstallApp:_app];
+            return;
+    }
+}
+
+- (void)showManageAlertWithTitle:(NSString *)title
+                         message:(NSString *)message
+                        popOnOK:(BOOL)popOnOK {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好")
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(__unused UIAlertAction *action) {
+        if (!popOnOK) {
+            return;
+        }
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        [controller.navigationController popViewControllerAnimated:YES];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)refreshAfterSourceChange {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                                                            object:snapshot];
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        if (controller) {
+            [controller applySnapshot:snapshot];
+        }
+    }];
+}
+
+/// Candidate source apps that plausibly ARE this app: same bundle ID, same
+/// normalized name, or no bundle ID at all. One candidate → confirm; several
+/// → pick; none → manual entry of a GitHub repo or JSON source URL.
+- (void)showBindPickerForApp:(LCInstalledApp *)app indexPath:(NSIndexPath *)indexPath {
+    NSArray<LCSourceApp *> *library = _snapshot.library ?: @[];
+    NSString *wantedName = LCBindNormalizedName(app.displayName);
+    NSMutableArray<LCSourceApp *> *candidates = [NSMutableArray array];
+    for (LCSourceApp *sourceApp in library) {
+        BOOL sameID = sourceApp.bundleIdentifier.length &&
+            [sourceApp.bundleIdentifier caseInsensitiveCompare:app.bundleIdentifier] == NSOrderedSame;
+        BOOL sameName = wantedName.length && [LCBindNormalizedName(sourceApp.name) isEqualToString:wantedName];
+        BOOL noID = sourceApp.bundleIdentifier.length == 0;
+        if (sameID || sameName || noID) {
+            [candidates addObject:sourceApp];
+        }
+    }
+    BOOL hasBinding = _binding != nil;
+    if (candidates.count == 0) {
+        if (!hasBinding) {
+            [self showManualBindEntryForApp:app];
+            return;
+        }
+    } else if (candidates.count == 1 && !hasBinding) {
+        [self confirmBindApp:app toSourceApp:candidates.firstObject];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定更新源")
+                                                                   message:app.displayName
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    if (indexPath) {
+        sheet.popoverPresentationController.sourceView = self.tableView;
+        sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
+    }
+    __weak typeof(self) weakSelf = self;
+    for (LCSourceApp *candidate in candidates) {
+        NSString *title = candidate.sourceName.length
+            ? [NSString stringWithFormat:@"%@ · %@", candidate.name, candidate.sourceName]
+            : candidate.name;
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledManageViewController *controller = weakSelf;
+            if (controller) {
+                [controller confirmBindApp:app toSourceApp:candidate];
+            }
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"手动输入…")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        if (controller) {
+            [controller showManualBindEntryForApp:app];
+        }
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消")
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)confirmBindApp:(LCInstalledApp *)app toSourceApp:(LCSourceApp *)sourceApp {
+    NSString *detail = sourceApp.sourceName.length
+        ? [NSString stringWithFormat:@"%@ · %@", sourceApp.name, sourceApp.sourceName]
+        : sourceApp.name;
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定更新源？")
+                                                                     message:[NSString stringWithFormat:@"%@\n%@", app.displayName, detail]
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"绑定") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        if (controller) {
+            [controller bindApp:app toSourceApp:sourceApp];
+        }
+    }]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+- (void)bindApp:(LCInstalledApp *)app toSourceApp:(LCSourceApp *)sourceApp {
+    NSMutableDictionary *binding = [NSMutableDictionary dictionary];
+    if (sourceApp.isGitHub) {
+        binding[@"kind"] = @"github";
+        binding[@"repo"] = sourceApp.gitHubFullName ?: @"";
+        binding[@"sourceName"] = sourceApp.sourceName ?: @"";
+    } else {
+        binding[@"kind"] = @"json";
+        binding[@"url"] = sourceApp.sourceURL.absoluteString ?: @"";
+        binding[@"sourceName"] = sourceApp.sourceName ?: @"";
+    }
+    binding[@"appName"] = sourceApp.name ?: @"";
+    [[LCUpdaterService sharedService] saveAppBinding:binding forBundleIdentifier:app.bundleIdentifier];
+    [self refreshAfterSourceChange];
+}
+
+- (void)showManualBindEntryForApp:(LCInstalledApp *)app {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"绑定更新源")
+                                                                   message:LCLocalized(@"输入 GitHub 仓库（owner/repo）或 JSON 源地址。会先添加为软件源，再绑定到这个应用。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = LCLocalized(@"owner/repo 或 https://example.com/apps.json");
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.keyboardType = UIKeyboardTypeURL;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"绑定") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        NSString *input = alert.textFields.firstObject.text;
+        if (!controller || !input.length) {
+            return;
+        }
+        LCUpdaterService *service = [LCUpdaterService sharedService];
+        NSMutableDictionary *binding = [NSMutableDictionary dictionary];
+        if ([LCUpdaterService inputLooksLikeGitHubRepo:input]) {
+            NSString *owner = nil;
+            NSString *repoName = nil;
+            if (![LCGitHubRepo parseInput:input owner:&owner repo:&repoName]) {
+                [controller showBindError:LCLocalized(@"无法识别为 GitHub 仓库链接，请使用 https://github.com/owner/repo 或 owner/repo。")];
+                return;
+            }
+            NSError *addError = [service addGitHubRepoFromInput:input];
+            if (addError && addError.code != 5) {
+                [controller showBindError:addError.localizedDescription];
+                return;
+            }
+            binding[@"kind"] = @"github";
+            binding[@"repo"] = [NSString stringWithFormat:@"%@/%@", owner, repoName];
+            binding[@"sourceName"] = [NSString stringWithFormat:@"GitHub · %@/%@", owner, repoName];
+        } else {
+            NSError *addError = [service addJSONSourceURLString:input];
+            if (addError && addError.code != 3) {
+                [controller showBindError:addError.localizedDescription];
+                return;
+            }
+            NSURL *url = LCSafeURL([input stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]], nil);
+            binding[@"kind"] = @"json";
+            binding[@"url"] = url.absoluteString ?: input;
+            binding[@"sourceName"] = url.absoluteString ?: input;
+        }
+        binding[@"appName"] = app.displayName ?: @"";
+        [service saveAppBinding:binding forBundleIdentifier:app.bundleIdentifier];
+        [controller refreshAfterSourceChange];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)unbindApp:(LCInstalledApp *)app {
+    [[LCUpdaterService sharedService] removeAppBindingForBundleIdentifier:app.bundleIdentifier];
+    [self refreshAfterSourceChange];
+}
+
+- (void)showBindError:(NSString *)message {
+    [self showManageAlertWithTitle:LCLocalized(@"绑定失败") message:message popOnOK:NO];
+}
+
+- (void)confirmUninstallApp:(LCInstalledApp *)app {
+    NSArray<NSString *> *containers = [[LCUpdaterService sharedService] dataContainerPathsForApp:app];
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"卸载 %@？", app.displayName)
+                                                                     message:LCLocalized(@"这会删除应用本身。LiveContainer 的应用列表在下次打开时刷新。")
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"卸载") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        if (containers.count == 0) {
+            [controller runUninstallApp:app deleteData:NO];
+            return;
+        }
+        UIAlertController *data = [UIAlertController alertControllerWithTitle:LCLocalized(@"同时删除应用数据？")
+                                                                      message:LCLocalizedFormat(@"找到 %lu 个数据目录（存档、设置等）。删除后无法恢复；钥匙串里的残留项无法从插件中清除。", (unsigned long)containers.count)
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [data addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保留数据") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledManageViewController *controller = weakSelf;
+            if (controller) {
+                [controller runUninstallApp:app deleteData:NO];
+            }
+        }]];
+        [data addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除数据") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledManageViewController *controller = weakSelf;
+            if (controller) {
+                [controller runUninstallApp:app deleteData:YES];
+            }
+        }]];
+        [controller presentViewController:data animated:YES completion:nil];
+    }]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+- (void)runUninstallApp:(LCInstalledApp *)app deleteData:(BOOL)deleteData {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService] uninstallInstalledApp:app deleteData:deleteData completion:^(BOOL success, NSString *message) {
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        if (success) {
+            [controller refreshAfterSourceChange];
+        }
+        [controller showManageAlertWithTitle:success ? LCLocalized(@"已卸载") : LCLocalized(@"卸载失败")
+                                    message:message
+                                   popOnOK:success];
+    }];
+}
+
 @end
 
 #pragma mark - Browse tab
@@ -4049,12 +4469,7 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         return;
     }
     NSURL *fileURL = [NSURL fileURLWithPath:path];
-    UIDocumentPickerViewController *picker = nil;
-    if (@available(iOS 14.0, *)) {
-        picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
-    } else {
-        picker = [[UIDocumentPickerViewController alloc] initWithURL:fileURL inMode:UIDocumentPickerModeExportToService];
-    }
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
     _configBackupMode = 1;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
@@ -4062,14 +4477,9 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
 
 /// Config restore (1.5.1): pick a .json backup file and apply it.
 - (void)importConfigBackup {
-    UIDocumentPickerViewController *picker = nil;
-    if (@available(iOS 14.0, *)) {
-        UTType *jsonType = [UTType typeWithFilenameExtension:@"json"];
-        if (!jsonType) { jsonType = UTTypeJSON; }
-        picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[jsonType] asCopy:YES];
-    } else {
-        picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.json"] inMode:UIDocumentPickerModeOpen];
-    }
+    UTType *jsonType = [UTType typeWithFilenameExtension:@"json"];
+    if (!jsonType) { jsonType = UTTypeJSON; }
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[jsonType] asCopy:YES];
     _configBackupMode = 2;
     picker.delegate = self;
     [self presentViewController:picker animated:YES completion:nil];
@@ -5502,7 +5912,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
-    // Long-press a folder row for rename/delete (tap still drills down).
+    // Long-press a folder row for its management page (tap still drills down).
     UILongPressGestureRecognizer *folderLongPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleFolderLongPress:)];
     [self.tableView addGestureRecognizer:folderLongPress];
     [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"tweak"];
@@ -5574,7 +5984,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (!_folder.length && section == 1) {
-        return LCLocalized(@"每个文件夹对应一个 App 的插件组，在 App 设置里选择使用哪个文件夹。长按文件夹可以重命名或删除。");
+        return LCLocalized(@"每个文件夹对应一个 App 的插件组，在 App 设置里选择使用哪个文件夹。点击进入文件夹，长按打开管理页。");
     }
     if (_folder.length) {
         return LCLocalized(@"这个文件夹里的插件只会在使用它的 App 启动时加载。");
@@ -5664,7 +6074,13 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (_tweaks.count == 0) {
         return;
     }
-    [self showActionsForItem:_tweaks[indexPath.row] atIndexPath:indexPath];
+    LCUpdaterTweakItem *item = _tweaks[indexPath.row];
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterTweakManageViewController *page =
+        [[LCUpdaterTweakManageViewController alloc] initWithItem:item onChange:^{
+            [weakSelf reload];
+        }];
+    [self.navigationController pushViewController:page animated:YES];
 }
 - (void)handleFolderLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state != UIGestureRecognizerStateBegan || _folder.length) {
@@ -5674,27 +6090,12 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (!indexPath || indexPath.section != 1 || indexPath.row >= _folders.count) {
         return;
     }
-    [self showFolderActionsForItem:_folders[indexPath.row] atIndexPath:indexPath];
-}
-- (void)showFolderActionsForItem:(LCUpdaterTweakItem *)folder atIndexPath:(NSIndexPath *)indexPath {
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:folder.displayName
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        [weakSelf renameItem:folder];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除")
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(__unused UIAlertAction *action) {
-        [weakSelf deleteItem:folder];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.tableView;
-    sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
-    [self presentViewController:sheet animated:YES completion:nil];
+    LCUpdaterTweakManageViewController *page =
+        [[LCUpdaterTweakManageViewController alloc] initWithItem:_folders[indexPath.row] onChange:^{
+            [weakSelf reload];
+        }];
+    [self.navigationController pushViewController:page animated:YES];
 }
 - (void)showErrorMessage:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"操作失败")
@@ -5716,58 +6117,8 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     LCUpdaterNotifyHaptic(YES);
     [self reload];
 }
-- (void)showActionsForItem:(LCUpdaterTweakItem *)item atIndexPath:(NSIndexPath *)indexPath {
-    if (item.isTweakLoader) {
-        UIAlertController *info = [UIAlertController alertControllerWithTitle:item.displayName
-                                                                      message:LCLocalized(@"TweakLoader.dylib 是 LiveContainer 自带的加载器，不能停用、删除或更新。")
-                                                               preferredStyle:UIAlertControllerStyleAlert];
-        [info addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:info animated:YES completion:nil];
-        return;
-    }
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:item.displayName
-                                                                   message:nil
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
-    LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
-    LCUpdaterTweakUpdateInfo *updateInfo = _updateResults[item.relativePath];
-    __weak typeof(self) weakSelf = self;
-    if (updateInfo && updateInfo.available) {
-        NSString *newLabel = updateInfo.version.length ? updateInfo.version : LCLocalized(@"新版本");
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalizedFormat(@"更新到 %@", newLabel)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [weakSelf confirmUpdateForItem:item info:updateInfo];
-        }]];
-    }
-    if (!item.isFramework) {
-        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"检查更新")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [weakSelf checkUpdateForItem:item];
-        }]];
-        [sheet addAction:[UIAlertAction actionWithTitle:source ? LCLocalized(@"编辑更新源") : LCLocalized(@"设置更新源")
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(__unused UIAlertAction *action) {
-            [weakSelf openSourceEditorForItem:item presetKind:nil presetURL:nil presetRepo:nil];
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
-        [weakSelf renameItem:item];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除")
-                                              style:UIAlertActionStyleDestructive
-                                            handler:^(__unused UIAlertAction *action) {
-        [weakSelf deleteItem:item];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.tableView;
-    sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
-    [self presentViewController:sheet animated:YES completion:nil];
-}
-/// 1.5.1: create a top-level folder (root only; same prompt pattern as
-/// renameItem:). The manager validates the name and reports the error.
+/// 1.5.1: create a top-level folder (root only). The manager validates the
+/// name and reports the error.
 - (void)createFolderTapped {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"新建文件夹")
                                                                    message:LCLocalized(@"文件夹名称不能包含 /，也不能以 . 开头。")
@@ -5796,54 +6147,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (void)renameItem:(LCUpdaterTweakItem *)item {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"重命名")
-                                                                   message:item.isFolder ? LCLocalized(@"重命名文件夹后，使用它的 App 需要重新选择文件夹。") : nil
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.text = item.displayName;
-        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
-        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        NSString *name = alert.textFields.firstObject.text;
-        NSError *error = nil;
-        LCUpdaterTweakItem *renamed = [[LCUpdaterTweakManager sharedManager] renameItem:item toName:name error:&error];
-        LCUpdaterTweaksViewController *controller = weakSelf;
-        if (!controller) {
-            return;
-        }
-        if (!renamed) {
-            [controller showError:error];
-            return;
-        }
-        LCUpdaterNotifyHaptic(YES);
-        [controller reload];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-- (void)deleteItem:(LCUpdaterTweakItem *)item {
-    NSString *message = item.isFolder
-        ? LCLocalized(@"会删除整个文件夹及里面的插件。")
-        : LCLocalized(@"会从 Tweaks 文件夹删除这个插件。");
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"删除 %@？", item.displayName)
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-        NSError *error = nil;
-        if (![[LCUpdaterTweakManager sharedManager] deleteItem:item error:&error]) {
-            [weakSelf showError:error];
-            return;
-        }
-        LCUpdaterNotifyHaptic(YES);
-        [weakSelf reload];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
 /// Drops a cached check result, deleting the temp dir of a .deb
 /// extraction it owns. Safe to call when the dir was already removed
 /// (e.g. by a completed install). Callers must use this instead of
@@ -5865,6 +6168,8 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     UIViewController *visible = self.navigationController.topViewController;
     if ([visible isKindOfClass:[LCUpdaterTweaksViewController class]] && visible != self) {
         [(LCUpdaterTweaksViewController *)visible reload];
+    } else if ([visible isKindOfClass:[LCUpdaterTweakManageViewController class]]) {
+        [(LCUpdaterTweakManageViewController *)visible refreshFromDisk];
     }
 }
 - (void)checkUpdateForItem:(LCUpdaterTweakItem *)item {
@@ -5882,6 +6187,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         }
         if (error || !info) {
             [controller showError:error];
+            [controller reloadVisibleTweaksController];
             return;
         }
         LCUpdaterNotifyHaptic(info.available);
@@ -5978,12 +6284,12 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             // Release the pin regardless of controller lifetime (#7): the
             // install is done, so the extraction dir may be reclaimed now.
             [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
+            [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:item.relativePath];
             [wait dismissViewControllerAnimated:YES completion:^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) {
                     return;
                 }
-                [controller discardUpdateResultForItem:item];
                 [controller reload];
                 if (success && needsRestart) {
                     LCUpdaterShowRestartPrompt(controller, message);
@@ -6153,6 +6459,843 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 @end
 
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSectionKind) {
+    LCUpdaterTweakManageSectionUpdates = 0,
+    LCUpdaterTweakManageSectionSource,
+    LCUpdaterTweakManageSectionInfo,
+    LCUpdaterTweakManageSectionActions,
+};
+
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageUpdateRow) {
+    LCUpdaterTweakManageUpdateStatus = 0,
+    LCUpdaterTweakManageUpdateAction,
+    LCUpdaterTweakManageUpdateCheck,
+};
+
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSourceRow) {
+    LCUpdaterTweakManageSourceStatus = 0,
+    LCUpdaterTweakManageSourceAction,
+};
+
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageInfoRow) {
+    LCUpdaterTweakManageInfoVersion = 0,
+    LCUpdaterTweakManageInfoFileName,
+    LCUpdaterTweakManageInfoPath,
+    LCUpdaterTweakManageInfoSize,
+    LCUpdaterTweakManageInfoModified,
+    LCUpdaterTweakManageInfoState,
+    LCUpdaterTweakManageInfoType,
+    LCUpdaterTweakManageInfoFolderCount,
+};
+
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageActionRow) {
+    LCUpdaterTweakManageActionRename = 0,
+    LCUpdaterTweakManageActionDelete,
+};
+
+static NSString *LCUpdaterTweakSourceKindName(LCUpdaterTweakSource *source) {
+    if (!source) {
+        return nil;
+    }
+    if ([source.kind isEqualToString:@"github"]) {
+        return @"GitHub";
+    }
+    if ([source.kind isEqualToString:@"direct"]) {
+        return LCLocalized(@"直链");
+    }
+    if ([source.kind isEqualToString:@"deb"]) {
+        return @".deb";
+    }
+    return LCLocalized(@"未知的更新源类型。");
+}
+
+static NSString *LCUpdaterTweakSourceDescription(LCUpdaterTweakSource *source) {
+    if (!source) {
+        return LCLocalized(@"未设置更新源");
+    }
+    NSString *kind = LCUpdaterTweakSourceKindName(source);
+    if ([source.kind isEqualToString:@"github"]) {
+        NSString *repo = source.repo.length ? source.repo : LCLocalized(@"未知");
+        return source.assetName.length
+            ? [NSString stringWithFormat:@"%@ · %@ · %@", kind, repo, source.assetName]
+            : [NSString stringWithFormat:@"%@ · %@", kind, repo];
+    }
+    NSString *url = source.urlString.length ? source.urlString : LCLocalized(@"未知");
+    return [NSString stringWithFormat:@"%@ · %@", kind, url];
+}
+
+static UIImage *LCUpdaterTweakSymbol(LCUpdaterTweakItem *item) {
+    NSString *name = @"puzzlepiece";
+    if (item.isFolder) {
+        name = @"folder.fill";
+    } else if (item.isTweakLoader) {
+        name = @"gearshape.2.fill";
+    } else if (item.isFramework) {
+        name = @"shippingbox.fill";
+    }
+    UIImage *image = [UIImage systemImageNamed:name];
+    return image ?: [UIImage systemImageNamed:@"puzzlepiece"];
+}
+
+static UIView *LCMakeTweakSummaryHeader(CGFloat width,
+                                        LCUpdaterTweakItem *item,
+                                        LCUpdaterTweakSource *source,
+                                        LCUpdaterTweakUpdateInfo *updateInfo,
+                                        NSUInteger folderCount) {
+    UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 12;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+
+    UIImageView *icon = [[UIImageView alloc] initWithImage:LCUpdaterTweakSymbol(item)];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.tintColor = [UIColor systemBlueColor];
+    icon.backgroundColor = [UIColor tertiarySystemFillColor];
+    icon.layer.cornerRadius = 11;
+    icon.layer.cornerCurve = kCACornerCurveContinuous;
+
+    UILabel *title = [[UILabel alloc] init];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.font = LCScaledFont(16, UIFontWeightSemibold);
+    title.textColor = [UIColor labelColor];
+    title.numberOfLines = 2;
+    title.adjustsFontForContentSizeCategory = YES;
+    title.text = item.displayName;
+
+    UILabel *path = [[UILabel alloc] init];
+    path.translatesAutoresizingMaskIntoConstraints = NO;
+    path.font = LCScaledMono(12, UIFontWeightRegular);
+    path.textColor = [UIColor secondaryLabelColor];
+    path.numberOfLines = 2;
+    path.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    path.adjustsFontForContentSizeCategory = YES;
+    path.text = item.relativePath;
+
+    UILabel *status = [[UILabel alloc] init];
+    status.translatesAutoresizingMaskIntoConstraints = NO;
+    status.font = LCScaledFont(13, UIFontWeightSemibold);
+    status.adjustsFontForContentSizeCategory = YES;
+    status.numberOfLines = 2;
+    if (item.isFolder) {
+        status.text = LCLocalizedFormat(@"%lu 个插件", (unsigned long)folderCount);
+        status.textColor = [UIColor secondaryLabelColor];
+    } else if (item.isTweakLoader) {
+        status.text = LCLocalized(@"LiveContainer 自带");
+        status.textColor = [UIColor secondaryLabelColor];
+    } else if (!item.isEnabled) {
+        status.text = LCLocalized(@"已停用");
+        status.textColor = [UIColor systemOrangeColor];
+    } else if (updateInfo.available) {
+        NSString *version = updateInfo.version.length ? updateInfo.version : LCLocalized(@"新版本");
+        status.text = LCLocalizedFormat(@"可更新到 %@", version);
+        status.textColor = [UIColor systemBlueColor];
+    } else if (updateInfo) {
+        status.text = LCLocalized(@"已是最新版本");
+        status.textColor = [UIColor systemGreenColor];
+    } else if (source) {
+        status.text = LCLocalized(@"已启用");
+        status.textColor = [UIColor secondaryLabelColor];
+    } else if (item.isFramework) {
+        status.text = LCLocalized(@"Framework");
+        status.textColor = [UIColor secondaryLabelColor];
+    } else {
+        status.text = LCLocalized(@"未设置更新源");
+        status.textColor = [UIColor systemOrangeColor];
+    }
+
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, path, status]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 4;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [card addSubview:icon];
+    [card addSubview:text];
+    [wrap addSubview:card];
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.widthAnchor constraintEqualToConstant:42],
+        [icon.heightAnchor constraintEqualToConstant:42],
+        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
+        [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
+        [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
+        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
+        [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
+    ]];
+    return wrap;
+}
+
+@implementation LCUpdaterTweakManageViewController {
+    LCUpdaterTweakItem *_item;
+    LCUpdaterTweakSource *_source;
+    LCUpdaterTweakUpdateInfo *_updateInfo;
+    NSUInteger _folderCount;
+    BOOL _checking;
+    BOOL _recheckAfterCurrentCheck;
+    void (^_onChange)(void);
+}
+
+- (instancetype)initWithItem:(LCUpdaterTweakItem *)item onChange:(void (^)(void))onChange {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _item = item;
+        _onChange = [onChange copy];
+        _source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
+        _updateInfo = [LCUpdaterTweakManager sharedManager].sharedUpdateResults[item.relativePath];
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LCLocalized(@"管理");
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 58;
+    [self refreshFromDisk];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshFromDisk];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *header = self.tableView.tableHeaderView;
+    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+        [self refreshHeader];
+    }
+}
+
+- (void)refreshFromDisk {
+    if (!_item) {
+        return;
+    }
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
+    NSArray<LCUpdaterTweakItem *> *items = nil;
+    if (_item.isFolder) {
+        items = [manager scanRootItems];
+    } else {
+        NSString *parent = [_item.relativePath stringByDeletingLastPathComponent];
+        items = parent.length ? [manager scanFolderItems:parent] : [manager scanRootItems];
+    }
+    LCUpdaterTweakItem *current = nil;
+    for (LCUpdaterTweakItem *candidate in items) {
+        if ([candidate.relativePath isEqualToString:_item.relativePath]) {
+            current = candidate;
+            break;
+        }
+    }
+    if (!current) {
+        if (self.navigationController.topViewController == self) {
+            [self.navigationController popViewControllerAnimated:YES];
+        }
+        return;
+    }
+    _item = current;
+    _source = [manager sourceForRelativePath:_item.relativePath];
+    _updateInfo = manager.sharedUpdateResults[_item.relativePath];
+    _folderCount = _item.isFolder
+        ? [[manager scanFolderItems:_item.relativePath] count]
+        : 0;
+    [self refreshHeader];
+    [self.tableView reloadData];
+}
+
+- (void)refreshHeader {
+    CGFloat width = self.tableView.bounds.size.width ?: self.view.bounds.size.width;
+    UIView *header = LCMakeTweakSummaryHeader(width, _item, _source, _updateInfo, _folderCount);
+    LCSizeTableHeader(self.tableView, header);
+}
+
+- (BOOL)supportsUpdate {
+    return _item && !_item.isFolder && !_item.isFramework && !_item.isTweakLoader;
+}
+
+- (NSArray<NSNumber *> *)sections {
+    NSMutableArray<NSNumber *> *sections = [NSMutableArray array];
+    if ([self supportsUpdate]) {
+        [sections addObject:@(LCUpdaterTweakManageSectionUpdates)];
+        [sections addObject:@(LCUpdaterTweakManageSectionSource)];
+    }
+    [sections addObject:@(LCUpdaterTweakManageSectionInfo)];
+    if (_item && !_item.isTweakLoader) {
+        [sections addObject:@(LCUpdaterTweakManageSectionActions)];
+    }
+    return sections;
+}
+
+- (LCUpdaterTweakManageSectionKind)sectionKind:(NSInteger)section {
+    NSArray<NSNumber *> *sections = [self sections];
+    if (section < 0 || section >= (NSInteger)sections.count) {
+        return LCUpdaterTweakManageSectionInfo;
+    }
+    return (LCUpdaterTweakManageSectionKind)sections[section].integerValue;
+}
+
+- (NSArray<NSNumber *> *)updateRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray arrayWithObject:@(LCUpdaterTweakManageUpdateStatus)];
+    if (_updateInfo.available) {
+        [rows addObject:@(LCUpdaterTweakManageUpdateAction)];
+    }
+    if (_source) {
+        [rows addObject:@(LCUpdaterTweakManageUpdateCheck)];
+    }
+    return rows;
+}
+
+- (NSArray<NSNumber *> *)infoRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+    if (_item.isFolder) {
+        [rows addObject:@(LCUpdaterTweakManageInfoPath)];
+        [rows addObject:@(LCUpdaterTweakManageInfoFolderCount)];
+        [rows addObject:@(LCUpdaterTweakManageInfoType)];
+        return rows;
+    }
+    if (!_item.isTweakLoader && !_item.isFramework) {
+        [rows addObject:@(LCUpdaterTweakManageInfoVersion)];
+    }
+    [rows addObject:@(LCUpdaterTweakManageInfoFileName)];
+    [rows addObject:@(LCUpdaterTweakManageInfoPath)];
+    if (_item.size) {
+        [rows addObject:@(LCUpdaterTweakManageInfoSize)];
+    }
+    if (_item.modificationDate) {
+        [rows addObject:@(LCUpdaterTweakManageInfoModified)];
+    }
+    if (!_item.isTweakLoader) {
+        [rows addObject:@(LCUpdaterTweakManageInfoState)];
+    }
+    [rows addObject:@(LCUpdaterTweakManageInfoType)];
+    return rows;
+}
+
+- (NSString *)updateStatusText {
+    if (!_source) {
+        return LCLocalized(@"未设置更新源");
+    }
+    if (!_updateInfo) {
+        return LCLocalized(@"尚未检查");
+    }
+    if (_updateInfo.available) {
+        NSString *version = _updateInfo.version.length ? _updateInfo.version : LCLocalized(@"新版本");
+        return LCLocalizedFormat(@"可更新到 %@", version);
+    }
+    return LCLocalized(@"已是最新版本");
+}
+
+- (NSString *)typeText {
+    if (_item.isFolder) {
+        return LCLocalized(@"文件夹");
+    }
+    if (_item.isTweakLoader) {
+        return @"TweakLoader";
+    }
+    if (_item.isFramework) {
+        return LCLocalized(@"Framework");
+    }
+    return _item.isGlobal ? LCLocalized(@"全局插件") : LCLocalized(@"文件夹插件");
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    (void)tableView;
+    return (NSInteger)[self sections].count;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sectionKind:section]) {
+        case LCUpdaterTweakManageSectionUpdates:
+            return (NSInteger)[self updateRows].count;
+        case LCUpdaterTweakManageSectionSource:
+            return 2;
+        case LCUpdaterTweakManageSectionInfo:
+            return (NSInteger)[self infoRows].count;
+        case LCUpdaterTweakManageSectionActions:
+            return 2;
+    }
+    return 0;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sectionKind:section]) {
+        case LCUpdaterTweakManageSectionUpdates:
+            return LCLocalized(@"更新");
+        case LCUpdaterTweakManageSectionSource:
+            return LCLocalized(@"更新源");
+        case LCUpdaterTweakManageSectionInfo:
+            return _item.isFolder ? LCLocalized(@"文件夹信息") : LCLocalized(@"插件信息");
+        case LCUpdaterTweakManageSectionActions:
+            return LCLocalized(@"危险操作");
+    }
+    return nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sectionKind:section]) {
+        case LCUpdaterTweakManageSectionUpdates:
+            return LCLocalized(@"检查会使用当前更新源比较版本和文件哈希。");
+        case LCUpdaterTweakManageSectionSource:
+            return LCLocalized(@"设置更新源后可以检查并安装新版本。");
+        case LCUpdaterTweakManageSectionInfo:
+            if (_item.isTweakLoader) {
+                return LCLocalized(@"TweakLoader.dylib 是 LiveContainer 自带的加载器，不能停用、删除或更新。");
+            }
+            if (_item.isFolder) {
+                return LCLocalized(@"这个文件夹里的插件只会在使用它的 App 启动时加载。");
+            }
+            if (_item.isGlobal) {
+                return LCLocalized(@"全局插件会加载到所有 App。停用只是改名（加 .disabled 后缀），不会删除文件。");
+            }
+            return LCLocalized(@"文件夹插件只会在使用这个文件夹的 App 启动时加载。");
+        case LCUpdaterTweakManageSectionActions:
+            return nil;
+    }
+    return nil;
+}
+
+- (UITableViewCell *)updateCellForRow:(LCUpdaterTweakManageUpdateRow)row tableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-update"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"tweak-manage-update"];
+    }
+    if (row == LCUpdaterTweakManageUpdateStatus) {
+        LCUpdaterStyleManageCell(cell, @"arrow.triangle.2.circlepath", [UIColor secondaryLabelColor], [UIColor labelColor]);
+        cell.textLabel.text = LCLocalized(@"更新状态");
+        cell.detailTextLabel.text = [self updateStatusText];
+        cell.accessoryView = nil;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    if (row == LCUpdaterTweakManageUpdateCheck) {
+        LCUpdaterStyleManageCell(cell, @"magnifyingglass", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        cell.textLabel.text = LCLocalized(@"检查更新");
+        if (_checking) {
+            UIActivityIndicatorView *spinner =
+                [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            [spinner startAnimating];
+            cell.accessoryView = spinner;
+            cell.detailTextLabel.text = LCLocalized(@"正在检查更新");
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            cell.accessoryView = nil;
+            cell.detailTextLabel.text = LCLocalized(@"使用当前更新源检查新版本");
+        }
+        return cell;
+    }
+    LCUpdaterStyleManageCell(cell, @"arrow.down.circle", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    cell.accessoryView = nil;
+    NSString *version = _updateInfo.version.length ? _updateInfo.version : LCLocalized(@"新版本");
+    cell.textLabel.text = LCLocalizedFormat(@"更新到 %@", version);
+    NSMutableArray<NSString *> *meta = [NSMutableArray array];
+    NSString *size = LCFormatSize(_updateInfo.size);
+    if (size.length) {
+        [meta addObject:size];
+    }
+    if (_updateInfo.unknownInstalled) {
+        [meta addObject:LCLocalized(@"当前版本未知")];
+    }
+    cell.detailTextLabel.text = [meta componentsJoinedByString:@" · "];
+    return cell;
+}
+
+- (UITableViewCell *)sourceCellForRow:(LCUpdaterTweakManageSourceRow)row tableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-source"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"tweak-manage-source"];
+    }
+    if (row == LCUpdaterTweakManageSourceStatus) {
+        LCUpdaterStyleManageCell(cell, @"link", [UIColor secondaryLabelColor], [UIColor labelColor]);
+        cell.textLabel.text = LCLocalized(@"当前更新源");
+        cell.detailTextLabel.text = LCUpdaterTweakSourceDescription(_source);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    LCUpdaterStyleManageCell(cell, _source ? @"pencil" : @"plus.circle",
+                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    cell.textLabel.text = _source ? LCLocalized(@"编辑更新源") : LCLocalized(@"设置更新源");
+    cell.detailTextLabel.text = LCUpdaterTweakSourceKindName(_source) ?: LCLocalized(@"GitHub / 直链 / .deb");
+    return cell;
+}
+
+- (UITableViewCell *)infoCellForRow:(LCUpdaterTweakManageInfoRow)row tableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-info"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"tweak-manage-info"];
+    }
+    NSString *symbol = @"info.circle";
+    NSString *title = nil;
+    NSString *detail = nil;
+    switch (row) {
+        case LCUpdaterTweakManageInfoVersion:
+            symbol = @"tag";
+            title = LCLocalized(@"当前版本");
+            detail = _source.installedVersion.length ? _source.installedVersion : LCLocalized(@"未知版本");
+            break;
+        case LCUpdaterTweakManageInfoFileName:
+            symbol = @"doc";
+            title = LCLocalized(@"文件名称");
+            detail = _item.fileName;
+            break;
+        case LCUpdaterTweakManageInfoPath:
+            symbol = @"folder";
+            title = _item.isFolder ? LCLocalized(@"路径") : LCLocalized(@"文件路径");
+            detail = _item.relativePath;
+            break;
+        case LCUpdaterTweakManageInfoSize:
+            symbol = @"internaldrive";
+            title = LCLocalized(@"文件大小");
+            detail = LCFormatSize(_item.size) ?: @"—";
+            break;
+        case LCUpdaterTweakManageInfoModified:
+            symbol = @"clock";
+            title = LCLocalized(@"修改时间");
+            detail = LCFormatDate(_item.modificationDate) ?: @"—";
+            break;
+        case LCUpdaterTweakManageInfoState:
+            symbol = @"power";
+            title = LCLocalized(@"启用状态");
+            detail = _item.isEnabled ? LCLocalized(@"已启用") : LCLocalized(@"已停用");
+            break;
+        case LCUpdaterTweakManageInfoType:
+            symbol = @"square.stack.3d.up";
+            title = LCLocalized(@"类型");
+            detail = [self typeText];
+            break;
+        case LCUpdaterTweakManageInfoFolderCount:
+            symbol = @"square.grid.2x2";
+            title = LCLocalized(@"包含插件");
+            detail = LCLocalizedFormat(@"%lu 个插件", (unsigned long)_folderCount);
+            break;
+    }
+    LCUpdaterStyleManageCell(cell, symbol, [UIColor secondaryLabelColor], [UIColor labelColor]);
+    cell.textLabel.text = title;
+    cell.detailTextLabel.text = detail;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
+}
+
+- (UITableViewCell *)actionCellForRow:(LCUpdaterTweakManageActionRow)row tableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-action"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"tweak-manage-action"];
+    }
+    BOOL deleteRow = row == LCUpdaterTweakManageActionDelete;
+    LCUpdaterStyleManageCell(cell,
+                             deleteRow ? @"trash" : @"pencil",
+                             deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor],
+                             deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor]);
+    cell.textLabel.text = deleteRow ? LCLocalized(@"删除") : LCLocalized(@"重命名");
+    if (deleteRow) {
+        cell.detailTextLabel.text = _item.isFolder
+            ? LCLocalized(@"会删除整个文件夹及里面的插件。")
+            : LCLocalized(@"会从 Tweaks 文件夹删除这个插件。");
+    } else {
+        cell.detailTextLabel.text = _item.isFolder
+            ? LCLocalized(@"重命名文件夹后，使用它的 App 需要重新选择文件夹。")
+            : nil;
+    }
+    return cell;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    switch ([self sectionKind:indexPath.section]) {
+        case LCUpdaterTweakManageSectionUpdates: {
+            NSArray<NSNumber *> *rows = [self updateRows];
+            return [self updateCellForRow:(LCUpdaterTweakManageUpdateRow)rows[indexPath.row].integerValue
+                               tableView:tableView];
+        }
+        case LCUpdaterTweakManageSectionSource:
+            return [self sourceCellForRow:(LCUpdaterTweakManageSourceRow)indexPath.row tableView:tableView];
+        case LCUpdaterTweakManageSectionInfo: {
+            NSArray<NSNumber *> *rows = [self infoRows];
+            return [self infoCellForRow:(LCUpdaterTweakManageInfoRow)rows[indexPath.row].integerValue
+                             tableView:tableView];
+        }
+        case LCUpdaterTweakManageSectionActions:
+            return [self actionCellForRow:(LCUpdaterTweakManageActionRow)indexPath.row tableView:tableView];
+    }
+    return [[UITableViewCell alloc] init];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    LCUpdaterLightHaptic();
+    switch ([self sectionKind:indexPath.section]) {
+        case LCUpdaterTweakManageSectionUpdates: {
+            NSArray<NSNumber *> *rows = [self updateRows];
+            LCUpdaterTweakManageUpdateRow row =
+                (LCUpdaterTweakManageUpdateRow)rows[indexPath.row].integerValue;
+            if (row == LCUpdaterTweakManageUpdateAction) {
+                [self confirmUpdate];
+            } else if (row == LCUpdaterTweakManageUpdateCheck) {
+                [self checkForUpdates];
+            }
+            return;
+        }
+        case LCUpdaterTweakManageSectionSource:
+            if (indexPath.row == LCUpdaterTweakManageSourceAction) {
+                [self openSourceEditor];
+            }
+            return;
+        case LCUpdaterTweakManageSectionInfo:
+            return;
+        case LCUpdaterTweakManageSectionActions:
+            if (indexPath.row == LCUpdaterTweakManageActionRename) {
+                [self renameCurrentItem];
+            } else {
+                [self deleteCurrentItem];
+            }
+            return;
+    }
+}
+
+- (void)notifyChange {
+    if (_onChange) {
+        _onChange();
+    }
+}
+
+- (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好")
+                                             style:UIAlertActionStyleDefault
+                                           handler:nil]];
+    UIViewController *host = self.presentedViewController ?: self;
+    [host presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showError:(NSError *)error {
+    [self showAlertWithTitle:LCLocalized(@"操作失败")
+                     message:error.localizedDescription ?: LCLocalized(@"未知错误")];
+}
+
+- (void)checkForUpdates {
+    if (!_source) {
+        [self showAlertWithTitle:LCLocalized(@"未设置更新源")
+                         message:LCLocalized(@"请先设置更新源。")];
+        return;
+    }
+    if (_checking) {
+        _recheckAfterCurrentCheck = YES;
+        return;
+    }
+    _checking = YES;
+    [self.tableView reloadData];
+    LCUpdaterTweakItem *item = _item;
+    void (^onChange)(void) = _onChange;
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterTweakManager sharedManager] checkUpdateForItem:item completion:^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
+        if (info && !error) {
+            [[LCUpdaterTweakManager sharedManager] storeUpdateResult:info forRelativePath:item.relativePath];
+        }
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!controller) {
+            if (onChange) {
+                onChange();
+            }
+            return;
+        }
+        controller->_checking = NO;
+        [controller refreshFromDisk];
+        BOOL recheck = controller->_recheckAfterCurrentCheck;
+        controller->_recheckAfterCurrentCheck = NO;
+        if (recheck) {
+            [controller checkForUpdates];
+            return;
+        }
+        if (error || !info) {
+            [controller showError:error];
+            return;
+        }
+        LCUpdaterNotifyHaptic(info.available);
+        [controller notifyChange];
+    }];
+}
+
+- (void)confirmUpdate {
+    LCUpdaterTweakUpdateInfo *info = _updateInfo;
+    if (!info || !info.available) {
+        return;
+    }
+    LCUpdaterTweakItem *item = _item;
+    LCUpdaterTweakSource *source = _source;
+    NSString *currentFingerprint = [LCUpdaterTweakManager fingerprintForSource:source];
+    if (info.sourceFingerprint.length && ![info.sourceFingerprint isEqualToString:currentFingerprint]) {
+        [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:item.relativePath];
+        UIAlertController *changed = [UIAlertController alertControllerWithTitle:LCLocalized(@"操作失败")
+                                                                        message:LCLocalized(@"这个插件的更新源已更改，请重新检查更新。")
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakSelf = self;
+        [changed addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好")
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(__unused UIAlertAction *action) {
+            [weakSelf checkForUpdates];
+        }]];
+        [self presentViewController:changed animated:YES completion:nil];
+        return;
+    }
+    NSString *oldLabel = source.installedVersion.length ? source.installedVersion : LCLocalized(@"未知版本");
+    NSString *newLabel = info.version.length ? info.version : LCLocalized(@"新版本");
+    if (info.sha256.length && !info.version.length) {
+        newLabel = [NSString stringWithFormat:@"%@…", [info.sha256 substringToIndex:MIN(8, info.sha256.length)]];
+    }
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:LCLocalizedFormat(@"%@：%@ → %@", item.displayName, oldLabel, newLabel)];
+    if (info.size) {
+        [lines addObject:LCLocalizedFormat(@"大小：%@", LCFormatSize(info.size))];
+    }
+    if (info.unknownInstalled) {
+        [lines addObject:LCLocalized(@"当前版本未知，将直接安装最新版。")];
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"更新插件")
+                                                                   message:[lines componentsJoinedByString:@"\n"]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [[LCUpdaterTweakManager sharedManager] pinUpdateResult:info];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消")
+                                             style:UIAlertActionStyleCancel
+                                           handler:^(__unused UIAlertAction *action) {
+        [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"更新")
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(__unused UIAlertAction *action) {
+        [weakSelf startInstallForItem:item info:info];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)startInstallForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在更新插件")
+                                                                  message:LCLocalized(@"正在下载、校验并重新签名…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    void (^onChange)(void) = _onChange;
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterTweakManager sharedManager] installUpdateForItem:item updateInfo:info completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+            [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
+            [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:item.relativePath];
+            [wait dismissViewControllerAnimated:YES completion:^{
+                LCUpdaterTweakManageViewController *controller = weakSelf;
+                if (!controller) {
+                    if (onChange) {
+                        onChange();
+                    }
+                    return;
+                }
+                [controller notifyChange];
+                [controller refreshFromDisk];
+                if (success && needsRestart) {
+                    LCUpdaterShowRestartPrompt(controller, message);
+                    return;
+                }
+                [controller showAlertWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
+                                      message:message];
+            }];
+        }];
+    }];
+}
+
+- (void)openSourceEditor {
+    LCUpdaterTweakSourceViewController *page =
+        [[LCUpdaterTweakSourceViewController alloc] initWithItem:_item
+                                                     presetKind:nil
+                                                      presetURL:nil
+                                                     presetRepo:nil];
+    __weak typeof(self) weakSelf = self;
+    page.onSaved = ^{
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:controller->_item.relativePath];
+        [controller notifyChange];
+        [controller refreshFromDisk];
+        [controller checkForUpdates];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)renameCurrentItem {
+    LCUpdaterTweakItem *item = _item;
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"重命名")
+                                                                   message:item.isFolder ? LCLocalized(@"重命名文件夹后，使用它的 App 需要重新选择文件夹。") : nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.text = item.displayName;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSError *error = nil;
+        LCUpdaterTweakItem *renamed = [[LCUpdaterTweakManager sharedManager] renameItem:item
+                                                                               toName:alert.textFields.firstObject.text
+                                                                                error:&error];
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        if (!renamed) {
+            [controller showError:error];
+            return;
+        }
+        LCUpdaterNotifyHaptic(YES);
+        [controller notifyChange];
+        [controller.navigationController popViewControllerAnimated:YES];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)deleteCurrentItem {
+    LCUpdaterTweakItem *item = _item;
+    NSString *message = item.isFolder
+        ? LCLocalized(@"会删除整个文件夹及里面的插件。")
+        : LCLocalized(@"会从 Tweaks 文件夹删除这个插件。");
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"删除 %@？", item.displayName)
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        NSError *error = nil;
+        if (![[LCUpdaterTweakManager sharedManager] deleteItem:item error:&error]) {
+            [weakSelf showError:error];
+            return;
+        }
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        LCUpdaterNotifyHaptic(YES);
+        [controller notifyChange];
+        [controller.navigationController popViewControllerAnimated:YES];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
 @implementation LCUpdaterTweakSourceViewController {
     LCUpdaterTweakItem *_item;
     LCUpdaterTweakSource *_existing;
@@ -6226,7 +7369,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1 && _kindIndex == 0) {
-        return LCLocalized(@"仓库名填 owner/repo 或完整链接。资源名可留空，会自动选 .dylib 附件。");
+        return LCLocalized(@"仓库名填 owner/repo 或完整链接。资源名可留空，会按插件文件名在 Release 历史中匹配。");
     }
     if (section == 1 && _kindIndex == 2) {
         return LCLocalized(@"只支持 data.tar.gz 或 data.tar 的 .deb；tar.xz / tar.zst 不支持。");
@@ -6298,7 +7441,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (_matchingSHA) {
         label.text = LCLocalized(@"正在匹配 SHA…");
     } else if (_kindIndex == 0) {
-        label.text = _previewing ? LCLocalized(@"正在获取最新 Release…") : LCLocalized(@"点「保存」后会自动检查最新 Release。");
+        label.text = _previewing ? LCLocalized(@"正在读取 Release 历史…") : LCLocalized(@"点「保存」后会在 Release 历史中匹配资源。");
     } else if (_kindIndex == 1) {
         label.text = LCLocalized(@"保存后会下载链接并对比文件哈希来判断是否有更新。");
     } else {
@@ -6390,6 +7533,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     _previewing = YES;
     self.navigationItem.rightBarButtonItem.enabled = NO;
     [self.tableView reloadData];
+    NSString *preferredName = _item.displayName;
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterSelfUpdate sharedUpdater] fetchDylibAssetNamesForRepo:source.repo completion:^(NSArray<NSString *> *names, NSError *error) {
         LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
@@ -6406,6 +7550,19 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             [strongSelf finishSavingSource:source];
             return;
         }
+        NSString *matchingName = nil;
+        for (NSString *name in names) {
+            if ([name caseInsensitiveCompare:preferredName] == NSOrderedSame) {
+                matchingName = name;
+                break;
+            }
+        }
+        if (matchingName.length) {
+            source.assetName = matchingName;
+            strongSelf->_assetField.text = matchingName;
+            [strongSelf finishSavingSource:source];
+            return;
+        }
         if (names.count == 1) {
             source.assetName = names.firstObject;
             strongSelf->_assetField.text = names.firstObject;
@@ -6413,11 +7570,11 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             return;
         }
         if (names.count == 0) {
-            [strongSelf showErrorMessage:LCLocalized(@"这个仓库的最新 Release 里没有 .dylib 产物。")];
+            [strongSelf showErrorMessage:LCLocalized(@"这个仓库的 Release 历史里没有 .dylib 产物。")];
             return;
         }
         UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LCLocalized(@"选择资源")
-                                                                       message:LCLocalized(@"这个仓库的最新 Release 里有多个插件，请选择这一个要用的 .dylib。")
+                                                                       message:LCLocalized(@"这个仓库的 Release 历史里有多个插件，请选择这一个要用的 .dylib。")
                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
         for (NSString *name in names) {
             [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
