@@ -758,6 +758,29 @@ static void LCDismissAndInstall(UIViewController *from, NSURL *url) {
     }];
 }
 
+// 1.5.7: a UIAlertController message is one plain string — the handoff
+// note ("this closes the plugin…") used to render at the same size as
+// the version/size/notes, so it read like part of the release notes.
+// attributedMessage (KVC) lets the note sit in smaller grey text below
+// the main lines. The alert is still created with the plain message
+// (main lines + blank line + note), so if the key ever disappears the
+// plain text stays and nothing is lost — the @try is belt and braces.
+static void LCUpdaterSetAlertFootnote(UIAlertController *alert, NSArray<NSString *> *mainLines, NSString *footnote) {
+    if (!alert || !footnote.length) { return; }
+    NSMutableAttributedString *message = [[NSMutableAttributedString alloc] initWithString:[mainLines componentsJoinedByString:@"\n"]
+                                                                                 attributes:@{NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote],
+                                                                                              NSForegroundColorAttributeName: [UIColor labelColor]}];
+    NSAttributedString *note = [[NSAttributedString alloc] initWithString:[@"\n\n" stringByAppendingString:footnote]
+                                                                 attributes:@{NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1],
+                                                                              NSForegroundColorAttributeName: [UIColor secondaryLabelColor]}];
+    [message appendAttributedString:note];
+    @try {
+        [alert setValue:message forKey:@"attributedMessage"];
+    } @catch (__unused NSException *exception) {
+        // Plain message stays as created.
+    }
+}
+
 // Pre-install confirmation: name, old -> new, size, date, notes excerpt.
 // Nothing installs without this tap. The handoff itself is unchanged:
 // after confirmation the plugin still dismisses and LiveContainer installs.
@@ -768,21 +791,21 @@ static void LCUpdaterConfirmInstall(UIViewController *host,
                                     LCSourceVersion *version,
                                     NSString *confirmTitle,
                                     void (^onConfirm)(void)) {
-    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSMutableArray<NSString *> *mainLines = [NSMutableArray array];
     NSString *from = fromVersion.length ? fromVersion : @"";
     NSString *to = toVersion.length ? toVersion : @"?";
     if (from.length) {
-        [lines addObject:[NSString stringWithFormat:@"%@  →  %@", from, to]];
+        [mainLines addObject:[NSString stringWithFormat:@"%@  →  %@", from, to]];
     } else {
         // 1.5.6: fresh install — no current version to show, so the bare
         // "?" looked broken. Just name the version being installed.
-        [lines addObject:LCLocalizedFormat(@"版本 %@", to)];
+        [mainLines addObject:LCLocalizedFormat(@"版本 %@", to)];
     }
     if (version) {
         NSString *size = LCFormatSize(version.size);
-        if (size.length) { [lines addObject:LCLocalizedFormat(@"大小：%@", size)]; }
+        if (size.length) { [mainLines addObject:LCLocalizedFormat(@"大小：%@", size)]; }
         NSString *date = LCFormatDate(version.releaseDate);
-        if (date.length) { [lines addObject:LCLocalizedFormat(@"发布于 %@", date)]; }
+        if (date.length) { [mainLines addObject:LCLocalizedFormat(@"发布于 %@", date)]; }
         // 1.5.6: the alert message is plain text — render the Markdown
         // first and take the plain words, so a heading like
         // "## What's Changed in v1.3.2" never shows its raw markers
@@ -791,16 +814,20 @@ static void LCUpdaterConfirmInstall(UIViewController *host,
         NSAttributedString *rendered = LCMarkdownAttributedString(notes, 0, nil);
         if (rendered.length) { notes = rendered.string; }
         notes = LCUpdaterFirstLineOfNotes(notes);
-        if (notes.length) { [lines addObject:notes]; }
+        if (notes.length) { [mainLines addObject:notes]; }
     }
+    NSString *handoff = LCLocalized(@"将关闭本界面并交给 LiveContainer 安装；安装结果以 LiveContainer 为准。");
     // 1.5.6: blank line before the handoff note — it is a footnote about
     // what happens next, not part of the release notes above it.
-    [lines addObject:@""];
-    [lines addObject:LCLocalized(@"将关闭本界面并交给 LiveContainer 安装；安装结果以 LiveContainer 为准。")];
+    NSMutableArray<NSString *> *plainLines = [mainLines mutableCopy];
+    [plainLines addObject:@""];
+    [plainLines addObject:handoff];
     NSString *title = appName.length ? appName : LCLocalized(@"安装应用");
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                   message:[lines componentsJoinedByString:@"\n"]
+                                                                   message:[plainLines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
+    // 1.5.7: the handoff note in smaller grey text (see helper above).
+    LCUpdaterSetAlertFootnote(alert, mainLines, handoff);
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
     UIAlertAction *confirm = [UIAlertAction actionWithTitle:confirmTitle.length ? confirmTitle : LCLocalized(@"更新")
                                                       style:UIAlertActionStyleDefault
@@ -1931,13 +1958,17 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width,
         lines = [[lines subarrayWithRange:NSMakeRange(0, 8)] mutableCopy];
         [lines addObject:LCLocalizedFormat(@"等 %lu 个应用…", (unsigned long)items.count)];
     }
+    NSString *handoff = LCLocalized(@"将逐个交给 LiveContainer 安装；每次安装后请回到本插件继续下一个。");
     // 1.5.6: blank line before the handoff note — same fix as the
     // single-install alert: it is a footnote, not another app line.
-    [lines addObject:@""];
-    [lines addObject:LCLocalized(@"将逐个交给 LiveContainer 安装；每次安装后请回到本插件继续下一个。")];
+    NSMutableArray<NSString *> *plainLines = [lines mutableCopy];
+    [plainLines addObject:@""];
+    [plainLines addObject:handoff];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"全部更新（%lu）", (unsigned long)items.count)
-                                                                   message:[lines componentsJoinedByString:@"\n"]
+                                                                   message:[plainLines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
+    // 1.5.7: the handoff note in smaller grey text, like the single-install alert.
+    LCUpdaterSetAlertFootnote(alert, lines, handoff);
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     UIAlertAction *updateAll = [UIAlertAction actionWithTitle:LCLocalized(@"全部更新") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
@@ -3327,8 +3358,27 @@ static void LCUpdaterStartPluginInstall(UIViewController *host) {
     UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在更新插件")
                                                                   message:LCLocalized(@"正在下载、校验并重新签名 LCAppUpdater.dylib…")
                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak UIAlertController *weakWait = wait;
     [presenter presentViewController:wait animated:YES completion:^{
-        [[LCUpdaterSelfUpdate sharedUpdater] installLatestWithProgress:nil completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+        // 1.5.7: the progress block used to be nil, so this alert sat on
+        // one static line while the download ran. Now it shows the live
+        // download percent, then the verify/sign stage (the download
+        // reports real progress since 1.5.7 switched it to a download
+        // task; the 100% call marks the end of the download, after which
+        // validation and ZSign run with no finer progress to report).
+        [[LCUpdaterSelfUpdate sharedUpdater] installLatestWithProgress:^(int64_t received, int64_t expected) {
+            UIAlertController *alert = weakWait;
+            if (!alert) { return; }
+            if (expected > 0 && received < expected) {
+                double pct = (double)received / (double)expected * 100.0;
+                alert.message = LCLocalizedFormat(@"正在下载 LCAppUpdater.dylib… %.0f%%", pct);
+            } else if (expected > 0) {
+                alert.message = LCLocalized(@"正在校验并签名…");
+            } else {
+                // Size unknown (no Content-Length): show bytes, no percent.
+                alert.message = LCLocalizedFormat(@"正在下载 LCAppUpdater.dylib… %@", LCFormatSize(@(received)));
+            }
+        } completion:^(BOOL success, NSString *message, BOOL needsRestart) {
             [wait dismissViewControllerAnimated:YES completion:^{
                 UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;
                 if (success && needsRestart) {
@@ -3473,6 +3523,9 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     UITextField *_field;
     UIButton *_tokenEyeButton;
     UILabel *_tokenLabel;
+    // 1.5.7: leading key icon for the token row (the other GitHub rows
+    // all have one; the token row had none).
+    UIImageView *_tokenIcon;
     NSString *_statusMessage;
     BOOL _checkingUpdate;
     // Last token-test result (in-memory only; the token itself stays in
@@ -3789,6 +3842,13 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
             // 1.5.0: token as a proper card row — "Token" label on the left,
             // secure field beside it, eye on the right. The old full-width
             // field left a large empty area when the token was short.
+            // 1.5.7: leading key icon, like the other GitHub rows.
+            _tokenIcon = [[UIImageView alloc] init];
+            _tokenIcon.translatesAutoresizingMaskIntoConstraints = NO;
+            UIImageSymbolConfiguration *tokenIconConfig = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
+            _tokenIcon.image = [UIImage systemImageNamed:@"key" withConfiguration:tokenIconConfig];
+            _tokenIcon.tintColor = [UIColor systemBlueColor];
+            _tokenIcon.contentMode = UIViewContentModeScaleAspectFit;
             _tokenLabel = [[UILabel alloc] init];
             _tokenLabel.translatesAutoresizingMaskIntoConstraints = NO;
             _tokenLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -3804,7 +3864,11 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
             _field.autocapitalizationType = UITextAutocapitalizationTypeNone;
             _field.autocorrectionType = UITextAutocorrectionTypeNo;
             _field.clearButtonMode = UITextFieldViewModeWhileEditing;
-            _field.text = [[LCUpdaterService sharedService] gitHubToken];
+            // 1.5.7: show the short masked form when idle, not the full
+            // token (see LCUpdaterMaskedToken). Editing restores the real
+            // token — tokenFieldDidBeginEditing below.
+            _field.text = LCUpdaterMaskedToken([[LCUpdaterService sharedService] gitHubToken]);
+            [_field addTarget:self action:@selector(tokenFieldDidBeginEditing) forControlEvents:UIControlEventEditingDidBegin];
             [_field addTarget:self action:@selector(saveTokenNow) forControlEvents:UIControlEventEditingDidEnd];
             _tokenEyeButton = [UIButton buttonWithType:UIButtonTypeSystem];
             [_tokenEyeButton setImage:[UIImage systemImageNamed:@"eye.slash"] forState:UIControlStateNormal];
@@ -3842,14 +3906,32 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     return cell; // unreachable; numberOfSections is 3
 }
 
+/// 1.5.7: after saving, the token field shows a short masked form
+/// ("ghp_…X7k2") instead of the full token — a 40-90 char token renders
+/// as a long row of dots and looks broken. The real token is only ever
+/// in the field while the user is editing it (see
+/// tokenFieldDidBeginEditing / saveTokenNow).
+static NSString *LCUpdaterMaskedToken(NSString *token) {
+    NSString *t = token ?: @"";
+    if (t.length == 0) { return nil; }
+    if (t.length > 8) {
+        return [NSString stringWithFormat:@"%@…%@", [t substringToIndex:4], [t substringFromIndex:t.length - 4]];
+    }
+    return @"••••••••";
+}
+
 /// (Re)attaches the token label + field to a dequeued token cell.
 - (void)layoutTokenRowInCell:(UITableViewCell *)cell {
+    [_tokenIcon removeFromSuperview];
     [_tokenLabel removeFromSuperview];
     [_field removeFromSuperview];
+    [cell.contentView addSubview:_tokenIcon];
     [cell.contentView addSubview:_tokenLabel];
     [cell.contentView addSubview:_field];
     [NSLayoutConstraint activateConstraints:@[
-        [_tokenLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
+        [_tokenIcon.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
+        [_tokenIcon.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [_tokenLabel.leadingAnchor constraintEqualToAnchor:_tokenIcon.trailingAnchor constant:kIconTextGap],
         [_tokenLabel.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
         [_field.leadingAnchor constraintEqualToAnchor:_tokenLabel.trailingAnchor constant:kIconTextGap],
         [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
@@ -4119,10 +4201,21 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
 
 // Instant save: called when the token field ends editing. No Save button,
 // no dirty state, no lost edits when closing with X.
+- (void)tokenFieldDidBeginEditing {
+    // 1.5.7: the field shows the masked form when idle; put the real
+    // token back while the user edits, so saving reads the real value
+    // (saveTokenNow runs on editing end, after this).
+    NSString *token = [[LCUpdaterService sharedService] gitHubToken];
+    if (token.length) {
+        _field.text = token;
+    }
+}
 - (void)saveTokenNow {
     [[LCUpdaterService sharedService] setGitHubToken:_field.text];
     _tokenTestMessage = nil;
     _rateLimitText = nil;
+    // 1.5.7: after saving, show the short masked form, not the full token.
+    _field.text = LCUpdaterMaskedToken(_field.text);
 }
 - (void)toggleTokenVisibility {
     if (!_field) { return; }
