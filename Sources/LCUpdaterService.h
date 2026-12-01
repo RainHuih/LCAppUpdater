@@ -13,6 +13,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (NSArray<LCInstalledApp *> *)scanInstalledApps;
 
+/// Data-container folders for an app (Documents/Data/Application/<UUID>),
+/// matched by LCContainerInfo.plist's appIdentifier and by the app's
+/// LCDataUUID. Empty when the app has no data on disk.
+- (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app;
+
+/// Uninstalls an installed app: deletes the .app bundle, and when
+/// deleteData is YES also its data containers. Keychain items are NOT
+/// removed — LCUtils.removeAppKeychain is Swift-only and not callable
+/// from ObjC; the result message says so.
+- (void)uninstallInstalledApp:(LCInstalledApp *)app deleteData:(BOOL)deleteData completion:(void (^)(BOOL success, NSString *message))completion;
+
 - (NSArray<NSURL *> *)jsonSourceURLs;
 - (nullable NSError *)addJSONSourceURLString:(NSString *)raw;
 - (void)removeJSONSourceURL:(NSURL *)url;

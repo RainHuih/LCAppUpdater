@@ -197,6 +197,96 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return list;
 }
 
+/// Roots that hold per-app data containers (UUID-named folders).
+- (NSArray<NSString *> *)dataContainerRoots {
+    NSMutableArray<NSString *> *roots = [NSMutableArray array];
+    NSString *home = LCUpdaterHomePath();
+    [roots addObject:[home stringByAppendingPathComponent:@"Documents/Data/Application"]];
+    NSString *group = LCUpdaterAppGroupPath();
+    if (group.length) {
+        [roots addObject:[[group stringByAppendingPathComponent:@"LiveContainer"] stringByAppendingPathComponent:@"Data/Application"]];
+    }
+    return roots;
+}
+
+- (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app {
+    if (!app.bundleIdentifier.length) {
+        return @[];
+    }
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    // The app's own data UUID, from LCAppInfo.plist in the .app folder.
+    NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:[app.bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    NSString *dataUUID = LCSafeString(LCSafeDictionary(lc)[@"LCDataUUID"]);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *root in [self dataContainerRoots]) {
+        NSArray *entries = [fm contentsOfDirectoryAtPath:root error:nil];
+        if (![entries isKindOfClass:[NSArray class]]) {
+            continue;
+        }
+        for (NSString *entry in entries) {
+            if (![entry isKindOfClass:[NSString class]] || [entry hasPrefix:@"."] || [entry containsString:@"/"]) {
+                continue;
+            }
+            NSString *folder = [root stringByAppendingPathComponent:entry];
+            NSString *canonical = folder.stringByStandardizingPath.stringByResolvingSymlinksInPath;
+            if ([seen containsObject:canonical]) {
+                continue;
+            }
+            BOOL match = NO;
+            if (dataUUID.length && [entry isEqualToString:dataUUID]) {
+                match = YES;
+            } else {
+                NSDictionary *container = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"LCContainerInfo.plist"]];
+                if ([LCSafeString(LCSafeDictionary(container)[@"appIdentifier"]) isEqualToString:app.bundleIdentifier]) {
+                    match = YES;
+                }
+            }
+            if (match) {
+                [seen addObject:canonical];
+                [found addObject:folder];
+            }
+        }
+    }
+    return found;
+}
+
+- (void)uninstallInstalledApp:(LCInstalledApp *)app deleteData:(BOOL)deleteData completion:(void (^)(BOOL success, NSString *message))completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSError *error = nil;
+        if (![fm removeItemAtPath:app.bundlePath error:&error]) {
+            NSString *message = error.localizedDescription ?: LCLocalized(@"无法删除应用文件。");
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, message); });
+            return;
+        }
+        NSMutableArray<NSString *> *failed = [NSMutableArray array];
+        if (deleteData) {
+            for (NSString *path in [self dataContainerPathsForApp:app]) {
+                NSError *dataError = nil;
+                if (![fm removeItemAtPath:path error:&dataError]) {
+                    [failed addObject:path.lastPathComponent];
+                }
+            }
+        }
+        // Refresh the snapshot so the list no longer shows the app; LC's
+        // own app list still refreshes on next open.
+        [self refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+            (void)snapshot;
+        }];
+        NSString *message;
+        if (failed.count) {
+            message = LCLocalizedFormat(@"应用已卸载，但以下数据目录删除失败：%@。钥匙串里的残留项无法从插件中清除。", [failed componentsJoinedByString:@"、"]);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, message); });
+            return;
+        }
+        message = deleteData
+            ? LCLocalized(@"应用及数据已卸载。钥匙串里的残留项无法从插件中清除；LiveContainer 的应用列表在下次打开时刷新。")
+            : LCLocalized(@"应用已卸载，数据已保留。LiveContainer 的应用列表在下次打开时刷新。");
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, message); });
+    });
+}
+
 #pragma mark - Persistence
 
 - (NSUserDefaults *)defaults {
