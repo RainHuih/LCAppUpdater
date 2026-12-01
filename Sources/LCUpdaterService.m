@@ -853,50 +853,12 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     });
 }
 
-- (LCUpdaterSnapshot *)buildSnapshot {
-    NSArray<LCInstalledApp *> *installed = [self scanInstalledApps];
-    NSArray<NSURL *> *jsonURLs = [self jsonSourceURLs];
-    NSArray<LCGitHubRepo *> *repos = [self gitHubRepos];
 
-    NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
-    NSMutableArray<LCSourceStatus *> *jsonStatuses = [NSMutableArray array];
-    NSMutableArray<LCSourceStatus *> *gitHubStatuses = [NSMutableArray array];
+#pragma mark - Matching (shared by full + single-source refresh)
 
-    dispatch_group_t group = dispatch_group_create();
-    NSObject *lock = [[NSObject alloc] init];
-
-    for (NSURL *url in jsonURLs) {
-        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            LCSourceStatus *status = [[LCSourceStatus alloc] init];
-            NSArray<LCSourceApp *> *apps = [self loadJSONSource:url status:status];
-            @synchronized (lock) {
-                [jsonStatuses addObject:status];
-                [library addObjectsFromArray:apps];
-            }
-        });
-    }
-    for (LCGitHubRepo *repo in repos) {
-        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            LCSourceStatus *status = [[LCSourceStatus alloc] init];
-            NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo installed:installed status:status];
-            @synchronized (lock) {
-                [gitHubStatuses addObject:status];
-                [library addObjectsFromArray:apps];
-            }
-        });
-    }
-    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-
-    [jsonStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
-        return [a.name localizedStandardCompare:b.name];
-    }];
-    [gitHubStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
-        return [a.name localizedStandardCompare:b.name];
-    }];
-    [library sortUsingComparator:^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
-        return [a.name localizedStandardCompare:b.name];
-    }];
-
+- (void)fillMatchesForSnapshot:(LCUpdaterSnapshot *)snapshot
+                        installed:(NSArray<LCInstalledApp *> *)installed
+                          library:(NSArray<LCSourceApp *> *)library {
     NSMutableArray<LCAppUpdateMatch *> *updates = [NSMutableArray array];
     NSMutableArray<LCAppUpdateMatch *> *upToDate = [NSMutableArray array];
     NSMutableArray<LCInstalledApp *> *unmatched = [NSMutableArray array];
@@ -997,18 +959,257 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             [upToDate addObject:match];
         }
     }
+    snapshot.updates = updates;
+    snapshot.upToDate = upToDate;
+    snapshot.unmatchedApps = unmatched;
+    snapshot.updateCount = updates.count;
+}
+
+- (LCUpdaterSnapshot *)buildSnapshot {
+    NSArray<LCInstalledApp *> *installed = [self scanInstalledApps];
+    NSArray<NSURL *> *jsonURLs = [self jsonSourceURLs];
+    NSArray<LCGitHubRepo *> *repos = [self gitHubRepos];
+
+    NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
+    NSMutableArray<LCSourceStatus *> *jsonStatuses = [NSMutableArray array];
+    NSMutableArray<LCSourceStatus *> *gitHubStatuses = [NSMutableArray array];
+
+    dispatch_group_t group = dispatch_group_create();
+    NSObject *lock = [[NSObject alloc] init];
+
+    for (NSURL *url in jsonURLs) {
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            LCSourceStatus *status = [[LCSourceStatus alloc] init];
+            NSArray<LCSourceApp *> *apps = [self loadJSONSource:url status:status];
+            @synchronized (lock) {
+                [jsonStatuses addObject:status];
+                [library addObjectsFromArray:apps];
+            }
+        });
+    }
+    for (LCGitHubRepo *repo in repos) {
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            LCSourceStatus *status = [[LCSourceStatus alloc] init];
+            NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo installed:installed status:status];
+            @synchronized (lock) {
+                [gitHubStatuses addObject:status];
+                [library addObjectsFromArray:apps];
+            }
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+
+    [jsonStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    [gitHubStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    [library sortUsingComparator:^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
 
     LCUpdaterSnapshot *snapshot = [[LCUpdaterSnapshot alloc] init];
     snapshot.installedApps = installed;
-    snapshot.unmatchedApps = unmatched;
-    snapshot.updates = updates;
-    snapshot.upToDate = upToDate;
     snapshot.library = library;
     snapshot.jsonStatuses = jsonStatuses;
     snapshot.gitHubStatuses = gitHubStatuses;
     snapshot.refreshedAt = [NSDate date];
-    snapshot.updateCount = updates.count;
+    [self fillMatchesForSnapshot:snapshot installed:installed library:library];
     return snapshot;
+}
+
+
+#pragma mark - Single-source refresh / preview / token check
+
+- (BOOL)status:(LCSourceStatus *)a matchesStatus:(LCSourceStatus *)b {
+    if (!a || !b) { return NO; }
+    if (a.isGitHub || b.isGitHub) {
+        return a.isGitHub == b.isGitHub &&
+            [a.gitHubFullName caseInsensitiveCompare:b.gitHubFullName ?: @""] == NSOrderedSame;
+    }
+    return [a.url.absoluteString isEqualToString:b.url.absoluteString ?: @""];
+}
+
+- (void)refreshSingleSourceWithStatus:(LCSourceStatus *)status
+                           completion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
+    if (!status) {
+        [self refreshAllWithCompletion:completion];
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterSnapshot *base = self.latestSnapshot;
+        if (!base) {
+            // Nothing to merge into yet: a full refresh is the honest fallback.
+            [self refreshAllWithCompletion:completion];
+            return;
+        }
+        NSArray<LCInstalledApp *> *installed = base.installedApps.count ? base.installedApps : [self scanInstalledApps];
+        LCSourceStatus *fresh = [[LCSourceStatus alloc] init];
+        NSArray<LCSourceApp *> *apps = @[];
+        if (status.isGitHub) {
+            LCGitHubRepo *repo = nil;
+            for (LCGitHubRepo *item in [self gitHubRepos]) {
+                if ([item.fullName caseInsensitiveCompare:status.gitHubFullName ?: @""] == NSOrderedSame) { repo = item; break; }
+            }
+            if (!repo) { [self refreshAllWithCompletion:completion]; return; }
+            apps = [self loadGitHubRepo:repo installed:installed status:fresh];
+        } else if (status.url) {
+            apps = [self loadJSONSource:status.url status:fresh];
+        } else {
+            [self refreshAllWithCompletion:completion];
+            return;
+        }
+        (void)apps;
+        // Merge the freshly loaded status into a copy of the latest snapshot.
+        NSMutableArray<LCSourceStatus *> *json = [base.jsonStatuses mutableCopy] ?: [NSMutableArray array];
+        NSMutableArray<LCSourceStatus *> *github = [base.gitHubStatuses mutableCopy] ?: [NSMutableArray array];
+        BOOL replaced = NO;
+        for (NSUInteger i = 0; i < json.count; i++) {
+            if ([self status:json[i] matchesStatus:status]) { json[i] = fresh; replaced = YES; break; }
+        }
+        if (!replaced) {
+            for (NSUInteger i = 0; i < github.count; i++) {
+                if ([self status:github[i] matchesStatus:status]) { github[i] = fresh; replaced = YES; break; }
+            }
+        }
+        if (!replaced) { [self refreshAllWithCompletion:completion]; return; }
+        NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
+        for (LCSourceStatus *s in json) { [library addObjectsFromArray:s.apps ?: @[]]; }
+        for (LCSourceStatus *s in github) { [library addObjectsFromArray:s.apps ?: @[]]; }
+        [library sortUsingComparator:^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
+            return [a.name localizedStandardCompare:b.name];
+        }];
+        LCUpdaterSnapshot *snapshot = [[LCUpdaterSnapshot alloc] init];
+        snapshot.installedApps = installed;
+        snapshot.library = library;
+        snapshot.jsonStatuses = json;
+        snapshot.gitHubStatuses = github;
+        // refreshedAt = when this single source was reloaded; the other
+        // statuses keep their own lastRefresh, shown per source.
+        snapshot.refreshedAt = [NSDate date];
+        [self fillMatchesForSnapshot:snapshot installed:installed library:library];
+        self.latestSnapshot = snapshot;
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(snapshot); });
+        }
+    });
+}
+
+- (void)previewSourceFromInput:(NSString *)input
+                    completion:(void (^)(NSString * _Nullable title, NSString * _Nullable detail, NSError * _Nullable error))completion {
+    void (^done)(NSString *, NSString *, NSError *) = ^(NSString *title, NSString *detail, NSError *error) {
+        if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(title, detail, error); }); }
+    };
+    NSString *text = [LCSafeString(input) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0) {
+        done(nil, nil, [self errorWithCode:1 message:LCLocalized(@"请输入源地址。")]);
+        return;
+    }
+    // Duplicate check first: no network call for a source that is already added.
+    if ([LCUpdaterService inputLooksLikeGitHubRepo:text]) {
+        NSString *owner = nil, *repoName = nil;
+        [LCGitHubRepo parseInput:text owner:&owner repo:&repoName];
+        for (LCGitHubRepo *existing in [self gitHubRepos]) {
+            if ([existing.owner.lowercaseString isEqualToString:owner.lowercaseString] &&
+                [existing.repo.lowercaseString isEqualToString:repoName.lowercaseString]) {
+                done(nil, nil, [self errorWithCode:5 message:LCLocalized(@"这个 GitHub 仓库已经添加过了。")]);
+                return;
+            }
+        }
+    } else {
+        NSURL *probe = LCSafeURL(text, nil) ?: LCSafeURL([@"https://" stringByAppendingString:text], nil);
+        if (probe) {
+            for (NSURL *existing in [self jsonSourceURLs]) {
+                if ([existing.absoluteString isEqualToString:probe.absoluteString]) {
+                    done(nil, nil, [self errorWithCode:3 message:LCLocalized(@"这个 JSON 源已经添加过了。")]);
+                    return;
+                }
+            }
+        }
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if ([LCUpdaterService inputLooksLikeGitHubRepo:text]) {
+            LCGitHubRepo *repo = [[LCGitHubRepo alloc] init];
+            NSString *owner = nil, *repoName = nil;
+            [LCGitHubRepo parseInput:text owner:&owner repo:&repoName];
+            repo.owner = owner; repo.repo = repoName;
+            LCSourceStatus *status = [[LCSourceStatus alloc] init];
+            NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo installed:[self scanInstalledApps] status:status];
+            if (status.errorMessage.length && apps.count == 0) {
+                done(nil, nil, [self errorWithCode:6 message:status.errorMessage]);
+                return;
+            }
+            NSUInteger versions = 0;
+            for (LCSourceApp *app in apps) { versions += app.versions.count; }
+            done(status.name.length ? status.name : repo.fullName,
+                 LCLocalizedFormat(@"GitHub 仓库 · %lu 个可安装版本", (unsigned long)versions), nil);
+        } else {
+            NSURL *url = LCSafeURL(text, nil);
+            if (!url && ![text containsString:@"://"]) {
+                url = LCSafeURL([@"https://" stringByAppendingString:text], nil);
+            }
+            if (!url) {
+                done(nil, nil, [self errorWithCode:2 message:LCLocalized(@"不是有效的 URL。")]);
+                return;
+            }
+            LCSourceStatus *status = [[LCSourceStatus alloc] init];
+            NSArray<LCSourceApp *> *apps = [self loadJSONSource:url status:status];
+            if (status.errorMessage.length && apps.count == 0) {
+                done(nil, nil, [self errorWithCode:6 message:status.errorMessage]);
+                return;
+            }
+            done(status.name.length ? status.name : url.host,
+                 LCLocalizedFormat(@"JSON 源 · %lu 个应用", (unsigned long)apps.count), nil);
+        }
+    });
+}
+
+- (void)checkGitHubTokenWithCompletion:(void (^)(BOOL valid, NSString * _Nullable login, NSInteger remaining, NSInteger limit, NSDate * _Nullable resetDate, NSError * _Nullable error))completion {
+    void (^done)(BOOL, NSString *, NSInteger, NSInteger, NSDate *, NSError *) = ^(BOOL valid, NSString *login, NSInteger remaining, NSInteger limit, NSDate *reset, NSError *error) {
+        if (completion) { dispatch_async(dispatch_get_main_queue(), ^{ completion(valid, login, remaining, limit, reset, error); }); }
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *token = [self gitHubToken];
+        NSMutableDictionary *headers = [@{@"Accept": @"application/vnd.github+json", @"X-GitHub-Api-Version": @"2022-11-28"} mutableCopy];
+        if (token.length) { headers[@"Authorization"] = [NSString stringWithFormat:@"Bearer %@", token]; }
+        // /rate_limit works with and without a token and reports the real quota.
+        NSHTTPURLResponse *rateResponse = nil; NSError *rateError = nil;
+        NSData *rateData = [self fetchURL:[NSURL URLWithString:@"https://api.github.com/rate_limit"]
+                                   headers:headers response:&rateResponse error:&rateError];
+        NSInteger remaining = -1, limit = -1; NSDate *reset = nil;
+        if (rateData.length) {
+            NSDictionary *rate = LCSafeDictionary(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:rateData options:0 error:nil])[@"rate"]);
+            remaining = [LCSafeNumber(rate[@"remaining"]) integerValue];
+            limit = [LCSafeNumber(rate[@"limit"]) integerValue];
+            NSTimeInterval resetEpoch = [LCSafeNumber(rate[@"reset"]) doubleValue];
+            if (resetEpoch > 0) { reset = [NSDate dateWithTimeIntervalSince1970:resetEpoch]; }
+        }
+        if (rateResponse.statusCode == 401) {
+            done(NO, nil, remaining, limit, reset,
+                 [self errorWithCode:401 message:LCLocalized(@"GitHub Token 无效，请在源管理中重新填写。")]);
+            return;
+        }
+        if (rateError || !rateData.length) {
+            done(NO, nil, remaining, limit, reset, rateError ?: [self errorWithCode:0 message:LCLocalized(@"无法获取 GitHub Releases。")]);
+            return;
+        }
+        if (!token.length) {
+            // No token: the quota itself is the answer; there is no login to show.
+            done(YES, nil, remaining, limit, reset, nil);
+            return;
+        }
+        NSHTTPURLResponse *userResponse = nil; NSError *userError = nil;
+        NSData *userData = [self fetchURL:[NSURL URLWithString:@"https://api.github.com/user"]
+                                  headers:headers response:&userResponse error:&userError];
+        if (userResponse.statusCode == 401) {
+            done(NO, nil, remaining, limit, reset,
+                 [self errorWithCode:401 message:LCLocalized(@"GitHub Token 无效，请在源管理中重新填写。")]);
+            return;
+        }
+        NSString *login = LCSafeString(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:userData ?: [NSData data] options:0 error:nil])[@"login"]);
+        done(userResponse.statusCode == 200, login, remaining, limit, reset, userError);
+    });
 }
 
 - (void)triggerInstallOfURL:(NSURL *)downloadURL preferURLScheme:(BOOL)preferURLScheme {

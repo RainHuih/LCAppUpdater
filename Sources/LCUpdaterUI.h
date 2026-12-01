@@ -14,7 +14,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reloadOverlayPreference;
 - (void)updateBadgeWithSnapshot:(nullable LCUpdaterSnapshot *)snapshot;
 - (void)presentManager;
-- (void)hidePillUntilNextLaunch;
 @end
 
 NS_ASSUME_NONNULL_END
