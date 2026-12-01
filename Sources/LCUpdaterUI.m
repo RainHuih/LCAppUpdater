@@ -357,25 +357,90 @@ static NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to,
     return text;
 }
 
-// 1.5.2: render Markdown release notes with the iOS 15+ built-in parser
-// (NSAttributedString -initWithMarkdownString:). GitHub release bodies
-// are Markdown; showing them as plain text left "##", "-" and "**"
-// visible. Returns nil for empty text or a parse failure, so callers
-// fall back to plain text. maxFontSize caps heading sizes (the cell
-// preview is 13pt; pass 0 for no cap on the full page). textColor may
-// be nil to leave the parser's default.
+// 1.5.3: render Markdown release notes line by line. The 1.5.2 attempt
+// fed the whole text to NSAttributedString -initWithMarkdownString:,
+// but Apple's parser stores block structure (headings, lists,
+// paragraph breaks) as presentationIntent attributes, which UITextView
+// and UILabel do NOT render — headings came out at body size, lists
+// lost their bullets, and blocks ran together. So block structure is
+// handled here (## headings, -/* lists, 1. lists, blank lines) and
+// only inline formatting (bold, italic, code, links) goes through the
+// parser, with .inlineOnlyPreservingWhitespace so nothing is consumed.
+// Returns nil for empty text, so callers fall back to plain text.
+// maxFontSize caps heading sizes (the cell preview is 13pt; pass 0
+// for no cap on the full page). textColor may be nil.
 static NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor) {
     NSString *text = [notes stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) {
         return nil;
     }
-    NSError *error = nil;
-    NSAttributedString *parsed = [[NSAttributedString alloc] initWithMarkdownString:text options:nil baseURL:nil error:&error];
-    if (!parsed || parsed.length == 0) {
+    NSAttributedStringMarkdownParsingOptions *options = [[NSAttributedStringMarkdownParsingOptions alloc] init];
+    options.interpretedSyntax = NSAttributedStringMarkdownInterpretedSyntaxInlineOnlyPreservingWhitespace;
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    BOOL firstLine = YES;
+    for (NSString *rawLine in lines) {
+        NSString *line = rawLine;
+        CGFloat headingSize = 0;
+        UIFontTextStyle headingStyle = UIFontTextStyleHeadline;
+        BOOL isListItem = NO;
+        // Heading: ^#{1,6} + space. Strip the markers, keep the text.
+        NSUInteger hashes = 0;
+        while (hashes < line.length && [line characterAtIndex:hashes] == '#') { hashes++; }
+        if (hashes >= 1 && hashes <= 6 && hashes < line.length && [line characterAtIndex:hashes] == ' ') {
+            if (hashes == 1) { headingSize = 24; headingStyle = UIFontTextStyleTitle1; }
+            else if (hashes == 2) { headingSize = 20; headingStyle = UIFontTextStyleTitle2; }
+            else if (hashes == 3) { headingSize = 18; headingStyle = UIFontTextStyleHeadline; }
+            else { headingSize = 17; headingStyle = UIFontTextStyleHeadline; }
+            line = [line substringFromIndex:hashes + 1];
+        } else if ([line hasPrefix:@"- "] || [line hasPrefix:@"* "]) {
+            // Unordered list: literal bullet; wrapped lines align under
+            // the text via the paragraph indent below.
+            isListItem = YES;
+            line = [@"• " stringByAppendingString:[line substringFromIndex:2]];
+        } else {
+            // Ordered list: ^digits + ". " — keep the number as-is.
+            NSUInteger i = 0;
+            while (i < line.length && [line characterAtIndex:i] >= '0' && [line characterAtIndex:i] <= '9') { i++; }
+            if (i > 0 && i + 1 < line.length && [line characterAtIndex:i] == '.' && [line characterAtIndex:i + 1] == ' ') {
+                isListItem = YES;
+            }
+        }
+        // Inline formatting only (bold, italic, code, links).
+        NSError *error = nil;
+        NSAttributedString *parsed = [[NSAttributedString alloc] initWithMarkdownString:line options:options baseURL:nil error:&error];
+        NSMutableAttributedString *lineAttr;
+        if (parsed && parsed.length > 0) {
+            lineAttr = [parsed mutableCopy];
+        } else {
+            lineAttr = [[NSMutableAttributedString alloc] initWithString:line];
+        }
+        if (!firstLine) {
+            [out appendAttributedString:[[NSAttributedString alloc] initWithString:@"\n"]];
+        }
+        firstLine = NO;
+        NSUInteger lineStart = out.length;
+        [out appendAttributedString:lineAttr];
+        NSRange lineRange = NSMakeRange(lineStart, out.length - lineStart);
+        if (lineRange.length == 0) {
+            continue;
+        }
+        if (headingSize > 0) {
+            UIFont *headingFont = [[UIFontMetrics metricsForTextStyle:headingStyle] scaledFontForFont:[UIFont boldSystemFontOfSize:headingSize]];
+            [out addAttribute:NSFontAttributeName value:headingFont range:lineRange];
+        }
+        if (isListItem) {
+            NSMutableParagraphStyle *listStyle = [[NSMutableParagraphStyle alloc] init];
+            listStyle.firstLineHeadIndent = 0;
+            listStyle.headIndent = 16;
+            listStyle.lineSpacing = 3.0;
+            [out addAttribute:NSParagraphStyleAttributeName value:listStyle range:lineRange];
+        }
+    }
+    NSRange full = NSMakeRange(0, out.length);
+    if (full.length == 0) {
         return nil;
     }
-    NSMutableAttributedString *out = [parsed mutableCopy];
-    NSRange full = NSMakeRange(0, out.length);
     if (maxFontSize > 0) {
         NSMutableArray *oversized = [NSMutableArray array];
         [out enumerateAttribute:NSFontAttributeName inRange:full options:0 usingBlock:^(id value, NSRange range, BOOL *stop) {
