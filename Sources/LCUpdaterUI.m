@@ -227,17 +227,16 @@ typedef NS_ENUM(NSInteger, LCPillStyle) {
     LCPillStyleNeutral
 };
 
-// 1.3.0: action pills size to their title (intrinsic content size + insets)
-// with a 44pt minimum height; the old fixed 68x30 size clipped long titles
-// ("Reinstall") and large Dynamic Type. Badge widths below are minimums, not
-// fixed sizes — a longer title grows the badge instead of truncating.
-static const CGFloat kActionPillMinWidth = 64.0;
-static const CGFloat kActionPillHeight = 44.0;
-static const CGFloat kActionPillRadius = 22.0;
-static const CGFloat kTypeBadgeMinWidth = 54.0;
-static const CGFloat kTypeBadgeMinHeight = 20.0;
-static const CGFloat kCurrentBadgeMinWidth = 40.0;
-static const CGFloat kCurrentBadgeMinHeight = 20.0;
+// Fixed sizes (v1.2.1, restored in 1.3.1): action pills are 68x30,
+// type badges 54x20, "current" badges 40x20. Do not make these adaptive:
+// the fixed column keeps rows aligned and matches the settled design.
+static const CGFloat kActionPillWidth = 68.0;
+static const CGFloat kActionPillHeight = 30.0;
+static const CGFloat kActionPillRadius = 15.0;
+static const CGFloat kTypeBadgeWidth = 54.0;
+static const CGFloat kTypeBadgeHeight = 20.0;
+static const CGFloat kCurrentBadgeWidth = 40.0;
+static const CGFloat kCurrentBadgeHeight = 20.0;
 static const CGFloat kAppIconSize = 48.0;
 static const CGFloat kCellMargin = 16.0;
 static const CGFloat kCellPaddingY = 12.0;
@@ -353,39 +352,33 @@ static void LCStylePillButton(UIButton *button, NSString *title, LCPillStyle sty
     }
 }
 
-static void LCActivateMinSize(UIView *view, CGFloat minWidth, CGFloat minHeight) {
+static void LCActivateFixedSize(UIView *view, CGFloat width, CGFloat height) {
     view.translatesAutoresizingMaskIntoConstraints = NO;
     [view setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [view setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [view setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [view setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [NSLayoutConstraint activateConstraints:@[
-        [view.widthAnchor constraintGreaterThanOrEqualToConstant:minWidth],
-        [view.heightAnchor constraintGreaterThanOrEqualToConstant:minHeight]
+        [view.widthAnchor constraintEqualToConstant:width],
+        [view.heightAnchor constraintEqualToConstant:height]
     ]];
 }
 
-static UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat minWidth, CGFloat minHeight, CGFloat radius) {
+static UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius) {
     UIButton *button = [LCUpdaterActionButton buttonWithType:UIButtonTypeCustom];
     LCStylePillButton(button, title, style);
     button.layer.cornerRadius = radius;
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    // Intrinsic title size + padding; never narrower/shorter than the minimums.
-    // (contentEdgeInsets removed: deprecated in iOS 15 and ignored under
-    // UIButtonConfiguration; the min-width/min-height constraints size the pill.)
-    [NSLayoutConstraint activateConstraints:@[
-        [button.widthAnchor constraintGreaterThanOrEqualToConstant:minWidth],
-        [button.heightAnchor constraintGreaterThanOrEqualToConstant:minHeight]
-    ]];
+    // Fixed size; contentEdgeInsets is not used (deprecated in iOS 15).
+    LCActivateFixedSize(button, width, height);
     return button;
 }
 
 static UIButton *LCMakePillButton(NSString *title, LCPillStyle style) {
-    return LCMakeSizedPill(title, style, kActionPillMinWidth, kActionPillHeight, kActionPillRadius);
+    return LCMakeSizedPill(title, style, kActionPillWidth, kActionPillHeight, kActionPillRadius);
 }
 
 static UIButton *LCMakeCTAButton(NSString *title) {
-    return LCMakeSizedPill(title, LCPillStylePrimary, 132.0, 44.0, 22.0);
+    return LCMakeSizedPill(title, LCPillStylePrimary, 132.0, 36.0, 18.0);
 }
 
 static UIColor *LCTypeBadgeTint(BOOL github) {
@@ -1121,7 +1114,7 @@ static UIView *LCMakeTabHeader(CGFloat width,
         _badgeLabel = [[UILabel alloc] init];
         LCStyleCurrentBadge(_badgeLabel);
         _badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        LCActivateMinSize(_badgeLabel, kCurrentBadgeMinWidth, kCurrentBadgeMinHeight);
+        LCActivateFixedSize(_badgeLabel, kCurrentBadgeWidth, kCurrentBadgeHeight);
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _metaLabel.textColor = [UIColor secondaryLabelColor];
@@ -1216,7 +1209,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _badgeLabel = [[UILabel alloc] init];
         LCStyleTypeBadge(_badgeLabel, NO);
-        LCActivateMinSize(_badgeLabel, kTypeBadgeMinWidth, kTypeBadgeMinHeight);
+        LCActivateFixedSize(_badgeLabel, kTypeBadgeWidth, kTypeBadgeHeight);
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _detailLabel.textColor = [UIColor secondaryLabelColor];
@@ -2881,7 +2874,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     [self.tabBarController dismissViewControllerAnimated:YES completion:nil];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 5;
+    return 4;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
@@ -2895,9 +2888,6 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     if (section == 2) {
         return 3; // Token field, Test token, Clear token
     }
-    if (section == 3) {
-        return 2; // Long-press entry status, floating-button note
-    }
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -2909,9 +2899,6 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     }
     if (section == 2) {
         return LCLocalized(@"GitHub 授权 · Token 与 API 额度");
-    }
-    if (section == 3) {
-        return LCLocalized(@"界面与显示 · 入口与悬浮按钮");
     }
     return LCLocalized(@"关于");
 }
@@ -2932,11 +2919,6 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
             base = [base stringByAppendingFormat:@"\n%@", _rateLimitText];
         }
         return base;
-    }
-    if (section == 3) {
-        // 1.3.0 product decision: the pill is always on the Apps page and
-        // cannot be hidden — that is also what makes reinstalling recoverable.
-        return LCLocalized(@"悬浮按钮常驻 LiveContainer 的「应用」页，不可隐藏；离开该页后会自动隐藏。也可以长按底部标签栏打开本插件。");
     }
     return LCLocalized(@"LCAppUpdater 以 MIT 许可发布，仅在 LiveContainer 宿主界面中运行。");
 }
@@ -3060,11 +3042,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         cell.detailTextLabel.attributedText = LCVersionTransitionText(LCUpdaterVersion, info.version ?: LCLocalized(@"新版本"), YES);
         if (!_installButton) {
             _installButton = LCMakePillButton(LCLocalized(@"更新"), LCPillStylePrimary);
-            // Accessory views are frame-laid-out: size from the title, min 44pt tall.
-            _installButton.translatesAutoresizingMaskIntoConstraints = YES;
-            [_installButton sizeToFit];
-            CGSize fit = _installButton.bounds.size;
-            _installButton.frame = CGRectMake(0, 0, MAX(fit.width, 76), MAX(fit.height, 44));
+            _installButton.frame = CGRectMake(0, 0, kActionPillWidth, kActionPillHeight);
             [_installButton addTarget:self action:@selector(installPluginUpdate) forControlEvents:UIControlEventTouchUpInside];
         }
         cell.accessoryView = _installButton;
@@ -3125,32 +3103,6 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
                 [_field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-kCellPaddingY],
                 [_field.heightAnchor constraintGreaterThanOrEqualToConstant:28]
             ]];
-        }
-        return cell;
-    }
-    if (indexPath.section == 3) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"disp"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"disp"];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        }
-        [self styleSettingsCell:cell];
-        if (indexPath.row == 0) {
-            // Diagnostic: which long-press mechanism is actually attached?
-            // (Long-press stopped working for the user on 1.2.5; this row
-            // shows on-device whether the tab-bar hook or the window-level
-            // fallback is live, instead of guessing.)
-            cell.textLabel.text = LCLocalized(@"底部栏长按入口");
-            if (LCUpdaterFallbackTabBarFound()) {
-                cell.detailTextLabel.text = LCLocalized(@"已挂接标签栏");
-            } else if (LCUpdaterFallbackWindowAttached()) {
-                cell.detailTextLabel.text = LCLocalized(@"窗口级兜底已启用");
-            } else {
-                cell.detailTextLabel.text = LCLocalized(@"未找到（请重启 LiveContainer）");
-            }
-        } else {
-            cell.textLabel.text = LCLocalized(@"悬浮按钮");
-            cell.detailTextLabel.text = LCLocalized(@"常驻「应用」页，不可隐藏");
         }
         return cell;
     }
