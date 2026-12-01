@@ -921,6 +921,35 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     [self saveSource:source forRelativePath:relativePath];
 }
 
+- (void)recordPluginSelfUpdateToVersion:(NSString *)version
+                                 sha256:(NSString *)sha256
+                            destination:(NSString *)destination {
+    // The cached-result discard mutates sharedUpdateResults, which is
+    // main-queue only; the registry writes are UserDefaults (thread-safe)
+    // but ride along so the whole record is one main-queue step.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self recordPluginSelfUpdateToVersion:version sha256:sha256 destination:destination];
+        });
+        return;
+    }
+    NSString *root = [self tweaksRootPath];
+    if (!destination.length || !root.length) { return; }
+    NSString *prefix = [root stringByAppendingString:@"/"];
+    if (![destination hasPrefix:prefix]) { return; }
+    NSString *relativePath = [destination substringFromIndex:prefix.length];
+    // The plugin itself is a top-level (global) tweak. A nested path
+    // would mean the install went somewhere the Tweaks tab does not list
+    // as the plugin itself; record nothing rather than a wrong entry.
+    if (!relativePath.length || [relativePath rangeOfString:@"/"].location != NSNotFound) { return; }
+    LCUpdaterTweakSource *source = [self sourceForRelativePath:relativePath];
+    [self recordInstalledSource:source relativePath:relativePath version:version sha256:sha256];
+    // Drop any cached "update available" result from a check that ran
+    // before this self-update, so the Tweaks tab cannot keep showing the
+    // stale badge until the next manual recheck.
+    [self discardCachedUpdateResultsForRelativePath:relativePath];
+}
+
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL, NSString *, BOOL))completion {

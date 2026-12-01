@@ -137,6 +137,19 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL success, NSString *message, BOOL needsRestart))completion;
 
+/// Records a plugin self-update in the tweak registry (1.5.10). The
+/// self-update replaces LCAppUpdater.dylib directly, bypassing the Tweaks
+/// tab's installs, so without this the registry keeps the old
+/// installedVersion and the Tweaks tab keeps showing the old version and
+/// prompting an update. Updates the recorded version + payload SHA for the
+/// plugin's own file (destination must be the file the self-update just
+/// wrote) and discards any cached update result for it. Safe to call when
+/// no source is bound for the plugin — the payload hash is still noted so
+/// a source bound later gets the right hash. May be called from any queue.
+- (void)recordPluginSelfUpdateToVersion:(nullable NSString *)version
+                                sha256:(nullable NSString *)sha256
+                           destination:(nullable NSString *)destination;
+
 /// Imports one validated .dylib into a folder (nil = root): rpath patch is
 /// attempted, then the file is signed. Returns the new item; a signing
 /// failure still returns the item together with an error.
