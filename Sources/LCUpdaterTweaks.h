@@ -150,6 +150,17 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
                                 sha256:(nullable NSString *)sha256
                            destination:(nullable NSString *)destination;
 
+/// Downloads a direct/.deb update source once and records the downloaded
+/// payload's SHA as the installed SHA (1.5.11, "auto-match SHA"). Binding
+/// a URL otherwise records the on-disk file's hash, which was rpath-patched
+/// and re-signed at import, so the next check reports a phantom update and
+/// the user must reinstall the same version to make the SHA match. The SHA
+/// is computed exactly like the update check does (direct: the downloaded
+/// .dylib; deb: the extracted .dylib matching the installed file name).
+/// On failure nothing is changed. Completion runs on the main queue.
+- (void)autoMatchSHAForItem:(LCUpdaterTweakItem *)item
+                 completion:(void (^)(BOOL success, NSString * _Nullable message))completion;
+
 /// Imports one validated .dylib into a folder (nil = root): rpath patch is
 /// attempted, then the file is signed. Returns the new item; a signing
 /// failure still returns the item together with an error.
