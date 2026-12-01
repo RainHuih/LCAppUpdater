@@ -9,6 +9,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach-o/loader.h>
 #import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
@@ -49,6 +50,32 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
 
 static NSError *LCUpdateError(NSString *message) {
     return [NSError errorWithDomain:@"LCAppUpdater.SelfUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"更新失败")}];
+}
+
+// Best-effort rpath patch for a staged replacement, mirroring the import
+// path in LCUpdaterTweaks.m (same LCParseMachO/LCPatchAddRPath symbols,
+// same NULL guards). Applied to the staged file BEFORE the Mach-O
+// re-validation and the atomic rename, so a broken patch is caught and
+// the old file is never touched.
+typedef void (^LCUpdaterParseMachOCallback)(const char *, struct mach_header_64 *, int, void *);
+typedef NSString * (*LCUpdaterParseMachOImp)(const char *, bool, LCUpdaterParseMachOCallback);
+typedef void (*LCUpdaterPatchAddRPathImp)(const char *, struct mach_header_64 *);
+
+static void LCUpdaterTryPatchRPath(NSString *path) {
+    LCUpdaterParseMachOImp parse = (LCUpdaterParseMachOImp)dlsym(RTLD_DEFAULT, "LCParseMachO");
+    LCUpdaterPatchAddRPathImp patch = (LCUpdaterPatchAddRPathImp)dlsym(RTLD_DEFAULT, "LCPatchAddRPath");
+    if (!parse || !patch) {
+        return;
+    }
+    @try {
+        parse(path.fileSystemRepresentation, false, ^(const char *p, struct mach_header_64 *header, int fd, void *filePtr) {
+            if (p && header) {
+                patch(p, header);
+            }
+        });
+    } @catch (NSException *exception) {
+        // Patching is best-effort; never fail an update over it.
+    }
 }
 
 static NSString *LCNormalizeRepo(NSString *input) {
@@ -167,7 +194,14 @@ static NSString *LCStripTag(NSString *tag) {
     [request setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
     NSString *token = [[LCUpdaterService sharedService] gitHubToken];
     _redirector.token = token;
-    if (token.length) {
+    // The saved GitHub token is only ever sent to api.github.com. Direct
+    // and .deb downloads go to arbitrary hosts; attaching the token there
+    // would leak it to whoever controls the URL. (The redirect delegate
+    // already strips it when leaving api.github.com; this covers the
+    // initial request itself.)
+    BOOL isGitHubAPI = [url.scheme.lowercaseString isEqualToString:@"https"] &&
+                       [url.host.lowercaseString isEqualToString:@"api.github.com"];
+    if (isGitHubAPI && token.length) {
         [request setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
     }
     return request;
@@ -563,6 +597,8 @@ static NSString *LCStripTag(NSString *tag) {
     if (lstat(destination.fileSystemRepresentation, &info) == 0) {
         chmod(temporary.fileSystemRepresentation, info.st_mode & 0777);
     }
+    // Same rpath patch the import path applies, before validation + rename.
+    LCUpdaterTryPatchRPath(temporary);
     if (!LCUpdaterDataIsMachODylib([NSData dataWithContentsOfFile:temporary]) ||
         rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
         [fm removeItemAtPath:temporary error:nil];

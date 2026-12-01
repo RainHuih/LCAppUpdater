@@ -4328,7 +4328,10 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _folder = [relativeFolderPath copy];
-        _updateResults = [NSMutableDictionary dictionary];
+        // All Tweaks controllers (root + folder drill-downs) share one
+        // results cache, so a bulk check from the root is visible inside
+        // a folder and vice versa.
+        _updateResults = [LCUpdaterTweakManager sharedManager].sharedUpdateResults;
     }
     return self;
 }
@@ -4363,10 +4366,19 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
+    // Long-press a folder row for rename/delete (tap still drills down).
+    UILongPressGestureRecognizer *folderLongPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleFolderLongPress:)];
+    [self.tableView addGestureRecognizer:folderLongPress];
     [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"tweak"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 72;
+    [self reload];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // The results cache is shared with the other Tweaks controllers; a
+    // bulk check that finished elsewhere shows up on appear.
     [self reload];
 }
 - (void)close {
@@ -4426,7 +4438,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (!_folder.length && section == 1) {
-        return LCLocalized(@"每个文件夹对应一个 App 的插件组，在 App 设置里选择使用哪个文件夹。");
+        return LCLocalized(@"每个文件夹对应一个 App 的插件组，在 App 设置里选择使用哪个文件夹。长按文件夹可以重命名或删除。");
     }
     if (_folder.length) {
         return LCLocalized(@"这个文件夹里的插件只会在使用它的 App 启动时加载。");
@@ -4483,7 +4495,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         LCUpdaterEmptyCell *cell = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
         cell.iconView.image = [UIImage systemImageNamed:@"puzzlepiece"];
         cell.titleLabel.text = LCLocalized(@"还没有插件");
-        cell.detailLabel.text = LCLocalized(@"点右上角 + 号，从文件或链接导入 .dylib 或 .deb。");
+        cell.detailLabel.text = LCLocalized(@"点右上角 + 号，从文件或链接导入 .dylib、.deb 或 .framework。");
         cell.actionButton.hidden = YES;
         return cell;
     }
@@ -4517,6 +4529,36 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         return;
     }
     [self showActionsForItem:_tweaks[indexPath.row] atIndexPath:indexPath];
+}
+- (void)handleFolderLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan || _folder.length) {
+        return;
+    }
+    NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:[gesture locationInView:self.tableView]];
+    if (!indexPath || indexPath.section != 1 || indexPath.row >= _folders.count) {
+        return;
+    }
+    [self showFolderActionsForItem:_folders[indexPath.row] atIndexPath:indexPath];
+}
+- (void)showFolderActionsForItem:(LCUpdaterTweakItem *)folder atIndexPath:(NSIndexPath *)indexPath {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:folder.displayName
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf renameItem:folder];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除")
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf deleteItem:folder];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.tableView;
+    sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 - (void)showErrorMessage:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"操作失败")
@@ -4636,6 +4678,20 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
+/// Drops a cached check result, deleting the temp dir of a .deb
+/// extraction it owns. Safe to call when the dir was already removed
+/// (e.g. by a completed install). Callers must use this instead of
+/// removing the entry directly, or extraction dirs leak.
+- (void)discardUpdateResultForRelativePath:(NSString *)relativePath {
+    LCUpdaterTweakUpdateInfo *old = _updateResults[relativePath];
+    if (old.extractionTempDir.length) {
+        [[NSFileManager defaultManager] removeItemAtPath:old.extractionTempDir error:nil];
+    }
+    [_updateResults removeObjectForKey:relativePath];
+}
+- (void)discardUpdateResultForItem:(LCUpdaterTweakItem *)item {
+    [self discardUpdateResultForRelativePath:item.relativePath];
+}
 - (void)checkUpdateForItem:(LCUpdaterTweakItem *)item {
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterTweakManager sharedManager] checkUpdateForItem:item completion:^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
@@ -4647,6 +4703,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             [controller showError:error];
             return;
         }
+        [controller discardUpdateResultForItem:item];
         controller->_updateResults[item.relativePath] = info;
         LCUpdaterNotifyHaptic(info.available);
         [controller reload];
@@ -4673,6 +4730,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         }
         controller->_checkingAll = NO;
         controller->_checkAllItem.enabled = YES;
+        for (NSString *key in results) {
+            [controller discardUpdateResultForRelativePath:key];
+        }
         [controller->_updateResults addEntriesFromDictionary:results];
         NSUInteger available = 0;
         for (LCUpdaterTweakUpdateInfo *info in results.allValues) {
@@ -4686,6 +4746,15 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 - (void)confirmUpdateForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
     LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
+    // Refuse a cached result from a source that has since changed: the
+    // bytes it carries belong to the old source.
+    NSString *currentFingerprint = [LCUpdaterTweakManager fingerprintForSource:source];
+    if (info.sourceFingerprint.length && ![info.sourceFingerprint isEqualToString:currentFingerprint]) {
+        [self discardUpdateResultForItem:item];
+        [self showErrorMessage:LCLocalized(@"这个插件的更新源已更改，请重新检查更新。")];
+        [self checkUpdateForItem:item];
+        return;
+    }
     NSString *oldLabel = source.installedVersion.length ? source.installedVersion : LCLocalized(@"未知版本");
     NSString *newLabel = info.version.length ? info.version : LCLocalized(@"新版本");
     if (info.sha256.length && !info.version.length) {
@@ -4721,7 +4790,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                 if (!controller) {
                     return;
                 }
-                [controller->_updateResults removeObjectForKey:item.relativePath];
+                [controller discardUpdateResultForItem:item];
                 [controller reload];
                 if (success && needsRestart) {
                     LCUpdaterShowRestartPrompt(controller, message);
@@ -4855,6 +4924,10 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         if (!controller) {
             return;
         }
+        // The cached result belongs to the old source; drop it now (the
+        // re-check below replaces it) so the action sheet can never
+        // offer the old source's bytes.
+        [controller discardUpdateResultForItem:item];
         [controller reload];
         [controller checkUpdateForItem:item];
     };
