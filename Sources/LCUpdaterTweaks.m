@@ -122,7 +122,9 @@ static void LCTweakTryPatchRPath(NSString *path) {
 // LCUpdaterTweakManager
 // ---------------------------------------------------------------------------
 
-@implementation LCUpdaterTweakManager
+@implementation LCUpdaterTweakManager {
+    NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_sharedUpdateResults;
+}
 
 + (instancetype)sharedManager {
     static LCUpdaterTweakManager *instance;
@@ -131,6 +133,107 @@ static void LCTweakTryPatchRPath(NSString *path) {
         instance = [[LCUpdaterTweakManager alloc] init];
     });
     return instance;
+}
+
+- (NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *)sharedUpdateResults {
+    if (!_sharedUpdateResults) {
+        _sharedUpdateResults = [NSMutableDictionary dictionary];
+    }
+    return _sharedUpdateResults;
+}
+
++ (NSString *)fingerprintForSource:(LCUpdaterTweakSource *)source {
+    if (!source) {
+        return @"";
+    }
+    return [NSString stringWithFormat:@"%@|%@|%@|%@",
+            LCSafeString(source.kind), LCSafeString(source.repo),
+            LCSafeString(source.urlString), LCSafeString(source.assetName)];
+}
+
+// Original payload hashes, keyed by relative path. The registry's
+// installedSHA256 means "hash of the downloaded payload" (that's what
+// direct/.deb checks compare against), NOT the hash of the file on disk
+// after rpath patching + signing. Imports record the payload hash here
+// so a later source save uses it instead of hashing the patched file.
+static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdaterTweakOriginalPayloadSHA256";
+
+- (nullable NSString *)originalPayloadHashForRelativePath:(NSString *)relativePath {
+    if (!relativePath.length) {
+        return nil;
+    }
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:LCUpdaterTweakOriginalSHA256DefaultsKey];
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    NSString *sha = LCSafeString(value[relativePath]);
+    return sha.length ? sha : nil;
+}
+
+- (void)noteOriginalPayloadHash:(NSString *)sha forRelativePath:(NSString *)relativePath {
+    if (!sha.length || !relativePath.length) {
+        return;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *all = [[defaults objectForKey:LCUpdaterTweakOriginalSHA256DefaultsKey] mutableCopy];
+    if (!all) {
+        all = [NSMutableDictionary dictionary];
+    }
+    all[relativePath] = sha;
+    [defaults setObject:all forKey:LCUpdaterTweakOriginalSHA256DefaultsKey];
+}
+
+- (void)migrateOriginalHashesFromPrefix:(NSString *)oldPrefix toPrefix:(NSString *)newPrefix {
+    if (!oldPrefix.length || [oldPrefix isEqualToString:newPrefix]) {
+        return;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *all = [[defaults objectForKey:LCUpdaterTweakOriginalSHA256DefaultsKey] mutableCopy];
+    if (!all) {
+        return;
+    }
+    NSString *childPrefix = [oldPrefix stringByAppendingString:@"/"];
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *key in all) {
+        if ([key isEqualToString:oldPrefix] || [key hasPrefix:childPrefix]) {
+            [keys addObject:key];
+        }
+    }
+    if (keys.count == 0) {
+        return;
+    }
+    for (NSString *key in keys) {
+        NSString *rest = [key isEqualToString:oldPrefix] ? @"" : [key substringFromIndex:childPrefix.length];
+        NSString *newKey = rest.length ? [newPrefix stringByAppendingFormat:@"/%@", rest] : newPrefix;
+        all[newKey] = all[key];
+        [all removeObjectForKey:key];
+    }
+    [defaults setObject:all forKey:LCUpdaterTweakOriginalSHA256DefaultsKey];
+}
+
+- (void)removeOriginalHashesWithPrefix:(NSString *)prefix {
+    if (!prefix.length) {
+        return;
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSMutableDictionary *all = [[defaults objectForKey:LCUpdaterTweakOriginalSHA256DefaultsKey] mutableCopy];
+    if (!all) {
+        return;
+    }
+    NSString *childPrefix = [prefix stringByAppendingString:@"/"];
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (NSString *key in all) {
+        if ([key isEqualToString:prefix] || [key hasPrefix:childPrefix]) {
+            [keys addObject:key];
+        }
+    }
+    if (keys.count == 0) {
+        return;
+    }
+    for (NSString *key in keys) {
+        [all removeObjectForKey:key];
+    }
+    [defaults setObject:all forKey:LCUpdaterTweakOriginalSHA256DefaultsKey];
 }
 
 - (nullable NSString *)tweaksRootPath {
@@ -246,12 +349,20 @@ static void LCTweakTryPatchRPath(NSString *path) {
     }
     // Fill in the installed hash from the file on disk when unknown, so a
     // later direct/.deb check has something to compare against.
+    // Prefer the recorded ORIGINAL payload hash: the on-disk file was
+    // rpath-patched and re-signed at import, so its hash differs from the
+    // downloaded payload and would report a phantom update immediately.
     if (!source.installedSHA256.length) {
-        NSString *root = [self tweaksRootPath];
-        NSString *path = root.length ? [root stringByAppendingPathComponent:relativePath] : nil;
-        NSData *data = path.length ? [NSData dataWithContentsOfFile:path] : nil;
-        if (data.length) {
-            source.installedSHA256 = LCSHA256HexOfData(data);
+        NSString *stashed = [self originalPayloadHashForRelativePath:relativePath];
+        if (stashed.length) {
+            source.installedSHA256 = stashed;
+        } else {
+            NSString *root = [self tweaksRootPath];
+            NSString *path = root.length ? [root stringByAppendingPathComponent:relativePath] : nil;
+            NSData *data = path.length ? [NSData dataWithContentsOfFile:path] : nil;
+            if (data.length) {
+                source.installedSHA256 = LCSHA256HexOfData(data);
+            }
         }
     }
     NSMutableDictionary *registry = [[self loadRegistry] mutableCopy];
@@ -372,6 +483,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
         return NO;
     }
     [self removeRegistryKeysWithPrefix:item.relativePath];
+    [self removeOriginalHashesWithPrefix:item.relativePath];
     return YES;
 }
 
@@ -423,6 +535,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
         ? newFileName
         : [parentPrefix stringByAppendingFormat:@"/%@", newFileName];
     [self migrateRegistryFromPrefix:item.relativePath toPrefix:newRelativePath];
+    [self migrateOriginalHashesFromPrefix:item.relativePath toPrefix:newRelativePath];
     return [self itemForFileName:newFileName fullPath:newPath relativePath:newRelativePath];
 }
 
@@ -503,7 +616,13 @@ static void LCTweakTryPatchRPath(NSString *path) {
 
 - (void)checkUpdateForItem:(LCUpdaterTweakItem *)item
                 completion:(void (^)(LCUpdaterTweakUpdateInfo *, NSError *))completion {
+    // Stamp every result with the source it was checked against, so an
+    // install can refuse a result that predates a source change.
+    __block LCUpdaterTweakSource *source = nil;
     void (^done)(LCUpdaterTweakUpdateInfo *, NSError *) = ^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
+        if (info) {
+            info.sourceFingerprint = [LCUpdaterTweakManager fingerprintForSource:source];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
                 completion(info, error);
@@ -522,7 +641,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
         done(nil, LCTweakError(LCLocalized(@"Framework 暂不支持更新检查。")));
         return;
     }
-    LCUpdaterTweakSource *source = [self sourceForRelativePath:item.relativePath];
+    source = [self sourceForRelativePath:item.relativePath];
     if (!source) {
         done(nil, LCTweakError(LCLocalized(@"未给这个插件设置更新源。")));
         return;
@@ -616,6 +735,17 @@ static void LCTweakTryPatchRPath(NSString *path) {
             result.downloadURL = url;
             result.downloadedData = data;
             result.extractedDylibPaths = extracted;
+            NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
+            if (result.available) {
+                // Kept until the install runs (which removes it) or the
+                // cached result is replaced/discarded by the UI.
+                result.extractionTempDir = tempDir;
+            } else {
+                // Nothing to install from this extraction: delete it now
+                // instead of leaking one temp dir per unchanged check.
+                [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+                result.extractedDylibPaths = nil;
+            }
             done(result, nil);
         }];
         return;
@@ -667,6 +797,9 @@ static void LCTweakTryPatchRPath(NSString *path) {
     }
     if (sha256.length) {
         source.installedSHA256 = sha256;
+        // Keep the original-payload stash current, so a later re-save of
+        // the source does not fall back to the pre-update payload hash.
+        [self noteOriginalPayloadHash:sha256 forRelativePath:relativePath];
     }
     [self saveSource:source forRelativePath:relativePath];
 }
@@ -799,19 +932,32 @@ static void LCTweakTryPatchRPath(NSString *path) {
     }
     NSString *path = paths[index];
     NSString *fileName = [path lastPathComponent];
+    // A .deb must never replace LiveContainer's own loader, even though
+    // the row/update-check protection never sees this path.
+    if ([fileName.lowercaseString isEqualToString:@"tweakloader.dylib"]) {
+        [self installExtractedDylibs:paths folder:folder root:root source:source needsRestart:needsRestart index:index + 1 success:successCount error:LCTweakError(LCLocalized(@"TweakLoader.dylib 是 LiveContainer 自带的加载器，不能通过 .deb 安装。")) completion:completion];
+        return;
+    }
     NSString *relativePath = [folder isEqualToString:@""]
         ? fileName
         : [folder stringByAppendingFormat:@"/%@", fileName];
     NSString *destination = [root stringByAppendingPathComponent:relativePath];
+    // Preserve the enabled state: if the installed file is disabled
+    // (Foo.dylib.disabled), replace that file instead of installing an
+    // enabled Foo.dylib beside it.
+    NSString *disabledDestination = [destination stringByAppendingString:@".disabled"];
+    BOOL installDisabled = [[NSFileManager defaultManager] fileExistsAtPath:disabledDestination];
+    NSString *installDestination = installDisabled ? disabledDestination : destination;
+    NSString *installRelativePath = installDisabled ? [relativePath stringByAppendingString:@".disabled"] : relativePath;
     NSData *data = [NSData dataWithContentsOfFile:path];
     if (!data.length || !LCUpdaterDataIsMachODylib(data)) {
         [self installExtractedDylibs:paths folder:folder root:root source:source needsRestart:needsRestart index:index + 1 success:successCount error:LCTweakError(LCLocalized(@"这个 .deb 里的 .dylib 不是有效的 arm64 Mach-O 插件。")) completion:completion];
         return;
     }
     NSString *sha = LCSHA256HexOfData(data);
-    if ([[NSFileManager defaultManager] fileExistsAtPath:destination]) {
+    if ([[NSFileManager defaultManager] fileExistsAtPath:installDestination]) {
         [[LCUpdaterSelfUpdate sharedUpdater] installDylibData:data
-                                                toDestination:destination
+                                                toDestination:installDestination
                                                  versionLabel:nil
                                                  needsRestart:needsRestart
                                                    completion:^(BOOL ok, NSString *message, BOOL restart) {
@@ -819,7 +965,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
                 [self installExtractedDylibs:paths folder:folder root:root source:source needsRestart:needsRestart index:index + 1 success:successCount error:LCTweakError(message) completion:completion];
                 return;
             }
-            [self recordInstalledSource:source relativePath:relativePath version:nil sha256:sha];
+            [self recordInstalledSource:source relativePath:installRelativePath version:nil sha256:sha];
             [self installExtractedDylibs:paths folder:folder root:root source:source needsRestart:needsRestart index:index + 1 success:successCount + 1 error:nil completion:completion];
         }];
     } else {
@@ -829,7 +975,10 @@ static void LCTweakTryPatchRPath(NSString *path) {
                 return;
             }
             [self recordInstalledSource:source relativePath:relativePath version:nil sha256:sha];
-            [self installExtractedDylibs:paths folder:folder root:root source:source needsRestart:needsRestart index:index + 1 success:successCount + 1 error:nil completion:completion];
+            // The file is imported even when signing failed: count it,
+            // but carry the error so the caller reports the unsigned file
+            // instead of claiming a clean success.
+            [self installExtractedDylibs:paths folder:folder root:root source:source needsRestart:needsRestart index:index + 1 success:successCount + 1 error:importError completion:completion];
         }];
     }
 }
@@ -886,6 +1035,10 @@ static void LCTweakTryPatchRPath(NSString *path) {
     NSString *relativePath = relativeFolderPath.length
         ? [relativeFolderPath stringByAppendingFormat:@"/%@", fileName]
         : fileName;
+    // Record the ORIGINAL payload hash now: the file on disk has just been
+    // rpath-patched and is about to be re-signed, so hashing it later
+    // would not match the downloaded payload (see saveSource:).
+    [self noteOriginalPayloadHash:LCSHA256HexOfData(data) forRelativePath:relativePath];
     LCUpdaterTweakItem *item = [self itemForFileName:fileName fullPath:destination relativePath:relativePath];
     [self signFileURLs:@[[NSURL fileURLWithPath:destination]] completion:^(BOOL success, NSString *message) {
         if (success) {
@@ -981,6 +1134,88 @@ static void LCTweakTryPatchRPath(NSString *path) {
     }];
 }
 
+/// Imports a .framework bundle directory: copies the whole bundle,
+/// validates its executable is a real arm64 Mach-O, then attempts the
+/// same rpath patch + ZSign flow as a .dylib import. A signing failure
+/// still returns the item together with an error, so the UI never
+/// claims a clean success for an unsigned framework.
+- (void)importFrameworkAtURL:(NSURL *)fileURL
+                  intoFolder:(NSString *)relativeFolderPath
+                  completion:(void (^)(LCUpdaterTweakItem *, NSError *))completion {
+    void (^done)(LCUpdaterTweakItem *, NSError *) = ^(LCUpdaterTweakItem *item, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(item, error);
+            }
+        });
+    };
+    if (!LCUpdaterIsHostUI()) {
+        done(nil, LCTweakError(LCLocalized(@"请在 LiveContainer 主界面中导入插件。")));
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDirectory = NO;
+    if (![fm fileExistsAtPath:fileURL.path isDirectory:&isDirectory] || !isDirectory) {
+        done(nil, LCTweakError(LCLocalized(@"不是有效的 .framework 文件夹。")));
+        return;
+    }
+    NSString *bundleName = fileURL.lastPathComponent;
+    NSString *root = [self tweaksRootPath];
+    if (!root.length) {
+        done(nil, LCTweakError(LCLocalized(@"找不到 Tweaks 文件夹。")));
+        return;
+    }
+    NSString *directory = relativeFolderPath.length ? [root stringByAppendingPathComponent:relativeFolderPath] : root;
+    NSError *dirError = nil;
+    if (![fm createDirectoryAtPath:directory
+       withIntermediateDirectories:YES
+                        attributes:nil
+                             error:&dirError]) {
+        done(nil, dirError ?: LCTweakError(LCLocalized(@"未知错误")));
+        return;
+    }
+    NSString *destination = [directory stringByAppendingPathComponent:bundleName];
+    if ([fm fileExistsAtPath:destination]) {
+        done(nil, LCTweakError(LCLocalized(@"已存在同名文件。")));
+        return;
+    }
+    // The executable is CFBundleExecutable from Info.plist, or the file
+    // named like the bundle when the plist is missing.
+    NSString *executableName = nil;
+    NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfFile:[fileURL.path stringByAppendingPathComponent:@"Info.plist"]];
+    if ([infoPlist isKindOfClass:[NSDictionary class]]) {
+        executableName = LCSafeString(infoPlist[@"CFBundleExecutable"]);
+    }
+    if (!executableName.length) {
+        executableName = [bundleName stringByDeletingPathExtension];
+    }
+    NSString *executablePath = [fileURL.path stringByAppendingPathComponent:executableName];
+    NSData *executableData = [NSData dataWithContentsOfFile:executablePath];
+    if (!executableData.length || !LCUpdaterDataIsMachODylib(executableData)) {
+        done(nil, LCTweakError(LCLocalized(@"这个 .framework 里没有有效的 arm64 Mach-O 可执行文件。")));
+        return;
+    }
+    NSError *copyError = nil;
+    if (![fm copyItemAtPath:fileURL.path toPath:destination error:&copyError]) {
+        done(nil, copyError ?: LCTweakError(LCLocalized(@"无法写入临时文件。")));
+        return;
+    }
+    NSString *destinationExecutable = [destination stringByAppendingPathComponent:executableName];
+    chmod(destinationExecutable.fileSystemRepresentation, 0755);
+    LCTweakTryPatchRPath(destinationExecutable);
+    NSString *relativePath = relativeFolderPath.length
+        ? [relativeFolderPath stringByAppendingFormat:@"/%@", bundleName]
+        : bundleName;
+    LCUpdaterTweakItem *item = [self itemForFileName:bundleName fullPath:destination relativePath:relativePath];
+    [self signFileURLs:@[[NSURL fileURLWithPath:destinationExecutable]] completion:^(BOOL success, NSString *message) {
+        if (success) {
+            done(item, nil);
+        } else {
+            done(item, LCTweakError(LCLocalizedFormat(@"已导入，但签名失败：%@", message ?: LCLocalized(@"签名失败。"))));
+        }
+    }];
+}
+
 - (void)importLocalFileAtURL:(NSURL *)fileURL
                   intoFolder:(NSString *)relativeFolderPath
                   completion:(void (^)(NSArray<LCUpdaterTweakItem *> *, NSString *, NSError *))completion {
@@ -1001,8 +1236,20 @@ static void LCTweakTryPatchRPath(NSString *path) {
         kind = @"deb";
     } else if ([suffix hasSuffix:@".dylib"]) {
         kind = @"direct";
+    } else if ([suffix hasSuffix:@".framework"]) {
+        kind = @"framework";
     } else {
-        done(nil, nil, LCTweakError(LCLocalized(@"只支持 .dylib 和 .deb 文件。")));
+        done(nil, nil, LCTweakError(LCLocalized(@"只支持 .dylib、.deb 和 .framework 文件。")));
+        return;
+    }
+    if ([kind isEqualToString:@"framework"]) {
+        [self importFrameworkAtURL:fileURL intoFolder:relativeFolderPath completion:^(LCUpdaterTweakItem *item, NSError *importError) {
+            if (!item) {
+                done(nil, kind, importError);
+                return;
+            }
+            done(@[item], kind, importError);
+        }];
         return;
     }
     NSData *data = [NSData dataWithContentsOfURL:fileURL];

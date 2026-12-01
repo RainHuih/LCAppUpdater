@@ -145,7 +145,17 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
         stream.next_out = buffer;
         stream.avail_out = sizeof(buffer);
         result = inflate(&stream, Z_NO_FLUSH);
-        if (result != Z_OK && result != Z_STREAM_END && result != Z_BUF_ERROR) {
+        if (result == Z_BUF_ERROR) {
+            // No progress is possible (truncated stream with no more
+            // input): accepting this status would loop forever.
+            inflateEnd(&stream);
+            if (error) {
+                *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                    @"Could not decompress the .deb data (truncated or corrupt gzip stream).");
+            }
+            return nil;
+        }
+        if (result != Z_OK && result != Z_STREAM_END) {
             inflateEnd(&stream);
             if (error) {
                 *error = LCDebError(LCUpdaterDebErrorCorruptArchive,

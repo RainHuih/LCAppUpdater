@@ -58,11 +58,26 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
 @property (nonatomic, copy, nullable) NSString *notes;
 @property (nonatomic, strong, nullable) NSData *downloadedData;
 @property (nonatomic, strong, nullable) NSArray<NSString *> *extractedDylibPaths;
+/// Temp dir holding extractedDylibPaths (deb only). The owner of the
+/// cached result deletes this when the result is replaced or discarded.
+@property (nonatomic, copy, nullable) NSString *extractionTempDir;
+/// Identity of the source this check ran against (kind + repo/url + asset).
+/// An install must refuse a result whose fingerprint no longer matches
+/// the tweak's current source.
+@property (nonatomic, copy, nullable) NSString *sourceFingerprint;
 @property (nonatomic, strong, nullable) LCUpdaterSelfUpdateInfo *releaseInfo;
 @end
 
 @interface LCUpdaterTweakManager : NSObject
 + (instancetype)sharedManager;
+
+/// Update-check results shared by every Tweaks controller (root + folder
+/// drill-downs), keyed by relative path. Mutated on the main queue only.
+@property (nonatomic, strong, readonly) NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *sharedUpdateResults;
+
+/// Stable identity of a source (kind + repo/url + asset), used to detect
+/// a cached check result that predates a source change.
++ (NSString *)fingerprintForSource:(nullable LCUpdaterTweakSource *)source;
 
 /// Documents/Tweaks (or the App Group LiveContainer/Tweaks fallback).
 - (nullable NSString *)tweaksRootPath;
