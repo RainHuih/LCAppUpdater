@@ -19,29 +19,6 @@ static const CGFloat kFloatingButtonSize = 36.0;
 static NSString * const kPillSideKey = @"LCAppUpdater.pillSnapRight";
 static NSString * const kPillYKey = @"LCAppUpdater.pillY";
 
-#pragma mark - Pass-through window
-
-@interface LCUpdaterPassThroughWindow : UIWindow
-@end
-@implementation LCUpdaterPassThroughWindow
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *target = [super hitTest:point withEvent:event];
-    if (target == self || target == self.rootViewController.view) {
-        return nil;
-    }
-    return target;
-}
-@end
-
-@interface LCUpdaterPassThroughView : UIView
-@end
-@implementation LCUpdaterPassThroughView
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    UIView *target = [super hitTest:point withEvent:event];
-    return target == self ? nil : target;
-}
-@end
-
 @interface LCUpdaterFloatingButton : UIButton
 @end
 
@@ -96,20 +73,17 @@ static UIViewController *LCUpdaterFindAppListController(UIViewController *contro
     return nil;
 }
 
-static BOOL LCUpdaterIsAppListVisible(void) {
+static UIViewController *LCUpdaterAppListHost(void) {
     if (!LCUpdaterIsHostUI()) {
-        return NO;
+        return nil;
     }
     UIWindowScene *scene = LCUpdaterActiveScene();
     if (!scene) {
-        return NO;
+        return nil;
     }
     UIWindow *host = nil;
     for (UIWindow *window in scene.windows) {
         if (window.hidden || !window.rootViewController || window.windowLevel != UIWindowLevelNormal) {
-            continue;
-        }
-        if ([window isKindOfClass:NSClassFromString(@"LCUpdaterPassThroughWindow")]) {
             continue;
         }
         host = window;
@@ -118,9 +92,9 @@ static BOOL LCUpdaterIsAppListVisible(void) {
         }
     }
     if (!host || host.rootViewController.presentedViewController) {
-        return NO;
+        return nil;
     }
-    return LCUpdaterFindAppListController(host.rootViewController) != nil;
+    return LCUpdaterFindAppListController(host.rootViewController);
 }
 
 #pragma mark - Helpers
@@ -4775,7 +4749,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 #pragma mark - Overlay + pill
 
 @interface LCUpdaterUI ()
-@property (nonatomic, strong) LCUpdaterPassThroughWindow *window;
 @property (nonatomic, strong) UIView *pill;
 @property (nonatomic, strong) UILabel *badge;
 /// 1.5.1: small red dot at the pill's top-leading corner, shown when a
@@ -4818,33 +4791,14 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (!LCUpdaterIsHostUI()) {
         return;
     }
+    // 1.5.4 (LCGridLayout): the pill is no longer a separate window. It
+    // is mounted as a subview of the host app-list page's own view, so
+    // it is on screen exactly when that page is — when a guest app
+    // opens, the host page leaves the screen and the pill goes with it,
+    // with no visibility logic to get wrong. The tick below (re)attaches
+    // it whenever SwiftUI rebuilds the page underneath it.
     // 1.3.0: the pill cannot be hidden, so there is no "disabled" path here.
     // (LCUpdaterFloatingButtonEnabled() is unconditionally YES.)
-    UIWindowScene *scene = LCUpdaterActiveScene();
-    if (!scene) {
-        return;
-    }
-    if (_window && _window.windowScene != scene) {
-        _window.hidden = YES;
-        _window.rootViewController = nil;
-        _window = nil;
-        _pill = nil;
-    }
-    if (!_window) {
-        LCUpdaterPassThroughWindow *window = [[LCUpdaterPassThroughWindow alloc] initWithWindowScene:scene];
-        window.frame = scene.coordinateSpace.bounds;
-        window.backgroundColor = UIColor.clearColor;
-        window.windowLevel = UIWindowLevelNormal + 75;
-        UIViewController *root = [[UIViewController alloc] init];
-        LCUpdaterPassThroughView *view = [[LCUpdaterPassThroughView alloc] initWithFrame:window.bounds];
-        view.backgroundColor = UIColor.clearColor;
-        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        root.view = view;
-        window.rootViewController = root;
-        _window = window;
-        [self buildPillInView:view];
-        window.hidden = YES;
-    }
     [self startVisibilityTimer];
     LCUpdaterAttachFallbackGestures();
 }
@@ -4931,7 +4885,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     }
     UIEdgeInsets insets = UIEdgeInsetsZero;
     if (@available(iOS 11.0, *)) {
-        insets = _window.safeAreaInsets;
+        insets = _pill.superview ? _pill.superview.safeAreaInsets : UIEdgeInsetsZero;
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL snapRight = YES;
@@ -4961,7 +4915,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
-    UIView *view = _window.rootViewController.view;
+    UIView *view = _pill.superview;
     if (!view || !_pill) {
         return;
     }
@@ -4985,11 +4939,10 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 
 - (void)removeOverlay {
     [self stopVisibilityTimer];
-    _window.hidden = YES;
-    _window.rootViewController = nil;
-    _window = nil;
+    [_pill removeFromSuperview];
     _pill = nil;
     _badge = nil;
+    _updateDot = nil;
     _overlayVisible = NO;
 }
 
@@ -5011,20 +4964,38 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 
 - (void)updateOverlayVisibility {
-    if (!_window) {
-        return;
+    // 1.5.4 (LCGridLayout LGTick): every tick, find the host app-list
+    // page and make sure the pill is attached to its view and on top.
+    // SwiftUI rebuilds the page under us; re-attaching here (at most
+    // every 0.15s) is what keeps the pill alive across rebuilds. When
+    // the host page is not on screen (guest app, another tab, pushed
+    // page), the pill simply rides along off-screen — it is never
+    // hidden explicitly for that case. The hidden flag below only
+    // covers our own manager sheet, which presents over the host page.
+    UIViewController *hostVC = LCUpdaterAppListHost();
+    if (hostVC) {
+        if (!_pill) {
+            [self buildPillInView:hostVC.view];
+        } else if (_pill.superview != hostVC.view) {
+            [hostVC.view addSubview:_pill];
+        }
+        if (_pill.superview == hostVC.view && hostVC.view.subviews.lastObject != _pill) {
+            [hostVC.view bringSubviewToFront:_pill];
+        }
     }
-    BOOL visible = LCUpdaterFloatingButtonEnabled() && LCUpdaterIsAppListVisible();
+    BOOL visible = LCUpdaterFloatingButtonEnabled() && hostVC != nil;
     if (visible != _overlayVisible) {
         // Visibility flipped: lay out only now (never every 0.15s tick), and
         // re-attach the long-press fallback — a tab bar that only exists now
         // gets its recognizer. Attach itself is throttled to once per 2s.
         LCUpdaterAttachFallbackGestures();
-        if (visible) {
-            [self layoutPillInBounds:_window.bounds animated:NO];
+        if (visible && hostVC) {
+            [self layoutPillInBounds:hostVC.view.bounds animated:NO];
         }
     }
-    _window.hidden = !visible;
+    if (_pill) {
+        _pill.hidden = !visible;
+    }
     _overlayVisible = visible;
 }
 
@@ -5095,7 +5066,10 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         [host.tabBarController.restorationIdentifier isEqualToString:@"LCUpdaterRoot"]) {
         return;
     }
-    _window.hidden = YES;
+    // 1.5.4: the pill is a subview of the host page now, not its own
+    // window — hide the button itself while the manager is up. The
+    // tick re-shows it when the manager is dismissed.
+    _pill.hidden = YES;
     _overlayVisible = NO;
     UITabBarController *tabs = [self makeTabBar];
     // 1.5.2: the sheet's grabber sits on the same row as the navigation
