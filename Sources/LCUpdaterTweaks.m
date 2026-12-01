@@ -551,6 +551,54 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     return YES;
 }
 
+/// 1.5.1: create a top-level per-app folder (LiveContainer's own
+/// Tweaks page has this; the plugin's tab did not).
+- (nullable LCUpdaterTweakItem *)createFolderWithName:(NSString *)name
+                                               error:(NSError **)error {
+    NSString *trimmed = [LCSafeString(name) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0 || [trimmed containsString:@"/"] ||
+        [trimmed hasPrefix:@"."] || [trimmed isEqualToString:@".."]) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"请输入有效的文件夹名称（不能为空，不能包含 /，不能以 . 开头）。"));
+        }
+        return nil;
+    }
+    NSString *root = [self tweaksRootPath];
+    if (!root.length) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"找不到 Tweaks 文件夹。"));
+        }
+        return nil;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSError *listError = nil;
+    NSArray<NSString *> *existing = [fm contentsOfDirectoryAtPath:root error:&listError];
+    for (NSString *item in existing ?: @[]) {
+        if ([item caseInsensitiveCompare:trimmed] == NSOrderedSame) {
+            if (error) {
+                *error = LCTweakError(LCLocalizedFormat(@"已存在同名文件或文件夹：%@。", trimmed));
+            }
+            return nil;
+        }
+    }
+    NSString *path = [root stringByAppendingPathComponent:trimmed];
+    NSError *createError = nil;
+    if (![fm createDirectoryAtPath:path withIntermediateDirectories:NO attributes:nil error:&createError]) {
+        if (error) {
+            *error = createError ?: LCTweakError(LCLocalized(@"创建文件夹失败。"));
+        }
+        return nil;
+    }
+    LCUpdaterTweakItem *item = [[LCUpdaterTweakItem alloc] init];
+    item.relativePath = trimmed;
+    item.fileName = trimmed;
+    item.displayName = trimmed;
+    item.fullPath = path;
+    item.isEnabled = YES;
+    item.isFolder = YES;
+    return item;
+}
+
 - (nullable LCUpdaterTweakItem *)renameItem:(LCUpdaterTweakItem *)item
                                      toName:(NSString *)name
                                       error:(NSError **)error {

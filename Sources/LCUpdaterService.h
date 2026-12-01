@@ -33,6 +33,22 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)removeGitHubRepo:(LCGitHubRepo *)repo;
 - (void)saveGitHubRepo:(LCGitHubRepo *)repo;
 
+/// Manual app bindings (1.5.1): an installed app with no automatic
+/// bundle-ID match can be bound to a source. Stored in NSUserDefaults
+/// under LCAppUpdaterAppBindings, keyed by lowercase bundle ID; value
+/// {kind: github|json, repo (github fullName) | url (JSON source URL),
+/// sourceName, appName}. A binding only overrides matching — the bound
+/// source must still exist in the snapshot library, otherwise the app
+/// simply stays unmatched.
+- (nullable NSDictionary *)appBindingForBundleIdentifier:(NSString *)bundleIdentifier;
+- (void)saveAppBinding:(NSDictionary *)binding forBundleIdentifier:(NSString *)bundleIdentifier;
+- (void)removeAppBindingForBundleIdentifier:(NSString *)bundleIdentifier;
+
+/// Resolve a binding to a library source app, or nil when there is no
+/// binding or the bound source is gone.
+- (nullable LCSourceApp *)boundSourceAppForInstalledApp:(LCInstalledApp *)app
+                                              inLibrary:(NSArray<LCSourceApp *> *)library;
+
 - (nullable NSString *)gitHubToken;
 - (void)setGitHubToken:(nullable NSString *)token;
 
