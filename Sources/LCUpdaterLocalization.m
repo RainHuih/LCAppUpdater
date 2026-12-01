@@ -240,7 +240,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"需要重启": @"Restart Required",
             @"默认从 RainHuih/LCAppUpdater 的 GitHub Releases 检查 LCAppUpdater.dylib。若你 fork 或迁移了仓库，可在此修改。更新会原子替换 Tweaks 目录中的插件并用 LiveContainer 证书重新签名，随后需重启才能生效。": @"By default, LCAppUpdater.dylib is checked against GitHub Releases in RainHuih/LCAppUpdater. Change the repository here if you use a fork or mirror. Updates atomically replace the tweak in Tweaks, re-sign it with LiveContainer's certificate, and require a restart.",
             @"管理 JSON 源、GitHub 仓库和源状态": @"Manage JSON sources, GitHub repositories, and source status",
-            @"应用、包名、来源": @"apps, bundle IDs, or sources"
+            @"应用、包名、来源": @"apps, bundle IDs, or sources",
             @"%@ %@": @"%@ %@",
             @"%@ %@ 到 %@": @"%@ %@ to %@",
             @"%@ 加载异常/使用缓存，结果可能不是最新": @"%@ failed to load or is using cache; results may be stale",

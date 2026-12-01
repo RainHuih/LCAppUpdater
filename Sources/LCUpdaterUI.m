@@ -178,7 +178,7 @@ static void LCUpdaterNotifyHaptic(BOOL success) {
 
 // First line of release notes, for list rows: no newlines, truncated.
 static NSString *LCUpdaterFirstLineOfNotes(NSString *notes) {
-    NSString *text = [[notes ?: @"" ] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *text = [(notes ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) { return nil; }
     NSRange nl = [text rangeOfCharacterFromSet:[NSCharacterSet newlineCharacterSet]];
     if (nl.location != NSNotFound) { text = [text substringToIndex:nl.location]; }
@@ -371,7 +371,8 @@ static UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat min
     button.layer.cornerRadius = radius;
     button.translatesAutoresizingMaskIntoConstraints = NO;
     // Intrinsic title size + padding; never narrower/shorter than the minimums.
-    button.contentEdgeInsets = UIEdgeInsetsMake(8, 14, 8, 14);
+    // (contentEdgeInsets removed: deprecated in iOS 15 and ignored under
+    // UIButtonConfiguration; the min-width/min-height constraints size the pill.)
     [NSLayoutConstraint activateConstraints:@[
         [button.widthAnchor constraintGreaterThanOrEqualToConstant:minWidth],
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:minHeight]
