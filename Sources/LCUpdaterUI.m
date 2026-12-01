@@ -242,6 +242,9 @@ static const CGFloat kCurrentBadgeHeight = 20.0;
 static const CGFloat kAppIconSize = 48.0;
 static const CGFloat kCellMargin = 16.0;
 static const CGFloat kCellPaddingY = 12.0;
+// 1.5.0: tighter vertical padding for app rows (LCUpdaterAppCell only);
+// other cells keep kCellPaddingY.
+static const CGFloat kAppCellPaddingY = 10.0;
 static const CGFloat kIconTextGap = 12.0;
 static const CGFloat kTextButtonGap = 10.0;
 static NSString * const LCUpdaterSnapshotDidRefreshNotification = @"LCUpdaterSnapshotDidRefresh";
@@ -994,7 +997,7 @@ static UIView *LCMakeTabHeader(CGFloat width,
         _metaLabel.hidden = YES;
         UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _versionLabel, _subtitleLabel, _sourceLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
-        text.spacing = 5.0;
+        text.spacing = 3.0; // 1.5.0: was 5.0
         text.translatesAutoresizingMaskIntoConstraints = NO;
         [text setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
@@ -1006,11 +1009,11 @@ static UIView *LCMakeTabHeader(CGFloat width,
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
             [_iconView.widthAnchor constraintEqualToConstant:kAppIconSize],
             [_iconView.heightAnchor constraintEqualToConstant:kAppIconSize],
-            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
-            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
+            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:kAppCellPaddingY],
+            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-kAppCellPaddingY],
             [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
-            [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
-            [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
+            [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kAppCellPaddingY],
+            [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kAppCellPaddingY],
             [text.trailingAnchor constraintEqualToAnchor:_actionButton.leadingAnchor constant:-kTextButtonGap],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]
@@ -1229,7 +1232,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _detailLabel.textColor = [UIColor secondaryLabelColor];
-        _detailLabel.numberOfLines = 3;
+        _detailLabel.numberOfLines = 2; // 1.5.0: was 3 (URL line dropped)
         _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _detailLabel.adjustsFontForContentSizeCategory = YES;
         _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1245,14 +1248,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
             [_statusDot.widthAnchor constraintEqualToConstant:8],
             [_statusDot.heightAnchor constraintEqualToConstant:8],
             [_titleLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:10],
-            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kAppCellPaddingY],
             [_titleLabel.trailingAnchor constraintEqualToAnchor:_badgeLabel.leadingAnchor constant:-8],
             [_badgeLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
             [_badgeLabel.centerYAnchor constraintEqualToAnchor:_titleLabel.centerYAnchor],
             [_detailLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
             [_detailLabel.trailingAnchor constraintEqualToAnchor:_badgeLabel.trailingAnchor],
             [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:5],
-            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY]
+            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kAppCellPaddingY]
         ]];
     }
     return self;
@@ -1649,7 +1652,7 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width,
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 108;
+    self.tableView.estimatedRowHeight = 88;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
     if (!_snapshot) {
         [self manualRefresh];
@@ -1826,23 +1829,23 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width,
     } else {
         [cell applyIconURL:match.sourceApp.iconURL];
     }
+    // 1.5.0: compact rows — bundle ID and source name already show on the
+    // Versions detail page, so rows keep only name + version + pill.
     [cell configureTitle:match.installed.displayName
              versionFrom:match.installed.version ?: @"?"
                versionTo:(match.sourceApp.latestVersion.displayVersion ?: @"?")
            emphasizeNew:match.hasUpdate
-              secondary:match.installed.secondaryLabel
-                 source:match.sourceApp.sourceName
+              secondary:nil
+                 source:nil
             actionTitle:match.hasUpdate ? LCLocalized(@"更新") : LCLocalized(@"重装")
             actionStyle:match.hasUpdate ? LCPillStylePrimary : LCPillStyleNeutral];
-    // Row meta: size · date · notes first line, so the update can be judged
-    // without opening version history.
+    // Row meta: size · date only (notes first line moved to the Versions
+    // detail page, 1.5.0).
     NSMutableArray<NSString *> *meta = [NSMutableArray array];
     NSString *size = LCFormatSize(match.sourceApp.latestVersion.size);
     if (size.length) { [meta addObject:size]; }
     NSString *date = LCFormatDate(match.sourceApp.latestVersion.releaseDate);
     if (date.length) { [meta addObject:date]; }
-    NSString *notes = LCUpdaterFirstLineOfNotes(match.sourceApp.latestVersion.localizedDescription);
-    if (notes.length) { [meta addObject:notes]; }
     [cell setMetaText:[meta componentsJoinedByString:@" · "]];
     [cell setActionAccessibilityLabel:LCLocalizedFormat(@"%@ %@ 到 %@",
         match.hasUpdate ? LCLocalized(@"更新") : LCLocalized(@"重装"),
@@ -1927,7 +1930,7 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 88;
+    self.tableView.estimatedRowHeight = 72;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
     if (!_snapshot) {
         [self manualRefresh];
@@ -2058,6 +2061,8 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
     id item = _groups[indexPath.section].items[indexPath.row];
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    // 1.5.0: compact rows — bundle ID moves to the Manage sheet / Versions
+    // page; every row gets a 管理 pill.
     if ([item isKindOfClass:[LCAppUpdateMatch class]]) {
         LCAppUpdateMatch *match = (LCAppUpdateMatch *)item;
         if (match.installed.icon) {
@@ -2070,10 +2075,20 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
                  versionFrom:match.hasUpdate ? (match.installed.version ?: @"?") : nil
                    versionTo:versionTo ?: @"?"
                emphasizeNew:match.hasUpdate
-                  secondary:match.installed.secondaryLabel
+                  secondary:nil
                      source:match.sourceApp.sourceName
-                actionTitle:nil
+                actionTitle:LCLocalized(@"管理")
                 actionStyle:LCPillStyleNeutral];
+        [cell setActionAccessibilityLabel:LCLocalizedFormat(@"管理 %@", match.installed.displayName)];
+        __weak typeof(self) weakSelf = self;
+        __weak LCUpdaterAppCell *weakCell = cell;
+        cell.actionHandler = ^{
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            LCUpdaterAppCell *tappedCell = weakCell;
+            if (controller && tappedCell) {
+                [controller showManageSheetForApp:match.installed match:match indexPath:[controller.tableView indexPathForCell:tappedCell]];
+            }
+        };
     } else {
         LCInstalledApp *app = (LCInstalledApp *)item;
         [cell applyIcon:app.icon];
@@ -2081,12 +2096,168 @@ static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query)
                  versionFrom:nil
                    versionTo:app.version ?: @"?"
                emphasizeNew:NO
-                  secondary:app.secondaryLabel
+                  secondary:nil
                      source:nil
-                actionTitle:nil
+                actionTitle:LCLocalized(@"管理")
                 actionStyle:LCPillStyleNeutral];
+        [cell setActionAccessibilityLabel:LCLocalizedFormat(@"管理 %@", app.displayName)];
+        __weak typeof(self) weakSelf = self;
+        __weak LCUpdaterAppCell *weakCell = cell;
+        cell.actionHandler = ^{
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            LCUpdaterAppCell *tappedCell = weakCell;
+            if (controller && tappedCell) {
+                [controller showManageSheetForApp:app match:nil indexPath:[controller.tableView indexPathForCell:tappedCell]];
+            }
+        };
     }
     return cell;
+}
+/// 1.5.0: Manage sheet for an installed app — update / reinstall /
+/// version history / copy bundle ID / uninstall. Row tap still opens
+/// version history directly.
+- (void)showManageSheetForApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match indexPath:(NSIndexPath *)indexPath {
+    NSString *message = LCLocalizedFormat(@"%@ · %@", app.version ?: @"?", app.bundleIdentifier ?: @"");
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:app.displayName
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    if (indexPath) {
+        sheet.popoverPresentationController.sourceView = self.tableView;
+        sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
+    }
+    __weak typeof(self) weakSelf = self;
+    if (match && match.hasUpdate) {
+        LCSourceVersion *latest = match.sourceApp.latestVersion;
+        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalizedFormat(@"更新到 %@", latest.displayVersion ?: @"")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            if (!controller || !latest.downloadURL) {
+                return;
+            }
+            LCUpdaterConfirmInstall(controller, app.displayName, app.version, latest.displayVersion, latest, LCLocalized(@"更新"), ^{
+                LCDismissAndInstall(controller, latest.downloadURL);
+            });
+        }]];
+    }
+    // Reinstall: the exact installed version when the source still lists
+    // it, otherwise the latest version. Unmatched apps have no download
+    // URL, so they get no reinstall action.
+    LCSourceVersion *reinstall = nil;
+    if (match) {
+        for (LCSourceVersion *version in match.allVersions) {
+            if ([version matchesInstalled:app]) {
+                reinstall = version;
+                break;
+            }
+        }
+        if (!reinstall) {
+            reinstall = match.sourceApp.latestVersion;
+        }
+    }
+    if (reinstall && reinstall.downloadURL) {
+        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重装")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            LCUpdaterConfirmInstall(controller, app.displayName, app.version, reinstall.displayVersion, reinstall, LCLocalized(@"重装"), ^{
+                LCDismissAndInstall(controller, reinstall.downloadURL);
+            });
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"版本历史")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.displayName
+                                                                                            installed:app
+                                                                                             versions:match ? match.allVersions : @[]
+                                                                                                match:match
+                                                                                     bundleIdentifier:app.bundleIdentifier
+                                                                                              iconURL:match ? match.sourceApp.iconURL : nil];
+        [controller.navigationController pushViewController:page animated:YES];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"复制包名")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        if (app.bundleIdentifier.length) {
+            [UIPasteboard generalPasteboard].string = app.bundleIdentifier;
+        }
+    }]];
+    if (!app.isShared) {
+        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"卸载")
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            if (controller) {
+                [controller confirmUninstallApp:app];
+            }
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+/// 1.5.0: two-step uninstall — confirm, then (when data containers
+/// exist) ask whether to delete app data too.
+- (void)confirmUninstallApp:(LCInstalledApp *)app {
+    NSArray<NSString *> *containers = [[LCUpdaterService sharedService] dataContainerPathsForApp:app];
+    UIAlertController *confirm = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"卸载 %@？", app.displayName)
+                                                                     message:LCLocalized(@"这会删除应用本身。LiveContainer 的应用列表在下次打开时刷新。")
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    [confirm addAction:[UIAlertAction actionWithTitle:LCLocalized(@"卸载") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        if (containers.count == 0) {
+            [controller runUninstallApp:app deleteData:NO];
+            return;
+        }
+        UIAlertController *data = [UIAlertController alertControllerWithTitle:LCLocalized(@"同时删除应用数据？")
+                                                                      message:LCLocalizedFormat(@"找到 %lu 个数据目录（存档、设置等）。删除后无法恢复；钥匙串里的残留项无法从插件中清除。", (unsigned long)containers.count)
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [data addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保留数据") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            if (controller) {
+                [controller runUninstallApp:app deleteData:NO];
+            }
+        }]];
+        [data addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除数据") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+            LCUpdaterInstalledViewController *controller = weakSelf;
+            if (controller) {
+                [controller runUninstallApp:app deleteData:YES];
+            }
+        }]];
+        [controller presentViewController:data animated:YES completion:nil];
+    }]];
+    [self presentViewController:confirm animated:YES completion:nil];
+}
+
+- (void)runUninstallApp:(LCInstalledApp *)app deleteData:(BOOL)deleteData {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService] uninstallInstalledApp:app deleteData:deleteData completion:^(BOOL success, NSString *message) {
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"已卸载") : LCLocalized(@"卸载失败")
+                                                                        message:message
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+        [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+        [controller presentViewController:result animated:YES completion:nil];
+        if (success) {
+            [controller manualRefresh];
+        }
+    }];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -2142,12 +2313,14 @@ static void LCUpdaterConfigureSourceAppCell(LCUpdaterAppCell *cell,
             actionTitle = LCLocalized(@"安装");
         }
     }
+    // 1.5.0: compact rows — the source name is the section header in
+    // Browse, so rows keep only the bundle ID as secondary.
     [cell configureTitle:app.name
              versionFrom:nil
                versionTo:app.latestVersion.displayVersion ?: LCLocalized(@"无可用版本")
            emphasizeNew:match.hasUpdate
               secondary:secondary
-                 source:app.sourceName
+                 source:nil
             actionTitle:actionTitle
             actionStyle:style];
     [cell setActionAccessibilityLabel:actionTitle.length ? LCLocalizedFormat(@"%@ %@ 到 %@",
@@ -2270,7 +2443,7 @@ static NSString *LCUpdaterSourceKeyForStatus(LCSourceStatus *status) {
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 108;
+    self.tableView.estimatedRowHeight = 88;
     self.tableView.estimatedSectionHeaderHeight = 32;
     self.tableView.sectionHeaderHeight = UITableViewAutomaticDimension;
     [self.tableView registerClass:[LCUpdaterSourceHeaderView class] forHeaderFooterViewReuseIdentifier:@"sourceHeader"];
@@ -2854,9 +3027,9 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     UITextField *_field;
     UITextField *_repoField;
     UIButton *_tokenEyeButton;
+    UILabel *_tokenLabel;
     NSString *_statusMessage;
     BOOL _checkingUpdate;
-    UIButton *_installButton;
     // Last token-test result (in-memory only; the token itself stays in
     // UserDefaults exactly as before — never moved to the Keychain silently).
     NSString *_tokenTestMessage;
@@ -2878,19 +3051,123 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self refreshHeaderCard];
     [self.tableView reloadData];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIView *header = self.tableView.tableHeaderView;
+    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+        [self refreshHeaderCard];
+    }
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 - (void)selfUpdateChanged {
+    [self refreshHeaderCard];
     [self.tableView reloadData];
+}
+
+/// Header card (1.5.0): icon tile + name + version + update state in one
+/// glance, with the Update pill laid out inside the card by Auto Layout.
+/// The old design put the pill in a table cell's accessoryView — an
+/// Auto Layout button there is laid out at the cell's left edge and
+/// overlaps the title. Never use an Auto Layout view as accessoryView.
+- (void)refreshHeaderCard {
+    CGFloat width = self.tableView.bounds.size.width ?: self.view.bounds.size.width;
+    UIView *header = [self makeHeaderCardWithWidth:width];
+    LCSizeTableHeader(self.tableView, header);
+}
+
+- (UIView *)makeHeaderCardWithWidth:(CGFloat)width {
+    LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+    UIView *wrap = [[UIView alloc] initWithFrame:CGRectMake(0, 0, MAX(width, 1), 1)];
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 16;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    UIImageView *icon = [[UIImageView alloc] init];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
+    icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down.circle"];
+    icon.tintColor = [UIColor systemBlueColor];
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
+    icon.layer.cornerRadius = 12;
+    icon.layer.cornerCurve = kCACornerCurveContinuous;
+    icon.clipsToBounds = YES;
+    UILabel *name = [[UILabel alloc] init];
+    name.translatesAutoresizingMaskIntoConstraints = NO;
+    name.font = LCScaledFont(17, UIFontWeightSemibold);
+    name.textColor = [UIColor labelColor];
+    name.adjustsFontForContentSizeCategory = YES;
+    name.text = @"LCAppUpdater";
+    UILabel *version = [[UILabel alloc] init];
+    version.translatesAutoresizingMaskIntoConstraints = NO;
+    version.font = LCScaledMono(13, UIFontWeightMedium);
+    version.textColor = [UIColor secondaryLabelColor];
+    version.adjustsFontForContentSizeCategory = YES;
+    version.text = LCLocalizedFormat(@"版本 %@", LCUpdaterVersion);
+    UILabel *state = [[UILabel alloc] init];
+    state.translatesAutoresizingMaskIntoConstraints = NO;
+    state.font = LCScaledFont(13, UIFontWeightRegular);
+    state.adjustsFontForContentSizeCategory = YES;
+    state.numberOfLines = 1;
+    if (_checkingUpdate) {
+        state.text = LCLocalized(@"正在检查更新…");
+        state.textColor = [UIColor secondaryLabelColor];
+    } else if (info.isNewer) {
+        state.text = LCLocalizedFormat(@"发现新版本 %@", info.version);
+        state.textColor = [UIColor systemBlueColor];
+    } else {
+        state.text = LCLocalizedFormat(@"已是最新版本 %@", LCUpdaterVersion);
+        state.textColor = [UIColor systemGreenColor];
+    }
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[name, version, state]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 2.0;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:icon];
+    [card addSubview:text];
+    [wrap addSubview:card];
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
+        [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+        [icon.widthAnchor constraintEqualToConstant:48],
+        [icon.heightAnchor constraintEqualToConstant:48],
+        [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
+        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
+        [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-8]
+    ]];
+    if (info.isNewer && !_checkingUpdate) {
+        UIButton *update = LCMakePillButton(LCLocalized(@"更新"), LCPillStylePrimary);
+        [update addTarget:self action:@selector(installPluginUpdate) forControlEvents:UIControlEventTouchUpInside];
+        update.accessibilityLabel = LCLocalizedFormat(@"更新到 %@", info.version ?: @"");
+        [card addSubview:update];
+        [constraints addObjectsFromArray:@[
+            [update.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
+            [update.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
+            [text.trailingAnchor constraintEqualToAnchor:update.leadingAnchor constant:-kTextButtonGap]
+        ]];
+    } else {
+        [constraints addObject:[text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
+    return wrap;
 }
 - (void)close {
     [self.tabBarController dismissViewControllerAnimated:YES completion:nil];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    // 1.5.0: three sections — Sources, Plugin update, GitHub auth. The
+    // version and About rows moved into the header card above.
+    return 3;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
@@ -2898,25 +3175,20 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     }
     if (section == 1) {
         LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-        // +1 "view full release notes" row when there are notes to show.
-        return info.isNewer ? (info.notes.length ? 5 : 4) : 3;
+        // Rows: check, repo, +1 "view full release notes" when there are
+        // notes to show. Version and install live in the header card.
+        return (info.isNewer && info.notes.length) ? 3 : 2;
     }
-    if (section == 2) {
-        return 3; // Token field, Test token, Clear token
-    }
-    return 1;
+    return 3; // Token field, Test token, Clear token
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) {
-        return LCLocalized(@"软件源 · 管理 JSON 源和 GitHub 仓库");
+        return LCLocalized(@"软件源");
     }
     if (section == 1) {
-        return LCLocalized(@"插件更新 · 检查并安装新版插件");
+        return LCLocalized(@"插件更新");
     }
-    if (section == 2) {
-        return LCLocalized(@"GitHub 授权 · Token 与 API 额度");
-    }
-    return LCLocalized(@"关于");
+    return LCLocalized(@"GitHub 授权");
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
@@ -2927,16 +3199,15 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
             return _statusMessage;
         }
         // Full notes live on their own row now — the footer is never truncated.
-        return LCLocalized(@"默认从 RainHuih/LCAppUpdater 的 GitHub Releases 检查 LCAppUpdater.dylib。若你 fork 或迁移了仓库，可在此修改。更新会原子替换 Tweaks 目录中的插件并用 LiveContainer 证书重新签名，随后需重启才能生效。");
+        return LCLocalized(@"从 RainHuih/LCAppUpdater 的 GitHub Releases 检查更新；安装后需重启 LiveContainer 生效。");
     }
-    if (section == 2) {
-        NSString *base = LCLocalized(@"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。");
-        if (_rateLimitText.length) {
-            base = [base stringByAppendingFormat:@"\n%@", _rateLimitText];
-        }
-        return base;
+    NSString *base = LCLocalized(@"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。");
+    if (_rateLimitText.length) {
+        base = [base stringByAppendingFormat:@"\n%@", _rateLimitText];
     }
-    return LCLocalized(@"LCAppUpdater 以 MIT 许可发布，仅在 LiveContainer 宿主界面中运行。");
+    // 1.5.0: the About section was folded into the header card; the
+    // license line lives here instead.
+    return [base stringByAppendingFormat:@"\n%@", LCLocalized(@"LCAppUpdater 以 MIT 许可发布，仅在 LiveContainer 宿主界面中运行。")];
 }
 - (void)styleSettingsCell:(UITableViewCell *)cell {
     cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
@@ -2945,6 +3216,14 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
+    cell.imageView.image = nil; // callers that want an icon set it below
+}
+/// Leading SF Symbol for a Settings row (1.5.0), same 16pt pattern as
+/// the tab cells. Call after styleSettingsCell:.
+- (void)setSettingsRowIcon:(UITableViewCell *)cell symbol:(NSString *)symbol tint:(UIColor *)tint {
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
+    cell.imageView.image = [UIImage systemImageNamed:symbol withConfiguration:config];
+    cell.imageView.tintColor = tint ?: [UIColor systemBlueColor];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
@@ -2953,6 +3232,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"sources"];
         }
         [self styleSettingsCell:cell];
+        [self setSettingsRowIcon:cell symbol:@"tray.full" tint:[UIColor systemBlueColor]];
         cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         cell.textLabel.text = LCLocalized(@"源管理");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2965,16 +3245,23 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     }
     if (indexPath.section == 1) {
         if (indexPath.row == 0) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ver"];
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"chk"];
             if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ver"];
-                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"chk"];
             }
             [self styleSettingsCell:cell];
-            cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-            cell.textLabel.text = LCLocalized(@"当前版本");
-            cell.detailTextLabel.font = LCScaledMono(13, UIFontWeightMedium);
-            cell.detailTextLabel.text = LCUpdaterVersion;
+            [self setSettingsRowIcon:cell symbol:@"arrow.clockwise" tint:[UIColor systemBlueColor]];
+            cell.textLabel.text = _checkingUpdate ? LCLocalized(@"正在检查…") : LCLocalized(@"检查插件更新");
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
+            if (info && !info.isNewer) {
+                cell.detailTextLabel.text = LCLocalizedFormat(@"已是最新版本 %@", info.version);
+            } else if (info.isNewer) {
+                cell.detailTextLabel.text = LCLocalizedFormat(@"发现新版本 %@", info.version);
+            } else {
+                cell.detailTextLabel.text = LCLocalizedFormat(@"仓库 %@", [LCUpdaterSelfUpdate sharedUpdater].repositoryFullName);
+            }
+            cell.selectionStyle = _checkingUpdate ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
             return cell;
         }
         if (indexPath.row == 1) {
@@ -3016,53 +3303,18 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
             }
             return cell;
         }
-        if (indexPath.row == 2) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"chk"];
-            if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"chk"];
-            }
-            [self styleSettingsCell:cell];
-            cell.textLabel.text = _checkingUpdate ? LCLocalized(@"正在检查…") : LCLocalized(@"检查插件更新");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-            if (info && !info.isNewer) {
-                cell.detailTextLabel.text = LCLocalizedFormat(@"已是最新版本 %@", info.version);
-            } else if (info.isNewer) {
-                cell.detailTextLabel.text = LCLocalizedFormat(@"发现新版本 %@", info.version);
-            } else {
-                cell.detailTextLabel.text = LCLocalizedFormat(@"仓库 %@", [LCUpdaterSelfUpdate sharedUpdater].repositoryFullName);
-            }
-            cell.selectionStyle = _checkingUpdate ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
-            return cell;
-        }
-        if (indexPath.row == 4) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"notes"];
-            if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"notes"];
-            }
-            [self styleSettingsCell:cell];
-            cell.textLabel.text = LCLocalized(@"查看完整更新说明");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
-        }
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"inst"];
+        // Row 2 (only when a newer version has notes): full release notes.
+        // The Current Version row and the Install row moved into the
+        // header card (1.5.0); the install pill no longer sits in a cell.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"notes"];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"inst"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"notes"];
         }
         [self styleSettingsCell:cell];
-        LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-        cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        cell.textLabel.text = LCLocalized(@"发现新版本");
-        cell.textLabel.textColor = [UIColor labelColor];
-        cell.detailTextLabel.attributedText = LCVersionTransitionText(LCUpdaterVersion, info.version ?: LCLocalized(@"新版本"), YES);
-        if (!_installButton) {
-            _installButton = LCMakePillButton(LCLocalized(@"更新"), LCPillStylePrimary);
-            _installButton.frame = CGRectMake(0, 0, kActionPillWidth, kActionPillHeight);
-            [_installButton addTarget:self action:@selector(installPluginUpdate) forControlEvents:UIControlEventTouchUpInside];
-        }
-        cell.accessoryView = _installButton;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        [self setSettingsRowIcon:cell symbol:@"doc.text" tint:[UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(@"查看完整更新说明");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
     if (indexPath.section == 2) {
@@ -3072,6 +3324,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"toktest"];
             }
             [self styleSettingsCell:cell];
+            [self setSettingsRowIcon:cell symbol:@"key" tint:[UIColor systemBlueColor]];
             cell.textLabel.text = _testingToken ? LCLocalized(@"正在测试…") : LCLocalized(@"测试 Token");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.detailTextLabel.text = _tokenTestMessage.length ? _tokenTestMessage : LCLocalized(@"点按检查 Token 是否有效及剩余额度");
@@ -3084,6 +3337,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
                 cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"clear"];
             }
             [self styleSettingsCell:cell];
+            [self setSettingsRowIcon:cell symbol:@"trash" tint:[UIColor systemRedColor]];
             cell.textLabel.text = LCLocalized(@"清除 Token");
             cell.textLabel.textColor = [UIColor systemRedColor];
             cell.textLabel.textAlignment = NSTextAlignmentNatural;
@@ -3092,6 +3346,15 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"t" forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         if (!_field) {
+            // 1.5.0: token as a proper card row — "Token" label on the left,
+            // secure field beside it, eye on the right. The old full-width
+            // field left a large empty area when the token was short.
+            _tokenLabel = [[UILabel alloc] init];
+            _tokenLabel.translatesAutoresizingMaskIntoConstraints = NO;
+            _tokenLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+            _tokenLabel.adjustsFontForContentSizeCategory = YES;
+            _tokenLabel.text = LCLocalized(@"Token");
+            _tokenLabel.textColor = [UIColor labelColor];
             _field = [[UITextField alloc] initWithFrame:CGRectZero];
             _field.translatesAutoresizingMaskIntoConstraints = NO;
             _field.placeholder = LCLocalized(@"ghp_… 或 github_pat_…");
@@ -3111,28 +3374,34 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
             _tokenEyeButton.frame = CGRectMake(0, 0, 44, 44);
             _field.rightView = _tokenEyeButton;
             _field.rightViewMode = UITextFieldViewModeAlways;
-            [cell.contentView addSubview:_field];
-            [NSLayoutConstraint activateConstraints:@[
-                [_field.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
-                [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
-                [_field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:kCellPaddingY],
-                [_field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-kCellPaddingY],
-                [_field.heightAnchor constraintGreaterThanOrEqualToConstant:28]
-            ]];
+        }
+        if (_field.superview != cell.contentView) {
+            [self layoutTokenRowInCell:cell];
         }
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"about"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"about"];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"about"];
     }
-    [self styleSettingsCell:cell];
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-    cell.textLabel.text = @"LCAppUpdater";
-    cell.detailTextLabel.font = LCScaledMono(13, UIFontWeightMedium);
-    cell.detailTextLabel.text = LCUpdaterVersion;
-    return cell;
+    return cell; // unreachable; numberOfSections is 3
+}
+
+/// (Re)attaches the token label + field to a dequeued token cell.
+- (void)layoutTokenRowInCell:(UITableViewCell *)cell {
+    [_tokenLabel removeFromSuperview];
+    [_field removeFromSuperview];
+    [cell.contentView addSubview:_tokenLabel];
+    [cell.contentView addSubview:_field];
+    [NSLayoutConstraint activateConstraints:@[
+        [_tokenLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
+        [_tokenLabel.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+        [_field.leadingAnchor constraintEqualToAnchor:_tokenLabel.trailingAnchor constant:kIconTextGap],
+        [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
+        [_field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
+        [_field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10],
+        [_field.heightAnchor constraintGreaterThanOrEqualToConstant:28]
+    ]];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -3140,15 +3409,11 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         LCUpdaterOpenSourceManagement(self.tabBarController);
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 2 && !_checkingUpdate) {
+    if (indexPath.section == 1 && indexPath.row == 0 && !_checkingUpdate) {
         [self checkPluginUpdate];
         return;
     }
-    if (indexPath.section == 1 && indexPath.row == 3) {
-        [self installPluginUpdate];
-        return;
-    }
-    if (indexPath.section == 1 && indexPath.row == 4) {
+    if (indexPath.section == 1 && indexPath.row == 2) {
         LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
         LCUpdaterPresentFullNotes(self, LCLocalizedFormat(@"更新说明 · %@", info.version ?: @""), info.notes);
         return;
@@ -3178,6 +3443,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
     [self persistRepo];
     _checkingUpdate = YES;
     _statusMessage = LCLocalized(@"正在检查更新…");
+    [self refreshHeaderCard];
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:YES completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
@@ -3189,6 +3455,7 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         if (error) {
             LCUpdaterNotifyHaptic(NO);
             controller->_statusMessage = error.localizedDescription;
+            [controller refreshHeaderCard];
             [controller.tableView reloadData];
             UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"检查更新失败")
                                                                            message:error.localizedDescription
@@ -3200,12 +3467,14 @@ static UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat wid
         if (info.isNewer) {
             LCUpdaterNotifyHaptic(YES);
             controller->_statusMessage = LCLocalizedFormat(@"发现新版本 %@。", info.version);
+            [controller refreshHeaderCard];
             [controller.tableView reloadData];
             LCUpdaterPresentPluginUpdate(controller);
             return;
         }
         LCUpdaterNotifyHaptic(YES);
         controller->_statusMessage = LCLocalizedFormat(@"已是最新版本 %@。", LCUpdaterVersion);
+        [controller refreshHeaderCard];
         [controller.tableView reloadData];
     }];
 }
@@ -3340,7 +3609,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 88;
+    self.tableView.estimatedRowHeight = 76;
     [self refreshSelfUpdateBanner];
 }
 - (void)viewDidLayoutSubviews {
@@ -3497,9 +3766,8 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     [cell setGitHubBadge:github];
     [cell setHealth:LCUpdaterSourceHealthForStatus(status)];
     NSMutableArray *lines = [NSMutableArray array];
-    if (status.url.absoluteString.length) {
-        [lines addObject:status.url.absoluteString];
-    }
+    // 1.5.0: the URL line is dropped — the full URL already shows on the
+    // source detail page; rows keep count · cache · refresh · binding.
     NSMutableArray *meta = [NSMutableArray array];
     [meta addObject:LCLocalizedFormat(@"%lu 个应用", (unsigned long)status.appCount)];
     if (status.usedCache) {
@@ -4681,20 +4949,35 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 /// Drops a cached check result, deleting the temp dir of a .deb
 /// extraction it owns. Safe to call when the dir was already removed
 /// (e.g. by a completed install). Callers must use this instead of
-/// removing the entry directly, or extraction dirs leak.
+/// removing the entry directly, or extraction dirs leak. Delegates to
+/// the manager so pinned results (#7) and folder prefixes (#6) are
+/// handled in one place.
 - (void)discardUpdateResultForRelativePath:(NSString *)relativePath {
-    LCUpdaterTweakUpdateInfo *old = _updateResults[relativePath];
-    if (old.extractionTempDir.length) {
-        [[NSFileManager defaultManager] removeItemAtPath:old.extractionTempDir error:nil];
-    }
-    [_updateResults removeObjectForKey:relativePath];
+    [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:relativePath];
 }
 - (void)discardUpdateResultForItem:(LCUpdaterTweakItem *)item {
     [self discardUpdateResultForRelativePath:item.relativePath];
 }
+/// Reloads this controller and, if the user has drilled into a folder
+/// since a check started, the folder controller that is actually visible
+/// (#9). The shared cache already has the new results; both controllers
+/// read from it.
+- (void)reloadVisibleTweaksController {
+    [self reload];
+    UIViewController *visible = self.navigationController.topViewController;
+    if ([visible isKindOfClass:[LCUpdaterTweaksViewController class]] && visible != self) {
+        [(LCUpdaterTweaksViewController *)visible reload];
+    }
+}
 - (void)checkUpdateForItem:(LCUpdaterTweakItem *)item {
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterTweakManager sharedManager] checkUpdateForItem:item completion:^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
+        // #8: store the result even if this controller is gone (the user
+        // may have popped back from the folder mid-check); the controller
+        // is only needed for the UI updates below.
+        if (info && !error) {
+            [[LCUpdaterTweakManager sharedManager] storeUpdateResult:info forRelativePath:item.relativePath];
+        }
         LCUpdaterTweaksViewController *controller = weakSelf;
         if (!controller) {
             return;
@@ -4703,10 +4986,8 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             [controller showError:error];
             return;
         }
-        [controller discardUpdateResultForItem:item];
-        controller->_updateResults[item.relativePath] = info;
         LCUpdaterNotifyHaptic(info.available);
-        [controller reload];
+        [controller reloadVisibleTweaksController];
     }];
 }
 - (void)checkAllTapped {
@@ -4724,16 +5005,21 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     }
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterTweakManager sharedManager] checkAllUpdatesForItems:all completion:^(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *results) {
+        // #8: store results even if this controller is gone; #9: the
+        // visible folder controller (if any) needs the reload, not just
+        // the controller that started the check.
+        for (NSString *key in results) {
+            LCUpdaterTweakUpdateInfo *info = results[key];
+            if (info) {
+                [[LCUpdaterTweakManager sharedManager] storeUpdateResult:info forRelativePath:key];
+            }
+        }
         LCUpdaterTweaksViewController *controller = weakSelf;
         if (!controller) {
             return;
         }
         controller->_checkingAll = NO;
         controller->_checkAllItem.enabled = YES;
-        for (NSString *key in results) {
-            [controller discardUpdateResultForRelativePath:key];
-        }
-        [controller->_updateResults addEntriesFromDictionary:results];
         NSUInteger available = 0;
         for (LCUpdaterTweakUpdateInfo *info in results.allValues) {
             if (info.available) {
@@ -4741,7 +5027,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             }
         }
         LCUpdaterNotifyHaptic(available > 0);
-        [controller reload];
+        [controller reloadVisibleTweaksController];
     }];
 }
 - (void)confirmUpdateForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
@@ -4771,8 +5057,14 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"更新插件")
                                                                    message:[lines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    // #7: pin the result while the confirm dialog is up. A bulk recheck
+    // finishing in the meantime may replace the cache entry, but it must
+    // not delete this result's .deb extraction dir before the user decides.
+    [[LCUpdaterTweakManager sharedManager] pinUpdateResult:info];
     __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
+        [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
+    }]];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"更新") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         [weakSelf startInstallForItem:item info:info];
     }]];
@@ -4785,6 +5077,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     __weak typeof(self) weakSelf = self;
     [self presentViewController:wait animated:YES completion:^{
         [[LCUpdaterTweakManager sharedManager] installUpdateForItem:item updateInfo:info completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+            // Release the pin regardless of controller lifetime (#7): the
+            // install is done, so the extraction dir may be reclaimed now.
+            [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
             [wait dismissViewControllerAnimated:YES completion:^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) {

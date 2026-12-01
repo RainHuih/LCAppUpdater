@@ -37,7 +37,11 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
     NSMutableURLRequest *next = [request mutableCopy];
-    BOOL api = [next.URL.host.lowercaseString isEqualToString:@"api.github.com"];
+    // Same rule as the initial request (1.5.0): the token only ever goes
+    // to https://api.github.com. Checking the host alone would attach it
+    // to a cleartext http://api.github.com redirect.
+    BOOL api = [next.URL.scheme.lowercaseString isEqualToString:@"https"] &&
+               [next.URL.host.lowercaseString isEqualToString:@"api.github.com"];
     if (api && self.token.length) {
         [next setValue:[NSString stringWithFormat:@"Bearer %@", self.token] forHTTPHeaderField:@"Authorization"];
         [next setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];

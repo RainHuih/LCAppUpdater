@@ -79,6 +79,17 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
 /// a cached check result that predates a source change.
 + (NSString *)fingerprintForSource:(nullable LCUpdaterTweakSource *)source;
 
+/// Pin a check result while a confirm dialog or install holds it, so a
+/// recheck cannot delete its .deb extraction dir mid-flow (#7).
+- (void)pinUpdateResult:(LCUpdaterTweakUpdateInfo *)info;
+- (void)unpinUpdateResult:(LCUpdaterTweakUpdateInfo *)info;
+/// Removes cached result(s) for a path (and, for folders, everything
+/// underneath it), deleting extraction temp dirs unless pinned (#6).
+- (void)discardCachedUpdateResultsForRelativePath:(NSString *)relativePath;
+/// Stores a fresh check result in the shared cache, discarding (pin-aware)
+/// whatever it replaces (#8).
+- (void)storeUpdateResult:(LCUpdaterTweakUpdateInfo *)info forRelativePath:(NSString *)relativePath;
+
 /// Documents/Tweaks (or the App Group LiveContainer/Tweaks fallback).
 - (nullable NSString *)tweaksRootPath;
 
