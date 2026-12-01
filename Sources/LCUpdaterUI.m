@@ -4792,11 +4792,14 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         return;
     }
     // 1.5.4 (LCGridLayout): the pill is no longer a separate window. It
-    // is mounted as a subview of the host app-list page's own view, so
-    // it is on screen exactly when that page is — when a guest app
-    // opens, the host page leaves the screen and the pill goes with it,
-    // with no visibility logic to get wrong. The tick below (re)attaches
-    // it whenever SwiftUI rebuilds the page underneath it.
+    // is mounted inside the host UI's own view hierarchy, so it is on
+    // screen exactly when the host UI is — when a guest app opens, the
+    // host UI leaves the screen and the pill goes with it, with no
+    // visibility logic to get wrong. 1.5.5: mounted on the host tab bar
+    // controller's view (not the app-list page's view), one level above
+    // page overlays like LCGridLayout's grid, so their bring-to-front
+    // ticks cannot fight with ours. The tick below (re)attaches it
+    // whenever SwiftUI rebuilds the page underneath it.
     // 1.3.0: the pill cannot be hidden, so there is no "disabled" path here.
     // (LCUpdaterFloatingButtonEnabled() is unconditionally YES.)
     [self startVisibilityTimer];
@@ -4964,23 +4967,35 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 
 - (void)updateOverlayVisibility {
-    // 1.5.4 (LCGridLayout LGTick): every tick, find the host app-list
-    // page and make sure the pill is attached to its view and on top.
-    // SwiftUI rebuilds the page under us; re-attaching here (at most
-    // every 0.15s) is what keeps the pill alive across rebuilds. When
-    // the host page is not on screen (guest app, another tab, pushed
+    // 1.5.5 (LCGridLayout LGTick): every tick, find the host app-list
+    // page and make sure the pill is attached and on top. 1.5.4 mounted
+    // the pill on the app-list page's own view — the same view
+    // LCGridLayout mounts its grid overlay on — so the two ticks fought
+    // for the front every 0.1s/0.15s: the pill was alternately covered
+    // by the grid overlay (flicker) and its taps were stolen by the
+    // grid's icons. The pill now mounts on the host tab bar
+    // controller's view, one level above the page: structurally above
+    // LCGridLayout's overlay (and any other page overlay), so the two
+    // ticks no longer share a superview and cannot fight. The pill
+    // still disappears with the host UI, because the whole tab bar
+    // controller leaves the screen when a guest app opens, and the
+    // hidden flag below still limits it to the Apps page. SwiftUI
+    // rebuilds the page under us; re-attaching here (at most every
+    // 0.15s) is what keeps the pill alive across rebuilds. When the
+    // host page is not on screen (guest app, another tab, pushed
     // page), the pill simply rides along off-screen — it is never
     // hidden explicitly for that case. The hidden flag below only
     // covers our own manager sheet, which presents over the host page.
     UIViewController *hostVC = LCUpdaterAppListHost();
+    UIView *attachView = hostVC.tabBarController.view ?: hostVC.view;
     if (hostVC) {
         if (!_pill) {
-            [self buildPillInView:hostVC.view];
-        } else if (_pill.superview != hostVC.view) {
-            [hostVC.view addSubview:_pill];
+            [self buildPillInView:attachView];
+        } else if (_pill.superview != attachView) {
+            [attachView addSubview:_pill];
         }
-        if (_pill.superview == hostVC.view && hostVC.view.subviews.lastObject != _pill) {
-            [hostVC.view bringSubviewToFront:_pill];
+        if (_pill.superview == attachView && attachView.subviews.lastObject != _pill) {
+            [attachView bringSubviewToFront:_pill];
         }
     }
     BOOL visible = LCUpdaterFloatingButtonEnabled() && hostVC != nil;
@@ -4990,7 +5005,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         // gets its recognizer. Attach itself is throttled to once per 2s.
         LCUpdaterAttachFallbackGestures();
         if (visible && hostVC) {
-            [self layoutPillInBounds:hostVC.view.bounds animated:NO];
+            [self layoutPillInBounds:attachView.bounds animated:NO];
         }
     }
     if (_pill) {
