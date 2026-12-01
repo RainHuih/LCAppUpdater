@@ -155,14 +155,18 @@ static NSString *LCStripTag(NSString *tag) {
     return LCUpdaterVersion;
 }
 
+/// 1.5.1 product decision: the self-update repo is FIXED to the default
+/// RainHuih/LCAppUpdater and is not changeable in the UI. The getter
+/// always returns the default, so a stale custom value saved by an
+/// earlier build can never switch the repo. The setter is a no-op kept
+/// for source compatibility. (LCNormalizeRepo is still used by
+/// fetchLatestReleaseForRepo: for per-tweak update sources.)
 - (NSString *)repositoryFullName {
-    NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:LCUpdaterSelfUpdateRepoDefaultsKey];
-    return LCNormalizeRepo(saved);
+    return LCUpdaterSelfUpdateDefaultRepo;
 }
 
 - (void)setRepositoryFullName:(NSString *)name {
-    NSString *normalized = LCNormalizeRepo(name);
-    [[NSUserDefaults standardUserDefaults] setObject:normalized forKey:LCUpdaterSelfUpdateRepoDefaultsKey];
+    (void)name;
 }
 
 - (NSString *)installedDylibPath {

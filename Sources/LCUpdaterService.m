@@ -481,6 +481,88 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     [self persistGitHubRepos:next];
 }
 
+#pragma mark - Manual app bindings (1.5.1)
+
+- (nullable NSDictionary *)appBindingForBundleIdentifier:(NSString *)bundleIdentifier {
+    NSString *key = LCSafeString(bundleIdentifier).lowercaseString;
+    if (key.length == 0) {
+        return nil;
+    }
+    NSDictionary *all = LCSafeDictionary([[self defaults] dictionaryForKey:LCUpdaterAppBindingsDefaultsKey]);
+    return LCSafeDictionary(all[key]);
+}
+
+- (void)saveAppBinding:(NSDictionary *)binding forBundleIdentifier:(NSString *)bundleIdentifier {
+    NSString *key = LCSafeString(bundleIdentifier).lowercaseString;
+    if (key.length == 0 || ![binding isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    NSDictionary *stored = LCSafeDictionary([[self defaults] dictionaryForKey:LCUpdaterAppBindingsDefaultsKey]);
+    if (stored) {
+        [all addEntriesFromDictionary:stored];
+    }
+    all[key] = binding;
+    [[self defaults] setObject:all forKey:LCUpdaterAppBindingsDefaultsKey];
+}
+
+- (void)removeAppBindingForBundleIdentifier:(NSString *)bundleIdentifier {
+    NSString *key = LCSafeString(bundleIdentifier).lowercaseString;
+    if (key.length == 0) {
+        return;
+    }
+    NSDictionary *stored = LCSafeDictionary([[self defaults] dictionaryForKey:LCUpdaterAppBindingsDefaultsKey]);
+    if (!stored[key]) {
+        return;
+    }
+    NSMutableDictionary *all = [stored mutableCopy];
+    [all removeObjectForKey:key];
+    [[self defaults] setObject:all forKey:LCUpdaterAppBindingsDefaultsKey];
+}
+
+- (nullable LCSourceApp *)boundSourceAppForInstalledApp:(LCInstalledApp *)app
+                                              inLibrary:(NSArray<LCSourceApp *> *)library {
+    if (!app.bundleIdentifier.length) {
+        return nil;
+    }
+    NSDictionary *binding = [self appBindingForBundleIdentifier:app.bundleIdentifier];
+    if (!binding) {
+        return nil;
+    }
+    NSString *kind = LCSafeString(binding[@"kind"]);
+    if ([kind isEqualToString:@"github"]) {
+        NSString *repo = LCSafeString(binding[@"repo"]);
+        if (repo.length == 0) {
+            return nil;
+        }
+        for (LCSourceApp *sourceApp in library) {
+            if (sourceApp.isGitHub && sourceApp.gitHubFullName.length &&
+                [sourceApp.gitHubFullName caseInsensitiveCompare:repo] == NSOrderedSame) {
+                return sourceApp;
+            }
+        }
+    } else if ([kind isEqualToString:@"json"]) {
+        NSString *url = LCSafeString(binding[@"url"]);
+        NSString *appName = LCSafeString(binding[@"appName"]);
+        if (url.length == 0) {
+            return nil;
+        }
+        for (LCSourceApp *sourceApp in library) {
+            if (sourceApp.isGitHub) {
+                continue;
+            }
+            if (![sourceApp.sourceURL.absoluteString isEqualToString:url]) {
+                continue;
+            }
+            if (appName.length && ![sourceApp.name caseInsensitiveCompare:appName] == NSOrderedSame) {
+                continue;
+            }
+            return sourceApp;
+        }
+    }
+    return nil;
+}
+
 - (NSError *)addSourceFromInput:(NSString *)input {
     if ([LCUpdaterService inputLooksLikeGitHubRepo:input]) {
         return [self addGitHubRepoFromInput:input];
@@ -963,6 +1045,18 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
                 [matches addObject:sourceApp];
             }
         }
+        // 1.5.1: manual app binding — when no bundle-ID match exists, a
+        // user-bound source overrides the bundle ID (e.g. the source
+        // lists the app under a different/wrong bundle ID, or none at
+        // all). A binding whose source is gone simply matches nothing.
+        BOOL boundDerived = NO;
+        if (matches.count == 0) {
+            LCSourceApp *bound = [self boundSourceAppForInstalledApp:app inLibrary:library];
+            if (bound) {
+                [matches addObject:bound];
+                boundDerived = YES;
+            }
+        }
         if (matches.count == 0) {
             [unmatched addObject:app];
             continue;
@@ -1032,6 +1126,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         match.installed = app;
         match.sourceApp = display;
         match.allVersions = allVersions;
+        match.bound = boundDerived;
         BOOL newer = bestLatest && LCVersionIsOlder(app.version, app.buildVersion, bestLatest.version, bestLatest.buildVersion);
         if (!newer && bestLatest && !LCVersionsAreComparable(app.version, bestLatest.version) &&
             bestLatest.releaseDate && ![bestLatest matchesInstalled:app]) {

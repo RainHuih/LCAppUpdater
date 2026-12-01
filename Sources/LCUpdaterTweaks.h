@@ -112,6 +112,12 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
                                      toName:(NSString *)name
                                       error:(NSError **)error;
 
+/// Creates a top-level per-app folder under the Tweaks root (1.5.1).
+/// Validates the name (non-empty, no "/", no leading "." or "..") and
+/// rejects collisions (case-insensitive). Returns the new item or nil.
+- (nullable LCUpdaterTweakItem *)createFolderWithName:(NSString *)name
+                                               error:(NSError **)error;
+
 /// Signs every enabled .dylib directly in the folder (nil = Tweaks root).
 - (void)signAllInFolder:(nullable NSString *)relativeFolderPath
              completion:(void (^)(BOOL success, NSString * _Nullable message))completion;

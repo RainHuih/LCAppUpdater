@@ -9,6 +9,7 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString * const LCUpdaterVersion;
 FOUNDATION_EXPORT NSString * const LCUpdaterJSONSourceDefaultsKey;   // LCAltStoreSourceURLs
 FOUNDATION_EXPORT NSString * const LCUpdaterGitHubReposDefaultsKey;  // LCAppUpdaterGitHubRepos
+FOUNDATION_EXPORT NSString * const LCUpdaterAppBindingsDefaultsKey;  // LCAppUpdaterAppBindings
 FOUNDATION_EXPORT NSString * const LCUpdaterGitHubTokenDefaultsKey;  // LCAppUpdaterGitHubToken
 FOUNDATION_EXPORT NSString * const LCUpdaterInstallNotificationName; // InstallAppNotification
 FOUNDATION_EXPORT NSString * const LCUpdaterJSONCacheDirectoryName;  // AltStoreSourceCache
@@ -95,6 +96,9 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @property (nonatomic, strong) LCSourceApp *sourceApp;
 @property (nonatomic, copy) NSArray<LCSourceVersion *> *allVersions;
 @property (nonatomic, assign) BOOL hasUpdate;
+/// YES when this match comes from a manual app binding
+/// (LCAppUpdaterAppBindings) rather than a bundle-ID match.
+@property (nonatomic, assign) BOOL bound;
 @end
 
 @interface LCSourceStatus : NSObject
