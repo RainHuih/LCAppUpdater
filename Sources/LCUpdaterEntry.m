@@ -206,9 +206,6 @@ void LCUpdaterAttachFallbackGestures(void) {
         if (window.hidden || window.windowLevel != UIWindowLevelNormal) {
             continue;
         }
-        if ([window isKindOfClass:NSClassFromString(@"LCUpdaterPassThroughWindow")]) {
-            continue;
-        }
         LCAttachWindowFallbackToWindow(window);
         LCAttachLongPressToTabBar(window);
     }

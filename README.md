@@ -4,7 +4,12 @@
 
 这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
-版本：1.5.3　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.5.4　许可：MIT　最低系统：iOS 15+　架构：arm64
+
+## 1.5.4 更新说明（悬浮按钮打开其他 App 时消失，按 LCGridLayout 的方式）
+
+- **悬浮按钮不再用独立窗口**：以前按钮挂在自己单独的窗口里（层级比正常窗口高 75），打开其他 App 时它还浮在客 App 上面。现在按 LCGridLayout 的方式，按钮直接挂在宿主「我的应用」页自己的视图里——客 App 打开时宿主页离屏，按钮自然跟着消失；回来时 0.15 秒轮询重新挂载并置顶，SwiftUI 在底下重建页面也不怕。按钮本身的大小、图标、拖动吸附、角标、红点都不变。
+- **客 App 门禁补上 `lcGuestAppId`**：按 LCGridLayout 的 `LGHost()`，`NSUserDefaults.lcGuestAppId` 非空就判定为客 App 环境，不装悬浮按钮。以前只看 `guestAppInfo`，它为空时拦不住。
 
 ## 1.5.3 更新说明（真正渲染 Markdown：标题和列表）
 

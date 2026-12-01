@@ -36,6 +36,15 @@ BOOL LCUpdaterIsHostUI(void) {
     if ([guest isKindOfClass:[NSDictionary class]] && [(NSDictionary *)guest count] > 0) {
         return NO;
     }
+    // 1.5.4: LCGridLayout's LGHost() gate. lcGuestAppId is set to the
+    // guest bundle ID whenever a guest app is loaded in-process
+    // (LCBootstrap invokeAppMain), even when guestAppInfo is empty, so
+    // it is the reliable guest indicator. The guestAppInfo check above
+    // stays as defence in depth.
+    id guestId = LCCallClass(defaults, NSSelectorFromString(@"lcGuestAppId"));
+    if ([guestId isKindOfClass:[NSString class]] && [(NSString *)guestId length] > 0) {
+        return NO;
+    }
     id hostBundle = LCCallClass(defaults, NSSelectorFromString(@"lcMainBundle"));
     if (![hostBundle isKindOfClass:[NSBundle class]]) {
         return NO;
@@ -77,9 +86,6 @@ UIViewController *LCUpdaterHostTopViewController(void) {
             continue;
         }
         if (window.windowLevel != UIWindowLevelNormal) {
-            continue;
-        }
-        if ([window isKindOfClass:NSClassFromString(@"LCUpdaterPassThroughWindow")]) {
             continue;
         }
         host = window;
