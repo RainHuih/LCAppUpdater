@@ -11,6 +11,7 @@ FOUNDATION_EXPORT NSString * const LCUpdaterJSONSourceDefaultsKey;   // LCAltSto
 FOUNDATION_EXPORT NSString * const LCUpdaterGitHubReposDefaultsKey;  // LCAppUpdaterGitHubRepos
 FOUNDATION_EXPORT NSString * const LCUpdaterAppBindingsDefaultsKey;  // LCAppUpdaterAppBindings
 FOUNDATION_EXPORT NSString * const LCUpdaterGitHubTokenDefaultsKey;  // LCAppUpdaterGitHubToken
+FOUNDATION_EXPORT NSString * const LCUpdaterGitHubAccountDefaultsKey;  // LCAppUpdaterGitHubAccount (1.5.9: optional display name for the token owner)
 FOUNDATION_EXPORT NSString * const LCUpdaterInstallNotificationName; // InstallAppNotification
 FOUNDATION_EXPORT NSString * const LCUpdaterJSONCacheDirectoryName;  // AltStoreSourceCache
 

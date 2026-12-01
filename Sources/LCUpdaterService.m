@@ -374,6 +374,22 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     [[self defaults] synchronize];
 }
 
+- (NSString *)gitHubAccount {
+    NSString *account = LCSafeString([[self defaults] stringForKey:LCUpdaterGitHubAccountDefaultsKey]);
+    account = [account stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return account.length ? account : nil;
+}
+
+- (void)setGitHubAccount:(NSString *)account {
+    NSString *trimmed = [LCSafeString(account) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        [[self defaults] removeObjectForKey:LCUpdaterGitHubAccountDefaultsKey];
+    } else {
+        [[self defaults] setObject:trimmed forKey:LCUpdaterGitHubAccountDefaultsKey];
+    }
+    [[self defaults] synchronize];
+}
+
 + (BOOL)inputLooksLikeGitHubRepo:(NSString *)input {
     NSString *owner = nil;
     NSString *repo = nil;
@@ -831,7 +847,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         if (response.statusCode == 404) {
             message = LCLocalized(@"找不到这个仓库，或 Releases 未公开。");
         } else if (response.statusCode == 401) {
-            message = LCLocalized(@"GitHub Token 无效，请在源管理中重新填写。");
+            message = LCLocalized(@"GitHub Token 无效，请在设置中重新填写。");
         } else if (response.statusCode == 403) {
             message = token.length ? LCLocalized(@"GitHub API 被拒绝，请检查 Token 权限。") : LCLocalized(@"GitHub API 频率受限（未登录每小时 60 次）。建议在源管理中添加 Token。");
         }
@@ -1372,7 +1388,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         }
         if (rateResponse.statusCode == 401) {
             done(NO, nil, remaining, limit, reset,
-                 [self errorWithCode:401 message:LCLocalized(@"GitHub Token 无效，请在源管理中重新填写。")]);
+                 [self errorWithCode:401 message:LCLocalized(@"GitHub Token 无效，请在设置中重新填写。")]);
             return;
         }
         if (rateError || !rateData.length) {
@@ -1389,7 +1405,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
                                   headers:headers response:&userResponse error:&userError];
         if (userResponse.statusCode == 401) {
             done(NO, nil, remaining, limit, reset,
-                 [self errorWithCode:401 message:LCLocalized(@"GitHub Token 无效，请在源管理中重新填写。")]);
+                 [self errorWithCode:401 message:LCLocalized(@"GitHub Token 无效，请在设置中重新填写。")]);
             return;
         }
         NSString *login = LCSafeString(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:userData ?: [NSData data] options:0 error:nil])[@"login"]);

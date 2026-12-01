@@ -51,6 +51,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (nullable NSString *)gitHubToken;
 - (void)setGitHubToken:(nullable NSString *)token;
+/// Optional GitHub account name (1.5.9): only used to check that the token
+/// belongs to the expected user. Public username, not a credential.
+- (nullable NSString *)gitHubAccount;
+- (void)setGitHubAccount:(nullable NSString *)account;
 
 /// Auto-detect: GitHub repo URL / `owner/repo` → GitHub source; otherwise JSON.
 - (nullable NSError *)addSourceFromInput:(NSString *)input;
