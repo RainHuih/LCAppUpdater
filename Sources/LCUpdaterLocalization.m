@@ -75,6 +75,15 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"连接成功，当前账号：%@": @"Connected, current account: %@",
             @"Token 对应的账号与已配置账号不一致，请检查账号或 Token。": @"The token belongs to a different account than the configured one. Check the account or token.",
             @"GitHub 返回的账号信息不完整，请稍后重试。": @"GitHub returned incomplete account information. Please try again later.",
+            // 1.5.11: multi-tweak repos (asset picker + ambiguity error)
+            // and auto-match SHA for direct/.deb sources.
+            @"这个 Release 里有多个 .dylib，请在更新源里指定资源名。": @"This Release has multiple .dylib files. Specify the asset name in the update source.",
+            @"这个仓库的最新 Release 里没有 .dylib 产物。": @"The latest Release of this repository has no .dylib asset.",
+            @"选择资源": @"Choose Asset",
+            @"这个仓库的最新 Release 里有多个插件，请选择这一个要用的 .dylib。": @"The latest Release of this repository has multiple tweaks. Choose the .dylib for this one.",
+            @"正在匹配 SHA…": @"Matching SHA…",
+            @"匹配 SHA 失败": @"SHA Match Failed",
+            @"不是直链或 .deb 更新源。": @"Not a direct or .deb update source.",
             @"JSON 源": @"JSON Source",
             @"JSON 源或 GitHub 仓库": @"JSON source or GitHub repository",
             @"JSON 源：%lu · GitHub 仓库：%lu": @"JSON: %lu · GitHub: %lu",

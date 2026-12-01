@@ -6164,6 +6164,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     UITextField *_assetField;
     UILabel *_previewLabel;
     BOOL _previewing;
+    BOOL _matchingSHA; // 1.5.11: direct/.deb save is matching the SHA
 }
 - (instancetype)initWithItem:(LCUpdaterTweakItem *)item
                   presetKind:(NSString *)kind
@@ -6294,7 +6295,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     label.numberOfLines = 0;
     label.adjustsFontForContentSizeCategory = YES;
     label.translatesAutoresizingMaskIntoConstraints = NO;
-    if (_kindIndex == 0) {
+    if (_matchingSHA) {
+        label.text = LCLocalized(@"正在匹配 SHA…");
+    } else if (_kindIndex == 0) {
         label.text = _previewing ? LCLocalized(@"正在获取最新 Release…") : LCLocalized(@"点「保存」后会自动检查最新 Release。");
     } else if (_kindIndex == 1) {
         label.text = LCLocalized(@"保存后会下载链接并对比文件哈希来判断是否有更新。");
@@ -6353,13 +6356,114 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         source.kind = _kindIndex == 1 ? @"direct" : @"deb";
         source.urlString = url.absoluteString;
     }
+    if (_kindIndex == 0 && !source.assetName.length) {
+        // 1.5.11: no asset name — fetch the Release's .dylib list so the
+        // user picks the right one instead of silently taking the first
+        // (one repo can hold several tweaks).
+        [self resolveGitHubAssetAndSave:source];
+        return;
+    }
+    if (_kindIndex != 0) {
+        // 1.5.11: direct/.deb — match the SHA before dismissing, so the
+        // list's re-check (onSaved) does not report a phantom update.
+        [[LCUpdaterTweakManager sharedManager] saveSource:source forRelativePath:_item.relativePath];
+        LCUpdaterNotifyHaptic(YES);
+        [self matchSHAAndFinishSaving:source];
+        return;
+    }
+    [self finishSavingSource:source];
+}
+- (void)finishSavingSource:(LCUpdaterTweakSource *)source {
     [[LCUpdaterTweakManager sharedManager] saveSource:source forRelativePath:_item.relativePath];
     LCUpdaterNotifyHaptic(YES);
+    [self dismissAndNotifySaved];
+}
+- (void)dismissAndNotifySaved {
     __weak typeof(self) weakSelf = self;
     [self dismissViewControllerAnimated:YES completion:^{
         if (weakSelf.onSaved) {
             weakSelf.onSaved();
         }
+    }];
+}
+- (void)resolveGitHubAssetAndSave:(LCUpdaterTweakSource *)source {
+    _previewing = YES;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterSelfUpdate sharedUpdater] fetchDylibAssetNamesForRepo:source.repo completion:^(NSArray<NSString *> *names, NSError *error) {
+        LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf->_previewing = NO;
+        strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
+        [strongSelf.tableView reloadData];
+        if (error || !names) {
+            // Listing failed — save as-is. The check resolves by tweak
+            // file name, a single asset, or reports ambiguity; the save
+            // itself must not be blocked by the listing.
+            [strongSelf finishSavingSource:source];
+            return;
+        }
+        if (names.count == 1) {
+            source.assetName = names.firstObject;
+            strongSelf->_assetField.text = names.firstObject;
+            [strongSelf finishSavingSource:source];
+            return;
+        }
+        if (names.count == 0) {
+            [strongSelf showErrorMessage:LCLocalized(@"这个仓库的最新 Release 里没有 .dylib 产物。")];
+            return;
+        }
+        UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LCLocalized(@"选择资源")
+                                                                       message:LCLocalized(@"这个仓库的最新 Release 里有多个插件，请选择这一个要用的 .dylib。")
+                                                                preferredStyle:UIAlertControllerStyleActionSheet];
+        for (NSString *name in names) {
+            [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
+                if (!strongSelf) {
+                    return;
+                }
+                source.assetName = name;
+                strongSelf->_assetField.text = name;
+                [strongSelf finishSavingSource:source];
+            }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+        sheet.popoverPresentationController.sourceView = strongSelf.tableView;
+        sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.tableView.bounds), CGRectGetMidY(strongSelf.tableView.bounds), 1, 1);
+        [strongSelf presentViewController:sheet animated:YES completion:nil];
+    }];
+}
+- (void)matchSHAAndFinishSaving:(LCUpdaterTweakSource *)source {
+    (void)source;
+    _matchingSHA = YES;
+    self.navigationItem.rightBarButtonItem.enabled = NO;
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterTweakManager sharedManager] autoMatchSHAForItem:_item completion:^(BOOL success, NSString *message) {
+        LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf->_matchingSHA = NO;
+        strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
+        [strongSelf.tableView reloadData];
+        if (!success) {
+            // The source is saved; only the SHA match failed. Tell the
+            // user, then dismiss — the re-check may still report an
+            // update until the file is reinstalled once.
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"匹配 SHA 失败")
+                                                                           message:message
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                [weakSelf dismissAndNotifySaved];
+            }]];
+            [strongSelf presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+        [strongSelf dismissAndNotifySaved];
     }];
 }
 @end

@@ -284,8 +284,24 @@ static NSString *LCStripTag(NSString *tag) {
     return LCLocalizedFormat(@"检查更新失败（HTTP %ld）。", (long)status);
 }
 
+// .dylib assets of one Release JSON, in API order. Shared by the asset
+// picker, the asset resolver and the ambiguity error (1.5.11).
+static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *json) {
+    NSMutableArray<NSDictionary *> *dylibs = [NSMutableArray array];
+    for (NSDictionary *asset in LCSafeArray(json[@"assets"])) {
+        if (!LCSafeDictionary(asset)) {
+            continue;
+        }
+        if ([LCSafeString(asset[@"name"]).lowercaseString hasSuffix:@".dylib"]) {
+            [dylibs addObject:asset];
+        }
+    }
+    return dylibs;
+}
+
 - (LCUpdaterSelfUpdateInfo *)infoFromReleaseJSON:(NSDictionary *)json
                                        assetName:(NSString *)assetName
+                              preferredAssetName:(NSString *)preferredAssetName
                                 installedVersion:(NSString *)installedVersion {
     if (!LCSafeDictionary(json)) {
         return nil;
@@ -294,29 +310,46 @@ static NSString *LCStripTag(NSString *tag) {
     if (tag.length == 0) {
         return nil;
     }
-    NSArray *assets = LCSafeArray(json[@"assets"]);
+    NSArray<NSDictionary *> *dylibs = LCUpdaterDylibAssetsInReleaseJSON(json);
+    // 1.5.11: one repo can hold several tweaks in one Release, so the
+    // asset must be resolved in a fixed order — never silently take the
+    // first .dylib, which could install the wrong tweak over this one.
     NSDictionary *chosen = nil;
-    for (NSDictionary *asset in assets) {
-        if (!LCSafeDictionary(asset)) {
-            continue;
+    // 1. Explicit asset name from the update source.
+    if (assetName.length) {
+        for (NSDictionary *asset in dylibs) {
+            if ([LCSafeString(asset[@"name"]) isEqualToString:assetName]) {
+                chosen = asset;
+                break;
+            }
         }
-        NSString *name = LCSafeString(asset[@"name"]);
-        if (![name.lowercaseString hasSuffix:@".dylib"]) {
-            continue;
+    }
+    // 2. The asset named after this tweak's own file (e.g. a repo holding
+    // Foo.dylib and Bar.dylib, bound to the installed Foo.dylib).
+    if (!chosen && preferredAssetName.length) {
+        for (NSDictionary *asset in dylibs) {
+            if ([LCSafeString(asset[@"name"]).lowercaseString isEqualToString:preferredAssetName.lowercaseString]) {
+                chosen = asset;
+                break;
+            }
         }
-        if (assetName.length && [name isEqualToString:assetName]) {
-            chosen = asset;
-            break;
-        }
-        if (!assetName.length && [name isEqualToString:@"LCAppUpdater.dylib"]) {
-            chosen = asset;
-            break;
-        }
-        if (!chosen) {
-            chosen = asset;
+    }
+    // 3. The Release holds a single .dylib.
+    if (!chosen && dylibs.count == 1) {
+        chosen = dylibs.firstObject;
+    }
+    // 4. Self-update only (preferredAssetName is nil there): the plugin's
+    // own dylib, preserving the old behaviour for multi-asset repos.
+    if (!chosen && !preferredAssetName.length) {
+        for (NSDictionary *asset in dylibs) {
+            if ([LCSafeString(asset[@"name"]) isEqualToString:@"LCAppUpdater.dylib"]) {
+                chosen = asset;
+                break;
+            }
         }
     }
     if (!chosen) {
+        // No .dylib at all, or several with nothing to disambiguate them.
         return nil;
     }
     LCUpdaterSelfUpdateInfo *info = [[LCUpdaterSelfUpdateInfo alloc] init];
@@ -326,6 +359,14 @@ static NSString *LCStripTag(NSString *tag) {
     info.browserDownloadURL = LCSafeURL(chosen[@"browser_download_url"], nil);
     info.apiAssetURL = LCSafeURL(chosen[@"url"], nil);
     info.size = LCSafeNumber(chosen[@"size"]);
+    // GitHub serves a sha256 digest per release asset. The Tweaks check
+    // compares it with the recorded payload SHA, so a re-tagged identical
+    // asset (common when one repo holds several tweaks) is not reported
+    // as an update. Absent on older uploads — then nil, version-only.
+    NSString *digest = LCSafeString(chosen[@"digest"]);
+    if ([digest hasPrefix:@"sha256:"]) {
+        info.assetSHA256 = [digest substringFromIndex:@"sha256:".length];
+    }
     // An empty installed version means "unknown": the latest Release counts
     // as available and the UI says so instead of claiming an upgrade.
     info.isNewer = installedVersion.length == 0
@@ -401,7 +442,7 @@ static NSString *LCStripTag(NSString *tag) {
                         if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
                             continue;
                         }
-                        found = [self infoFromReleaseJSON:item assetName:nil installedVersion:self.installedVersion];
+                        found = [self infoFromReleaseJSON:item assetName:nil preferredAssetName:nil installedVersion:self.installedVersion];
                         if (found) {
                             break;
                         }
@@ -418,7 +459,7 @@ static NSString *LCStripTag(NSString *tag) {
                 finish(nil, LCUpdateError([self messageForStatus:status tokenPresent:token]));
                 return;
             }
-            LCUpdaterSelfUpdateInfo *info = [self infoFromReleaseJSON:json assetName:nil installedVersion:self.installedVersion];
+            LCUpdaterSelfUpdateInfo *info = [self infoFromReleaseJSON:json assetName:nil preferredAssetName:nil installedVersion:self.installedVersion];
             if (!info) {
                 finish(nil, LCUpdateError(LCLocalized(@"最新 Release 中没有 LCAppUpdater.dylib。请确认 GitHub Actions 已把产物挂到 Release 上。")));
                 return;
@@ -461,6 +502,7 @@ static NSString *LCStripTag(NSString *tag) {
 
 - (void)fetchLatestReleaseForRepo:(NSString *)repo
                         assetName:(NSString *)assetName
+               preferredAssetName:(NSString *)preferredAssetName
                  installedVersion:(NSString *)installedVersion
                        completion:(void (^)(LCUpdaterSelfUpdateInfo *, NSError *))completion {
     NSString *normalized = LCNormalizeRepo(repo);
@@ -494,14 +536,27 @@ static NSString *LCStripTag(NSString *tag) {
                     return;
                 }
                 LCUpdaterSelfUpdateInfo *found = nil;
+                NSError *ambiguousError = nil;
                 for (NSDictionary *item in (NSArray *)list) {
                     if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
                         continue;
                     }
-                    found = [strongSelf infoFromReleaseJSON:item assetName:assetName installedVersion:installedVersion];
+                    found = [strongSelf infoFromReleaseJSON:item assetName:assetName preferredAssetName:preferredAssetName installedVersion:installedVersion];
                     if (found) {
                         break;
                     }
+                    // Do not skip an ambiguous newest release in favour of
+                    // an older one: several .dylibs with nothing to pick
+                    // by is an error the user must resolve, not a reason
+                    // to offer a stale version.
+                    if (LCUpdaterDylibAssetsInReleaseJSON(item).count > 1) {
+                        ambiguousError = LCUpdateError(LCLocalized(@"这个 Release 里有多个 .dylib，请在更新源里指定资源名。"));
+                        break;
+                    }
+                }
+                if (ambiguousError) {
+                    finishOnMain(nil, ambiguousError);
+                    return;
                 }
                 if (!found) {
                     finishOnMain(nil, LCUpdateError(LCLocalized(@"没有找到该仓库的 Release，或 Token 无权访问。")));
@@ -515,12 +570,80 @@ static NSString *LCStripTag(NSString *tag) {
             finishOnMain(nil, LCUpdateError([strongSelf messageForStatus:status tokenPresent:token]));
             return;
         }
-        LCUpdaterSelfUpdateInfo *info = [strongSelf infoFromReleaseJSON:json assetName:assetName installedVersion:installedVersion];
+        LCUpdaterSelfUpdateInfo *info = [strongSelf infoFromReleaseJSON:json assetName:assetName preferredAssetName:preferredAssetName installedVersion:installedVersion];
         if (!info) {
-            finishOnMain(nil, LCUpdateError(LCLocalized(@"最新 Release 中没有可用的 .dylib 产物。")));
+            // Several .dylibs with nothing to pick by is a different
+            // problem from "no .dylib at all": say so, so the user can
+            // specify the asset name instead of retrying blindly.
+            NSString *message = LCUpdaterDylibAssetsInReleaseJSON(json).count > 1
+                ? LCLocalized(@"这个 Release 里有多个 .dylib，请在更新源里指定资源名。")
+                : LCLocalized(@"最新 Release 中没有可用的 .dylib 产物。");
+            finishOnMain(nil, LCUpdateError(message));
             return;
         }
         finishOnMain(info, nil);
+    }];
+}
+
+- (void)fetchDylibAssetNamesForRepo:(NSString *)repo
+                         completion:(void (^)(NSArray<NSString *> *, NSError *))completion {
+    NSString *normalized = LCNormalizeRepo(repo);
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", normalized]];
+    void (^finishOnMain)(NSArray<NSString *> *, NSError *) = ^(NSArray<NSString *> *names, NSError *err) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(names, err);
+            }
+        });
+    };
+    __weak typeof(self) weakSelf = self;
+    [self fetchJSON:url completion:^(id json, NSInteger status, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            finishOnMain(nil, LCUpdateError(LCLocalized(@"更新失败")));
+            return;
+        }
+        if (error && !json) {
+            finishOnMain(nil, error);
+            return;
+        }
+        void (^pickFromJSON)(id) = ^(id releaseJSON) {
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (NSDictionary *asset in LCUpdaterDylibAssetsInReleaseJSON(LCSafeDictionary(releaseJSON))) {
+                NSString *name = LCSafeString(asset[@"name"]);
+                if (name.length) {
+                    [names addObject:name];
+                }
+            }
+            finishOnMain(names, nil);
+        };
+        if (status == 404) {
+            // Same fallback as fetchLatestReleaseForRepo: "latest" 404s
+            // when the newest Release is a draft or a pre-release.
+            NSURL *listURL = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=8", normalized]];
+            [strongSelf fetchJSON:listURL completion:^(id list, NSInteger listStatus, NSError *listError) {
+                if (listStatus >= 400 || ![list isKindOfClass:[NSArray class]]) {
+                    BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
+                    finishOnMain(nil, listError ?: LCUpdateError([strongSelf messageForStatus:listStatus ?: status tokenPresent:token]));
+                    return;
+                }
+                for (NSDictionary *item in (NSArray *)list) {
+                    if ([item[@"draft"] respondsToSelector:@selector(boolValue)] && [item[@"draft"] boolValue]) {
+                        continue;
+                    }
+                    pickFromJSON(item);
+                    return;
+                }
+                finishOnMain(@[], nil);
+            }];
+            return;
+        }
+        if (status >= 400 || !LCSafeDictionary(json)) {
+            BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
+            finishOnMain(nil, LCUpdateError([strongSelf messageForStatus:status tokenPresent:token]));
+            return;
+        }
+        pickFromJSON(json);
     }];
 }
 

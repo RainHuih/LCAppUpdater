@@ -763,6 +763,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         NSString *installed = source.installedVersion ?: @"";
         [[LCUpdaterSelfUpdate sharedUpdater] fetchLatestReleaseForRepo:source.repo
                                                              assetName:source.assetName
+                                                    preferredAssetName:item.displayName
                                                       installedVersion:installed
                                                             completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
             if (error || !info) {
@@ -771,6 +772,14 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
             }
             LCUpdaterTweakUpdateInfo *result = [[LCUpdaterTweakUpdateInfo alloc] init];
             result.available = info.isNewer;
+            // 1.5.11: one repo can hold several tweaks under one tag. If
+            // the tag is newer but this asset's bytes are unchanged
+            // (GitHub's digest matches the recorded payload SHA), there is
+            // nothing to install for this tweak.
+            if (result.available && info.assetSHA256.length && source.installedSHA256.length &&
+                [info.assetSHA256 isEqualToString:source.installedSHA256]) {
+                result.available = NO;
+            }
             result.unknownInstalled = installed.length == 0;
             result.version = info.version;
             result.size = info.size;
@@ -948,6 +957,90 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     // before this self-update, so the Tweaks tab cannot keep showing the
     // stale badge until the next manual recheck.
     [self discardCachedUpdateResultsForRelativePath:relativePath];
+}
+
+- (void)autoMatchSHAForItem:(LCUpdaterTweakItem *)item
+                 completion:(void (^)(BOOL, NSString *))completion {
+    void (^done)(BOOL, NSString *) = ^(BOOL ok, NSString *message) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(ok, message);
+            }
+        });
+    };
+    if (!item || item.isFolder || item.isFramework || item.isTweakLoader) {
+        done(NO, LCLocalized(@"未知错误"));
+        return;
+    }
+    LCUpdaterTweakSource *source = [self sourceForRelativePath:item.relativePath];
+    if (!source || (![source.kind isEqualToString:@"direct"] && ![source.kind isEqualToString:@"deb"])) {
+        done(NO, LCLocalized(@"不是直链或 .deb 更新源。"));
+        return;
+    }
+    NSURL *url = LCSafeURL(source.urlString, nil);
+    if (!url) {
+        done(NO, LCLocalized(@"不是有效的 URL。"));
+        return;
+    }
+    [[LCUpdaterSelfUpdate sharedUpdater] downloadDataFromURL:url accept:@"*/*" completion:^(NSData *data, NSInteger status, NSError *error) {
+        if (error || status >= 400 || !data.length) {
+            done(NO, error.localizedDescription ?: LCLocalizedFormat(@"下载失败（HTTP %ld）。", (long)status));
+            return;
+        }
+        NSString *sha = nil;
+        if ([source.kind isEqualToString:@"direct"]) {
+            if (!LCUpdaterDataIsMachODylib(data)) {
+                done(NO, LCLocalized(@"下载内容不是有效的 arm64 Mach-O 插件（可能是登录页或错误 JSON）。为避免损坏 LiveContainer，已取消替换。"));
+                return;
+            }
+            sha = LCSHA256HexOfData(data);
+        } else {
+            // deb: mirror the update check — hash the extracted .dylib
+            // matching the installed file name, not the .deb itself.
+            NSError *debError = nil;
+            NSArray<NSString *> *extracted = LCUpdaterDebExtractDylibs(data, &debError);
+            if (!extracted) {
+                done(NO, debError ?: LCLocalized(@"无法解包 .deb 文件。"));
+                return;
+            }
+            NSString *wanted = [item.displayName lowercaseString];
+            NSString *match = nil;
+            for (NSString *path in extracted) {
+                if ([[path lastPathComponent].lowercaseString isEqualToString:wanted]) {
+                    match = path;
+                    break;
+                }
+            }
+            if (!match && extracted.count == 1) {
+                match = extracted.firstObject;
+            }
+            NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
+            if (!match) {
+                [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+                done(NO, LCLocalized(@"这个 .deb 里没有与已安装文件同名的 .dylib。"));
+                return;
+            }
+            NSData *dylibData = [NSData dataWithContentsOfFile:match];
+            [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+            if (!dylibData.length || !LCUpdaterDataIsMachODylib(dylibData)) {
+                done(NO, LCLocalized(@"这个 .deb 里的 .dylib 不是有效的 arm64 Mach-O 插件。"));
+                return;
+            }
+            sha = LCSHA256HexOfData(dylibData);
+        }
+        // Record on the main queue (sharedUpdateResults is main-only).
+        // version:nil keeps the recorded version; only the SHA is matched.
+        // The payload hash is also noted, so a source saved later for this
+        // tweak uses it instead of the patched on-disk hash.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweakSource *current = [self sourceForRelativePath:item.relativePath];
+            if (current) {
+                [self recordInstalledSource:current relativePath:item.relativePath version:nil sha256:sha];
+            }
+            [self discardCachedUpdateResultsForRelativePath:item.relativePath];
+            done(YES, nil);
+        });
+    }];
 }
 
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
