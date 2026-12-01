@@ -4,7 +4,13 @@
 
 这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
-版本：1.5.9　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.5.10　许可：MIT　最低系统：iOS 15+　架构：arm64
+
+## 1.5.10 更新说明（自身更新后，Tweaks 里不再显示旧版本催更新）
+
+- **问题**：插件自己也在 Tweaks 列表里。走自身更新升到新版本后，Tweaks 里还是显示旧版本，还提示有更新。根因：Tweaks 显示的版本号存在 `LCAppUpdaterTweakSources` 登记表里，只有走 Tweaks 自己的安装流程才会写；自身更新是直接替换 dylib 文件，没经过 Tweaks，所以登记表里的版本一直停在旧的，Tweaks 一比就觉得有更新。
+- **改法**：自身更新替换成功后，顺手把新版本号和下载包的 SHA 写进登记表，并把之前缓存的那条「有更新」结果清掉。这样 Tweaks 里显示的就是新版本，也不会再催你更新刚升好的插件。
+- 其他不变：GitHub 授权区、自身更新进度、弹窗小字说明都和 1.5.9 一样。
 
 ## 1.5.9 更新说明（GitHub 授权区按 dompling 的设计重做）
 

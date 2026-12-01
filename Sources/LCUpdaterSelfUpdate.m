@@ -6,6 +6,7 @@
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterService.h"
+#import "LCUpdaterTweaks.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -606,7 +607,24 @@ static NSString *LCStripTag(NSString *tag) {
             });
         }
         NSString *successMessage = LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", strongSelf.latestInfo.version ?: LCLocalized(@"新版本"));
-        [strongSelf replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:done];
+        NSString *installedVersion = strongSelf.latestInfo.version;
+        NSString *payloadSHA = LCSHA256HexOfData(data);
+        [strongSelf replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:^(BOOL ok, NSString *message, BOOL restart) {
+            if (ok) {
+                // 1.5.10: tell the Tweaks tab the plugin is now the new
+                // version. The self-update replaces the dylib directly,
+                // bypassing the Tweaks tab's installs, so without this the
+                // tweak registry keeps the old installedVersion and the
+                // Tweaks tab keeps showing the old version and prompting
+                // an update for a plugin that was just updated. The SHA is
+                // the downloaded payload's, not the re-signed on-disk
+                // file's (see recordInstalledSource).
+                [[LCUpdaterTweakManager sharedManager] recordPluginSelfUpdateToVersion:installedVersion
+                                                                                 sha256:payloadSHA
+                                                                            destination:destination];
+            }
+            done(ok, message, restart);
+        }];
     };
     NSURLSessionDownloadTask *task = [downloadSession downloadTaskWithRequest:request];
     [task resume];
