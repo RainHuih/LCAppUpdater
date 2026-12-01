@@ -7,9 +7,11 @@
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterSelfUpdate.h"
+#import "LCUpdaterTweaks.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static const CGFloat kFloatingButtonMargin = 10.0;
 static const CGFloat kFloatingButtonBottomClearance = 72.0;
@@ -3604,7 +3606,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (!tabs) {
         return;
     }
-    tabs.selectedIndex = 3;
+    tabs.selectedIndex = 4;
     UINavigationController *nav = [tabs.selectedViewController isKindOfClass:[UINavigationController class]]
         ? (UINavigationController *)tabs.selectedViewController
         : nil;
@@ -4187,28 +4189,902 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     LCUpdaterUpdatesViewController *updates = [[LCUpdaterUpdatesViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     LCUpdaterInstalledViewController *installed = [[LCUpdaterInstalledViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     LCUpdaterBrowseViewController *browse = [[LCUpdaterBrowseViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+    LCUpdaterTweaksViewController *tweaks = [[LCUpdaterTweaksViewController alloc] initWithFolder:nil];
     LCUpdaterTokenViewController *settings = [[LCUpdaterTokenViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     UIImage *img0 = [UIImage systemImageNamed:@"arrow.down.circle"];
     UIImage *img1 = [UIImage systemImageNamed:@"apps.iphone"];
     UIImage *img2 = [UIImage systemImageNamed:@"tray.full"];
-    UIImage *img3 = [UIImage systemImageNamed:@"gearshape"];
+    UIImage *img3 = [UIImage systemImageNamed:@"puzzlepiece"];
+    UIImage *img4 = [UIImage systemImageNamed:@"gearshape"];
     updates.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"更新") image:img0 tag:0];
     installed.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"已安装") image:img1 tag:1];
     browse.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"软件源") image:img2 tag:2];
-    settings.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"设置") image:img3 tag:3];
+    tweaks.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"插件") image:img3 tag:3];
+    settings.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"设置") image:img4 tag:4];
     UINavigationController *n1 = [[UINavigationController alloc] initWithRootViewController:updates];
     UINavigationController *n2 = [[UINavigationController alloc] initWithRootViewController:installed];
     UINavigationController *n3 = [[UINavigationController alloc] initWithRootViewController:browse];
-    UINavigationController *n4 = [[UINavigationController alloc] initWithRootViewController:settings];
+    UINavigationController *n4 = [[UINavigationController alloc] initWithRootViewController:tweaks];
+    UINavigationController *n5 = [[UINavigationController alloc] initWithRootViewController:settings];
     n1.navigationBar.prefersLargeTitles = YES;
     n2.navigationBar.prefersLargeTitles = YES;
     n3.navigationBar.prefersLargeTitles = YES;
     n4.navigationBar.prefersLargeTitles = YES;
-    tabs.viewControllers = @[n1, n2, n3, n4];
+    n5.navigationBar.prefersLargeTitles = YES;
+    tabs.viewControllers = @[n1, n2, n3, n4, n5];
     if (_badgeCount > 0) {
         updates.tabBarItem.badgeValue = [NSString stringWithFormat:@"%lu", (unsigned long)_badgeCount];
     }
     return tabs;
 }
 
+@end
+
+#pragma mark - Tweaks
+
+@interface LCUpdaterTweakCell : UITableViewCell
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) UIButton *actionButton;
+@property (nonatomic, strong) UISwitch *enableSwitch;
+@property (nonatomic, copy) void (^actionHandler)(void);
+@property (nonatomic, copy) void (^switchHandler)(BOOL enabled);
+@end
+
+@implementation LCUpdaterTweakCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.selectionStyle = UITableViewCellSelectionStyleDefault;
+        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.textColor = [UIColor labelColor];
+        _titleLabel.numberOfLines = 1;
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _titleLabel.adjustsFontForContentSizeCategory = YES;
+        _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _detailLabel = [[UILabel alloc] init];
+        _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
+        _detailLabel.textColor = [UIColor secondaryLabelColor];
+        _detailLabel.numberOfLines = 2;
+        _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _detailLabel.adjustsFontForContentSizeCategory = YES;
+        _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        _actionButton = LCMakePillButton(LCLocalized(@"更新"), LCPillStylePrimary);
+        [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
+        _actionButton.accessibilityHint = LCLocalized(@"点按后会先确认，再更新这个插件");
+        _enableSwitch = [[UISwitch alloc] init];
+        [_enableSwitch addTarget:self action:@selector(handleSwitch) forControlEvents:UIControlEventValueChanged];
+        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
+        text.axis = UILayoutConstraintAxisVertical;
+        text.spacing = 5.0;
+        text.translatesAutoresizingMaskIntoConstraints = NO;
+        [text setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        UIStackView *right = [[UIStackView alloc] initWithArrangedSubviews:@[_actionButton, _enableSwitch]];
+        right.axis = UILayoutConstraintAxisHorizontal;
+        right.spacing = 10.0;
+        right.alignment = UIStackViewAlignmentCenter;
+        right.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:text];
+        [self.contentView addSubview:right];
+        [NSLayoutConstraint activateConstraints:@[
+            [text.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
+            [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
+            [text.trailingAnchor constraintEqualToAnchor:right.leadingAnchor constant:-kTextButtonGap],
+            [right.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
+            [right.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]
+        ]];
+    }
+    return self;
+}
+- (void)handleAction {
+    if (self.actionHandler) {
+        LCUpdaterLightHaptic();
+        self.actionHandler();
+    }
+}
+- (void)handleSwitch {
+    if (self.switchHandler) {
+        self.switchHandler(self.enableSwitch.isOn);
+    }
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.actionHandler = nil;
+    self.switchHandler = nil;
+    self.actionButton.hidden = NO;
+    self.enableSwitch.hidden = NO;
+}
+@end
+
+@interface LCUpdaterTweakSourceViewController : UITableViewController
+- (instancetype)initWithItem:(LCUpdaterTweakItem *)item
+                  presetKind:(nullable NSString *)kind
+                   presetURL:(nullable NSString *)url
+                  presetRepo:(nullable NSString *)repo;
+@property (nonatomic, copy, nullable) void (^onSaved)(void);
+@end
+
+@interface LCUpdaterTweaksViewController : UITableViewController <UIDocumentPickerDelegate>
+- (instancetype)initWithFolder:(nullable NSString *)relativeFolderPath;
+@end
+
+@implementation LCUpdaterTweaksViewController {
+    NSString *_folder; // nil = Tweaks root
+    NSArray<LCUpdaterTweakItem *> *_tweaks;
+    NSArray<LCUpdaterTweakItem *> *_folders;
+    NSDictionary<NSString *, NSNumber *> *_folderCounts;
+    NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_updateResults;
+    BOOL _checkingAll;
+    UIBarButtonItem *_checkAllItem;
+    UIRefreshControl *_refresh;
+}
+- (instancetype)initWithFolder:(NSString *)relativeFolderPath {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _folder = [relativeFolderPath copy];
+        _updateResults = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = _folder.length ? [_folder lastPathComponent] : LCLocalized(@"插件");
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    if (!_folder.length) {
+        self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"关闭"), self, @selector(close));
+    }
+    _checkAllItem = [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"检查更新")
+                                                     style:UIBarButtonItemStylePlain
+                                                    target:self
+                                                    action:@selector(checkAllTapped)];
+    __weak typeof(self) weakSelf = self;
+    UIMenu *menu = [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:LCLocalized(@"从文件导入")
+                            image:[UIImage systemImageNamed:@"square.and.arrow.down"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *action) { [weakSelf importFromFileTapped]; }],
+        [UIAction actionWithTitle:LCLocalized(@"从链接导入")
+                            image:[UIImage systemImageNamed:@"link"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *action) { [weakSelf importFromURLTapped]; }],
+        [UIAction actionWithTitle:LCLocalized(@"为当前文件夹签名")
+                            image:[UIImage systemImageNamed:@"signature"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *action) { [weakSelf signAllTapped]; }]
+    ]];
+    UIBarButtonItem *menuItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"plus"] menu:menu];
+    self.navigationItem.rightBarButtonItems = @[_checkAllItem, menuItem];
+    _refresh = [[UIRefreshControl alloc] init];
+    [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = _refresh;
+    [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"tweak"];
+    [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 72;
+    [self reload];
+}
+- (void)close {
+    [self.tabBarController dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)reload {
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
+    if (_folder.length) {
+        _tweaks = [manager scanFolderItems:_folder];
+        _folders = @[];
+        _folderCounts = @{};
+    } else {
+        NSArray<LCUpdaterTweakItem *> *all = [manager scanRootItems];
+        NSMutableArray<LCUpdaterTweakItem *> *tweaks = [NSMutableArray array];
+        NSMutableArray<LCUpdaterTweakItem *> *folders = [NSMutableArray array];
+        for (LCUpdaterTweakItem *item in all) {
+            if (item.isFolder) {
+                [folders addObject:item];
+            } else {
+                [tweaks addObject:item];
+            }
+        }
+        _tweaks = tweaks;
+        _folders = folders;
+        NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+        for (LCUpdaterTweakItem *folder in folders) {
+            counts[folder.relativePath] = @([[manager scanFolderItems:folder.relativePath] count]);
+        }
+        _folderCounts = counts;
+    }
+    [_refresh endRefreshing];
+    [self.tableView reloadData];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    if (_folder.length) {
+        return 1;
+    }
+    return _folders.count > 0 ? 2 : 1;
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (!_folder.length && section == 1) {
+        return (NSInteger)_folders.count;
+    }
+    if (_tweaks.count == 0) {
+        return 1; // Empty state.
+    }
+    return (NSInteger)_tweaks.count;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (!_folder.length && section == 1) {
+        return LCLocalized(@"按 App 分组");
+    }
+    if (_folder.length || _tweaks.count > 0) {
+        return _folder.length ? nil : LCLocalized(@"全局 Tweaks");
+    }
+    return nil;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (!_folder.length && section == 1) {
+        return LCLocalized(@"每个文件夹对应一个 App 的插件组，在 App 设置里选择使用哪个文件夹。");
+    }
+    if (_folder.length) {
+        return LCLocalized(@"这个文件夹里的插件只会在使用它的 App 启动时加载。");
+    }
+    return LCLocalized(@"全局插件会加载到所有 App。停用只是改名（加 .disabled 后缀），不会删除文件。");
+}
+- (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item source:(LCUpdaterTweakSource *)source {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (!item.isEnabled) {
+        [parts addObject:LCLocalized(@"已停用")];
+    }
+    if (item.isFramework) {
+        [parts addObject:LCLocalized(@"Framework")];
+    }
+    if (item.size) {
+        [parts addObject:LCFormatSize(item.size)];
+    }
+    if (item.modificationDate) {
+        [parts addObject:LCFormatDate(item.modificationDate)];
+    }
+    if (item.isTweakLoader) {
+        [parts addObject:LCLocalized(@"LiveContainer 自带")];
+    } else if (!item.isFramework) {
+        NSString *version = source.installedVersion.length ? source.installedVersion : LCLocalized(@"未知版本");
+        [parts addObject:LCLocalizedFormat(@"版本：%@", version)];
+    }
+    LCUpdaterTweakUpdateInfo *info = _updateResults[item.relativePath];
+    if (info && info.available) {
+        if (info.version.length) {
+            [parts addObject:LCLocalizedFormat(@"可更新到 %@", info.version)];
+        } else {
+            [parts addObject:LCLocalized(@"有更新")];
+        }
+    } else if (!item.isFramework && !item.isTweakLoader && !source) {
+        [parts addObject:LCLocalized(@"未设置更新源")];
+    }
+    return [parts componentsJoinedByString:@" · "];
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (!_folder.length && indexPath.section == 1) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"folder"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"folder"];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        LCUpdaterTweakItem *folder = _folders[indexPath.row];
+        cell.textLabel.text = folder.displayName;
+        cell.detailTextLabel.text = LCLocalizedFormat(@"%lu 个插件", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]);
+        cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
+        cell.imageView.tintColor = [UIColor systemBlueColor];
+        return cell;
+    }
+    if (_tweaks.count == 0) {
+        LCUpdaterEmptyCell *cell = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        cell.iconView.image = [UIImage systemImageNamed:@"puzzlepiece"];
+        cell.titleLabel.text = LCLocalized(@"还没有插件");
+        cell.detailLabel.text = LCLocalized(@"点右上角 + 号，从文件或链接导入 .dylib 或 .deb。");
+        cell.actionButton.hidden = YES;
+        return cell;
+    }
+    LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak" forIndexPath:indexPath];
+    LCUpdaterTweakItem *item = _tweaks[indexPath.row];
+    LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
+    cell.titleLabel.text = item.displayName;
+    cell.detailLabel.text = [self detailTextForItem:item source:source];
+    cell.enableSwitch.hidden = item.isTweakLoader;
+    cell.enableSwitch.on = item.isEnabled;
+    LCUpdaterTweakUpdateInfo *info = _updateResults[item.relativePath];
+    cell.actionButton.hidden = !(info && info.available);
+    __weak typeof(self) weakSelf = self;
+    cell.actionHandler = ^{
+        [weakSelf confirmUpdateForItem:item info:info];
+    };
+    cell.switchHandler = ^(BOOL enabled) {
+        [weakSelf toggleItem:item enabled:enabled];
+    };
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (!_folder.length && indexPath.section == 1) {
+        LCUpdaterTweakItem *folder = _folders[indexPath.row];
+        LCUpdaterTweaksViewController *page = [[LCUpdaterTweaksViewController alloc] initWithFolder:folder.relativePath];
+        [self.navigationController pushViewController:page animated:YES];
+        return;
+    }
+    if (_tweaks.count == 0) {
+        return;
+    }
+    [self showActionsForItem:_tweaks[indexPath.row] atIndexPath:indexPath];
+}
+- (void)showErrorMessage:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"操作失败")
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)showError:(NSError *)error {
+    [self showErrorMessage:error.localizedDescription ?: LCLocalized(@"未知错误")];
+}
+- (void)toggleItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled {
+    NSError *error = nil;
+    if (![[LCUpdaterTweakManager sharedManager] setItem:item enabled:enabled error:&error]) {
+        [self showError:error];
+        [self reload];
+        return;
+    }
+    LCUpdaterNotifyHaptic(YES);
+    [self reload];
+}
+- (void)showActionsForItem:(LCUpdaterTweakItem *)item atIndexPath:(NSIndexPath *)indexPath {
+    if (item.isTweakLoader) {
+        UIAlertController *info = [UIAlertController alertControllerWithTitle:item.displayName
+                                                                      message:LCLocalized(@"TweakLoader.dylib 是 LiveContainer 自带的加载器，不能停用、删除或更新。")
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [info addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:info animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:item.displayName
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
+    LCUpdaterTweakUpdateInfo *updateInfo = _updateResults[item.relativePath];
+    __weak typeof(self) weakSelf = self;
+    if (updateInfo && updateInfo.available) {
+        NSString *newLabel = updateInfo.version.length ? updateInfo.version : LCLocalized(@"新版本");
+        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalizedFormat(@"更新到 %@", newLabel)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [weakSelf confirmUpdateForItem:item info:updateInfo];
+        }]];
+    }
+    if (!item.isFramework) {
+        [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"检查更新")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [weakSelf checkUpdateForItem:item];
+        }]];
+        [sheet addAction:[UIAlertAction actionWithTitle:source ? LCLocalized(@"编辑更新源") : LCLocalized(@"设置更新源")
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [weakSelf openSourceEditorForItem:item presetKind:nil presetURL:nil presetRepo:nil];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf renameItem:item];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除")
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf deleteItem:item];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.tableView;
+    sheet.popoverPresentationController.sourceRect = [self.tableView rectForRowAtIndexPath:indexPath];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)renameItem:(LCUpdaterTweakItem *)item {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"重命名")
+                                                                   message:item.isFolder ? LCLocalized(@"重命名文件夹后，使用它的 App 需要重新选择文件夹。") : nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.text = item.displayName;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"重命名") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *name = alert.textFields.firstObject.text;
+        NSError *error = nil;
+        LCUpdaterTweakItem *renamed = [[LCUpdaterTweakManager sharedManager] renameItem:item toName:name error:&error];
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        if (!renamed) {
+            [controller showError:error];
+            return;
+        }
+        LCUpdaterNotifyHaptic(YES);
+        [controller reload];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)deleteItem:(LCUpdaterTweakItem *)item {
+    NSString *message = item.isFolder
+        ? LCLocalized(@"会删除整个文件夹及里面的插件。")
+        : LCLocalized(@"会从 Tweaks 文件夹删除这个插件。");
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"删除 %@？", item.displayName)
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"删除") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        NSError *error = nil;
+        if (![[LCUpdaterTweakManager sharedManager] deleteItem:item error:&error]) {
+            [weakSelf showError:error];
+            return;
+        }
+        LCUpdaterNotifyHaptic(YES);
+        [weakSelf reload];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)checkUpdateForItem:(LCUpdaterTweakItem *)item {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterTweakManager sharedManager] checkUpdateForItem:item completion:^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        if (error || !info) {
+            [controller showError:error];
+            return;
+        }
+        controller->_updateResults[item.relativePath] = info;
+        LCUpdaterNotifyHaptic(info.available);
+        [controller reload];
+    }];
+}
+- (void)checkAllTapped {
+    if (_checkingAll) {
+        return;
+    }
+    _checkingAll = YES;
+    _checkAllItem.enabled = NO;
+    NSMutableArray<LCUpdaterTweakItem *> *all = [NSMutableArray array];
+    [all addObjectsFromArray:_tweaks];
+    if (!_folder.length) {
+        for (LCUpdaterTweakItem *folder in _folders) {
+            [all addObjectsFromArray:[[LCUpdaterTweakManager sharedManager] scanFolderItems:folder.relativePath]];
+        }
+    }
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterTweakManager sharedManager] checkAllUpdatesForItems:all completion:^(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *results) {
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_checkingAll = NO;
+        controller->_checkAllItem.enabled = YES;
+        [controller->_updateResults addEntriesFromDictionary:results];
+        NSUInteger available = 0;
+        for (LCUpdaterTweakUpdateInfo *info in results.allValues) {
+            if (info.available) {
+                available++;
+            }
+        }
+        LCUpdaterNotifyHaptic(available > 0);
+        [controller reload];
+    }];
+}
+- (void)confirmUpdateForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
+    LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
+    NSString *oldLabel = source.installedVersion.length ? source.installedVersion : LCLocalized(@"未知版本");
+    NSString *newLabel = info.version.length ? info.version : LCLocalized(@"新版本");
+    if (info.sha256.length && !info.version.length) {
+        newLabel = [NSString stringWithFormat:@"%@…", [info.sha256 substringToIndex:MIN(8, info.sha256.length)]];
+    }
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:LCLocalizedFormat(@"%@：%@ → %@", item.displayName, oldLabel, newLabel)];
+    if (info.size) {
+        [lines addObject:LCLocalizedFormat(@"大小：%@", LCFormatSize(info.size))];
+    }
+    if (info.unknownInstalled) {
+        [lines addObject:LCLocalized(@"当前版本未知，将直接安装最新版。")];
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"更新插件")
+                                                                   message:[lines componentsJoinedByString:@"\n"]
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"更新") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [weakSelf startInstallForItem:item info:info];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)startInstallForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在更新插件")
+                                                                  message:LCLocalized(@"正在下载、校验并重新签名…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterTweakManager sharedManager] installUpdateForItem:item updateInfo:info completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+            [wait dismissViewControllerAnimated:YES completion:^{
+                LCUpdaterTweaksViewController *controller = weakSelf;
+                if (!controller) {
+                    return;
+                }
+                [controller->_updateResults removeObjectForKey:item.relativePath];
+                [controller reload];
+                if (success && needsRestart) {
+                    LCUpdaterShowRestartPrompt(controller, message);
+                    return;
+                }
+                UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
+                                                                                message:message
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+                [controller presentViewController:result animated:YES completion:nil];
+            }];
+        }];
+    }];
+}
+- (void)importFromFileTapped {
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *extension in @[@"dylib", @"deb", @"framework"]) {
+        UTType *type = [UTType typeWithFilenameExtension:extension];
+        if (type) {
+            [types addObject:type];
+        }
+    }
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = YES;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    for (NSURL *url in urls) {
+        [self importLocalFile:url];
+    }
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+}
+- (void)importLocalFile:(NSURL *)url {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterTweakManager sharedManager] importLocalFileAtURL:url intoFolder:_folder completion:^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        [controller reload];
+        if (items.count == 0) {
+            [controller showError:error];
+            return;
+        }
+        if (error) {
+            // Imported, but signing failed: surface the warning.
+            [controller showError:error];
+        } else {
+            LCUpdaterNotifyHaptic(YES);
+        }
+    }];
+}
+- (void)importFromURLTapped {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"从链接导入")
+                                                                   message:LCLocalized(@"粘贴 .dylib 或 .deb 的下载链接。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"https://…/Tweak.dylib";
+        textField.keyboardType = UIKeyboardTypeURL;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"导入") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSURL *url = LCSafeURL(text, nil);
+        if (!url) {
+            [weakSelf showErrorMessage:LCLocalized(@"不是有效的 URL。")];
+            return;
+        }
+        [weakSelf importFromURL:url];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)importFromURL:(NSURL *)url {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在导入")
+                                                                  message:LCLocalized(@"正在下载…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterTweakManager sharedManager] importFromURL:url intoFolder:weakSelf->_folder completion:^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
+            [wait dismissViewControllerAnimated:YES completion:^{
+                LCUpdaterTweaksViewController *controller = weakSelf;
+                if (!controller) {
+                    return;
+                }
+                [controller reload];
+                if (items.count == 0) {
+                    [controller showError:error];
+                    return;
+                }
+                if (error) {
+                    [controller showError:error];
+                } else {
+                    LCUpdaterNotifyHaptic(YES);
+                }
+                if (items.count == 1 && kind.length) {
+                    [controller offerSaveSourceForItem:items.firstObject kind:kind urlString:url.absoluteString];
+                }
+            }];
+        }];
+    }];
+}
+- (void)offerSaveSourceForItem:(LCUpdaterTweakItem *)item kind:(NSString *)kind urlString:(NSString *)urlString {
+    if ([[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath]) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"保存更新源？")
+                                                                   message:LCLocalizedFormat(@"是否为 %@ 保存更新源？以后可以直接检查更新。", item.displayName)
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保存") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [weakSelf openSourceEditorForItem:item presetKind:kind presetURL:urlString presetRepo:nil];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)openSourceEditorForItem:(LCUpdaterTweakItem *)item presetKind:(NSString *)kind presetURL:(NSString *)url presetRepo:(NSString *)repo {
+    LCUpdaterTweakSourceViewController *page = [[LCUpdaterTweakSourceViewController alloc] initWithItem:item presetKind:kind presetURL:url presetRepo:repo];
+    __weak typeof(self) weakSelf = self;
+    page.onSaved = ^{
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        [controller reload];
+        [controller checkUpdateForItem:item];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)signAllTapped {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在签名")
+                                                                  message:LCLocalized(@"正在为当前文件夹的插件签名…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterTweakManager sharedManager] signAllInFolder:weakSelf->_folder completion:^(BOOL success, NSString *message) {
+            [wait dismissViewControllerAnimated:YES completion:^{
+                LCUpdaterTweaksViewController *controller = weakSelf;
+                if (!controller) {
+                    return;
+                }
+                UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"签名完成") : LCLocalized(@"签名失败")
+                                                                                message:message
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+                [controller presentViewController:result animated:YES completion:nil];
+            }];
+        }];
+    }];
+}
+@end
+
+@implementation LCUpdaterTweakSourceViewController {
+    LCUpdaterTweakItem *_item;
+    LCUpdaterTweakSource *_existing;
+    NSString *_presetURL;
+    NSString *_presetRepo;
+    NSInteger _kindIndex; // 0 github, 1 direct, 2 deb
+    UITextField *_repoField;
+    UITextField *_urlField;
+    UITextField *_assetField;
+    UILabel *_previewLabel;
+    BOOL _previewing;
+}
+- (instancetype)initWithItem:(LCUpdaterTweakItem *)item
+                  presetKind:(NSString *)kind
+                   presetURL:(NSString *)url
+                  presetRepo:(NSString *)repo {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _item = item;
+        _existing = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
+        _kindIndex = 0;
+        if ([kind isEqualToString:@"direct"]) {
+            _kindIndex = 1;
+        } else if ([kind isEqualToString:@"deb"]) {
+            _kindIndex = 2;
+        } else if (_existing) {
+            _kindIndex = [_existing.kind isEqualToString:@"direct"] ? 1 : ([_existing.kind isEqualToString:@"deb"] ? 2 : 0);
+        }
+        _presetURL = url;
+        _presetRepo = repo;
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = _item.displayName;
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"取消")
+                                                                             style:UIBarButtonItemStylePlain
+                                                                            target:self
+                                                                            action:@selector(cancel)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"保存")
+                                                                              style:UIBarButtonItemStyleDone
+                                                                             target:self
+                                                                             action:@selector(saveTapped)];
+}
+- (void)cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 3;
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) {
+        return 1;
+    }
+    if (section == 1) {
+        return _kindIndex == 0 ? 2 : 1;
+    }
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) {
+        return LCLocalized(@"来源类型");
+    }
+    if (section == 1) {
+        return _kindIndex == 0 ? LCLocalized(@"GitHub 仓库") : LCLocalized(@"下载链接");
+    }
+    return LCLocalized(@"预览");
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 1 && _kindIndex == 0) {
+        return LCLocalized(@"仓库名填 owner/repo 或完整链接。资源名可留空，会自动选 .dylib 附件。");
+    }
+    if (section == 1 && _kindIndex == 2) {
+        return LCLocalized(@"只支持 data.tar.gz 或 data.tar 的 .deb；tar.xz / tar.zst 不支持。");
+    }
+    if (section == 2) {
+        return LCLocalized(@"保存后会立即检查一次更新。");
+    }
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"kind"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LCLocalized(@"GitHub"), LCLocalized(@"直链"), @".deb"]];
+        control.selectedSegmentIndex = _kindIndex;
+        [control addTarget:self action:@selector(kindChanged:) forControlEvents:UIControlEventValueChanged];
+        control.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:control];
+        [NSLayoutConstraint activateConstraints:@[
+            [control.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [control.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+            [control.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+            [control.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
+        ]];
+        return cell;
+    }
+    if (indexPath.section == 1) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"field"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UITextField *field = [[UITextField alloc] init];
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell.contentView addSubview:field];
+        [NSLayoutConstraint activateConstraints:@[
+            [field.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+            [field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+            [field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
+        ]];
+        if (_kindIndex == 0) {
+            if (indexPath.row == 0) {
+                field.placeholder = @"owner/repo";
+                field.keyboardType = UIKeyboardTypeDefault;
+                field.text = _repoField ? _repoField.text : (_existing.repo.length ? _existing.repo : _presetRepo);
+                _repoField = field;
+            } else {
+                field.placeholder = LCLocalized(@"资源名（可选，默认 .dylib）");
+                field.text = _assetField ? _assetField.text : _existing.assetName;
+                _assetField = field;
+            }
+        } else {
+            field.placeholder = @"https://…";
+            field.keyboardType = UIKeyboardTypeURL;
+            field.text = _urlField ? _urlField.text : (_existing.urlString.length ? _existing.urlString : _presetURL);
+            _urlField = field;
+        }
+        return cell;
+    }
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"preview"];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UILabel *label = [[UILabel alloc] init];
+    label.font = LCScaledFont(14, UIFontWeightRegular);
+    label.textColor = [UIColor secondaryLabelColor];
+    label.numberOfLines = 0;
+    label.adjustsFontForContentSizeCategory = YES;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    if (_kindIndex == 0) {
+        label.text = _previewing ? LCLocalized(@"正在获取最新 Release…") : LCLocalized(@"点「保存」后会自动检查最新 Release。");
+    } else if (_kindIndex == 1) {
+        label.text = LCLocalized(@"保存后会下载链接并对比文件哈希来判断是否有更新。");
+    } else {
+        label.text = LCLocalized(@"保存后会下载 .deb 并对比其中 .dylib 的哈希来判断是否有更新。");
+    }
+    [cell.contentView addSubview:label];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+        [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+        [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+        [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
+    ]];
+    _previewLabel = label;
+    return cell;
+}
+- (void)kindChanged:(UISegmentedControl *)control {
+    _kindIndex = control.selectedSegmentIndex;
+    [self.tableView reloadData];
+}
+- (void)showErrorMessage:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"保存失败")
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)saveTapped {
+    LCUpdaterTweakSource *source = [[LCUpdaterTweakSource alloc] init];
+    source.installedVersion = _existing.installedVersion ?: @"";
+    source.installedSHA256 = _existing.installedSHA256 ?: @"";
+    if (_kindIndex == 0) {
+        NSString *owner = nil;
+        NSString *repo = nil;
+        NSString *input = [_repoField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![LCGitHubRepo parseInput:input owner:&owner repo:&repo]) {
+            [self showErrorMessage:LCLocalized(@"仓库名无效，请填 owner/repo 或 GitHub 仓库链接。")];
+            return;
+        }
+        source.kind = @"github";
+        source.repo = [NSString stringWithFormat:@"%@/%@", owner, repo];
+        NSString *asset = [_assetField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        source.assetName = asset.length ? asset : nil;
+    } else {
+        NSString *text = [_urlField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSURL *url = LCSafeURL(text, nil);
+        if (!url) {
+            [self showErrorMessage:LCLocalized(@"不是有效的 URL。")];
+            return;
+        }
+        NSString *suffix = _kindIndex == 1 ? @"dylib" : @"deb";
+        if (![[url.path.pathExtension lowercaseString] isEqualToString:suffix]) {
+            [self showErrorMessage:LCLocalizedFormat(@"链接必须以 .%@ 结尾。", suffix)];
+            return;
+        }
+        source.kind = _kindIndex == 1 ? @"direct" : @"deb";
+        source.urlString = url.absoluteString;
+    }
+    [[LCUpdaterTweakManager sharedManager] saveSource:source forRelativePath:_item.relativePath];
+    LCUpdaterNotifyHaptic(YES);
+    __weak typeof(self) weakSelf = self;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (weakSelf.onSaved) {
+            weakSelf.onSaved();
+        }
+    }];
+}
 @end

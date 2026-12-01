@@ -5,7 +5,7 @@
 #import "LCUpdaterLocalization.h"
 #import <CommonCrypto/CommonDigest.h>
 
-NSString * const LCUpdaterVersion = @"1.3.1";
+NSString * const LCUpdaterVersion = @"1.4.0";
 NSString * const LCUpdaterJSONSourceDefaultsKey = @"LCAltStoreSourceURLs";
 NSString * const LCUpdaterGitHubReposDefaultsKey = @"LCAppUpdaterGitHubRepos";
 NSString * const LCUpdaterGitHubTokenDefaultsKey = @"LCAppUpdaterGitHubToken";
@@ -99,11 +99,10 @@ NSURL *LCSafeURL(id value, NSURL *baseURL) {
     return nil;
 }
 
-NSString *LCSHA256Hex(NSString *string) {
-    if (!string) {
-        string = @"";
+NSString *LCSHA256HexOfData(NSData *data) {
+    if (!data) {
+        data = [NSData data];
     }
-    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
     NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
@@ -111,6 +110,13 @@ NSString *LCSHA256Hex(NSString *string) {
         [hex appendFormat:@"%02x", digest[i]];
     }
     return hex;
+}
+
+NSString *LCSHA256Hex(NSString *string) {
+    if (!string) {
+        string = @"";
+    }
+    return LCSHA256HexOfData([string dataUsingEncoding:NSUTF8StringEncoding]);
 }
 
 static void LCParseVersion(NSString *raw, NSMutableArray<NSNumber *> **outNums, NSString **outSuffix) {

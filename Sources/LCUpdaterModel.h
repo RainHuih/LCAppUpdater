@@ -24,6 +24,7 @@ NSNumber * _Nullable LCSafeNumber(id _Nullable value);
 NSDate * _Nullable LCSafeDate(id _Nullable value);
 NSURL * _Nullable LCSafeURL(id _Nullable value, NSURL * _Nullable baseURL);
 NSString *LCSHA256Hex(NSString *string);
+NSString *LCSHA256HexOfData(NSData *data);
 
 /// Semantic-ish comparison: strips a leading "v", compares numeric components
 /// (so 1.10.2 > 1.2.9), then an optional pre-release suffix (1.2.3-beta < 1.2.3),
