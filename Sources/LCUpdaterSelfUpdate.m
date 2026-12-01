@@ -52,6 +52,58 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
 }
 @end
 
+// Download delegate for the self-update install (1.5.7): the install
+// used to be a data task with a completion handler, which reports no
+// progress until the whole file arrives — the "Updating Tweak" alert
+// sat on one static line. A download task reports incremental progress;
+// this delegate forwards it (main queue) and hands the finished data
+// back. Redirects go through the same auth redirector as _session, so
+// the token rule (only to https://api.github.com) is identical.
+@interface LCUpdaterInstallDownloadDelegate : NSObject <NSURLSessionDownloadDelegate>
+@property (nonatomic, weak) LCUpdaterAuthRedirector *redirector;
+@property (nonatomic, copy) void (^progress)(int64_t received, int64_t expected);
+@property (nonatomic, copy) void (^completion)(NSData *data, NSHTTPURLResponse *response, NSError *error);
+@property (nonatomic, strong) NSData *downloadedData;
+@end
+@implementation LCUpdaterInstallDownloadDelegate
+- (void)URLSession:(__unused NSURLSession *)session
+      downloadTask:(__unused NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(__unused int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    if (self.progress) {
+        void (^block)(int64_t, int64_t) = self.progress;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            block(totalBytesWritten, totalBytesExpectedToWrite);
+        });
+    }
+}
+- (void)URLSession:(__unused NSURLSession *)session
+      downloadTask:(__unused NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    self.downloadedData = [NSData dataWithContentsOfURL:location];
+}
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    if (self.redirector) {
+        [self.redirector URLSession:session task:task willPerformHTTPRedirection:response newRequest:request completionHandler:completionHandler];
+    } else {
+        completionHandler(request);
+    }
+}
+- (void)URLSession:(__unused NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    NSHTTPURLResponse *http = [task.response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)task.response : nil;
+    if (self.completion) {
+        self.completion(self.downloadedData, http, error);
+    }
+}
+@end
+
 static NSError *LCUpdateError(NSString *message) {
     return [NSError errorWithDomain:@"LCAppUpdater.SelfUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"更新失败")}];
 }
@@ -126,6 +178,9 @@ static NSString *LCStripTag(NSString *tag) {
     NSMutableArray *_pending;
     NSDate *_lastAttempt;
     BOOL _checking;
+    // 1.5.7: the download session for an in-flight self-update install,
+    // kept until the download finishes (the delegate reports progress).
+    NSURLSession *_installSession;
 }
 
 + (instancetype)sharedUpdater {
@@ -508,11 +563,31 @@ static NSString *LCStripTag(NSString *tag) {
     NSURL *assetURL = info.apiAssetURL ?: info.browserDownloadURL;
     NSString *accept = info.apiAssetURL ? @"application/octet-stream" : @"*/*";
     NSURLRequest *request = [self requestForURL:assetURL accept:accept];
-    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+    // 1.5.7: download task (not a data task) so the UI gets real progress.
+    // Same ephemeral config as _session, same redirector, so the token
+    // rule is identical. The session is kept in _installSession until the
+    // download finishes, then invalidated (which breaks the
+    // session -> delegate -> completion-block -> session retain cycle).
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 30;
+    config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
+    LCUpdaterInstallDownloadDelegate *delegate = [[LCUpdaterInstallDownloadDelegate alloc] init];
+    delegate.redirector = _redirector;
+    delegate.progress = progress;
+    NSURLSession *downloadSession = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+    _installSession = downloadSession;
+    __weak typeof(self) weakSelf = self;
+    delegate.completion = ^(NSData *data, NSHTTPURLResponse *http, NSError *error) {
+        [downloadSession finishTasksAndInvalidate];
+        LCUpdaterSelfUpdate *strongSelf = weakSelf;
+        if (!strongSelf) {
+            done(NO, LCLocalized(@"更新失败"), NO);
+            return;
+        }
+        strongSelf->_installSession = nil;
         if (error || http.statusCode >= 400 || data.length == 0) {
             BOOL token = [[LCUpdaterService sharedService] gitHubToken].length > 0;
-            NSString *message = error.localizedDescription ?: [self messageForStatus:http.statusCode tokenPresent:token];
+            NSString *message = error.localizedDescription ?: [strongSelf messageForStatus:http.statusCode tokenPresent:token];
             done(NO, message, NO);
             return;
         }
@@ -530,9 +605,10 @@ static NSString *LCStripTag(NSString *tag) {
                 progress(size, size);
             });
         }
-        NSString *successMessage = LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", self.latestInfo.version ?: LCLocalized(@"新版本"));
-        [self replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:done];
-    }];
+        NSString *successMessage = LCLocalizedFormat(@"已更新到 %@ 并完成签名。请重启 LiveContainer 后生效。", strongSelf.latestInfo.version ?: LCLocalized(@"新版本"));
+        [strongSelf replaceAndSign:data destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:done];
+    };
+    NSURLSessionDownloadTask *task = [downloadSession downloadTaskWithRequest:request];
     [task resume];
 }
 
