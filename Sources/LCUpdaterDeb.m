@@ -5,6 +5,7 @@
 #import <zlib.h>
 #import <string.h>
 #import <stdlib.h>
+#import <sys/stat.h>
 
 NSString * const LCUpdaterDebErrorDomain = @"LCAppUpdater.Deb";
 
@@ -61,7 +62,7 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
         if (![rawName isEqualToString:@"//"] && [rawName hasSuffix:@"/"]) {
             rawName = [rawName substringToIndex:rawName.length - 1];
         }
-        long long size = strtoll([[LCDebTrimField(header + 48, 10)] UTF8String], NULL, 10);
+        long long size = strtoll([LCDebTrimField(header + 48, 10) UTF8String], NULL, 10);
         if (size < 0 || offset + 60 + (NSUInteger)size > length) {
             if (error) {
                 *error = LCDebError(LCUpdaterDebErrorCorruptArchive,

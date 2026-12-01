@@ -247,6 +247,20 @@ static const CGFloat kTextButtonGap = 10.0;
 static NSString * const LCUpdaterSnapshotDidRefreshNotification = @"LCUpdaterSnapshotDidRefresh";
 static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourcesDidChange";
 
+// Tweaks tab view controllers (defined below the tab-wiring function;
+// declared up here so presentManager can reference them).
+@interface LCUpdaterTweakSourceViewController : UITableViewController
+- (instancetype)initWithItem:(LCUpdaterTweakItem *)item
+                  presetKind:(nullable NSString *)kind
+                   presetURL:(nullable NSString *)url
+                  presetRepo:(nullable NSString *)repo;
+@property (nonatomic, copy, nullable) void (^onSaved)(void);
+@end
+
+@interface LCUpdaterTweaksViewController : UITableViewController <UIDocumentPickerDelegate>
+- (instancetype)initWithFolder:(nullable NSString *)relativeFolderPath;
+@end
+
 @class LCUpdaterAddSourceViewController;
 @class LCUpdaterSourceDetailViewController;
 
@@ -4300,18 +4314,6 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 @end
 
-@interface LCUpdaterTweakSourceViewController : UITableViewController
-- (instancetype)initWithItem:(LCUpdaterTweakItem *)item
-                  presetKind:(nullable NSString *)kind
-                   presetURL:(nullable NSString *)url
-                  presetRepo:(nullable NSString *)repo;
-@property (nonatomic, copy, nullable) void (^onSaved)(void);
-@end
-
-@interface LCUpdaterTweaksViewController : UITableViewController <UIDocumentPickerDelegate>
-- (instancetype)initWithFolder:(nullable NSString *)relativeFolderPath;
-@end
-
 @implementation LCUpdaterTweaksViewController {
     NSString *_folder; // nil = Tweaks root
     NSArray<LCUpdaterTweakItem *> *_tweaks;
@@ -4802,9 +4804,13 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在导入")
                                                                   message:LCLocalized(@"正在下载…")
                                                            preferredStyle:UIAlertControllerStyleAlert];
+    // Capture the folder now: _folder must not be read through weakSelf
+    // inside the completion block (the compiler forbids dereferencing a
+    // __weak pointer's ivar).
+    NSString *folder = _folder;
     __weak typeof(self) weakSelf = self;
     [self presentViewController:wait animated:YES completion:^{
-        [[LCUpdaterTweakManager sharedManager] importFromURL:url intoFolder:weakSelf->_folder completion:^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
+        [[LCUpdaterTweakManager sharedManager] importFromURL:url intoFolder:folder completion:^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
             [wait dismissViewControllerAnimated:YES completion:^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) {
@@ -4859,9 +4865,12 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在签名")
                                                                   message:LCLocalized(@"正在为当前文件夹的插件签名…")
                                                            preferredStyle:UIAlertControllerStyleAlert];
+    // Same as importFromURL: capture the folder before the block; do not
+    // read _folder through weakSelf inside it.
+    NSString *folder = _folder;
     __weak typeof(self) weakSelf = self;
     [self presentViewController:wait animated:YES completion:^{
-        [[LCUpdaterTweakManager sharedManager] signAllInFolder:weakSelf->_folder completion:^(BOOL success, NSString *message) {
+        [[LCUpdaterTweakManager sharedManager] signAllInFolder:folder completion:^(BOOL success, NSString *message) {
             [wait dismissViewControllerAnimated:YES completion:^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) {
