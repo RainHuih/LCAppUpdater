@@ -3918,21 +3918,24 @@ static NSString *LCUpdaterMaskedToken(NSString *token) {
 }
 
 /// (Re)attaches the token label + field to a dequeued token cell.
-// 1.5.8: the label sits on layoutMarginsGuide.leading — that IS the
-// text position (52pt on device, same as Test Token / About Tokens),
-// which is why the 1.5.7 icon anchored there landed where the text
-// belongs. The icon itself is cell.imageView (set in cellForRow), so
-// UIKit places it exactly like every other row's icon.
+// 1.5.9: explicit constants, no layoutMarginsGuide. That guide is
+// UNSTABLE for this cell — measured from device screenshots, its
+// leading was 52pt in 1.5.7 (the text position, which is why the 1.5.7
+// icon landed there) and ~17pt in 1.5.8 (which is why the 1.5.8 label
+// slid left under the icon). The constants below are measured from the
+// system rows on device: text starts 52pt from the card edge
+// ("Test Token" / "About Tokens"), the field's right edge sits 8pt
+// from the card edge (the eye). The icon stays cell.imageView.
 - (void)layoutTokenRowInCell:(UITableViewCell *)cell {
     [_tokenLabel removeFromSuperview];
     [_field removeFromSuperview];
     [cell.contentView addSubview:_tokenLabel];
     [cell.contentView addSubview:_field];
     [NSLayoutConstraint activateConstraints:@[
-        [_tokenLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
+        [_tokenLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:52],
         [_tokenLabel.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
         [_field.leadingAnchor constraintEqualToAnchor:_tokenLabel.trailingAnchor constant:kIconTextGap],
-        [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
+        [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-8],
         [_field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
         [_field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10],
         [_field.heightAnchor constraintGreaterThanOrEqualToConstant:28]

@@ -4,7 +4,12 @@
 
 这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
-版本：1.5.8　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.5.9　许可：MIT　最低系统：iOS 15+　架构：arm64
+
+## 1.5.9 更新说明（修 1.5.8 Token 行图标和文字重叠）
+
+- **重叠**：1.5.8 把图标改成系统 `cell.imageView` 后图标位置对了，但「Token」文字滑到图标底下去了，锁压在 T 上面。根因：文字钉在 `layoutMarginsGuide.leading` 上，而这个锚点对这行来说是不稳定的——真机实测，1.5.7 里它是 52pt（文字位置），1.5.8 里变成了约 17pt（图标位置），跟着系统 imageView 的状态变。改法：文字和输入框改用写死的常量，直接钉在内容视图边上——文字起点 52pt（实测「Test Token」「About Tokens」的起点），输入框右缘离卡片右缘 8pt（眼睛位置实测无误）。图标保持系统 `cell.imageView` 不动。
+- 其他不变：锁图标、掩码短显示、自身更新进度、弹窗小字说明都和 1.5.8 一样。
 
 ## 1.5.8 更新说明（修 1.5.7 Token 行的错位与重复图标）
 
