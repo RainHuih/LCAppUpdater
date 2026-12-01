@@ -3511,6 +3511,9 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
             LCUpdaterGitHubReposDefaultsKey: [NSArray class],
             LCUpdaterTweakSourcesDefaultsKey: [NSDictionary class],
             LCUpdaterAppBindingsDefaultsKey: [NSDictionary class],
+            // 1.5.9: the GitHub account name is a public username, not a
+            // credential, so it may be backed up. The token stays out.
+            LCUpdaterGitHubAccountDefaultsKey: [NSString class],
             LCUpdaterLanguageDefaultsKey: [NSString class],
             kPillSideKey: [NSNumber class],
             kPillYKey: [NSNumber class],
@@ -3520,16 +3523,13 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
 }
 
 @implementation LCUpdaterTokenViewController {
-    UITextField *_field;
-    UIButton *_tokenEyeButton;
-    UILabel *_tokenLabel;
     NSString *_statusMessage;
     BOOL _checkingUpdate;
-    // Last token-test result (in-memory only; the token itself stays in
+    // Last GitHub verify result (in-memory only; the token itself stays in
     // UserDefaults exactly as before — never moved to the Keychain silently).
-    NSString *_tokenTestMessage;
+    NSString *_githubVerifyMessage;
     NSString *_rateLimitText;
-    BOOL _testingToken;
+    BOOL _verifyingGitHub;
     // Config backup/restore (1.5.1): which document picker is showing —
     // 1 = exporting a backup, 2 = importing one. Distinguishes the two
     // flows in the shared UIDocumentPickerDelegate callbacks below.
@@ -3539,9 +3539,8 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     [super viewDidLoad];
     self.title = LCLocalized(@"设置");
     self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"关闭"), self, @selector(close));
-    // 1.3.0: no Save button. Token and repo save instantly when editing ends,
-    // so closing with X can never silently lose an edit.
-    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"t"];
+    // 1.3.0: no Save button. Settings save instantly, so closing with X
+    // can never silently lose an edit.
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
@@ -3684,7 +3683,7 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     if (section == 3) {
         return 2; // Back up config, Restore config
     }
-    return 4; // Token field, Test token, Clear token, Token info
+    return 6; // 1.5.9: 账号状态，Token 状态，编辑账号与 Token，验证连接，清除凭据，Token 说明
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) {
@@ -3793,92 +3792,91 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         return cell;
     }
     if (indexPath.section == 2) {
-        if (indexPath.row == 1) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"toktest"];
+        // 1.5.9: GitHub Access redesigned after dompling/LC-SS-widget-export
+        // (LCFloatingMenu GitHub page; AGPL — approach only, no code copied).
+        // The inline Token input row is gone: three versions of alignment
+        // fixes (1.5.7 icon, 1.5.8 imageView, 1.5.9 constants) could not
+        // make a secure field + eye + label sit right in a table cell, so
+        // the Token is never shown in the table any more. Status is
+        // read-only text; editing happens in one alert (see
+        // editGitHubCredentials). No new storage: the token stays in
+        // UserDefaults (LCAppUpdaterGitHubToken), the account is a new
+        // UserDefaults key (LCAppUpdaterGitHubAccount) — dompling uses the
+        // LC host Keychain, which this plugin does not migrate to.
+        if (indexPath.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghaccount"];
             if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"toktest"];
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ghaccount"];
             }
             [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"key" tint:[UIColor systemBlueColor]];
-            cell.textLabel.text = _testingToken ? LCLocalized(@"正在测试…") : LCLocalized(@"测试 Token");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            // 1.5.6: no explanatory subtitle — the title is the action, and
-            // the test result (when there is one) is the subtitle. The full
-            // Token explanation lives on the "About Tokens" row.
-            cell.detailTextLabel.text = _tokenTestMessage.length ? _tokenTestMessage : nil;
-            cell.selectionStyle = _testingToken ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+            [self setSettingsRowIcon:cell symbol:@"person" tint:[UIColor systemBlueColor]];
+            cell.textLabel.text = LCLocalized(@"账号");
+            NSString *account = [[LCUpdaterService sharedService] gitHubAccount];
+            cell.detailTextLabel.text = account.length ? account : LCLocalized(@"未配置");
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghtoken"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"ghtoken"];
+            }
+            [self styleSettingsCell:cell];
+            [self setSettingsRowIcon:cell symbol:@"lock" tint:[UIColor systemBlueColor]];
+            cell.textLabel.text = LCLocalized(@"Token");
+            BOOL hasToken = [[LCUpdaterService sharedService] gitHubToken].length > 0;
+            cell.detailTextLabel.text = hasToken ? LCLocalized(@"已保存") : LCLocalized(@"未配置");
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
         if (indexPath.row == 2) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"clear"];
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghedit"];
             if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"clear"];
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ghedit"];
+            }
+            [self styleSettingsCell:cell];
+            [self setSettingsRowIcon:cell symbol:@"pencil" tint:[UIColor systemBlueColor]];
+            cell.textLabel.text = LCLocalized(@"编辑账号与 Token");
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            return cell;
+        }
+        if (indexPath.row == 3) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghverify"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"ghverify"];
+            }
+            [self styleSettingsCell:cell];
+            [self setSettingsRowIcon:cell symbol:@"checkmark.shield" tint:[UIColor systemBlueColor]];
+            cell.textLabel.text = _verifyingGitHub ? LCLocalized(@"正在验证连接…") : LCLocalized(@"验证连接");
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            // 1.5.6: no explanatory subtitle — the title is the action, and
+            // the verify result (when there is one) is the subtitle. The
+            // full Token explanation lives on the "About Tokens" row.
+            cell.detailTextLabel.text = _githubVerifyMessage.length ? _githubVerifyMessage : nil;
+            cell.selectionStyle = _verifyingGitHub ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+            return cell;
+        }
+        if (indexPath.row == 4) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ghclear"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"ghclear"];
             }
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"trash" tint:[UIColor systemRedColor]];
-            cell.textLabel.text = LCLocalized(@"清除 Token");
+            cell.textLabel.text = LCLocalized(@"清除凭据");
             cell.textLabel.textColor = [UIColor systemRedColor];
             cell.textLabel.textAlignment = NSTextAlignmentNatural;
             return cell;
         }
-        if (indexPath.row == 3) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tokinfo"];
-            if (!cell) {
-                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"tokinfo"];
-            }
-            [self styleSettingsCell:cell];
-            [self setSettingsRowIcon:cell symbol:@"info.circle" tint:[UIColor systemBlueColor]];
-            cell.textLabel.text = LCLocalized(@"Token 说明");
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tokinfo"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"tokinfo"];
         }
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"t" forIndexPath:indexPath];
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        // 1.5.8: the icon is cell.imageView (not a custom view) — UIKit
-        // places it exactly like Test Token / Clear / About Tokens, so it
-        // can never drift again. Symbol is "lock", not "key": the Test
-        // Token row already uses "key", and the two rows looked identical.
-        UIImageSymbolConfiguration *tokenIconConfig = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
-        cell.imageView.image = [UIImage systemImageNamed:@"lock" withConfiguration:tokenIconConfig];
-        cell.imageView.tintColor = [UIColor systemBlueColor];
-        if (!_field) {
-            // 1.5.0: token as a proper card row — "Token" label on the left,
-            // secure field beside it, eye on the right. The old full-width
-            // field left a large empty area when the token was short.
-            _tokenLabel = [[UILabel alloc] init];
-            _tokenLabel.translatesAutoresizingMaskIntoConstraints = NO;
-            _tokenLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-            _tokenLabel.adjustsFontForContentSizeCategory = YES;
-            _tokenLabel.text = LCLocalized(@"Token");
-            _tokenLabel.textColor = [UIColor labelColor];
-            _field = [[UITextField alloc] initWithFrame:CGRectZero];
-            _field.translatesAutoresizingMaskIntoConstraints = NO;
-            _field.placeholder = LCLocalized(@"ghp_… 或 github_pat_…");
-            _field.font = LCScaledFont(16, UIFontWeightRegular);
-            _field.adjustsFontForContentSizeCategory = YES;
-            _field.secureTextEntry = YES;
-            _field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-            _field.autocorrectionType = UITextAutocorrectionTypeNo;
-            _field.clearButtonMode = UITextFieldViewModeWhileEditing;
-            // 1.5.7: show the short masked form when idle, not the full
-            // token (see LCUpdaterMaskedToken). Editing restores the real
-            // token — tokenFieldDidBeginEditing below.
-            _field.text = LCUpdaterMaskedToken([[LCUpdaterService sharedService] gitHubToken]);
-            [_field addTarget:self action:@selector(tokenFieldDidBeginEditing) forControlEvents:UIControlEventEditingDidBegin];
-            [_field addTarget:self action:@selector(saveTokenNow) forControlEvents:UIControlEventEditingDidEnd];
-            _tokenEyeButton = [UIButton buttonWithType:UIButtonTypeSystem];
-            [_tokenEyeButton setImage:[UIImage systemImageNamed:@"eye.slash"] forState:UIControlStateNormal];
-            _tokenEyeButton.tintColor = [UIColor secondaryLabelColor];
-            _tokenEyeButton.accessibilityLabel = LCLocalized(@"显示或隐藏 Token");
-            [_tokenEyeButton addTarget:self action:@selector(toggleTokenVisibility) forControlEvents:UIControlEventTouchUpInside];
-            _tokenEyeButton.frame = CGRectMake(0, 0, 44, 44);
-            _field.rightView = _tokenEyeButton;
-            _field.rightViewMode = UITextFieldViewModeAlways;
-        }
-        if (_field.superview != cell.contentView) {
-            [self layoutTokenRowInCell:cell];
-        }
+        [self styleSettingsCell:cell];
+        [self setSettingsRowIcon:cell symbol:@"info.circle" tint:[UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(@"Token 说明");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
     if (indexPath.section == 3) {
@@ -3903,41 +3901,6 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     return cell; // unreachable; numberOfSections is 3
 }
 
-/// 1.5.7: after saving, the token field shows a short masked form
-/// ("ghp_…X7k2") instead of the full token — a 40-90 char token renders
-/// as a long row of dots and looks broken. The real token is only ever
-/// in the field while the user is editing it (see
-/// tokenFieldDidBeginEditing / saveTokenNow).
-static NSString *LCUpdaterMaskedToken(NSString *token) {
-    NSString *t = token ?: @"";
-    if (t.length == 0) { return nil; }
-    if (t.length > 8) {
-        return [NSString stringWithFormat:@"%@…%@", [t substringToIndex:4], [t substringFromIndex:t.length - 4]];
-    }
-    return @"••••••••";
-}
-
-/// (Re)attaches the token label + field to a dequeued token cell.
-// 1.5.8: the label sits on layoutMarginsGuide.leading — that IS the
-// text position (52pt on device, same as Test Token / About Tokens),
-// which is why the 1.5.7 icon anchored there landed where the text
-// belongs. The icon itself is cell.imageView (set in cellForRow), so
-// UIKit places it exactly like every other row's icon.
-- (void)layoutTokenRowInCell:(UITableViewCell *)cell {
-    [_tokenLabel removeFromSuperview];
-    [_field removeFromSuperview];
-    [cell.contentView addSubview:_tokenLabel];
-    [cell.contentView addSubview:_field];
-    [NSLayoutConstraint activateConstraints:@[
-        [_tokenLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
-        [_tokenLabel.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [_field.leadingAnchor constraintEqualToAnchor:_tokenLabel.trailingAnchor constant:kIconTextGap],
-        [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
-        [_field.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10],
-        [_field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10],
-        [_field.heightAnchor constraintGreaterThanOrEqualToConstant:28]
-    ]];
-}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0) {
@@ -3953,22 +3916,25 @@ static NSString *LCUpdaterMaskedToken(NSString *token) {
         LCUpdaterPresentFullNotes(self, LCLocalizedFormat(@"更新说明 · %@", info.version ?: @""), info.notes, YES);
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 1 && !_testingToken) {
-        [self testToken];
+    if (indexPath.section == 2 && indexPath.row == 2) {
+        [self editGitHubCredentials];
         return;
     }
-    if (indexPath.section == 2 && indexPath.row == 2) {
-        [[LCUpdaterService sharedService] setGitHubToken:nil];
-        _field.text = nil;
-        _tokenTestMessage = nil;
-        _rateLimitText = nil;
-        [self.tableView reloadData];
+    if (indexPath.section == 2 && indexPath.row == 3 && !_verifyingGitHub) {
+        [self verifyGitHubConnection];
+        return;
     }
-    if (indexPath.section == 2 && indexPath.row == 3) {
+    if (indexPath.section == 2 && indexPath.row == 4) {
+        [self clearGitHubCredentials];
+        return;
+    }
+    if (indexPath.section == 2 && indexPath.row == 5) {
         // 1.5.1: the full Token explanation moved off the footer onto
         // this detail page; the footer stays one short line.
+        // 1.5.9: + the account sentence — the account is optional and only
+        // used to check that the token belongs to the expected user.
         LCUpdaterPresentFullNotes(self, LCLocalized(@"Token 说明"),
-            LCLocalized(@"未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。"), NO);
+            LCLocalized(@"账号可选，用于核对 Token 对应的用户；留空也可以正常使用。未配置 Token 时，GitHub API 限制为每小时 60 次请求。若更新仓库是私有的，检查插件更新也会返回 404，必须填写具备 Contents: Read 权限的 Token。建议使用权限尽量小的 fine-grained token。Token 保存在 LiveContainer 的 UserDefaults（LCAppUpdaterGitHubToken）中，不是钥匙串。"), NO);
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
@@ -4197,56 +4163,115 @@ static NSString *LCUpdaterMaskedToken(NSString *token) {
     _configBackupMode = 0;
 }
 
-// Instant save: called when the token field ends editing. No Save button,
-// no dirty state, no lost edits when closing with X.
-- (void)tokenFieldDidBeginEditing {
-    // 1.5.7: the field shows the masked form when idle; put the real
-    // token back while the user edits, so saving reads the real value
-    // (saveTokenNow runs on editing end, after this).
-    NSString *token = [[LCUpdaterService sharedService] gitHubToken];
-    if (token.length) {
-        _field.text = token;
+/// GitHub Access (1.5.9): edit / verify / clear, after dompling's
+/// LCFloatingMenu GitHub page (AGPL — flow only, this code is our own).
+/// The token is never shown in the table any more; it lives only in the
+/// edit alert's secure field while the user types it.
+- (void)showGitHubMessage:(NSString *)message {
+    if (self.presentedViewController) { return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"GitHub 授权")
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)editGitHubCredentials {
+    if (self.presentedViewController) { return; }
+    NSString *account = [[LCUpdaterService sharedService] gitHubAccount];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"GitHub 访问配置")
+                                                                   message:LCLocalized(@"账号可以留空。Token 留空会保留已保存的 Token。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = LCLocalized(@"GitHub 账号（可选）");
+        field.text = account ?: @"";
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = LCLocalized(@"Token（留空保留原值）");
+        field.secureTextEntry = YES;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.spellCheckingType = UITextSpellCheckingTypeNo;
+        field.textContentType = UITextContentTypePassword;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保存") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        LCUpdaterTokenViewController *controller = weakSelf;
+        UIAlertController *editor = weakAlert;
+        if (!controller || !editor) { return; }
+        [[LCUpdaterService sharedService] setGitHubAccount:editor.textFields[0].text];
+        // An empty token keeps the saved one; only a non-empty value
+        // overwrites it. The field is cleared so the token never lingers
+        // in the alert.
+        NSString *token = editor.textFields[1].text;
+        if (token.length) {
+            [[LCUpdaterService sharedService] setGitHubToken:token];
+        }
+        editor.textFields[1].text = @"";
+        // A changed token invalidates the last verify result and the
+        // rate-limit line.
+        controller->_githubVerifyMessage = nil;
+        controller->_rateLimitText = nil;
+        [controller.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)clearGitHubCredentials {
+    if (self.presentedViewController) { return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"清除 GitHub 凭据？")
+                                                                   message:LCLocalized(@"将删除已保存的账号与 Token，之后检查更新会使用匿名访问。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"清除") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller) { return; }
+        [[LCUpdaterService sharedService] setGitHubAccount:nil];
+        [[LCUpdaterService sharedService] setGitHubToken:nil];
+        controller->_githubVerifyMessage = nil;
+        controller->_rateLimitText = nil;
+        [controller.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)verifyGitHubConnection {
+    if (_verifyingGitHub || self.presentedViewController) { return; }
+    if (![[LCUpdaterService sharedService] gitHubToken].length) {
+        NSString *message = LCLocalized(@"请先配置 Token，再验证连接。");
+        _githubVerifyMessage = message;
+        [self.tableView reloadData];
+        [self showGitHubMessage:message];
+        return;
     }
-}
-- (void)saveTokenNow {
-    [[LCUpdaterService sharedService] setGitHubToken:_field.text];
-    _tokenTestMessage = nil;
-    _rateLimitText = nil;
-    // 1.5.7: after saving, show the short masked form, not the full token.
-    _field.text = LCUpdaterMaskedToken(_field.text);
-}
-- (void)toggleTokenVisibility {
-    if (!_field) { return; }
-    BOOL wasFirstResponder = [_field isFirstResponder];
-    _field.secureTextEntry = !_field.secureTextEntry;
-    // Re-setting the text works around the iOS secure-entry display bug.
-    NSString *text = _field.text;
-    _field.text = nil;
-    _field.text = text;
-    [_tokenEyeButton setImage:[UIImage systemImageNamed:_field.secureTextEntry ? @"eye.slash" : @"eye"]
-                     forState:UIControlStateNormal];
-    if (wasFirstResponder) { [_field becomeFirstResponder]; }
-}
-- (void)testToken {
-    _testingToken = YES;
-    _tokenTestMessage = nil;
+    _verifyingGitHub = YES;
+    _githubVerifyMessage = nil;
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] checkGitHubTokenWithCompletion:^(BOOL valid, NSString *login, NSInteger remaining, NSInteger limit, NSDate *resetDate, NSError *error) {
         LCUpdaterTokenViewController *controller = weakSelf;
         if (!controller) { return; }
-        controller->_testingToken = NO;
+        controller->_verifyingGitHub = NO;
+        NSString *message = nil;
         if (error || !valid) {
             LCUpdaterNotifyHaptic(NO);
-            controller->_tokenTestMessage = error.localizedDescription ?: LCLocalized(@"Token 无效");
+            message = error.localizedDescription ?: LCLocalized(@"Token 无效");
+        } else if (![login isKindOfClass:NSString.class] || !login.length || login.length > 100) {
+            LCUpdaterNotifyHaptic(NO);
+            message = LCLocalized(@"GitHub 返回的账号信息不完整，请稍后重试。");
         } else {
-            LCUpdaterNotifyHaptic(YES);
-            if (login.length) {
-                controller->_tokenTestMessage = LCLocalizedFormat(@"有效 · %@", login);
+            NSString *account = [[LCUpdaterService sharedService] gitHubAccount];
+            if (account.length && [account caseInsensitiveCompare:login] != NSOrderedSame) {
+                LCUpdaterNotifyHaptic(NO);
+                message = LCLocalized(@"Token 对应的账号与已配置账号不一致，请检查账号或 Token。");
             } else {
-                controller->_tokenTestMessage = LCLocalized(@"有效（未配置 Token，使用匿名额度）");
+                LCUpdaterNotifyHaptic(YES);
+                message = LCLocalizedFormat(@"连接成功，当前账号：%@", login);
             }
         }
+        controller->_githubVerifyMessage = message;
         if (remaining >= 0 && limit > 0) {
             NSString *reset = resetDate ? LCFormatDateTime(resetDate) : LCLocalized(@"未知");
             controller->_rateLimitText = LCLocalizedFormat(@"GitHub API 剩余额度：%ld / %ld，重置于 %@",
@@ -4255,6 +4280,7 @@ static NSString *LCUpdaterMaskedToken(NSString *token) {
             controller->_rateLimitText = nil;
         }
         [controller.tableView reloadData];
+        [controller showGitHubMessage:message];
     }];
 }
 @end

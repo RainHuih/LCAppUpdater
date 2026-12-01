@@ -4,7 +4,17 @@
 
 这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
-版本：1.5.8　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.5.9　许可：MIT　最低系统：iOS 15+　架构：arm64
+
+## 1.5.9 更新说明（GitHub 授权区按 dompling 的设计重做）
+
+- **不再有内嵌的 Token 输入框**：1.5.7/1.5.8 两轮修对齐（图标错位、图标和文字重叠）都没修利索，根子是安全输入框 + 眼睛 + 标签塞在表格行里本身就难摆。改成 dompling/LC-SS-widget-export（LCFloatingMenu 的 GitHub 访问页，AGPL，只借鉴做法，没抄代码）的做法：表格里只显示状态，编辑走弹窗。
+- **状态只读显示**：「账号：RainHuih / 未配置」「Token：已保存 / 未配置」，一眼看清，不用再盯着一长串圆点猜。
+- **编辑账号与 Token**：点开弹窗，两个框——账号（可选）、Token（留空保留原值）。账号是新存的，只用来核对 Token 对应的是不是这个用户；保存后 Token 不会留在弹窗里。
+- **验证连接**：替代原来的「测试 Token」。有 Token 才去调 `api.github.com/user`；成功显示「连接成功，当前账号：RainHuih」，同时在行下面留一行结果；如果填了账号但 Token 对不上，就提示「Token 对应的账号与已配置账号不一致，请检查账号或 Token。」；没 Token 先提示去配置。
+- **清除凭据**：替代原来的「清除 Token」，现在先弹确认框再清，账号和 Token 一起清掉，之后走匿名访问。
+- **没变的地方**：Token 还是存在 LiveContainer 的 UserDefaults 里（和以前一样，没悄悄挪去钥匙串——dompling 是放钥匙串的，我们这版没动存储）；配置备份照旧不导出 Token，账号可以备份（就是个公开用户名）；「Token 说明」里补了一句账号是可选的。
+- 另外顺手修了一个旧文案：Token 失效的报错之前写的是「请在源管理中重新填写」，现在改成「请在设置中重新填写」。
 
 ## 1.5.8 更新说明（修 1.5.7 Token 行的错位与重复图标）
 
