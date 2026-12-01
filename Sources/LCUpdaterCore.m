@@ -153,6 +153,13 @@ NSString *LCUpdaterHomePath(void) {
         return;
     }
     _started = YES;
+    // 1.3.0: the pill can no longer be hidden, so a stale OFF can never lock
+    // the user out again. Delete the old key on every start (cheap, idempotent).
+    LCUpdaterClearLegacyFloatingButtonPreference();
+    // The 1.2.4 virtual .app entry is dead without its launch hooks (removed
+    // in 1.2.5); keep deleting the leftover so tapping it cannot strand the
+    // user on a guest launch that goes nowhere. The always-on pill is the
+    // entry now, with long-press on the tab bar as backup.
     LCUpdaterRemoveLegacyEntryApp();
     LCUpdaterAttachFallbackGestures();
     [[LCUpdaterUI sharedUI] installOverlay];
@@ -217,7 +224,8 @@ static void LCAppUpdaterEntry(void) {
         return;
     }
     // Remove the old virtual .app before LiveContainer scans Documents/Applications.
-    // The floating Apps-page button is now the only in-app entry.
+    // The always-on floating Apps-page button is the entry now (1.3.0).
+    LCUpdaterClearLegacyFloatingButtonPreference();
     LCUpdaterClearStaleEntrySelection();
     LCUpdaterRemoveLegacyEntryApp();
     dispatch_async(dispatch_get_main_queue(), ^{
