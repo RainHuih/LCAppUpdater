@@ -6421,9 +6421,13 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                                                                 preferredStyle:UIAlertControllerStyleActionSheet];
         for (NSString *name in names) {
             [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+                LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
+                if (!strongSelf) {
+                    return;
+                }
                 source.assetName = name;
-                weakSelf->_assetField.text = name;
-                [weakSelf finishSavingSource:source];
+                strongSelf->_assetField.text = name;
+                [strongSelf finishSavingSource:source];
             }]];
         }
         [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
