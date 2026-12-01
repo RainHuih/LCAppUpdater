@@ -769,29 +769,49 @@ static void LCUpdaterConfirmInstall(UIViewController *host,
                                     NSString *confirmTitle,
                                     void (^onConfirm)(void)) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    NSString *from = fromVersion.length ? fromVersion : @"?";
+    NSString *from = fromVersion.length ? fromVersion : @"";
     NSString *to = toVersion.length ? toVersion : @"?";
-    [lines addObject:[NSString stringWithFormat:@"%@  →  %@", from, to]];
+    if (from.length) {
+        [lines addObject:[NSString stringWithFormat:@"%@  →  %@", from, to]];
+    } else {
+        // 1.5.6: fresh install — no current version to show, so the bare
+        // "?" looked broken. Just name the version being installed.
+        [lines addObject:LCLocalizedFormat(@"版本 %@", to)];
+    }
     if (version) {
         NSString *size = LCFormatSize(version.size);
         if (size.length) { [lines addObject:LCLocalizedFormat(@"大小：%@", size)]; }
         NSString *date = LCFormatDate(version.releaseDate);
         if (date.length) { [lines addObject:LCLocalizedFormat(@"发布于 %@", date)]; }
-        NSString *notes = LCUpdaterFirstLineOfNotes(version.localizedDescription);
+        // 1.5.6: the alert message is plain text — render the Markdown
+        // first and take the plain words, so a heading like
+        // "## What's Changed in v1.3.2" never shows its raw markers
+        // here. The full-notes page keeps the styled rendering.
+        NSString *notes = version.localizedDescription;
+        NSAttributedString *rendered = LCMarkdownAttributedString(notes, 0, nil);
+        if (rendered.length) { notes = rendered.string; }
+        notes = LCUpdaterFirstLineOfNotes(notes);
         if (notes.length) { [lines addObject:notes]; }
     }
+    // 1.5.6: blank line before the handoff note — it is a footnote about
+    // what happens next, not part of the release notes above it.
+    [lines addObject:@""];
     [lines addObject:LCLocalized(@"将关闭本界面并交给 LiveContainer 安装；安装结果以 LiveContainer 为准。")];
     NSString *title = appName.length ? appName : LCLocalized(@"安装应用");
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:[lines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:confirmTitle.length ? confirmTitle : LCLocalized(@"更新")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *action) {
+    UIAlertAction *confirm = [UIAlertAction actionWithTitle:confirmTitle.length ? confirmTitle : LCLocalized(@"更新")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(__unused UIAlertAction *action) {
         LCUpdaterLightHaptic();
         if (onConfirm) { onConfirm(); }
-    }]];
+    }];
+    [alert addAction:confirm];
+    // 1.5.6: make Update/Install the preferred action so iOS bolds it —
+    // before, both buttons looked identical.
+    alert.preferredAction = confirm;
     [host presentViewController:alert animated:YES completion:nil];
 }
 
@@ -1911,13 +1931,16 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width,
         lines = [[lines subarrayWithRange:NSMakeRange(0, 8)] mutableCopy];
         [lines addObject:LCLocalizedFormat(@"等 %lu 个应用…", (unsigned long)items.count)];
     }
+    // 1.5.6: blank line before the handoff note — same fix as the
+    // single-install alert: it is a footnote, not another app line.
+    [lines addObject:@""];
     [lines addObject:LCLocalized(@"将逐个交给 LiveContainer 安装；每次安装后请回到本插件继续下一个。")];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"全部更新（%lu）", (unsigned long)items.count)
                                                                    message:[lines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"全部更新") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+    UIAlertAction *updateAll = [UIAlertAction actionWithTitle:LCLocalized(@"全部更新") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         LCUpdaterUpdatesViewController *controller = weakSelf;
         if (!controller) { return; }
         NSMutableArray *queue = [NSMutableArray array];
@@ -1931,7 +1954,10 @@ static UIView *LCMakeAppSummaryHeader(CGFloat width,
         LCUpdaterEnqueuePendingInstalls(queue);
         LCUpdaterLightHaptic();
         [controller resumePendingInstalls];
-    }]];
+    }];
+    [alert addAction:updateAll];
+    // 1.5.6: preferred action, so iOS bolds it like the single-install alert.
+    alert.preferredAction = updateAll;
     [self presentViewController:alert animated:YES completion:nil];
 }
 // Resume: confirm just the next queued item, then hand it to LiveContainer.
@@ -3634,12 +3660,14 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         // LCUpdaterSelfUpdate) and no longer shown or edited here.
         return LCLocalized(@"安装后需重启 LiveContainer 生效。");
     }
-    // 1.5.1: trimmed to one short line; the full Token explanation
-    // (permissions, quota, storage) lives on the "Token 说明" row.
+    // 1.5.6: no footer when there is no rate-limit status to show — the
+    // "token is only used for the GitHub API, stored locally" note already
+    // lives on the "About Tokens" (info) row, so repeating it here was
+    // the redundant text.
     if (_rateLimitText.length) {
         return _rateLimitText;
     }
-    return LCLocalized(@"Token 仅用于访问 GitHub API，保存在本地。");
+    return nil;
 }
 - (void)styleSettingsCell:(UITableViewCell *)cell {
     cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
@@ -3724,7 +3752,10 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
             [self setSettingsRowIcon:cell symbol:@"key" tint:[UIColor systemBlueColor]];
             cell.textLabel.text = _testingToken ? LCLocalized(@"正在测试…") : LCLocalized(@"测试 Token");
             cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.detailTextLabel.text = _tokenTestMessage.length ? _tokenTestMessage : LCLocalized(@"点按检查 Token 是否有效及剩余额度");
+            // 1.5.6: no explanatory subtitle — the title is the action, and
+            // the test result (when there is one) is the subtitle. The full
+            // Token explanation lives on the "About Tokens" row.
+            cell.detailTextLabel.text = _tokenTestMessage.length ? _tokenTestMessage : nil;
             cell.selectionStyle = _testingToken ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
             return cell;
         }
@@ -3790,18 +3821,18 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         return cell;
     }
     if (indexPath.section == 3) {
-        // 1.5.1: config backup / restore. One short subtitle per row, no
-        // footer — the trimmed-text rule.
+        // 1.5.6: no subtitles — the row titles are the actions. Tapping a
+        // row shows a short explanation alert first, then the file picker
+        // (see confirmExportConfigBackup / confirmImportConfigBackup).
         BOOL isBackup = (indexPath.row == 0);
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:isBackup ? @"cfgbackup" : @"cfgrestore"];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:isBackup ? @"cfgbackup" : @"cfgrestore"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:isBackup ? @"cfgbackup" : @"cfgrestore"];
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:isBackup ? @"square.and.arrow.up" : @"square.and.arrow.down" tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(isBackup ? @"备份配置" : @"恢复配置");
         cell.textLabel.textColor = [UIColor systemBlueColor];
-        cell.detailTextLabel.text = LCLocalized(isBackup ? @"导出源、插件源与绑定到 JSON 文件" : @"从备份文件恢复配置（不含 Token）");
         return cell;
     }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"about"];
@@ -3861,11 +3892,11 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 0) {
-        [self exportConfigBackup];
+        [self confirmExportConfigBackup];
         return;
     }
     if (indexPath.section == 3 && indexPath.row == 1) {
-        [self importConfigBackup];
+        [self confirmImportConfigBackup];
         return;
     }
 }
@@ -3909,6 +3940,36 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         [controller refreshHeaderCard];
         [controller.tableView reloadData];
     }];
+}
+/// Config backup (1.5.6): explain first, then pick a file. The old
+/// subtitles said the same thing on every visit; now the explanation
+/// only appears when the row is tapped, and the file picker follows
+/// the Export tap.
+- (void)confirmExportConfigBackup {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"备份配置")
+                                                                   message:LCLocalized(@"导出源、插件源与绑定到 JSON 文件。Token 不会包含在备份中。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *export = [UIAlertAction actionWithTitle:LCLocalized(@"导出") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [weakSelf exportConfigBackup];
+    }];
+    [alert addAction:export];
+    alert.preferredAction = export;
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)confirmImportConfigBackup {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"恢复配置")
+                                                                   message:LCLocalized(@"从备份 JSON 文件恢复源、插件源与绑定。备份中不含 Token，恢复后 Token 不变。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *choose = [UIAlertAction actionWithTitle:LCLocalized(@"选择文件") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [weakSelf importConfigBackup];
+    }];
+    [alert addAction:choose];
+    alert.preferredAction = choose;
+    [self presentViewController:alert animated:YES completion:nil];
 }
 /// Config backup (1.5.1): collect the whitelisted preferences, write a
 /// {name, version, exportTime, preferences} JSON document to a temp file,
