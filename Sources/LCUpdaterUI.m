@@ -3523,9 +3523,6 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     UITextField *_field;
     UIButton *_tokenEyeButton;
     UILabel *_tokenLabel;
-    // 1.5.7: leading key icon for the token row (the other GitHub rows
-    // all have one; the token row had none).
-    UIImageView *_tokenIcon;
     NSString *_statusMessage;
     BOOL _checkingUpdate;
     // Last token-test result (in-memory only; the token itself stays in
@@ -3838,17 +3835,17 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"t" forIndexPath:indexPath];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        // 1.5.8: the icon is cell.imageView (not a custom view) — UIKit
+        // places it exactly like Test Token / Clear / About Tokens, so it
+        // can never drift again. Symbol is "lock", not "key": the Test
+        // Token row already uses "key", and the two rows looked identical.
+        UIImageSymbolConfiguration *tokenIconConfig = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
+        cell.imageView.image = [UIImage systemImageNamed:@"lock" withConfiguration:tokenIconConfig];
+        cell.imageView.tintColor = [UIColor systemBlueColor];
         if (!_field) {
             // 1.5.0: token as a proper card row — "Token" label on the left,
             // secure field beside it, eye on the right. The old full-width
             // field left a large empty area when the token was short.
-            // 1.5.7: leading key icon, like the other GitHub rows.
-            _tokenIcon = [[UIImageView alloc] init];
-            _tokenIcon.translatesAutoresizingMaskIntoConstraints = NO;
-            UIImageSymbolConfiguration *tokenIconConfig = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
-            _tokenIcon.image = [UIImage systemImageNamed:@"key" withConfiguration:tokenIconConfig];
-            _tokenIcon.tintColor = [UIColor systemBlueColor];
-            _tokenIcon.contentMode = UIViewContentModeScaleAspectFit;
             _tokenLabel = [[UILabel alloc] init];
             _tokenLabel.translatesAutoresizingMaskIntoConstraints = NO;
             _tokenLabel.font = LCScaledFont(16, UIFontWeightSemibold);
@@ -3921,17 +3918,18 @@ static NSString *LCUpdaterMaskedToken(NSString *token) {
 }
 
 /// (Re)attaches the token label + field to a dequeued token cell.
+// 1.5.8: the label sits on layoutMarginsGuide.leading — that IS the
+// text position (52pt on device, same as Test Token / About Tokens),
+// which is why the 1.5.7 icon anchored there landed where the text
+// belongs. The icon itself is cell.imageView (set in cellForRow), so
+// UIKit places it exactly like every other row's icon.
 - (void)layoutTokenRowInCell:(UITableViewCell *)cell {
-    [_tokenIcon removeFromSuperview];
     [_tokenLabel removeFromSuperview];
     [_field removeFromSuperview];
-    [cell.contentView addSubview:_tokenIcon];
     [cell.contentView addSubview:_tokenLabel];
     [cell.contentView addSubview:_field];
     [NSLayoutConstraint activateConstraints:@[
-        [_tokenIcon.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
-        [_tokenIcon.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
-        [_tokenLabel.leadingAnchor constraintEqualToAnchor:_tokenIcon.trailingAnchor constant:kIconTextGap],
+        [_tokenLabel.leadingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.leadingAnchor],
         [_tokenLabel.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
         [_field.leadingAnchor constraintEqualToAnchor:_tokenLabel.trailingAnchor constant:kIconTextGap],
         [_field.trailingAnchor constraintEqualToAnchor:cell.contentView.layoutMarginsGuide.trailingAnchor],
