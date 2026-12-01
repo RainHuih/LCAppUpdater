@@ -4969,6 +4969,15 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     _window.hidden = YES;
     _overlayVisible = NO;
     UITabBarController *tabs = [self makeTabBar];
+    // 1.5.2: the sheet's grabber sits on the same row as the navigation
+    // bar's buttons and overlaps the Update All button (reported on
+    // device 2026-12-01): the nav bar is laid out flush with the sheet's
+    // top edge, with no room reserved for the grabber. Push the whole
+    // tab bar controller's content down so the nav bar clears the
+    // grabber; the grabber itself stays visible. 16pt clears the ~5pt
+    // grabber plus its top margin with a small gap. Applied to the tab
+    // bar controller so all five tabs move together.
+    tabs.additionalSafeAreaInsets = UIEdgeInsetsMake(16.0, 0, 0, 0);
     tabs.modalPresentationStyle = UIModalPresentationPageSheet;
     if (@available(iOS 15.0, *)) {
         if (tabs.sheetPresentationController) {
