@@ -300,6 +300,10 @@ static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourc
                   presetKind:(nullable NSString *)kind
                    presetURL:(nullable NSString *)url
                   presetRepo:(nullable NSString *)repo;
+/// Version of the tweak just imported from this source (1.5.14): recorded
+/// on save so the first update check compares against it instead of
+/// treating the unknown version as an update.
+@property (nonatomic, copy, nullable) NSString *presetInstalledVersion;
 @property (nonatomic, copy, nullable) void (^onSaved)(void);
 @end
 
@@ -5931,6 +5935,10 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                             image:[UIImage systemImageNamed:@"link"]
                        identifier:nil
                           handler:^(__kindof UIAction *action) { [weakSelf importFromURLTapped]; }],
+        [UIAction actionWithTitle:LCLocalized(@"从 GitHub 仓库导入")
+                            image:[UIImage systemImageNamed:@"arrow.down.app"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *action) { [weakSelf importFromGitHubTapped]; }],
         [UIAction actionWithTitle:LCLocalized(@"为当前文件夹签名")
                             image:[UIImage systemImageNamed:@"signature"]
                        identifier:nil
@@ -6393,11 +6401,184 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"导入") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSURL *url = LCSafeURL(text, nil);
+        // 1.5.14: a GitHub repo link is not a file link — a direct
+        // .dylib/.deb URL still imports as before; anything else that
+        // parses as owner/repo goes to the repo import instead of
+        // failing with "只支持 .dylib 和 .deb 链接。".
+        if (url && ([url.path.lowercaseString hasSuffix:@".dylib"] || [url.path.lowercaseString hasSuffix:@".deb"])) {
+            [weakSelf importFromURL:url];
+            return;
+        }
+        NSString *owner = nil, *repo = nil;
+        if ([LCGitHubRepo parseInput:text owner:&owner repo:&repo]) {
+            [weakSelf importFromGitHubRepo:[NSString stringWithFormat:@"%@/%@", owner, repo]];
+            return;
+        }
         if (!url) {
             [weakSelf showErrorMessage:LCLocalized(@"不是有效的 URL。")];
             return;
         }
         [weakSelf importFromURL:url];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)importFromGitHubTapped {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"从 GitHub 仓库导入")
+                                                                   message:LCLocalized(@"输入仓库名（owner/repo）或 GitHub 仓库链接。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"owner/repo";
+        textField.keyboardType = UIKeyboardTypeDefault;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"下一步") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *owner = nil, *repo = nil;
+        if (![LCGitHubRepo parseInput:text owner:&owner repo:&repo]) {
+            [weakSelf showErrorMessage:LCLocalized(@"仓库名无效，请填 owner/repo 或 GitHub 仓库链接。")];
+            return;
+        }
+        [weakSelf importFromGitHubRepo:[NSString stringWithFormat:@"%@/%@", owner, repo]];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)importFromGitHubRepo:(NSString *)repo {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在导入")
+                                                                  message:LCLocalized(@"正在获取 Release…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterSelfUpdate sharedUpdater] fetchDylibAssetNamesForRepo:repo completion:^(NSArray<NSString *> *names, NSError *error) {
+            LCUpdaterTweaksViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            [wait dismissViewControllerAnimated:YES completion:^{
+                if (error || !names) {
+                    [controller showError:error];
+                    return;
+                }
+                if (names.count == 0) {
+                    [controller showErrorMessage:LCLocalized(@"这个仓库的 Release 历史里没有 .dylib 产物。")];
+                    return;
+                }
+                if (names.count == 1) {
+                    [controller importGitHubAsset:names.firstObject repo:repo];
+                    return;
+                }
+                [controller pickGitHubAsset:names repo:repo];
+            }];
+        }];
+    }];
+}
+- (void)pickGitHubAsset:(NSArray<NSString *> *)names repo:(NSString *)repo {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LCLocalized(@"选择资源")
+                                                                   message:LCLocalized(@"这个仓库的 Release 历史里有多个插件，请选择要导入的 .dylib。")
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSString *name in names) {
+        [sheet addAction:[UIAlertAction actionWithTitle:name style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            [weakSelf importGitHubAsset:name repo:repo];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.tableView;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.tableView.bounds), CGRectGetMidY(self.tableView.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+- (void)importGitHubAsset:(NSString *)assetName repo:(NSString *)repo {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在导入")
+                                                                  message:LCLocalized(@"正在下载…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    // Same as importFromURL: capture the folder before the block; do not
+    // read _folder through weakSelf inside it.
+    NSString *folder = _folder;
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterSelfUpdate sharedUpdater] fetchLatestReleaseForRepo:repo
+                                                             assetName:assetName
+                                                    preferredAssetName:nil
+                                                      installedVersion:nil
+                                                            completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
+            LCUpdaterTweaksViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            if (error || !info) {
+                [wait dismissViewControllerAnimated:YES completion:^{
+                    [controller showError:error];
+                }];
+                return;
+            }
+            NSURL *assetURL = info.apiAssetURL ?: info.browserDownloadURL;
+            if (!assetURL) {
+                [wait dismissViewControllerAnimated:YES completion:^{
+                    [controller showErrorMessage:LCLocalized(@"没有找到可用的 .dylib Release。")];
+                }];
+                return;
+            }
+            // Same URL/Accept choice as the tweak-update install
+            // (Tweaks.m): the api.github.com asset URL needs
+            // application/octet-stream, the browser download URL does not.
+            NSString *accept = info.apiAssetURL ? @"application/octet-stream" : @"*/*";
+            [[LCUpdaterSelfUpdate sharedUpdater] downloadDataFromURL:assetURL accept:accept completion:^(NSData *data, NSInteger status, NSError *downloadError) {
+                // downloadDataFromURL calls back on a background queue.
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LCUpdaterTweaksViewController *controller = weakSelf;
+                    if (!controller) {
+                        return;
+                    }
+                    if (downloadError) {
+                        [wait dismissViewControllerAnimated:YES completion:^{
+                            [controller showError:downloadError];
+                        }];
+                        return;
+                    }
+                    if (status >= 400 || !data.length) {
+                        [wait dismissViewControllerAnimated:YES completion:^{
+                            [controller showErrorMessage:LCLocalizedFormat(@"下载失败（HTTP %ld）。", (long)status)];
+                        }];
+                        return;
+                    }
+                    [[LCUpdaterTweakManager sharedManager] importDylibData:data fileName:assetName intoFolder:folder completion:^(LCUpdaterTweakItem *item, NSError *importError) {
+                        [wait dismissViewControllerAnimated:YES completion:^{
+                            LCUpdaterTweaksViewController *controller = weakSelf;
+                            if (!controller) {
+                                return;
+                            }
+                            [controller reload];
+                            if (!item) {
+                                [controller showError:importError];
+                                return;
+                            }
+                            if (importError) {
+                                [controller showError:importError];
+                            } else {
+                                LCUpdaterNotifyHaptic(YES);
+                            }
+                            [controller offerSaveGitHubSourceForItem:item repo:repo version:info.version];
+                        }];
+                    }];
+                });
+            }];
+        }];
+    }];
+}
+- (void)offerSaveGitHubSourceForItem:(LCUpdaterTweakItem *)item repo:(NSString *)repo version:(NSString *)version {
+    if ([[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath]) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"保存更新源？")
+                                                                   message:LCLocalizedFormat(@"是否为 %@ 保存更新源？以后可以直接检查更新。", item.displayName)
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保存") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        [weakSelf openSourceEditorForItem:item presetKind:@"github" presetURL:nil presetRepo:repo presetVersion:version];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -6444,12 +6625,13 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保存") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        [weakSelf openSourceEditorForItem:item presetKind:kind presetURL:urlString presetRepo:nil];
+        [weakSelf openSourceEditorForItem:item presetKind:kind presetURL:urlString presetRepo:nil presetVersion:nil];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (void)openSourceEditorForItem:(LCUpdaterTweakItem *)item presetKind:(NSString *)kind presetURL:(NSString *)url presetRepo:(NSString *)repo {
+- (void)openSourceEditorForItem:(LCUpdaterTweakItem *)item presetKind:(NSString *)kind presetURL:(NSString *)url presetRepo:(NSString *)repo presetVersion:(NSString *)version {
     LCUpdaterTweakSourceViewController *page = [[LCUpdaterTweakSourceViewController alloc] initWithItem:item presetKind:kind presetURL:url presetRepo:repo];
+    page.presetInstalledVersion = version;
     __weak typeof(self) weakSelf = self;
     page.onSaved = ^{
         LCUpdaterTweaksViewController *controller = weakSelf;
@@ -7550,6 +7732,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [self finishSavingSource:source];
 }
 - (void)finishSavingSource:(LCUpdaterTweakSource *)source {
+    // 1.5.14: a GitHub import knows the Release version it came from.
+    // Record it, otherwise the first check treats an unknown installed
+    // version as newer and offers the same version as an update
+    // (infoFromSelection) unless the release happens to carry a digest.
+    if (self.presetInstalledVersion.length && !source.installedVersion.length) {
+        source.installedVersion = self.presetInstalledVersion;
+    }
     [[LCUpdaterTweakManager sharedManager] saveSource:source forRelativePath:_item.relativePath];
     LCUpdaterNotifyHaptic(YES);
     [self dismissAndNotifySaved];
