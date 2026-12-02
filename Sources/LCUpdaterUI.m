@@ -213,6 +213,25 @@ static NSString *LCUpdaterFirstLineOfNotes(NSString *notes) {
     return text.length ? text : nil;
 }
 
+// First few non-empty lines of release notes, for alert excerpts: the
+// full text lives behind "View Full Notes", so the alert only needs a
+// taste — 3 lines max, 300 chars max. Returns nil when nothing remains.
+static NSString *LCUpdaterFirstLinesOfNotes(NSString *notes, NSUInteger maxLines) {
+    NSString *text = [(notes ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0 || maxLines == 0) { return nil; }
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *line in lines) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (trimmed.length == 0) { continue; }
+        [kept addObject:trimmed];
+        if (kept.count >= maxLines) { break; }
+    }
+    NSString *out = [kept componentsJoinedByString:@"\n"];
+    if (out.length > 300) { out = [[out substringToIndex:300] stringByAppendingString:@"\u2026"]; }
+    return out.length ? out : nil;
+}
+
 // Pending install queue (Update All). LiveContainer owns the install UI once
 // we hand a URL over, so installs cannot be chained automatically after the
 // plugin dismisses: the queue is the honest version. Each entry is
@@ -796,21 +815,27 @@ static void LCUpdaterConfirmInstall(UIViewController *host,
                                     LCSourceVersion *version,
                                     NSString *confirmTitle,
                                     void (^onConfirm)(void)) {
-    NSMutableArray<NSString *> *mainLines = [NSMutableArray array];
+    // 1.5.13: version, size and date share one line ("2.3.1 · 40.6 MB ·
+    // Oct 1, 2026") instead of three — the alert was mostly blank lines
+    // and labels for three short values.
+    NSMutableArray<NSString *> *infoParts = [NSMutableArray array];
     NSString *from = fromVersion.length ? fromVersion : @"";
     NSString *to = toVersion.length ? toVersion : @"?";
     if (from.length) {
-        [mainLines addObject:[NSString stringWithFormat:@"%@  →  %@", from, to]];
+        [infoParts addObject:[NSString stringWithFormat:@"%@  →  %@", from, to]];
     } else {
         // 1.5.6: fresh install — no current version to show, so the bare
         // "?" looked broken. Just name the version being installed.
-        [mainLines addObject:LCLocalizedFormat(@"版本 %@", to)];
+        [infoParts addObject:to];
     }
     if (version) {
         NSString *size = LCFormatSize(version.size);
-        if (size.length) { [mainLines addObject:LCLocalizedFormat(@"大小：%@", size)]; }
+        if (size.length) { [infoParts addObject:size]; }
         NSString *date = LCFormatDate(version.releaseDate);
-        if (date.length) { [mainLines addObject:LCLocalizedFormat(@"发布于 %@", date)]; }
+        if (date.length) { [infoParts addObject:date]; }
+    }
+    NSMutableArray<NSString *> *mainLines = [NSMutableArray arrayWithObject:[infoParts componentsJoinedByString:@" · "]];
+    if (version) {
         // 1.5.6: the alert message is plain text — render the Markdown
         // first and take the plain words, so a heading like
         // "## What's Changed in v1.3.2" never shows its raw markers
@@ -819,6 +844,9 @@ static void LCUpdaterConfirmInstall(UIViewController *host,
         NSAttributedString *rendered = LCMarkdownAttributedString(notes, 0, nil);
         if (rendered.length) { notes = rendered.string; }
         notes = LCUpdaterFirstLineOfNotes(notes);
+        // 1.5.13: a one-word first line ("New") says nothing — skip it
+        // instead of spending an alert line on it.
+        if (notes.length <= 3) { notes = nil; }
         if (notes.length) { [mainLines addObject:notes]; }
     }
     NSString *handoff = LCLocalized(@"将关闭本界面并交给 LiveContainer 安装；安装结果以 LiveContainer 为准。");
@@ -3822,19 +3850,24 @@ static void LCUpdaterPresentPluginUpdate(UIViewController *host) {
         return;
     }
     NSString *notes = info.notes.length ? info.notes : LCLocalized(@"该版本没有提供更新说明。");
-    if (notes.length > 1500) {
-        notes = [[notes substringToIndex:1500] stringByAppendingString:@"…"];
-    }
     // 1.5.2: the alert is plain text, so strip the Markdown markers
     // (same parser as the full notes page; falls back to raw on failure).
     NSAttributedString *parsedNotes = LCMarkdownAttributedString(notes, 0, nil);
     if (parsedNotes.length) {
         notes = parsedNotes.string;
     }
-    NSString *body = LCLocalizedFormat(@"当前版本 %@，新版本 %@。\n\n%@", LCUpdaterVersion, info.version, notes);
+    // 1.5.13: the alert used to dump up to 1500 chars of notes at body
+    // size — most of the screen for a prompt whose job is just "update?".
+    // Now it shows one version line plus a 3-line excerpt in small grey
+    // text; the full notes are still one tap away ("查看完整说明").
+    NSString *versionLine = [NSString stringWithFormat:@"%@  →  %@", LCUpdaterVersion, info.version ?: @"?"];
+    NSString *excerpt = LCUpdaterFirstLinesOfNotes(notes, 3);
+    NSMutableArray<NSString *> *plainLines = [NSMutableArray arrayWithObject:versionLine];
+    if (excerpt.length) { [plainLines addObject:@""]; [plainLines addObject:excerpt]; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"发现插件更新")
-                                                                   message:body
+                                                                   message:[plainLines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
+    if (excerpt.length) { LCUpdaterSetAlertFootnote(alert, @[versionLine], excerpt); }
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"稍后") style:UIAlertActionStyleCancel handler:nil]];
     // The alert body is an excerpt; the full notes open scrollable, untruncated.
     if (info.notes.length) {
