@@ -305,6 +305,10 @@ static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourc
 /// treating the unknown version as an update.
 @property (nonatomic, copy, nullable) NSString *presetInstalledVersion;
 @property (nonatomic, copy, nullable) void (^onSaved)(void);
+/// Called when the editor is dismissed either way (1.5.15): the import
+/// flow chains its restart prompt behind this, so cancelling the editor
+/// does not swallow the prompt.
+@property (nonatomic, copy, nullable) void (^onDismissed)(void);
 @end
 
 @interface LCUpdaterTweakManageViewController : UITableViewController
@@ -5888,6 +5892,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     NSDictionary<NSString *, NSNumber *> *_folderCounts;
     NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_updateResults;
     BOOL _checkingAll;
+    BOOL _didShowImportRestartPrompt; // 1.5.15: one restart prompt per page session, even for multi-file picks
     UIBarButtonItem *_checkAllItem;
     UIRefreshControl *_refresh;
 }
@@ -6365,6 +6370,38 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
 }
+// 1.5.15: imports used to finish silently — a freshly imported global
+// tweak just sat there until the user happened to restart, with nothing
+// saying so. Mirror the update-install result: global tweaks get the
+// restart prompt (with a real 立即重启), folder tweaks get a plain note.
+- (void)showImportFinishedForItems:(NSArray<LCUpdaterTweakItem *> *)items {
+    if (items.count == 0 || _didShowImportRestartPrompt) {
+        return;
+    }
+    _didShowImportRestartPrompt = YES;
+    NSString *line = nil;
+    if (items.count == 1) {
+        line = LCLocalizedFormat(@"已导入 %@ 并完成签名。", items.firstObject.displayName);
+    } else {
+        line = LCLocalizedFormat(@"已导入 %lu 个插件并完成签名。", (unsigned long)items.count);
+    }
+    BOOL needsRestart = NO;
+    for (LCUpdaterTweakItem *item in items) {
+        if (item.isGlobal) {
+            needsRestart = YES;
+            break;
+        }
+    }
+    if (needsRestart) {
+        LCUpdaterShowRestartPrompt(self, [line stringByAppendingString:LCLocalized(@"请重启 LiveContainer 后生效。")]);
+    } else {
+        UIAlertController *result = [UIAlertController alertControllerWithTitle:LCLocalized(@"已导入")
+                                                                        message:[line stringByAppendingString:LCLocalized(@"下次启动对应 App 时生效。")]
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+        [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:result animated:YES completion:nil];
+    }
+}
 - (void)importLocalFile:(NSURL *)url {
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterTweakManager sharedManager] importLocalFileAtURL:url intoFolder:_folder completion:^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
@@ -6382,6 +6419,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
             [controller showError:error];
         } else {
             LCUpdaterNotifyHaptic(YES);
+            [controller showImportFinishedForItems:items];
         }
     }];
 }
@@ -6555,12 +6593,20 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                                 [controller showError:importError];
                                 return;
                             }
+                            // 1.5.15: the restart prompt runs after the
+                            // save-source flow, so binding the source is
+                            // never lost to an immediate restart. On a
+                            // signing failure the error stays the news.
+                            void (^afterOffer)(void) = nil;
                             if (importError) {
                                 [controller showError:importError];
                             } else {
                                 LCUpdaterNotifyHaptic(YES);
+                                afterOffer = ^{
+                                    [controller showImportFinishedForItems:@[item]];
+                                };
                             }
-                            [controller offerSaveGitHubSourceForItem:item repo:repo version:info.version];
+                            [controller offerSaveGitHubSourceForItem:item repo:repo version:info.version completion:afterOffer];
                         }];
                     }];
                 });
@@ -6568,17 +6614,24 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         }];
     }];
 }
-- (void)offerSaveGitHubSourceForItem:(LCUpdaterTweakItem *)item repo:(NSString *)repo version:(NSString *)version {
+- (void)offerSaveGitHubSourceForItem:(LCUpdaterTweakItem *)item repo:(NSString *)repo version:(NSString *)version completion:(nullable void (^)(void))completion {
     if ([[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath]) {
+        if (completion) {
+            completion();
+        }
         return;
     }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"保存更新源？")
                                                                    message:LCLocalizedFormat(@"是否为 %@ 保存更新源？以后可以直接检查更新。", item.displayName)
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
+        if (completion) {
+            completion();
+        }
+    }]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保存") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        [weakSelf openSourceEditorForItem:item presetKind:@"github" presetURL:nil presetRepo:repo presetVersion:version];
+        [weakSelf openSourceEditorForItem:item presetKind:@"github" presetURL:nil presetRepo:repo presetVersion:version afterEditorDismissed:completion];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -6603,35 +6656,51 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                     [controller showError:error];
                     return;
                 }
+                // 1.5.15: same as the GitHub import — the restart prompt
+                // runs after the save-source flow.
+                void (^afterOffer)(void) = nil;
                 if (error) {
                     [controller showError:error];
                 } else {
                     LCUpdaterNotifyHaptic(YES);
+                    afterOffer = ^{
+                        [controller showImportFinishedForItems:items];
+                    };
                 }
                 if (items.count == 1 && kind.length) {
-                    [controller offerSaveSourceForItem:items.firstObject kind:kind urlString:url.absoluteString];
+                    [controller offerSaveSourceForItem:items.firstObject kind:kind urlString:url.absoluteString completion:afterOffer];
+                } else if (afterOffer) {
+                    afterOffer();
                 }
             }];
         }];
     }];
 }
-- (void)offerSaveSourceForItem:(LCUpdaterTweakItem *)item kind:(NSString *)kind urlString:(NSString *)urlString {
+- (void)offerSaveSourceForItem:(LCUpdaterTweakItem *)item kind:(NSString *)kind urlString:(NSString *)urlString completion:(nullable void (^)(void))completion {
     if ([[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath]) {
+        if (completion) {
+            completion();
+        }
         return;
     }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"保存更新源？")
                                                                    message:LCLocalizedFormat(@"是否为 %@ 保存更新源？以后可以直接检查更新。", item.displayName)
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"不用") style:UIAlertActionStyleCancel handler:^(__unused UIAlertAction *action) {
+        if (completion) {
+            completion();
+        }
+    }]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"保存") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        [weakSelf openSourceEditorForItem:item presetKind:kind presetURL:urlString presetRepo:nil presetVersion:nil];
+        [weakSelf openSourceEditorForItem:item presetKind:kind presetURL:urlString presetRepo:nil presetVersion:nil afterEditorDismissed:completion];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
-- (void)openSourceEditorForItem:(LCUpdaterTweakItem *)item presetKind:(NSString *)kind presetURL:(NSString *)url presetRepo:(NSString *)repo presetVersion:(NSString *)version {
+- (void)openSourceEditorForItem:(LCUpdaterTweakItem *)item presetKind:(NSString *)kind presetURL:(NSString *)url presetRepo:(NSString *)repo presetVersion:(NSString *)version afterEditorDismissed:(nullable void (^)(void))afterDismissed {
     LCUpdaterTweakSourceViewController *page = [[LCUpdaterTweakSourceViewController alloc] initWithItem:item presetKind:kind presetURL:url presetRepo:repo];
     page.presetInstalledVersion = version;
+    page.onDismissed = afterDismissed;
     __weak typeof(self) weakSelf = self;
     page.onSaved = ^{
         LCUpdaterTweaksViewController *controller = weakSelf;
@@ -7559,7 +7628,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                                                              action:@selector(saveTapped)];
 }
 - (void)cancel {
-    [self dismissViewControllerAnimated:YES completion:nil];
+    void (^onDismissed)(void) = [self.onDismissed copy];
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (onDismissed) {
+            onDismissed();
+        }
+    }];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 3;
@@ -7748,6 +7822,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [self dismissViewControllerAnimated:YES completion:^{
         if (weakSelf.onSaved) {
             weakSelf.onSaved();
+        }
+        if (weakSelf.onDismissed) {
+            weakSelf.onDismissed();
         }
     }];
 }
