@@ -444,6 +444,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"已导入": @"Imported",
             @"已导入 %@ 并完成签名。": @"Imported %@ and signed it.",
             @"已导入 %lu 个插件并完成签名。": @"Imported %lu tweak(s) and signed them.",
+            @"已启用 %@。": @"Enabled %@.",
+            @"已停用 %@。": @"Disabled %@.",
             @"已更新 %lu 个插件并完成签名。": @"Updated %lu tweak(s) and signed them.",
             @"已更新到 %@ 并完成签名。": @"Updated to %@ and signed.",
             @"已更新到 %@ 并完成签名。下次启动对应 App 时生效。": @"Updated to %@ and signed. Takes effect the next time the app launches.",

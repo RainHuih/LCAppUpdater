@@ -5892,7 +5892,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     NSDictionary<NSString *, NSNumber *> *_folderCounts;
     NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_updateResults;
     BOOL _checkingAll;
-    BOOL _didShowImportRestartPrompt; // 1.5.15: one restart prompt per page session, even for multi-file picks
+    BOOL _didShowRestartPrompt; // 1.5.15: one restart prompt per page session, even for multi-file picks
     UIBarButtonItem *_checkAllItem;
     UIRefreshControl *_refresh;
 }
@@ -6162,6 +6162,15 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     }
     LCUpdaterNotifyHaptic(YES);
     [self reload];
+    // 1.5.15: enabling/disabling only takes effect after a restart
+    // (global) or the app's next launch (folder) — same prompt as imports,
+    // and the same once-per-session flag, so toggling several tweaks in a
+    // row does not nag.
+    NSString *title = enabled ? LCLocalized(@"已启用") : LCLocalized(@"已停用");
+    NSString *line = enabled
+        ? LCLocalizedFormat(@"已启用 %@。", item.displayName)
+        : LCLocalizedFormat(@"已停用 %@。", item.displayName);
+    [self showRestartPromptForItems:@[item] title:title line:line];
 }
 /// 1.5.1: create a top-level folder (root only). The manager validates the
 /// name and reports the error.
@@ -6375,16 +6384,22 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 // saying so. Mirror the update-install result: global tweaks get the
 // restart prompt (with a real 立即重启), folder tweaks get a plain note.
 - (void)showImportFinishedForItems:(NSArray<LCUpdaterTweakItem *> *)items {
-    if (items.count == 0 || _didShowImportRestartPrompt) {
-        return;
-    }
-    _didShowImportRestartPrompt = YES;
     NSString *line = nil;
     if (items.count == 1) {
         line = LCLocalizedFormat(@"已导入 %@ 并完成签名。", items.firstObject.displayName);
     } else {
         line = LCLocalizedFormat(@"已导入 %lu 个插件并完成签名。", (unsigned long)items.count);
     }
+    [self showRestartPromptForItems:items title:LCLocalized(@"已导入") line:line];
+}
+// 1.5.15: shared by imports and toggles — one prompt per page session.
+// A restart pending from the first change covers later ones, and a
+// second prompt would stack on the first.
+- (void)showRestartPromptForItems:(NSArray<LCUpdaterTweakItem *> *)items title:(NSString *)title line:(NSString *)line {
+    if (items.count == 0 || _didShowRestartPrompt) {
+        return;
+    }
+    _didShowRestartPrompt = YES;
     BOOL needsRestart = NO;
     for (LCUpdaterTweakItem *item in items) {
         if (item.isGlobal) {
@@ -6395,7 +6410,7 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (needsRestart) {
         LCUpdaterShowRestartPrompt(self, [line stringByAppendingString:LCLocalized(@"请重启 LiveContainer 后生效。")]);
     } else {
-        UIAlertController *result = [UIAlertController alertControllerWithTitle:LCLocalized(@"已导入")
+        UIAlertController *result = [UIAlertController alertControllerWithTitle:title
                                                                         message:[line stringByAppendingString:LCLocalized(@"下次启动对应 App 时生效。")]
                                                                  preferredStyle:UIAlertControllerStyleAlert];
         [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
