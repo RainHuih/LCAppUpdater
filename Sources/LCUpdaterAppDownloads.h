@@ -14,8 +14,10 @@ FOUNDATION_EXPORT NSString * const LCUpdaterAppArchiveKeepCountDefaultsKey;
 /// @{file, appName, version, bundleIdentifier, size, sha256}.
 FOUNDATION_EXPORT NSString * const LCUpdaterAppDownloadResumeMapDefaultsKey;
 /// UserDefaults key for the archive index: array of
-/// @{file, bundleIdentifier}. The directory scan is authoritative; the
-/// index only fills in bundle IDs the file name cannot carry.
+/// @{file, bundleIdentifier, appName, version, size, sha256}. The
+/// directory scan is authoritative; the index only fills in metadata
+/// the file name cannot carry. size/sha256 are only present for
+/// archives recorded by 1.5.17+ downloads (S1).
 FOUNDATION_EXPORT NSString * const LCUpdaterAppDownloadedIPAsDefaultsKey;
 
 /// Effective per-app archive keep count (1-3; a missing or out-of-range
@@ -83,10 +85,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// Archive directory: Documents/LCAppUpdaterDownloads (sibling of the
 /// Tweaks root, visible in Files). Created on demand.
 - (NSString *)archiveDirectory;
-/// Archive file name for an app + version: sanitized, always .ipa.
-+ (NSString *)archiveFileNameForAppName:(NSString *)appName version:(NSString *)version;
-/// The archived file for this exact app + version, or nil.
-- (nullable NSURL *)archivedFileURLForAppName:(NSString *)appName version:(NSString *)version;
+/// Archive file name for an app + version: sanitized display name, an
+/// 8-hex short hash of the bundle ID (so two apps that sanitize to the
+/// same name can never collide — B1), and the sanitized version:
+/// <name>_<hash8>_<version>.ipa. An empty bundle ID uses the
+/// placeholder "unknown" and logs a warning.
++ (NSString *)archiveFileNameForAppName:(NSString *)appName version:(NSString *)version bundleIdentifier:(nullable NSString *)bundleIdentifier;
+/// The archived file for this exact app + version, or nil. Accepts both
+/// the current <name>_<hash8>_<version>.ipa form and the legacy
+/// 1.5.17 <name>_<version>.ipa form (B1); a legacy file pinned in the
+/// index to a different bundle ID is never returned.
+- (nullable NSURL *)archivedFileURLForAppName:(NSString *)appName version:(NSString *)version bundleIdentifier:(nullable NSString *)bundleIdentifier;
+/// Index entry for an archived file name (@{file, bundleIdentifier,
+/// appName, version, size, sha256}), or nil. Size/sha256 are the
+/// values the source declared when the file was downloaded.
+- (nullable NSDictionary *)archiveIndexEntryForFileName:(NSString *)fileName;
 /// All archived IPAs, newest first. Reads the directory, so it never
 /// goes stale; the bundle-ID index only fills in metadata.
 - (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAs;
@@ -113,14 +126,31 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 
 /// Serial batch: downloads one item at a time; a single failure is
 /// skipped and collected, never stalls the queue. Completion runs on
-/// the main queue with the finished downloads (in request order) and
-/// the failed requests + errors (@{request, error}).
+/// the main queue with the finished downloads (in request order,
+/// @{download, request}), the failed requests + errors
+/// (@{request, error}), and the cancelled requests (@{request}).
+/// A cancelled item is not a failure, and cancelling stops the rest of
+/// that batch from queueing (S3).
 - (void)downloadBatch:(NSArray<LCUpdaterAppDownloadRequest *> *)requests
-           completion:(void (^)(NSArray<LCUpdaterAppDownload *> *finished, NSArray<NSDictionary *> *failures))completion;
+           completion:(void (^)(NSArray<NSDictionary *> *finished, NSArray<NSDictionary *> *failures, NSArray<NSDictionary *> *cancelled))completion;
 - (BOOL)isBatchDownloading;
+/// YES while the exact URL is queued in, or being downloaded by, a
+/// serial batch (Update All phase 1). A single install of that URL
+/// must not race the batch (S4).
+- (BOOL)isURLInBatch:(NSString *)urlString;
+
+/// Verify an archived file against the expected size (when known) and
+/// SHA-256 (when the source declared one) before installing it (S1).
+/// Runs off the main thread; completion runs on the main queue.
+- (void)verifyArchivedFileAtPath:(NSString *)path
+                    expectedSize:(nullable NSNumber *)expectedSize
+                  expectedSHA256:(nullable NSString *)expectedSHA256
+                      completion:(void (^)(BOOL valid))completion;
 
 /// Delete one archived file (and its index entry).
 - (void)deleteArchivedIPA:(LCUpdaterArchivedIPA *)archived completion:(nullable void (^)(BOOL success))completion;
+/// Delete one archived file by path (and its index entry).
+- (void)deleteArchivedFileAtPath:(NSString *)path completion:(nullable void (^)(BOOL success))completion;
 /// Delete every archived file. Protected paths (an install handoff is
 /// using them) are skipped. Completion runs on the main queue.
 - (void)clearAllArchivesWithCompletion:(nullable void (^)(NSUInteger deletedCount))completion;

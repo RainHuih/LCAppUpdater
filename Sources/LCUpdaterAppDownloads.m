@@ -87,6 +87,29 @@ static NSString *LCUpdaterSanitizeFileComponent(NSString *value) {
     return out;
 }
 
+/// First 8 hex chars (lowercase) of the SHA-256 of a string. Archive
+/// file names carry this short hash of the bundle ID (B1): the
+/// sanitizer folds every non-ASCII character to '_', so two different
+/// apps with pure-Chinese display names would otherwise collide on
+/// the same "<name>_<version>.ipa".
+static NSString *LCUpdaterShortHashOfString(NSString *value) {
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) {
+        return nil;
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:8];
+    for (NSUInteger i = 0; i < 4; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static BOOL LCUpdaterIsHexDigit(unichar c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
 /// Streaming SHA-256 of a file (64 KB chunks — a whole IPA must never
 /// be loaded into memory just to hash it).
 static NSString *LCUpdaterSHA256OfFileAtPath(NSString *path) {
@@ -135,6 +158,12 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 /// Temp location handed over by didFinishDownloadingToURL, verified and
 /// moved to the archive there; nil until the download finishes.
 @property (nonatomic, copy, nullable) NSString *verifiedArchivePath;
+/// Staging copy of the finished download (archive dir, ".part"
+/// suffix), awaiting the async SHA/prune pass (S7); nil otherwise.
+@property (nonatomic, copy, nullable) NSString *stagedPath;
+/// YES while the async verification pass (S7) owns the download's
+/// completion: didCompleteWithError: and pause/cancel defer to it.
+@property (nonatomic, assign) BOOL verifying;
 @property (nonatomic, copy, nullable) NSString *finishErrorMessage;
 /// YES while cancelByProducingResumeData: is in flight: the session
 /// also calls didCompleteWithError: for that cancel, which must not
@@ -148,7 +177,16 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 @implementation LCUpdaterAppDownload
 - (double)progress {
     if (self.expectedBytes > 0 && self.receivedBytes >= 0) {
-        return (double)self.receivedBytes / (double)self.expectedBytes;
+        // receivedBytes/expectedBytes are written on _queue but read on
+        // main: clamp, so a torn read can never show more than 100% (N6).
+        double value = (double)self.receivedBytes / (double)self.expectedBytes;
+        if (value < 0) {
+            return 0;
+        }
+        if (value > 1) {
+            return 1;
+        }
+        return value;
     }
     return -1;
 }
@@ -198,7 +236,7 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *batchQueue;
 @property (nonatomic, strong, nullable) LCUpdaterAppDownload *batchCurrent;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *batchResults;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(NSArray<LCUpdaterAppDownload *> *, NSArray<NSDictionary *> *)> *batchCompletions;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, void (^)(NSArray<NSDictionary *> *, NSArray<NSDictionary *> *, NSArray<NSDictionary *> *)> *batchCompletions;
 @property (nonatomic, assign) NSUInteger batchSerial;
 @end
 
@@ -233,8 +271,24 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
         _session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
         [self restorePausedDownloads];
         [self reconnectInFlightTasks];
+        dispatch_async(_queue, ^{
+            [self removeStaleStagingFiles];
+        });
     }
     return self;
+}
+
+/// A crash during async verification (S7) can leave a ".part" staging
+/// file behind; it is never listed or counted, but clean it up so it
+/// cannot accumulate. Must be called on _queue.
+- (void)removeStaleStagingFiles {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = [self archiveDirectory];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+        if ([name hasSuffix:@".part"]) {
+            [fm removeItemAtPath:[dir stringByAppendingPathComponent:name] error:nil];
+        }
+    }
 }
 
 /// Re-attach to tasks still alive in this session (only possible when
@@ -315,22 +369,84 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     return [dir stringByAppendingPathComponent:kResumeDataDirectoryName];
 }
 
-+ (NSString *)archiveFileNameForAppName:(NSString *)appName version:(NSString *)version {
++ (NSString *)archiveFileNameForAppName:(NSString *)appName version:(NSString *)version bundleIdentifier:(nullable NSString *)bundleIdentifier {
     NSString *app = LCUpdaterSanitizeFileComponent(appName);
     NSString *ver = LCUpdaterSanitizeFileComponent(version);
-    return [NSString stringWithFormat:@"%@_%@.ipa", app, ver];
+    NSString *hash = LCUpdaterShortHashOfString(bundleIdentifier);
+    if (!hash) {
+        // No bundle ID (e.g. an unbound source app): the name still
+        // needs an identity slot, or every such app would collide.
+        LCUpdaterLog(@"Archive file name without bundle ID for %@: using 'unknown'", app);
+        hash = @"unknown";
+    }
+    return [NSString stringWithFormat:@"%@_%@_%@.ipa", app, hash, ver];
 }
 
-- (nullable NSURL *)archivedFileURLForAppName:(NSString *)appName version:(NSString *)version {
-    NSString *path = [[self archiveDirectory] stringByAppendingPathComponent:[LCUpdaterAppDownloadManager archiveFileNameForAppName:appName version:version]];
-    return [[NSFileManager defaultManager] fileExistsAtPath:path] ? [NSURL fileURLWithPath:path] : nil;
+- (nullable NSURL *)archivedFileURLForAppName:(NSString *)appName version:(NSString *)version bundleIdentifier:(nullable NSString *)bundleIdentifier {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = [self archiveDirectory];
+    NSString *newPath = [dir stringByAppendingPathComponent:[LCUpdaterAppDownloadManager archiveFileNameForAppName:appName version:version bundleIdentifier:bundleIdentifier]];
+    if ([fm fileExistsAtPath:newPath]) {
+        return [NSURL fileURLWithPath:newPath];
+    }
+    // Legacy 1.5.17 file without the bundle-ID hash: accept it, but
+    // never return another app's file — the index must not pin this
+    // name to a different bundle ID.
+    NSString *oldName = [NSString stringWithFormat:@"%@_%@.ipa", LCUpdaterSanitizeFileComponent(appName), LCUpdaterSanitizeFileComponent(version)];
+    NSString *oldPath = [dir stringByAppendingPathComponent:oldName];
+    if ([fm fileExistsAtPath:oldPath]) {
+        NSString *indexedBid = [self archiveBundleIDIndex][oldName];
+        if (!indexedBid.length || !bundleIdentifier.length || [indexedBid isEqualToString:bundleIdentifier]) {
+            return [NSURL fileURLWithPath:oldPath];
+        }
+        LCUpdaterLog(@"Archive lookup skipped legacy file pinned to another app: %@", oldName);
+    }
+    return nil;
 }
 
-/// Split "<app>_<version>.ipa" at the last underscore. The app part is
-/// the sanitized display name (lossy, display only); the version part
-/// is exact, since versions never contain underscores after sanitize.
+/// Range of "_<8 hex>_" (or "_unknown_") inside a base file name,
+/// including both underscores. The hash is the only fixed-shape
+/// anchor in "<name>_<hash>_<version>": the name and the version may
+/// both contain underscores, so neither end can be split blindly.
+static NSRange LCUpdaterRangeOfArchiveHashInBaseName(NSString *base) {
+    NSUInteger len = base.length;
+    for (NSUInteger i = 0; i + 10 <= len; i++) {
+        if ([base characterAtIndex:i] != '_' || [base characterAtIndex:i + 9] != '_') {
+            continue;
+        }
+        BOOL hex = YES;
+        for (NSUInteger j = 1; j <= 8; j++) {
+            if (!LCUpdaterIsHexDigit([base characterAtIndex:i + j])) {
+                hex = NO;
+                break;
+            }
+        }
+        if (hex) {
+            return NSMakeRange(i, 10);
+        }
+    }
+    NSRange unknown = [base rangeOfString:@"_unknown_"];
+    if (unknown.location != NSNotFound) {
+        return unknown;
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+/// Split an archive file name. New form "<name>_<hash8>_<version>.ipa":
+/// the name is before the hash anchor, the version after it — the
+/// version itself may contain underscores (e.g. "8.0.60_123" from a
+/// build number), so splitting on the last underscore mis-parses it
+/// (N9). Legacy "<name>_<version>.ipa" files fall back to the old
+/// last-underscore split. Both parts are lossy display strings; the
+/// bundle ID always comes from the index, never the file name.
 + (void)parseArchiveFileName:(NSString *)fileName appName:(NSString **)appName version:(NSString **)version {
     NSString *base = [fileName stringByDeletingPathExtension];
+    NSRange hashRange = LCUpdaterRangeOfArchiveHashInBaseName(base);
+    if (hashRange.location != NSNotFound) {
+        if (appName) { *appName = [base substringToIndex:hashRange.location]; }
+        if (version) { *version = [base substringFromIndex:NSMaxRange(hashRange)]; }
+        return;
+    }
     NSRange underscore = [base rangeOfString:@"_" options:NSBackwardsSearch];
     if (underscore.location == NSNotFound) {
         if (appName) { *appName = base; }
@@ -357,18 +473,52 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     return map;
 }
 
-- (void)recordArchiveIndexForFileName:(NSString *)fileName bundleIdentifier:(nullable NSString *)bundleIdentifier {
-    if (!fileName.length || !bundleIdentifier.length) {
-        return;
-    }
-    NSMutableArray *index = [[[NSUserDefaults standardUserDefaults] arrayForKey:LCUpdaterAppDownloadedIPAsDefaultsKey] ?: @[] mutableCopy];
-    for (id item in index) {
+/// fileName -> full index entry, from UserDefaults. The directory
+/// scan is authoritative for what exists; the index only adds
+/// metadata the file name cannot carry.
+- (NSDictionary<NSString *, NSDictionary *> *)archiveIndexByFileName {
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    for (id item in [[NSUserDefaults standardUserDefaults] arrayForKey:LCUpdaterAppDownloadedIPAsDefaultsKey] ?: @[]) {
         NSDictionary *d = LCSafeDictionary(item);
-        if ([LCSafeString(d[@"file"]) isEqualToString:fileName]) {
-            return; // already recorded
+        NSString *file = LCSafeString(d[@"file"]);
+        if (file.length) {
+            map[file] = d;
         }
     }
-    [index addObject:@{@"file": fileName, @"bundleIdentifier": bundleIdentifier}];
+    return map;
+}
+
+/// Index entry for an archived file name, or nil.
+- (nullable NSDictionary *)archiveIndexEntryForFileName:(NSString *)fileName {
+    if (!fileName.length) {
+        return nil;
+    }
+    return [self archiveIndexByFileName][fileName];
+}
+
+- (void)recordArchiveIndexForFileName:(NSString *)fileName
+                     bundleIdentifier:(nullable NSString *)bundleIdentifier
+                              appName:(nullable NSString *)appName
+                              version:(nullable NSString *)version
+                         expectedSize:(nullable NSNumber *)expectedSize
+                       expectedSHA256:(nullable NSString *)expectedSHA256 {
+    if (!fileName.length) {
+        return;
+    }
+    NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{@"file": fileName}];
+    if (bundleIdentifier.length) { entry[@"bundleIdentifier"] = bundleIdentifier; }
+    if (appName.length) { entry[@"appName"] = appName; }
+    if (version.length) { entry[@"version"] = version; }
+    if (expectedSize) { entry[@"size"] = expectedSize; }
+    if (expectedSHA256.length) { entry[@"sha256"] = expectedSHA256; }
+    NSMutableArray *index = [[[NSUserDefaults standardUserDefaults] arrayForKey:LCUpdaterAppDownloadedIPAsDefaultsKey] ?: @[] mutableCopy];
+    NSIndexSet *old = [index indexesOfObjectsPassingTest:^BOOL(id obj, __unused NSUInteger idx, __unused BOOL *stop) {
+        return [LCSafeString(LCSafeDictionary(obj)[@"file"]) isEqualToString:fileName];
+    }];
+    if (old.count) {
+        [index removeObjectsAtIndexes:old];
+    }
+    [index addObject:entry];
     [[NSUserDefaults standardUserDefaults] setObject:index forKey:LCUpdaterAppDownloadedIPAsDefaultsKey];
 }
 
@@ -388,7 +538,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = [self archiveDirectory];
     NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
-    NSDictionary<NSString *, NSString *> *index = [self archiveBundleIDIndex];
+    NSDictionary<NSString *, NSDictionary *> *index = [self archiveIndexByFileName];
     NSMutableArray<LCUpdaterArchivedIPA *> *out = [NSMutableArray array];
     for (NSString *name in names ?: @[]) {
         NSString *lower = name.lowercaseString;
@@ -401,16 +551,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             continue;
         }
         LCUpdaterArchivedIPA *archived = [[LCUpdaterArchivedIPA alloc] init];
-        NSString *appName = nil;
-        NSString *version = nil;
-        [LCUpdaterAppDownloadManager parseArchiveFileName:name appName:&appName version:&version];
+        NSDictionary *entry = index[name];
+        NSString *appName = LCSafeString(entry[@"appName"]);
+        NSString *version = LCSafeString(entry[@"version"]);
+        if (!appName.length || !version.length) {
+            // Unindexed file (e.g. a legacy 1.5.17 archive): fall back
+            // to parsing the file name.
+            [LCUpdaterAppDownloadManager parseArchiveFileName:name appName:&appName version:&version];
+        }
         archived.appName = appName ?: name;
         archived.version = version ?: @"";
         archived.filePath = path;
         archived.fileName = name;
         archived.size = [(NSNumber *)attrs[NSFileSize] longLongValue];
         archived.modifiedDate = attrs[NSFileModificationDate];
-        archived.bundleIdentifier = index[name];
+        archived.bundleIdentifier = LCSafeString(entry[@"bundleIdentifier"]);
         [out addObject:archived];
     }
     // Newest first.
@@ -574,9 +729,25 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         }
     }
     // Exact version already archived: no network at all.
-    NSURL *archived = [self archivedFileURLForAppName:request.appName version:request.version];
+    NSURL *archived = [self archivedFileURLForAppName:request.appName version:request.version bundleIdentifier:request.bundleIdentifier];
     if (archived) {
         LCUpdaterLog(@"Download skipped (already archived): %@ %@", request.appName, request.version);
+        // A stale paused/failed entry for the same URL must not sit
+        // next to the archived IPA on the Downloads page (N3) — the
+        // download is done; drop the entry and its resume data.
+        LCUpdaterAppDownload *stale = _byURL[key];
+        if (stale && (stale.state == LCUpdaterAppDownloadStatePaused || stale.state == LCUpdaterAppDownloadStateFailed)) {
+            [self clearResumeDataForDownload:stale];
+            stale.resumeFileName = nil;
+            [_downloads removeObject:stale];
+            [_byURL removeObjectForKey:key];
+        }
+        for (LCUpdaterAppDownload *old in [_downloads copy]) {
+            if ((old.state == LCUpdaterAppDownloadStatePaused || old.state == LCUpdaterAppDownloadStateFailed) &&
+                [old.remoteURL.absoluteString isEqualToString:key]) {
+                [_downloads removeObject:old];
+            }
+        }
         LCUpdaterAppDownload *done = [[LCUpdaterAppDownload alloc] init];
         done.appName = request.appName;
         done.bundleIdentifier = request.bundleIdentifier;
@@ -619,7 +790,17 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (void)startTaskForDownload:(LCUpdaterAppDownload *)download resumeData:(nullable NSData *)resumeData {
     NSURLSessionDownloadTask *task = nil;
     if (resumeData.length) {
-        task = [_session downloadTaskWithResumeData:resumeData];
+        @try {
+            task = [_session downloadTaskWithResumeData:resumeData];
+        } @catch (NSException *exception) {
+            // Corrupt resume data throws NSInvalidArgumentException and
+            // would kill the whole LiveContainer process on this serial
+            // queue — drop it and start fresh instead (B2).
+            LCUpdaterLog(@"Download resume data corrupt, starting fresh: %@ %@ (%@)", download.appName, download.version, exception.reason ?: @"");
+            [self clearResumeDataForDownload:download];
+            download.resumeFileName = nil;
+            task = [_session downloadTaskWithRequest:[self requestForURL:download.remoteURL]];
+        }
     } else {
         task = [_session downloadTaskWithRequest:[self requestForURL:download.remoteURL]];
     }
@@ -633,6 +814,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return;
     }
     dispatch_async(_queue, ^{
+        if (download.verifying) {
+            // The file is already down and being verified (S7) — a pause
+            // now would only race the success completion a second away.
+            LCUpdaterLog(@"Download pause ignored during verification: %@ %@", download.appName, download.version);
+            return;
+        }
         if (download.state != LCUpdaterAppDownloadStateDownloading || !download.task) {
             return;
         }
@@ -644,6 +831,26 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 [self->_byTask removeObjectForKey:task];
                 download.task = nil;
                 download.pausing = NO;
+                if (download.state == LCUpdaterAppDownloadStateFinished) {
+                    // Already completed (the finish window): nothing to pause.
+                    [self postChangeNotification];
+                    return;
+                }
+                if (download.verifiedArchivePath.length) {
+                    // The download finished in the window between
+                    // didFinishDownloadingToURL: and this callback —
+                    // complete it as a success instead of leaving it
+                    // Paused forever with the batch never advancing (S2).
+                    [self clearResumeDataForDownload:download];
+                    download.resumeFileName = nil;
+                    [self completeDownload:download archivedFileURL:[NSURL fileURLWithPath:download.verifiedArchivePath] error:nil];
+                    return;
+                }
+                if (download.state != LCUpdaterAppDownloadStateDownloading) {
+                    // Already failed/cancelled by another path; do not overwrite.
+                    [self postChangeNotification];
+                    return;
+                }
                 download.state = LCUpdaterAppDownloadStatePaused;
                 if (resumeData.length) {
                     [self storeResumeData:resumeData forDownload:download];
@@ -704,6 +911,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return;
     }
     dispatch_async(_queue, ^{
+        if (download.verifying) {
+            // Same as pause (S7): the file is seconds from being
+            // archived; cancelling now would race the success
+            // completion. The finished archive can be deleted from
+            // the Downloads page.
+            LCUpdaterLog(@"Download cancel ignored during verification: %@ %@", download.appName, download.version);
+            return;
+        }
         if (download.state == LCUpdaterAppDownloadStateFinished || download.state == LCUpdaterAppDownloadStateCancelled) {
             return;
         }
@@ -752,7 +967,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         @"version": download.version ?: @"",
         @"bundleIdentifier": download.bundleIdentifier ?: @"",
         @"size": download.expectedSize ?: [NSNull null],
-        @"sha256": download.expectedSHA256 ?: @""
+        @"sha256": download.expectedSHA256 ?: @"",
+        @"received": @(download.receivedBytes)
     };
     [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
 }
@@ -782,14 +998,19 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *staleKeys = [NSMutableArray array];
     for (NSString *urlString in map) {
         NSDictionary *d = LCSafeDictionary(map[urlString]);
         NSURL *url = [NSURL URLWithString:urlString];
         NSString *fileName = LCSafeString(d[@"file"]);
         if (!url || !fileName.length) {
+            [staleKeys addObject:urlString];
             continue;
         }
         if (![fm fileExistsAtPath:[self resumeFilePathForFileName:fileName]]) {
+            // Resume file gone (user cleared Caches, or a failed save):
+            // drop the map entry too, or stale entries accumulate (N2).
+            [staleKeys addObject:urlString];
             continue;
         }
         LCUpdaterAppDownload *download = [[LCUpdaterAppDownload alloc] init];
@@ -802,8 +1023,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         download.state = LCUpdaterAppDownloadStatePaused;
         download.resumeFileName = fileName;
         download.expectedBytes = download.expectedSize.longLongValue;
+        download.receivedBytes = [LCSafeNumber(d[@"received"]) longLongValue];
         [_downloads addObject:download];
         _byURL[urlString] = download;
+    }
+    if (staleKeys.count) {
+        NSMutableDictionary *cleaned = [map mutableCopy];
+        [cleaned removeObjectsForKeys:staleKeys];
+        [[NSUserDefaults standardUserDefaults] setObject:cleaned forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
     }
 }
 
@@ -831,9 +1058,12 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
     });
 }
 
-/// The temp file is deleted after this returns, so verification and the
-/// move to the archive happen synchronously here (on the session
-/// delegate queue, never the main thread).
+/// The temp file is deleted after this returns, so it is first
+/// renamed (same volume, instant) to a ".part" staging file next to
+/// the archive. The expensive work — SHA-256 and pruning — then runs
+/// asynchronously on _queue (S7): doing it here, synchronously on the
+/// session delegate queue, froze other parallel downloads' progress
+/// for 1-2s on a 1 GB IPA. didCompleteWithError: defers to that pass.
 - (void)URLSession:(__unused NSURLSession *)session
       downloadTask:(NSURLSessionDownloadTask *)downloadTask
 didFinishDownloadingToURL:(NSURL *)location {
@@ -869,34 +1099,89 @@ didFinishDownloadingToURL:(NSURL *)location {
             download.finishErrorMessage = LCLocalized(@"下载大小与软件源声明的不一致，已取消保存。");
             return;
         }
-        if (download.expectedSHA256.length) {
-            NSString *sha = LCUpdaterSHA256OfFileAtPath(location.path);
-            if (!sha || [sha caseInsensitiveCompare:download.expectedSHA256] != NSOrderedSame) {
-                download.finishErrorMessage = LCLocalized(@"下载内容与软件源声明的 SHA-256 不一致，已取消保存。");
-                return;
-            }
-        }
         NSString *dir = [self archiveDirectory];
         if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
             download.finishErrorMessage = LCLocalized(@"无法创建下载目录。");
             return;
         }
-        NSString *fileName = [LCUpdaterAppDownloadManager archiveFileNameForAppName:download.appName version:download.version];
-        NSString *dest = [dir stringByAppendingPathComponent:fileName];
+        NSString *fileName = [LCUpdaterAppDownloadManager archiveFileNameForAppName:download.appName version:download.version bundleIdentifier:download.bundleIdentifier];
+        NSString *staged = [[dir stringByAppendingPathComponent:fileName] stringByAppendingString:@".part"];
+        // Same version re-downloaded (e.g. re-tagged): the old staging
+        // file, if any, is replaced.
+        if ([fm fileExistsAtPath:staged]) {
+            [fm removeItemAtPath:staged error:nil];
+        }
+        if (![fm moveItemAtPath:location.path toPath:staged error:nil]) {
+            download.finishErrorMessage = LCLocalized(@"无法保存下载的 IPA 文件。");
+            return;
+        }
+        download.stagedPath = staged;
+        download.receivedBytes = size;
+        download.expectedBytes = size;
+        // The verification pass below is enqueued before
+        // didCompleteWithError:'s block (the session calls it after
+        // this returns), so it always runs first on the serial queue —
+        // and it owns the completion. The ".part" file is invisible to
+        // the archive scan and is cleaned up at launch if a crash
+        // leaves it behind.
+        download.verifying = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(self->_queue, ^{
+            LCUpdaterAppDownloadManager *strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf verifyStagedDownload:download];
+            }
+        });
+    });
+}
+
+/// SHA-256 check, move to the archive, index, prune, complete. Must be
+/// called on _queue (dispatched from didFinishDownloadingToURL:).
+- (void)verifyStagedDownload:(LCUpdaterAppDownload *)download {
+    NSString *staged = download.stagedPath;
+    if (!staged.length) {
+        return; // already handled (pause/cancel path owns the state)
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (download.state != LCUpdaterAppDownloadStateDownloading) {
+        // Paused/cancelled while verification was queued: drop the
+        // staging file; the pause/cancel path owns the state now.
+        [fm removeItemAtPath:staged error:nil];
+        download.stagedPath = nil;
+        download.verifying = NO;
+        LCUpdaterLog(@"Staged download dropped (no longer downloading): %@ %@", download.appName, download.version);
+        return;
+    }
+    NSString *fileName = [LCUpdaterAppDownloadManager archiveFileNameForAppName:download.appName version:download.version bundleIdentifier:download.bundleIdentifier];
+    NSString *dest = [[self archiveDirectory] stringByAppendingPathComponent:fileName];
+    NSString *failure = nil;
+    if (download.expectedSHA256.length) {
+        NSString *sha = LCUpdaterSHA256OfFileAtPath(staged);
+        if (!sha || [sha caseInsensitiveCompare:download.expectedSHA256] != NSOrderedSame) {
+            failure = LCLocalized(@"下载内容与软件源声明的 SHA-256 不一致，已取消保存。");
+        }
+    }
+    if (!failure) {
         // Same version re-downloaded (e.g. re-tagged): replace the old file.
         if ([fm fileExistsAtPath:dest]) {
             [fm removeItemAtPath:dest error:nil];
         }
-        if (![fm moveItemAtPath:location.path toPath:dest error:nil]) {
-            download.finishErrorMessage = LCLocalized(@"无法保存下载的 IPA 文件。");
-            return;
+        if (![fm moveItemAtPath:staged toPath:dest error:nil]) {
+            failure = LCLocalized(@"无法保存下载的 IPA 文件。");
         }
-        [self recordArchiveIndexForFileName:fileName bundleIdentifier:download.bundleIdentifier];
-        download.verifiedArchivePath = dest;
-        download.receivedBytes = size;
-        download.expectedBytes = size;
-        [self pruneArchivesExceptPath:dest];
-    });
+    }
+    download.stagedPath = nil;
+    download.verifying = NO;
+    if (failure) {
+        [fm removeItemAtPath:staged error:nil];
+        download.finishErrorMessage = failure;
+        [self completeDownload:download archivedFileURL:nil error:LCUpdaterDownloadError(failure)];
+        return;
+    }
+    [self recordArchiveIndexForFileName:fileName bundleIdentifier:download.bundleIdentifier appName:download.appName version:download.version expectedSize:download.expectedSize expectedSHA256:download.expectedSHA256];
+    download.verifiedArchivePath = dest;
+    [self pruneArchivesExceptPath:dest];
+    [self completeDownload:download archivedFileURL:[NSURL fileURLWithPath:dest] error:nil];
 }
 
 - (void)URLSession:(__unused NSURLSession *)session
@@ -907,8 +1192,22 @@ didCompleteWithError:(nullable NSError *)error {
         if (!download) {
             return; // already handled (the pause path owns its transition)
         }
+        if (download.verifying) {
+            // The async verification pass (S7) was enqueued before this
+            // block and owns the completion; it always completes.
+            return;
+        }
         if (download.pausing) {
-            return; // resume-data block below is handling the pause
+            // Pause landed after the file was already archived (the
+            // finish/completion window): complete as a success, not
+            // as a pause (S2).
+            if (download.verifiedArchivePath.length) {
+                download.pausing = NO;
+                [self clearResumeDataForDownload:download];
+                download.resumeFileName = nil;
+                [self completeDownload:download archivedFileURL:[NSURL fileURLWithPath:download.verifiedArchivePath] error:nil];
+            }
+            return; // otherwise the resume-data block owns the transition
         }
         if (error) {
             if (error.code == NSURLErrorCancelled && [error.domain isEqualToString:NSURLErrorDomain]) {
@@ -941,17 +1240,20 @@ didCompleteWithError:(nullable NSError *)error {
 
 /// Per-app keep count, then the 2 GB global cap (oldest first). Never
 /// deletes the just-archived file or a path protected by an install
-/// handoff. Must be called on _queue.
+/// handoff. Groups by bundle ID (B1) — two apps that sanitize to the
+/// same display name are different apps; unindexed files fall back to
+/// the parsed display name. Must be called on _queue.
 - (void)pruneArchivesExceptPath:(nullable NSString *)exceptPath {
     NSUInteger keep = LCUpdaterAppArchiveKeepCount();
     NSArray<LCUpdaterArchivedIPA *> *all = [self scanArchivedIPAs]; // newest first
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableDictionary<NSString *, NSMutableArray<LCUpdaterArchivedIPA *> *> *byApp = [NSMutableDictionary dictionary];
     for (LCUpdaterArchivedIPA *item in all) {
-        NSMutableArray *group = byApp[item.appName];
+        NSString *key = item.bundleIdentifier.length ? item.bundleIdentifier : item.appName;
+        NSMutableArray *group = byApp[key];
         if (!group) {
             group = [NSMutableArray array];
-            byApp[item.appName] = group;
+            byApp[key] = group;
         }
         [group addObject:item];
     }
@@ -1003,13 +1305,17 @@ didCompleteWithError:(nullable NSError *)error {
 }
 
 - (void)deleteArchivedIPA:(LCUpdaterArchivedIPA *)archived completion:(nullable void (^)(BOOL success))completion {
+    [self deleteArchivedFileAtPath:archived.filePath completion:completion];
+}
+
+- (void)deleteArchivedFileAtPath:(NSString *)path completion:(nullable void (^)(BOOL success))completion {
     dispatch_async(_queue, ^{
         BOOL ok = NO;
-        if (archived.filePath.length && ![self isPathProtected:archived.filePath]) {
-            ok = [[NSFileManager defaultManager] removeItemAtPath:archived.filePath error:nil];
+        if (path.length && ![self isPathProtected:path]) {
+            ok = [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
             if (ok) {
-                [self removeArchiveIndexForFileName:archived.fileName];
-                LCUpdaterLog(@"Archive deleted: %@", archived.fileName);
+                [self removeArchiveIndexForFileName:path.lastPathComponent];
+                LCUpdaterLog(@"Archive deleted: %@", path.lastPathComponent);
             }
         }
         [self postChangeNotification];
@@ -1019,6 +1325,71 @@ didCompleteWithError:(nullable NSError *)error {
             });
         }
     });
+}
+
+/// Verify an archived file before installing it (S1): size against the
+/// expected size when the source declared one, SHA-256 when it did.
+/// Archives recorded before 1.5.17 carry no expected values, so they
+/// only get the basic sanity check (exists, non-empty). Runs on
+/// _queue; completion runs on the main queue.
+- (void)verifyArchivedFileAtPath:(NSString *)path
+                    expectedSize:(nullable NSNumber *)expectedSize
+                  expectedSHA256:(nullable NSString *)expectedSHA256
+                      completion:(void (^)(BOOL valid))completion {
+    if (!path.length) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO);
+            });
+        }
+        return;
+    }
+    dispatch_async(_queue, ^{
+        BOOL valid = YES;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        int64_t size = [(NSNumber *)attrs[NSFileSize] longLongValue];
+        if (!attrs || size <= 0) {
+            valid = NO;
+        } else if (expectedSize && size != expectedSize.longLongValue) {
+            valid = NO;
+            LCUpdaterLog(@"Archive verification failed (size %@ != %@): %@", @(size), expectedSize, path.lastPathComponent);
+        } else if (expectedSHA256.length) {
+            NSString *sha = LCUpdaterSHA256OfFileAtPath(path);
+            if (!sha || [sha caseInsensitiveCompare:expectedSHA256] != NSOrderedSame) {
+                valid = NO;
+                LCUpdaterLog(@"Archive verification failed (SHA mismatch): %@", path.lastPathComponent);
+            }
+        }
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(valid);
+            });
+        }
+    });
+}
+
+/// YES while the exact URL is queued in, or being downloaded by, a
+/// serial batch (S4). Runs on _queue.
+- (BOOL)isURLInBatch:(NSString *)urlString {
+    if (!urlString.length) {
+        return NO;
+    }
+    __block BOOL found = NO;
+    dispatch_sync(_queue, ^{
+        if ([self->_batchCurrent.remoteURL.absoluteString isEqualToString:urlString]) {
+            found = YES;
+            return;
+        }
+        for (NSDictionary *item in self->_batchQueue) {
+            LCUpdaterAppDownloadRequest *request = item[@"request"];
+            if ([request.remoteURL.absoluteString isEqualToString:urlString]) {
+                found = YES;
+                return;
+            }
+        }
+    });
+    return found;
 }
 
 - (void)clearAllArchivesWithCompletion:(nullable void (^)(NSUInteger deletedCount))completion {
@@ -1046,11 +1417,11 @@ didCompleteWithError:(nullable NSError *)error {
 #pragma mark - Batch
 
 - (void)downloadBatch:(NSArray<LCUpdaterAppDownloadRequest *> *)requests
-           completion:(void (^)(NSArray<LCUpdaterAppDownload *> *finished, NSArray<NSDictionary *> *failures))completion {
+           completion:(void (^)(NSArray<NSDictionary *> *finished, NSArray<NSDictionary *> *failures, NSArray<NSDictionary *> *cancelled))completion {
     if (requests.count == 0) {
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(@[], @[]);
+                completion(@[], @[], @[]);
             });
         }
         return;
@@ -1058,7 +1429,7 @@ didCompleteWithError:(nullable NSError *)error {
     dispatch_async(_queue, ^{
         self->_batchSerial++;
         NSString *token = [NSString stringWithFormat:@"batch-%lu", (unsigned long)self->_batchSerial];
-        self->_batchResults[token] = [@{@"finished": [NSMutableArray array], @"failures": [NSMutableArray array]} mutableCopy];
+        self->_batchResults[token] = [@{@"finished": [NSMutableArray array], @"failures": [NSMutableArray array], @"cancelled": [NSMutableArray array]} mutableCopy];
         if (completion) {
             self->_batchCompletions[token] = [completion copy];
         }
@@ -1087,14 +1458,15 @@ didCompleteWithError:(nullable NSError *)error {
     if (_batchQueue.count == 0) {
         for (NSString *token in [_batchCompletions allKeys]) {
             NSDictionary *result = _batchResults[token];
-            void (^completion)(NSArray *, NSArray *) = _batchCompletions[token];
+            void (^completion)(NSArray *, NSArray *, NSArray *) = _batchCompletions[token];
             [_batchResults removeObjectForKey:token];
             [_batchCompletions removeObjectForKey:token];
             if (completion) {
                 NSArray *finished = [result[@"finished"] copy] ?: @[];
                 NSArray *failures = [result[@"failures"] copy] ?: @[];
+                NSArray *cancelled = [result[@"cancelled"] copy] ?: @[];
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(finished, failures);
+                    completion(finished, failures, cancelled);
                 });
             }
         }
@@ -1114,14 +1486,28 @@ didCompleteWithError:(nullable NSError *)error {
             strongSelf->_batchCurrent = nil;
             NSMutableDictionary *result = strongSelf->_batchResults[token];
             if (error) {
-                // A single failure is skipped and collected — it never
-                // stalls the queue.
-                NSMutableArray *failures = result[@"failures"];
-                [failures addObject:@{@"request": request, @"error": error}];
-                LCUpdaterLog(@"Batch download failed, skipping: %@ %@ (%@)", request.appName, request.version, error.localizedDescription);
+                if ([error.domain isEqualToString:@"LCAppUpdater.AppDownloads"] && error.code == -999) {
+                    // Cancelled, not failed (S3): stop queueing the
+                    // rest of this batch and settle what it has. Only
+                    // this batch's queued items are dropped — another
+                    // batch sharing the queue is untouched.
+                    NSMutableArray *cancelled = result[@"cancelled"];
+                    [cancelled addObject:@{@"request": request}];
+                    NSIndexSet *sameBatch = [strongSelf->_batchQueue indexesOfObjectsPassingTest:^BOOL(NSDictionary *obj, __unused NSUInteger idx, __unused BOOL *stop) {
+                        return [obj[@"batch"] isEqualToString:token];
+                    }];
+                    [strongSelf->_batchQueue removeObjectsAtIndexes:sameBatch];
+                    LCUpdaterLog(@"Batch download cancelled, stopping queue: %@ %@", request.appName, request.version);
+                } else {
+                    // A single failure is skipped and collected — it never
+                    // stalls the queue.
+                    NSMutableArray *failures = result[@"failures"];
+                    [failures addObject:@{@"request": request, @"error": error}];
+                    LCUpdaterLog(@"Batch download failed, skipping: %@ %@ (%@)", request.appName, request.version, error.localizedDescription);
+                }
             } else {
                 NSMutableArray *finished = result[@"finished"];
-                [finished addObject:d];
+                [finished addObject:@{@"download": d, @"request": request}];
             }
             [strongSelf advanceBatch];
         });
