@@ -1139,7 +1139,14 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             if (!download) {
                 continue;
             }
-            [ipas addObject:@{@"name": assetName, @"url": download, @"size": LCSafeNumber(asset[@"size"]) ?: [NSNull null]}];
+            // 1.5.17: keep the asset digest so the app download can be
+            // verified by SHA-256, like the tweak self-update already is.
+            NSString *digest = LCSafeString(asset[@"digest"]);
+            NSString *sha = nil;
+            if ([digest hasPrefix:@"sha256:"]) {
+                sha = [digest substringFromIndex:@"sha256:".length];
+            }
+            [ipas addObject:@{@"name": assetName, @"url": download, @"size": LCSafeNumber(asset[@"size"]) ?: [NSNull null], @"sha256": sha ?: [NSNull null]}];
         }
         if (ipas.count == 0) {
             continue;
@@ -1152,6 +1159,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             entry.localizedDescription = body;
             entry.downloadURL = ipa[@"url"];
             entry.size = LCSafeNumber(ipa[@"size"]);
+            entry.assetSHA256 = LCSafeString(ipa[@"sha256"]);
             entry.sourceName = status.name;
             entry.sourceURL = repo.pageURL;
             entry.prerelease = prerelease;
