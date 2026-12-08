@@ -25,6 +25,7 @@ LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class s
         *outSelector = NULL;
     }
     if (!utils) {
+        LCUpdaterLog(@"Signing API unavailable");
         return LCUpdaterSigningNoAPI;
     }
     // 1.5.18: LC renamed the signing entry — current LC exposes
@@ -40,14 +41,13 @@ LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class s
     } else if ([utils respondsToSelector:oldSel]) {
         signSel = oldSel;
     } else {
+        LCUpdaterLog(@"Signing API unavailable");
         return LCUpdaterSigningNoAPI;
-    }
-    if (outSelector) {
-        *outSelector = signSel;
     }
     SEL certSel = NSSelectorFromString(@"certificateData");
     SEL passSel = NSSelectorFromString(@"certificatePassword");
     if (![utils respondsToSelector:certSel] || !shared || ![shared respondsToSelector:passSel]) {
+        LCUpdaterLog(@"Signing certificate unavailable");
         return LCUpdaterSigningNoCertificate;
     }
     NSData *cert = nil;
@@ -56,11 +56,16 @@ LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class s
         cert = ((LCIdImp)objc_msgSend)(utils, certSel);
         pass = ((LCIdImp)objc_msgSend)(shared, passSel);
     } @catch (__unused NSException *exception) {
+        LCUpdaterLog(@"Signing certificate unavailable");
         return LCUpdaterSigningNoCertificate;
     }
     if (![cert isKindOfClass:[NSData class]] || cert.length == 0 ||
         ![pass isKindOfClass:[NSString class]] || pass.length == 0) {
+        LCUpdaterLog(@"Signing certificate unavailable");
         return LCUpdaterSigningNoCertificate;
+    }
+    if (outSelector) {
+        *outSelector = signSel;
     }
     LCUpdaterLog(@"Signing selector resolved: %@", NSStringFromSelector(signSel));
     return LCUpdaterSigningReady;

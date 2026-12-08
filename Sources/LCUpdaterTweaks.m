@@ -19,7 +19,7 @@
 NSString * const LCUpdaterTweakSourcesDefaultsKey = @"LCAppUpdaterTweakSources";
 
 typedef id (*LCTweakIdImp)(id, SEL);
-typedef void (*LCTweakSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *));
+typedef id (*LCTweakSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *));
 
 static NSError *LCTweakError(NSString *message) {
     return [NSError errorWithDomain:@"LCAppUpdater.Tweaks" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"未知错误")}];
@@ -687,7 +687,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         return;
     }
     if (readiness != LCUpdaterSigningReady) {
-        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书。"));
+        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书。请先在 LC 中配置证书。"));
         return;
     }
     @try {

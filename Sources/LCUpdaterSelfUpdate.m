@@ -934,7 +934,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         return;
     }
     if (readiness != LCUpdaterSigningReady) {
-        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
+        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
         return;
     }
 
@@ -1045,7 +1045,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         return;
     }
     if (readiness != LCUpdaterSigningReady) {
-        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
+        done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
         return;
     }
     NSString *label = version.length ? version : LCLocalized(@"新版本");
