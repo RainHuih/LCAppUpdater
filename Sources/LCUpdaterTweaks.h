@@ -40,6 +40,12 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
 @property (nonatomic, copy, nullable) NSString *assetName;  // github: .dylib asset, optional
 @property (nonatomic, copy) NSString *installedVersion;     // "" = unknown
 @property (nonatomic, copy) NSString *installedSHA256;      // "" = unknown
+/// 1.5.16: HEAD baseline for direct/.deb sources — the ETag, Last-Modified
+/// and Content-Length seen on the last check. When the next HEAD matches,
+/// the file is unchanged and the full download is skipped.
+@property (nonatomic, copy, nullable) NSString *headETag;
+@property (nonatomic, copy, nullable) NSString *headLastModified;
+@property (nonatomic, strong, nullable) NSNumber *headContentLength;
 + (instancetype)sourceWithKind:(NSString *)kind;
 - (NSDictionary *)dictionaryValue;
 + (nullable instancetype)fromDictionary:(id)dict;
@@ -136,6 +142,30 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL success, NSString *message, BOOL needsRestart))completion;
+
+/// Persistent update backups (1.5.16, Livebox idea): before a tweak dylib
+/// is replaced, the current file is copied aside; the last 3 per tweak are
+/// kept. A backup is best-effort — it must never block the update itself.
+/// Backups live next to the Tweaks root (LCAppUpdaterTweakBackups), never
+/// inside it, so they are never listed as tweaks.
+- (nullable NSString *)tweakBackupsRootPath;
+/// Date of the newest backup for a tweak, or nil when none exists.
+/// The file name is a yyyyMMdd-HHmmss timestamp, so the newest file is
+/// the newest backup.
+- (nullable NSDate *)latestBackupDateForRelativePath:(NSString *)relativePath;
+/// Copies the dylib at `destination` aside as a backup (keyed by its path
+/// relative to the Tweaks root, ".disabled" stripped), then prunes older
+/// backups to the last 3. No-op when the destination is not under the
+/// Tweaks root or the copy fails.
+- (void)backupDylibAtDestination:(NSString *)destination;
+/// Reinstalls the newest backup for a tweak through the same sign flow as
+/// an update (which first backs up the current file, so a rollback is
+/// itself reversible). On success the registry's recorded version/SHA are
+/// cleared — the backup's version is unknown, so the next check offers the
+/// update again instead of reporting "up to date". Completion runs on the
+/// main queue.
+- (void)rollbackItem:(LCUpdaterTweakItem *)item
+          completion:(void (^)(BOOL success, NSString * _Nullable message, BOOL needsRestart))completion;
 
 /// Records a plugin self-update in the tweak registry (1.5.10). The
 /// self-update replaces LCAppUpdater.dylib directly, bypassing the Tweaks

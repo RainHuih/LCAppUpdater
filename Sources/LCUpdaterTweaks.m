@@ -6,6 +6,7 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterDeb.h"
 #import "LCUpdaterLocalization.h"
+#import "LCUpdaterLog.h"
 #import "LCUpdaterMachO.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterService.h"
@@ -93,6 +94,15 @@ static void LCTweakTryPatchRPath(NSString *path) {
     }
     dict[@"installedVersion"] = self.installedVersion ?: @"";
     dict[@"installedSHA256"] = self.installedSHA256 ?: @"";
+    if (self.headETag.length) {
+        dict[@"headETag"] = self.headETag;
+    }
+    if (self.headLastModified.length) {
+        dict[@"headLastModified"] = self.headLastModified;
+    }
+    if (self.headContentLength) {
+        dict[@"headContentLength"] = self.headContentLength;
+    }
     return dict;
 }
 + (nullable instancetype)fromDictionary:(id)dict {
@@ -111,6 +121,9 @@ static void LCTweakTryPatchRPath(NSString *path) {
     source.assetName = LCSafeString(d[@"assetName"]);
     source.installedVersion = LCSafeString(d[@"installedVersion"]) ?: @"";
     source.installedSHA256 = LCSafeString(d[@"installedSHA256"]) ?: @"";
+    source.headETag = LCSafeString(d[@"headETag"]);
+    source.headLastModified = LCSafeString(d[@"headLastModified"]);
+    source.headContentLength = LCSafeNumber(d[@"headContentLength"]);
     return source;
 }
 @end
@@ -727,6 +740,135 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 // Update checks
 // ---------------------------------------------------------------------------
 
+/// Pulls a displayable version out of a download file name, e.g.
+/// "Foo_1.5.0.dylib" -> "1.5.0" or "Bar-2.3.1.deb" -> "2.3.1". Direct
+/// sources have no Release metadata, so the file name is the only version
+/// signal (1.5.16, Livebox idea). Returns nil when the name carries no
+/// dotted version.
+static NSString *LCUpdaterVersionFromFileName(NSString *fileName) {
+    if (!fileName.length) {
+        return nil;
+    }
+    static NSRegularExpression *regex;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        regex = [NSRegularExpression regularExpressionWithPattern:@"(\\d+(?:\\.\\d+){1,2})" options:0 error:nil];
+    });
+    NSTextCheckingResult *match = [regex firstMatchInString:fileName options:0 range:NSMakeRange(0, fileName.length)];
+    if (!match || match.numberOfRanges < 2) {
+        return nil;
+    }
+    return [fileName substringWithRange:[match rangeAtIndex:1]];
+}
+
+/// Header lookup that does not depend on the server's casing of the field
+/// name (allHeaderFields preserves whatever the server sent).
+- (nullable NSString *)headerValue:(NSString *)name fromResponse:(NSHTTPURLResponse *)response {
+    for (NSString *key in response.allHeaderFields) {
+        if ([key caseInsensitiveCompare:name] == NSOrderedSame) {
+            id value = response.allHeaderFields[key];
+            return [value isKindOfClass:[NSString class]] ? value : nil;
+        }
+    }
+    return nil;
+}
+
+/// YES only when the source has a stored baseline AND every header the
+/// server actually sent matches it. A response with none of ETag /
+/// Last-Modified / Content-Length, or a source with no baseline, can never
+/// prove the file is unchanged — the caller must download.
+- (BOOL)headBaselineMatchesSource:(LCUpdaterTweakSource *)source response:(NSHTTPURLResponse *)response {
+    BOOL sawAny = NO;
+    NSString *etag = [self headerValue:@"ETag" fromResponse:response];
+    if (etag.length) {
+        sawAny = YES;
+        if (!source.headETag.length || ![etag isEqualToString:source.headETag]) {
+            return NO;
+        }
+    }
+    NSString *modified = [self headerValue:@"Last-Modified" fromResponse:response];
+    if (modified.length) {
+        sawAny = YES;
+        if (!source.headLastModified.length || ![modified isEqualToString:source.headLastModified]) {
+            return NO;
+        }
+    }
+    NSString *length = [self headerValue:@"Content-Length" fromResponse:response];
+    if (length.length) {
+        sawAny = YES;
+        if (!source.headContentLength || source.headContentLength.longLongValue != length.longLongValue) {
+            return NO;
+        }
+    }
+    return sawAny;
+}
+
+/// Records whatever the server sent (missing fields keep their old value)
+/// and persists the source, so the next HEAD has something to compare
+/// against. Called after a successful check that produced a result.
+- (void)updateHeadBaselineForSource:(LCUpdaterTweakSource *)source
+                       fromResponse:(nullable NSHTTPURLResponse *)response
+                       relativePath:(NSString *)relativePath {
+    if (!source || !response || !relativePath.length) {
+        return;
+    }
+    NSString *etag = [self headerValue:@"ETag" fromResponse:response];
+    if (etag.length) {
+        source.headETag = etag;
+    }
+    NSString *modified = [self headerValue:@"Last-Modified" fromResponse:response];
+    if (modified.length) {
+        source.headLastModified = modified;
+    }
+    NSString *length = [self headerValue:@"Content-Length" fromResponse:response];
+    if (length.length) {
+        source.headContentLength = @(length.longLongValue);
+    }
+    [self saveSource:source forRelativePath:relativePath];
+}
+
+/// 1.5.16 (Livebox idea): ask the server for headers first. When the
+/// ETag / Last-Modified / Content-Length all match the baseline stored
+/// from the last check, the file has not changed: report "no update"
+/// without downloading it. Any HEAD failure, missing metadata, or mismatch
+/// runs `download` instead — a HEAD problem must never be reported as
+/// "no update".
+- (void)checkDirectOrDebByHead:(LCUpdaterTweakItem *)item
+                        source:(LCUpdaterTweakSource *)source
+                           url:(NSURL *)url
+                      download:(void (^)(NSHTTPURLResponse * _Nullable headResponse))download
+                          done:(void (^)(LCUpdaterTweakUpdateInfo * _Nullable, NSError * _Nullable))done {
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterSelfUpdate sharedUpdater] headRequestForURL:url completion:^(NSHTTPURLResponse *response, NSError *error) {
+        LCUpdaterTweakManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (!error && response.statusCode < 400 &&
+            // The installed SHA must be known: with an unknown installed
+            // file the remote being unchanged does not prove the installed
+            // file matches it, so fall through to the download (which
+            // reports "available" for an unknown install, as before).
+            source.installedSHA256.length > 0 &&
+            [strongSelf headBaselineMatchesSource:source response:response]) {
+            // Unchanged since the last check: no download, no update.
+            LCUpdaterLog(@"HEAD unchanged, skipped download: %@", url.absoluteString);
+            LCUpdaterTweakUpdateInfo *result = [[LCUpdaterTweakUpdateInfo alloc] init];
+            result.available = NO;
+            result.unknownInstalled = source.installedSHA256.length == 0;
+            result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
+            result.sha256 = source.installedSHA256;
+            result.size = source.headContentLength;
+            result.downloadURL = url;
+            done(result, nil);
+            return;
+        }
+        if (download) {
+            download(response);
+        }
+    }];
+}
+
 - (void)checkUpdateForItem:(LCUpdaterTweakItem *)item
                 completion:(void (^)(LCUpdaterTweakUpdateInfo *, NSError *))completion {
     // Stamp every result with the source it was checked against, so an
@@ -799,7 +941,13 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
             done(nil, LCTweakError(LCLocalized(@"不是有效的 URL。")));
             return;
         }
-        [[LCUpdaterSelfUpdate sharedUpdater] downloadDataFromURL:url accept:@"*/*" completion:^(NSData *data, NSInteger status, NSError *error) {
+        // 1.5.16: HEAD first — when the server's ETag / Last-Modified /
+        // Content-Length still match the stored baseline, the file has not
+        // changed and the full download below is skipped. The download
+        // only runs when the HEAD says the file may have changed, or when
+        // the server gives no usable HEAD metadata at all.
+        void (^download)(NSHTTPURLResponse *) = ^(NSHTTPURLResponse *headResponse) {
+            [[LCUpdaterSelfUpdate sharedUpdater] downloadDataFromURL:url accept:@"*/*" completion:^(NSData *data, NSInteger status, NSError *error) {
             if (error || status >= 400 || !data.length) {
                 done(nil, error ?: LCTweakError(LCLocalizedFormat(@"下载失败（HTTP %ld）。", (long)status)));
                 return;
@@ -817,6 +965,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                 result.size = @(data.length);
                 result.downloadURL = url;
                 result.downloadedData = data;
+                result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
+                [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
                 done(result, nil);
                 return;
             }
@@ -871,8 +1021,12 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                 [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
                 result.extractedDylibPaths = nil;
             }
+            result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
+            [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
             done(result, nil);
-        }];
+            }];
+        };
+        [self checkDirectOrDebByHead:item source:source url:url download:download done:done];
         return;
     }
     done(nil, LCTweakError(LCLocalized(@"未知的更新源类型。")));
@@ -907,6 +1061,191 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Update backups (1.5.16, Livebox idea)
+// ---------------------------------------------------------------------------
+
+- (nullable NSString *)tweakBackupsRootPath {
+    NSString *root = [self tweaksRootPath];
+    if (!root.length) {
+        return nil;
+    }
+    return [[root stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"LCAppUpdaterTweakBackups"];
+}
+
+- (nullable NSString *)backupDirectoryForRelativePath:(NSString *)relativePath {
+    NSString *root = [self tweakBackupsRootPath];
+    if (!root.length || !relativePath.length) {
+        return nil;
+    }
+    return [root stringByAppendingPathComponent:relativePath];
+}
+
+/// File names are timestamps, so a plain sort is chronological.
+- (NSArray<NSString *> *)backupFileNamesInDirectory:(NSString *)dir {
+    NSArray<NSString *> *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    if (!names.count) {
+        return @[];
+    }
+    return [names sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+}
+
+- (void)pruneBackupsInDirectory:(NSString *)dir keep:(NSUInteger)keep {
+    NSArray<NSString *> *sorted = [self backupFileNamesInDirectory:dir];
+    if (sorted.count <= keep) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSUInteger i = 0; i < sorted.count - keep; i++) {
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:sorted[i]] error:nil];
+    }
+}
+
+- (nullable NSDate *)dateFromBackupFileName:(NSString *)name {
+    // "20261208-130500.dylib" (or "20261208-130500-2.dylib" on a
+    // same-second collision): the first 15 characters are the timestamp.
+    if (name.length < 15) {
+        return nil;
+    }
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.dateFormat = @"yyyyMMdd-HHmmss";
+    return [formatter dateFromString:[name substringToIndex:15]];
+}
+
+- (nullable NSString *)latestBackupPathForRelativePath:(NSString *)relativePath {
+    NSString *dir = [self backupDirectoryForRelativePath:relativePath];
+    if (!dir.length) {
+        return nil;
+    }
+    NSArray<NSString *> *sorted = [self backupFileNamesInDirectory:dir];
+    if (!sorted.count) {
+        return nil;
+    }
+    NSString *candidate = [dir stringByAppendingPathComponent:sorted.lastObject];
+    return [[NSFileManager defaultManager] fileExistsAtPath:candidate] ? candidate : nil;
+}
+
+- (nullable NSDate *)latestBackupDateForRelativePath:(NSString *)relativePath {
+    NSString *path = [self latestBackupPathForRelativePath:relativePath];
+    if (!path.length) {
+        return nil;
+    }
+    return [self dateFromBackupFileName:path.lastPathComponent];
+}
+
+- (void)backupDylibAtDestination:(NSString *)destination {
+    if (!destination.length) {
+        return;
+    }
+    NSString *root = [self tweaksRootPath];
+    if (!root.length) {
+        return;
+    }
+    NSString *prefix = [root stringByAppendingString:@"/"];
+    if (![destination hasPrefix:prefix]) {
+        return;
+    }
+    NSString *relativePath = [destination substringFromIndex:prefix.length];
+    // A disabled tweak installs to "Foo.dylib.disabled"; the backup key is
+    // the tweak's own path, so the rollback lookup finds it.
+    if ([relativePath hasSuffix:@".disabled"]) {
+        relativePath = [relativePath substringToIndex:relativePath.length - 9];
+    }
+    if (!relativePath.length) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:destination]) {
+        return;
+    }
+    NSString *dir = [self backupDirectoryForRelativePath:relativePath];
+    if (!dir.length) {
+        return;
+    }
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        LCUpdaterLog(@"Backup failed for %@: cannot create backup directory", relativePath);
+        return;
+    }
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *stamp = [formatter stringFromDate:[NSDate date]];
+    NSString *name = [stamp stringByAppendingString:@".dylib"];
+    NSString *target = [dir stringByAppendingPathComponent:name];
+    NSUInteger suffix = 2;
+    while ([fm fileExistsAtPath:target]) {
+        target = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%lu.dylib", stamp, (unsigned long)suffix]];
+        suffix++;
+    }
+    if (![fm copyItemAtPath:destination toPath:target error:nil]) {
+        LCUpdaterLog(@"Backup failed for %@: copy failed", relativePath);
+        return;
+    }
+    [self pruneBackupsInDirectory:dir keep:3];
+}
+
+- (void)rollbackItem:(LCUpdaterTweakItem *)item
+          completion:(void (^)(BOOL, NSString *, BOOL))completion {
+    void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
+        if (item) {
+            LCUpdaterLog(@"Rollback %@: %@", item.displayName, ok ? @"succeeded" : (message ?: @"failed"));
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(ok, message, restart);
+            }
+        });
+    };
+    if (!item || item.isFolder || item.isFramework || item.isTweakLoader) {
+        done(NO, LCLocalized(@"这个插件不能回退。"), NO);
+        return;
+    }
+    NSString *backup = [self latestBackupPathForRelativePath:item.relativePath];
+    if (!backup.length) {
+        done(NO, LCLocalized(@"没有可回退的备份。"), NO);
+        return;
+    }
+    NSDate *backupDate = [self dateFromBackupFileName:backup.lastPathComponent];
+    NSData *data = [NSData dataWithContentsOfFile:backup];
+    if (!data.length || !LCUpdaterDataIsMachODylib(data)) {
+        done(NO, LCLocalized(@"备份文件已损坏，无法回退。"), NO);
+        return;
+    }
+    BOOL needsRestart = item.isGlobal;
+    // Same date+time format as the Manage page's backup row.
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:LCUpdaterUsesEnglish() ? @"en_US" : @"zh_CN"];
+    formatter.dateStyle = NSDateFormatterMediumStyle;
+    formatter.timeStyle = NSDateFormatterShortStyle;
+    NSString *label = [formatter stringFromDate:backupDate ?: [NSDate date]];
+    [[LCUpdaterSelfUpdate sharedUpdater] installDylibData:data
+                                            toDestination:item.fullPath
+                                             versionLabel:nil
+                                             needsRestart:needsRestart
+                                               completion:^(BOOL success, NSString *message, BOOL restart) {
+        if (!success) {
+            done(NO, message, NO);
+            return;
+        }
+        // The backup's version is unknown: clear the recorded version and
+        // SHA so the next check offers the update again instead of
+        // reporting "up to date" for a version that is no longer
+        // installed. The cached result belongs to the replaced file.
+        LCUpdaterTweakSource *source = [self sourceForRelativePath:item.relativePath];
+        if (source) {
+            source.installedVersion = @"";
+            source.installedSHA256 = @"";
+            [self saveSource:source forRelativePath:item.relativePath];
+        }
+        [self discardCachedUpdateResultsForRelativePath:item.relativePath];
+        NSString *result = needsRestart
+            ? LCLocalizedFormat(@"已回退到 %@ 的备份。请重启 LiveContainer 后生效。", label)
+            : LCLocalizedFormat(@"已回退到 %@ 的备份。下次启动对应 App 时生效。", label);
+        done(YES, result, restart);
+    }];
+}
+
 // Install
 // ---------------------------------------------------------------------------
 
@@ -1051,6 +1390,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL, NSString *, BOOL))completion {
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
+        if (item) {
+            LCUpdaterLog(@"Install %@: %@", item.displayName, ok ? @"succeeded" : (message ?: @"failed"));
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
                 completion(ok, message, restart);

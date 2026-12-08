@@ -34,11 +34,28 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSelfUpdateDidChangeNotification;
 
 - (nullable NSString *)installedDylibPath;
 
+/// 1.5.16: GitHub rate-limit backoff (Livebox idea). When the API answers
+/// 429 — or a 403 that says "rate limit" — further GitHub checks are
+/// skipped for 15 minutes instead of hammering the API on every refresh.
+/// The deadline is persisted, so a relaunch does not reset it.
++ (BOOL)isGitHubRateLimited;
++ (nullable NSDate *)gitHubRateLimitedUntil;
++ (void)noteGitHubRateLimited;
+/// Message for a skipped check, with the remaining minutes.
++ (NSString *)gitHubRateLimitMessage;
+
 /// Raw download through the same session (token + redirect handling) used
 /// for self-update. Completion runs on an arbitrary queue.
 - (void)downloadDataFromURL:(NSURL *)url
                      accept:(nullable NSString *)accept
                  completion:(void (^)(NSData * _Nullable data, NSInteger status, NSError * _Nullable error))completion;
+
+/// HEAD request through the same session: returns the response headers
+/// without downloading the body. The tweak direct/.deb check uses it to
+/// skip a full download when the file has not changed. Completion runs on
+/// an arbitrary queue.
+- (void)headRequestForURL:(NSURL *)url
+               completion:(void (^)(NSHTTPURLResponse * _Nullable response, NSError * _Nullable error))completion;
 
 /// Find the newest applicable Release for one `.dylib` in an arbitrary
 /// GitHub repo. The asset is resolved by exact `assetName`, then by the

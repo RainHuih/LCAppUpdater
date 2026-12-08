@@ -538,6 +538,40 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"重命名文件夹后，使用它的 App 需要重新选择文件夹。": @"After renaming a folder, apps using it need to pick the folder again.",
             @"链接必须以 .%@ 结尾。": @"The link must end with .%@.",
             @"预览": @"Preview",
+            // 1.5.16 (item 5): backup before update + rollback.
+            @"回退到上一版本": @"Roll Back to Previous Version",
+            @"备份于 %@": @"Backed up on %@",
+            @"这个插件不能回退。": @"This tweak cannot be rolled back.",
+            @"没有可回退的备份。": @"No backup available to roll back to.",
+            @"备份文件已损坏，无法回退。": @"The backup file is damaged and cannot be restored.",
+            @"回退插件": @"Roll Back Tweak",
+            @"将恢复到 %@ 的备份，当前版本会先备份起来，之后还可以再回退回来。": @"This will restore the backup from %@. The current version will be backed up first, so you can roll back again afterwards.",
+            @"回退": @"Roll Back",
+            @"正在回退插件": @"Rolling Back Tweak",
+            @"正在恢复备份并重新签名…": @"Restoring the backup and re-signing…",
+            @"回退完成": @"Rollback Complete",
+            @"回退失败": @"Rollback Failed",
+            @"已回退到 %@ 的备份。请重启 LiveContainer 后生效。": @"Rolled back to the backup from %@. Restart LiveContainer for it to take effect.",
+            @"已回退到 %@ 的备份。下次启动对应 App 时生效。": @"Rolled back to the backup from %@. It will take effect the next time the app starts.",
+            // 1.5.16 (item 7): GitHub rate-limit backoff.
+            @"GitHub API 限流中，请 %ld 分钟后再试。": @"GitHub API is rate-limited. Please try again in %ld minute(s).",
+            // 1.5.16 (item 9): configurable refresh interval.
+            @"源刷新间隔": @"Source Refresh Interval",
+            @"15 分钟": @"15 minutes",
+            @"1 小时": @"1 hour",
+            @"8 小时": @"8 hours",
+            @"每次都刷新": @"Always refresh",
+            @"超过间隔的源才会在下次打开时重新下载；下拉刷新和刷新按钮总会强制刷新。": @"Sources older than the interval are re-downloaded on next open; pull-to-refresh and the refresh button always force a refresh.",
+            // 1.5.16 (item 10): diagnostics log.
+            @"诊断": @"Diagnostics",
+            @"查看日志": @"View Log",
+            @"日志": @"Log",
+            @"清空": @"Clear",
+            @"日志为空。": @"The log is empty.",
+            @"日志为空": @"Log Empty",
+            @"还没有任何日志可以导出。": @"There is no log to export yet.",
+            @"清空日志": @"Clear Log",
+            @"确定要清空日志吗？此操作无法撤销。": @"Are you sure you want to clear the log? This cannot be undone.",
         };
     });
     return strings;

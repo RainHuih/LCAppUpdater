@@ -4,6 +4,7 @@
 #import "LCUpdaterSelfUpdate.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterLocalization.h"
+#import "LCUpdaterLog.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterReleaseSelection.h"
 #import "LCUpdaterService.h"
@@ -29,6 +30,9 @@ static const NSUInteger LCUpdaterReleasePageSize = 100;
 static const NSUInteger LCUpdaterReleaseMaxPages = 5;
 static const NSTimeInterval LCUpdaterReleasePageCacheTTL = 60;
 static const NSUInteger LCUpdaterReleasePageCacheLimit = 200;
+/// 1.5.16: how long GitHub checks stay paused after a rate limit.
+static const NSTimeInterval LCUpdaterGitHubRateLimitBackoff = 15 * 60;
+static NSString * const LCUpdaterGitHubRateLimitedUntilKey = @"LCAppUpdaterGitHubRateLimitedUntil";
 
 typedef void (^LCUpdaterReleasePageCompletion)(NSArray<NSDictionary *> * _Nullable releases,
                                                NSError * _Nullable error);
@@ -116,6 +120,19 @@ didCompleteWithError:(NSError *)error {
 
 static NSError *LCUpdateError(NSString *message) {
     return [NSError errorWithDomain:@"LCAppUpdater.SelfUpdate" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"更新失败")}];
+}
+
+/// YES when a GitHub API response says "rate limit": a Retry-After header,
+/// or "rate limit" in the API's error message. A bare 403 does not count —
+/// it is usually a private repo or a bad token.
+static BOOL LCUpdaterResponseIndicatesRateLimit(NSHTTPURLResponse *http, id json) {
+    for (NSString *key in http.allHeaderFields) {
+        if ([key caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) {
+            return YES;
+        }
+    }
+    NSString *message = LCSafeString(LCSafeDictionary(json)[@"message"]);
+    return message.length && [message.lowercaseString rangeOfString:@"rate limit"].location != NSNotFound;
 }
 
 // Best-effort rpath patch for a staged replacement, mirroring the import
@@ -221,6 +238,31 @@ static NSString *LCStripTag(NSString *tag) {
         instance = [[LCUpdaterSelfUpdate alloc] init];
     });
     return instance;
+}
+
++ (BOOL)isGitHubRateLimited {
+    NSDate *until = [self gitHubRateLimitedUntil];
+    return until && [[NSDate date] compare:until] == NSOrderedAscending;
+}
+
++ (nullable NSDate *)gitHubRateLimitedUntil {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:LCUpdaterGitHubRateLimitedUntilKey];
+    return [stored isKindOfClass:[NSDate class]] ? stored : nil;
+}
+
++ (void)noteGitHubRateLimited {
+    [[NSUserDefaults standardUserDefaults] setObject:[NSDate dateWithTimeIntervalSinceNow:LCUpdaterGitHubRateLimitBackoff]
+                                              forKey:LCUpdaterGitHubRateLimitedUntilKey];
+    LCUpdaterLog(@"GitHub rate limit noted; GitHub checks paused 15 min");
+}
+
++ (NSString *)gitHubRateLimitMessage {
+    NSDate *until = [self gitHubRateLimitedUntil];
+    NSInteger minutes = 15;
+    if (until) {
+        minutes = MAX(1, (NSInteger)ceil([until timeIntervalSinceNow] / 60.0));
+    }
+    return LCLocalizedFormat(@"GitHub API 限流中，请 %ld 分钟后再试。", (long)minutes);
 }
 
 - (instancetype)init {
@@ -434,12 +476,30 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             });
             return;
         }
+        if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+            // Do not spend a request while the API is paused: answer every
+            // waiter with the backoff message instead of hitting GitHub.
+            NSArray *blocks = [self->_pending copy];
+            [self->_pending removeAllObjects];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSError *rateError = LCUpdateError([LCUpdaterSelfUpdate gitHubRateLimitMessage]);
+                for (void (^block)(LCUpdaterSelfUpdateInfo *, NSError *) in blocks) {
+                    block(nil, rateError);
+                }
+            });
+            return;
+        }
         self->_checking = YES;
         self->_lastAttempt = [NSDate date];
         NSString *repo = self.repositoryFullName;
         NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", repo]];
         [self fetchJSON:url completion:^(id json, NSInteger status, NSError *error) {
             void (^finish)(LCUpdaterSelfUpdateInfo *, NSError *) = ^(LCUpdaterSelfUpdateInfo *info, NSError *err) {
+                if (info) {
+                    LCUpdaterLog(@"Plugin update check: %@", info.isNewer ? [NSString stringWithFormat:@"newer version %@", info.version] : @"up to date");
+                } else if (err) {
+                    LCUpdaterLog(@"Plugin update check failed: %@", err.localizedDescription);
+                }
                 dispatch_async(self->_queue, ^{
                     self->_checking = NO;
                     if (info) {
@@ -514,6 +574,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         if (data.length) {
             json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         }
+        // 1.5.16: a 429 is always a rate limit; a 403 only when the
+        // response says so (Retry-After header or "rate limit" in the API
+        // message) — a plain 403 is usually a private repo or a bad token,
+        // which must not pause every check.
+        if (status == 429 || (status == 403 && LCUpdaterResponseIndicatesRateLimit(http, json))) {
+            [LCUpdaterSelfUpdate noteGitHubRateLimited];
+        }
         completion(json, status, nil);
     }];
     [task resume];
@@ -527,6 +594,23 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
         if (completion) {
             completion(data, http.statusCode, error);
+        }
+    }];
+    [task resume];
+}
+
+- (void)headRequestForURL:(NSURL *)url
+               completion:(void (^)(NSHTTPURLResponse *, NSError *))completion {
+    // requestForURL builds a GET; a HEAD is the same request with the
+    // method swapped (same User-Agent, same token rule — the token is only
+    // ever attached for api.github.com, never for arbitrary hosts).
+    NSMutableURLRequest *request = [self requestForURL:url accept:@"*/*"];
+    request.HTTPMethod = @"HEAD";
+    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        (void)data; // a HEAD has no body by definition
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        if (completion) {
+            completion(http, error);
         }
     }];
     [task resume];
@@ -741,6 +825,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             releases, assetName, preferredAssetName, NO);
         return selection != nil && !selection.isPrerelease;
     };
+    if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+        finishOnMain(nil, LCUpdateError([LCUpdaterSelfUpdate gitHubRateLimitMessage]));
+        return;
+    }
     [self fetchReleasesForRepo:normalized decision:stopWhenStableMatch completion:^(NSArray<NSDictionary *> *releases, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) {
@@ -793,6 +881,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             }
         });
     };
+    if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+        finishOnMain(nil, LCUpdateError([LCUpdaterSelfUpdate gitHubRateLimitMessage]));
+        return;
+    }
     [self fetchReleasesForRepo:normalized decision:nil completion:^(NSArray<NSDictionary *> *releases, NSError *error) {
         if (error) {
             finishOnMain(nil, error);
@@ -965,6 +1057,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
           needsRestart:(BOOL)needsRestart
             completion:(void (^)(BOOL, NSString *, BOOL))completion {
     NSFileManager *fm = [NSFileManager defaultManager];
+    // 1.5.16: keep a persistent backup (last 3 per tweak) before replacing,
+    // so a bad update can be rolled back from the Manage page. Best-effort:
+    // a backup failure must never block the update — the transient
+    // .rollback copy below is the one the atomic replace depends on.
+    [[LCUpdaterTweakManager sharedManager] backupDylibAtDestination:destination];
     NSString *backup = [destination stringByAppendingFormat:@".%@.rollback", NSUUID.UUID.UUIDString];
     NSString *temporary = [destination stringByAppendingFormat:@".%@.tmp", NSUUID.UUID.UUIDString];
     NSError *ioError = nil;

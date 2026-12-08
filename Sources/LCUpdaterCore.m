@@ -169,6 +169,13 @@ NSString *LCUpdaterHomePath(void) {
     LCUpdaterRemoveLegacyEntryApp();
     LCUpdaterAttachFallbackGestures();
     [[LCUpdaterUI sharedUI] installOverlay];
+    // 1.5.17: paint from the shared on-disk source caches first (no network),
+    // then let the cache-respecting refresh below update the stale sources.
+    [[LCUpdaterService sharedService] loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        if (snapshot) {
+            [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        }
+    }];
     [self refreshInBackground];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!LCUpdaterIsHostUI()) {
@@ -213,7 +220,7 @@ NSString *LCUpdaterHomePath(void) {
     }
     _lastBackgroundRefresh = [NSDate date];
     __weak typeof(self) weakSelf = self;
-    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(__unused LCUpdaterSnapshot *snapshot) {
+    [[LCUpdaterService sharedService] refreshAllIfNeededWithCompletion:^(__unused LCUpdaterSnapshot *snapshot) {
         LCUpdaterCore *core = weakSelf;
         if (!core) {
             return;
