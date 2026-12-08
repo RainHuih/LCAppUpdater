@@ -179,6 +179,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterEnglishStrings(void) {
             @"应用已卸载，数据已保留。LiveContainer 的应用列表在下次打开时刷新。": @"App uninstalled, data kept. LiveContainer's app list refreshes on next open.",
             @"当前 LiveContainer 不提供自动重启接口，请手动从多任务中划掉后再打开。": @"This LiveContainer version does not provide an automatic restart API. Remove it from the app switcher and open it again.",
             @"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。": @"LiveContainer has no usable signing certificate or ZSign API. Configure a certificate and sign the tweak in Tweaks first. The old plugin was not replaced.",
+            @"当前 LiveContainer 版本没有提供可用的签名接口，无法签名。请更新 LiveContainer 后重试。": @"This LiveContainer version does not expose a signing API the plugin can use. Please update LiveContainer and try again.",
             @"当前": @"Current",
             @"当前未安装此应用": @"This app is not installed",
             @"当前版本": @"Current Version",

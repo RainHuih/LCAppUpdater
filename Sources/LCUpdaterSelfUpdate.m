@@ -927,14 +927,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     }
     Class utils = NSClassFromString(@"LCUtils");
     Class shared = NSClassFromString(@"LCSharedUtils");
-    SEL signSel = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
-    SEL certSel = NSSelectorFromString(@"certificateData");
-    SEL passSel = NSSelectorFromString(@"certificatePassword");
-    BOOL canSign = utils && shared && [utils respondsToSelector:signSel] && [utils respondsToSelector:certSel] && [shared respondsToSelector:passSel];
-    NSData *cert = canSign ? ((LCIdImp)objc_msgSend)(utils, certSel) : nil;
-    NSString *pass = canSign ? LCSafeString(((LCIdImp)objc_msgSend)(shared, passSel)) : nil;
-    BOOL readyToSign = canSign && [cert isKindOfClass:[NSData class]] && cert.length > 0 && pass.length > 0;
-    if (!readyToSign) {
+    SEL signSel = NULL;
+    LCUpdaterSigningReadiness readiness = LCUpdaterSigningReadinessForUtils(utils, shared, &signSel);
+    if (readiness == LCUpdaterSigningNoAPI) {
+        done(NO, LCLocalized(@"当前 LiveContainer 版本没有提供可用的签名接口，无法签名。请更新 LiveContainer 后重试。"), NO);
+        return;
+    }
+    if (readiness != LCUpdaterSigningReady) {
         done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
         return;
     }
@@ -1039,14 +1038,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     }
     Class utils = NSClassFromString(@"LCUtils");
     Class shared = NSClassFromString(@"LCSharedUtils");
-    SEL signSel = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
-    SEL certSel = NSSelectorFromString(@"certificateData");
-    SEL passSel = NSSelectorFromString(@"certificatePassword");
-    BOOL canSign = utils && shared && [utils respondsToSelector:signSel] && [utils respondsToSelector:certSel] && [shared respondsToSelector:passSel];
-    NSData *cert = canSign ? ((LCIdImp)objc_msgSend)(utils, certSel) : nil;
-    NSString *pass = canSign ? LCSafeString(((LCIdImp)objc_msgSend)(shared, passSel)) : nil;
-    BOOL readyToSign = canSign && [cert isKindOfClass:[NSData class]] && cert.length > 0 && pass.length > 0;
-    if (!readyToSign) {
+    SEL signSel = NULL;
+    LCUpdaterSigningReadiness readiness = LCUpdaterSigningReadinessForUtils(utils, shared, &signSel);
+    if (readiness == LCUpdaterSigningNoAPI) {
+        done(NO, LCLocalized(@"当前 LiveContainer 版本没有提供可用的签名接口，无法签名。请更新 LiveContainer 后重试。"), NO);
+        return;
+    }
+    if (readiness != LCUpdaterSigningReady) {
         done(NO, LCLocalized(@"当前 LiveContainer 没有可用的签名证书或 ZSign 接口。请先在 LC 中配置证书，再到 Tweaks 页签名。旧插件未被替换。"), NO);
         return;
     }

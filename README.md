@@ -4,7 +4,14 @@
 
 这是我自己通过 Vibe Coding 折腾 LiveContainer 时写的宿主侧源管理与更新插件，主要用于学习和验证 LiveContainer 的插件机制。把 `LCAppUpdater.dylib` 注入 LiveContainer **自身** 后，可以检查已安装应用的更新、浏览软件源、管理 JSON 源和 GitHub 仓库源，并交给 LiveContainer 原生安装流程。
 
-版本：1.5.17　许可：MIT　最低系统：iOS 15+　架构：arm64
+版本：1.5.18　许可：MIT　最低系统：iOS 15+　架构：arm64
+
+## 1.5.18 更新说明（修自更新签名：新版 LiveContainer 的签名接口改名了）
+
+- **问题**：1.5.17 的自更新在新版 LiveContainer 上一直失败，提示“没有可用的签名证书或 ZSign 接口”，即使证书已经导好了。原因是插件调用的签名接口名是旧的：LiveContainer 把 `signFilesWithZSignWithURLs:completionHandler:` 改成了 `signFilesWithURLs:completionHandler:`，插件找不到旧接口就直接认为不能签名，报错信息也误导人。
+- **改法**：签名接口现在动态找：先找新名字，找不到再找旧名字（老版本 LiveContainer 还能用）；两个接口的参数一模一样，都是文件 URL 数组加一个完成回调，所以调用方式不用变。签名入口集中到一处，插件自更新和 Tweaks 页签名都走它。
+- **报错分开了**：LiveContainer 根本没有提供签名接口时，提示“当前 LiveContainer 版本没有提供可用的签名接口，请更新 LiveContainer 后重试”；有接口但证书没配好时，才提示去配置证书。
+- 其他不变：IPA 下载管理、源缓存、插件备份回退、诊断日志都和 1.5.17 一样；更新仓库仍固定为 RainHuih/LCAppUpdater，不可改。
 
 ## 1.5.17 更新说明（IPA 下载管理：下载、归档、回退）
 
