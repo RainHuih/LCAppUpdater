@@ -855,7 +855,6 @@ static NSString *LCUpdaterVersionFromFileName(NSString *fileName) {
             LCUpdaterLog(@"HEAD unchanged, skipped download: %@", url.absoluteString);
             LCUpdaterTweakUpdateInfo *result = [[LCUpdaterTweakUpdateInfo alloc] init];
             result.available = NO;
-            result.unknownInstalled = source.installedSHA256.length == 0;
             result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
             result.sha256 = source.installedSHA256;
             result.size = source.headContentLength;
@@ -966,7 +965,14 @@ static NSString *LCUpdaterVersionFromFileName(NSString *fileName) {
                 result.downloadURL = url;
                 result.downloadedData = data;
                 result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
-                [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
+                // 1.5.16 review: only record the HEAD baseline when there
+                // is NO update pending. Recording it while an update is
+                // available would make the next HEAD check report
+                // "unchanged" and hide the pending update until the
+                // remote changes again.
+                if (!result.available) {
+                    [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
+                }
                 done(result, nil);
                 return;
             }
@@ -1022,7 +1028,12 @@ static NSString *LCUpdaterVersionFromFileName(NSString *fileName) {
                 result.extractedDylibPaths = nil;
             }
             result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
-            [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
+            // 1.5.16 review: same as the direct branch above — do not
+            // record the baseline while an update is still pending, or
+            // the next HEAD check would hide it.
+            if (!result.available) {
+                [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
+            }
             done(result, nil);
             }];
         };
@@ -1077,6 +1088,12 @@ static NSString *LCUpdaterVersionFromFileName(NSString *fileName) {
     NSString *root = [self tweakBackupsRootPath];
     if (!root.length || !relativePath.length) {
         return nil;
+    }
+    // 1.5.16 review: a disabled tweak lives at "Foo.dylib.disabled" but
+    // its backup is keyed by "Foo.dylib" — normalize here so storing and
+    // looking up agree.
+    if ([relativePath hasSuffix:@".disabled"]) {
+        relativePath = [relativePath substringToIndex:relativePath.length - 9];
     }
     return [root stringByAppendingPathComponent:relativePath];
 }

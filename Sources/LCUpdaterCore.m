@@ -169,7 +169,7 @@ NSString *LCUpdaterHomePath(void) {
     LCUpdaterRemoveLegacyEntryApp();
     LCUpdaterAttachFallbackGestures();
     [[LCUpdaterUI sharedUI] installOverlay];
-    // 1.5.17: paint from the shared on-disk source caches first (no network),
+    // 1.5.16: paint from the shared on-disk source caches first (no network),
     // then let the cache-respecting refresh below update the stale sources.
     [[LCUpdaterService sharedService] loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         if (snapshot) {

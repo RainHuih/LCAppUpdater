@@ -52,7 +52,7 @@ NSTimeInterval LCUpdaterSourceCacheTTL(void) {
     NSObject *_persistLock;
     dispatch_queue_t _refreshStateQueue;
     BOOL _refreshing;
-    // 1.5.17: a forced refresh requested while a cache-respecting build runs.
+    // 1.5.16: a forced refresh requested while a cache-respecting build runs.
     BOOL _refreshingForced;
     BOOL _pendingForced;
     NSMutableArray *_refreshWaiters;
@@ -666,7 +666,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return [dir URLByAppendingPathComponent:name];
 }
 
-#pragma mark - Cached snapshot (1.5.17)
+#pragma mark - Cached snapshot (1.5.16)
 
 /// Modification date of a cache file: the time this source was last
 /// successfully fetched by either LiveContainer or this plugin.
@@ -986,7 +986,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return [self appsFromSourceJSON:dict baseURL:url status:status];
 }
 
-/// Parses cached source bytes without touching the network (1.5.17).
+/// Parses cached source bytes without touching the network (1.5.16).
 /// Returns nil when the bytes are not a usable AltStore JSON source. The
 /// caller decides `lastRefresh` from the cache file's modification date.
 - (NSArray<LCSourceApp *> *)appsFromCachedJSONSourceData:(NSData *)data
@@ -1056,18 +1056,15 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         } else if (response.statusCode == 403) {
             message = token.length ? LCLocalized(@"GitHub API 被拒绝，请检查 Token 权限。") : LCLocalized(@"GitHub API 频率受限（未登录每小时 60 次）。建议在源管理中添加 Token。");
         }
-        // 1.5.16: record the backoff here too (429, or a 403 that carries
-        // a Retry-After header). A plain 403 is usually a private repo or
+        // 1.5.16 review: a 403 counts as rate limiting when it carries a
+        // Retry-After header OR the API's "rate limit exceeded" message.
+        // GitHub's main unauthenticated limit (60/hour) usually has no
+        // Retry-After header, so checking the header alone missed the
+        // most common trigger. A plain 403 is usually a private repo or
         // a bad token and must not pause every check.
-        BOOL rateLimited = response.statusCode == 429;
-        if (!rateLimited && response.statusCode == 403) {
-            for (NSString *key in response.allHeaderFields) {
-                if ([key caseInsensitiveCompare:@"Retry-After"] == NSOrderedSame) {
-                    rateLimited = YES;
-                    break;
-                }
-            }
-        }
+        BOOL rateLimited = response.statusCode == 429 ||
+            (response.statusCode == 403 &&
+             [LCUpdaterSelfUpdate responseIndicatesGitHubRateLimit:response data:data]);
         if (rateLimited) {
             [LCUpdaterSelfUpdate noteGitHubRateLimited];
         }
@@ -1103,7 +1100,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 }
 
 /// Turns a raw `releases` array into the single source app for this repo.
-/// Shared by the network path and the disk-cache fast path (1.5.17).
+/// Shared by the network path and the disk-cache fast path (1.5.16).
 - (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
                                            repo:(LCGitHubRepo *)repo
                                       installed:(NSArray<LCInstalledApp *> *)installed
@@ -1453,7 +1450,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 /// `forced` = the user asked for a refresh: every source is re-fetched.
 /// Otherwise a source younger than the Settings TTL is taken from the
 /// previous snapshot, then from its (shared) cache file, and only then
-/// fetched. 1.5.17.
+/// fetched. 1.5.16.
 - (LCUpdaterSnapshot *)buildSnapshotForced:(BOOL)forced {
     NSArray<LCInstalledApp *> *installed = [self scanInstalledApps];
     NSArray<NSURL *> *jsonURLs = [self jsonSourceURLs];

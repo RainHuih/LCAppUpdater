@@ -3859,7 +3859,9 @@ static void LCUpdaterStartPluginInstall(UIViewController *host) {
             [wait dismissViewControllerAnimated:YES completion:^{
                 UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(top, message);
+                    if (!LCUpdaterShowRestartPrompt(top, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after plugin self-update: %@", message);
+                    }
                     return;
                 }
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
@@ -6543,7 +6545,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                 }
                 [controller reload];
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(controller, message);
+                    if (!LCUpdaterShowRestartPrompt(controller, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after tweak update: %@", message);
+                    }
                     return;
                 }
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
@@ -6620,12 +6624,14 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     if (_didShowNextLaunchNote || self.presentedViewController) {
         return;
     }
-    _didShowNextLaunchNote = YES;
     UIAlertController *result = [UIAlertController alertControllerWithTitle:title
                                                                     message:LCUpdaterJoinSentences(line, LCLocalized(@"下次启动对应 App 时生效。"))
                                                              preferredStyle:UIAlertControllerStyleAlert];
     [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:result animated:YES completion:nil];
+    // 1.5.16 review: only record the note once it was really presented,
+    // like the restart branch above — not before the present call.
+    _didShowNextLaunchNote = YES;
 }
 - (void)importLocalFile:(NSURL *)url {
     __weak typeof(self) weakSelf = self;
@@ -7745,7 +7751,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [controller notifyChange];
                 [controller refreshFromDisk];
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(controller, message);
+                    if (!LCUpdaterShowRestartPrompt(controller, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after tweak update: %@", message);
+                    }
                     return;
                 }
                 [controller showAlertWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
@@ -7799,7 +7807,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [controller notifyChange];
                 [controller refreshFromDisk];
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(controller, message);
+                    if (!LCUpdaterShowRestartPrompt(controller, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after rollback: %@", message);
+                    }
                     return;
                 }
                 [controller showAlertWithTitle:success ? LCLocalized(@"回退完成") : LCLocalized(@"回退失败")

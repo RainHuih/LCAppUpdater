@@ -135,6 +135,14 @@ static BOOL LCUpdaterResponseIndicatesRateLimit(NSHTTPURLResponse *http, id json
     return message.length && [message.lowercaseString rangeOfString:@"rate limit"].location != NSNotFound;
 }
 
++ (BOOL)responseIndicatesGitHubRateLimit:(NSHTTPURLResponse *)response data:(NSData *)data {
+    id json = nil;
+    if (data.length) {
+        json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    }
+    return LCUpdaterResponseIndicatesRateLimit(response, json);
+}
+
 // Best-effort rpath patch for a staged replacement, mirroring the import
 // path in LCUpdaterTweaks.m (same LCParseMachO/LCPatchAddRPath symbols,
 // same NULL guards). Applied to the staged file BEFORE the Mach-O

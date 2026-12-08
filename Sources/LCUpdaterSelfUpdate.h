@@ -43,6 +43,11 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSelfUpdateDidChangeNotification;
 + (void)noteGitHubRateLimited;
 /// Message for a skipped check, with the remaining minutes.
 + (NSString *)gitHubRateLimitMessage;
+/// YES when a GitHub API response says "rate limit": a Retry-After header,
+/// or "rate limit" in the API's error message (parsed from the raw body).
+/// A bare 403 does not count. Shared with the source list, which used to
+/// check the header only and missed GitHub's main unauthenticated limit.
++ (BOOL)responseIndicatesGitHubRateLimit:(NSHTTPURLResponse *)response data:(nullable NSData *)data;
 
 /// Raw download through the same session (token + redirect handling) used
 /// for self-update. Completion runs on an arbitrary queue.
