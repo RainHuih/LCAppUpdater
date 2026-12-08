@@ -6595,8 +6595,8 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 // separately. A folder-tweak import used to consume the single restart
 // flag even though it needs no restart, so the next global import got no
 // prompt at all. Each flag is also only set once its alert was really
-// presented. Unlike the fork, the folder note is NOT suppressed by an
-// earlier restart prompt — it is also the "import succeeded" confirmation.
+// presented. The folder note is NOT suppressed by an earlier restart
+// prompt — it is also the "import succeeded" confirmation.
 - (void)showRestartPromptForItems:(NSArray<LCUpdaterTweakItem *> *)items title:(NSString *)title line:(NSString *)line {
     if (items.count == 0) {
         return;
