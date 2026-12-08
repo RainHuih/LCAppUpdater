@@ -71,6 +71,10 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @property (nonatomic, copy, nullable) NSString *localizedDescription;
 @property (nonatomic, strong, nullable) NSURL *downloadURL;
 @property (nonatomic, strong, nullable) NSNumber *size;
+/// SHA-256 of the asset (1.5.17): GitHub Release assets carry it in
+/// `digest` ("sha256:<hex>"); JSON sources do not provide one, so this
+/// stays nil there and the download is verified by size only.
+@property (nonatomic, copy, nullable) NSString *assetSHA256;
 @property (nonatomic, copy, nullable) NSString *sourceName;
 @property (nonatomic, strong, nullable) NSURL *sourceURL;
 @property (nonatomic, copy, nullable) NSString *assetName;
