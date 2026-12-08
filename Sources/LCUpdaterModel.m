@@ -5,7 +5,7 @@
 #import "LCUpdaterLocalization.h"
 #import <CommonCrypto/CommonDigest.h>
 
-NSString * const LCUpdaterVersion = @"1.5.15";
+NSString * const LCUpdaterVersion = @"1.5.16";
 NSString * const LCUpdaterJSONSourceDefaultsKey = @"LCAltStoreSourceURLs";
 NSString * const LCUpdaterGitHubReposDefaultsKey = @"LCAppUpdaterGitHubRepos";
 NSString * const LCUpdaterAppBindingsDefaultsKey = @"LCAppUpdaterAppBindings";

@@ -5,6 +5,7 @@
 #import "LCUpdaterEntry.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterLocalization.h"
+#import "LCUpdaterLog.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterSelfUpdate.h"
 #import "LCUpdaterTweaks.h"
@@ -295,7 +296,7 @@ static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourc
 
 // Tweaks tab view controllers (defined below the tab-wiring function;
 // declared up here so presentManager can reference them).
-@interface LCUpdaterTweakSourceViewController : UITableViewController
+@interface LCUpdaterTweakSourceViewController : UITableViewController <UIAdaptivePresentationControllerDelegate>
 - (instancetype)initWithItem:(LCUpdaterTweakItem *)item
                   presetKind:(nullable NSString *)kind
                    presetURL:(nullable NSString *)url
@@ -307,7 +308,9 @@ static NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourc
 @property (nonatomic, copy, nullable) void (^onSaved)(void);
 /// Called when the editor is dismissed either way (1.5.15): the import
 /// flow chains its restart prompt behind this, so cancelling the editor
-/// does not swallow the prompt.
+/// does not swallow the prompt. 1.5.16: also fires when the sheet is
+/// dismissed interactively (swipe down), via the presentation controller
+/// delegate — that path used to skip every callback.
 @property (nonatomic, copy, nullable) void (^onDismissed)(void);
 @end
 
@@ -3351,7 +3354,10 @@ static NSString *LCUpdaterSourceKeyForStatus(LCSourceStatus *status) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 - (void)close {
-    [self.tabBarController dismissViewControllerAnimated:YES completion:nil];
+    // Inside the manager this dismisses the whole sheet; presented on its own
+    // it dismisses just this page.
+    UIViewController *presenter = self.tabBarController ?: self.presentingViewController;
+    [presenter dismissViewControllerAnimated:YES completion:nil];
 }
 /// 1.5.1: same Add Source flow as 源管理 (LCUpdaterPresentAddSource).
 - (void)addSource {
@@ -3783,10 +3789,24 @@ static void LCUpdaterPresentAddSource(UIViewController *host) {
 
 #pragma mark - Plugin self-update helpers
 
-static void LCUpdaterShowRestartPrompt(UIViewController *host, NSString *message) {
+/// Joins two complete localized sentences. English needs the separating
+/// space after the first full stop; Chinese does not want one.
+static NSString *LCUpdaterJoinSentences(NSString *first, NSString *second) {
+    if (!first.length) {
+        return second ?: @"";
+    }
+    if (!second.length) {
+        return first;
+    }
+    return [first stringByAppendingFormat:@"%@%@", LCUpdaterUsesEnglish() ? @" " : @"", second];
+}
+
+/// Returns YES only when the prompt was actually presented, so callers can
+/// avoid marking a one-per-session prompt as consumed when the host is busy.
+static BOOL LCUpdaterShowRestartPrompt(UIViewController *host, NSString *message) {
     UIViewController *presenter = LCUpdaterHostTopViewController() ?: host;
-    if (!presenter) {
-        return;
+    if (!presenter || presenter.presentedViewController) {
+        return NO;
     }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"需要重启")
                                                                    message:message
@@ -3804,6 +3824,7 @@ static void LCUpdaterShowRestartPrompt(UIViewController *host, NSString *message
         }
     }]];
     [presenter presentViewController:alert animated:YES completion:nil];
+    return YES;
 }
 
 static void LCUpdaterStartPluginInstall(UIViewController *host) {
@@ -3838,7 +3859,9 @@ static void LCUpdaterStartPluginInstall(UIViewController *host) {
             [wait dismissViewControllerAnimated:YES completion:^{
                 UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(top, message);
+                    if (!LCUpdaterShowRestartPrompt(top, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after plugin self-update: %@", message);
+                    }
                     return;
                 }
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
@@ -3976,12 +3999,80 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
             // credential, so it may be backed up. The token stays out.
             LCUpdaterGitHubAccountDefaultsKey: [NSString class],
             LCUpdaterLanguageDefaultsKey: [NSString class],
+            LCUpdaterSourceRefreshIntervalDefaultsKey: [NSNumber class],
             kPillSideKey: [NSNumber class],
             kPillYKey: [NSNumber class],
         };
     });
     return map;
 }
+
+/// 1.5.16: diagnostics log viewer (Livebox idea). Read-only text view
+/// over Caches/LCAppUpdater.log; share exports the file, "清空" truncates
+/// it. The log itself redacts the GitHub token and the home path.
+@interface LCUpdaterLogViewController : UIViewController
+@end
+
+@implementation LCUpdaterLogViewController {
+    UITextView *_textView;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LCLocalized(@"日志");
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    _textView = [[UITextView alloc] init];
+    _textView.editable = NO;
+    _textView.selectable = YES;
+    _textView.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    _textView.textColor = [UIColor labelColor];
+    _textView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    _textView.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    _textView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_textView];
+    [NSLayoutConstraint activateConstraints:@[
+        [_textView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+        [_textView.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
+        [_textView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
+        [_textView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor]
+    ]];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:LCLocalized(@"清空") style:UIBarButtonItemStylePlain target:self action:@selector(confirmClearLog)],
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(shareLog)]
+    ];
+    [self reloadLog];
+}
+- (void)reloadLog {
+    NSString *text = LCUpdaterLogContents();
+    _textView.text = text.length ? text : LCLocalized(@"日志为空。");
+}
+- (void)shareLog {
+    NSURL *url = LCUpdaterLogFileURL();
+    if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"日志为空")
+                                                                       message:LCLocalized(@"还没有任何日志可以导出。")
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
+    [self presentViewController:share animated:YES completion:nil];
+}
+- (void)confirmClearLog {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"清空日志")
+                                                                   message:LCLocalized(@"确定要清空日志吗？此操作无法撤销。")
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"清空") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        LCUpdaterLogClear();
+        [weakSelf reloadLog];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+@end
 
 @implementation LCUpdaterTokenViewController {
     NSString *_statusMessage;
@@ -4127,11 +4218,13 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     // 1.5.0: three sections — Sources, Plugin update, GitHub auth. The
     // version and About rows moved into the header card above.
     // 1.5.1: + Config backup (export / restore).
-    return 4;
+    // 1.5.16: + Diagnostics (log viewer).
+    return 5;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        return 1;
+        // 1.5.16: 源管理 + 源刷新间隔 (item 9).
+        return 2;
     }
     if (section == 1) {
         LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
@@ -4143,6 +4236,9 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     }
     if (section == 3) {
         return 2; // Back up config, Restore config
+    }
+    if (section == 4) {
+        return 1; // 1.5.16: View log
     }
     return 6; // 1.5.9: 账号状态，Token 状态，编辑账号与 Token，验证连接，清除凭据，Token 说明
 }
@@ -4156,10 +4252,13 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     if (section == 3) {
         return LCLocalized(@"配置备份");
     }
+    if (section == 4) {
+        return LCLocalized(@"诊断");
+    }
     return LCLocalized(@"GitHub 授权");
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0 || section == 3) {
+    if (section == 0 || section == 3 || section == 4) {
         return nil;
     }
     if (section == 1) {
@@ -4196,6 +4295,20 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
     cell.imageView.tintColor = tint ?: [UIColor systemBlueColor];
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        // 1.5.16 (item 9): how long a source's cache counts as fresh
+        // before it is re-fetched. One row, four choices.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"refreshinterval"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"refreshinterval"];
+        }
+        [self styleSettingsCell:cell];
+        [self setSettingsRowIcon:cell symbol:@"clock.arrow.2.circlepath" tint:[UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(@"源刷新间隔");
+        cell.detailTextLabel.text = [self refreshIntervalLabel];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     if (indexPath.section == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sources"];
         if (!cell) {
@@ -4355,17 +4468,44 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         cell.textLabel.textColor = [UIColor systemBlueColor];
         return cell;
     }
+    if (indexPath.section == 4) {
+        // 1.5.16: diagnostics log viewer.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"log"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"log"];
+        }
+        [self styleSettingsCell:cell];
+        [self setSettingsRowIcon:cell symbol:@"doc.text.magnifyingglass" tint:[UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(@"查看日志");
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"about"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"about"];
     }
-    return cell; // unreachable; numberOfSections is 3
+    return cell; // unreachable; every section is handled above
+}
+
+/// 1.5.16 (item 10): push the log viewer.
+- (void)openLogViewer {
+    LCUpdaterLogViewController *controller = [[LCUpdaterLogViewController alloc] init];
+    [self.navigationController pushViewController:controller animated:YES];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        [self pickRefreshInterval];
+        return;
+    }
     if (indexPath.section == 0) {
         LCUpdaterOpenSourceManagement(self.tabBarController);
+        return;
+    }
+    if (indexPath.section == 4) {
+        [self openLogViewer];
         return;
     }
     if (indexPath.section == 1 && indexPath.row == 0 && !_checkingUpdate) {
@@ -4406,6 +4546,47 @@ static NSDictionary<NSString *, Class> *LCConfigBackupWhitelist(void) {
         [self confirmImportConfigBackup];
         return;
     }
+}
+/// 1.5.16 (item 9): label for the current source-cache TTL.
+- (NSString *)refreshIntervalLabel {
+    NSTimeInterval ttl = LCUpdaterSourceCacheTTL();
+    if (ttl == 3600) {
+        return LCLocalized(@"1 小时");
+    }
+    if (ttl == 28800) {
+        return LCLocalized(@"8 小时");
+    }
+    if (ttl == 0) {
+        return LCLocalized(@"每次都刷新");
+    }
+    return LCLocalized(@"15 分钟");
+}
+/// 1.5.16 (item 9): four TTL choices in an action sheet. Takes effect on
+/// the next check; nothing already cached is thrown away.
+- (void)pickRefreshInterval {
+    NSTimeInterval current = LCUpdaterSourceCacheTTL();
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:LCLocalized(@"源刷新间隔")
+                                                                   message:LCLocalized(@"超过间隔的源才会在下次打开时重新下载；下拉刷新和刷新按钮总会强制刷新。")
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSNumber *> *options = @[@(900), @(3600), @(28800), @(0)];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *option in options) {
+        NSTimeInterval value = option.doubleValue;
+        NSString *label = value == 3600 ? LCLocalized(@"1 小时")
+            : value == 28800 ? LCLocalized(@"8 小时")
+            : value == 0 ? LCLocalized(@"每次都刷新")
+            : LCLocalized(@"15 分钟");
+        // A checkmark on the current choice, like a radio group.
+        NSString *title = value == current ? [@"✓ " stringByAppendingString:label] : label;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+            [[NSUserDefaults standardUserDefaults] setObject:option forKey:LCUpdaterSourceRefreshIntervalDefaultsKey];
+            [weakSelf.tableView reloadData];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.tableView;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.tableView.bounds), CGRectGetMidY(self.tableView.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 - (void)installPluginUpdate {
     LCUpdaterPresentPluginUpdate(self);
@@ -5892,7 +6073,8 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
     NSDictionary<NSString *, NSNumber *> *_folderCounts;
     NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_updateResults;
     BOOL _checkingAll;
-    BOOL _didShowRestartPrompt; // 1.5.15: one restart prompt per page session, even for multi-file picks
+    BOOL _didShowRestartPrompt; // 1.5.15/1.5.16: one restart prompt per page session, even for multi-file picks
+    BOOL _didShowNextLaunchNote; // 1.5.16: folder-tweak note, tracked separately from the restart prompt
     UIBarButtonItem *_checkAllItem;
     UIRefreshControl *_refresh;
 }
@@ -6143,15 +6325,31 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         }];
     [self.navigationController pushViewController:page animated:YES];
 }
-- (void)showErrorMessage:(NSString *)message {
+- (void)showErrorMessage:(NSString *)message completion:(nullable void (^)(void))completion {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"操作失败")
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+        if (!completion) {
+            return;
+        }
+        // The handler runs while the alert is still on screen; present the
+        // follow-up on the next runloop turn so UIKit has finished
+        // dismissing it.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion();
+        });
+    }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
+- (void)showErrorMessage:(NSString *)message {
+    [self showErrorMessage:message completion:nil];
+}
+- (void)showError:(NSError *)error completion:(nullable void (^)(void))completion {
+    [self showErrorMessage:error.localizedDescription ?: LCLocalized(@"未知错误") completion:completion];
+}
 - (void)showError:(NSError *)error {
-    [self showErrorMessage:error.localizedDescription ?: LCLocalized(@"未知错误")];
+    [self showError:error completion:nil];
 }
 - (void)toggleItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled {
     NSError *error = nil;
@@ -6347,7 +6545,9 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                 }
                 [controller reload];
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(controller, message);
+                    if (!LCUpdaterShowRestartPrompt(controller, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after tweak update: %@", message);
+                    }
                     return;
                 }
                 UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
@@ -6395,11 +6595,16 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
 // 1.5.15: shared by imports and toggles — one prompt per page session.
 // A restart pending from the first change covers later ones, and a
 // second prompt would stack on the first.
+// 1.5.16: "restart needed" and "takes effect next launch" are tracked
+// separately. A folder-tweak import used to consume the single restart
+// flag even though it needs no restart, so the next global import got no
+// prompt at all. Each flag is also only set once its alert was really
+// presented. The folder note is NOT suppressed by an earlier restart
+// prompt — it is also the "import succeeded" confirmation.
 - (void)showRestartPromptForItems:(NSArray<LCUpdaterTweakItem *> *)items title:(NSString *)title line:(NSString *)line {
-    if (items.count == 0 || _didShowRestartPrompt) {
+    if (items.count == 0) {
         return;
     }
-    _didShowRestartPrompt = YES;
     BOOL needsRestart = NO;
     for (LCUpdaterTweakItem *item in items) {
         if (item.isGlobal) {
@@ -6408,14 +6613,25 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
         }
     }
     if (needsRestart) {
-        LCUpdaterShowRestartPrompt(self, [line stringByAppendingString:LCLocalized(@"请重启 LiveContainer 后生效。")]);
-    } else {
-        UIAlertController *result = [UIAlertController alertControllerWithTitle:title
-                                                                        message:[line stringByAppendingString:LCLocalized(@"下次启动对应 App 时生效。")]
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:result animated:YES completion:nil];
+        if (_didShowRestartPrompt) {
+            return;
+        }
+        if (LCUpdaterShowRestartPrompt(self, LCUpdaterJoinSentences(line, LCLocalized(@"请重启 LiveContainer 后生效。")))) {
+            _didShowRestartPrompt = YES;
+        }
+        return;
     }
+    if (_didShowNextLaunchNote || self.presentedViewController) {
+        return;
+    }
+    UIAlertController *result = [UIAlertController alertControllerWithTitle:title
+                                                                    message:LCUpdaterJoinSentences(line, LCLocalized(@"下次启动对应 App 时生效。"))
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:result animated:YES completion:nil];
+    // 1.5.16 review: only record the note once it was really presented,
+    // like the restart branch above — not before the present call.
+    _didShowNextLaunchNote = YES;
 }
 - (void)importLocalFile:(NSURL *)url {
     __weak typeof(self) weakSelf = self;
@@ -6610,18 +6826,25 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                             }
                             // 1.5.15: the restart prompt runs after the
                             // save-source flow, so binding the source is
-                            // never lost to an immediate restart. On a
-                            // signing failure the error stays the news.
-                            void (^afterOffer)(void) = nil;
+                            // never lost to an immediate restart.
+                            // 1.5.16: a signing failure still offers the
+                            // source, but only after the error alert is
+                            // dismissed — presenting both in the same
+                            // runloop used to drop the offer silently,
+                            // since UIKit allows one presented VC at a
+                            // time.
                             if (importError) {
-                                [controller showError:importError];
-                            } else {
-                                LCUpdaterNotifyHaptic(YES);
-                                afterOffer = ^{
-                                    [controller showImportFinishedForItems:@[item]];
-                                };
+                                __weak LCUpdaterTweaksViewController *weakController = controller;
+                                [controller showError:importError completion:^{
+                                    [weakController offerSaveGitHubSourceForItem:item repo:repo version:info.version completion:nil];
+                                }];
+                                return;
                             }
-                            [controller offerSaveGitHubSourceForItem:item repo:repo version:info.version completion:afterOffer];
+                            LCUpdaterNotifyHaptic(YES);
+                            __weak LCUpdaterTweaksViewController *weakController = controller;
+                            [controller offerSaveGitHubSourceForItem:item repo:repo version:info.version completion:^{
+                                [weakController showImportFinishedForItems:@[item]];
+                            }];
                         }];
                     }];
                 });
@@ -6673,18 +6896,25 @@ static void LCUpdaterOpenSourceManagement(UITabBarController *tabs) {
                 }
                 // 1.5.15: same as the GitHub import — the restart prompt
                 // runs after the save-source flow.
-                void (^afterOffer)(void) = nil;
+                // 1.5.16: on a signing failure, show the error first and
+                // offer the source from its dismissal; two presentations
+                // in one runloop lose the second one.
+                __weak LCUpdaterTweaksViewController *weakController = controller;
                 if (error) {
-                    [controller showError:error];
-                } else {
-                    LCUpdaterNotifyHaptic(YES);
-                    afterOffer = ^{
-                        [controller showImportFinishedForItems:items];
-                    };
+                    [controller showError:error completion:^{
+                        if (items.count == 1 && kind.length) {
+                            [weakController offerSaveSourceForItem:items.firstObject kind:kind urlString:url.absoluteString completion:nil];
+                        }
+                    }];
+                    return;
                 }
+                LCUpdaterNotifyHaptic(YES);
+                void (^afterOffer)(void) = ^{
+                    [weakController showImportFinishedForItems:items];
+                };
                 if (items.count == 1 && kind.length) {
                     [controller offerSaveSourceForItem:items.firstObject kind:kind urlString:url.absoluteString completion:afterOffer];
-                } else if (afterOffer) {
+                } else {
                     afterOffer();
                 }
             }];
@@ -6769,6 +6999,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakManageUpdateRow) {
     LCUpdaterTweakManageUpdateStatus = 0,
     LCUpdaterTweakManageUpdateAction,
     LCUpdaterTweakManageUpdateCheck,
+    LCUpdaterTweakManageUpdateRollback,
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSourceRow) {
@@ -6935,6 +7166,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterTweakItem *_item;
     LCUpdaterTweakSource *_source;
     LCUpdaterTweakUpdateInfo *_updateInfo;
+    NSDate *_latestBackupDate; // 1.5.16: newest update backup, nil when none exists
     NSUInteger _folderCount;
     BOOL _checking;
     BOOL _recheckAfterCurrentCheck;
@@ -7003,6 +7235,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     _item = current;
     _source = [manager sourceForRelativePath:_item.relativePath];
     _updateInfo = manager.sharedUpdateResults[_item.relativePath];
+    _latestBackupDate = [manager latestBackupDateForRelativePath:_item.relativePath];
     _folderCount = _item.isFolder
         ? [[manager scanFolderItems:_item.relativePath] count]
         : 0;
@@ -7048,6 +7281,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     if (_source) {
         [rows addObject:@(LCUpdaterTweakManageUpdateCheck)];
+    }
+    // 1.5.16: every update keeps a backup (last 3); offer the newest one
+    // here. The row disappears when there is no backup yet.
+    if (_latestBackupDate) {
+        [rows addObject:@(LCUpdaterTweakManageUpdateRollback)];
     }
     return rows;
 }
@@ -7192,6 +7430,14 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             cell.accessoryView = nil;
             cell.detailTextLabel.text = LCLocalized(@"使用当前更新源检查新版本");
         }
+        return cell;
+    }
+    if (row == LCUpdaterTweakManageUpdateRollback) {
+        // 1.5.16: roll back to the newest pre-update backup.
+        LCUpdaterStyleManageCell(cell, @"arrow.uturn.backward", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        cell.accessoryView = nil;
+        cell.textLabel.text = LCLocalized(@"回退到上一版本");
+        cell.detailTextLabel.text = LCLocalizedFormat(@"备份于 %@", LCFormatDateTime(_latestBackupDate));
         return cell;
     }
     LCUpdaterStyleManageCell(cell, @"arrow.down.circle", [UIColor systemBlueColor], [UIColor systemBlueColor]);
@@ -7344,6 +7590,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [self confirmUpdate];
             } else if (row == LCUpdaterTweakManageUpdateCheck) {
                 [self checkForUpdates];
+            } else if (row == LCUpdaterTweakManageUpdateRollback) {
+                [self confirmRollback];
             }
             return;
         }
@@ -7503,10 +7751,68 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [controller notifyChange];
                 [controller refreshFromDisk];
                 if (success && needsRestart) {
-                    LCUpdaterShowRestartPrompt(controller, message);
+                    if (!LCUpdaterShowRestartPrompt(controller, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after tweak update: %@", message);
+                    }
                     return;
                 }
                 [controller showAlertWithTitle:success ? LCLocalized(@"更新完成") : LCLocalized(@"更新失败")
+                                      message:message];
+            }];
+        }];
+    }];
+}
+
+/// 1.5.16: roll back to the newest pre-update backup. The current file is
+/// backed up first by the install itself, so a rollback can itself be
+/// rolled back.
+- (void)confirmRollback {
+    if (!_latestBackupDate) {
+        return;
+    }
+    LCUpdaterTweakItem *item = _item;
+    NSString *dateLabel = LCFormatDateTime(_latestBackupDate);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"回退插件")
+                                                                   message:LCLocalizedFormat(@"将恢复到 %@ 的备份，当前版本会先备份起来，之后还可以再回退回来。", dateLabel)
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"取消")
+                                             style:UIAlertActionStyleCancel
+                                           handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"回退")
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(__unused UIAlertAction *action) {
+        [weakSelf startRollbackForItem:item];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)startRollbackForItem:(LCUpdaterTweakItem *)item {
+    UIAlertController *wait = [UIAlertController alertControllerWithTitle:LCLocalized(@"正在回退插件")
+                                                                  message:LCLocalized(@"正在恢复备份并重新签名…")
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    void (^onChange)(void) = _onChange;
+    __weak typeof(self) weakSelf = self;
+    [self presentViewController:wait animated:YES completion:^{
+        [[LCUpdaterTweakManager sharedManager] rollbackItem:item completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+            [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:item.relativePath];
+            [wait dismissViewControllerAnimated:YES completion:^{
+                LCUpdaterTweakManageViewController *controller = weakSelf;
+                if (!controller) {
+                    if (onChange) {
+                        onChange();
+                    }
+                    return;
+                }
+                [controller notifyChange];
+                [controller refreshFromDisk];
+                if (success && needsRestart) {
+                    if (!LCUpdaterShowRestartPrompt(controller, message)) {
+                        LCUpdaterLog(@"Restart prompt not shown (host busy) after rollback: %@", message);
+                    }
+                    return;
+                }
+                [controller showAlertWithTitle:success ? LCLocalized(@"回退完成") : LCLocalized(@"回退失败")
                                       message:message];
             }];
         }];
@@ -7607,6 +7913,14 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UILabel *_previewLabel;
     BOOL _previewing;
     BOOL _matchingSHA; // 1.5.11: direct/.deb save is matching the SHA
+    // 1.5.16: the editor can go away while an async save step is running —
+    // via Cancel or by swiping the sheet down. Both set _cancelled, and
+    // every completion checks it before saving/presenting, so a dismissed
+    // editor can never write a source or re-present an alert.
+    BOOL _cancelled;
+    // onDismissed must run exactly once per editor (the import flow chains
+    // its restart prompt behind it).
+    BOOL _didNotifyDismissed;
 }
 - (instancetype)initWithItem:(LCUpdaterTweakItem *)item
                   presetKind:(NSString *)kind
@@ -7642,12 +7956,51 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                                                              target:self
                                                                              action:@selector(saveTapped)];
 }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // 1.5.16: catch the interactive (swipe-down) dismissal. A pageSheet
+    // dismissed by the user never calls any of our code, which used to
+    // lose the 1.5.15 restart prompt for an import done right before.
+    // The delegate is weak, so the page can point it at itself.
+    self.navigationController.presentationController.delegate = self;
+}
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    (void)presentationController;
+    _cancelled = YES;
+    [self notifyDismissedOnce];
+}
+/// Runs the editor's onDismissed at most once, whatever closed the page.
+- (void)notifyDismissedOnce {
+    if (_didNotifyDismissed) {
+        return;
+    }
+    _didNotifyDismissed = YES;
+    if (self.onDismissed) {
+        self.onDismissed();
+    }
+}
+/// Dismisses the whole editor from its presenter. Dismissing from inside
+/// the navigation controller would dismiss an alert the page happens to be
+/// showing instead of the editor (UIKit dismisses the receiver's presented
+/// controller), which used to leave the sheet on screen.
+- (void)dismissEditorWithCompletion:(nullable void (^)(void))completion {
+    UIViewController *presenter = self.presentingViewController;
+    if (!presenter) {
+        // Safety net: never leave the editor on screen when UIKit cannot
+        // tell us who presented it.
+        UIViewController *fallback = self.navigationController ?: self;
+        [fallback dismissViewControllerAnimated:YES completion:completion];
+        return;
+    }
+    [presenter dismissViewControllerAnimated:YES completion:completion];
+}
 - (void)cancel {
-    void (^onDismissed)(void) = [self.onDismissed copy];
-    [self dismissViewControllerAnimated:YES completion:^{
-        if (onDismissed) {
-            onDismissed();
-        }
+    _cancelled = YES;
+    // Deliberately retain self in the completion: the callback must still
+    // run if UIKit has already released the presented controller by the
+    // time the dismissal animation finishes.
+    [self dismissEditorWithCompletion:^{
+        [self notifyDismissedOnce];
     }];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -7833,14 +8186,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [self dismissAndNotifySaved];
 }
 - (void)dismissAndNotifySaved {
-    __weak typeof(self) weakSelf = self;
-    [self dismissViewControllerAnimated:YES completion:^{
-        if (weakSelf.onSaved) {
-            weakSelf.onSaved();
+    // Same reasoning as -cancel: keep the callbacks alive across the
+    // dismissal, they are the only signal that the save finished.
+    [self dismissEditorWithCompletion:^{
+        if (self.onSaved) {
+            self.onSaved();
         }
-        if (weakSelf.onDismissed) {
-            weakSelf.onDismissed();
-        }
+        [self notifyDismissedOnce];
     }];
 }
 - (void)resolveGitHubAssetAndSave:(LCUpdaterTweakSource *)source {
@@ -7852,6 +8204,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [[LCUpdaterSelfUpdate sharedUpdater] fetchDylibAssetNamesForRepo:source.repo completion:^(NSArray<NSString *> *names, NSError *error) {
         LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
         if (!strongSelf) {
+            return;
+        }
+        // 1.5.16: the user may have cancelled (or swiped the sheet away)
+        // while the Release history was loading. Do not save a source the
+        // user no longer wants, and never present an alert on a page that
+        // is already gone.
+        if (strongSelf->_cancelled) {
             return;
         }
         strongSelf->_previewing = NO;
@@ -7896,6 +8255,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 if (!strongSelf) {
                     return;
                 }
+                if (strongSelf->_cancelled) {
+                    return;
+                }
                 source.assetName = name;
                 strongSelf->_assetField.text = name;
                 [strongSelf finishSavingSource:source];
@@ -7916,6 +8278,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [[LCUpdaterTweakManager sharedManager] autoMatchSHAForItem:_item completion:^(BOOL success, NSString *message) {
         LCUpdaterTweakSourceViewController *strongSelf = weakSelf;
         if (!strongSelf) {
+            return;
+        }
+        // 1.5.16: cancelled/dismissed while the SHA was being matched. The
+        // source is already saved at this point, so there is nothing to
+        // undo — just do not dismiss again or show an alert over the
+        // caller's page.
+        if (strongSelf->_cancelled) {
             return;
         }
         strongSelf->_matchingSHA = NO;

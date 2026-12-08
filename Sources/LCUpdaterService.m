@@ -4,20 +4,57 @@
 #import "LCUpdaterService.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterLocalization.h"
+#import "LCUpdaterLog.h"
+#import "LCUpdaterSelfUpdate.h"
 #import <UIKit/UIKit.h>
 
 @interface LCUpdaterService ()
 @property (atomic, strong, nullable, readwrite) LCUpdaterSnapshot *latestSnapshot;
+
+// Declared here because the cache fast path (defined near the top) uses
+// helpers that are defined further down the file.
+- (NSArray<LCSourceApp *> *)appsFromCachedJSONSourceData:(NSData *)data
+                                                     url:(NSURL *)url
+                                                  status:(LCSourceStatus *)status;
+- (void)prepareStatus:(LCSourceStatus *)status forGitHubRepo:(LCGitHubRepo *)repo;
+- (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
+                                           repo:(LCGitHubRepo *)repo
+                                      installed:(NSArray<LCInstalledApp *> *)installed
+                                         status:(LCSourceStatus *)status;
+- (LCUpdaterSnapshot *)buildSnapshotForced:(BOOL)forced;
+- (void)runBuildForced:(BOOL)forced;
 @end
 
 static NSString * const kUserAgent = @"LCAppUpdater/1.0 (LiveContainer; iOS)";
 static const NSTimeInterval kRequestTimeout = 25.0;
+
+NSString * const LCUpdaterSourceRefreshIntervalDefaultsKey = @"LCAppUpdaterSourceRefreshInterval";
+
+/// 1.5.16 (item 9): the source-cache TTL is a Settings choice, not a
+/// constant any more. 900 / 3600 / 28800 seconds, or 0 for "always
+/// refresh" (a TTL of 0 is never fresh, so every check re-fetches). The
+/// cache file is shared with LiveContainer's own Sources page (same
+/// directory, same file name), so a refresh done on either side counts
+/// for both.
+NSTimeInterval LCUpdaterSourceCacheTTL(void) {
+    id stored = [[NSUserDefaults standardUserDefaults] objectForKey:LCUpdaterSourceRefreshIntervalDefaultsKey];
+    if ([stored isKindOfClass:[NSNumber class]]) {
+        NSTimeInterval value = [stored doubleValue];
+        if (value == 0 || value == 900 || value == 3600 || value == 28800) {
+            return value;
+        }
+    }
+    return 15 * 60;
+}
 
 @implementation LCUpdaterService {
     NSURLSession *_session;
     NSObject *_persistLock;
     dispatch_queue_t _refreshStateQueue;
     BOOL _refreshing;
+    // 1.5.16: a forced refresh requested while a cache-respecting build runs.
+    BOOL _refreshingForced;
+    BOOL _pendingForced;
     NSMutableArray *_refreshWaiters;
 }
 
@@ -629,6 +666,138 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return [dir URLByAppendingPathComponent:name];
 }
 
+#pragma mark - Cached snapshot (1.5.16)
+
+/// Modification date of a cache file: the time this source was last
+/// successfully fetched by either LiveContainer or this plugin.
+- (NSDate *)modificationDateOfFileAtURL:(NSURL *)url {
+    if (!url.path.length) {
+        return nil;
+    }
+    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil];
+    return LCSafeDate(attributes[NSFileModificationDate]);
+}
+
+/// Parses one source's cache file without the network. Returns nil when the
+/// file is missing or unusable, so the caller falls back to fetching.
+- (LCSourceStatus *)cachedStatusForJSONSource:(NSURL *)url {
+    NSURL *cacheURL = [self cacheFileURLForJSONSource:url];
+    if (!cacheURL) {
+        return nil;
+    }
+    NSData *data = [NSData dataWithContentsOfURL:cacheURL];
+    if (!data.length) {
+        return nil;
+    }
+    LCSourceStatus *status = [[LCSourceStatus alloc] init];
+    if (![self appsFromCachedJSONSourceData:data url:url status:status]) {
+        return nil;
+    }
+    status.usedCache = NO;
+    status.lastRefresh = [self modificationDateOfFileAtURL:cacheURL] ?: [NSDate date];
+    return status;
+}
+
+- (LCSourceStatus *)cachedStatusForGitHubRepo:(LCGitHubRepo *)repo
+                                    installed:(NSArray<LCInstalledApp *> *)installed {
+    NSURL *cacheURL = [self cacheFileURLForGitHubRepo:repo];
+    if (!cacheURL) {
+        return nil;
+    }
+    NSData *data = [NSData dataWithContentsOfURL:cacheURL];
+    if (!data.length) {
+        return nil;
+    }
+    NSArray *releases = LCSafeArray([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+    if (!releases) {
+        return nil;
+    }
+    LCSourceStatus *status = [[LCSourceStatus alloc] init];
+    [self prepareStatus:status forGitHubRepo:repo];
+    if ([self applyGitHubReleases:releases repo:repo installed:installed status:status].count == 0) {
+        // The cached payload has no installable .ipa; let the network retry
+        // instead of pinning an empty source for the whole TTL window.
+        return nil;
+    }
+    status.usedCache = NO;
+    status.lastRefresh = [self modificationDateOfFileAtURL:cacheURL] ?: [NSDate date];
+    return status;
+}
+
+- (BOOL)cacheIsFresh:(NSURL *)cacheURL {
+    NSDate *date = [self modificationDateOfFileAtURL:cacheURL];
+    return date && [[NSDate date] timeIntervalSinceDate:date] < LCUpdaterSourceCacheTTL();
+}
+
+/// Builds a snapshot purely from the caches already on disk — no network.
+/// Used for the first paint after a relaunch and when the persisted
+/// snapshot is gone. Returns nil when nothing usable is cached yet.
+- (LCUpdaterSnapshot *)snapshotFromDiskCaches {
+    NSArray<LCInstalledApp *> *installed = [self scanInstalledApps];
+    NSMutableArray<LCSourceStatus *> *jsonStatuses = [NSMutableArray array];
+    NSMutableArray<LCSourceStatus *> *gitHubStatuses = [NSMutableArray array];
+    NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
+    NSDate *latest = nil;
+    for (NSURL *url in [self jsonSourceURLs]) {
+        LCSourceStatus *status = [self cachedStatusForJSONSource:url];
+        if (!status) {
+            continue;
+        }
+        [jsonStatuses addObject:status];
+        [library addObjectsFromArray:status.apps];
+        if (!latest || [status.lastRefresh compare:latest] == NSOrderedDescending) {
+            latest = status.lastRefresh;
+        }
+    }
+    for (LCGitHubRepo *repo in [self gitHubRepos]) {
+        LCSourceStatus *status = [self cachedStatusForGitHubRepo:repo installed:installed];
+        if (!status) {
+            continue;
+        }
+        [gitHubStatuses addObject:status];
+        [library addObjectsFromArray:status.apps];
+        if (!latest || [status.lastRefresh compare:latest] == NSOrderedDescending) {
+            latest = status.lastRefresh;
+        }
+    }
+    if (jsonStatuses.count == 0 && gitHubStatuses.count == 0) {
+        return nil;
+    }
+    [jsonStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    [gitHubStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    [library sortUsingComparator:^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
+        return [a.name localizedStandardCompare:b.name];
+    }];
+    LCUpdaterSnapshot *snapshot = [[LCUpdaterSnapshot alloc] init];
+    snapshot.installedApps = installed;
+    snapshot.library = library;
+    snapshot.jsonStatuses = jsonStatuses;
+    snapshot.gitHubStatuses = gitHubStatuses;
+    snapshot.refreshedAt = latest ?: [NSDate date];
+    [self fillMatchesForSnapshot:snapshot installed:installed library:library];
+    return snapshot;
+}
+
+/// Installs the disk-cache snapshot if nothing has been loaded yet. Runs off
+/// the main thread; a network refresh that lands first wins.
+- (void)loadCachedSnapshotWithCompletion:(void (^)(LCUpdaterSnapshot * _Nullable snapshot))completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterSnapshot *snapshot = [self snapshotFromDiskCaches];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (snapshot && !self.latestSnapshot) {
+                self.latestSnapshot = snapshot;
+            }
+            if (completion) {
+                completion(self.latestSnapshot ?: snapshot);
+            }
+        });
+    });
+}
+
 #pragma mark - Networking
 
 - (NSData *)sendRequest:(NSURLRequest *)request returningResponse:(NSHTTPURLResponse **)outResponse error:(NSError **)outError {
@@ -784,6 +953,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             fromCache = YES;
         } else {
             status.errorMessage = error.localizedDescription ?: LCLocalized(@"无法下载软件源。");
+            LCUpdaterLog(@"JSON source failed: %@ (%@)", url.absoluteString, status.errorMessage);
             return @[];
         }
     }
@@ -801,6 +971,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         }
         if (!dict) {
             status.errorMessage = LCLocalized(@"源不是有效的 AltStore JSON。");
+            LCUpdaterLog(@"JSON source parse failed: %@", url.absoluteString);
             return @[];
         }
     }
@@ -815,17 +986,43 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return [self appsFromSourceJSON:dict baseURL:url status:status];
 }
 
+/// Parses cached source bytes without touching the network (1.5.16).
+/// Returns nil when the bytes are not a usable AltStore JSON source. The
+/// caller decides `lastRefresh` from the cache file's modification date.
+- (NSArray<LCSourceApp *> *)appsFromCachedJSONSourceData:(NSData *)data
+                                                     url:(NSURL *)url
+                                                  status:(LCSourceStatus *)status {
+    if (!data.length) {
+        return nil;
+    }
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSDictionary *dict = LCSafeDictionary(json);
+    if (!dict) {
+        return nil;
+    }
+    status.url = url;
+    status.isGitHub = NO;
+    if (!status.name.length) {
+        status.name = url.host.length ? url.host : (url.absoluteString ?: LCLocalized(@"JSON 源"));
+    }
+    return [self appsFromSourceJSON:dict baseURL:url status:status];
+}
+
 #pragma mark - GitHub
 
-- (NSArray<LCSourceApp *> *)loadGitHubRepo:(LCGitHubRepo *)repo
-                                  installed:(NSArray<LCInstalledApp *> *)installed
-                                    status:(LCSourceStatus *)status {
+- (void)prepareStatus:(LCSourceStatus *)status forGitHubRepo:(LCGitHubRepo *)repo {
     status.url = repo.pageURL;
     status.name = repo.displayName.length ? repo.displayName : repo.fullName;
     status.isGitHub = YES;
     status.gitHubFullName = repo.fullName;
     status.boundBundleIdentifier = repo.bundleIdentifier;
     status.apps = @[];
+}
+
+- (NSArray<LCSourceApp *> *)loadGitHubRepo:(LCGitHubRepo *)repo
+                                  installed:(NSArray<LCInstalledApp *> *)installed
+                                    status:(LCSourceStatus *)status {
+    [self prepareStatus:status forGitHubRepo:repo];
     NSURL *api = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/%@/releases?per_page=20",
                                        [repo.owner stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]],
                                        [repo.repo stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]]]];
@@ -839,7 +1036,15 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     }
     NSHTTPURLResponse *response = nil;
     NSError *error = nil;
-    NSData *data = api ? [self fetchURL:api headers:headers response:&response error:&error] : nil;
+    NSData *data = nil;
+    if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+        // 1.5.16: paused after a rate limit — do not spend a request. The
+        // cache fallback below still applies, so a cached source keeps
+        // working while the API is paused.
+        error = [self errorWithCode:429 message:[LCUpdaterSelfUpdate gitHubRateLimitMessage]];
+    } else {
+        data = api ? [self fetchURL:api headers:headers response:&response error:&error] : nil;
+    }
     BOOL fromCache = NO;
     NSURL *cacheURL = [self cacheFileURLForGitHubRepo:repo];
     if (response.statusCode >= 400) {
@@ -851,6 +1056,18 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         } else if (response.statusCode == 403) {
             message = token.length ? LCLocalized(@"GitHub API 被拒绝，请检查 Token 权限。") : LCLocalized(@"GitHub API 频率受限（未登录每小时 60 次）。建议在源管理中添加 Token。");
         }
+        // 1.5.16 review: a 403 counts as rate limiting when it carries a
+        // Retry-After header OR the API's "rate limit exceeded" message.
+        // GitHub's main unauthenticated limit (60/hour) usually has no
+        // Retry-After header, so checking the header alone missed the
+        // most common trigger. A plain 403 is usually a private repo or
+        // a bad token and must not pause every check.
+        BOOL rateLimited = response.statusCode == 429 ||
+            (response.statusCode == 403 &&
+             [LCUpdaterSelfUpdate responseIndicatesGitHubRateLimit:response data:data]);
+        if (rateLimited) {
+            [LCUpdaterSelfUpdate noteGitHubRateLimited];
+        }
         error = [self errorWithCode:response.statusCode message:message];
         data = nil;
     }
@@ -861,6 +1078,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             fromCache = YES;
         } else {
             status.errorMessage = error.localizedDescription ?: LCLocalized(@"无法获取 GitHub Releases。");
+            LCUpdaterLog(@"GitHub source failed: %@ (%@)", repo.fullName, status.errorMessage);
             return @[];
         }
     }
@@ -878,6 +1096,15 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     if (fromCache && error) {
         status.errorMessage = LCLocalizedFormat(@"网络失败，已使用缓存。%@", error.localizedDescription ?: @"");
     }
+    return [self applyGitHubReleases:releases repo:repo installed:installed status:status];
+}
+
+/// Turns a raw `releases` array into the single source app for this repo.
+/// Shared by the network path and the disk-cache fast path (1.5.16).
+- (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
+                                           repo:(LCGitHubRepo *)repo
+                                      installed:(NSArray<LCInstalledApp *> *)installed
+                                         status:(LCSourceStatus *)status {
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     for (id item in releases) {
         NSDictionary *release = LCSafeDictionary(item);
@@ -1014,27 +1241,55 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
 #pragma mark - Matching
 
 - (void)refreshAllWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
+    [self refreshAllForced:YES completion:completion];
+}
+
+- (void)refreshAllIfNeededWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
+    [self refreshAllForced:NO completion:completion];
+}
+
+/// Single entry point for both policies. A forced request that arrives while
+/// a cache-respecting build is running schedules one more build instead of
+/// handing the caller the possibly-cached result.
+- (void)refreshAllForced:(BOOL)forced completion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
     dispatch_async(_refreshStateQueue, ^{
         if (completion) {
             [self->_refreshWaiters addObject:[completion copy]];
         }
         if (self->_refreshing) {
+            if (forced && !self->_refreshingForced) {
+                self->_pendingForced = YES;
+            }
             return;
         }
         self->_refreshing = YES;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            LCUpdaterSnapshot *snapshot = [self buildSnapshot];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                self.latestSnapshot = snapshot;
-                dispatch_async(self->_refreshStateQueue, ^{
-                    self->_refreshing = NO;
-                    NSArray *waiters = [self->_refreshWaiters copy];
-                    [self->_refreshWaiters removeAllObjects];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        for (void (^block)(LCUpdaterSnapshot *) in waiters) {
-                            block(snapshot);
-                        }
-                    });
+        self->_refreshingForced = forced;
+        self->_pendingForced = NO;
+        [self runBuildForced:forced];
+    });
+}
+
+- (void)runBuildForced:(BOOL)forced {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterSnapshot *snapshot = [self buildSnapshotForced:forced];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.latestSnapshot = snapshot;
+            dispatch_async(self->_refreshStateQueue, ^{
+                self->_refreshing = NO;
+                self->_refreshingForced = NO;
+                if (self->_pendingForced) {
+                    self->_pendingForced = NO;
+                    self->_refreshing = YES;
+                    self->_refreshingForced = YES;
+                    [self runBuildForced:YES];
+                    return;
+                }
+                NSArray *waiters = [self->_refreshWaiters copy];
+                [self->_refreshWaiters removeAllObjects];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (void (^block)(LCUpdaterSnapshot *) in waiters) {
+                        block(snapshot);
+                    }
                 });
             });
         });
@@ -1166,10 +1421,41 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     snapshot.updateCount = updates.count;
 }
 
-- (LCUpdaterSnapshot *)buildSnapshot {
+- (BOOL)statusIsFresh:(LCSourceStatus *)status {
+    if (!status || status.errorMessage.length || !status.lastRefresh) {
+        return NO;
+    }
+    return [[NSDate date] timeIntervalSinceDate:status.lastRefresh] < LCUpdaterSourceCacheTTL();
+}
+
+/// Previous statuses keyed by source identity, so an unchanged source can be
+/// reused instead of re-fetched.
+- (NSDictionary<NSString *, LCSourceStatus *> *)statusMapForSnapshot:(LCUpdaterSnapshot *)snapshot {
+    NSMutableDictionary *map = [NSMutableDictionary dictionary];
+    for (LCSourceStatus *status in snapshot.jsonStatuses) {
+        NSString *key = status.url.absoluteString;
+        if (key.length) {
+            map[key] = status;
+        }
+    }
+    for (LCSourceStatus *status in snapshot.gitHubStatuses) {
+        NSString *name = status.gitHubFullName.lowercaseString;
+        if (name.length) {
+            map[[@"gh:" stringByAppendingString:name]] = status;
+        }
+    }
+    return map;
+}
+
+/// `forced` = the user asked for a refresh: every source is re-fetched.
+/// Otherwise a source younger than the Settings TTL is taken from the
+/// previous snapshot, then from its (shared) cache file, and only then
+/// fetched. 1.5.16.
+- (LCUpdaterSnapshot *)buildSnapshotForced:(BOOL)forced {
     NSArray<LCInstalledApp *> *installed = [self scanInstalledApps];
     NSArray<NSURL *> *jsonURLs = [self jsonSourceURLs];
     NSArray<LCGitHubRepo *> *repos = [self gitHubRepos];
+    NSDictionary<NSString *, LCSourceStatus *> *previous = [self statusMapForSnapshot:self.latestSnapshot];
 
     NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
     NSMutableArray<LCSourceStatus *> *jsonStatuses = [NSMutableArray array];
@@ -1179,6 +1465,20 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     NSObject *lock = [[NSObject alloc] init];
 
     for (NSURL *url in jsonURLs) {
+        if (!forced) {
+            LCSourceStatus *cached = previous[url.absoluteString];
+            if (![self statusIsFresh:cached]) {
+                NSURL *cacheURL = [self cacheFileURLForJSONSource:url];
+                cached = [self cacheIsFresh:cacheURL] ? [self cachedStatusForJSONSource:url] : nil;
+            }
+            if (cached) {
+                @synchronized (lock) {
+                    [jsonStatuses addObject:cached];
+                    [library addObjectsFromArray:cached.apps];
+                }
+                continue;
+            }
+        }
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             LCSourceStatus *status = [[LCSourceStatus alloc] init];
             NSArray<LCSourceApp *> *apps = [self loadJSONSource:url status:status];
@@ -1189,6 +1489,21 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         });
     }
     for (LCGitHubRepo *repo in repos) {
+        if (!forced) {
+            NSString *key = [@"gh:" stringByAppendingString:repo.fullName.lowercaseString];
+            LCSourceStatus *cached = previous[key];
+            if (![self statusIsFresh:cached]) {
+                NSURL *cacheURL = [self cacheFileURLForGitHubRepo:repo];
+                cached = [self cacheIsFresh:cacheURL] ? [self cachedStatusForGitHubRepo:repo installed:installed] : nil;
+            }
+            if (cached) {
+                @synchronized (lock) {
+                    [gitHubStatuses addObject:cached];
+                    [library addObjectsFromArray:cached.apps];
+                }
+                continue;
+            }
+        }
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             LCSourceStatus *status = [[LCSourceStatus alloc] init];
             NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo installed:installed status:status];
@@ -1210,12 +1525,25 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         return [a.name localizedStandardCompare:b.name];
     }];
 
+    // "Last refreshed" is the newest source actually fetched, not the time
+    // this snapshot was assembled: with the TTL most sources are reused.
+    NSDate *latest = nil;
+    for (LCSourceStatus *status in jsonStatuses) {
+        if (status.lastRefresh && (!latest || [status.lastRefresh compare:latest] == NSOrderedDescending)) {
+            latest = status.lastRefresh;
+        }
+    }
+    for (LCSourceStatus *status in gitHubStatuses) {
+        if (status.lastRefresh && (!latest || [status.lastRefresh compare:latest] == NSOrderedDescending)) {
+            latest = status.lastRefresh;
+        }
+    }
     LCUpdaterSnapshot *snapshot = [[LCUpdaterSnapshot alloc] init];
     snapshot.installedApps = installed;
     snapshot.library = library;
     snapshot.jsonStatuses = jsonStatuses;
     snapshot.gitHubStatuses = gitHubStatuses;
-    snapshot.refreshedAt = [NSDate date];
+    snapshot.refreshedAt = latest ?: [NSDate date];
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
     return snapshot;
 }
