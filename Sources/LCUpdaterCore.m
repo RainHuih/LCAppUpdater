@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterCore.h"
+#import "LCUpdaterLog.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterUI.h"
 #import "LCUpdaterSelfUpdate.h"
@@ -17,6 +18,57 @@ static id LCCallClass(Class cls, SEL sel) {
         return nil;
     }
     return ((LCIdImp)objc_msgSend)(cls, sel);
+}
+
+LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class utils, Class shared, SEL *outSelector) {
+    if (outSelector) {
+        *outSelector = NULL;
+    }
+    if (!utils) {
+        LCUpdaterLog(@"Signing API unavailable");
+        return LCUpdaterSigningNoAPI;
+    }
+    // 1.5.18: LC renamed the signing entry — current LC exposes
+    // signFilesWithURLs:completionHandler:; the ZSign-named one only
+    // exists on old LC. The old name made canSign always NO on current
+    // LC, so self-update failed with a misleading "no certificate" error
+    // even with a valid certificate imported. Try the new selector first.
+    SEL newSel = NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
+    SEL oldSel = NSSelectorFromString(@"signFilesWithZSignWithURLs:completionHandler:");
+    SEL signSel = NULL;
+    if ([utils respondsToSelector:newSel]) {
+        signSel = newSel;
+    } else if ([utils respondsToSelector:oldSel]) {
+        signSel = oldSel;
+    } else {
+        LCUpdaterLog(@"Signing API unavailable");
+        return LCUpdaterSigningNoAPI;
+    }
+    SEL certSel = NSSelectorFromString(@"certificateData");
+    SEL passSel = NSSelectorFromString(@"certificatePassword");
+    if (![utils respondsToSelector:certSel] || !shared || ![shared respondsToSelector:passSel]) {
+        LCUpdaterLog(@"Signing certificate unavailable");
+        return LCUpdaterSigningNoCertificate;
+    }
+    NSData *cert = nil;
+    NSString *pass = nil;
+    @try {
+        cert = ((LCIdImp)objc_msgSend)(utils, certSel);
+        pass = ((LCIdImp)objc_msgSend)(shared, passSel);
+    } @catch (__unused NSException *exception) {
+        LCUpdaterLog(@"Signing certificate unavailable");
+        return LCUpdaterSigningNoCertificate;
+    }
+    if (![cert isKindOfClass:[NSData class]] || cert.length == 0 ||
+        ![pass isKindOfClass:[NSString class]] || pass.length == 0) {
+        LCUpdaterLog(@"Signing certificate unavailable");
+        return LCUpdaterSigningNoCertificate;
+    }
+    if (outSelector) {
+        *outSelector = signSel;
+    }
+    LCUpdaterLog(@"Signing selector resolved: %@", NSStringFromSelector(signSel));
+    return LCUpdaterSigningReady;
 }
 
 BOOL LCUpdaterIsHostUI(void) {

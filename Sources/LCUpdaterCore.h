@@ -19,6 +19,27 @@ UIViewController * _Nullable LCUpdaterHostTopViewController(void);
 /// LiveContainer URL scheme (`livecontainer`, `livecontainer2`, …).
 NSString *LCUpdaterHostURLScheme(void);
 
+/// Whether LiveContainer can sign files right now, and why not.
+/// `LCUpdaterSigningReady` means a signing selector exists and a
+/// certificate + password are present.
+typedef NS_ENUM(NSInteger, LCUpdaterSigningReadiness) {
+    LCUpdaterSigningReady,
+    LCUpdaterSigningNoAPI,          // LC exposes neither signing selector
+    LCUpdaterSigningNoCertificate   // selector exists, cert or password missing
+};
+
+/// Resolves LiveContainer's file-signing selector dynamically and checks
+/// signing readiness in one place (1.5.18). Current LC exposes
+/// `signFilesWithURLs:completionHandler:` on LCUtils; older LC exposed
+/// `signFilesWithZSignWithURLs:completionHandler:` instead — the new one
+/// is tried first. Both take (NSArray<NSURL *> *, void (^)(BOOL,
+/// NSError *)) and return NSProgress, so the argument layout is identical
+/// and callers can use either through the same objc_msgSend cast.
+/// `utils` is LCUtils, `shared` is LCSharedUtils; either may be nil.
+/// On return, *outSelector is the usable selector, or NULL when none
+/// exists. Also logs which selector was resolved (diagnostics).
+LCUpdaterSigningReadiness LCUpdaterSigningReadinessForUtils(Class _Nullable utils, Class _Nullable shared, SEL * _Nullable outSelector);
+
 /// App Group container path (without the `LiveContainer` suffix), or nil.
 NSString * _Nullable LCUpdaterAppGroupPath(void);
 
