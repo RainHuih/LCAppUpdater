@@ -75,6 +75,8 @@ static NSString *const kSyncGistIncludeTranslationKey =
 static NSString *const kSyncGistIncludeUIPrefsKey = @"LCAppUpdaterSyncIncludeUIPrefs";
 static NSString *const kSyncGistDeviceIdKey = @"LCAppUpdaterSyncDeviceId";
 static NSString *const kSyncGistMetaKey = @"LCAppUpdaterSyncMeta";
+static NSString *const kSyncGistClockWarnedKey =
+    @"LCAppUpdaterSyncClockWarnedAt";
 static NSString *const kSyncGistDisabledSourcesKey = @"LCAppUpdaterDisabledSources";
 static NSString *const kSyncGistSourceDetailSortKey = @"LCAppUpdaterSourceDetailSort";
 static NSString *const kSyncGistTranslationBaseURLKey =
@@ -124,6 +126,18 @@ static NSString *const kSyncGistMsgDeleteFailed =
     @"Cloud Sync is off, but the cloud copy could not be deleted.";
 static NSString *const kSyncGistMsgGeneric =
     @"Cloud Sync failed. Please try again.";
+static NSString *const kSyncGistMsgPublicGist =
+    @"The cloud copy is in a public Gist. Cloud Sync only uses a private Gist; delete the public copy or reset Cloud Sync.";
+static NSString *const kSyncGistMsgDuplicateGists =
+    @"Multiple cloud sync copies were found. The most recently updated private copy is used.";
+static NSString *const kSyncGistMsgKeyMemoryOnly =
+    @"The sync key could not be saved in the Keychain. It is kept in memory only, so you will need your password after restarting the app.";
+static NSString *const kSyncGistMsgKeyForgetFailed =
+    @"Cloud Sync is off, but the saved sync key could not be removed from the Keychain.";
+static NSString *const kSyncGistMsgCloudNotFound =
+    @"The cloud copy was not found for this GitHub account. Check the token account, then enable Cloud Sync again to create a new copy.";
+static NSString *const kSyncGistMsgEditedDuringSync =
+    @"Settings changed during sync and will be pushed on the next sync.";
 
 typedef void (^LCSyncCompletion)(BOOL success, NSString *_Nullable message);
 typedef void (^LCSyncEnableCompletion)(BOOL success, BOOL needsConfirmation,
@@ -203,6 +217,9 @@ static NSUInteger LCLiveEntryCount(NSArray<NSDictionary *> *entries) {
 @property (nonatomic, assign) NSInteger status;
 @property (nonatomic, copy, nullable) NSString *etag;
 @property (nonatomic, copy, nullable) NSString *linkHeader;
+/// X-OAuth-Scopes response header (classic PATs only; fine-grained
+/// tokens omit it, in which case this stays nil).
+@property (nonatomic, copy, nullable) NSString *oauthScopes;
 /// Localization key when the request itself failed (network,
 /// rate limit, oversized response); nil for any HTTP response.
 @property (nonatomic, copy, nullable) NSString *messageKey;
@@ -266,14 +283,23 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     // completes with the redirect response, handled as an error).
     NSURL *url = request.URL;
     BOOL allowed = [url.scheme.lowercaseString isEqualToString:@"https"] &&
-                   [url.host.lowercaseString isEqualToString:@"api.github.com"];
+                   [url.host.lowercaseString isEqualToString:@"api.github.com"] &&
+                   (!url.port || url.port.integerValue == 443) &&
+                   !url.user.length && !url.password.length;
     if (!allowed) {
         completionHandler(nil);
         return;
     }
-    // Same-host https only (checked above), so the Authorization
-    // header the system copied onto the redirect may stay.
-    completionHandler(request);
+    // Even a same-host redirect gets a copy without Authorization:
+    // the token is re-added only by requestWithMethod: for the
+    // original api.github.com URL, never carried across a redirect
+    // the server chose. (GitHub's API redirects are same-host and
+    // unauthenticated-safe for the Gist endpoints used here; a
+    // 401/403 answer is mapped to a token message, not retried
+    // with the credential attached to a server-chosen URL.)
+    NSMutableURLRequest *stripped = [request mutableCopy];
+    [stripped setValue:nil forHTTPHeaderField:@"Authorization"];
+    completionHandler(stripped);
 }
 
 - (void)URLSession:(__unused NSURLSession *)session
@@ -322,6 +348,11 @@ didCompleteWithError:(NSError *_Nullable)error {
 @property (nonatomic, copy, nullable) NSString *pendingETag;
 @property (nonatomic, assign) BOOL pendingClockClamped;
 @property (nonatomic, assign) BOOL pendingDeferUnseen;
+@property (nonatomic, assign) BOOL pendingDeferChanged;
+@property (nonatomic, assign) BOOL pendingCreateNew;
+@property (nonatomic, assign) BOOL keyMemoryOnly;
+@property (nonatomic, assign) BOOL duplicateGistsFound;
+@property (nonatomic, strong, nullable) dispatch_block_t recheckBlock;
 @end
 
 @implementation LCUpdaterGistSync
@@ -448,7 +479,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                    name:NSUserDefaultsDidChangeNotification
                  object:nil];
     // Baseline for the debounce gate; computing it is local only.
-    _lastFingerprint = [self configurationFingerprint];
+    [self setLastFingerprintLocked:[self configurationFingerprint]];
     [self pullIfStale];
 }
 
@@ -468,8 +499,28 @@ didCompleteWithError:(NSError *_Nullable)error {
     [self scheduleAutoSync];
 }
 
+- (NSString *_Nullable)lastFingerprintLocked {
+    @synchronized (_stateLock) {
+        return _lastFingerprint;
+    }
+}
+
+- (void)setLastFingerprintLocked:(NSString *_Nullable)fingerprint {
+    @synchronized (_stateLock) {
+        _lastFingerprint = fingerprint;
+    }
+}
+
 - (void)userDefaultsDidChange {
-    if (!self.enabled || [self ownWriteInProgressOrRecent]) {
+    if (!self.enabled) {
+        return;
+    }
+    if ([self ownWriteInProgressOrRecent]) {
+        // A user edit can land inside the own-write suppression
+        // window; dropping the notification would lose it until
+        // the next foreground sync. Recheck once the window ends
+        // instead of dropping it.
+        [self scheduleDefaultsRecheck];
         return;
     }
     dispatch_block_t block;
@@ -489,11 +540,14 @@ didCompleteWithError:(NSError *_Nullable)error {
             // API key itself (Keychain), so collect — which
             // switches providers — never runs on a timer loop.
             NSString *fingerprint = [strongSelf configurationFingerprint];
-            @synchronized (strongSelf->_stateLock) {
-                if ([fingerprint isEqualToString:strongSelf->_lastFingerprint]) {
-                    return;
-                }
+            if ([fingerprint isEqualToString:
+                                 [strongSelf lastFingerprintLocked]]) {
+                return;
             }
+            // Advance the baseline at schedule time, not after
+            // the sync: an edit during the sync then differs
+            // from the baseline and schedules its own push.
+            [strongSelf setLastFingerprintLocked:fingerprint];
             [strongSelf scheduleAutoSync];
         });
         _debounceBlock = block;
@@ -501,6 +555,57 @@ didCompleteWithError:(NSError *_Nullable)error {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(kSyncGistDefaultsDebounceInterval *
                                            NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), block);
+}
+
+/// Post-suppression recheck: fingerprint first, then a genuine
+/// local-edit check against meta (an edit applied over during the
+/// suppression window changes neither the fingerprint baseline
+/// nor the notification stream, but it does differ from meta).
+- (void)scheduleDefaultsRecheck {
+    dispatch_block_t block;
+    @synchronized (_stateLock) {
+        if (_recheckBlock) {
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        block = dispatch_block_create(0, ^{
+            LCUpdaterGistSync *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            @synchronized (strongSelf->_stateLock) {
+                strongSelf->_recheckBlock = nil;
+            }
+            if (!strongSelf.enabled) {
+                return;
+            }
+            NSString *fingerprint = [strongSelf configurationFingerprint];
+            if (![fingerprint isEqualToString:
+                                  [strongSelf lastFingerprintLocked]]) {
+                [strongSelf setLastFingerprintLocked:fingerprint];
+                [strongSelf scheduleAutoSync];
+                return;
+            }
+            [strongSelf enqueueOperation:^{
+                if (!strongSelf.enabled) {
+                    return;
+                }
+                BOOL genuineDirty = NO;
+                [strongSelf collectLocalEntriesDeferUnseen:NO
+                                               deferChanged:NO
+                                                      dirty:NULL
+                                               genuineDirty:&genuineDirty
+                                            incompleteKinds:nil];
+                if (genuineDirty) {
+                    [strongSelf scheduleAutoSync];
+                }
+            }];
+        });
+        _recheckBlock = block;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(3 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), block);
 }
 
@@ -527,10 +632,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         NSString *message = nil;
         BOOL success = [strongSelf performSyncWithMessage:&message];
-        if (success) {
-            strongSelf->_lastFingerprint =
-                [strongSelf configurationFingerprint];
-        } else {
+        if (!success) {
             LCUpdaterLog(@"Cloud Sync auto-sync failed: %@",
                          message ?: kSyncGistMsgGeneric);
         }
@@ -598,7 +700,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (_keyCacheLoaded) {
         return;
     }
-    _keyCacheLoaded = YES;
+    // Latch only on a definitive answer (found / not found /
+    // malformed-and-deleted). A transient failure such as
+    // errSecInteractionNotAllowed before first unlock must retry
+    // on the next sync instead of latching "no key" for the
+    // whole process.
     NSMutableDictionary *query = [self keychainQuery];
     query[(__bridge id)kSecReturnData] = @YES;
     query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
@@ -609,11 +715,16 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (result) {
             CFRelease(result);
         }
-        if (status != errSecItemNotFound) {
-            LCUpdaterLog(@"Cloud Sync keychain read failed (%d)", (int)status);
+        if (status == errSecItemNotFound) {
+            _keyCacheLoaded = YES;
+        } else {
+            LCUpdaterLog(@"Cloud Sync keychain read failed (%d); "
+                         @"will retry on next sync",
+                         (int)status);
         }
         return;
     }
+    _keyCacheLoaded = YES;
     NSData *data = CFBridgingRelease(result);
     id json = [data isKindOfClass:[NSData class]]
                   ? [NSJSONSerialization JSONObjectWithData:data
@@ -640,14 +751,18 @@ didCompleteWithError:(NSError *_Nullable)error {
         _keySalt = salt;
         _keyIterations = iterations.unsignedIntegerValue;
     } else {
-        LCUpdaterLog(@"Cloud Sync cached key is malformed; ignoring it");
+        // Delete the malformed item so it cannot shadow a later
+        // adopt (update would keep failing against it).
+        LCUpdaterLog(@"Cloud Sync cached key is malformed; deleting it");
+        SecItemDelete((__bridge CFDictionaryRef)[self keychainQuery]);
     }
 }
 
 /// Adopt key material as the cache. A Keychain write failure
 /// keeps it memory-only for this process — never plaintext
 /// defaults — so the next launch simply asks for the password.
-- (void)adoptKeyData:(NSData *)keyData
+/// Returns YES when the key was persisted to the Keychain.
+- (BOOL)adoptKeyData:(NSData *)keyData
                 salt:(NSData *)salt
           iterations:(NSUInteger)iterations {
     _keyData = keyData;
@@ -663,7 +778,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                    options:0
                                                      error:NULL];
     if (!data) {
-        return;
+        _keyMemoryOnly = YES;
+        return NO;
     }
     NSDictionary *attributes = @{
         (__bridge id)kSecValueData : data,
@@ -673,28 +789,44 @@ didCompleteWithError:(NSError *_Nullable)error {
     OSStatus status = SecItemUpdate(
         (__bridge CFDictionaryRef)[self keychainQuery],
         (__bridge CFDictionaryRef)attributes);
-    if (status == errSecItemNotFound) {
+    if (status != errSecSuccess) {
+        // A stale item (different accessibility, corrupted data)
+        // can make update/add fail forever; delete it and add
+        // fresh before giving up to memory-only.
+        SecItemDelete((__bridge CFDictionaryRef)[self keychainQuery]);
         NSMutableDictionary *item = [self keychainQuery];
         [item addEntriesFromDictionary:attributes];
         status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
     }
-    if (status != errSecSuccess) {
+    _keyMemoryOnly = status != errSecSuccess;
+    if (_keyMemoryOnly) {
         LCUpdaterLog(@"Cloud Sync keychain write failed (%d); "
                      @"key kept in memory only",
                      (int)status);
     }
+    return !_keyMemoryOnly;
 }
 
-- (void)forgetCachedKey {
+/// Warning to surface after an operation that adopted a key, or
+/// nil when the key persisted (or no key was adopted).
+- (NSString *_Nullable)keyMemoryOnlyWarning {
+    return _keyMemoryOnly ? kSyncGistMsgKeyMemoryOnly : nil;
+}
+
+/// Returns YES when no cached key remains in the Keychain.
+- (BOOL)forgetCachedKey {
     _keyData = nil;
     _keySalt = nil;
     _keyIterations = 0;
     _keyCacheLoaded = YES;
+    _keyMemoryOnly = NO;
     OSStatus status =
         SecItemDelete((__bridge CFDictionaryRef)[self keychainQuery]);
     if (status != errSecSuccess && status != errSecItemNotFound) {
         LCUpdaterLog(@"Cloud Sync keychain delete failed (%d)", (int)status);
+        return NO;
     }
+    return YES;
 }
 
 - (NSData *_Nullable)randomSalt {
@@ -1032,10 +1164,19 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// Stamp collected values against the meta store, producing local
 /// merge entries (live + tombstones). `deferUnseen` stamps entries
 /// with no meta record at epoch 1 (first join of an existing
-/// cloud copy). `dirty` reports whether anything changed since
-/// the last sync, which gates the ETag fast path.
+/// cloud copy). `deferChanged` is for re-enabling after a disabled
+/// period with meta retained: an entry edited while sync was off
+/// is stamped just after its last synced stamp, so it wins over
+/// an unchanged cloud copy but loses to any edit another device
+/// made in the meantime, instead of being re-stamped "now" and
+/// clobbering that device. `dirty` reports whether anything
+/// changed since the last sync, which gates the ETag fast path;
+/// `genuineDirty` reports only real local edits/deletions (not
+/// excluded/incomplete/apply-mismatch deferrals).
 - (NSArray<NSDictionary *> *)collectLocalEntriesDeferUnseen:(BOOL)deferUnseen
+                                               deferChanged:(BOOL)deferChanged
                                                       dirty:(BOOL *_Nullable)dirty
+                                               genuineDirty:(BOOL *_Nullable)genuineDirty
                                             incompleteKinds:
                                                 (NSMutableSet<NSString *> *_Nullable)
                                                     incompleteKinds {
@@ -1047,6 +1188,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     long long now = (long long)[[NSDate date] timeIntervalSince1970];
     NSMutableArray *entries = [NSMutableArray array];
     BOOL changed = NO;
+    BOOL genuineChanged = NO;
     NSSet *includedKinds = [self includedKinds];
 
     for (NSString *key in values) {
@@ -1074,6 +1216,14 @@ didCompleteWithError:(NSError *_Nullable)error {
         } else if (!record && deferUnseen) {
             updatedAt = 1;
             changed = YES;
+        } else if (record && deferChanged &&
+                   ![record[@"del"] boolValue]) {
+            // Edited while sync was off (hash differs from meta,
+            // or resurrected after a synced deletion): stamp
+            // just past the last synced state, not now.
+            updatedAt = [record[@"t"] longLongValue] + 1;
+            changed = YES;
+            genuineChanged = YES;
         } else {
             updatedAt = now;
             if (record) {
@@ -1083,6 +1233,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                 updatedAt = MAX(updatedAt, [record[@"t"] longLongValue] + 1);
             }
             changed = YES;
+            genuineChanged = YES;
         }
         [entries addObject:@{
             @"kind" : raw[@"kind"],
@@ -1117,10 +1268,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             // (An i-flagged absence is a real local clear made
             // after the layer became readable again: tombstone.)
             continue;
+        } else if (deferChanged) {
+            // Deleted while sync was off: same deferral as edits.
+            updatedAt = [record[@"t"] longLongValue] + 1;
+            entryDevice = device;
+            changed = YES;
+            genuineChanged = YES;
         } else {
             updatedAt = MAX(now, [record[@"t"] longLongValue] + 1);
             entryDevice = device;
             changed = YES;
+            genuineChanged = YES;
         }
         [entries addObject:@{
             @"kind" : kind,
@@ -1132,6 +1290,9 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     if (dirty) {
         *dirty = changed;
+    }
+    if (genuineDirty) {
+        *genuineDirty = genuineChanged;
     }
     return entries;
 }
@@ -1153,12 +1314,10 @@ didCompleteWithError:(NSError *_Nullable)error {
 }
 
 /// Hash of everything collectable that lives in defaults, for the
-/// debounce gate. Excludes the translation API key itself (see
-/// userDefaultsDidChange) but includes its origin/store markers,
-/// so entering a key for a new origin or clearing it triggers a
-/// sync. Re-entering a different key for the same origin changes
-/// no marker and is picked up by the next foreground or manual
-/// sync instead.
+/// debounce gate. Includes origin/store markers and a SHA-256
+/// hash of each stored translation API key (never the key
+/// itself), so entering, clearing or rotating a key triggers a
+/// sync.
 - (NSString *)configurationFingerprint {
     NSUserDefaults *defaults = [self defaults];
     NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
@@ -1191,6 +1350,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
         }
     }
+    // Translation key rotation for the same origin changes no
+    // defaults marker; include a hash of each stored key (never
+    // the key itself) so rotating a key triggers the debounce.
+    NSMutableArray<NSString *> *keyHashes = [NSMutableArray array];
+    for (NSString *apiKey in LCUpdaterTranslationAllStoredAPIKeys()) {
+        if (apiKey.length) {
+            [keyHashes addObject:LCSHA256Hex(apiKey)];
+        }
+    }
+    [keyHashes sortUsingSelector:@selector(compare:)];
+    snapshot[@"LCAppUpdaterSyncTranslationKeyHashes"] = keyHashes;
     // Tweak installed state changes on every tweak update and is
     // not synced; strip it so installs do not trigger syncs.
     NSDictionary *tweakSources =
@@ -1413,12 +1583,25 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         for (NSString *path in current) {
             NSString *key = LCEntryKey(LCUpdaterSyncKindTweakSource, path);
-            if (![syncedPaths containsObject:path] &&
-                ![liveKeys containsObject:key] &&
+            BOOL synced = [syncedPaths containsObject:path];
+            if (!synced) {
+                for (NSString *syncedPath in syncedPaths) {
+                    if ([syncedPath caseInsensitiveCompare:path] ==
+                        NSOrderedSame) {
+                        synced = YES;
+                        break;
+                    }
+                }
+            }
+            if (!synced && ![liveKeys containsObject:key] &&
                 ![tombstoneKeys containsObject:key]) {
                 result[path] = current[path];
             }
         }
+        // Local installed state (installedVersion/SHA/HEAD fields
+        // above, and the separate LCAppUpdaterInstalledRelease-
+        // Aliases / ReleaseAliasUnlinked stores) is never
+        // collected and never written by apply.
         [self setDefaultsObject:result.count ? result : nil
                          forKey:LCUpdaterTweakSourcesDefaultsKey];
     }
@@ -1701,25 +1884,75 @@ didCompleteWithError:(NSError *_Nullable)error {
 
 /// Merge freshly collected local entries over `merged` (the user
 /// may have edited while the network round-trip ran), apply the
-/// result and persist meta. Returns the final entries; when they
-/// differ from `merged`, the caller schedules another sync so
-/// the edits reach the cloud.
+/// result and persist meta. Returns the final entries. When they
+/// differ from `merged` they have NOT been pushed yet; the caller
+/// (pushApplyConverge...) must push them or clear the ETag, never
+/// persist meta/ETag as if `final` were already in the cloud.
 - (NSArray<NSDictionary *> *)applyAndSaveMeta:(NSArray<NSDictionary *> *)merged
                                 deferUnseen:(BOOL)deferUnseen
+                               deferChanged:(BOOL)deferChanged
                               incompleteKinds:(NSSet<NSString *> *)incompleteKinds
                                      mismatch:(BOOL *_Nullable)mismatch {
     NSMutableSet *incomplete = [incompleteKinds mutableCopy] ?: [NSMutableSet set];
     NSArray *fresh = [self collectLocalEntriesDeferUnseen:deferUnseen
+                                             deferChanged:deferChanged
                                                     dirty:NULL
+                                             genuineDirty:NULL
                                           incompleteKinds:incomplete];
+    // An entry edited during the round-trip differs from the
+    // merged snapshot; deferral stamps (epoch 1 / last-synced+1)
+    // are for pre-existing local state, not for an edit the user
+    // just made, so re-stamp differing fresh entries now.
+    NSMutableDictionary<NSString *, NSDictionary *> *mergedByKey =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in merged) {
+        mergedByKey[LCEntryKey(entry[@"kind"], entry[@"id"])] = entry;
+    }
+    long long now = (long long)[[NSDate date] timeIntervalSince1970];
+    NSMutableArray *adjusted = [NSMutableArray arrayWithCapacity:fresh.count];
+    for (NSDictionary *entry in fresh) {
+        NSDictionary *snapshot =
+            mergedByKey[LCEntryKey(entry[@"kind"], entry[@"id"])];
+        BOOL differs = !snapshot ||
+            [entry[@"deleted"] boolValue] !=
+                [snapshot[@"deleted"] boolValue] ||
+            (![entry[@"deleted"] boolValue] &&
+             ![LCCanonicalJSONString(entry[@"value"])
+                 isEqualToString:LCCanonicalJSONString(snapshot[@"value"])]);
+        if (differs && (deferUnseen || deferChanged) &&
+            [entry[@"updatedAt"] longLongValue] <=
+                [snapshot[@"updatedAt"] longLongValue]) {
+            NSMutableDictionary *restamped = [entry mutableCopy];
+            restamped[@"updatedAt"] =
+                @(MAX(now, [snapshot[@"updatedAt"] longLongValue] + 1));
+            restamped[@"deviceId"] = [self deviceId];
+            [adjusted addObject:restamped];
+        } else {
+            [adjusted addObject:entry];
+        }
+    }
     LCUpdaterSyncMergeResult *result =
-        LCUpdaterSyncMergeEntries(fresh, merged, [NSDate date]);
+        LCUpdaterSyncMergeEntries(adjusted, merged, [NSDate date]);
     NSArray *final = result.entries;
     [self applyMergedEntries:final incompleteKinds:incomplete];
     BOOL mismatched =
         [self saveMetaFromMergedEntries:final incompleteKinds:incomplete];
     if (mismatch) {
         *mismatch = mismatched;
+    }
+    // An edit that landed during apply itself: recollect and, if
+    // it beats `final`, return it unpushed so the converge loop
+    // pushes and re-applies it instead of meta certifying it.
+    NSArray *after = [self collectLocalEntriesDeferUnseen:NO
+                                             deferChanged:NO
+                                                    dirty:NULL
+                                             genuineDirty:NULL
+                                          incompleteKinds:incomplete];
+    LCUpdaterSyncMergeResult *afterResult =
+        LCUpdaterSyncMergeEntries(after, final, [NSDate date]);
+    if (![LCCanonicalJSONString(afterResult.entries)
+            isEqualToString:LCCanonicalJSONString(final) ?: @""]) {
+        return afterResult.entries;
     }
     return final;
 }
@@ -1771,6 +2004,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     result.status = delegate.response.statusCode;
     result.etag = [delegate.response valueForHTTPHeaderField:@"ETag"];
     result.linkHeader = [delegate.response valueForHTTPHeaderField:@"Link"];
+    result.oauthScopes =
+        [delegate.response valueForHTTPHeaderField:@"X-OAuth-Scopes"];
     if (delegate.tooLarge) {
         result.messageKey = kSyncGistMsgTooLarge;
         return result;
@@ -1785,6 +2020,27 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     if (!delegate.response) {
         result.messageKey = kSyncGistMsgNetwork;
+    }
+    // Classic PATs report X-OAuth-Scopes on every response; when
+    // the header is present and lacks "gist", fail with the
+    // permission message immediately instead of misreading a
+    // 200/404 from an endpoint the token cannot really use.
+    // Fine-grained tokens omit the header: fall through to the
+    // existing 403/404 mapping in messageForResult:.
+    if (result.oauthScopes) {
+        BOOL hasGistScope = NO;
+        for (NSString *scope in
+             [result.oauthScopes componentsSeparatedByString:@","]) {
+            if ([[scope stringByTrimmingCharactersInSet:
+                            [NSCharacterSet whitespaceCharacterSet]]
+                    isEqualToString:@"gist"]) {
+                hasGistScope = YES;
+            }
+        }
+        if (!hasGistScope && !result.messageKey) {
+            result.status = 403;
+            result.messageKey = kSyncGistMsgGistPermission;
+        }
     }
     return result;
 }
@@ -1851,10 +2107,17 @@ didCompleteWithError:(NSError *_Nullable)error {
 }
 
 /// Find the sync Gist by listing the account's Gists. Returns YES
-/// with *gistId nil when none exists yet.
+/// with *gistId nil when none exists yet. Only private Gists
+/// count. Duplicates (two devices created one each before either
+/// stored the id) resolve deterministically to the most recently
+/// updated, ties by smallest id, and set duplicateGistsFound so
+/// the caller can warn; the loser is left untouched.
 - (BOOL)findGistIdWithToken:(NSString *)token
                      gistId:(NSString *_Nullable *_Nullable)gistId
                     message:(NSString *_Nullable *_Nullable)message {
+    NSString *bestId = nil;
+    NSString *bestUpdated = nil;
+    NSUInteger candidates = 0;
     for (NSUInteger page = 1; page <= kSyncGistMaxGistListPages; page++) {
         NSString *path = [NSString
             stringWithFormat:@"/gists?per_page=100&page=%lu",
@@ -1885,23 +2148,49 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSDictionary *files = LCSyncSafeDictionary(gist[@"files"]);
             NSString *description = LCSyncSafeString(gist[@"description"]);
             NSString *candidate = LCSyncSafeString(gist[@"id"]);
+            // public must be explicitly false: a public copy is
+            // never adopted, read or written.
             if (files[kSyncGistGistFileName] &&
                 [description containsString:kSyncGistGistDescriptionMarker] &&
-                LCIsValidGistId(candidate)) {
-                if (gistId) {
-                    *gistId = candidate;
+                LCIsValidGistId(candidate) &&
+                [gist[@"public"] isKindOfClass:[NSNumber class]] &&
+                ![gist[@"public"] boolValue]) {
+                candidates++;
+                NSString *updated =
+                    LCSyncSafeString(gist[@"updated_at"]) ?: @"";
+                NSComparisonResult order =
+                    [updated compare:bestUpdated ?: @""];
+                if (!bestId || order == NSOrderedDescending ||
+                    (order == NSOrderedSame &&
+                     [candidate compare:bestId] == NSOrderedAscending)) {
+                    bestId = candidate;
+                    bestUpdated = updated;
                 }
-                return YES;
             }
         }
         if (gists.count < 100) {
             break;
         }
     }
+    if (candidates > 1) {
+        _duplicateGistsFound = YES;
+        LCUpdaterLog(@"Cloud Sync found %lu sync Gists; using the "
+                     @"most recently updated",
+                     (unsigned long)candidates);
+    }
     if (gistId) {
-        *gistId = nil;
+        *gistId = bestId;
     }
     return YES;
+}
+
+/// Consume the duplicate-Gist warning, if any.
+- (NSString *_Nullable)duplicateGistsWarning {
+    if (!_duplicateGistsFound) {
+        return nil;
+    }
+    _duplicateGistsFound = NO;
+    return kSyncGistMsgDuplicateGists;
 }
 
 /// Fetch one Gist, optionally conditional on the stored ETag.
@@ -1944,6 +2233,14 @@ didCompleteWithError:(NSError *_Nullable)error {
         return NO;
     }
     NSDictionary *gist = LCSyncSafeDictionary([self jsonObjectFromResult:result]);
+    if (gist && [gist[@"public"] boolValue]) {
+        // Never read from or write to a public copy, even when
+        // the stored id points at one.
+        if (message) {
+            *message = kSyncGistMsgPublicGist;
+        }
+        return NO;
+    }
     NSDictionary *file =
         LCSyncSafeDictionary(LCSyncSafeDictionary(gist[@"files"])[kSyncGistGistFileName]);
     if (!gist || !file) {
@@ -2077,14 +2374,14 @@ didCompleteWithError:(NSError *_Nullable)error {
                                           body:body
                                           etag:nil]];
     if (!creating && result.status == 404) {
-        // The Gist was deleted elsewhere; recreate it rather
-        // than failing every sync with a permission message.
-        return [self pushEnvelope:envelope
-                            token:token
-                           gistId:nil
-                        outGistId:outGistId
-                          outETag:outETag
-                          message:message];
+        // Deleted elsewhere, or the token now belongs to another
+        // account. Never silently create a fresh copy in whatever
+        // account the token points at; the user re-enables (with
+        // confirmation) or resets explicitly.
+        if (message) {
+            *message = kSyncGistMsgCloudNotFound;
+        }
+        return NO;
     }
     NSInteger expected = creating ? 201 : 200;
     if (result.status != expected) {
@@ -2094,6 +2391,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         return NO;
     }
     NSDictionary *gist = LCSyncSafeDictionary([self jsonObjectFromResult:result]);
+    if ([gist[@"public"] boolValue]) {
+        if (message) {
+            *message = kSyncGistMsgPublicGist;
+        }
+        return NO;
+    }
     NSString *resultId = LCSyncSafeString(gist[@"id"]);
     if (!LCIsValidGistId(resultId)) {
         resultId = gistId;
@@ -2114,20 +2417,62 @@ didCompleteWithError:(NSError *_Nullable)error {
 }
 
 - (BOOL)deleteGist:(NSString *)gistId
-             token:(NSString *)token
-           message:(NSString *_Nullable *_Nullable)message {
+                     token:(NSString *)token
+                    message:(NSString *_Nullable *_Nullable)message {
+    // A DELETE 404 alone cannot distinguish "already gone" from
+    // "wrong account / missing scope", and reporting success for
+    // the latter would strand the cloud copy while the UI says
+    // it was deleted. Probe first, and cross-check with a list
+    // search when the probe cannot see it.
     NSString *path = [@"/gists/" stringByAppendingString:gistId];
+    LCSyncHTTPResult *probe = [self
+        performRequest:[self requestWithMethod:@"GET"
+                                          path:path
+                                          token:token
+                                          body:nil
+                                          etag:nil]];
+    if (probe.status == 404) {
+        NSString *foundId = nil;
+        NSString *findFailure = nil;
+        if (![self findGistIdWithToken:token
+                                gistId:&foundId
+                               message:&findFailure]) {
+            if (message) {
+                *message = findFailure ?: kSyncGistMsgGistPermission;
+            }
+            return NO;
+        }
+        if (foundId) {
+            // A sync copy exists in this account but the stored
+            // id is not deletable from here: not a success.
+            if (message) {
+                *message = kSyncGistMsgGistPermission;
+            }
+            return NO;
+        }
+        return YES; // Search confirms nothing exists to delete.
+    }
+    if (probe.status != 200) {
+        if (message) {
+            *message = [self messageForResult:probe write:YES];
+        }
+        return NO;
+    }
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:@"DELETE"
                                           path:path
-                                         token:token
+                                          token:token
                                           body:nil
                                           etag:nil]];
-    if (result.status == 204 || result.status == 404) {
-        return YES; // Already gone counts as deleted.
+    if (result.status == 204) {
+        return YES;
     }
     if (message) {
-        *message = [self messageForResult:result write:YES];
+        // It existed at probe time, so a 404 here is a
+        // permission/account problem, not "already gone".
+        *message = result.status == 404
+                       ? kSyncGistMsgGistPermission
+                       : [self messageForResult:result write:YES];
     }
     return NO;
 }
@@ -2154,8 +2499,15 @@ didCompleteWithError:(NSError *_Nullable)error {
         return nil;
     }
     NSError *error = nil;
+    // Envelope device is plaintext metadata visible to GitHub:
+    // keep it generic, never the stable device UUID (that stays
+    // inside the encrypted payload as the merge tie-breaker).
+    NSString *deviceName =
+        [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad
+            ? @"iPad"
+            : @"iPhone";
     NSDictionary *envelope = LCUpdaterSyncEncryptDataWithKeyData(
-        plaintext, keyData, salt, iterations, [self deviceId], [NSDate date],
+        plaintext, keyData, salt, iterations, deviceName, [NSDate date],
         &error);
     if (!envelope) {
         if (message) {
@@ -2264,6 +2616,199 @@ didCompleteWithError:(NSError *_Nullable)error {
                       message:message];
 }
 
+
+/// Pick the most actionable warning: memory-only key and
+/// duplicate Gists outrank clock/apply warnings, which are
+/// still logged. (One message key per completion, so warnings
+/// cannot be concatenated without breaking localization.)
+- (NSString *_Nullable)preferredWarning:(NSString *_Nullable)warning {
+    NSString *keyWarning = [self keyMemoryOnlyWarning];
+    if (keyWarning) {
+        if (warning) {
+            LCUpdaterLog(@"Cloud Sync warning: %@", warning);
+        }
+        return keyWarning;
+    }
+    NSString *duplicateWarning = [self duplicateGistsWarning];
+    if (duplicateWarning) {
+        if (warning) {
+            LCUpdaterLog(@"Cloud Sync warning: %@", warning);
+        }
+        return duplicateWarning;
+    }
+    return warning;
+}
+
+/// Clock-clamp warning, throttled to once per day: clamping
+/// still happens on every sync, but a permanently skewed other
+/// device must not pin the status row to "Failed" forever.
+- (NSString *_Nullable)clockClampWarning:(BOOL)clamped {
+    if (!clamped) {
+        return nil;
+    }
+    double last = [[self defaults] doubleForKey:kSyncGistClockWarnedKey];
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (last > 0 && now - last < 24 * 60 * 60) {
+        return nil;
+    }
+    [self setDefaultsObject:@(now) forKey:kSyncGistClockWarnedKey];
+    return kSyncGistMsgClockClamp;
+}
+
+/// Push `merged`, apply it, and if the user edited during the
+/// round-trip (final != pushed), re-fetch, re-merge and push
+/// again, up to three rounds. This is the single exit path for
+/// every operation that pushes, so meta/ETag are never persisted
+/// certifying entries that never reached the cloud: if the
+/// rounds run out, *outETag is nil (persisting clears the stored
+/// ETag, so the next sync cannot 304 past the unpushed edit), a
+/// follow-up sync is scheduled, and *warning says so.
+/// `remoteEntries`/`gistId`/`etag` describe the copy `merged`
+/// was merged against (nil remoteEntries + force for creation).
+- (BOOL)pushApplyConverge:(NSArray<NSDictionary *> *)merged
+            remoteEntries:(NSArray<NSDictionary *> *_Nullable)remoteEntries
+                    force:(BOOL)force
+                     token:token
+                   gistId:(NSString *_Nullable)gistId
+                     etag:(NSString *_Nullable)etag
+                  keyData:(NSData *)keyData
+                     salt:(NSData *)salt
+               iterations:(NSUInteger)iterations
+              deferUnseen:(BOOL)deferUnseen
+             deferChanged:(BOOL)deferChanged
+          incompleteKinds:(NSMutableSet<NSString *> *)incomplete
+               outGistId:(NSString *_Nullable *_Nullable)outGistId
+                 outETag:(NSString *_Nullable *_Nullable)outETag
+                 mismatch:(BOOL *_Nullable)mismatch
+             clockClamped:(BOOL *_Nullable)clockClamped
+                  warning:(NSString *_Nullable *_Nullable)warning
+                  message:(NSString *_Nullable *_Nullable)message {
+    NSArray<NSDictionary *> *currentMerged = merged;
+    NSArray<NSDictionary *> *currentRemote = remoteEntries;
+    NSString *currentGistId = gistId;
+    NSString *currentETag = etag;
+    BOOL currentForce = force;
+    BOOL mismatched = NO;
+    for (NSUInteger round = 0; round < 3; round++) {
+        NSString *pushedGistId = nil;
+        NSString *pushedETag = currentETag;
+        if (![self pushEntries:currentMerged
+                 remoteEntries:currentRemote
+                         force:currentForce
+                         token:token
+                        gistId:currentGistId
+                       keyData:keyData
+                          salt:salt
+                    iterations:iterations
+                     outGistId:&pushedGistId
+                       outETag:&pushedETag
+                       message:message]) {
+            return NO;
+        }
+        currentGistId = pushedGistId ?: currentGistId;
+        currentETag = pushedETag;
+        NSArray<NSDictionary *> *final =
+            [self applyAndSaveMeta:currentMerged
+                       deferUnseen:deferUnseen
+                      deferChanged:deferChanged
+                   incompleteKinds:incomplete
+                          mismatch:&mismatched];
+        if ([LCCanonicalJSONString(final)
+                isEqualToString:LCCanonicalJSONString(currentMerged) ?: @""]) {
+            if (outGistId) {
+                *outGistId = currentGistId;
+            }
+            if (outETag) {
+                *outETag = currentETag;
+            }
+            if (mismatch) {
+                *mismatch = mismatched;
+            }
+            return YES;
+        }
+        if (round == 2) {
+            // Still editing: leave meta as saved (the edit is in
+            // it with its stamp) but clear the ETag so the next
+            // sync re-fetches and pushes it instead of 304ing.
+            if (outGistId) {
+                *outGistId = currentGistId;
+            }
+            if (outETag) {
+                *outETag = nil;
+            }
+            if (mismatch) {
+                *mismatch = mismatched;
+            }
+            if (warning) {
+                *warning = kSyncGistMsgEditedDuringSync;
+            }
+            [self scheduleAutoSync];
+            return YES;
+        }
+        // Edited during the round-trip: re-fetch and re-merge
+        // before pushing again, so a concurrent remote edit is
+        // merged rather than overwritten by the stale snapshot.
+        LCSyncRemote *remote = nil;
+        NSString *failure = nil;
+        if (![self fetchGist:currentGistId
+                       token:token
+                        etag:nil
+                      remote:&remote
+                     message:&failure]) {
+            if (message) {
+                *message = failure ?: kSyncGistMsgGeneric;
+            }
+            return NO;
+        }
+        NSArray<NSDictionary *> *freshRemote = @[];
+        BOOL freshForce = NO;
+        if (remote.notFound) {
+            currentGistId = nil;
+            currentETag = nil;
+            freshForce = YES;
+        } else {
+            LCUpdaterSyncMergeResult *parsed =
+                [self parseEnvelope:remote.envelope
+                            keyData:keyData
+                               salt:salt
+                         iterations:iterations
+                            message:&failure];
+            if (!parsed) {
+                if (message) {
+                    *message = failure ?: kSyncGistMsgWrongPassword;
+                }
+                return NO;
+            }
+            freshRemote = parsed.entries;
+            if (clockClamped && parsed.clockClamped) {
+                *clockClamped = YES;
+            }
+            currentETag = remote.etag;
+        }
+        NSMutableSet<NSString *> *freshIncomplete = [NSMutableSet set];
+        NSArray<NSDictionary *> *local =
+            [self collectLocalEntriesDeferUnseen:NO
+                                    deferChanged:NO
+                                           dirty:NULL
+                                    genuineDirty:NULL
+                                 incompleteKinds:freshIncomplete];
+        [incomplete setSet:freshIncomplete];
+        LCUpdaterSyncMergeResult *remerged =
+            LCUpdaterSyncMergeEntries(local, freshRemote, [NSDate date]);
+        if (clockClamped && remerged.clockClamped) {
+            *clockClamped = YES;
+        }
+        currentMerged = remerged.entries;
+        currentRemote = remote.notFound ? nil : freshRemote;
+        currentForce = freshForce;
+        // Meta now exists and reflects `final`; deferral stamps
+        // no longer apply to later rounds.
+        deferUnseen = NO;
+        deferChanged = NO;
+    }
+    return NO; // Unreachable: round 2 returns.
+}
+
 #pragma mark Persisted sync state
 
 - (void)persistEnabled:(BOOL)enabled
@@ -2291,7 +2836,11 @@ didCompleteWithError:(NSError *_Nullable)error {
                             forKey:kSyncGistLastSyncKey];
     }
     [self endOwnWrite];
-    _lastFingerprint = [self configurationFingerprint];
+    // Deliberately do not advance the fingerprint baseline here:
+    // an edit that landed during the round-trip is already in the
+    // fingerprint, and baselining it would hide it from the
+    // debounce/recheck that must push it. The next debounce or
+    // recheck schedules one extra (usually 304) sync instead.
 }
 
 - (void)recordFailure:(NSString *)message {
@@ -2331,7 +2880,9 @@ didCompleteWithError:(NSError *_Nullable)error {
     BOOL dirty = YES;
     if (!metaEmpty) {
         localEntries = [self collectLocalEntriesDeferUnseen:NO
+                                                      deferChanged:NO
                                                       dirty:&dirty
+                                                      genuineDirty:NULL
                                             incompleteKinds:incomplete];
     }
     LCSyncRemote *remote = nil;
@@ -2344,6 +2895,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             *message = failure;
         }
         [self recordFailure:failure ?: kSyncGistMsgGeneric];
+        return NO;
+    }
+    if (remote.notFound && self.gistId) {
+        // The copy this device synced with is gone from this
+        // account (deleted, or the token switched accounts).
+        // Do not silently create a new copy in whatever account
+        // the token now points at.
+        if (message) {
+            *message = kSyncGistMsgCloudNotFound;
+        }
+        [self recordFailure:kSyncGistMsgCloudNotFound];
         return NO;
     }
     if (remote.notModified) {
@@ -2377,7 +2939,9 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (!localEntries) {
         localEntries =
             [self collectLocalEntriesDeferUnseen:!remote.notFound
+                                           deferChanged:NO
                                            dirty:NULL
+                                           genuineDirty:NULL
                                  incompleteKinds:incomplete];
     }
     LCUpdaterSyncMergeResult *merged =
@@ -2386,30 +2950,36 @@ didCompleteWithError:(NSError *_Nullable)error {
 
     NSString *outGistId = nil;
     NSString *outETag = remote.etag;
-    if (![self pushEntries:merged.entries
-             remoteEntries:remote.notFound ? nil : remoteEntries
-                     force:remote.notFound
-                     token:token
-                    gistId:remote.notFound ? nil : remote.gistId
-                   keyData:_keyData
-                      salt:_keySalt
-                iterations:_keyIterations
-                 outGistId:&outGistId
-                   outETag:&outETag
-                   message:&failure]) {
+    BOOL mismatch = NO;
+    NSString *convergeWarning = nil;
+    if (![self pushApplyConverge:merged.entries
+                   remoteEntries:remote.notFound ? nil : remoteEntries
+                           force:remote.notFound
+                           token:token
+                          gistId:remote.notFound ? nil : remote.gistId
+                            etag:remote.etag
+                         keyData:_keyData
+                            salt:_keySalt
+                      iterations:_keyIterations
+                     deferUnseen:metaEmpty && !remote.notFound
+                    deferChanged:NO
+                 incompleteKinds:incomplete
+                      outGistId:&outGistId
+                        outETag:&outETag
+                        mismatch:&mismatch
+                    clockClamped:&clockClamped
+                         warning:&convergeWarning
+                         message:&failure]) {
         if (message) {
             *message = failure;
         }
         [self recordFailure:failure ?: kSyncGistMsgGeneric];
         return NO;
     }
-    BOOL mismatch = NO;
-    NSArray *final = [self applyAndSaveMeta:merged.entries
-                              deferUnseen:metaEmpty && !remote.notFound
-                            incompleteKinds:incomplete
-                                   mismatch:&mismatch];
-    NSString *warning = clockClamped ? kSyncGistMsgClockClamp
-                                     : (mismatch ? kSyncGistMsgApplyWarning : nil);
+    NSString *warning = convergeWarning
+        ?: ([self clockClampWarning:clockClamped]
+                ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
+    warning = [self preferredWarning:warning];
     [self persistEnabled:YES
                   gistId:outGistId ?: remote.gistId
                     etag:outETag
@@ -2417,11 +2987,6 @@ didCompleteWithError:(NSError *_Nullable)error {
              markSynced:YES];
     if (message) {
         *message = warning;
-    }
-    if (![LCCanonicalJSONString(final)
-            isEqualToString:LCCanonicalJSONString(merged.entries) ?: @""]) {
-        // Edited during the round-trip; push the difference soon.
-        [self scheduleAutoSync];
     }
     return YES;
 }
@@ -2435,10 +3000,6 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         NSString *message = nil;
         BOOL success = [strongSelf performSyncWithMessage:&message];
-        if (success) {
-            strongSelf->_lastFingerprint =
-                [strongSelf configurationFingerprint];
-        }
         [strongSelf finish:completion success:success message:message];
     }];
 }
@@ -2502,40 +3063,77 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSMutableSet *incomplete = [NSMutableSet set];
             NSArray *local =
                 [strongSelf collectLocalEntriesDeferUnseen:NO
+                                              deferChanged:NO
                                                      dirty:NULL
+                                              genuineDirty:NULL
                                            incompleteKinds:incomplete];
             LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
                 local, @[], [NSDate date]);
+            if (strongSelf.gistId || [strongSelf loadMeta].count) {
+                // This device synced before but no copy exists in
+                // this account: the token may have switched
+                // accounts. Never silently create a copy in the
+                // new account; confirm first.
+                strongSelf->_pendingEntries = merged.entries;
+                strongSelf->_pendingKeyData = keyData;
+                strongSelf->_pendingKeySalt = salt;
+                strongSelf->_pendingKeyIterations =
+                    LCUpdaterSyncDefaultPBKDF2Iterations;
+                strongSelf->_pendingGistId = nil;
+                strongSelf->_pendingETag = nil;
+                strongSelf->_pendingClockClamped = NO;
+                strongSelf->_pendingDeferUnseen = NO;
+                strongSelf->_pendingDeferChanged = NO;
+                strongSelf->_pendingCreateNew = YES;
+                finish(YES, YES,
+                       @{
+                           @"local" : @(LCLiveEntryCount(local)),
+                           @"remote" : @0,
+                           @"merged" : @(LCLiveEntryCount(merged.entries)),
+                           @"createNew" : @YES,
+                           @"accountChanged" : @YES,
+                       },
+                       nil);
+                return;
+            }
             NSString *outGistId = nil;
             NSString *outETag = nil;
-            if (![strongSelf pushEntries:merged.entries
-                           remoteEntries:nil
-                                   force:YES
-                                   token:token
-                                  gistId:nil
-                                 keyData:keyData
-                                    salt:salt
-                              iterations:LCUpdaterSyncDefaultPBKDF2Iterations
-                               outGistId:&outGistId
-                                 outETag:&outETag
-                                 message:&failure]) {
+            BOOL mismatch = NO;
+            NSString *convergeWarning = nil;
+            if (![strongSelf pushApplyConverge:merged.entries
+                                 remoteEntries:nil
+                                         force:YES
+                                         token:token
+                                        gistId:nil
+                                          etag:nil
+                                       keyData:keyData
+                                          salt:salt
+                                    iterations:
+                                        LCUpdaterSyncDefaultPBKDF2Iterations
+                                   deferUnseen:NO
+                                  deferChanged:NO
+                               incompleteKinds:incomplete
+                                    outGistId:&outGistId
+                                      outETag:&outETag
+                                      mismatch:&mismatch
+                                  clockClamped:NULL
+                                       warning:&convergeWarning
+                                       message:&failure]) {
                 finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
                 return;
             }
             [strongSelf adoptKeyData:keyData
                                 salt:salt
                           iterations:LCUpdaterSyncDefaultPBKDF2Iterations];
-            BOOL mismatch = NO;
-            [strongSelf applyAndSaveMeta:merged.entries
-                           deferUnseen:NO
-                         incompleteKinds:incomplete
-                                mismatch:&mismatch];
+            NSString *warning = [strongSelf preferredWarning:
+                convergeWarning
+                    ?: (mismatch ? kSyncGistMsgApplyWarning : nil)];
             [strongSelf persistEnabled:YES
                                 gistId:outGistId
                                   etag:outETag
-                             lastError:mismatch ? kSyncGistMsgApplyWarning : nil
+                             lastError:warning
                            markSynced:YES];
-            finish(YES, NO, nil, mismatch ? kSyncGistMsgApplyWarning : nil);
+            finish(YES, NO, nil, warning);
             return;
         }
 
@@ -2565,10 +3163,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         BOOL metaEmpty = [strongSelf loadMeta].count == 0;
+        // Re-enabling with retained meta: edits made while sync
+        // was off defer to intervening cloud edits instead of
+        // being re-stamped newest. Already-enabled re-sync is a
+        // normal sync, so no deferral there.
+        BOOL deferChanged = !metaEmpty && !strongSelf.enabled;
         NSMutableSet *incomplete = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:metaEmpty
+                                                 deferChanged:deferChanged
                                                  dirty:NULL
+                                                 genuineDirty:NULL
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, parsed.entries, [NSDate date]);
@@ -2584,40 +3189,56 @@ didCompleteWithError:(NSError *_Nullable)error {
             strongSelf->_pendingETag = remote.etag;
             strongSelf->_pendingClockClamped = clockClamped;
             strongSelf->_pendingDeferUnseen = metaEmpty;
-            finish(YES, YES,
-                   @{
-                       @"local" : @(LCLiveEntryCount(local)),
-                       @"remote" : @(LCLiveEntryCount(parsed.entries)),
-                       @"merged" : @(LCLiveEntryCount(merged.entries)),
-                   },
-                   nil);
+            strongSelf->_pendingDeferChanged = deferChanged;
+            strongSelf->_pendingCreateNew = NO;
+            NSMutableDictionary *counts = [@{
+                @"local" : @(LCLiveEntryCount(local)),
+                @"remote" : @(LCLiveEntryCount(parsed.entries)),
+                @"merged" : @(LCLiveEntryCount(merged.entries)),
+            } mutableCopy];
+            if (strongSelf.gistId &&
+                ![strongSelf.gistId isEqualToString:remote.gistId]) {
+                counts[@"accountChanged"] = @YES;
+            }
+            if (strongSelf->_duplicateGistsFound) {
+                counts[@"duplicateGists"] = @YES;
+            }
+            finish(YES, YES, counts, nil);
             return;
         }
-        [strongSelf adoptKeyData:keyData salt:salt iterations:iterations];
         NSString *outGistId = nil;
         NSString *outETag = remote.etag;
-        if (![strongSelf pushEntries:merged.entries
-                       remoteEntries:parsed.entries
-                               force:NO
-                               token:token
-                              gistId:remote.gistId
-                             keyData:keyData
-                                salt:salt
-                          iterations:iterations
-                           outGistId:&outGistId
-                             outETag:&outETag
-                             message:&failure]) {
+        BOOL mismatch = NO;
+        NSString *convergeWarning = nil;
+        if (![strongSelf pushApplyConverge:merged.entries
+                             remoteEntries:parsed.entries
+                                     force:NO
+                                     token:token
+                                    gistId:remote.gistId
+                                      etag:remote.etag
+                                   keyData:keyData
+                                      salt:salt
+                                iterations:iterations
+                               deferUnseen:NO
+                              deferChanged:NO
+                           incompleteKinds:incomplete
+                                outGistId:&outGistId
+                                  outETag:&outETag
+                                  mismatch:&mismatch
+                              clockClamped:&clockClamped
+                                   warning:&convergeWarning
+                                   message:&failure]) {
             finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
             return;
         }
-        BOOL mismatch = NO;
-        [strongSelf applyAndSaveMeta:merged.entries
-                       deferUnseen:NO
-                     incompleteKinds:incomplete
-                            mismatch:&mismatch];
-        NSString *warning = clockClamped ? kSyncGistMsgClockClamp
-                                         : (mismatch ? kSyncGistMsgApplyWarning
-                                                     : nil);
+        [strongSelf adoptKeyData:keyData salt:salt iterations:iterations];
+        [strongSelf adoptKeyData:strongSelf->_pendingKeyData
+                            salt:strongSelf->_pendingKeySalt
+                      iterations:strongSelf->_pendingKeyIterations];
+        NSString *warning = convergeWarning
+            ?: ([strongSelf clockClampWarning:clockClamped]
+                    ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
+        warning = [strongSelf preferredWarning:warning];
         [strongSelf persistEnabled:YES
                             gistId:outGistId ?: remote.gistId
                               etag:outETag
@@ -2644,41 +3265,114 @@ didCompleteWithError:(NSError *_Nullable)error {
             [strongSelf finish:completion success:NO message:failure];
             return;
         }
-        NSArray *pending = strongSelf->_pendingEntries;
-        // Push first: a failed push leaves local data untouched
-        // and the pending merge intact for a retry.
+        // Re-fetch and re-merge before pushing: the pending
+        // snapshot may be hours old, and force-pushing it would
+        // overwrite whatever another device synced meanwhile.
+        // The counts the user confirmed may shift slightly; the
+        // merge itself is what they approved.
+        LCSyncRemote *remote = nil;
+        if (strongSelf->_pendingCreateNew) {
+            if (![strongSelf fetchRemoteWithToken:token:token
+                                             etag:nil
+                                           remote:&remote
+                                          message:&failure]) {
+                [strongSelf finish:completion
+                           success:NO
+                           message:failure ?: kSyncGistMsgGeneric];
+                return;
+            }
+            if (!remote.notFound) {
+                // A copy appeared since enable; it was not made
+                // under the pending password. Start over so the
+                // user joins it (or resets) explicitly.
+                [strongSelf finish:completion
+                           success:NO
+                           message:kSyncGistMsgWrongPassword];
+                return;
+            }
+        } else {
+            if (![strongSelf fetchGist:strongSelf->_pendingGistId
+                                 token:token
+                                  etag:nil
+                                remote:&remote
+                               message:&failure]) {
+                [strongSelf finish:completion
+                           success:NO
+                           message:failure ?: kSyncGistMsgGeneric];
+                return;
+            }
+            if (remote.notFound) {
+                [strongSelf finish:completion
+                           success:NO
+                           message:kSyncGistMsgCloudNotFound];
+                return;
+            }
+        }
+        NSArray *remoteEntries = @[];
+        BOOL clockClamped = strongSelf->_pendingClockClamped;
+        if (!remote.notFound) {
+            LCUpdaterSyncMergeResult *parsed =
+                [strongSelf parseEnvelope:remote.envelope
+                                  keyData:strongSelf->_pendingKeyData
+                                     salt:strongSelf->_pendingKeySalt
+                               iterations:strongSelf->_pendingKeyIterations
+                                  message:&failure];
+            if (!parsed) {
+                // Password changed/reset elsewhere while the
+                // confirmation sat open.
+                [strongSelf finish:completion
+                           success:NO
+                           message:failure ?: kSyncGistMsgWrongPassword];
+                return;
+            }
+            remoteEntries = parsed.entries;
+            clockClamped = clockClamped || parsed.clockClamped;
+        }
+        NSMutableSet *incomplete = [NSMutableSet set];
+        NSArray *local = [strongSelf
+            collectLocalEntriesDeferUnseen:strongSelf->_pendingDeferUnseen
+                              deferChanged:strongSelf->_pendingDeferChanged
+                                     dirty:NULL
+                              genuineDirty:NULL
+                           incompleteKinds:incomplete];
+        LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
+            local, remoteEntries, [NSDate date]);
+        clockClamped = clockClamped || merged.clockClamped;
         NSString *outGistId = nil;
-        NSString *outETag = strongSelf->_pendingETag;
-        if (![strongSelf pushEntries:pending
-                       remoteEntries:nil
-                               force:YES
-                               token:token
-                              gistId:strongSelf->_pendingGistId
-                             keyData:strongSelf->_pendingKeyData
-                                salt:strongSelf->_pendingKeySalt
-                          iterations:strongSelf->_pendingKeyIterations
-                           outGistId:&outGistId
-                             outETag:&outETag
-                             message:&failure]) {
+        NSString *outETag = remote.etag;
+        BOOL mismatch = NO;
+        NSString *convergeWarning = nil;
+        if (![strongSelf pushApplyConverge:merged.entries
+                             remoteEntries:remote.notFound ? nil
+                                                           : remoteEntries
+                                     force:remote.notFound
+                                     token:token
+                                    gistId:remote.notFound ? nil
+                                                           : remote.gistId
+                                      etag:remote.etag
+                                   keyData:strongSelf->_pendingKeyData
+                                      salt:strongSelf->_pendingKeySalt
+                                iterations:strongSelf->_pendingKeyIterations
+                               deferUnseen:strongSelf->_pendingDeferUnseen
+                              deferChanged:strongSelf->_pendingDeferChanged
+                           incompleteKinds:incomplete
+                                outGistId:&outGistId
+                                  outETag:&outETag
+                                  mismatch:&mismatch
+                              clockClamped:&clockClamped
+                                   warning:&convergeWarning
+                                   message:&failure]) {
             [strongSelf finish:completion
                        success:NO
                        message:failure ?: kSyncGistMsgGeneric];
             return;
         }
-        [strongSelf adoptKeyData:strongSelf->_pendingKeyData
-                            salt:strongSelf->_pendingKeySalt
-                      iterations:strongSelf->_pendingKeyIterations];
-        BOOL mismatch = NO;
-        NSArray *final =
-            [strongSelf applyAndSaveMeta:pending
-                           deferUnseen:strongSelf->_pendingDeferUnseen
-                         incompleteKinds:[NSMutableSet set]
-                                mismatch:&mismatch];
-        NSString *warning = strongSelf->_pendingClockClamped
-                                ? kSyncGistMsgClockClamp
-                                : (mismatch ? kSyncGistMsgApplyWarning : nil);
+        NSString *warning = convergeWarning
+            ?: ([strongSelf clockClampWarning:clockClamped]
+                    ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
+        warning = [strongSelf preferredWarning:warning];
         [strongSelf persistEnabled:YES
-                            gistId:outGistId ?: strongSelf->_pendingGistId
+                            gistId:outGistId ?: remote.gistId
                               etag:outETag
                          lastError:warning
                        markSynced:YES];
@@ -2687,10 +3381,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         strongSelf->_pendingKeySalt = nil;
         strongSelf->_pendingGistId = nil;
         strongSelf->_pendingETag = nil;
-        if (![LCCanonicalJSONString(final)
-                isEqualToString:LCCanonicalJSONString(pending) ?: @""]) {
-            [strongSelf scheduleAutoSync];
-        }
+        strongSelf->_pendingCreateNew = NO;
+        strongSelf->_pendingDeferChanged = NO;
         [strongSelf finish:completion success:YES message:warning];
     }];
 }
@@ -2772,26 +3464,39 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSMutableSet *incomplete = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:metaEmpty
+                                                 deferChanged:NO
                                                  dirty:NULL
+                                                 genuineDirty:NULL
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, parsed.entries, [NSDate date]);
         BOOL clockClamped = parsed.clockClamped || merged.clockClamped;
         NSString *outGistId = nil;
         NSString *outETag = nil;
-        if (![strongSelf pushEntries:merged.entries
-                       remoteEntries:nil
-                               force:YES
-                               token:token
-                              gistId:remote.gistId
-                             keyData:newKey
-                                salt:newSalt
-                          iterations:LCUpdaterSyncDefaultPBKDF2Iterations
-                           outGistId:&outGistId
-                             outETag:&outETag
-                             message:&failure]) {
-            // Remote still opens with the old password; the
-            // cached key is left exactly as it was.
+        BOOL mismatch = NO;
+        NSString *convergeWarning = nil;
+        if (![strongSelf pushApplyConverge:merged.entries
+                             remoteEntries:nil
+                                     force:YES
+                                     token:token
+                                    gistId:remote.gistId
+                                      etag:remote.etag
+                                   keyData:newKey
+                                      salt:newSalt
+                                iterations:
+                                    LCUpdaterSyncDefaultPBKDF2Iterations
+                               deferUnseen:metaEmpty
+                              deferChanged:NO
+                           incompleteKinds:incomplete
+                                outGistId:&outGistId
+                                  outETag:&outETag
+                                  mismatch:&mismatch
+                              clockClamped:&clockClamped
+                                   warning:&convergeWarning
+                                   message:&failure]) {
+            // Remote still opens with the old password unless the
+            // first push landed; the cached key is left as it was
+            // and re-enabling with the new password recovers.
             [strongSelf finish:completion
                        success:NO
                        message:failure ?: kSyncGistMsgGeneric];
@@ -2800,14 +3505,10 @@ didCompleteWithError:(NSError *_Nullable)error {
         [strongSelf adoptKeyData:newKey
                             salt:newSalt
                       iterations:LCUpdaterSyncDefaultPBKDF2Iterations];
-        BOOL mismatch = NO;
-        [strongSelf applyAndSaveMeta:merged.entries
-                       deferUnseen:metaEmpty
-                     incompleteKinds:incomplete
-                            mismatch:&mismatch];
-        NSString *warning = clockClamped ? kSyncGistMsgClockClamp
-                                         : (mismatch ? kSyncGistMsgApplyWarning
-                                                     : nil);
+        NSString *warning = convergeWarning
+            ?: ([strongSelf clockClampWarning:clockClamped]
+                    ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
+        warning = [strongSelf preferredWarning:warning];
         [strongSelf persistEnabled:YES
                             gistId:outGistId ?: remote.gistId
                               etag:outETag
@@ -2838,16 +3539,83 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         // Locate the existing Gist so the reset PATCHes the same
-        // id; its contents are never decrypted.
+        // id (other devices then see the new envelope and ask for
+        // the new password). Its contents are decrypted only with
+        // the cached key, when available, to carry over layers
+        // this device excludes or cannot read; without the key
+        // those layers are wiped, which the reset warning lists.
         NSString *gistId = strongSelf.gistId;
         if (!gistId &&
-            ![strongSelf findGistIdWithToken:token
+            ![strongSelf findGistIdWithToken:token:token
                                       gistId:&gistId
                                      message:&failure]) {
             [strongSelf finish:completion
                        success:NO
                        message:failure ?: kSyncGistMsgGeneric];
             return;
+        }
+        NSArray *carryOver = @[];
+        NSMutableSet *incomplete = [NSMutableSet set];
+        if (gistId) {
+            LCSyncRemote *remote = nil;
+            NSString *fetchFailure = nil;
+            if ([strongSelf fetchGist:gistId
+                                token:token
+                                 etag:nil
+                               remote:&remote
+                              message:&fetchFailure]) {
+                if (remote.notFound) {
+                    gistId = nil; // Explicit reset: create fresh.
+                } else {
+                    [strongSelf loadKeyCacheIfNeeded];
+                    if (strongSelf->_keyData) {
+                        LCUpdaterSyncMergeResult *parsed = [strongSelf
+                            parseEnvelope:remote.envelope
+                                  keyData:strongSelf->_keyData
+                                     salt:strongSelf->_keySalt
+                               iterations:strongSelf->_keyIterations
+                                  message:NULL];
+                        if (parsed) {
+                            // Collect first to learn incomplete
+                            // kinds before deciding carry-over.
+                            [strongSelf
+                                collectLocalEntriesDeferUnseen:NO
+                                                  deferChanged:NO
+                                                         dirty:NULL
+                                                  genuineDirty:NULL
+                                               incompleteKinds:incomplete];
+                            NSSet *included = [strongSelf includedKinds];
+                            NSMutableArray *carry =
+                                [NSMutableArray array];
+                            for (NSDictionary *entry in parsed.entries) {
+                                if (![included containsObject:entry[@"kind"]] ||
+                                    [incomplete containsObject:entry[@"kind"]]) {
+                                    [carry addObject:entry];
+                                }
+                            }
+                            carryOver = carry;
+                        }
+                    }
+                }
+            } else if ([fetchFailure isEqualToString:kSyncGistMsgPublicGist]) {
+                [strongSelf finish:completion
+                           success:NO
+                           message:fetchFailure];
+                return;
+            } else if ([fetchFailure
+                           isEqualToString:kSyncGistMsgGistPermission] ||
+                       [fetchFailure
+                           isEqualToString:kSyncGistMsgCloudNotFound]) {
+                // Stored id belongs to another account now. Reset
+                // is an explicit user action whose warning covers
+                // creating a copy in the current account.
+                gistId = nil;
+            } else {
+                [strongSelf finish:completion
+                           success:NO
+                           message:fetchFailure ?: kSyncGistMsgGeneric];
+                return;
+            }
         }
         NSData *salt = [strongSelf randomSalt];
         NSData *keyData = salt
@@ -2858,41 +3626,60 @@ didCompleteWithError:(NSError *_Nullable)error {
             [strongSelf finish:completion success:NO message:kSyncGistMsgGeneric];
             return;
         }
-        NSMutableSet *incomplete = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:NO
+                                          deferChanged:NO
                                                  dirty:NULL
+                                          genuineDirty:NULL
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged =
-            LCUpdaterSyncMergeEntries(local, @[], [NSDate date]);
+            LCUpdaterSyncMergeEntries(local, carryOver, [NSDate date]);
         NSString *outGistId = nil;
         NSString *outETag = nil;
-        if (![strongSelf pushEntries:merged.entries
-                       remoteEntries:nil
-                               force:YES
-                               token:token
-                              gistId:gistId
-                             keyData:keyData
-                                salt:salt
-                          iterations:LCUpdaterSyncDefaultPBKDF2Iterations
-                           outGistId:&outGistId
-                             outETag:&outETag
-                             message:&failure]) {
-            if (gistId && [failure isEqualToString:kSyncGistMsgGistPermission]) {
-                // Stored id may belong to another account now;
-                // fall back to creating a fresh Gist once.
-                if (![strongSelf pushEntries:merged.entries
-                               remoteEntries:nil
-                                       force:YES
-                                       token:token
-                                      gistId:nil
-                                     keyData:keyData
-                                        salt:salt
-                                  iterations:
-                                      LCUpdaterSyncDefaultPBKDF2Iterations
-                                   outGistId:&outGistId
-                                     outETag:&outETag
-                                     message:&failure]) {
+        BOOL mismatch = NO;
+        NSString *convergeWarning = nil;
+        if (![strongSelf pushApplyConverge:merged.entries
+                             remoteEntries:nil
+                                     force:YES
+                                     token:token
+                                    gistId:gistId
+                                      etag:nil
+                                   keyData:keyData
+                                      salt:salt
+                                iterations:
+                                    LCUpdaterSyncDefaultPBKDF2Iterations
+                               deferUnseen:NO
+                              deferChanged:NO
+                           incompleteKinds:incomplete
+                                outGistId:&outGistId
+                                  outETag:&outETag
+                                  mismatch:&mismatch
+                              clockClamped:NULL
+                                   warning:&convergeWarning
+                                   message:&failure]) {
+            if (gistId &&
+                ([failure isEqualToString:kSyncGistMsgGistPermission] ||
+                 [failure isEqualToString:kSyncGistMsgCloudNotFound])) {
+                // Same explicit-reset fallback as above, once.
+                if (![strongSelf pushApplyConverge:merged.entries
+                                     remoteEntries:nil
+                                             force:YES
+                                             token:token
+                                            gistId:nil
+                                              etag:nil
+                                           keyData:keyData
+                                              salt:salt
+                                        iterations:
+                                            LCUpdaterSyncDefaultPBKDF2Iterations
+                                       deferUnseen:NO
+                                      deferChanged:NO
+                                   incompleteKinds:incomplete
+                                        outGistId:&outGistId
+                                          outETag:&outETag
+                                          mismatch:&mismatch
+                                      clockClamped:NULL
+                                           warning:&convergeWarning
+                                           message:&failure]) {
                     [strongSelf finish:completion
                                success:NO
                                message:failure ?: kSyncGistMsgGeneric];
@@ -2908,19 +3695,15 @@ didCompleteWithError:(NSError *_Nullable)error {
         [strongSelf adoptKeyData:keyData
                             salt:salt
                       iterations:LCUpdaterSyncDefaultPBKDF2Iterations];
-        BOOL mismatch = NO;
-        [strongSelf applyAndSaveMeta:merged.entries
-                       deferUnseen:NO
-                     incompleteKinds:incomplete
-                            mismatch:&mismatch];
+        NSString *warning = [strongSelf preferredWarning:
+            convergeWarning
+                ?: (mismatch ? kSyncGistMsgApplyWarning : nil)];
         [strongSelf persistEnabled:YES
                             gistId:outGistId
                               etag:outETag
-                         lastError:mismatch ? kSyncGistMsgApplyWarning : nil
+                         lastError:warning
                        markSynced:YES];
-        [strongSelf finish:completion
-                   success:YES
-                   message:mismatch ? kSyncGistMsgApplyWarning : nil];
+        [strongSelf finish:completion success:YES message:warning];
     }];
 }
 
@@ -2968,6 +3751,11 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (deleted) {
             [[strongSelf defaults] removeObjectForKey:kSyncGistGistIdKey];
             [[strongSelf defaults] removeObjectForKey:kSyncGistETagKey];
+            // Cloud copy is gone, so retained meta would only
+            // trigger a spurious account-change confirmation on
+            // the next enable. Keeping the copy keeps meta, which
+            // is what makes disabled-period edits defer.
+            [[strongSelf defaults] removeObjectForKey:kSyncGistMetaKey];
         }
         if (message) {
             [[strongSelf defaults] setObject:message forKey:kSyncGistLastErrorKey];
@@ -2975,20 +3763,29 @@ didCompleteWithError:(NSError *_Nullable)error {
             [[strongSelf defaults] removeObjectForKey:kSyncGistLastErrorKey];
         }
         [strongSelf endOwnWrite];
-        [strongSelf forgetCachedKey];
+        if (![strongSelf forgetCachedKey] && success) {
+            // Sync is off, but a stale key remains in the
+            // Keychain; say so instead of reporting clean success.
+            success = NO;
+            message = kSyncGistMsgKeyForgetFailed;
+            [strongSelf setDefaultsObject:message
+                                   forKey:kSyncGistLastErrorKey];
+        }
         strongSelf->_pendingEntries = nil;
         strongSelf->_pendingKeyData = nil;
         strongSelf->_pendingKeySalt = nil;
         strongSelf->_pendingGistId = nil;
         strongSelf->_pendingETag = nil;
+        strongSelf->_pendingCreateNew = NO;
+        strongSelf->_pendingDeferChanged = NO;
         @synchronized (strongSelf->_stateLock) {
             if (strongSelf->_debounceBlock) {
                 dispatch_block_cancel(strongSelf->_debounceBlock);
                 strongSelf->_debounceBlock = nil;
             }
         }
-        strongSelf->_lastFingerprint =
-            [strongSelf configurationFingerprint];
+        [strongSelf setLastFingerprintLocked:
+                        [strongSelf configurationFingerprint]];
         [strongSelf finish:completion success:success message:message];
     }];
 }

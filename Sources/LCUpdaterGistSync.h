@@ -57,19 +57,28 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Turn sync on with `password`. When no cloud copy exists, one is
 /// created from this device's configuration (the password must
-/// satisfy LCUpdaterSyncAssessPassword). When a cloud copy exists,
-/// the password must decrypt it; nothing is applied yet — the
+/// satisfy LCUpdaterSyncAssessPassword) — unless this device
+/// synced before, in which case creating a copy in what may be a
+/// different GitHub account needs confirmation first. When a
+/// cloud copy exists, the password must decrypt it (strength is
+/// not re-checked for joining); nothing is applied yet — the
 /// completion reports success=YES, needsConfirmation=YES and
-/// counts @{@"local", @"remote", @"merged"} (live item counts),
-/// and confirmPendingEnableWithCompletion: performs the merge.
-/// A wrong password fails without touching local or remote data.
+/// counts @{@"local", @"remote", @"merged"} (live item counts,
+/// plus optional @"accountChanged" / @"createNew" /
+/// @"duplicateGists" flags), and
+/// confirmPendingEnableWithCompletion: re-fetches, re-merges and
+/// performs the merge. A wrong password fails without touching
+/// local or remote data. Edits made while sync was off defer to
+/// cloud edits made in the meantime.
 - (void)enableWithPassword:(NSString *)password
                 completion:(void (^)(BOOL success, BOOL needsConfirmation,
                                      NSDictionary *_Nullable counts,
                                      NSString *_Nullable message))completion;
 
 /// Apply and push the merge prepared by enableWithPassword: when
-/// it reported needsConfirmation. Fails when no merge is pending
+/// it reported needsConfirmation. The cloud copy is re-fetched
+/// and re-merged first, so a stale pending snapshot never
+/// overwrites concurrent syncs. Fails when no merge is pending
 /// (for example after an app restart — enable again).
 - (void)confirmPendingEnableWithCompletion:
     (void (^)(BOOL success, NSString *_Nullable message))completion;
@@ -101,9 +110,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Forgotten-password reset: replace the cloud copy in the same
 /// Gist with this device's configuration under `password`
-/// (creating the Gist when none exists) and turn sync on. The old
-/// cloud copy is unrecoverable afterwards; other devices must
-/// enable again with the new password.
+/// (creating the Gist when none exists in this account) and turn
+/// sync on. Layers this device excludes or cannot read are
+/// carried over when the cached key still opens the old copy;
+/// otherwise they are wiped. The old cloud copy is
+/// unrecoverable afterwards; other devices must enable again
+/// with the new password.
 - (void)resetWithNewPassword:(NSString *)password
                   completion:(void (^)(BOOL success,
                                        NSString *_Nullable message))completion;
