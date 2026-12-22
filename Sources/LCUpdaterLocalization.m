@@ -884,6 +884,23 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Cloud Sync will stop on this device. You can keep the encrypted cloud copy for later, or delete it from your private Gist.": @"本机将停止云同步。可以保留加密的云端副本以后再用，也可以从私有 Gist 中删除它。",
             @"Keep Cloud Copy": @"保留云端副本",
             @"Delete Cloud Copy": @"删除云端副本",
+            @"Re-enter Password": @"重新输入密码",
+            @"Confirm Password (new copy only)": @"确认密码（仅新建云端副本时）",
+            @"Include": @"包含",
+            @"Include Translation Settings?": @"包含翻译设置？",
+            @"Translation settings, including per-provider API keys, will be included in the encrypted cloud copy and protected only by the sync password.": @"翻译设置（含各服务商 API Key）将包含在加密的云端副本中，仅受同步密码保护。",
+            @"Resetting replaces the cloud copy in the same private Gist with this device's data under the new password. The old cloud copy can no longer be recovered, and other devices must enable again with the new password.": @"重置会用本机数据在新密码下覆盖同一个私有 Gist 中的云端副本。旧云端副本将无法恢复，其他设备需用新密码重新启用。",
+            @"Translation settings are excluded on this device, so the cloud translation settings (including API keys) will be deleted unless the saved sync key can still open the old copy.": @"本机已排除翻译设置，因此云端翻译设置（含 API Key）将被删除，除非已保存的同步密钥仍能打开旧副本以保留它们。",
+            @"UI preferences are excluded on this device, so the cloud UI preferences will be deleted unless the saved sync key can still open the old copy.": @"本机已排除界面偏好，因此云端界面偏好将被删除，除非已保存的同步密钥仍能打开旧副本以保留它们。",
+            @"If the GitHub token now belongs to a different account, a new private Gist is created in that account instead.": @"如果 GitHub Token 现在属于另一个账号，则改为在该账号中新建私有 Gist。",
+            @"No cloud copy was found in this GitHub account, although this device synced before. The token may belong to a different account. Creating a new copy here will not delete the old account's copy.": @"此 GitHub 账号中未找到云端副本，但本机此前同步过。Token 可能属于另一个账号。在此新建副本不会删除旧账号的副本。",
+            @"This cloud copy is in a different Gist than the one this device used before. The GitHub account may have changed.": @"此云端副本所在的 Gist 与本机此前使用的不同，GitHub 账号可能已变更。",
+            @"Multiple cloud sync copies were found. The most recently updated private copy is used.": @"发现多个云同步副本，现使用最近更新的私有副本。",
+            @"The cloud copy is in a public Gist. Cloud Sync only uses a private Gist; delete the public copy or reset Cloud Sync.": @"云端副本位于公开 Gist 中。云同步只使用私有 Gist，请删除公开副本或重置云同步。",
+            @"The sync key could not be saved in the Keychain. It is kept in memory only, so you will need your password after restarting the app.": @"同步密钥无法保存到钥匙串，仅保存在内存中，重启应用后需重新输入密码。",
+            @"Cloud Sync is off, but the saved sync key could not be removed from the Keychain.": @"云同步已停用，但已保存的同步密钥无法从钥匙串中删除。",
+            @"The cloud copy was not found for this GitHub account. Check the token account, then enable Cloud Sync again to create a new copy.": @"此 GitHub 账号下未找到云端副本。请检查 Token 所属账号，再重新启用云同步以新建副本。",
+            @"Settings changed during sync and will be pushed on the next sync.": @"同步期间设置发生了变化，将在下次同步时推送。",
 
         // ============================================================
         // MARK: - Download Manager

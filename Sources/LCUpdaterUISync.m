@@ -319,6 +319,10 @@ static void LCSyncConfigureWarningCell(UITableViewCell *cell,
 typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     LCSyncPasswordModeChange = 0,
     LCSyncPasswordModeReset,
+    /// Re-enter the existing sync password (wrong-password /
+    /// key-missing recovery). No strength or confirm check: the
+    /// password already exists, it only has to decrypt.
+    LCSyncPasswordModeReenter,
 };
 
 /// Pushed form for Change Password (current/new/confirm) and
@@ -329,12 +333,15 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     : UITableViewController <UITextFieldDelegate>
 - (instancetype)initWithMode:(LCSyncPasswordMode)mode
                   onFinished:(void (^)(BOOL success,
+                                       BOOL needsConfirmation,
+                                       NSDictionary *counts,
                                        NSString *messageKey))onFinished;
 @end
 
 @implementation LCUpdaterSyncPasswordViewController {
     LCSyncPasswordMode _mode;
-    void (^_onFinished)(BOOL success, NSString *messageKey);
+    void (^_onFinished)(BOOL success, BOOL needsConfirmation,
+                        NSDictionary *counts, NSString *messageKey);
     NSString *_current;
     NSString *_password;
     NSString *_confirm;
@@ -344,7 +351,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 }
 
 - (instancetype)initWithMode:(LCSyncPasswordMode)mode
-                  onFinished:(void (^)(BOOL, NSString *))onFinished {
+                  onFinished:(void (^)(BOOL, BOOL, NSDictionary *,
+                                       NSString *))onFinished {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _mode = mode;
@@ -360,7 +368,9 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     [super viewDidLoad];
     self.title = _mode == LCSyncPasswordModeChange
         ? LCLocalized(@"Change Password")
-        : LCLocalized(@"Forgot Password");
+        : (_mode == LCSyncPasswordModeReset
+               ? LCLocalized(@"Forgot Password")
+               : LCLocalized(@"Re-enter Password"));
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
@@ -374,14 +384,27 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 }
 
 - (BOOL)formValid {
-    if (_busy || !_password.length ||
-        ![_password isEqualToString:_confirm]) {
+    if (_busy || !_password.length) {
+        return NO;
+    }
+    if (_mode == LCSyncPasswordModeReenter) {
+        return YES; // Existing password: decrypting is the check.
+    }
+    if (![_password isEqualToString:_confirm]) {
         return NO;
     }
     if (_mode == LCSyncPasswordModeChange && !_current.length) {
         return NO;
     }
     return LCUpdaterSyncAssessPassword(_password).acceptable;
+}
+
+- (NSInteger)fieldCount {
+    switch (_mode) {
+        case LCSyncPasswordModeChange: return 3;
+        case LCSyncPasswordModeReset: return 2;
+        case LCSyncPasswordModeReenter: return 1;
+    }
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -393,8 +416,9 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     numberOfRowsInSection:(NSInteger)section {
     NSInteger formSection = _mode == LCSyncPasswordModeReset ? 1 : 0;
     if (section == formSection) {
-        // Fields + strength readout.
-        return (_mode == LCSyncPasswordModeChange ? 3 : 2) + 1;
+        // Fields + strength readout (re-enter has no readout).
+        return [self fieldCount] +
+               (_mode == LCSyncPasswordModeReenter ? 0 : 1);
     }
     return 1;
 }
@@ -416,7 +440,9 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
             ? LCLocalized(@"Working…")
             : (_mode == LCSyncPasswordModeChange
                    ? LCLocalized(@"Change Password")
-                   : LCLocalized(@"Reset Password"));
+                   : (_mode == LCSyncPasswordModeReset
+                          ? LCLocalized(@"Reset Password")
+                          : LCLocalized(@"Enable Cloud Sync")));
         cell.textLabel.textAlignment = NSTextAlignmentCenter;
         BOOL valid = [self formValid];
         cell.textLabel.textColor = valid ? [UIColor systemBlueColor]
@@ -443,13 +469,35 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
               reuseIdentifier:@"syncpwresetwarn"];
         }
         LCSyncStyleCell(cell);
-        LCSyncConfigureWarningCell(cell, LCLocalized(
-            @"Resetting replaces the cloud copy with this device's "
-             @"data under the new password. The old cloud copy can "
-             @"no longer be recovered."));
+        LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
+        NSMutableString *warning = [NSMutableString stringWithString:
+            LCLocalized(
+                @"Resetting replaces the cloud copy in the same "
+                 @"private Gist with this device's data under the "
+                 @"new password. The old cloud copy can no longer "
+                 @"be recovered, and other devices must enable "
+                 @"again with the new password.")];
+        if (!sync.includeTranslation) {
+            [warning appendFormat:@"\n%@", LCLocalized(
+                @"Translation settings are excluded on this device, "
+                 @"so the cloud translation settings (including API "
+                 @"keys) will be deleted unless the saved sync key "
+                 @"can still open the old copy.")];
+        }
+        if (!sync.includeUIPrefs) {
+            [warning appendFormat:@"\n%@", LCLocalized(
+                @"UI preferences are excluded on this device, so "
+                 @"the cloud UI preferences will be deleted unless "
+                 @"the saved sync key can still open the old copy.")];
+        }
+        [warning appendFormat:@"\n%@", LCLocalized(
+            @"If the GitHub token now belongs to a different "
+             @"account, a new private Gist is created in that "
+             @"account instead.")];
+        LCSyncConfigureWarningCell(cell, warning);
         return cell;
     }
-    NSInteger fieldCount = _mode == LCSyncPasswordModeChange ? 3 : 2;
+    NSInteger fieldCount = [self fieldCount];
     if (indexPath.row == fieldCount) {
         UITableViewCell *cell =
             [tableView dequeueReusableCellWithIdentifier:@"syncpwstrength"];
@@ -465,7 +513,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     }
     BOOL isCurrent = _mode == LCSyncPasswordModeChange &&
         indexPath.row == 0;
-    BOOL isConfirm = indexPath.row == fieldCount - 1;
+    BOOL isConfirm = _mode != LCSyncPasswordModeReenter &&
+        indexPath.row == fieldCount - 1;
     NSString *identifier = isCurrent ? @"syncpwcurrent"
         : (isConfirm ? @"syncpwconfirm" : @"syncpwnew");
     UITableViewCell *cell =
@@ -479,11 +528,15 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     UITextField *field = LCSyncFieldInCell(cell);
     field.placeholder = isCurrent ? LCLocalized(@"Current Password")
         : (isConfirm ? LCLocalized(@"Confirm New Password")
-                     : LCLocalized(@"New Password"));
+                     : (_mode == LCSyncPasswordModeReenter
+                            ? LCLocalized(@"Sync Password")
+                            : LCLocalized(@"New Password")));
     field.accessibilityIdentifier = identifier;
     field.text = isCurrent ? _current : (isConfirm ? _confirm : _password);
-    field.textContentType = isCurrent ? UITextContentTypePassword
-                                      : UITextContentTypeNewPassword;
+    field.textContentType =
+        (isCurrent || _mode == LCSyncPasswordModeReenter)
+            ? UITextContentTypePassword
+            : UITextContentTypeNewPassword;
     field.returnKeyType = isConfirm ? UIReturnKeyDone : UIReturnKeyNext;
     field.enabled = !_busy;
     field.delegate = self;
@@ -523,7 +576,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
     if ([field.accessibilityIdentifier
-            isEqualToString:@"syncpwconfirm"]) {
+            isEqualToString:@"syncpwconfirm"] ||
+        _mode == LCSyncPasswordModeReenter) {
         if ([self formValid]) {
             [self submit];
         } else {
@@ -533,7 +587,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     }
     // Advance to the next field in the form section.
     NSInteger formSection = _mode == LCSyncPasswordModeReset ? 1 : 0;
-    NSInteger fieldCount = _mode == LCSyncPasswordModeChange ? 3 : 2;
+    NSInteger fieldCount = [self fieldCount];
     for (NSInteger row = 0; row < fieldCount; row++) {
         UITableViewCell *cell = [self.tableView
             cellForRowAtIndexPath:[NSIndexPath indexPathForRow:row
@@ -575,25 +629,28 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     NSString *current = _current;
     NSString *password = _password;
     __weak typeof(self) weakSelf = self;
-    void (^finish)(BOOL, NSString *) = ^(BOOL success,
-                                         NSString *messageKey) {
+    void (^finish)(BOOL, BOOL, NSDictionary *, NSString *) =
+        ^(BOOL success, BOOL needsConfirmation, NSDictionary *counts,
+          NSString *messageKey) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterSyncPasswordViewController *controller = weakSelf;
             if (!controller) {
                 return;
             }
             controller->_busy = NO;
-            if (success) {
+            if (success || needsConfirmation) {
                 controller->_current = @"";
                 controller->_password = @"";
                 controller->_confirm = @"";
-                void (^onFinished)(BOOL, NSString *) =
+                void (^onFinished)(BOOL, BOOL, NSDictionary *,
+                                   NSString *) =
                     controller->_onFinished;
                 controller->_onFinished = nil;
                 [controller.navigationController
                     popViewControllerAnimated:YES];
                 if (onFinished) {
-                    onFinished(YES, messageKey);
+                    onFinished(success, needsConfirmation, counts,
+                               messageKey);
                 }
                 return;
             }
@@ -616,10 +673,24 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
         [[LCUpdaterGistSync sharedSync]
             changePassword:current
                newPassword:password
-                completion:finish];
+                completion:^(BOOL success, NSString *messageKey) {
+                    finish(success, NO, nil, messageKey);
+                }];
+    } else if (_mode == LCSyncPasswordModeReset) {
+        [[LCUpdaterGistSync sharedSync]
+            resetWithNewPassword:password
+                      completion:^(BOOL success, NSString *messageKey) {
+                          finish(success, NO, nil, messageKey);
+                      }];
     } else {
         [[LCUpdaterGistSync sharedSync]
-            resetWithNewPassword:password completion:finish];
+            enableWithPassword:password
+                    completion:^(BOOL success, BOOL needsConfirmation,
+                                 NSDictionary *counts,
+                                 NSString *messageKey) {
+                        finish(success, needsConfirmation, counts,
+                               messageKey);
+                    }];
     }
 }
 
@@ -681,18 +752,24 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 }
 
 - (BOOL)enableValid {
+    // Joining an existing copy only needs the password itself:
+    // leave Confirm empty. Confirm + strength are for creating
+    // a new copy, and the engine enforces strength there, so a
+    // weak-but-correct existing password is never locked out by
+    // rules it predates.
     return !_busy && LCSyncHasToken() && _password.length &&
-        [_password isEqualToString:_confirm] &&
-        LCUpdaterSyncAssessPassword(_password).acceptable;
+        (!_confirm.length || [_password isEqualToString:_confirm]);
 }
 
 #pragma mark Table structure
 
-// Off: 0 warning (+ token row), 1 password form, 2 enable.
+// Off: 0 warning (+ token row), 1 include switches (reachable
+//      before first enable, so translation can be excluded up
+//      front), 2 password form, 3 enable, 4 forgot password.
 // On:  0 status, 1 sync now, 2 include switches,
 //      3 password actions, 4 disable.
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return [self syncEnabled] ? 5 : 3;
+    return 5;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
@@ -700,7 +777,8 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     if (![self syncEnabled]) {
         switch (section) {
             case 0: return LCSyncHasToken() ? 1 : 2;
-            case 1: return 3;
+            case 1: return 2;
+            case 2: return 3;
             default: return 1;
         }
     }
@@ -716,7 +794,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             return rows;
         }
         case 2: return 2;
-        case 3: return 2;
+        case 3: return 3;
         default: return 1;
     }
 }
@@ -766,7 +844,22 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
              @"password, the cloud copy cannot be recovered."));
         return cell;
     }
-    if (indexPath.section == 2) {
+    if (indexPath.section == 1) {
+        return [self layerCellForRow:indexPath.row];
+    }
+    if (indexPath.section == 4) {
+        UITableViewCell *cell = [self dequeueCell:@"syncforgot"
+                                            style:UITableViewCellStyleDefault];
+        LCSyncSetIcon(cell, @"questionmark.circle",
+                      [UIColor systemBlueColor]);
+        cell.textLabel.text = LCLocalized(@"Forgot Password");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = _busy
+            ? UITableViewCellSelectionStyleNone
+            : UITableViewCellSelectionStyleDefault;
+        return cell;
+    }
+    if (indexPath.section == 3) {
         UITableViewCell *cell = [self dequeueCell:@"syncenable"
                                             style:UITableViewCellStyleDefault];
         cell.textLabel.text = _busy ? LCLocalized(@"Enabling…")
@@ -802,8 +895,9 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         [self dequeueCell:isConfirm ? @"syncconfirm" : @"syncpassword"
                     style:UITableViewCellStyleDefault];
     UITextField *field = LCSyncFieldInCell(cell);
-    field.placeholder = isConfirm ? LCLocalized(@"Confirm Password")
-                                  : LCLocalized(@"Sync Password");
+    field.placeholder = isConfirm
+        ? LCLocalized(@"Confirm Password (new copy only)")
+        : LCLocalized(@"Sync Password");
     field.accessibilityIdentifier = isConfirm ? @"syncconfirm"
                                               : @"syncpassword";
     field.text = isConfirm ? _confirm : _password;
@@ -848,11 +942,41 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     }
     UITableViewCell *next = [self.tableView
         cellForRowAtIndexPath:[NSIndexPath indexPathForRow:1
-                                                 inSection:1]];
+                                                 inSection:2]];
     UITextField *nextField =
         (UITextField *)[next.contentView viewWithTag:kLCSyncFieldTag];
     [nextField becomeFirstResponder];
     return NO;
+}
+
+/// Include-layer switch row, shared by off and on states so the
+/// layers can be chosen before the first enable.
+- (UITableViewCell *)layerCellForRow:(NSInteger)row {
+    LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
+    BOOL isTranslation = row == 0;
+    UITableViewCell *cell =
+        [self dequeueCell:isTranslation ? @"syncinctr" : @"syncincui"
+                    style:UITableViewCellStyleSubtitle];
+    LCSyncSetIcon(cell,
+                  isTranslation ? @"character.bubble"
+                                : @"slider.horizontal.3",
+                  [UIColor systemBlueColor]);
+    cell.textLabel.text = isTranslation
+        ? LCLocalized(@"Include Translation Settings")
+        : LCLocalized(@"Include UI Preferences");
+    UISwitch *toggle = [[UISwitch alloc] init];
+    toggle.on = isTranslation ? sync.includeTranslation
+                              : sync.includeUIPrefs;
+    toggle.enabled = !_busy;
+    toggle.accessibilityLabel = cell.textLabel.text;
+    [toggle addTarget:self
+               action:isTranslation
+                   ? @selector(includeTranslationToggled:)
+                   : @selector(includeUIPrefsToggled:)
+     forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = toggle;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return cell;
 }
 
 #pragma mark On state
@@ -935,41 +1059,25 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         return cell;
     }
     if (indexPath.section == 2) {
-        BOOL isTranslation = indexPath.row == 0;
-        UITableViewCell *cell =
-            [self dequeueCell:isTranslation ? @"syncinctr"
-                                            : @"syncincui"
-                        style:UITableViewCellStyleSubtitle];
-        LCSyncSetIcon(cell,
-                      isTranslation ? @"character.bubble" : @"slider.horizontal.3",
-                      [UIColor systemBlueColor]);
-        cell.textLabel.text = isTranslation
-            ? LCLocalized(@"Include Translation Settings")
-            : LCLocalized(@"Include UI Preferences");
-        UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.on = isTranslation ? sync.includeTranslation
-                                  : sync.includeUIPrefs;
-        toggle.enabled = !_busy;
-        toggle.accessibilityLabel = cell.textLabel.text;
-        [toggle addTarget:self
-                   action:isTranslation
-                       ? @selector(includeTranslationToggled:)
-                       : @selector(includeUIPrefsToggled:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
+        return [self layerCellForRow:indexPath.row];
     }
     if (indexPath.section == 3) {
-        BOOL isChange = indexPath.row == 0;
+        NSArray<NSString *> *identifiers =
+            @[ @"syncchange", @"syncreenter", @"syncforgot" ];
+        NSArray<NSString *> *symbols = @[
+            @"lock.rotation", @"key.fill", @"questionmark.circle",
+        ];
+        NSArray<NSString *> *titles = @[
+            LCLocalized(@"Change Password"),
+            LCLocalized(@"Re-enter Password"),
+            LCLocalized(@"Forgot Password"),
+        ];
         UITableViewCell *cell =
-            [self dequeueCell:isChange ? @"syncchange" : @"syncforgot"
+            [self dequeueCell:identifiers[indexPath.row]
                         style:UITableViewCellStyleDefault];
-        LCSyncSetIcon(cell, isChange ? @"lock.rotation" : @"questionmark.circle",
+        LCSyncSetIcon(cell, symbols[indexPath.row],
                       [UIColor systemBlueColor]);
-        cell.textLabel.text = isChange
-            ? LCLocalized(@"Change Password")
-            : LCLocalized(@"Forgot Password");
+        cell.textLabel.text = titles[indexPath.row];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = _busy
             ? UITableViewCellSelectionStyleNone
@@ -988,8 +1096,36 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 }
 
 - (void)includeTranslationToggled:(UISwitch *)toggle {
-    [LCUpdaterGistSync sharedSync].includeTranslation = toggle.on;
-    LCUpdaterLightHaptic();
+    if (!toggle.on) {
+        [LCUpdaterGistSync sharedSync].includeTranslation = NO;
+        LCUpdaterLightHaptic();
+        return;
+    }
+    // Turning translation sync (back) on puts API keys into the
+    // encrypted cloud copy; warn every time, not just at enable.
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Include Translation Settings?")
+                         message:LCLocalized(
+            @"Translation settings, including per-provider API "
+             @"keys, will be included in the encrypted cloud copy "
+             @"and protected only by the sync password.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Cancel")
+                  style:UIAlertActionStyleCancel
+                handler:^(__unused UIAlertAction *action) {
+                    [weakSelf.tableView reloadData];
+                }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Include")
+                  style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+                    [LCUpdaterGistSync sharedSync].includeTranslation = YES;
+                    LCUpdaterLightHaptic();
+                    [weakSelf.tableView reloadData];
+                }]];
+    LCUpdaterPresentFromHost(self, alert);
 }
 
 - (void)includeUIPrefsToggled:(UISwitch *)toggle {
@@ -1006,12 +1142,14 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         return;
     }
     if (![self syncEnabled]) {
-        if (indexPath.section == 2) {
+        if (indexPath.section == 3) {
             if (!LCSyncHasToken()) {
                 [self showMessage:LCSyncTokenMessage()];
             } else if ([self enableValid]) {
                 [self enableTapped];
             }
+        } else if (indexPath.section == 4) {
+            [self openPasswordForm:LCSyncPasswordModeReset];
         }
         return;
     }
@@ -1019,7 +1157,9 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         [self syncNowTapped];
     } else if (indexPath.section == 3) {
         [self openPasswordForm:indexPath.row == 0
-             ? LCSyncPasswordModeChange : LCSyncPasswordModeReset];
+             ? LCSyncPasswordModeChange
+             : (indexPath.row == 1 ? LCSyncPasswordModeReenter
+                                   : LCSyncPasswordModeReset)];
     } else if (indexPath.section == 4) {
         [self disableTapped];
     }
@@ -1111,6 +1251,25 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         message = LCLocalized(
             @"Cloud data was found. Merge it with this device's data?");
     }
+    NSMutableString *fullMessage = [message mutableCopy];
+    if ([counts[@"createNew"] boolValue]) {
+        [fullMessage appendFormat:@"\n\n%@", LCLocalized(
+            @"No cloud copy was found in this GitHub account, "
+             @"although this device synced before. The token may "
+             @"belong to a different account. Creating a new copy "
+             @"here will not delete the old account's copy.")];
+    } else if ([counts[@"accountChanged"] boolValue]) {
+        [fullMessage appendFormat:@"\n\n%@", LCLocalized(
+            @"This cloud copy is in a different Gist than the one "
+             @"this device used before. The GitHub account may "
+             @"have changed.")];
+    }
+    if ([counts[@"duplicateGists"] boolValue]) {
+        [fullMessage appendFormat:@"\n\n%@", LCLocalized(
+            @"Multiple cloud sync copies were found. The most "
+             @"recently updated private copy is used.")];
+    }
+    message = fullMessage;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Merge Cloud Data?")
                          message:message
@@ -1199,12 +1358,22 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     LCUpdaterSyncPasswordViewController *form =
         [[LCUpdaterSyncPasswordViewController alloc]
             initWithMode:mode
-              onFinished:^(BOOL success, NSString *messageKey) {
+              onFinished:^(BOOL success, BOOL needsConfirmation,
+                           NSDictionary *counts, NSString *messageKey) {
         LCUpdaterSyncViewController *controller = weakSelf;
         if (!controller) {
             return;
         }
         [controller.tableView reloadData];
+        if (needsConfirmation) {
+            [controller setBusy:YES];
+            // Let the pop finish before presenting the card.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [controller confirmMergeWithCounts:counts
+                                        messageKey:messageKey];
+            });
+            return;
+        }
         LCUpdaterNotifyHaptic(success);
         // Let the pop finish before presenting the result card.
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1212,7 +1381,9 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                 messageKey,
                 mode == LCSyncPasswordModeChange
                     ? @"Password changed."
-                    : @"Password reset.")];
+                    : (mode == LCSyncPasswordModeReset
+                           ? @"Password reset."
+                           : @"Cloud Sync is on."))];
         });
     }];
     [self.navigationController pushViewController:form animated:YES];
