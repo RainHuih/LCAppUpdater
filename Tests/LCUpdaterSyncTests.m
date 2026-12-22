@@ -440,7 +440,8 @@ static void TestMerge(void) {
 
     // Clock clamp: remote only.
     NSDictionary *futureRemote = Entry(@"repo", @"r1", kSyncTestNow + 48 * 60 * 60,
-                                       @"device-b", @{@"url" : @"https://z.example"});
+                                       @"device-b",
+                                       @{@"owner" : @"z", @"repo" : @"r1"});
     result = LCUpdaterSyncMergeEntries(nil, @[ futureRemote ], now);
     winner = FindEntry(result.entries, @"repo", @"r1");
     CHECK(result.clockClamped && result.clampedEntryCount == 1,
@@ -449,7 +450,8 @@ static void TestMerge(void) {
           "remote timestamp clamped to now+24h");
 
     NSDictionary *nearFuture = Entry(@"repo", @"r2", kSyncTestNow + 12 * 60 * 60,
-                                     @"device-b", @{@"url" : @"https://z.example"});
+                                     @"device-b",
+                                     @{@"owner" : @"z", @"repo" : @"r2"});
     result = LCUpdaterSyncMergeEntries(nil, @[ nearFuture ], now);
     CHECK(!result.clockClamped, "remote inside skew bound not clamped");
 
@@ -639,8 +641,10 @@ static void TestSanitize(void) {
               [clean[@"deleted"] boolValue],
           "tombstone value dropped");
 
-    NSMutableDictionary *notDeleted =
-        [Entry(@"source", @"s1", kSyncTestNow, @"device-a", @1) mutableCopy];
+    NSMutableDictionary *notDeleted = [Entry(@"source", @"s1", kSyncTestNow,
+                                             @"device-a",
+                                             @{@"url" : @"https://example.com"})
+        mutableCopy];
     notDeleted[@"deleted"] = @NO;
     clean = LCUpdaterSyncSanitizedEntry(notDeleted);
     CHECK(clean != nil && clean[@"deleted"] == nil,
