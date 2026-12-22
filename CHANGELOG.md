@@ -8,6 +8,13 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Installed page now paints the cached app list immediately
+  on open and refreshes in the background, instead of sitting on
+  "Reading Installed Apps" with zero counts until a full network
+  refresh finished.
+- Installed 页打开时先显示缓存的应用列表、后台再刷新，不再
+  停在「正在读取应用」且计数为 0 直到全量网络刷新完成。
+
 - EN: Optional cross-device cloud sync (#35) via a private
   GitHub Gist, end-to-end encrypted with a user sync password
   (PBKDF2-HMAC-SHA256 + AES-256-CBC/HMAC-SHA256). Core sources,

@@ -254,7 +254,28 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     [_topCollapser registerScrollView:_tableView];
     [_topCollapser registerScrollView:_collectionView];
     if (!_snapshot) {
-        [self manualRefresh];
+        // First paint from the on-disk caches, then a TTL-respecting
+        // background refresh. A full manualRefresh here re-downloaded
+        // every source while the page sat on "Reading Installed Apps".
+        __weak typeof(self) weakSelf = self;
+        [[LCUpdaterService sharedService]
+            loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
+                LCUpdaterInstalledViewController *controller = weakSelf;
+                if (cached) {
+                    [[NSNotificationCenter defaultCenter]
+                        postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                                      object:cached];
+                    [controller applySnapshot:cached];
+                }
+                [[LCUpdaterService sharedService]
+                    refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+                        [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+                        [[NSNotificationCenter defaultCenter]
+                            postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                                          object:snapshot];
+                        [weakSelf applySnapshot:snapshot];
+                    }];
+            }];
     }
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self

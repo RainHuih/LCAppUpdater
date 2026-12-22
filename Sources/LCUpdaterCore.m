@@ -16,6 +16,8 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+extern NSString * const LCUpdaterSnapshotDidRefreshNotification;
+
 typedef id (*LCIdImp)(id, SEL);
 typedef bool (*LCBoolImp)(id, SEL);
 
@@ -276,6 +278,11 @@ NSString *LCUpdaterHomePath(void) {
     [[LCUpdaterService sharedService] loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         if (snapshot) {
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+            // An already-open page must paint the cached list now,
+            // not wait for the network refresh to land.
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                              object:snapshot];
         }
     }];
     [self refreshInBackground];
@@ -396,6 +403,9 @@ NSString *LCUpdaterHomePath(void) {
             }
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                          object:snapshot];
         LCUpdaterEvaluateUpdateNotification();
     };
     if (autoCheckDue) {
