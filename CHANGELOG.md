@@ -20,6 +20,17 @@ Chinese, kept in the language they were originally written in.
   AES-256-CBC/HMAC-SHA256）。核心源/仓库/插件源/绑定/关注/
   禁用源默认同步；翻译设置（含 API Key）与界面偏好为独立
   可选开关。GitHub Token 绝不同步。
+- EN: Cloud Sync pushes are verified by reading the cloud copy
+  back; if another device overwrote it in between, the sync
+  re-merges and pushes again instead of certifying the
+  overwritten state. The Last Sync row shows this device's
+  name, and local changes overwritten by a newer change from
+  another device are reported in the sync status (throttled
+  to once a day) instead of being dropped silently.
+- 云同步推送后会回读云端副本验证；若期间被另一台设备覆盖，
+  会重新合并再推送，而不是把被覆盖状态当作已同步。上次同步
+  行显示本机设备名；本机更改被另一台设备的较新更改覆盖时，
+  会在同步状态中提示（每天最多一次），不再静默丢失。
 
 ## v2.0.1 — Self plugin recognition / 自身插件识别
 

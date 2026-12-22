@@ -901,6 +901,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Cloud Sync is off, but the saved sync key could not be removed from the Keychain.": @"云同步已停用，但已保存的同步密钥无法从钥匙串中删除。",
             @"The cloud copy was not found for this GitHub account. Check the token account, then enable Cloud Sync again to create a new copy.": @"此 GitHub 账号下未找到云端副本。请检查 Token 所属账号，再重新启用云同步以新建副本。",
             @"Settings changed during sync and will be pushed on the next sync.": @"同步期间设置发生了变化，将在下次同步时推送。",
+            @"Some changes on this device were overwritten by newer changes from another device during sync.": @"同步时，本机的部分更改被另一台设备的较新更改覆盖。",
+            @"The cloud copy could not be verified after pushing. Cloud Sync will check again on the next sync.": @"推送后无法验证云端副本，云同步将在下次同步时重新检查。",
 
         // ============================================================
         // MARK: - Download Manager

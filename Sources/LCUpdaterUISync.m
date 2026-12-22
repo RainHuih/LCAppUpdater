@@ -32,6 +32,22 @@ static void LCSyncStyleCell(UITableViewCell *cell) {
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 }
 
+/// Local device label for the Last Sync row (for example the
+/// user's iPhone name). Display only: never synced, never sent
+/// anywhere, and no UDID involved.
+static NSString *LCSyncDeviceLabel(void) {
+    NSString *name = [[UIDevice currentDevice].name
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (name.length) {
+        return name;
+    }
+    return [UIDevice currentDevice].userInterfaceIdiom ==
+                   UIUserInterfaceIdiomPad
+               ? @"iPad"
+               : @"iPhone";
+}
+
 static void LCSyncSetIcon(UITableViewCell *cell, NSString *symbol,
                           UIColor *tint) {
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
@@ -1008,7 +1024,9 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                           [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Last Sync");
             cell.detailTextLabel.text = sync.lastSyncDate
-                ? LCFormatDateTime(sync.lastSyncDate)
+                ? [NSString stringWithFormat:@"%@ · %@",
+                                             LCFormatDateTime(sync.lastSyncDate),
+                                             LCSyncDeviceLabel()]
                 : LCLocalized(@"Never");
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
