@@ -700,6 +700,51 @@ static void TestPayloadDictionary(void) {
           "payload over entry cap rejected");
 }
 
+
+static void TestEntriesEqualAndConflictLoss(void) {
+    NSDictionary *a = Entry(@"source", @"s1", kSyncTestNow, @"device-a",
+                            @{@"url" : @"https://example.com/a.json"});
+    NSDictionary *b = Entry(@"repo", @"o/r", kSyncTestNow, @"device-a",
+                            @{@"owner" : @"o", @"repo" : @"r"});
+    CHECK(LCUpdaterSyncEntriesEqual(@[ a, b ], @[ b, a ]),
+          "entries equal regardless of order");
+    NSDictionary *aNewer = Entry(@"source", @"s1", kSyncTestNow + 5,
+                                 @"device-b",
+                                 @{@"url" : @"https://example.com/a.json"});
+    CHECK(!LCUpdaterSyncEntriesEqual(@[ a ], @[ aNewer ]),
+          "entries differ on timestamp");
+    CHECK(!LCUpdaterSyncEntriesEqual(@[ a ], @[]),
+          "entries differ on missing entry");
+    CHECK(LCUpdaterSyncEntriesEqual(nil, @[]), "nil equals empty");
+
+    // Local edit to s1 lost to a newer remote value; repo edit won;
+    // a non-genuine (stale) local entry overwritten by remote is a
+    // normal update, not a conflict loss.
+    NSDictionary *remoteS1 = Entry(@"source", @"s1", kSyncTestNow + 10,
+                                   @"device-b",
+                                   @{@"url" : @"https://example.com/b.json"});
+    NSDictionary *stale = Entry(@"follow", @"com.example.app",
+                                kSyncTestNow - 100, @"device-a",
+                                @{@"name" : @"Old"});
+    NSDictionary *remoteStale = Entry(@"follow", @"com.example.app",
+                                      kSyncTestNow, @"device-b",
+                                      @{@"name" : @"New"});
+    NSSet *genuine = [NSSet setWithArray:@[ @"source\ns1", @"repo\no/r" ]];
+    NSUInteger losses = LCUpdaterSyncConflictLossCount(
+        @[ a, b, stale ], @[ remoteS1, b, remoteStale ], genuine);
+    CHECK(losses == 1, "only genuine local loss counts");
+    CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[ aNewer ], genuine) == 0,
+          "same value re-stamped is not a loss");
+    NSDictionary *tomb = Tombstone(@"source", @"s1", kSyncTestNow + 10,
+                                   @"device-b");
+    CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[ tomb ], genuine) == 1,
+          "genuine edit deleted remotely is a loss");
+    CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[], genuine) == 1,
+          "genuine edit vanished is a loss");
+    CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[ remoteS1 ], nil) == 0,
+          "no genuine keys means no losses");
+}
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -707,6 +752,7 @@ int main(void) {
         TestMerge();
         TestSanitize();
         TestPayloadDictionary();
+        TestEntriesEqualAndConflictLoss();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

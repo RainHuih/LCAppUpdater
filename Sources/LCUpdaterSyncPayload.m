@@ -563,6 +563,93 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     return result;
 }
 
+
+static NSString *LCEntryKeyForEntry(NSDictionary<NSString *, id> *entry) {
+    return [NSString stringWithFormat:@"%@\n%@", entry[@"kind"], entry[@"id"]];
+}
+
+/// Value identity of an entry: deleted flag plus canonical value
+/// JSON. Timestamps/deviceId deliberately excluded — a re-stamp of
+/// the same value is not a conflict loss.
+static NSString *LCEntryValueIdentity(NSDictionary<NSString *, id> *entry) {
+    if ([entry[@"deleted"] boolValue]) {
+        return @"deleted";
+    }
+    NSData *data = [NSJSONSerialization
+        dataWithJSONObject:@{@"v" : entry[@"value"] ?: [NSNull null]}
+                   options:NSJSONWritingSortedKeys
+                     error:NULL];
+    NSString *json = data ? [[NSString alloc] initWithData:data
+                                                  encoding:NSUTF8StringEncoding]
+                          : nil;
+    return json ?: @"invalid";
+}
+
+BOOL LCUpdaterSyncEntriesEqual(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs) {
+    NSMutableDictionary<NSString *, NSString *> *left =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *right =
+        [NSMutableDictionary dictionary];
+    for (NSArray *side in @[ lhs ?: @[], rhs ?: @[] ]) {
+        NSMutableDictionary *target = side == lhs ? left : right;
+        if (![side isKindOfClass:[NSArray class]]) {
+            return NO;
+        }
+        for (id raw in side) {
+            NSDictionary *entry = LCSanitizedEntryInternal(raw, NO, 0, NULL);
+            if (!entry) {
+                return NO;
+            }
+            target[LCEntryKeyForEntry(entry)] =
+                [[NSString alloc] initWithData:LCCanonicalJSON(entry)
+                                      encoding:NSUTF8StringEncoding] ?: @"";
+        }
+    }
+    return [left isEqualToDictionary:right];
+}
+
+NSUInteger LCUpdaterSyncConflictLossCount(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable mergedEntries,
+    NSSet<NSString *> *_Nullable genuineKeys) {
+    if (!genuineKeys.count ||
+        ![localEntries isKindOfClass:[NSArray class]]) {
+        return 0;
+    }
+    NSMutableDictionary<NSString *, NSDictionary *> *mergedByKey =
+        [NSMutableDictionary dictionary];
+    if ([mergedEntries isKindOfClass:[NSArray class]]) {
+        for (id raw in mergedEntries) {
+            NSDictionary *entry = LCSanitizedEntryInternal(raw, NO, 0, NULL);
+            if (entry) {
+                mergedByKey[LCEntryKeyForEntry(entry)] = entry;
+            }
+        }
+    }
+    NSUInteger losses = 0;
+    NSMutableSet<NSString *> *counted = [NSMutableSet set];
+    for (id raw in localEntries) {
+        NSDictionary *entry = LCSanitizedEntryInternal(raw, NO, 0, NULL);
+        if (!entry) {
+            continue;
+        }
+        NSString *key = LCEntryKeyForEntry(entry);
+        if (![genuineKeys containsObject:key] || [counted containsObject:key]) {
+            continue;
+        }
+        [counted addObject:key];
+        NSDictionary *winner = mergedByKey[key];
+        if (!winner ||
+            ![LCEntryValueIdentity(winner)
+                isEqualToString:LCEntryValueIdentity(entry)]) {
+            losses++;
+        }
+    }
+    return losses;
+}
+
 #pragma mark - Payload dictionary
 
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(

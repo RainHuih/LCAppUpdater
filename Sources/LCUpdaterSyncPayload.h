@@ -98,6 +98,24 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now);
 
+/// YES when two entry arrays hold the same sanitized entries,
+/// regardless of order. Used to verify a pushed copy by reading
+/// it back: a mismatch means another device overwrote it.
+BOOL LCUpdaterSyncEntriesEqual(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs);
+
+/// How many genuinely locally edited entries lost the merge:
+/// entries in `localEntries` whose key ("kind\\nid") is in
+/// `genuineKeys` and whose value/deleted state differs from the
+/// merged winner (or which vanished from `mergedEntries`).
+/// Entries the user did not edit since the last sync are not
+/// counted, so normal remote updates never look like conflicts.
+NSUInteger LCUpdaterSyncConflictLossCount(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable mergedEntries,
+    NSSet<NSString *> *_Nullable genuineKeys);
+
 /// Builds the plaintext payload dictionary to encrypt:
 /// { v: 1, deviceId, updatedAt (epoch seconds), entries: [...] }.
 /// Entries are sanitized, deduplicated by the merge rules and
