@@ -690,6 +690,21 @@ didCompleteWithError:(NSError *_Nullable)error {
     return generated;
 }
 
+- (NSString *)shortDeviceId {
+    // Read-only: displaying the label must not mint an id on a
+    // device that never enabled sync.
+    NSString *stored = [[self defaults] stringForKey:kSyncGistDeviceIdKey];
+    NSMutableString *compact = [NSMutableString string];
+    for (NSUInteger i = 0; i < stored.length && compact.length < 6; i++) {
+        unichar c = [stored characterAtIndex:i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z')) {
+            [compact appendFormat:@"%C", c];
+        }
+    }
+    return compact;
+}
+
 #pragma mark Key cache (Keychain, memory fallback)
 
 - (NSMutableDictionary *)keychainQuery {
@@ -2901,7 +2916,6 @@ didCompleteWithError:(NSError *_Nullable)error {
             deferChanged = NO;
             continue;
         }
-        // before pushing again, so a concurrent remote edit is
         LCSyncRemote *remote = nil;
         NSString *failure = nil;
         if (![self fetchGist:currentGistId

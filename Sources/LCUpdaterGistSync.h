@@ -46,6 +46,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly, nullable) NSString *lastErrorText;
 /// The private Gist holding the encrypted copy, when known.
 @property (nonatomic, readonly, nullable) NSString *gistId;
+/// First characters of this install's random sync device id, for
+/// telling same-model devices apart in local UI only. Empty when
+/// sync was never enabled here. Never a hardware identifier.
+@property (nonatomic, readonly) NSString *shortDeviceId;
 
 /// Install the foreground and defaults-change observers
 /// (idempotent) and pull when enabled and the last sync is older

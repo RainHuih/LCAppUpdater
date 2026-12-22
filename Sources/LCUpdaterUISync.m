@@ -34,18 +34,29 @@ static void LCSyncStyleCell(UITableViewCell *cell) {
 
 /// Local device label for the Last Sync row (for example the
 /// user's iPhone name). Display only: never synced, never sent
-/// anywhere, and no UDID involved.
+/// anywhere, and no UDID involved. On iOS 16+ without the
+/// user-assigned-device-name entitlement the system name is just
+/// the generic model class ("iPhone"/"iPad"), so append a short
+/// suffix of the random sync device id to tell same-model
+/// devices apart; a real custom name is shown as-is.
 static NSString *LCSyncDeviceLabel(void) {
     NSString *name = [[UIDevice currentDevice].name
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (name.length) {
-        return name;
+    if (!name.length) {
+        name = [UIDevice currentDevice].userInterfaceIdiom ==
+                       UIUserInterfaceIdiomPad
+                   ? @"iPad"
+                   : @"iPhone";
     }
-    return [UIDevice currentDevice].userInterfaceIdiom ==
-                   UIUserInterfaceIdiomPad
-               ? @"iPad"
-               : @"iPhone";
+    if ([name isEqualToString:@"iPhone"] ||
+        [name isEqualToString:@"iPad"]) {
+        NSString *suffix = [LCUpdaterGistSync sharedSync].shortDeviceId;
+        if (suffix.length) {
+            return [NSString stringWithFormat:@"%@ (%@)", name, suffix];
+        }
+    }
+    return name;
 }
 
 static void LCSyncSetIcon(UITableViewCell *cell, NSString *symbol,

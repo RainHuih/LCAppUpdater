@@ -604,7 +604,13 @@ BOOL LCUpdaterSyncEntriesEqual(
             if (!entry) {
                 return NO;
             }
-            target[LCEntryKeyForEntry(entry)] =
+            NSString *key = LCEntryKeyForEntry(entry);
+            if (target[key]) {
+                // Duplicate kind/id within one side: malformed
+                // input, never silently keep only the last copy.
+                return NO;
+            }
+            target[key] =
                 [[NSString alloc] initWithData:LCCanonicalJSON(entry)
                                       encoding:NSUTF8StringEncoding] ?: @"";
         }

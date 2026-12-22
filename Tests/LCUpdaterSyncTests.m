@@ -716,6 +716,15 @@ static void TestEntriesEqualAndConflictLoss(void) {
     CHECK(!LCUpdaterSyncEntriesEqual(@[ a ], @[]),
           "entries differ on missing entry");
     CHECK(LCUpdaterSyncEntriesEqual(nil, @[]), "nil equals empty");
+    CHECK(!LCUpdaterSyncEntriesEqual(@[ a, a ], @[ a ]),
+          "duplicate kind/id on one side is a mismatch");
+    NSDictionary *aChanged = Entry(@"source", @"s1", kSyncTestNow,
+                                   @"device-a",
+                                   @{@"url" : @"https://example.com/c.json"});
+    CHECK(!LCUpdaterSyncEntriesEqual(@[ a, aChanged ], @[ aChanged ]),
+          "duplicate kind/id with differing values is a mismatch");
+    CHECK(!LCUpdaterSyncEntriesEqual(@[ a ], @[ a, a ]),
+          "duplicate kind/id on the other side is a mismatch");
 
     // Local edit to s1 lost to a newer remote value; repo edit won;
     // a non-genuine (stale) local entry overwritten by remote is a
