@@ -83,3 +83,4 @@ run_test LCUpdaterSelfUpdatePolicy "" Sources/LCUpdaterSafeValuePolicy.m Sources
 run_test LCUpdaterTokenPolicy "" Sources/LCUpdaterTokenPolicy.m Tests/LCUpdaterTokenPolicyTests.m
 run_test LCUpdaterStorage "" Sources/LCUpdaterUserDefaultsStorage.m Tests/LCUpdaterStorageTests.m
 run_test LCUpdaterFileHashPolicy "" Sources/LCUpdaterFileHashPolicy.m Tests/LCUpdaterFileHashPolicyTests.m
+run_test LCUpdaterSync "" Sources/LCUpdaterSyncCrypto.m Sources/LCUpdaterSyncPayload.m Tests/LCUpdaterSyncTests.m

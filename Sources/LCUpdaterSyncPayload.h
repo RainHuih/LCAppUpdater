@@ -1,0 +1,114 @@
+// LCAppUpdater — cloud-sync payload merge and sanitization (#35).
+// Foundation only, host-testable. Entries are JSON-compatible
+// dictionaries so the merged result serializes straight into the
+// encrypted envelope plaintext.
+// Copyright (c) 2026 LCAppUpdater contributors. MIT License.
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Entry kinds allowed to sync. Anything else is dropped during
+/// sanitization, so a hostile or future payload cannot smuggle
+/// state into kinds this build does not understand.
+extern NSString *const LCUpdaterSyncKindSource;
+extern NSString *const LCUpdaterSyncKindRepo;
+extern NSString *const LCUpdaterSyncKindTweakSource;
+extern NSString *const LCUpdaterSyncKindBinding;
+extern NSString *const LCUpdaterSyncKindFollow;
+extern NSString *const LCUpdaterSyncKindIgnored;
+extern NSString *const LCUpdaterSyncKindOrder;
+extern NSString *const LCUpdaterSyncKindTranslation;
+extern NSString *const LCUpdaterSyncKindUIPrefs;
+extern NSString *const LCUpdaterSyncKindDisabledSources;
+
+NSSet<NSString *> *LCUpdaterSyncAllowedKinds(void);
+
+/// Caps applied during sanitization / merge.
+extern const NSUInteger LCUpdaterSyncMaxEntries;          // 10000
+extern const NSUInteger LCUpdaterSyncMaxEntryIDLength;    // 512
+extern const NSUInteger LCUpdaterSyncMaxDeviceIDLength;   // 128
+extern const NSUInteger LCUpdaterSyncMaxStringLength;     // 65536
+extern const NSUInteger LCUpdaterSyncMaxValueDepth;       // 16
+extern const NSUInteger LCUpdaterSyncMaxArrayLength;      // 10000
+extern const NSUInteger LCUpdaterSyncMaxDictionaryKeys;   // 1000
+/// Tombstones are kept this long so deletions propagate, then pruned.
+extern const NSTimeInterval LCUpdaterSyncTombstoneRetention; // 90 days
+/// Remote timestamps further than this ahead of local time are
+/// clamped to now + this interval instead of winning forever.
+extern const NSTimeInterval LCUpdaterSyncMaxClockSkew;    // 24 hours
+
+extern NSString *const LCUpdaterSyncPayloadErrorDomain;
+
+typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
+    LCUpdaterSyncPayloadErrorInvalidPayload = 1,
+    LCUpdaterSyncPayloadErrorTooManyEntries,
+    LCUpdaterSyncPayloadErrorInvalidArgument,
+};
+
+/// Outcome of a merge or a remote-payload parse.
+@interface LCUpdaterSyncMergeResult : NSObject
+/// Winning entries, sorted by (kind, id). Each entry is a sanitized
+/// dictionary: { kind, id, updatedAt (epoch seconds), deviceId,
+/// deleted?: @YES, value? } — `value` is absent on tombstones and
+/// `deleted` is absent on live entries.
+@property (nonatomic, readonly) NSArray<NSDictionary<NSString *, id> *> *entries;
+/// YES when at least one remote entry was clock-clamped.
+@property (nonatomic, readonly) BOOL clockClamped;
+@property (nonatomic, readonly) NSUInteger clampedEntryCount;
+/// Invalid entries dropped during sanitization (either side), plus
+/// entries dropped by the LCUpdaterSyncMaxEntries cap.
+@property (nonatomic, readonly) NSUInteger droppedEntryCount;
+/// Expired tombstones removed after merging.
+@property (nonatomic, readonly) NSUInteger prunedTombstoneCount;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
+@end
+
+/// Sanitizes one entry, or returns nil when it is invalid:
+/// unknown kind, missing/oversized id or deviceId, invalid
+/// timestamp, non-JSON value, or a value exceeding the caps.
+/// Unknown top-level keys are stripped. Inside `value`, keys whose
+/// normalized name contains token, udid, unlock, password, passwd,
+/// secret, credential, authorization, cookie, privateKey or apiKey
+/// are stripped recursively —
+/// except `apiKey`/`api_key` inside a translation entry, which is
+/// the one credential the user explicitly syncs. Tombstone values
+/// are removed. Timestamps are normalized to integer epoch seconds.
+NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
+    NSDictionary<NSString *, id> *_Nullable entry);
+
+/// Last-writer-wins merge of local and remote entry arrays.
+/// Both sides are sanitized; remote entries stamped more than
+/// LCUpdaterSyncMaxClockSkew ahead of `now` are clamped to
+/// now + LCUpdaterSyncMaxClockSkew and flagged in the result.
+/// The winner per (kind, id) is the entry with the greatest
+/// updatedAt, ties broken by the greater deviceId, then by the
+/// greater canonical JSON, so both devices converge regardless of
+/// merge order. Tombstones compete like live entries; expired
+/// tombstones (older than LCUpdaterSyncTombstoneRetention) are
+/// pruned only after winning, so an expired tombstone in the same
+/// merge cannot resurrect an older live entry.
+LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now);
+
+/// Builds the plaintext payload dictionary to encrypt:
+/// { v: 1, deviceId, updatedAt (epoch seconds), entries: [...] }.
+/// Entries are sanitized, deduplicated by the merge rules and
+/// expired tombstones pruned relative to `updatedAt`.
+/// Returns nil for an invalid deviceId or timestamp.
+NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable entries, NSString *deviceId,
+    NSDate *updatedAt);
+
+/// Parses a decrypted remote payload dictionary. Entries are
+/// treated as remote: sanitized, clock-clamped against `now`,
+/// deduplicated and pruned. Returns nil with an error for a
+/// structurally invalid payload or one over the entry cap;
+/// individually invalid entries are dropped and counted instead.
+LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
+    NSDictionary<NSString *, id> *_Nullable payload, NSDate *now,
+    NSError *_Nullable *_Nullable error);
+
+NS_ASSUME_NONNULL_END

@@ -1,0 +1,487 @@
+// LCAppUpdater — cloud-sync payload merge and sanitization (#35).
+// Copyright (c) 2026 LCAppUpdater contributors. MIT License.
+
+#import "LCUpdaterSyncPayload.h"
+
+#import <math.h>
+#import <string.h>
+
+NSString *const LCUpdaterSyncKindSource = @"source";
+NSString *const LCUpdaterSyncKindRepo = @"repo";
+NSString *const LCUpdaterSyncKindTweakSource = @"tweakSource";
+NSString *const LCUpdaterSyncKindBinding = @"binding";
+NSString *const LCUpdaterSyncKindFollow = @"follow";
+NSString *const LCUpdaterSyncKindIgnored = @"ignored";
+NSString *const LCUpdaterSyncKindOrder = @"order";
+NSString *const LCUpdaterSyncKindTranslation = @"translation";
+NSString *const LCUpdaterSyncKindUIPrefs = @"uiPrefs";
+NSString *const LCUpdaterSyncKindDisabledSources = @"disabledSources";
+
+const NSUInteger LCUpdaterSyncMaxEntries = 10000;
+const NSUInteger LCUpdaterSyncMaxEntryIDLength = 512;
+const NSUInteger LCUpdaterSyncMaxDeviceIDLength = 128;
+const NSUInteger LCUpdaterSyncMaxStringLength = 65536;
+const NSUInteger LCUpdaterSyncMaxValueDepth = 16;
+const NSUInteger LCUpdaterSyncMaxArrayLength = 10000;
+const NSUInteger LCUpdaterSyncMaxDictionaryKeys = 1000;
+const NSTimeInterval LCUpdaterSyncTombstoneRetention = 90 * 24 * 60 * 60;
+const NSTimeInterval LCUpdaterSyncMaxClockSkew = 24 * 60 * 60;
+
+NSString *const LCUpdaterSyncPayloadErrorDomain = @"LCUpdaterSyncPayloadErrorDomain";
+
+static const NSUInteger kMaxKeyLength = 256;
+static const long long kMaxUpdatedAt = 4102444800LL; // 2100-01-01 UTC.
+
+NSSet<NSString *> *LCUpdaterSyncAllowedKinds(void) {
+    return [NSSet setWithArray:@[
+        LCUpdaterSyncKindSource, LCUpdaterSyncKindRepo, LCUpdaterSyncKindTweakSource,
+        LCUpdaterSyncKindBinding, LCUpdaterSyncKindFollow, LCUpdaterSyncKindIgnored,
+        LCUpdaterSyncKindOrder, LCUpdaterSyncKindTranslation, LCUpdaterSyncKindUIPrefs,
+        LCUpdaterSyncKindDisabledSources,
+    ]];
+}
+
+#pragma mark - Helpers
+
+static void LCSetPayloadError(NSError *_Nullable *_Nullable error,
+                              LCUpdaterSyncPayloadError code, NSString *message) {
+    if (error) {
+        *error = [NSError errorWithDomain:LCUpdaterSyncPayloadErrorDomain
+                                     code:code
+                                 userInfo:@{NSLocalizedDescriptionKey : message}];
+    }
+}
+
+static BOOL LCIsBoolNumber(NSNumber *number) {
+    return strcmp([number objCType], @encode(BOOL)) == 0 ||
+           strcmp([number objCType], "c") == 0;
+}
+
+/// Trimmed identifier, or nil when empty / oversized / control chars.
+static NSString *_Nullable LCTrimmedIdentifier(id _Nullable value, NSUInteger maxLength) {
+    if (![value isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *trimmed = [(NSString *)value
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0 || trimmed.length > maxLength) {
+        return nil;
+    }
+    if ([trimmed rangeOfCharacterFromSet:
+                     [NSCharacterSet controlCharacterSet]].location != NSNotFound) {
+        return nil;
+    }
+    return trimmed;
+}
+
+/// Lowercase alphanumeric-only form, so `access_token`, `accessToken`
+/// and `Access-Token` all normalize to the same sensitive name.
+static NSString *LCNormalizedKey(NSString *key) {
+    NSMutableString *normalized = [NSMutableString stringWithCapacity:key.length];
+    NSString *lower = [key lowercaseString];
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            [normalized appendFormat:@"%C", c];
+        }
+    }
+    return normalized;
+}
+
+static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
+    NSString *normalized = LCNormalizedKey(key);
+    if (normalized.length == 0) {
+        return NO;
+    }
+    // The single allowed credential: the translation API key the
+    // user explicitly chose to sync. Exact name only, and only
+    // inside a translation entry.
+    if ([kind isEqualToString:LCUpdaterSyncKindTranslation] &&
+        [normalized isEqualToString:@"apikey"]) {
+        return NO;
+    }
+    static NSArray<NSString *> *fragments = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        fragments = @[
+            @"token", @"udid", @"unlock", @"password", @"passwd", @"secret",
+            @"credential", @"authorization", @"cookie", @"apikey", @"privatekey",
+        ];
+    });
+    for (NSString *fragment in fragments) {
+        if ([normalized rangeOfString:fragment].location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Recursive JSON-value sanitizer. Sets *ok to NO (and returns nil)
+/// for non-JSON values or cap violations; sensitive dictionary keys
+/// are stripped silently at any depth.
+static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
+                                     NSUInteger depth, BOOL *ok) {
+    if (depth > LCUpdaterSyncMaxValueDepth) {
+        *ok = NO;
+        return nil;
+    }
+    if ([value isKindOfClass:[NSNull class]]) {
+        return [NSNull null];
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        if ([(NSString *)value length] > LCUpdaterSyncMaxStringLength) {
+            *ok = NO;
+            return nil;
+        }
+        return value;
+    }
+    if ([value isKindOfClass:[NSNumber class]]) {
+        if (!LCIsBoolNumber((NSNumber *)value) &&
+            !isfinite([(NSNumber *)value doubleValue])) {
+            *ok = NO;
+            return nil;
+        }
+        return value;
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSArray *array = (NSArray *)value;
+        if (array.count > LCUpdaterSyncMaxArrayLength) {
+            *ok = NO;
+            return nil;
+        }
+        NSMutableArray *sanitized = [NSMutableArray arrayWithCapacity:array.count];
+        for (id element in array) {
+            id clean = LCSanitizedValue(element, kind, depth + 1, ok);
+            if (!*ok) {
+                return nil;
+            }
+            [sanitized addObject:clean ?: [NSNull null]];
+        }
+        return [sanitized copy];
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dictionary = (NSDictionary *)value;
+        if (dictionary.count > LCUpdaterSyncMaxDictionaryKeys) {
+            *ok = NO;
+            return nil;
+        }
+        NSMutableDictionary *sanitized =
+            [NSMutableDictionary dictionaryWithCapacity:dictionary.count];
+        for (id key in dictionary) {
+            if (![key isKindOfClass:[NSString class]] ||
+                [(NSString *)key length] > kMaxKeyLength) {
+                *ok = NO;
+                return nil;
+            }
+            if (LCIsSensitiveKey((NSString *)key, kind)) {
+                continue;
+            }
+            id clean = LCSanitizedValue(dictionary[key], kind, depth + 1, ok);
+            if (!*ok) {
+                return nil;
+            }
+            sanitized[key] = clean ?: [NSNull null];
+        }
+        return [sanitized copy];
+    }
+    *ok = NO;
+    return nil;
+}
+
+static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
+    id _Nullable entry, BOOL isRemote, long long now, BOOL *_Nullable clamped) {
+    if (clamped) {
+        *clamped = NO;
+    }
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    NSDictionary *dictionary = (NSDictionary *)entry;
+
+    id kindValue = dictionary[@"kind"];
+    if (![kindValue isKindOfClass:[NSString class]] ||
+        ![LCUpdaterSyncAllowedKinds() containsObject:kindValue]) {
+        return nil;
+    }
+    NSString *kind = (NSString *)kindValue;
+    NSString *entryID =
+        LCTrimmedIdentifier(dictionary[@"id"], LCUpdaterSyncMaxEntryIDLength);
+    NSString *deviceID =
+        LCTrimmedIdentifier(dictionary[@"deviceId"], LCUpdaterSyncMaxDeviceIDLength);
+    if (!entryID || !deviceID) {
+        return nil;
+    }
+
+    id updatedValue = dictionary[@"updatedAt"];
+    if (![updatedValue isKindOfClass:[NSNumber class]] ||
+        LCIsBoolNumber((NSNumber *)updatedValue)) {
+        return nil;
+    }
+    double epoch = [(NSNumber *)updatedValue doubleValue];
+    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kMaxUpdatedAt) {
+        return nil;
+    }
+    long long updatedAt = (long long)floor(epoch);
+    if (isRemote && updatedAt > now + (long long)LCUpdaterSyncMaxClockSkew) {
+        // A device with a badly skewed clock must not win every
+        // merge forever; clamp to the accepted skew bound.
+        updatedAt = now + (long long)LCUpdaterSyncMaxClockSkew;
+        if (clamped) {
+            *clamped = YES;
+        }
+    }
+
+    BOOL deleted = NO;
+    id deletedValue = dictionary[@"deleted"];
+    if (deletedValue) {
+        if (![deletedValue isKindOfClass:[NSNumber class]]) {
+            return nil;
+        }
+        double flag = [(NSNumber *)deletedValue doubleValue];
+        if (flag != 0 && flag != 1) {
+            return nil;
+        }
+        deleted = flag == 1;
+    }
+
+    NSMutableDictionary<NSString *, id> *sanitized = [NSMutableDictionary dictionary];
+    sanitized[@"kind"] = kind;
+    sanitized[@"id"] = entryID;
+    sanitized[@"updatedAt"] = @(updatedAt);
+    sanitized[@"deviceId"] = deviceID;
+    if (deleted) {
+        sanitized[@"deleted"] = @YES;
+        // Tombstone values are dropped unread: they carry no state
+        // and must not smuggle unsanitized data through a delete.
+        return [sanitized copy];
+    }
+    if (!dictionary[@"value"]) {
+        return nil;
+    }
+    BOOL ok = YES;
+    id cleanValue = LCSanitizedValue(dictionary[@"value"], kind, 1, &ok);
+    if (!ok) {
+        return nil;
+    }
+    sanitized[@"value"] = cleanValue ?: [NSNull null];
+    return [sanitized copy];
+}
+
+NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
+    NSDictionary<NSString *, id> *_Nullable entry) {
+    return LCSanitizedEntryInternal(entry, NO, 0, NULL);
+}
+
+#pragma mark - Merge
+
+@interface LCUpdaterSyncMergeResult ()
+- (instancetype)init;
+@property (nonatomic, readwrite) NSArray<NSDictionary<NSString *, id> *> *entries;
+@property (nonatomic, readwrite) BOOL clockClamped;
+@property (nonatomic, readwrite) NSUInteger clampedEntryCount;
+@property (nonatomic, readwrite) NSUInteger droppedEntryCount;
+@property (nonatomic, readwrite) NSUInteger prunedTombstoneCount;
+@end
+
+@implementation LCUpdaterSyncMergeResult
+@end
+
+static NSData *LCCanonicalJSON(NSDictionary<NSString *, id> *entry) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:entry
+                                                   options:NSJSONWritingSortedKeys
+                                                     error:NULL];
+    return data ?: [NSData data];
+}
+
+/// YES when `candidate` should replace `existing` for the same
+/// (kind, id): newer wins, then greater deviceId, then greater
+/// canonical JSON. The last step makes the merge order-independent
+/// even for same-device, same-second conflicting writes.
+static BOOL LCCandidateWins(NSDictionary<NSString *, id> *candidate,
+                            NSDictionary<NSString *, id> *existing) {
+    long long candidateTime = [candidate[@"updatedAt"] longLongValue];
+    long long existingTime = [existing[@"updatedAt"] longLongValue];
+    if (candidateTime != existingTime) {
+        return candidateTime > existingTime;
+    }
+    NSComparisonResult deviceOrder =
+        [(NSString *)candidate[@"deviceId"] compare:(NSString *)existing[@"deviceId"]];
+    if (deviceOrder != NSOrderedSame) {
+        return deviceOrder == NSOrderedDescending;
+    }
+    NSData *candidateJSON = LCCanonicalJSON(candidate);
+    NSData *existingJSON = LCCanonicalJSON(existing);
+    NSUInteger shared = MIN(candidateJSON.length, existingJSON.length);
+    int order = shared ? memcmp(candidateJSON.bytes, existingJSON.bytes, shared) : 0;
+    if (order != 0) {
+        return order > 0;
+    }
+    return candidateJSON.length > existingJSON.length;
+}
+
+LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now) {
+    double nowEpoch = [now isKindOfClass:[NSDate class]]
+                          ? [now timeIntervalSince1970]
+                          : [[NSDate date] timeIntervalSince1970];
+    if (!isfinite(nowEpoch) || nowEpoch < 0) {
+        nowEpoch = [[NSDate date] timeIntervalSince1970];
+    }
+    long long nowSeconds = (long long)floor(nowEpoch);
+
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *winners =
+        [NSMutableDictionary dictionary];
+    NSUInteger dropped = 0;
+    NSUInteger clampedCount = 0;
+
+    NSArray<NSArray *> *sides = @[
+        [localEntries isKindOfClass:[NSArray class]] ? localEntries : @[],
+        [remoteEntries isKindOfClass:[NSArray class]] ? remoteEntries : @[],
+    ];
+    for (NSUInteger side = 0; side < sides.count; side++) {
+        BOOL isRemote = side == 1;
+        for (id rawEntry in sides[side]) {
+            BOOL clamped = NO;
+            NSDictionary<NSString *, id> *entry =
+                LCSanitizedEntryInternal(rawEntry, isRemote, nowSeconds, &clamped);
+            if (!entry) {
+                dropped++;
+                continue;
+            }
+            if (clamped) {
+                clampedCount++;
+            }
+            NSString *key = [NSString stringWithFormat:@"%@\x1f%@",
+                                                       entry[@"kind"], entry[@"id"]];
+            NSDictionary<NSString *, id> *existing = winners[key];
+            if (!existing || LCCandidateWins(entry, existing)) {
+                winners[key] = entry;
+            }
+        }
+    }
+
+    // Prune expired tombstones after winner selection, so an
+    // expired tombstone still beats (and then removes) an older
+    // live entry present in the same merge.
+    NSMutableArray<NSDictionary<NSString *, id> *> *merged =
+        [NSMutableArray arrayWithCapacity:winners.count];
+    NSUInteger pruned = 0;
+    long long tombstoneCutoff = nowSeconds - (long long)LCUpdaterSyncTombstoneRetention;
+    for (NSDictionary<NSString *, id> *entry in winners.allValues) {
+        BOOL isTombstone = [entry[@"deleted"] boolValue];
+        if (isTombstone && [entry[@"updatedAt"] longLongValue] < tombstoneCutoff) {
+            pruned++;
+            continue;
+        }
+        [merged addObject:entry];
+    }
+
+    if (merged.count > LCUpdaterSyncMaxEntries) {
+        // Keep the most recently updated entries; deterministic
+        // (kind, id) order breaks timestamp ties.
+        [merged sortUsingComparator:^NSComparisonResult(id lhs, id rhs) {
+            NSDictionary<NSString *, id> *a = lhs;
+            NSDictionary<NSString *, id> *b = rhs;
+            long long aTime = [a[@"updatedAt"] longLongValue];
+            long long bTime = [b[@"updatedAt"] longLongValue];
+            if (aTime != bTime) {
+                return aTime > bTime ? NSOrderedAscending : NSOrderedDescending;
+            }
+            NSComparisonResult kindOrder = [a[@"kind"] compare:b[@"kind"]];
+            return kindOrder != NSOrderedSame ? kindOrder
+                                              : [a[@"id"] compare:b[@"id"]];
+        }];
+        dropped += merged.count - LCUpdaterSyncMaxEntries;
+        [merged removeObjectsInRange:
+                    NSMakeRange(LCUpdaterSyncMaxEntries,
+                                merged.count - LCUpdaterSyncMaxEntries)];
+    }
+
+    [merged sortUsingComparator:^NSComparisonResult(id lhs, id rhs) {
+        NSDictionary<NSString *, id> *a = lhs;
+        NSDictionary<NSString *, id> *b = rhs;
+        NSComparisonResult kindOrder = [a[@"kind"] compare:b[@"kind"]];
+        return kindOrder != NSOrderedSame ? kindOrder : [a[@"id"] compare:b[@"id"]];
+    }];
+
+    LCUpdaterSyncMergeResult *result = [[LCUpdaterSyncMergeResult alloc] init];
+    result.entries = [merged copy];
+    result.clockClamped = clampedCount > 0;
+    result.clampedEntryCount = clampedCount;
+    result.droppedEntryCount = dropped;
+    result.prunedTombstoneCount = pruned;
+    return result;
+}
+
+#pragma mark - Payload dictionary
+
+NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable entries, NSString *deviceId,
+    NSDate *updatedAt) {
+    NSString *cleanDeviceID =
+        LCTrimmedIdentifier(deviceId, LCUpdaterSyncMaxDeviceIDLength);
+    if (!cleanDeviceID || ![updatedAt isKindOfClass:[NSDate class]]) {
+        return nil;
+    }
+    double epoch = [updatedAt timeIntervalSince1970];
+    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kMaxUpdatedAt) {
+        return nil;
+    }
+    LCUpdaterSyncMergeResult *merged =
+        LCUpdaterSyncMergeEntries(entries, nil, updatedAt);
+    return @{
+        @"v" : @1,
+        @"deviceId" : cleanDeviceID,
+        @"updatedAt" : @((long long)floor(epoch)),
+        @"entries" : merged.entries,
+    };
+}
+
+LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
+    NSDictionary<NSString *, id> *_Nullable payload, NSDate *now,
+    NSError *_Nullable *_Nullable error) {
+    if (![payload isKindOfClass:[NSDictionary class]] ||
+        ![now isKindOfClass:[NSDate class]]) {
+        LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
+                          @"Sync payload is invalid.");
+        return nil;
+    }
+    id version = payload[@"v"];
+    if (![version isKindOfClass:[NSNumber class]] ||
+        LCIsBoolNumber((NSNumber *)version) ||
+        [(NSNumber *)version doubleValue] != 1) {
+        LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
+                          @"Sync payload version is invalid.");
+        return nil;
+    }
+    if (!LCTrimmedIdentifier(payload[@"deviceId"], LCUpdaterSyncMaxDeviceIDLength)) {
+        LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
+                          @"Sync payload device is invalid.");
+        return nil;
+    }
+    id updatedValue = payload[@"updatedAt"];
+    if (![updatedValue isKindOfClass:[NSNumber class]] ||
+        LCIsBoolNumber((NSNumber *)updatedValue) ||
+        !isfinite([(NSNumber *)updatedValue doubleValue]) ||
+        [(NSNumber *)updatedValue doubleValue] < 0 ||
+        [(NSNumber *)updatedValue doubleValue] > (double)kMaxUpdatedAt) {
+        LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
+                          @"Sync payload timestamp is invalid.");
+        return nil;
+    }
+    id entries = payload[@"entries"];
+    if (![entries isKindOfClass:[NSArray class]]) {
+        LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
+                          @"Sync payload entries are invalid.");
+        return nil;
+    }
+    if ([(NSArray *)entries count] > LCUpdaterSyncMaxEntries) {
+        LCSetPayloadError(error, LCUpdaterSyncPayloadErrorTooManyEntries,
+                          @"Sync payload has too many entries.");
+        return nil;
+    }
+    // Empty local side: parse = sanitize + clamp + dedupe + prune.
+    return LCUpdaterSyncMergeEntries(nil, (NSArray *)entries, now);
+}
