@@ -11,8 +11,8 @@ static int failures = 0;
     else { NSLog(@"PASS: %s", name); } \
 } while (0)
 
-static NSString *const kPassword = @"Tr7!qmzX9#Lp";
-static const long long kNow = 1700000000LL;
+static NSString *const kSyncTestPassword = @"Tr7!qmzX9#Lp";
+static const long long kSyncTestNow = 1700000000LL;
 
 static NSDictionary *Entry(NSString *kind, NSString *entryID, long long updatedAt,
                            NSString *deviceID, id value) {
@@ -57,7 +57,7 @@ static NSDictionary *FlippedField(NSDictionary *envelope, NSString *field) {
 
 static void TestPasswordStrength(void) {
     LCUpdaterSyncPasswordAssessment *strong =
-        LCUpdaterSyncAssessPassword(kPassword);
+        LCUpdaterSyncAssessPassword(kSyncTestPassword);
     CHECK(strong.isAcceptable, "12 chars 4 classes acceptable");
     CHECK(strong.issues == LCUpdaterSyncPasswordIssueNone, "strong has no issues");
     CHECK(strong.score >= 50, "acceptable score at least 50");
@@ -120,12 +120,12 @@ static void TestPasswordStrength(void) {
 }
 
 static void TestCrypto(void) {
-    NSDate *date = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kNow];
+    NSDate *date = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kSyncTestNow];
     NSData *plaintext = [@"{\"v\":1,\"entries\":[]}"
         dataUsingEncoding:NSUTF8StringEncoding];
     NSError *error = nil;
     NSDictionary *envelope = LCUpdaterSyncEncryptDataWithIterations(
-        plaintext, kPassword, @"iPhone", date,
+        plaintext, kSyncTestPassword, @"iPhone", date,
         LCUpdaterSyncMinPBKDF2Iterations, &error);
     CHECK(envelope != nil, "encrypt succeeds");
     CHECK(error == nil, "encrypt no error");
@@ -141,7 +141,7 @@ static void TestCrypto(void) {
     CHECK([envelope[@"iter"] unsignedIntegerValue] ==
               LCUpdaterSyncMinPBKDF2Iterations,
           "envelope iter");
-    CHECK([envelope[@"updatedAt"] longLongValue] == kNow, "envelope updatedAt");
+    CHECK([envelope[@"updatedAt"] longLongValue] == kSyncTestNow, "envelope updatedAt");
     CHECK([envelope[@"device"] isEqualToString:@"iPhone"], "envelope device");
     NSData *salt = [[NSData alloc] initWithBase64EncodedString:envelope[@"salt"]
                                                         options:0];
@@ -157,18 +157,18 @@ static void TestCrypto(void) {
     CHECK(data.length > 0 && data.length % 16 == 0, "ciphertext block aligned");
     CHECK(LCUpdaterSyncValidateEnvelope(envelope, NULL), "envelope validates");
 
-    NSData *decrypted = LCUpdaterSyncDecryptEnvelope(envelope, kPassword, &error);
+    NSData *decrypted = LCUpdaterSyncDecryptEnvelope(envelope, kSyncTestPassword, &error);
     CHECK([decrypted isEqualToData:plaintext], "crypto roundtrip");
 
     NSDictionary *emptyEnvelope = LCUpdaterSyncEncryptDataWithIterations(
-        [NSData data], kPassword, @"iPhone", date,
+        [NSData data], kSyncTestPassword, @"iPhone", date,
         LCUpdaterSyncMinPBKDF2Iterations, NULL);
-    CHECK([LCUpdaterSyncDecryptEnvelope(emptyEnvelope, kPassword, NULL)
+    CHECK([LCUpdaterSyncDecryptEnvelope(emptyEnvelope, kSyncTestPassword, NULL)
               isEqualToData:[NSData data]],
           "empty plaintext roundtrip");
 
     NSDictionary *second = LCUpdaterSyncEncryptDataWithIterations(
-        plaintext, kPassword, @"iPhone", date,
+        plaintext, kSyncTestPassword, @"iPhone", date,
         LCUpdaterSyncMinPBKDF2Iterations, NULL);
     CHECK(![second[@"salt"] isEqualToString:envelope[@"salt"]],
           "fresh salt per envelope");
@@ -182,7 +182,7 @@ static void TestCrypto(void) {
     for (NSString *field in tamperedFields) {
         error = nil;
         NSData *result = LCUpdaterSyncDecryptEnvelope(
-            FlippedField(envelope, field), kPassword, &error);
+            FlippedField(envelope, field), kSyncTestPassword, &error);
         CHECK(result == nil &&
                   error.code == LCUpdaterSyncCryptoErrorAuthenticationFailed,
               ([[NSString stringWithFormat:@"tampered %@ rejected", field]
@@ -191,16 +191,16 @@ static void TestCrypto(void) {
     NSMutableDictionary *headerTamper = [envelope mutableCopy];
     headerTamper[@"device"] = @"iPad";
     error = nil;
-    CHECK(LCUpdaterSyncDecryptEnvelope(headerTamper, kPassword, &error) == nil &&
+    CHECK(LCUpdaterSyncDecryptEnvelope(headerTamper, kSyncTestPassword, &error) == nil &&
               error.code == LCUpdaterSyncCryptoErrorAuthenticationFailed,
           "tampered device rejected by MAC");
     headerTamper = [envelope mutableCopy];
-    headerTamper[@"updatedAt"] = @(kNow + 1);
-    CHECK(LCUpdaterSyncDecryptEnvelope(headerTamper, kPassword, NULL) == nil,
+    headerTamper[@"updatedAt"] = @(kSyncTestNow + 1);
+    CHECK(LCUpdaterSyncDecryptEnvelope(headerTamper, kSyncTestPassword, NULL) == nil,
           "tampered updatedAt rejected by MAC");
     headerTamper = [envelope mutableCopy];
     headerTamper[@"iter"] = @(LCUpdaterSyncMinPBKDF2Iterations + 1);
-    CHECK(LCUpdaterSyncDecryptEnvelope(headerTamper, kPassword, NULL) == nil,
+    CHECK(LCUpdaterSyncDecryptEnvelope(headerTamper, kSyncTestPassword, NULL) == nil,
           "tampered iter rejected by MAC");
 
     error = nil;
@@ -211,25 +211,25 @@ static void TestCrypto(void) {
     // Iteration bounds are enforced before derivation, both ways.
     error = nil;
     CHECK(LCUpdaterSyncEncryptDataWithIterations(
-              plaintext, kPassword, @"iPhone", date,
+              plaintext, kSyncTestPassword, @"iPhone", date,
               LCUpdaterSyncMinPBKDF2Iterations - 1, &error) == nil &&
               error.code == LCUpdaterSyncCryptoErrorInvalidIterations,
           "encrypt iter below min rejected");
     error = nil;
     CHECK(LCUpdaterSyncEncryptDataWithIterations(
-              plaintext, kPassword, @"iPhone", date,
+              plaintext, kSyncTestPassword, @"iPhone", date,
               LCUpdaterSyncMaxPBKDF2Iterations + 1, &error) == nil &&
               error.code == LCUpdaterSyncCryptoErrorInvalidIterations,
           "encrypt iter above max rejected");
     NSMutableDictionary *iterTamper = [envelope mutableCopy];
     iterTamper[@"iter"] = @(LCUpdaterSyncMinPBKDF2Iterations - 1);
     error = nil;
-    CHECK(LCUpdaterSyncDecryptEnvelope(iterTamper, kPassword, &error) == nil &&
+    CHECK(LCUpdaterSyncDecryptEnvelope(iterTamper, kSyncTestPassword, &error) == nil &&
               error.code == LCUpdaterSyncCryptoErrorInvalidIterations,
           "decrypt iter below min rejected");
     iterTamper[@"iter"] = @(LCUpdaterSyncMaxPBKDF2Iterations + 1);
     error = nil;
-    CHECK(LCUpdaterSyncDecryptEnvelope(iterTamper, kPassword, &error) == nil &&
+    CHECK(LCUpdaterSyncDecryptEnvelope(iterTamper, kSyncTestPassword, &error) == nil &&
               error.code == LCUpdaterSyncCryptoErrorInvalidIterations,
           "decrypt iter above max rejected");
 
@@ -266,24 +266,24 @@ static void TestCrypto(void) {
         [NSMutableData dataWithLength:LCUpdaterSyncMaxPlaintextLength + 1];
     error = nil;
     CHECK(LCUpdaterSyncEncryptDataWithIterations(
-              oversized, kPassword, @"iPhone", date,
+              oversized, kSyncTestPassword, @"iPhone", date,
               LCUpdaterSyncMinPBKDF2Iterations, &error) == nil &&
               error.code == LCUpdaterSyncCryptoErrorPayloadTooLarge,
           "oversized plaintext rejected");
 
     // Default iteration count (one full-strength derivation).
     NSDictionary *defaultEnvelope =
-        LCUpdaterSyncEncryptData(plaintext, kPassword, @"iPhone", date, NULL);
+        LCUpdaterSyncEncryptData(plaintext, kSyncTestPassword, @"iPhone", date, NULL);
     CHECK([defaultEnvelope[@"iter"] unsignedIntegerValue] == 600000,
           "default iter is 600k");
     CHECK(LCUpdaterSyncDefaultPBKDF2Iterations == 600000, "default iter constant");
 }
 
 static void TestMerge(void) {
-    NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kNow];
-    NSDictionary *localOld = Entry(@"source", @"s1", kNow - 200, @"device-a",
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kSyncTestNow];
+    NSDictionary *localOld = Entry(@"source", @"s1", kSyncTestNow - 200, @"device-a",
                                    @{@"url" : @"https://old.example"});
-    NSDictionary *remoteNew = Entry(@"source", @"s1", kNow - 100, @"device-b",
+    NSDictionary *remoteNew = Entry(@"source", @"s1", kSyncTestNow - 100, @"device-b",
                                     @{@"url" : @"https://new.example"});
     LCUpdaterSyncMergeResult *result =
         LCUpdaterSyncMergeEntries(@[ localOld ], @[ remoteNew ], now);
@@ -299,8 +299,8 @@ static void TestMerge(void) {
           "older remote loses LWW");
 
     // Same timestamp: greater deviceId wins from either side.
-    NSDictionary *tieA = Entry(@"follow", @"f1", kNow - 100, @"device-a", @YES);
-    NSDictionary *tieB = Entry(@"follow", @"f1", kNow - 100, @"device-b", @NO);
+    NSDictionary *tieA = Entry(@"follow", @"f1", kSyncTestNow - 100, @"device-a", @YES);
+    NSDictionary *tieB = Entry(@"follow", @"f1", kSyncTestNow - 100, @"device-b", @NO);
     result = LCUpdaterSyncMergeEntries(@[ tieA ], @[ tieB ], now);
     CHECK([FindEntry(result.entries, @"follow", @"f1")[@"deviceId"]
               isEqualToString:@"device-b"],
@@ -311,9 +311,9 @@ static void TestMerge(void) {
           "tie break converges from either side");
 
     // Same device, same second, different value: order-independent.
-    NSDictionary *sameA = Entry(@"uiPrefs", @"p1", kNow - 100, @"device-a",
+    NSDictionary *sameA = Entry(@"uiPrefs", @"p1", kSyncTestNow - 100, @"device-a",
                                 @{@"theme" : @"dark"});
-    NSDictionary *sameB = Entry(@"uiPrefs", @"p1", kNow - 100, @"device-a",
+    NSDictionary *sameB = Entry(@"uiPrefs", @"p1", kSyncTestNow - 100, @"device-a",
                                 @{@"theme" : @"light"});
     NSArray *forward =
         LCUpdaterSyncMergeEntries(@[ sameA ], @[ sameB ], now).entries;
@@ -323,17 +323,17 @@ static void TestMerge(void) {
           "same-device tie converges regardless of order");
 
     // Tombstones.
-    NSDictionary *live = Entry(@"source", @"s2", kNow - 200, @"device-a",
+    NSDictionary *live = Entry(@"source", @"s2", kSyncTestNow - 200, @"device-a",
                                @{@"url" : @"https://x.example"});
     NSDictionary *deletedNewer =
-        Tombstone(@"source", @"s2", kNow - 100, @"device-b");
+        Tombstone(@"source", @"s2", kSyncTestNow - 100, @"device-b");
     result = LCUpdaterSyncMergeEntries(@[ live ], @[ deletedNewer ], now);
     winner = FindEntry(result.entries, @"source", @"s2");
     CHECK([winner[@"deleted"] boolValue] && winner[@"value"] == nil,
           "newer tombstone wins and carries no value");
 
     NSDictionary *deletedOlder =
-        Tombstone(@"source", @"s2", kNow - 300, @"device-b");
+        Tombstone(@"source", @"s2", kSyncTestNow - 300, @"device-b");
     result = LCUpdaterSyncMergeEntries(@[ live ], @[ deletedOlder ], now);
     winner = FindEntry(result.entries, @"source", @"s2");
     CHECK(winner[@"deleted"] == nil && winner[@"value"] != nil,
@@ -341,30 +341,30 @@ static void TestMerge(void) {
 
     long long day = 24 * 60 * 60;
     NSDictionary *expiredTombstone =
-        Tombstone(@"source", @"s3", kNow - 91 * day, @"device-b");
-    NSDictionary *ancientLive = Entry(@"source", @"s3", kNow - 100 * day,
+        Tombstone(@"source", @"s3", kSyncTestNow - 91 * day, @"device-b");
+    NSDictionary *ancientLive = Entry(@"source", @"s3", kSyncTestNow - 100 * day,
                                       @"device-a", @{@"url" : @"https://y.example"});
     result = LCUpdaterSyncMergeEntries(@[ ancientLive ], @[ expiredTombstone ], now);
     CHECK(result.entries.count == 0 && result.prunedTombstoneCount == 1,
           "expired tombstone pruned without resurrecting older live entry");
 
     NSDictionary *recentTombstone =
-        Tombstone(@"source", @"s4", kNow - 89 * day, @"device-b");
+        Tombstone(@"source", @"s4", kSyncTestNow - 89 * day, @"device-b");
     result = LCUpdaterSyncMergeEntries(nil, @[ recentTombstone ], now);
     CHECK(result.entries.count == 1 && result.prunedTombstoneCount == 0,
           "tombstone inside 90 days kept");
 
     // Clock clamp: remote only.
-    NSDictionary *futureRemote = Entry(@"repo", @"r1", kNow + 48 * 60 * 60,
+    NSDictionary *futureRemote = Entry(@"repo", @"r1", kSyncTestNow + 48 * 60 * 60,
                                        @"device-b", @{@"url" : @"https://z.example"});
     result = LCUpdaterSyncMergeEntries(nil, @[ futureRemote ], now);
     winner = FindEntry(result.entries, @"repo", @"r1");
     CHECK(result.clockClamped && result.clampedEntryCount == 1,
           "remote clock clamp flagged");
-    CHECK([winner[@"updatedAt"] longLongValue] == kNow + 24 * 60 * 60,
+    CHECK([winner[@"updatedAt"] longLongValue] == kSyncTestNow + 24 * 60 * 60,
           "remote timestamp clamped to now+24h");
 
-    NSDictionary *nearFuture = Entry(@"repo", @"r2", kNow + 12 * 60 * 60,
+    NSDictionary *nearFuture = Entry(@"repo", @"r2", kSyncTestNow + 12 * 60 * 60,
                                      @"device-b", @{@"url" : @"https://z.example"});
     result = LCUpdaterSyncMergeEntries(nil, @[ nearFuture ], now);
     CHECK(!result.clockClamped, "remote inside skew bound not clamped");
@@ -372,12 +372,12 @@ static void TestMerge(void) {
     result = LCUpdaterSyncMergeEntries(@[ futureRemote ], nil, now);
     winner = FindEntry(result.entries, @"repo", @"r1");
     CHECK(!result.clockClamped &&
-              [winner[@"updatedAt"] longLongValue] == kNow + 48 * 60 * 60,
+              [winner[@"updatedAt"] longLongValue] == kSyncTestNow + 48 * 60 * 60,
           "local timestamp not clamped");
 
     // Invalid entries dropped and counted; output sorted by kind/id.
-    NSDictionary *invalid = Entry(@"unknownKind", @"x", kNow, @"device-a", @1);
-    NSDictionary *orderEntry = Entry(@"order", @"o1", kNow - 10, @"device-a",
+    NSDictionary *invalid = Entry(@"unknownKind", @"x", kSyncTestNow, @"device-a", @1);
+    NSDictionary *orderEntry = Entry(@"order", @"o1", kSyncTestNow - 10, @"device-a",
                                      @[ @"s1", @"s2" ]);
     result = LCUpdaterSyncMergeEntries(@[ invalid, orderEntry, localOld ], nil, now);
     CHECK(result.droppedEntryCount == 1 && result.entries.count == 2,
@@ -391,7 +391,7 @@ static void TestSanitize(void) {
     NSDictionary *dirty = @{
         @"kind" : @"source",
         @"id" : @"s1",
-        @"updatedAt" : @(kNow - 100),
+        @"updatedAt" : @(kSyncTestNow - 100),
         @"deviceId" : @"device-a",
         @"token" : @"top-level-secret",
         @"value" : @{
@@ -423,7 +423,7 @@ static void TestSanitize(void) {
           "innocent value kept");
 
     NSDictionary *translation = Entry(
-        @"translation", @"t1", kNow - 100, @"device-a",
+        @"translation", @"t1", kSyncTestNow - 100, @"device-a",
         @{@"apiKey" : @"sk-live", @"api_key" : @"sk-live-2",
           @"accessToken" : @"secret", @"provider" : @"example"});
     clean = LCUpdaterSyncSanitizedEntry(translation);
@@ -440,21 +440,21 @@ static void TestSanitize(void) {
              @"disabledSources",
          ]) {
         CHECK(LCUpdaterSyncSanitizedEntry(
-                  Entry(kind, @"i1", kNow, @"device-a", @1)) != nil,
+                  Entry(kind, @"i1", kSyncTestNow, @"device-a", @1)) != nil,
               ([[NSString stringWithFormat:@"kind %@ allowed", kind] UTF8String]));
     }
     CHECK(LCUpdaterSyncSanitizedEntry(
-              Entry(@"keychain", @"i1", kNow, @"device-a", @1)) == nil,
+              Entry(@"keychain", @"i1", kSyncTestNow, @"device-a", @1)) == nil,
           "unknown kind rejected");
     CHECK(LCUpdaterSyncSanitizedEntry(nil) == nil, "nil entry rejected");
-    CHECK(LCUpdaterSyncSanitizedEntry(Entry(@"source", @"", kNow, @"device-a",
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(@"source", @"", kSyncTestNow, @"device-a",
                                             @1)) == nil,
           "empty id rejected");
     NSString *longID = [@"" stringByPaddingToLength:LCUpdaterSyncMaxEntryIDLength + 1
                                          withString:@"x"
                                     startingAtIndex:0];
     CHECK(LCUpdaterSyncSanitizedEntry(
-              Entry(@"source", longID, kNow, @"device-a", @1)) == nil,
+              Entry(@"source", longID, kSyncTestNow, @"device-a", @1)) == nil,
           "oversized id rejected");
 
     NSString *longString =
@@ -462,7 +462,7 @@ static void TestSanitize(void) {
                           withString:@"x"
                      startingAtIndex:0];
     CHECK(LCUpdaterSyncSanitizedEntry(
-              Entry(@"source", @"s1", kNow, @"device-a", longString)) == nil,
+              Entry(@"source", @"s1", kSyncTestNow, @"device-a", longString)) == nil,
           "oversized string value rejected");
 
     NSMutableDictionary *deep = [NSMutableDictionary dictionary];
@@ -473,25 +473,25 @@ static void TestSanitize(void) {
         cursor = next;
     }
     CHECK(LCUpdaterSyncSanitizedEntry(
-              Entry(@"source", @"s1", kNow, @"device-a", deep)) == nil,
+              Entry(@"source", @"s1", kSyncTestNow, @"device-a", deep)) == nil,
           "over-deep value rejected");
 
     CHECK(LCUpdaterSyncSanitizedEntry(
-              Entry(@"source", @"s1", kNow, @"device-a", [NSDate date])) == nil,
+              Entry(@"source", @"s1", kSyncTestNow, @"device-a", [NSDate date])) == nil,
           "non-JSON value rejected");
     NSDictionary *nullValue = LCUpdaterSyncSanitizedEntry(
-        Entry(@"uiPrefs", @"p1", kNow, @"device-a", [NSNull null]));
+        Entry(@"uiPrefs", @"p1", kSyncTestNow, @"device-a", [NSNull null]));
     CHECK(nullValue != nil && nullValue[@"value"] == [NSNull null],
           "null value kept");
 
     NSMutableDictionary *noValue =
-        [Entry(@"source", @"s1", kNow, @"device-a", @1) mutableCopy];
+        [Entry(@"source", @"s1", kSyncTestNow, @"device-a", @1) mutableCopy];
     [noValue removeObjectForKey:@"value"];
     CHECK(LCUpdaterSyncSanitizedEntry(noValue) == nil,
           "live entry without value rejected");
 
     NSMutableDictionary *tombstoneWithValue =
-        [Tombstone(@"source", @"s1", kNow, @"device-a") mutableCopy];
+        [Tombstone(@"source", @"s1", kSyncTestNow, @"device-a") mutableCopy];
     tombstoneWithValue[@"value"] = @{@"accessToken" : @"secret"};
     clean = LCUpdaterSyncSanitizedEntry(tombstoneWithValue);
     CHECK(clean != nil && clean[@"value"] == nil &&
@@ -499,7 +499,7 @@ static void TestSanitize(void) {
           "tombstone value dropped");
 
     NSMutableDictionary *notDeleted =
-        [Entry(@"source", @"s1", kNow, @"device-a", @1) mutableCopy];
+        [Entry(@"source", @"s1", kSyncTestNow, @"device-a", @1) mutableCopy];
     notDeleted[@"deleted"] = @NO;
     clean = LCUpdaterSyncSanitizedEntry(notDeleted);
     CHECK(clean != nil && clean[@"deleted"] == nil,
@@ -507,18 +507,18 @@ static void TestSanitize(void) {
 }
 
 static void TestPayloadDictionary(void) {
-    NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kNow];
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kSyncTestNow];
     NSArray *entries = @[
-        Entry(@"source", @"s1", kNow - 100, @"device-a",
+        Entry(@"source", @"s1", kSyncTestNow - 100, @"device-a",
               @{@"url" : @"https://example.com"}),
-        Tombstone(@"source", @"s2", kNow - 50, @"device-a"),
+        Tombstone(@"source", @"s2", kSyncTestNow - 50, @"device-a"),
     ];
     NSDictionary *payload =
         LCUpdaterSyncPayloadDictionary(entries, @"device-a", now);
     CHECK(payload != nil, "payload dictionary built");
     CHECK([payload[@"v"] integerValue] == 1 &&
               [payload[@"deviceId"] isEqualToString:@"device-a"] &&
-              [payload[@"updatedAt"] longLongValue] == kNow &&
+              [payload[@"updatedAt"] longLongValue] == kSyncTestNow &&
               [payload[@"entries"] count] == 2,
           "payload dictionary fields");
     CHECK([NSJSONSerialization isValidJSONObject:payload],

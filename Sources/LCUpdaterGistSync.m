@@ -51,78 +51,78 @@
 
 #pragma mark - Constants
 
-static NSString *const kGistFileName = @"lcappupdater-sync.json";
-static NSString *const kGistDescription = @"LCAppUpdater cloud sync (encrypted)";
-static NSString *const kGistDescriptionMarker = @"LCAppUpdater cloud sync";
-static const NSTimeInterval kRequestTimeout = 25;
-static const NSUInteger kMaxResponseLength = 4 * 1024 * 1024;
+static NSString *const kSyncGistGistFileName = @"lcappupdater-sync.json";
+static NSString *const kSyncGistGistDescription = @"LCAppUpdater cloud sync (encrypted)";
+static NSString *const kSyncGistGistDescriptionMarker = @"LCAppUpdater cloud sync";
+static const NSTimeInterval kSyncGistRequestTimeout = 25;
+static const NSUInteger kSyncGistMaxResponseLength = 4 * 1024 * 1024;
 /// The Gist API truncates file content above 1 MB on read and
 /// offers only a raw_url outside api.github.com, which this
 /// engine never calls. Refuse to write an envelope it could not
 /// read back.
-static const NSUInteger kMaxEnvelopeLength = 1000000;
-static const NSTimeInterval kForegroundPullInterval = 5 * 60;
-static const NSTimeInterval kDefaultsDebounceInterval = 5;
-static const NSUInteger kMaxGistListPages = 20;
+static const NSUInteger kSyncGistMaxEnvelopeLength = 1000000;
+static const NSTimeInterval kSyncGistForegroundPullInterval = 5 * 60;
+static const NSTimeInterval kSyncGistDefaultsDebounceInterval = 5;
+static const NSUInteger kSyncGistMaxGistListPages = 20;
 
-static NSString *const kEnabledKey = @"LCAppUpdaterSyncEnabled";
-static NSString *const kGistIdKey = @"LCAppUpdaterSyncGistId";
-static NSString *const kETagKey = @"LCAppUpdaterSyncETag";
-static NSString *const kLastSyncKey = @"LCAppUpdaterSyncLastSyncAt";
-static NSString *const kLastErrorKey = @"LCAppUpdaterSyncLastError";
-static NSString *const kIncludeTranslationKey =
+static NSString *const kSyncGistEnabledKey = @"LCAppUpdaterSyncEnabled";
+static NSString *const kSyncGistGistIdKey = @"LCAppUpdaterSyncGistId";
+static NSString *const kSyncGistETagKey = @"LCAppUpdaterSyncETag";
+static NSString *const kSyncGistLastSyncKey = @"LCAppUpdaterSyncLastSyncAt";
+static NSString *const kSyncGistLastErrorKey = @"LCAppUpdaterSyncLastError";
+static NSString *const kSyncGistIncludeTranslationKey =
     @"LCAppUpdaterSyncIncludeTranslation";
-static NSString *const kIncludeUIPrefsKey = @"LCAppUpdaterSyncIncludeUIPrefs";
-static NSString *const kDeviceIdKey = @"LCAppUpdaterSyncDeviceId";
-static NSString *const kMetaKey = @"LCAppUpdaterSyncMeta";
-static NSString *const kDisabledSourcesKey = @"LCAppUpdaterDisabledSources";
-static NSString *const kSourceDetailSortKey = @"LCAppUpdaterSourceDetailSort";
-static NSString *const kTranslationBaseURLKey =
+static NSString *const kSyncGistIncludeUIPrefsKey = @"LCAppUpdaterSyncIncludeUIPrefs";
+static NSString *const kSyncGistDeviceIdKey = @"LCAppUpdaterSyncDeviceId";
+static NSString *const kSyncGistMetaKey = @"LCAppUpdaterSyncMeta";
+static NSString *const kSyncGistDisabledSourcesKey = @"LCAppUpdaterDisabledSources";
+static NSString *const kSyncGistSourceDetailSortKey = @"LCAppUpdaterSourceDetailSort";
+static NSString *const kSyncGistTranslationBaseURLKey =
     @"LCAppUpdaterTranslationBaseURL";
-static NSString *const kTranslationModelKeyPrefix =
+static NSString *const kSyncGistTranslationModelKeyPrefix =
     @"LCAppUpdaterTranslationModel.";
-static NSString *const kTranslationKeyHostKeyPrefix =
+static NSString *const kSyncGistTranslationKeyHostKeyPrefix =
     @"LCAppUpdaterTranslationKeyHost.";
-static NSString *const kTranslationKeyStoreKeyPrefix =
+static NSString *const kSyncGistTranslationKeyStoreKeyPrefix =
     @"LCAppUpdaterTranslationKeyStore.";
 /// Must match LCUpdaterSourcesDidChangeNotification in
 /// LCUpdaterUI.m; the constant is declared in the UI-internal
 /// header, which this engine deliberately does not import.
-static NSString *const kSourcesDidChangeNotification =
+static NSString *const kSyncGistSourcesDidChangeNotification =
     @"LCUpdaterSourcesDidChange";
 
-static NSString *const kKeychainService = @"LCAppUpdater";
-static NSString *const kKeychainAccount = @"SyncKey";
+static NSString *const kSyncGistKeychainService = @"LCAppUpdater";
+static NSString *const kSyncGistKeychainAccount = @"SyncKey";
 
 // English localization keys (see the header's message contract).
-static NSString *const kMsgNoToken =
+static NSString *const kSyncGistMsgNoToken =
     @"A GitHub token is required for Cloud Sync.";
-static NSString *const kMsgTokenInvalid =
+static NSString *const kSyncGistMsgTokenInvalid =
     @"The GitHub token was rejected. Check the token in Settings.";
-static NSString *const kMsgGistPermission =
+static NSString *const kSyncGistMsgGistPermission =
     @"The GitHub token cannot access Gists. Give the token the Gist permission and try again.";
-static NSString *const kMsgRateLimited =
+static NSString *const kSyncGistMsgRateLimited =
     @"GitHub rate limit reached. Cloud Sync will retry later.";
-static NSString *const kMsgNetwork =
+static NSString *const kSyncGistMsgNetwork =
     @"Cloud Sync could not reach GitHub. Check the connection and try again.";
-static NSString *const kMsgWrongPassword =
+static NSString *const kSyncGistMsgWrongPassword =
     @"The sync password is wrong, or the cloud copy was changed on another device.";
-static NSString *const kMsgWeakPassword = @"The sync password is too weak.";
-static NSString *const kMsgNotEnabled = @"Cloud Sync is off.";
-static NSString *const kMsgNoPending =
+static NSString *const kSyncGistMsgWeakPassword = @"The sync password is too weak.";
+static NSString *const kSyncGistMsgNotEnabled = @"Cloud Sync is off.";
+static NSString *const kSyncGistMsgNoPending =
     @"There is no cloud merge waiting for confirmation. Enable Cloud Sync again.";
-static NSString *const kMsgRemoteInvalid =
+static NSString *const kSyncGistMsgRemoteInvalid =
     @"The cloud copy is not valid sync data.";
-static NSString *const kMsgTooLarge = @"The sync data is too large.";
-static NSString *const kMsgClockClamp =
+static NSString *const kSyncGistMsgTooLarge = @"The sync data is too large.";
+static NSString *const kSyncGistMsgClockClamp =
     @"Another device's clock is far ahead. Its timestamps were limited during sync.";
-static NSString *const kMsgKeyUnavailable =
+static NSString *const kSyncGistMsgKeyUnavailable =
     @"The sync key is unavailable on this device. Enable Cloud Sync again with your password.";
-static NSString *const kMsgApplyWarning =
+static NSString *const kSyncGistMsgApplyWarning =
     @"Some synced settings could not be applied on this device.";
-static NSString *const kMsgDeleteFailed =
+static NSString *const kSyncGistMsgDeleteFailed =
     @"Cloud Sync is off, but the cloud copy could not be deleted.";
-static NSString *const kMsgGeneric =
+static NSString *const kSyncGistMsgGeneric =
     @"Cloud Sync failed. Please try again.";
 
 typedef void (^LCSyncCompletion)(BOOL success, NSString *_Nullable message);
@@ -236,7 +236,7 @@ didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         self.response = (NSHTTPURLResponse *)response;
-        if (response.expectedContentLength > (long long)kMaxResponseLength) {
+        if (response.expectedContentLength > (long long)kSyncGistMaxResponseLength) {
             self.tooLarge = YES;
             completionHandler(NSURLSessionResponseCancel);
             return;
@@ -248,7 +248,7 @@ didReceiveResponse:(NSURLResponse *)response
 - (void)URLSession:(__unused NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
-    if (self.body.length + data.length > kMaxResponseLength) {
+    if (self.body.length + data.length > kSyncGistMaxResponseLength) {
         self.tooLarge = YES;
         [dataTask cancel];
         return;
@@ -352,39 +352,39 @@ didCompleteWithError:(NSError *_Nullable)error {
 #pragma mark Properties
 
 - (BOOL)enabled {
-    return [[self defaults] boolForKey:kEnabledKey];
+    return [[self defaults] boolForKey:kSyncGistEnabledKey];
 }
 
 - (BOOL)includeTranslation {
-    id stored = [[self defaults] objectForKey:kIncludeTranslationKey];
+    id stored = [[self defaults] objectForKey:kSyncGistIncludeTranslationKey];
     return stored ? [stored boolValue] : YES;
 }
 
 - (void)setIncludeTranslation:(BOOL)includeTranslation {
     [[self defaults] setBool:includeTranslation
-                      forKey:kIncludeTranslationKey];
+                      forKey:kSyncGistIncludeTranslationKey];
 }
 
 - (BOOL)includeUIPrefs {
-    return [[self defaults] boolForKey:kIncludeUIPrefsKey];
+    return [[self defaults] boolForKey:kSyncGistIncludeUIPrefsKey];
 }
 
 - (void)setIncludeUIPrefs:(BOOL)includeUIPrefs {
-    [[self defaults] setBool:includeUIPrefs forKey:kIncludeUIPrefsKey];
+    [[self defaults] setBool:includeUIPrefs forKey:kSyncGistIncludeUIPrefsKey];
 }
 
 - (NSDate *_Nullable)lastSyncDate {
-    double stored = [[self defaults] doubleForKey:kLastSyncKey];
+    double stored = [[self defaults] doubleForKey:kSyncGistLastSyncKey];
     return stored > 0 ? [NSDate dateWithTimeIntervalSince1970:stored] : nil;
 }
 
 - (NSString *_Nullable)lastErrorText {
-    NSString *stored = [[self defaults] stringForKey:kLastErrorKey];
+    NSString *stored = [[self defaults] stringForKey:kSyncGistLastErrorKey];
     return stored.length ? stored : nil;
 }
 
 - (NSString *_Nullable)gistId {
-    NSString *stored = [[self defaults] stringForKey:kGistIdKey];
+    NSString *stored = [[self defaults] stringForKey:kSyncGistGistIdKey];
     return LCIsValidGistId(stored) ? stored : nil;
 }
 
@@ -462,7 +462,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     NSDate *last = self.lastSyncDate;
     if (last && [[NSDate date] timeIntervalSinceDate:last] <
-                    kForegroundPullInterval) {
+                    kSyncGistForegroundPullInterval) {
         return;
     }
     [self scheduleAutoSync];
@@ -499,7 +499,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         _debounceBlock = block;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(kDefaultsDebounceInterval *
+                                 (int64_t)(kSyncGistDefaultsDebounceInterval *
                                            NSEC_PER_SEC)),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), block);
 }
@@ -532,7 +532,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                 [strongSelf configurationFingerprint];
         } else {
             LCUpdaterLog(@"Cloud Sync auto-sync failed: %@",
-                         message ?: kMsgGeneric);
+                         message ?: kSyncGistMsgGeneric);
         }
     });
 }
@@ -569,7 +569,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// Random per-install UUID, stored in defaults. It is a merge
 /// tie-breaker only — never a hardware identifier.
 - (NSString *)deviceId {
-    NSString *stored = [[self defaults] stringForKey:kDeviceIdKey];
+    NSString *stored = [[self defaults] stringForKey:kSyncGistDeviceIdKey];
     if (stored.length && stored.length <= LCUpdaterSyncMaxDeviceIDLength &&
         [stored rangeOfCharacterFromSet:
                     [NSCharacterSet controlCharacterSet]].location ==
@@ -577,7 +577,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         return stored;
     }
     NSString *generated = [NSUUID UUID].UUIDString.lowercaseString;
-    [self setDefaultsObject:generated forKey:kDeviceIdKey];
+    [self setDefaultsObject:generated forKey:kSyncGistDeviceIdKey];
     return generated;
 }
 
@@ -586,8 +586,8 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (NSMutableDictionary *)keychainQuery {
     return [@{
         (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService : kKeychainService,
-        (__bridge id)kSecAttrAccount : kKeychainAccount,
+        (__bridge id)kSecAttrService : kSyncGistKeychainService,
+        (__bridge id)kSecAttrAccount : kSyncGistKeychainAccount,
     } mutableCopy];
 }
 
@@ -715,7 +715,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (NSMutableDictionary<NSString *, NSDictionary *> *)loadMeta {
     NSMutableDictionary *meta = [NSMutableDictionary dictionary];
     NSDictionary *stored =
-        LCSyncSafeDictionary([[self defaults] dictionaryForKey:kMetaKey]);
+        LCSyncSafeDictionary([[self defaults] dictionaryForKey:kSyncGistMetaKey]);
     NSSet *kinds = LCUpdaterSyncAllowedKinds();
     for (NSString *key in stored) {
         NSDictionary *record = LCSyncSafeDictionary(stored[key]);
@@ -760,7 +760,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 }
 
 - (void)saveMeta:(NSDictionary *)meta {
-    [self setDefaultsObject:meta.count ? meta : nil forKey:kMetaKey];
+    [self setDefaultsObject:meta.count ? meta : nil forKey:kSyncGistMetaKey];
 }
 
 #pragma mark Collect
@@ -881,7 +881,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
 
     // Disabled sources: one entry per disabled key.
-    for (id item in LCSyncSafeArray([defaults arrayForKey:kDisabledSourcesKey])
+    for (id item in LCSyncSafeArray([defaults arrayForKey:kSyncGistDisabledSourcesKey])
              ?: @[]) {
         NSString *disabledKey = LCSyncSafeString(item);
         if (disabledKey.length) {
@@ -928,7 +928,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             prefs[@"browseSort"] = LCUpdaterBrowseSortStoredValue(
                 LCUpdaterBrowseSortFromStoredValue(sort));
         }
-        NSString *detailSort = [defaults stringForKey:kSourceDetailSortKey];
+        NSString *detailSort = [defaults stringForKey:kSyncGistSourceDetailSortKey];
         if (detailSort.length && detailSort.length <= 64) {
             prefs[@"sourceDetailSort"] = detailSort;
         }
@@ -980,7 +980,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         NSString *apiKey = LCUpdaterTranslationAPIKeyRead();
         NSString *keyHost = [defaults
-            stringForKey:[kTranslationKeyHostKeyPrefix
+            stringForKey:[kSyncGistTranslationKeyHostKeyPrefix
                              stringByAppendingString:provider]];
         if (!apiKey.length && keyHost.length) {
             // A key exists but is bound to a previous origin and
@@ -993,7 +993,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             entry[@"apiKey"] = apiKey;
         }
         NSString *model = [defaults
-            stringForKey:[kTranslationModelKeyPrefix
+            stringForKey:[kSyncGistTranslationModelKeyPrefix
                              stringByAppendingString:provider]];
         if (model.length) {
             entry[@"model"] = model;
@@ -1013,7 +1013,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         return nil;
     }
     BOOL enabled = LCUpdaterTranslationEnabled();
-    NSString *baseURL = [defaults stringForKey:kTranslationBaseURLKey];
+    NSString *baseURL = [defaults stringForKey:kSyncGistTranslationBaseURLKey];
     BOOL configured = enabled || providers.count || baseURL.length ||
                       ![originalProvider isEqualToString:@"openai"];
     if (!configured) {
@@ -1166,12 +1166,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         LCUpdaterJSONSourceDefaultsKey, LCUpdaterGitHubReposDefaultsKey,
         LCUpdaterTweakSourcesDefaultsKey, LCUpdaterAppBindingsDefaultsKey,
         LCUpdaterFollowedAppsDefaultsKey, LCUpdaterIgnoredAppsDefaultsKey,
-        kDisabledSourcesKey, kIncludeTranslationKey, kIncludeUIPrefsKey,
+        kSyncGistDisabledSourcesKey, kSyncGistIncludeTranslationKey, kSyncGistIncludeUIPrefsKey,
         LCUpdaterLanguageDefaultsKey, LCUpdaterEntryModeDefaultsKey,
         LCUpdaterBrowseLayoutDefaultsKey, LCUpdaterBrowseSortDefaultsKey,
-        kSourceDetailSortKey, LCUpdaterAppArchiveKeepCountDefaultsKey,
+        kSyncGistSourceDetailSortKey, LCUpdaterAppArchiveKeepCountDefaultsKey,
         @"LCAppUpdaterTranslationEnabled",
-        @"LCAppUpdaterTranslationProvider", kTranslationBaseURLKey,
+        @"LCAppUpdaterTranslationProvider", kSyncGistTranslationBaseURLKey,
     ];
     for (NSString *key in keys) {
         id value = [defaults objectForKey:key];
@@ -1181,8 +1181,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     for (NSString *provider in LCUpdaterTranslationProviders()) {
         for (NSString *prefix in @[
-                 kTranslationModelKeyPrefix, kTranslationKeyHostKeyPrefix,
-                 kTranslationKeyStoreKeyPrefix,
+                 kSyncGistTranslationModelKeyPrefix, kSyncGistTranslationKeyHostKeyPrefix,
+                 kSyncGistTranslationKeyStoreKeyPrefix,
              ]) {
             NSString *key = [prefix stringByAppendingString:provider];
             NSString *value = [defaults stringForKey:key];
@@ -1475,7 +1475,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         [keys sortUsingSelector:@selector(compare:)];
         NSMutableArray *result = [keys mutableCopy];
-        for (id item in LCSyncSafeArray([defaults arrayForKey:kDisabledSourcesKey])
+        for (id item in LCSyncSafeArray([defaults arrayForKey:kSyncGistDisabledSourcesKey])
                  ?: @[]) {
             NSString *disabledKey = LCSyncSafeString(item);
             if (!disabledKey.length) {
@@ -1491,7 +1491,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
         }
         [self setDefaultsObject:result.count ? result : nil
-                         forKey:kDisabledSourcesKey];
+                         forKey:kSyncGistDisabledSourcesKey];
     }
 
     if ([included containsObject:LCUpdaterSyncKindTranslation] &&
@@ -1517,7 +1517,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (changed) {
         [[LCUpdaterService sharedService] noteRestoredConfiguration];
         [[NSNotificationCenter defaultCenter]
-            postNotificationName:kSourcesDidChangeNotification
+            postNotificationName:kSyncGistSourcesDidChangeNotification
                           object:nil];
         [[LCUpdaterService sharedService]
             refreshAllWithCompletion:^(__unused LCUpdaterSnapshot *snapshot){
@@ -1557,7 +1557,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     NSString *baseURL = LCSyncSafeString(value[@"baseURL"]);
     [self setDefaultsObject:baseURL.length ? baseURL : nil
-                     forKey:kTranslationBaseURLKey];
+                     forKey:kSyncGistTranslationBaseURLKey];
     NSDictionary *providers = LCSyncSafeDictionary(value[@"providers"]);
     for (NSString *candidate in LCUpdaterTranslationProviders()) {
         if (![candidate isEqualToString:LCUpdaterTranslationProvider()]) {
@@ -1566,7 +1566,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSDictionary *entry = LCSyncSafeDictionary(providers[candidate]);
         NSString *model = LCSyncSafeString(entry[@"model"]);
         [self setDefaultsObject:model.length ? model : nil
-                         forKey:[kTranslationModelKeyPrefix
+                         forKey:[kSyncGistTranslationModelKeyPrefix
                                     stringByAppendingString:candidate]];
         NSString *apiKey = LCSyncSafeString(entry[@"apiKey"]);
         LCUpdaterTranslationKeyWriteResult result =
@@ -1625,7 +1625,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     [self setDefaultsObject:(detailSort.length && detailSort.length <= 64)
                                 ? detailSort
                                 : nil
-                     forKey:kSourceDetailSortKey];
+                     forKey:kSyncGistSourceDetailSortKey];
     id archiveKeep = value[@"archiveKeep"];
     if ([archiveKeep isKindOfClass:[NSNumber class]] &&
         !LCIsBoolNumber(archiveKeep)) {
@@ -1730,7 +1730,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     NSString *token = LCUpdaterGitHubTokenRead();
     if (!token.length) {
         if (message) {
-            *message = kMsgNoToken;
+            *message = kSyncGistMsgNoToken;
         }
         return nil;
     }
@@ -1742,13 +1742,13 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (LCSyncHTTPResult *)performRequest:(NSMutableURLRequest *)request {
     LCSyncHTTPResult *result = [[LCSyncHTTPResult alloc] init];
     if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
-        result.messageKey = kMsgRateLimited;
+        result.messageKey = kSyncGistMsgRateLimited;
         return result;
     }
     NSURLSessionConfiguration *config =
         [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = kRequestTimeout;
-    config.timeoutIntervalForResource = kRequestTimeout;
+    config.timeoutIntervalForRequest = kSyncGistRequestTimeout;
+    config.timeoutIntervalForResource = kSyncGistRequestTimeout;
     config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     LCSyncHTTPDelegate *delegate = [[LCSyncHTTPDelegate alloc] init];
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config
@@ -1759,11 +1759,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     long wait = dispatch_semaphore_wait(
         delegate.semaphore,
         dispatch_time(DISPATCH_TIME_NOW,
-                      (int64_t)((kRequestTimeout + 10) * NSEC_PER_SEC)));
+                      (int64_t)((kSyncGistRequestTimeout + 10) * NSEC_PER_SEC)));
     if (wait != 0) {
         [task cancel];
         [session invalidateAndCancel];
-        result.messageKey = kMsgNetwork;
+        result.messageKey = kSyncGistMsgNetwork;
         return result;
     }
     [session finishTasksAndInvalidate];
@@ -1772,7 +1772,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     result.etag = [delegate.response valueForHTTPHeaderField:@"ETag"];
     result.linkHeader = [delegate.response valueForHTTPHeaderField:@"Link"];
     if (delegate.tooLarge) {
-        result.messageKey = kMsgTooLarge;
+        result.messageKey = kSyncGistMsgTooLarge;
         return result;
     }
     if (delegate.response &&
@@ -1780,11 +1780,11 @@ didCompleteWithError:(NSError *_Nullable)error {
             responseIndicatesGitHubRateLimit:delegate.response
                                         data:delegate.body]) {
         [LCUpdaterSelfUpdate noteGitHubRateLimited];
-        result.messageKey = kMsgRateLimited;
+        result.messageKey = kSyncGistMsgRateLimited;
         return result;
     }
     if (!delegate.response) {
-        result.messageKey = kMsgNetwork;
+        result.messageKey = kSyncGistMsgNetwork;
     }
     return result;
 }
@@ -1798,7 +1798,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         URLWithString:[@"https://api.github.com" stringByAppendingString:path]];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = method;
-    request.timeoutInterval = kRequestTimeout;
+    request.timeoutInterval = kSyncGistRequestTimeout;
     request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     [request setValue:@"application/vnd.github+json"
         forHTTPHeaderField:@"Accept"];
@@ -1828,17 +1828,17 @@ didCompleteWithError:(NSError *_Nullable)error {
         return result.messageKey;
     }
     if (result.status == 401) {
-        return kMsgTokenInvalid;
+        return kSyncGistMsgTokenInvalid;
     }
     if (result.status == 403 || (write && result.status == 404)) {
         // Rate-limit responses were already mapped in
         // performRequest via the shared SelfUpdate helpers.
-        return kMsgGistPermission;
+        return kSyncGistMsgGistPermission;
     }
     if (result.status == 429) {
-        return kMsgRateLimited;
+        return kSyncGistMsgRateLimited;
     }
-    return kMsgGeneric;
+    return kSyncGistMsgGeneric;
 }
 
 - (id _Nullable)jsonObjectFromResult:(LCSyncHTTPResult *)result {
@@ -1855,7 +1855,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (BOOL)findGistIdWithToken:(NSString *)token
                      gistId:(NSString *_Nullable *_Nullable)gistId
                     message:(NSString *_Nullable *_Nullable)message {
-    for (NSUInteger page = 1; page <= kMaxGistListPages; page++) {
+    for (NSUInteger page = 1; page <= kSyncGistMaxGistListPages; page++) {
         NSString *path = [NSString
             stringWithFormat:@"/gists?per_page=100&page=%lu",
                              (unsigned long)page];
@@ -1876,7 +1876,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSArray *gists = LCSyncSafeArray([self jsonObjectFromResult:result]);
         if (!gists) {
             if (message) {
-                *message = kMsgGeneric;
+                *message = kSyncGistMsgGeneric;
             }
             return NO;
         }
@@ -1885,8 +1885,8 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSDictionary *files = LCSyncSafeDictionary(gist[@"files"]);
             NSString *description = LCSyncSafeString(gist[@"description"]);
             NSString *candidate = LCSyncSafeString(gist[@"id"]);
-            if (files[kGistFileName] &&
-                [description containsString:kGistDescriptionMarker] &&
+            if (files[kSyncGistGistFileName] &&
+                [description containsString:kSyncGistGistDescriptionMarker] &&
                 LCIsValidGistId(candidate)) {
                 if (gistId) {
                     *gistId = candidate;
@@ -1945,16 +1945,16 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     NSDictionary *gist = LCSyncSafeDictionary([self jsonObjectFromResult:result]);
     NSDictionary *file =
-        LCSyncSafeDictionary(LCSyncSafeDictionary(gist[@"files"])[kGistFileName]);
+        LCSyncSafeDictionary(LCSyncSafeDictionary(gist[@"files"])[kSyncGistGistFileName]);
     if (!gist || !file) {
         if (message) {
-            *message = kMsgRemoteInvalid;
+            *message = kSyncGistMsgRemoteInvalid;
         }
         return NO;
     }
     if ([file[@"truncated"] boolValue]) {
         if (message) {
-            *message = kMsgTooLarge;
+            *message = kSyncGistMsgTooLarge;
         }
         return NO;
     }
@@ -1971,7 +1971,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (!envelope ||
         !LCUpdaterSyncValidateEnvelope(envelope, NULL)) {
         if (message) {
-            *message = kMsgRemoteInvalid;
+            *message = kSyncGistMsgRemoteInvalid;
         }
         return NO;
     }
@@ -2051,9 +2051,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         dataWithJSONObject:envelope
                    options:NSJSONWritingSortedKeys
                      error:NULL];
-    if (!envelopeData || envelopeData.length > kMaxEnvelopeLength) {
+    if (!envelopeData || envelopeData.length > kSyncGistMaxEnvelopeLength) {
         if (message) {
-            *message = kMsgTooLarge;
+            *message = kSyncGistMsgTooLarge;
         }
         return NO;
     }
@@ -2061,8 +2061,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                               encoding:NSUTF8StringEncoding];
     BOOL creating = gistId.length == 0;
     NSMutableDictionary *body = [@{
-        @"description" : kGistDescription,
-        @"files" : @{kGistFileName : @{@"content" : content}},
+        @"description" : kSyncGistGistDescription,
+        @"files" : @{kSyncGistGistFileName : @{@"content" : content}},
     } mutableCopy];
     if (creating) {
         body[@"public"] = @NO;
@@ -2100,7 +2100,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     if (!LCIsValidGistId(resultId)) {
         if (message) {
-            *message = kMsgGeneric;
+            *message = kSyncGistMsgGeneric;
         }
         return NO;
     }
@@ -2149,7 +2149,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                             : nil;
     if (!plaintext) {
         if (message) {
-            *message = kMsgGeneric;
+            *message = kSyncGistMsgGeneric;
         }
         return nil;
     }
@@ -2160,8 +2160,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (!envelope) {
         if (message) {
             *message = error.code == LCUpdaterSyncCryptoErrorPayloadTooLarge
-                           ? kMsgTooLarge
-                           : kMsgGeneric;
+                           ? kSyncGistMsgTooLarge
+                           : kSyncGistMsgGeneric;
         }
         return nil;
     }
@@ -2181,8 +2181,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (message) {
             *message =
                 error.code == LCUpdaterSyncCryptoErrorAuthenticationFailed
-                    ? kMsgWrongPassword
-                    : kMsgRemoteInvalid;
+                    ? kSyncGistMsgWrongPassword
+                    : kSyncGistMsgRemoteInvalid;
         }
         return nil;
     }
@@ -2195,7 +2195,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         : nil;
     if (!parsed) {
         if (message) {
-            *message = kMsgRemoteInvalid;
+            *message = kSyncGistMsgRemoteInvalid;
         }
         return nil;
     }
@@ -2272,30 +2272,30 @@ didCompleteWithError:(NSError *_Nullable)error {
              lastError:(NSString *_Nullable)lastError
            markSynced:(BOOL)markSynced {
     [self beginOwnWrite];
-    [[self defaults] setBool:enabled forKey:kEnabledKey];
+    [[self defaults] setBool:enabled forKey:kSyncGistEnabledKey];
     if (gistId) {
-        [[self defaults] setObject:gistId forKey:kGistIdKey];
+        [[self defaults] setObject:gistId forKey:kSyncGistGistIdKey];
     }
     if (etag) {
-        [[self defaults] setObject:etag forKey:kETagKey];
+        [[self defaults] setObject:etag forKey:kSyncGistETagKey];
     } else if (gistId) {
-        [[self defaults] removeObjectForKey:kETagKey];
+        [[self defaults] removeObjectForKey:kSyncGistETagKey];
     }
     if (lastError.length) {
-        [[self defaults] setObject:lastError forKey:kLastErrorKey];
+        [[self defaults] setObject:lastError forKey:kSyncGistLastErrorKey];
     } else {
-        [[self defaults] removeObjectForKey:kLastErrorKey];
+        [[self defaults] removeObjectForKey:kSyncGistLastErrorKey];
     }
     if (markSynced) {
         [[self defaults] setDouble:[[NSDate date] timeIntervalSince1970]
-                            forKey:kLastSyncKey];
+                            forKey:kSyncGistLastSyncKey];
     }
     [self endOwnWrite];
     _lastFingerprint = [self configurationFingerprint];
 }
 
 - (void)recordFailure:(NSString *)message {
-    [self setDefaultsObject:message forKey:kLastErrorKey];
+    [self setDefaultsObject:message forKey:kSyncGistLastErrorKey];
 }
 
 #pragma mark Sync flow
@@ -2304,24 +2304,24 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (BOOL)performSyncWithMessage:(NSString *_Nullable *_Nullable)message {
     if (!self.enabled) {
         if (message) {
-            *message = kMsgNotEnabled;
+            *message = kSyncGistMsgNotEnabled;
         }
         return NO;
     }
     NSString *token = [self tokenOrMessage:message];
     if (!token) {
-        [self recordFailure:kMsgNoToken];
+        [self recordFailure:kSyncGistMsgNoToken];
         return NO;
     }
     [self loadKeyCacheIfNeeded];
     if (!_keyData) {
         if (message) {
-            *message = kMsgKeyUnavailable;
+            *message = kSyncGistMsgKeyUnavailable;
         }
-        [self recordFailure:kMsgKeyUnavailable];
+        [self recordFailure:kSyncGistMsgKeyUnavailable];
         return NO;
     }
-    NSString *storedETag = [[self defaults] stringForKey:kETagKey];
+    NSString *storedETag = [[self defaults] stringForKey:kSyncGistETagKey];
     BOOL metaEmpty = [self loadMeta].count == 0;
 
     // With meta present, collect first: a clean local state can
@@ -2343,7 +2343,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (message) {
             *message = failure;
         }
-        [self recordFailure:failure ?: kMsgGeneric];
+        [self recordFailure:failure ?: kSyncGistMsgGeneric];
         return NO;
     }
     if (remote.notModified) {
@@ -2368,7 +2368,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             if (message) {
                 *message = failure;
             }
-            [self recordFailure:failure ?: kMsgGeneric];
+            [self recordFailure:failure ?: kSyncGistMsgGeneric];
             return NO;
         }
         remoteEntries = parsed.entries;
@@ -2400,7 +2400,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (message) {
             *message = failure;
         }
-        [self recordFailure:failure ?: kMsgGeneric];
+        [self recordFailure:failure ?: kSyncGistMsgGeneric];
         return NO;
     }
     BOOL mismatch = NO;
@@ -2408,8 +2408,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                               deferUnseen:metaEmpty && !remote.notFound
                             incompleteKinds:incomplete
                                    mismatch:&mismatch];
-    NSString *warning = clockClamped ? kMsgClockClamp
-                                     : (mismatch ? kMsgApplyWarning : nil);
+    NSString *warning = clockClamped ? kSyncGistMsgClockClamp
+                                     : (mismatch ? kSyncGistMsgApplyWarning : nil);
     [self persistEnabled:YES
                   gistId:outGistId ?: remote.gistId
                     etag:outETag
@@ -2464,7 +2464,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                 });
             };
         if (![password isKindOfClass:[NSString class]] || !password.length) {
-            finish(NO, NO, nil, kMsgWrongPassword);
+            finish(NO, NO, nil, kSyncGistMsgWrongPassword);
             return;
         }
         NSString *failure = nil;
@@ -2478,7 +2478,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                          etag:nil
                                        remote:&remote
                                       message:&failure]) {
-            finish(NO, NO, nil, failure ?: kMsgGeneric);
+            finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
             return;
         }
 
@@ -2486,7 +2486,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             // Creating the cloud copy: the password sets the
             // envelope strength, so it must pass assessment.
             if (!LCUpdaterSyncAssessPassword(password).acceptable) {
-                finish(NO, NO, nil, kMsgWeakPassword);
+                finish(NO, NO, nil, kSyncGistMsgWeakPassword);
                 return;
             }
             NSData *salt = [strongSelf randomSalt];
@@ -2496,7 +2496,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                       NULL)
                 : nil;
             if (!keyData) {
-                finish(NO, NO, nil, kMsgGeneric);
+                finish(NO, NO, nil, kSyncGistMsgGeneric);
                 return;
             }
             NSMutableSet *incomplete = [NSMutableSet set];
@@ -2519,7 +2519,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                outGistId:&outGistId
                                  outETag:&outETag
                                  message:&failure]) {
-                finish(NO, NO, nil, failure ?: kMsgGeneric);
+                finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
                 return;
             }
             [strongSelf adoptKeyData:keyData
@@ -2533,9 +2533,9 @@ didCompleteWithError:(NSError *_Nullable)error {
             [strongSelf persistEnabled:YES
                                 gistId:outGistId
                                   etag:outETag
-                             lastError:mismatch ? kMsgApplyWarning : nil
+                             lastError:mismatch ? kSyncGistMsgApplyWarning : nil
                            markSynced:YES];
-            finish(YES, NO, nil, mismatch ? kMsgApplyWarning : nil);
+            finish(YES, NO, nil, mismatch ? kSyncGistMsgApplyWarning : nil);
             return;
         }
 
@@ -2548,7 +2548,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (![strongSelf envelope:remote.envelope
                              salt:&salt
                        iterations:&iterations]) {
-            finish(NO, NO, nil, kMsgRemoteInvalid);
+            finish(NO, NO, nil, kSyncGistMsgRemoteInvalid);
             return;
         }
         NSData *keyData =
@@ -2561,7 +2561,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                         message:&failure]
                     : nil;
         if (!parsed) {
-            finish(NO, NO, nil, failure ?: kMsgWrongPassword);
+            finish(NO, NO, nil, failure ?: kSyncGistMsgWrongPassword);
             return;
         }
         BOOL metaEmpty = [strongSelf loadMeta].count == 0;
@@ -2607,7 +2607,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                            outGistId:&outGistId
                              outETag:&outETag
                              message:&failure]) {
-            finish(NO, NO, nil, failure ?: kMsgGeneric);
+            finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
             return;
         }
         BOOL mismatch = NO;
@@ -2615,8 +2615,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                        deferUnseen:NO
                      incompleteKinds:incomplete
                             mismatch:&mismatch];
-        NSString *warning = clockClamped ? kMsgClockClamp
-                                         : (mismatch ? kMsgApplyWarning
+        NSString *warning = clockClamped ? kSyncGistMsgClockClamp
+                                         : (mismatch ? kSyncGistMsgApplyWarning
                                                      : nil);
         [strongSelf persistEnabled:YES
                             gistId:outGistId ?: remote.gistId
@@ -2635,7 +2635,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         if (!strongSelf->_pendingEntries || !strongSelf->_pendingKeyData) {
-            [strongSelf finish:completion success:NO message:kMsgNoPending];
+            [strongSelf finish:completion success:NO message:kSyncGistMsgNoPending];
             return;
         }
         NSString *failure = nil;
@@ -2662,7 +2662,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                              message:&failure]) {
             [strongSelf finish:completion
                        success:NO
-                       message:failure ?: kMsgGeneric];
+                       message:failure ?: kSyncGistMsgGeneric];
             return;
         }
         [strongSelf adoptKeyData:strongSelf->_pendingKeyData
@@ -2675,8 +2675,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                          incompleteKinds:[NSMutableSet set]
                                 mismatch:&mismatch];
         NSString *warning = strongSelf->_pendingClockClamped
-                                ? kMsgClockClamp
-                                : (mismatch ? kMsgApplyWarning : nil);
+                                ? kSyncGistMsgClockClamp
+                                : (mismatch ? kSyncGistMsgApplyWarning : nil);
         [strongSelf persistEnabled:YES
                             gistId:outGistId ?: strongSelf->_pendingGistId
                               etag:outETag
@@ -2707,13 +2707,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         if (!strongSelf.enabled) {
-            [strongSelf finish:completion success:NO message:kMsgNotEnabled];
+            [strongSelf finish:completion success:NO message:kSyncGistMsgNotEnabled];
             return;
         }
         if (!LCUpdaterSyncAssessPassword(newPassword).acceptable) {
             [strongSelf finish:completion
                        success:NO
-                       message:kMsgWeakPassword];
+                       message:kSyncGistMsgWeakPassword];
             return;
         }
         NSString *failure = nil;
@@ -2730,7 +2730,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             remote.notFound) {
             [strongSelf finish:completion
                        success:NO
-                       message:failure ?: kMsgRemoteInvalid];
+                       message:failure ?: kSyncGistMsgRemoteInvalid];
             return;
         }
         NSData *oldSalt = nil;
@@ -2740,7 +2740,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                        iterations:&oldIterations]) {
             [strongSelf finish:completion
                        success:NO
-                       message:kMsgRemoteInvalid];
+                       message:kSyncGistMsgRemoteInvalid];
             return;
         }
         NSData *oldKey = LCUpdaterSyncDeriveKeyData(
@@ -2755,7 +2755,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (!parsed) {
             [strongSelf finish:completion
                        success:NO
-                       message:failure ?: kMsgWrongPassword];
+                       message:failure ?: kSyncGistMsgWrongPassword];
             return;
         }
         NSData *newSalt = [strongSelf randomSalt];
@@ -2765,7 +2765,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                   LCUpdaterSyncDefaultPBKDF2Iterations, NULL)
             : nil;
         if (!newKey) {
-            [strongSelf finish:completion success:NO message:kMsgGeneric];
+            [strongSelf finish:completion success:NO message:kSyncGistMsgGeneric];
             return;
         }
         BOOL metaEmpty = [strongSelf loadMeta].count == 0;
@@ -2794,7 +2794,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             // cached key is left exactly as it was.
             [strongSelf finish:completion
                        success:NO
-                       message:failure ?: kMsgGeneric];
+                       message:failure ?: kSyncGistMsgGeneric];
             return;
         }
         [strongSelf adoptKeyData:newKey
@@ -2805,8 +2805,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                        deferUnseen:metaEmpty
                      incompleteKinds:incomplete
                             mismatch:&mismatch];
-        NSString *warning = clockClamped ? kMsgClockClamp
-                                         : (mismatch ? kMsgApplyWarning
+        NSString *warning = clockClamped ? kSyncGistMsgClockClamp
+                                         : (mismatch ? kSyncGistMsgApplyWarning
                                                      : nil);
         [strongSelf persistEnabled:YES
                             gistId:outGistId ?: remote.gistId
@@ -2828,7 +2828,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (!LCUpdaterSyncAssessPassword(password).acceptable) {
             [strongSelf finish:completion
                        success:NO
-                       message:kMsgWeakPassword];
+                       message:kSyncGistMsgWeakPassword];
             return;
         }
         NSString *failure = nil;
@@ -2846,7 +2846,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                      message:&failure]) {
             [strongSelf finish:completion
                        success:NO
-                       message:failure ?: kMsgGeneric];
+                       message:failure ?: kSyncGistMsgGeneric];
             return;
         }
         NSData *salt = [strongSelf randomSalt];
@@ -2855,7 +2855,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                   password, salt, LCUpdaterSyncDefaultPBKDF2Iterations, NULL)
             : nil;
         if (!keyData) {
-            [strongSelf finish:completion success:NO message:kMsgGeneric];
+            [strongSelf finish:completion success:NO message:kSyncGistMsgGeneric];
             return;
         }
         NSMutableSet *incomplete = [NSMutableSet set];
@@ -2878,7 +2878,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                            outGistId:&outGistId
                              outETag:&outETag
                              message:&failure]) {
-            if (gistId && [failure isEqualToString:kMsgGistPermission]) {
+            if (gistId && [failure isEqualToString:kSyncGistMsgGistPermission]) {
                 // Stored id may belong to another account now;
                 // fall back to creating a fresh Gist once.
                 if (![strongSelf pushEntries:merged.entries
@@ -2895,13 +2895,13 @@ didCompleteWithError:(NSError *_Nullable)error {
                                      message:&failure]) {
                     [strongSelf finish:completion
                                success:NO
-                               message:failure ?: kMsgGeneric];
+                               message:failure ?: kSyncGistMsgGeneric];
                     return;
                 }
             } else {
                 [strongSelf finish:completion
                            success:NO
-                           message:failure ?: kMsgGeneric];
+                           message:failure ?: kSyncGistMsgGeneric];
                 return;
             }
         }
@@ -2916,11 +2916,11 @@ didCompleteWithError:(NSError *_Nullable)error {
         [strongSelf persistEnabled:YES
                             gistId:outGistId
                               etag:outETag
-                         lastError:mismatch ? kMsgApplyWarning : nil
+                         lastError:mismatch ? kSyncGistMsgApplyWarning : nil
                        markSynced:YES];
         [strongSelf finish:completion
                    success:YES
-                   message:mismatch ? kMsgApplyWarning : nil];
+                   message:mismatch ? kSyncGistMsgApplyWarning : nil];
     }];
 }
 
@@ -2947,7 +2947,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             if (!token || findFailed) {
                 success = NO;
-                message = kMsgDeleteFailed;
+                message = kSyncGistMsgDeleteFailed;
             } else if (!gistId) {
                 deleted = YES; // Nothing in the cloud to delete.
             } else if ([strongSelf deleteGist:gistId
@@ -2956,23 +2956,23 @@ didCompleteWithError:(NSError *_Nullable)error {
                 deleted = YES;
             } else {
                 success = NO;
-                message = kMsgDeleteFailed;
+                message = kSyncGistMsgDeleteFailed;
                 LCUpdaterLog(@"Cloud Sync gist delete failed: %@",
-                             failure ?: kMsgGeneric);
+                             failure ?: kSyncGistMsgGeneric);
             }
         }
         // Sync stops on this device either way; a failed delete
         // keeps the gist id so calling again retries it.
         [strongSelf beginOwnWrite];
-        [[strongSelf defaults] setBool:NO forKey:kEnabledKey];
+        [[strongSelf defaults] setBool:NO forKey:kSyncGistEnabledKey];
         if (deleted) {
-            [[strongSelf defaults] removeObjectForKey:kGistIdKey];
-            [[strongSelf defaults] removeObjectForKey:kETagKey];
+            [[strongSelf defaults] removeObjectForKey:kSyncGistGistIdKey];
+            [[strongSelf defaults] removeObjectForKey:kSyncGistETagKey];
         }
         if (message) {
-            [[strongSelf defaults] setObject:message forKey:kLastErrorKey];
+            [[strongSelf defaults] setObject:message forKey:kSyncGistLastErrorKey];
         } else {
-            [[strongSelf defaults] removeObjectForKey:kLastErrorKey];
+            [[strongSelf defaults] removeObjectForKey:kSyncGistLastErrorKey];
         }
         [strongSelf endOwnWrite];
         [strongSelf forgetCachedKey];

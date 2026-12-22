@@ -29,8 +29,8 @@ const NSTimeInterval LCUpdaterSyncMaxClockSkew = 24 * 60 * 60;
 
 NSString *const LCUpdaterSyncPayloadErrorDomain = @"LCUpdaterSyncPayloadErrorDomain";
 
-static const NSUInteger kMaxKeyLength = 256;
-static const long long kMaxUpdatedAt = 4102444800LL; // 2100-01-01 UTC.
+static const NSUInteger kSyncPayloadMaxKeyLength = 256;
+static const long long kSyncPayloadMaxUpdatedAt = 4102444800LL; // 2100-01-01 UTC.
 
 NSSet<NSString *> *LCUpdaterSyncAllowedKinds(void) {
     return [NSSet setWithArray:@[
@@ -52,7 +52,7 @@ static void LCSetPayloadError(NSError *_Nullable *_Nullable error,
     }
 }
 
-static BOOL LCIsBoolNumber(NSNumber *number) {
+static BOOL LCSyncPayloadIsBoolNumber(NSNumber *number) {
     return strcmp([number objCType], @encode(BOOL)) == 0 ||
            strcmp([number objCType], "c") == 0;
 }
@@ -137,7 +137,7 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
         return value;
     }
     if ([value isKindOfClass:[NSNumber class]]) {
-        if (!LCIsBoolNumber((NSNumber *)value) &&
+        if (!LCSyncPayloadIsBoolNumber((NSNumber *)value) &&
             !isfinite([(NSNumber *)value doubleValue])) {
             *ok = NO;
             return nil;
@@ -170,7 +170,7 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
             [NSMutableDictionary dictionaryWithCapacity:dictionary.count];
         for (id key in dictionary) {
             if (![key isKindOfClass:[NSString class]] ||
-                [(NSString *)key length] > kMaxKeyLength) {
+                [(NSString *)key length] > kSyncPayloadMaxKeyLength) {
                 *ok = NO;
                 return nil;
             }
@@ -215,11 +215,11 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
 
     id updatedValue = dictionary[@"updatedAt"];
     if (![updatedValue isKindOfClass:[NSNumber class]] ||
-        LCIsBoolNumber((NSNumber *)updatedValue)) {
+        LCSyncPayloadIsBoolNumber((NSNumber *)updatedValue)) {
         return nil;
     }
     double epoch = [(NSNumber *)updatedValue doubleValue];
-    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kMaxUpdatedAt) {
+    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kSyncPayloadMaxUpdatedAt) {
         return nil;
     }
     long long updatedAt = (long long)floor(epoch);
@@ -276,7 +276,7 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
 #pragma mark - Merge
 
 @interface LCUpdaterSyncMergeResult ()
-- (instancetype)init;
+- (instancetype)initInternal;
 @property (nonatomic, readwrite) NSArray<NSDictionary<NSString *, id> *> *entries;
 @property (nonatomic, readwrite) BOOL clockClamped;
 @property (nonatomic, readwrite) NSUInteger clampedEntryCount;
@@ -285,6 +285,9 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
 @end
 
 @implementation LCUpdaterSyncMergeResult
+- (instancetype)initInternal {
+    return [super init];
+}
 @end
 
 static NSData *LCCanonicalJSON(NSDictionary<NSString *, id> *entry) {
@@ -406,7 +409,7 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
         return kindOrder != NSOrderedSame ? kindOrder : [a[@"id"] compare:b[@"id"]];
     }];
 
-    LCUpdaterSyncMergeResult *result = [[LCUpdaterSyncMergeResult alloc] init];
+    LCUpdaterSyncMergeResult *result = [[LCUpdaterSyncMergeResult alloc] initInternal];
     result.entries = [merged copy];
     result.clockClamped = clampedCount > 0;
     result.clampedEntryCount = clampedCount;
@@ -426,7 +429,7 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(
         return nil;
     }
     double epoch = [updatedAt timeIntervalSince1970];
-    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kMaxUpdatedAt) {
+    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kSyncPayloadMaxUpdatedAt) {
         return nil;
     }
     LCUpdaterSyncMergeResult *merged =
@@ -450,7 +453,7 @@ LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
     }
     id version = payload[@"v"];
     if (![version isKindOfClass:[NSNumber class]] ||
-        LCIsBoolNumber((NSNumber *)version) ||
+        LCSyncPayloadIsBoolNumber((NSNumber *)version) ||
         [(NSNumber *)version doubleValue] != 1) {
         LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
                           @"Sync payload version is invalid.");
@@ -463,10 +466,10 @@ LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
     }
     id updatedValue = payload[@"updatedAt"];
     if (![updatedValue isKindOfClass:[NSNumber class]] ||
-        LCIsBoolNumber((NSNumber *)updatedValue) ||
+        LCSyncPayloadIsBoolNumber((NSNumber *)updatedValue) ||
         !isfinite([(NSNumber *)updatedValue doubleValue]) ||
         [(NSNumber *)updatedValue doubleValue] < 0 ||
-        [(NSNumber *)updatedValue doubleValue] > (double)kMaxUpdatedAt) {
+        [(NSNumber *)updatedValue doubleValue] > (double)kSyncPayloadMaxUpdatedAt) {
         LCSetPayloadError(error, LCUpdaterSyncPayloadErrorInvalidPayload,
                           @"Sync payload timestamp is invalid.");
         return nil;

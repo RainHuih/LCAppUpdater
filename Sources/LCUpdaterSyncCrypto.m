@@ -19,18 +19,18 @@ const NSUInteger LCUpdaterSyncMaxPlaintextLength = 4 * 1024 * 1024;
 
 NSString *const LCUpdaterSyncCryptoErrorDomain = @"LCUpdaterSyncCryptoErrorDomain";
 
-static const NSUInteger kSaltLength = 16;
-static const NSUInteger kIVLength = 16;
-static const NSUInteger kKeyLength = 32; // AES-256 and HMAC-SHA256 keys.
-static const NSUInteger kMACLength = CC_SHA256_DIGEST_LENGTH;
-static const NSUInteger kMaxPasswordCharacters = 1024;
-static const NSUInteger kMaxDeviceCharacters = 128;
-static const long long kMaxUpdatedAt = 4102444800LL; // 2100-01-01 UTC.
-static NSString *const kKDFName = @"PBKDF2-HMAC-SHA256";
+static const NSUInteger kSyncCryptoSaltLength = 16;
+static const NSUInteger kSyncCryptoIVLength = 16;
+static const NSUInteger kSyncCryptoKeyLength = 32; // AES-256 and HMAC-SHA256 keys.
+static const NSUInteger kSyncCryptoMACLength = CC_SHA256_DIGEST_LENGTH;
+static const NSUInteger kSyncCryptoMaxPasswordCharacters = 1024;
+static const NSUInteger kSyncCryptoMaxDeviceCharacters = 128;
+static const long long kSyncCryptoMaxUpdatedAt = 4102444800LL; // 2100-01-01 UTC.
+static NSString *const kSyncCryptoKDFName = @"PBKDF2-HMAC-SHA256";
 
 #pragma mark - Helpers
 
-static void LCSetError(NSError *_Nullable *_Nullable error,
+static void LCSyncCryptoSetError(NSError *_Nullable *_Nullable error,
                        LCUpdaterSyncCryptoError code, NSString *message) {
     if (error) {
         *error = [NSError errorWithDomain:LCUpdaterSyncCryptoErrorDomain
@@ -46,7 +46,7 @@ static void LCWipe(void *bytes, NSUInteger length) {
     }
 }
 
-static BOOL LCIsBoolNumber(NSNumber *number) {
+static BOOL LCSyncCryptoIsBoolNumber(NSNumber *number) {
     return strcmp([number objCType], @encode(BOOL)) == 0 ||
            strcmp([number objCType], "c") == 0;
 }
@@ -54,7 +54,7 @@ static BOOL LCIsBoolNumber(NSNumber *number) {
 /// Integer-valued, non-boolean NSNumber within [minValue, maxValue].
 static BOOL LCIntegerValue(id _Nullable value, long long minValue, long long maxValue,
                            long long *outValue) {
-    if (![value isKindOfClass:[NSNumber class]] || LCIsBoolNumber((NSNumber *)value)) {
+    if (![value isKindOfClass:[NSNumber class]] || LCSyncCryptoIsBoolNumber((NSNumber *)value)) {
         return NO;
     }
     double d = [(NSNumber *)value doubleValue];
@@ -72,7 +72,7 @@ static BOOL LCIsValidDevice(id _Nullable value) {
         return NO;
     }
     NSString *device = (NSString *)value;
-    if (device.length == 0 || device.length > kMaxDeviceCharacters) {
+    if (device.length == 0 || device.length > kSyncCryptoMaxDeviceCharacters) {
         return NO;
     }
     if ([device stringByTrimmingCharactersInSet:
@@ -125,7 +125,7 @@ static NSData *LCMACInput(NSUInteger iterations, NSData *salt, NSData *iv,
         [@"LCUpdaterSyncEnvelope" dataUsingEncoding:NSUTF8StringEncoding],
         [[NSString stringWithFormat:@"%ld", (long)LCUpdaterSyncEnvelopeVersion]
             dataUsingEncoding:NSUTF8StringEncoding],
-        [kKDFName dataUsingEncoding:NSUTF8StringEncoding],
+        [kSyncCryptoKDFName dataUsingEncoding:NSUTF8StringEncoding],
         [[NSString stringWithFormat:@"%llu", (unsigned long long)iterations]
             dataUsingEncoding:NSUTF8StringEncoding],
         salt,
@@ -170,7 +170,7 @@ static NSMutableData *_Nullable LCDeriveKeyDataInternal(NSString *password,
     if (!passwordData || passwordData.length == 0 || passwordData.length > 4096) {
         return nil;
     }
-    NSMutableData *derived = [NSMutableData dataWithLength:kKeyLength * 2];
+    NSMutableData *derived = [NSMutableData dataWithLength:kSyncCryptoKeyLength * 2];
     int status = CCKeyDerivationPBKDF(
         kCCPBKDF2, (const char *)passwordData.bytes, passwordData.length,
         (const uint8_t *)salt.bytes, salt.length, kCCPRFHmacAlgSHA256,
@@ -186,11 +186,11 @@ static NSMutableData *_Nullable LCDeriveKeyDataInternal(NSString *password,
 /// Splits 64-byte key material into encryption and MAC keys.
 static BOOL LCSplitKeyData(NSData *keyData, NSMutableData *encryptionKey,
                            NSMutableData *macKey) {
-    if (keyData.length != kKeyLength * 2) {
+    if (keyData.length != kSyncCryptoKeyLength * 2) {
         return NO;
     }
-    [encryptionKey setData:[keyData subdataWithRange:NSMakeRange(0, kKeyLength)]];
-    [macKey setData:[keyData subdataWithRange:NSMakeRange(kKeyLength, kKeyLength)]];
+    [encryptionKey setData:[keyData subdataWithRange:NSMakeRange(0, kSyncCryptoKeyLength)]];
+    [macKey setData:[keyData subdataWithRange:NSMakeRange(kSyncCryptoKeyLength, kSyncCryptoKeyLength)]];
     return YES;
 }
 
@@ -213,7 +213,7 @@ static NSData *_Nullable LCCrypt(CCOperation operation, NSData *key, NSData *iv,
 #pragma mark - Password assessment
 
 @interface LCUpdaterSyncPasswordAssessment ()
-- (instancetype)init;
+- (instancetype)initInternal;
 @property (nonatomic, readwrite) NSInteger score;
 @property (nonatomic, readwrite) LCUpdaterSyncPasswordIssue issues;
 @property (nonatomic, readwrite) NSArray<NSString *> *issueCodes;
@@ -221,6 +221,9 @@ static NSData *_Nullable LCCrypt(CCOperation operation, NSData *key, NSData *iv,
 @end
 
 @implementation LCUpdaterSyncPasswordAssessment
+- (instancetype)initInternal {
+    return [super init];
+}
 @end
 
 static NSSet<NSString *> *LCCommonPasswords(void) {
@@ -385,7 +388,7 @@ static BOOL LCHasRepeat(NSString *password) {
 
 LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable password) {
     LCUpdaterSyncPasswordAssessment *assessment =
-        [[LCUpdaterSyncPasswordAssessment alloc] init];
+        [[LCUpdaterSyncPasswordAssessment alloc] initInternal];
     if (![password isKindOfClass:[NSString class]] || password.length == 0) {
         assessment.score = 0;
         assessment.issues = LCUpdaterSyncPasswordIssueTooShort;
@@ -456,7 +459,7 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
         issues |= LCUpdaterSyncPasswordIssueCommonPassword;
         [codes addObject:@"commonPassword"];
     }
-    if (length > kMaxPasswordCharacters) {
+    if (length > kSyncCryptoMaxPasswordCharacters) {
         issues |= LCUpdaterSyncPasswordIssueTooLong;
         [codes addObject:@"tooLong"];
     }
@@ -519,7 +522,7 @@ static BOOL LCParseEnvelope(NSDictionary<NSString *, id> *_Nullable envelope,
                             NSString *_Nullable *_Nullable device,
                             NSError *_Nullable *_Nullable error) {
     if (![envelope isKindOfClass:[NSDictionary class]]) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope is not a dictionary.");
         return NO;
     }
@@ -527,58 +530,58 @@ static BOOL LCParseEnvelope(NSDictionary<NSString *, id> *_Nullable envelope,
         @"v", @"kdf", @"iter", @"salt", @"iv", @"data", @"mac", @"updatedAt", @"device",
     ]];
     if (![[NSSet setWithArray:envelope.allKeys] isEqualToSet:expected]) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope has missing or unexpected fields.");
         return NO;
     }
     long long version = 0;
     if (!LCIntegerValue(envelope[@"v"], -1000000, 1000000, &version)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope version is invalid.");
         return NO;
     }
     if (version != LCUpdaterSyncEnvelopeVersion) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorUnsupportedVersion,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorUnsupportedVersion,
                    @"Unsupported sync envelope version.");
         return NO;
     }
-    if (![envelope[@"kdf"] isEqual:kKDFName]) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+    if (![envelope[@"kdf"] isEqual:kSyncCryptoKDFName]) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope KDF is invalid.");
         return NO;
     }
     long long iterations = 0;
     if (!LCIntegerValue(envelope[@"iter"], 0, 100000000LL, &iterations)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope iteration count is invalid.");
         return NO;
     }
     if (iterations < (long long)LCUpdaterSyncMinPBKDF2Iterations ||
         iterations > (long long)LCUpdaterSyncMaxPBKDF2Iterations) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
                    @"Sync envelope iteration count is out of range.");
         return NO;
     }
     long long updatedAt = 0;
-    if (!LCIntegerValue(envelope[@"updatedAt"], 0, kMaxUpdatedAt, &updatedAt)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+    if (!LCIntegerValue(envelope[@"updatedAt"], 0, kSyncCryptoMaxUpdatedAt, &updatedAt)) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope timestamp is invalid.");
         return NO;
     }
     if (!LCIsValidDevice(envelope[@"device"])) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope device is invalid.");
         return NO;
     }
-    NSData *parsedSalt = LCStrictBase64Decode(envelope[@"salt"], kSaltLength);
-    NSData *parsedIV = LCStrictBase64Decode(envelope[@"iv"], kIVLength);
-    NSData *parsedMAC = LCStrictBase64Decode(envelope[@"mac"], kMACLength);
+    NSData *parsedSalt = LCStrictBase64Decode(envelope[@"salt"], kSyncCryptoSaltLength);
+    NSData *parsedIV = LCStrictBase64Decode(envelope[@"iv"], kSyncCryptoIVLength);
+    NSData *parsedMAC = LCStrictBase64Decode(envelope[@"mac"], kSyncCryptoMACLength);
     NSData *parsedData = LCStrictBase64Decode(
         envelope[@"data"], LCUpdaterSyncMaxPlaintextLength + kCCBlockSizeAES128);
-    if (parsedSalt.length != kSaltLength || parsedIV.length != kIVLength ||
-        parsedMAC.length != kMACLength || parsedData.length == 0 ||
+    if (parsedSalt.length != kSyncCryptoSaltLength || parsedIV.length != kSyncCryptoIVLength ||
+        parsedMAC.length != kSyncCryptoMACLength || parsedData.length == 0 ||
         parsedData.length % kCCBlockSizeAES128 != 0) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidEnvelope,
                    @"Sync envelope fields have invalid lengths.");
         return NO;
     }
@@ -620,47 +623,47 @@ static NSDictionary<NSString *, id> *_Nullable LCEncryptWithKeyData(
         ![keyData isKindOfClass:[NSData class]] ||
         ![salt isKindOfClass:[NSData class]] ||
         ![updatedAt isKindOfClass:[NSDate class]]) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync encryption arguments are invalid.");
         return nil;
     }
     if (plaintext.length > LCUpdaterSyncMaxPlaintextLength) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorPayloadTooLarge,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorPayloadTooLarge,
                    @"Sync payload is too large.");
         return nil;
     }
-    if (keyData.length != kKeyLength * 2 || salt.length != kSaltLength) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+    if (keyData.length != kSyncCryptoKeyLength * 2 || salt.length != kSyncCryptoSaltLength) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync key material is invalid.");
         return nil;
     }
     if (iterations < LCUpdaterSyncMinPBKDF2Iterations ||
         iterations > LCUpdaterSyncMaxPBKDF2Iterations) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
                    @"Sync iteration count is out of range.");
         return nil;
     }
     if (!LCIsValidDevice(device)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync device name is invalid.");
         return nil;
     }
     double epoch = [updatedAt timeIntervalSince1970];
-    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kMaxUpdatedAt) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kSyncCryptoMaxUpdatedAt) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync timestamp is invalid.");
         return nil;
     }
-    NSMutableData *iv = [NSMutableData dataWithLength:kIVLength];
+    NSMutableData *iv = [NSMutableData dataWithLength:kSyncCryptoIVLength];
     if (CCRandomGenerateBytes(iv.mutableBytes, iv.length) != kCCSuccess) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync random generation failed.");
         return nil;
     }
     NSMutableData *encryptionKey = [NSMutableData data];
     NSMutableData *macKey = [NSMutableData data];
     if (!LCSplitKeyData(keyData, encryptionKey, macKey)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync key material is invalid.");
         return nil;
     }
@@ -668,7 +671,7 @@ static NSDictionary<NSString *, id> *_Nullable LCEncryptWithKeyData(
     LCWipe(encryptionKey.mutableBytes, encryptionKey.length);
     if (!ciphertext) {
         LCWipe(macKey.mutableBytes, macKey.length);
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync encryption failed.");
         return nil;
     }
@@ -679,7 +682,7 @@ static NSDictionary<NSString *, id> *_Nullable LCEncryptWithKeyData(
 
     return @{
         @"v" : @(LCUpdaterSyncEnvelopeVersion),
-        @"kdf" : kKDFName,
+        @"kdf" : kSyncCryptoKDFName,
         @"iter" : @(iterations),
         @"salt" : [salt base64EncodedStringWithOptions:0],
         @"iv" : [iv base64EncodedStringWithOptions:0],
@@ -699,14 +702,14 @@ static NSData *_Nullable LCDecryptWithKeyData(
     NSUInteger iterations, NSError *_Nullable *_Nullable error) {
     if (![keyData isKindOfClass:[NSData class]] ||
         ![salt isKindOfClass:[NSData class]] ||
-        keyData.length != kKeyLength * 2 || salt.length != kSaltLength) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        keyData.length != kSyncCryptoKeyLength * 2 || salt.length != kSyncCryptoSaltLength) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync key material is invalid.");
         return nil;
     }
     if (iterations < LCUpdaterSyncMinPBKDF2Iterations ||
         iterations > LCUpdaterSyncMaxPBKDF2Iterations) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
                    @"Sync iteration count is out of range.");
         return nil;
     }
@@ -722,14 +725,14 @@ static NSData *_Nullable LCDecryptWithKeyData(
     }
     if (scalars.iterations != iterations ||
         !LCConstantTimeEqual(envelopeSalt, salt)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorAuthenticationFailed,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorAuthenticationFailed,
                    @"Sync password is wrong or the envelope was tampered with.");
         return nil;
     }
     NSMutableData *encryptionKey = [NSMutableData data];
     NSMutableData *macKey = [NSMutableData data];
     if (!LCSplitKeyData(keyData, encryptionKey, macKey)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync key material is invalid.");
         return nil;
     }
@@ -741,19 +744,19 @@ static NSData *_Nullable LCDecryptWithKeyData(
     // decrypt unauthenticated ciphertext.
     if (!LCConstantTimeEqual(expectedMAC, mac)) {
         LCWipe(encryptionKey.mutableBytes, encryptionKey.length);
-        LCSetError(error, LCUpdaterSyncCryptoErrorAuthenticationFailed,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorAuthenticationFailed,
                    @"Sync password is wrong or the envelope was tampered with.");
         return nil;
     }
     NSData *plaintext = LCCrypt(kCCDecrypt, encryptionKey, iv, ciphertext);
     LCWipe(encryptionKey.mutableBytes, encryptionKey.length);
     if (!plaintext) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync decryption failed.");
         return nil;
     }
     if (plaintext.length > LCUpdaterSyncMaxPlaintextLength) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorPayloadTooLarge,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorPayloadTooLarge,
                    @"Sync payload is too large.");
         return nil;
     }
@@ -764,21 +767,21 @@ NSData *_Nullable LCUpdaterSyncDeriveKeyData(NSString *password, NSData *salt,
                                              NSUInteger iterations,
                                              NSError *_Nullable *_Nullable error) {
     if (![password isKindOfClass:[NSString class]] || password.length == 0 ||
-        password.length > kMaxPasswordCharacters ||
-        ![salt isKindOfClass:[NSData class]] || salt.length != kSaltLength) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        password.length > kSyncCryptoMaxPasswordCharacters ||
+        ![salt isKindOfClass:[NSData class]] || salt.length != kSyncCryptoSaltLength) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync key derivation arguments are invalid.");
         return nil;
     }
     if (iterations < LCUpdaterSyncMinPBKDF2Iterations ||
         iterations > LCUpdaterSyncMaxPBKDF2Iterations) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
                    @"Sync iteration count is out of range.");
         return nil;
     }
     NSMutableData *derived = LCDeriveKeyDataInternal(password, salt, iterations);
     if (!derived) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync key derivation failed.");
         return nil;
     }
@@ -806,55 +809,55 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptDataWithIterations(
     if (![plaintext isKindOfClass:[NSData class]] ||
         ![password isKindOfClass:[NSString class]] ||
         ![updatedAt isKindOfClass:[NSDate class]]) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync encryption arguments are invalid.");
         return nil;
     }
     if (plaintext.length > LCUpdaterSyncMaxPlaintextLength) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorPayloadTooLarge,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorPayloadTooLarge,
                    @"Sync payload is too large.");
         return nil;
     }
     if (iterations < LCUpdaterSyncMinPBKDF2Iterations ||
         iterations > LCUpdaterSyncMaxPBKDF2Iterations) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidIterations,
                    @"Sync iteration count is out of range.");
         return nil;
     }
     if (!LCIsValidDevice(device)) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync device name is invalid.");
         return nil;
     }
     double epoch = [updatedAt timeIntervalSince1970];
-    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kMaxUpdatedAt) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+    if (!isfinite(epoch) || epoch < 0 || epoch > (double)kSyncCryptoMaxUpdatedAt) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync timestamp is invalid.");
         return nil;
     }
-    if (password.length > kMaxPasswordCharacters) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+    if (password.length > kSyncCryptoMaxPasswordCharacters) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync password is too long.");
         return nil;
     }
     LCUpdaterSyncPasswordAssessment *assessment = LCUpdaterSyncAssessPassword(password);
     if (!assessment.isAcceptable) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorWeakPassword,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorWeakPassword,
                    [NSString stringWithFormat:@"Sync password is too weak (%@).",
                                               [assessment.issueCodes
                                                   componentsJoinedByString:@", "]]);
         return nil;
     }
 
-    NSMutableData *salt = [NSMutableData dataWithLength:kSaltLength];
+    NSMutableData *salt = [NSMutableData dataWithLength:kSyncCryptoSaltLength];
     if (CCRandomGenerateBytes(salt.mutableBytes, salt.length) != kCCSuccess) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync random generation failed.");
         return nil;
     }
     NSMutableData *keyData = LCDeriveKeyDataInternal(password, salt, iterations);
     if (!keyData) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync key derivation failed.");
         return nil;
     }
@@ -876,8 +879,8 @@ NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *env
                                                NSString *password,
                                                NSError *_Nullable *_Nullable error) {
     if (![password isKindOfClass:[NSString class]] || password.length == 0 ||
-        password.length > kMaxPasswordCharacters) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+        password.length > kSyncCryptoMaxPasswordCharacters) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync password is invalid.");
         return nil;
     }
@@ -889,7 +892,7 @@ NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *env
     NSMutableData *keyData =
         LCDeriveKeyDataInternal(password, salt, scalars.iterations);
     if (!keyData) {
-        LCSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync key derivation failed.");
         return nil;
     }
