@@ -933,7 +933,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         case 2: section = 3; break;
         case 3: { NSInteger logical[] = {13, 10, 11}; section = logical[MIN(row, 2)]; row = 0; break; }
         case 4: section = 2; break;
-        default: if (row < 2) { section = 5; } else { section = 6; row -= 2; } break;
+        default:
+            // Data: backup/restore (5), Cloud Sync (14, row 2),
+            // then log/diagnostics/storage (6).
+            if (row < 2) { section = 5; }
+            else if (row == 2) { section = 14; row = 0; }
+            else { section = 6; row -= 3; }
+            break;
     }
     return [NSIndexPath indexPathForRow:row inSection:section];
 }
@@ -948,8 +954,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         case 2: return 3;
         case 3: return 3;
         case 4: return 6;
-        // Data: config backup/import + log/diagnostics/storage.
-        default: return 5;
+        // Data: config backup/import + Cloud Sync +
+        // log/diagnostics/storage.
+        default: return 6;
     }
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -1315,6 +1322,29 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
+    if (indexPath.section == 14) {
+        // Cloud Sync (#35): status detail mirrors the sync page —
+        // Off, last sync time, or Failed.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cloudsync"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"cloudsync"];
+        }
+        [self styleSettingsCell:cell];
+        LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
+        BOOL syncFailed = sync.enabled && sync.lastErrorText.length > 0;
+        [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? [UIColor systemRedColor] : [UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(@"Cloud Sync");
+        cell.detailTextLabel.text = !sync.enabled
+            ? LCLocalized(@"Off")
+            : (syncFailed ? LCLocalized(@"Failed")
+                : (sync.lastSyncDate ? LCFormatDateTime(sync.lastSyncDate)
+                                     : LCLocalized(@"On")));
+        if (syncFailed) {
+            cell.detailTextLabel.textColor = [UIColor systemRedColor];
+        }
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
     if (indexPath.section == 5) {
         // 1.5.6: no subtitles — the row titles are the actions. Tapping a
         // row shows a short explanation alert first, then the file picker
@@ -1476,6 +1506,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         LCUpdaterTranslationSettingsViewController *page =
             [[LCUpdaterTranslationSettingsViewController alloc]
                 initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:page animated:YES];
+        return;
+    }
+    if (indexPath.section == 14) {
+        LCUpdaterSyncViewController *page =
+            [[LCUpdaterSyncViewController alloc] init];
         [self.navigationController pushViewController:page animated:YES];
         return;
     }
@@ -1998,8 +2034,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     UIActivityViewController *share = [[UIActivityViewController alloc]
         initWithActivityItems:@[[NSURL fileURLWithPath:path]]
         applicationActivities:nil];
-    // iPad popover anchor: the Export Diagnostics row (Data, row 3).
-    NSIndexPath *rowPath = [NSIndexPath indexPathForRow:3 inSection:5];
+    // iPad popover anchor: the Export Diagnostics row (Data, row 4).
+    NSIndexPath *rowPath = [NSIndexPath indexPathForRow:4 inSection:5];
     share.popoverPresentationController.sourceView = self.tableView;
     share.popoverPresentationController.sourceRect =
         [self.tableView rectForRowAtIndexPath:rowPath];

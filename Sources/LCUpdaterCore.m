@@ -12,6 +12,7 @@
 #import "LCUpdaterSelfUpdate.h"
 #import "LCUpdaterTweaks.h"
 #import "LCUpdaterEntry.h"
+#import "LCUpdaterGistSync.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -268,6 +269,7 @@ NSString *LCUpdaterHomePath(void) {
     // constructor below (the only caller of -start).
     LCUpdaterAttachFallbackGestures();
     [[LCUpdaterUI sharedUI] installOverlay];
+            [[LCUpdaterGistSync sharedSync] start];
     [[LCUpdaterAppDownloadManager sharedManager] reconcileInstallHandoffs];
     // 1.5.16: paint from the shared on-disk source caches first (no network),
     // then let the cache-respecting refresh below update the stale sources.

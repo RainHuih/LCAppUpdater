@@ -17,6 +17,7 @@
 #import "LCUpdaterDiagnosticsPolicy.h"
 #import "LCUpdaterDownloadSpeedPolicy.h"
 #import "LCUpdaterFallbackPolicy.h"
+#import "LCUpdaterGistSync.h"
 #import "LCUpdaterRangeDownloadPolicy.h"
 #import "LCUpdaterBadgePolicy.h"
 #import "LCUpdaterFollowPolicy.h"
@@ -524,6 +525,11 @@ void LCUpdaterRegisterPendingDownloadOutcomes(void);
 @interface LCUpdaterTranslationSettingsViewController : UITableViewController
 @end
 @interface LCUpdaterTokenViewController : UITableViewController <UIDocumentPickerDelegate>
+@end
+/// Cloud Sync page (issue #35, LCUpdaterUISync.m): enable with a
+/// sync password, status/sync-now/include switches, change/reset
+/// password, disable with optional remote deletion.
+@interface LCUpdaterSyncViewController : UITableViewController <UITextFieldDelegate>
 @end
 
 

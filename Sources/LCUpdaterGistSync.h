@@ -1,0 +1,113 @@
+// LCAppUpdater — cloud sync engine over a private GitHub Gist (#35).
+// Copyright (c) 2026 LCAppUpdater contributors. MIT License.
+//
+// The synced configuration is encrypted with the user's sync
+// password (LCUpdaterSyncCrypto) and stored as the single file
+// lcappupdater-sync.json in a private Gist, using the saved GitHub
+// token (which needs the Gist permission). Entries merge
+// last-writer-wins per item (LCUpdaterSyncPayload), so two devices
+// converge without a server of our own.
+//
+// Thread contract: every completion runs on the main queue. All
+// engine work (network, PBKDF2, collect/merge/apply) runs on one
+// serial queue, so operations never overlap. The readonly
+// properties read UserDefaults and are safe from any queue.
+//
+// Message contract: every message handed to a completion (and
+// lastErrorText) is an English localization key; the UI localizes
+// it with LCLocalized and supplies its own fallback when the
+// message is nil. Keys are plain sentences with no footer text.
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+@interface LCUpdaterGistSync : NSObject
+
++ (instancetype)sharedSync;
+
+/// YES after a successful enable (or confirm) until disable.
+/// While NO, the engine performs zero network traffic: start,
+/// foreground and defaults-change observers all check this first.
+@property (nonatomic, readonly) BOOL enabled;
+/// Sync translation settings including per-provider API keys.
+/// Default YES. Persisted; changing it takes effect on the next
+/// sync and never deletes the cloud copy of the layer.
+@property (nonatomic, assign) BOOL includeTranslation;
+/// Sync UI preferences (language, entry mode, browse layout/sort,
+/// source-detail sort, archive keep count). Default NO. Persisted.
+@property (nonatomic, assign) BOOL includeUIPrefs;
+/// Last successful sync (pull-merge-apply-push, enable, confirm,
+/// password change or reset), or nil when never synced.
+@property (nonatomic, readonly, nullable) NSDate *lastSyncDate;
+/// English localization key of the last failure or warning
+/// (for example a clock-clamp warning after an otherwise
+/// successful sync), or nil when the last sync was clean.
+@property (nonatomic, readonly, nullable) NSString *lastErrorText;
+/// The private Gist holding the encrypted copy, when known.
+@property (nonatomic, readonly, nullable) NSString *gistId;
+
+/// Install the foreground and defaults-change observers
+/// (idempotent) and pull when enabled and the last sync is older
+/// than five minutes. Foreground pulls use the same five-minute
+/// gate; a defaults change debounces five seconds into a
+/// pull-merge-apply-push, and only when collectable configuration
+/// actually changed. No network at all while disabled.
+- (void)start;
+
+/// Turn sync on with `password`. When no cloud copy exists, one is
+/// created from this device's configuration (the password must
+/// satisfy LCUpdaterSyncAssessPassword). When a cloud copy exists,
+/// the password must decrypt it; nothing is applied yet — the
+/// completion reports success=YES, needsConfirmation=YES and
+/// counts @{@"local", @"remote", @"merged"} (live item counts),
+/// and confirmPendingEnableWithCompletion: performs the merge.
+/// A wrong password fails without touching local or remote data.
+- (void)enableWithPassword:(NSString *)password
+                completion:(void (^)(BOOL success, BOOL needsConfirmation,
+                                     NSDictionary *_Nullable counts,
+                                     NSString *_Nullable message))completion;
+
+/// Apply and push the merge prepared by enableWithPassword: when
+/// it reported needsConfirmation. Fails when no merge is pending
+/// (for example after an app restart — enable again).
+- (void)confirmPendingEnableWithCompletion:
+    (void (^)(BOOL success, NSString *_Nullable message))completion;
+
+/// Pull, merge, apply and push now. Fails when sync is off, the
+/// token is missing, or the cached key no longer opens the cloud
+/// copy (the password was changed or reset on another device —
+/// enable again with the new password, or reset).
+- (void)syncNowWithCompletion:
+    (void (^)(BOOL success, NSString *_Nullable message))completion;
+
+/// Verify `oldPassword` against the cloud copy, then re-encrypt
+/// the merged configuration under `newPassword` (fresh salt) and
+/// push it to the same Gist. Other devices must enable again with
+/// the new password; their cached key stops working.
+- (void)changePassword:(NSString *)oldPassword
+           newPassword:(NSString *)newPassword
+            completion:(void (^)(BOOL success,
+                                 NSString *_Nullable message))completion;
+
+/// Turn sync off on this device and forget the cached key. With
+/// deleteRemote, the private Gist is deleted too; the completion
+/// then reports whether the deletion succeeded, but sync is off
+/// either way and calling again with deleteRemote=YES retries the
+/// deletion. Local configuration is never removed.
+- (void)disableDeletingRemote:(BOOL)deleteRemote
+                   completion:(void (^)(BOOL success,
+                                        NSString *_Nullable message))completion;
+
+/// Forgotten-password reset: replace the cloud copy in the same
+/// Gist with this device's configuration under `password`
+/// (creating the Gist when none exists) and turn sync on. The old
+/// cloud copy is unrecoverable afterwards; other devices must
+/// enable again with the new password.
+- (void)resetWithNewPassword:(NSString *)password
+                  completion:(void (^)(BOOL success,
+                                       NSString *_Nullable message))completion;
+
+@end
+
+NS_ASSUME_NONNULL_END

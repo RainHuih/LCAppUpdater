@@ -6,6 +6,21 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## Unreleased — Cloud Sync / 云同步
+
+- EN: Optional cross-device cloud sync (#35) via a private
+  GitHub Gist, end-to-end encrypted with a user sync password
+  (PBKDF2-HMAC-SHA256 + AES-256-CBC/HMAC-SHA256). Core sources,
+  repos, tweak sources, bindings, follows and disabled sources
+  sync by default; translation settings (including API key) and
+  interface preferences are separate opt-ins. The GitHub token
+  never syncs.
+- 新增可选跨设备云同步（#35）：私有 GitHub Gist 载体，
+  同步密码端到端加密（PBKDF2-HMAC-SHA256 +
+  AES-256-CBC/HMAC-SHA256）。核心源/仓库/插件源/绑定/关注/
+  禁用源默认同步；翻译设置（含 API Key）与界面偏好为独立
+  可选开关。GitHub Token 绝不同步。
+
 ## v2.0.1 — Self plugin recognition / 自身插件识别
 
 - EN: The Tweaks page now recognises
