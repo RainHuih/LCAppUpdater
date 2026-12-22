@@ -592,8 +592,10 @@ BOOL LCUpdaterSyncEntriesEqual(
         [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *right =
         [NSMutableDictionary dictionary];
-    for (NSArray *side in @[ lhs ?: @[], rhs ?: @[] ]) {
-        NSMutableDictionary *target = side == lhs ? left : right;
+    NSArray *sides = @[ lhs ?: @[], rhs ?: @[] ];
+    for (NSUInteger index = 0; index < sides.count; index++) {
+        NSArray *side = sides[index];
+        NSMutableDictionary *target = index == 0 ? left : right;
         if (![side isKindOfClass:[NSArray class]]) {
             return NO;
         }
