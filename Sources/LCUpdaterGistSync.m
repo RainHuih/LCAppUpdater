@@ -3272,7 +3272,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // merge itself is what they approved.
         LCSyncRemote *remote = nil;
         if (strongSelf->_pendingCreateNew) {
-            if (![strongSelf fetchRemoteWithToken:token:token
+            if (![strongSelf fetchRemoteWithToken:token
                                              etag:nil
                                            remote:&remote
                                           message:&failure]) {
@@ -3546,7 +3546,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // those layers are wiped, which the reset warning lists.
         NSString *gistId = strongSelf.gistId;
         if (!gistId &&
-            ![strongSelf findGistIdWithToken:token:token
+            ![strongSelf findGistIdWithToken:token
                                       gistId:&gistId
                                      message:&failure]) {
             [strongSelf finish:completion
