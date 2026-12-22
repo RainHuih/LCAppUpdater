@@ -101,14 +101,31 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
         [normalized isEqualToString:@"apikey"]) {
         return NO;
     }
+    // Exact names for short fragments: substring matching "auth"
+    // would strip innocent fields such as "author", and "pat"
+    // would strip "path". Long fragments match as substrings.
+    static NSSet<NSString *> *exact = nil;
     static NSArray<NSString *> *fragments = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        exact = [NSSet setWithArray:@[
+            @"auth", @"bearer", @"session", @"jwt", @"pat", @"otp",
+            @"totp", @"csrf", @"xsrf", @"pin", @"seed",
+        ]];
         fragments = @[
             @"token", @"udid", @"unlock", @"password", @"passwd", @"secret",
-            @"credential", @"authorization", @"cookie", @"apikey", @"privatekey",
+            @"credential", @"authorization", @"authentication", @"cookie",
+            @"apikey", @"privatekey", @"accesskey", @"secretkey",
+            @"signingkey", @"encryptionkey", @"masterkey", @"passphrase",
+            @"authtoken", @"authkey", @"authheader", @"authcode",
+            @"sessionid", @"sessionkey", @"sessiontoken", @"jwttoken",
+            @"bearertoken", @"githubpat", @"personalaccess",
+            @"seedphrase", @"mnemonic", @"keystore", @"keychain",
         ];
     });
+    if ([exact containsObject:normalized]) {
+        return YES;
+    }
     for (NSString *fragment in fragments) {
         if ([normalized rangeOfString:fragment].location != NSNotFound) {
             return YES;
@@ -181,12 +198,132 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
             if (!*ok) {
                 return nil;
             }
-            sanitized[key] = clean ?: [NSNull null];
+            // One canonical spelling for the translation key:
+            // api_key / ApiKey collapse to apiKey, and an exact
+            // apiKey wins over an alias regardless of key order.
+            NSString *outKey = (NSString *)key;
+            if ([kind isEqualToString:LCUpdaterSyncKindTranslation] &&
+                [LCNormalizedKey(outKey) isEqualToString:@"apikey"]) {
+                if (![outKey isEqualToString:@"apiKey"] &&
+                    sanitized[@"apiKey"]) {
+                    continue;
+                }
+                outKey = @"apiKey";
+            }
+            sanitized[outKey] = clean ?: [NSNull null];
         }
         return [sanitized copy];
     }
     *ok = NO;
     return nil;
+}
+
+/// Singleton kinds carry one blob for the whole layer; force the
+/// fixed id so two spellings dedupe instead of both applying.
+static NSString *LCSingletonIDForKind(NSString *kind) {
+    if ([kind isEqualToString:LCUpdaterSyncKindOrder]) {
+        return @"order";
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+        return @"translation";
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
+        return @"uiPrefs";
+    }
+    return nil;
+}
+
+static BOOL LCIsNonEmptyString(id _Nullable value) {
+    return [value isKindOfClass:[NSString class]] &&
+           [(NSString *)value length] > 0;
+}
+
+static BOOL LCIsStringArray(id _Nullable value) {
+    if (![value isKindOfClass:[NSArray class]]) {
+        return NO;
+    }
+    for (id item in (NSArray *)value) {
+        if (![item isKindOfClass:[NSString class]]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Basic per-kind value schema. Unknown extra fields are kept for
+/// forward compatibility, but a value whose known fields have the
+/// wrong types is dropped whole rather than half-applied.
+static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSDictionary *dict = (NSDictionary *)value;
+    if ([kind isEqualToString:LCUpdaterSyncKindSource]) {
+        return LCIsNonEmptyString(dict[@"url"]);
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
+        return LCIsNonEmptyString(dict[@"owner"]) &&
+               LCIsNonEmptyString(dict[@"repo"]);
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindTweakSource]) {
+        return [@[ @"github", @"direct", @"deb" ]
+            containsObject:dict[@"kind"] ?: @""];
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindDisabledSources]) {
+        return LCIsNonEmptyString(dict[@"key"]);
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindOrder]) {
+        return (!dict[@"json"] || LCIsStringArray(dict[@"json"])) &&
+               (!dict[@"repos"] || LCIsStringArray(dict[@"repos"]));
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+        if (dict[@"enabled"] &&
+            ![dict[@"enabled"] isKindOfClass:[NSNumber class]]) {
+            return NO;
+        }
+        if (dict[@"provider"] && !LCIsNonEmptyString(dict[@"provider"])) {
+            return NO;
+        }
+        if (dict[@"baseURL"] &&
+            ![dict[@"baseURL"] isKindOfClass:[NSString class]]) {
+            return NO;
+        }
+        id providers = dict[@"providers"];
+        if (providers && ![providers isKindOfClass:[NSDictionary class]]) {
+            return NO;
+        }
+        for (id provider in (NSDictionary *)providers ?: @{}) {
+            id entry = [(NSDictionary *)providers objectForKey:provider];
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                return NO;
+            }
+            NSDictionary *fields = (NSDictionary *)entry;
+            if ((fields[@"apiKey"] &&
+                 ![fields[@"apiKey"] isKindOfClass:[NSString class]]) ||
+                (fields[@"model"] &&
+                 ![fields[@"model"] isKindOfClass:[NSString class]])) {
+                return NO;
+            }
+        }
+        return YES;
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
+        for (NSString *field in @[
+                 @"language", @"entryMode", @"browseLayout", @"browseSort",
+                 @"sourceDetailSort",
+             ]) {
+            if (dict[field] &&
+                ![dict[field] isKindOfClass:[NSString class]]) {
+                return NO;
+            }
+        }
+        id archiveKeep = dict[@"archiveKeep"];
+        return !archiveKeep ||
+               ([archiveKeep isKindOfClass:[NSNumber class]] &&
+                !LCSyncPayloadIsBoolNumber((NSNumber *)archiveKeep));
+    }
+    // binding / follow / ignored: dictionary stores, any fields.
+    return YES;
 }
 
 static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
@@ -247,7 +384,7 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
 
     NSMutableDictionary<NSString *, id> *sanitized = [NSMutableDictionary dictionary];
     sanitized[@"kind"] = kind;
-    sanitized[@"id"] = entryID;
+    sanitized[@"id"] = LCSingletonIDForKind(kind) ?: entryID;
     sanitized[@"updatedAt"] = @(updatedAt);
     sanitized[@"deviceId"] = deviceID;
     if (deleted) {
@@ -261,7 +398,7 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
     }
     BOOL ok = YES;
     id cleanValue = LCSanitizedValue(dictionary[@"value"], kind, 1, &ok);
-    if (!ok) {
+    if (!ok || !LCValueMatchesKindSchema(cleanValue, kind)) {
         return nil;
     }
     sanitized[@"value"] = cleanValue ?: [NSNull null];
@@ -307,6 +444,14 @@ static BOOL LCCandidateWins(NSDictionary<NSString *, id> *candidate,
     long long existingTime = [existing[@"updatedAt"] longLongValue];
     if (candidateTime != existingTime) {
         return candidateTime > existingTime;
+    }
+    // Same second: a deletion beats a live entry, so an item
+    // deleted on one device cannot be resurrected by a same-second
+    // edit (or a stale copy stamped in the same second) elsewhere.
+    BOOL candidateDeleted = [candidate[@"deleted"] boolValue];
+    BOOL existingDeleted = [existing[@"deleted"] boolValue];
+    if (candidateDeleted != existingDeleted) {
+        return candidateDeleted;
     }
     NSComparisonResult deviceOrder =
         [(NSString *)candidate[@"deviceId"] compare:(NSString *)existing[@"deviceId"]];

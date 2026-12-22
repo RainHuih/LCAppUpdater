@@ -70,11 +70,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
 /// timestamp, non-JSON value, or a value exceeding the caps.
 /// Unknown top-level keys are stripped. Inside `value`, keys whose
 /// normalized name contains token, udid, unlock, password, passwd,
-/// secret, credential, authorization, cookie, privateKey or apiKey
-/// are stripped recursively —
-/// except `apiKey`/`api_key` inside a translation entry, which is
-/// the one credential the user explicitly syncs. Tombstone values
-/// are removed. Timestamps are normalized to integer epoch seconds.
+/// secret, credential, authorization/authentication, cookie,
+/// privateKey, accessKey, bearer/session/jwt markers or apiKey are
+/// stripped recursively — except the translation API key, the one
+/// credential the user explicitly syncs, which is canonicalized to
+/// the single spelling `apiKey`. Singleton kinds (order,
+/// translation, uiPrefs) are forced to their fixed ids so variants
+/// dedupe. Live values must match a basic per-kind schema (for
+/// example a source needs a string `url`). Tombstone values are
+/// removed. Timestamps are normalized to integer epoch seconds.
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
     NSDictionary<NSString *, id> *_Nullable entry);
 
@@ -83,7 +87,8 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
 /// LCUpdaterSyncMaxClockSkew ahead of `now` are clamped to
 /// now + LCUpdaterSyncMaxClockSkew and flagged in the result.
 /// The winner per (kind, id) is the entry with the greatest
-/// updatedAt, ties broken by the greater deviceId, then by the
+/// updatedAt; same-second ties go to a tombstone over a live
+/// entry, then to the greater deviceId, then by the
 /// greater canonical JSON, so both devices converge regardless of
 /// merge order. Tombstones compete like live entries; expired
 /// tombstones (older than LCUpdaterSyncTombstoneRetention) are

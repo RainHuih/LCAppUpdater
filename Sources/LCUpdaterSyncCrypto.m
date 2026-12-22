@@ -255,6 +255,97 @@ static NSSet<NSString *> *LCCommonPasswords(void) {
         @"instagram", @"youtube", @"apple", @"samsung123", @"iphone", @"android",
         @"pokemon", @"minecraft", @"fortnite", @"roblox", @"naruto123", @"lol",
         @"love123", @"lovely", @"angel", @"angela", @"baby123", @"sweetie",
+        @"qwerty12345", @"zxcvbn", @"asdf", @"qazwsxedc", @"123qweasd",
+        @"a1234567", @"abc1234", @"abcd12345", @"aaa111", @"111222",
+        @"11223344", @"12344321", @"102030", @"1122334455", @"123654",
+        @"147258", @"159753", @"123789", @"456789", @"789456", @"741852",
+        @"963852", @"520520", @"131313", @"12121212", @"12341234",
+        @"password2", @"password12", @"pass123", @"pass1234", @"passw0rd1",
+        @"p@ssword", @"p@ssw0rd123", @"changeme123", @"welcome1234",
+        @"admin1234", @"administrator1", @"root123", @"toor", @"guest123",
+        @"user123", @"test1234", @"demo123", @"sample", @"example",
+        @"secret1", @"secret12", @"mysecret", @"topsecret", @"s3cret",
+        @"letmein123", @"open123", @"sesame", @"opensesame", @"magic",
+        @"dragon123", @"monkey123", @"tiger", @"tiger123", @"lion",
+        @"bear", @"wolf", @"eagle", @"falcon", @"shark", @"snake",
+        @"panther", @"jaguar", @"cobra", @"viper", @"phoenix", @"wizard",
+        @"warrior", @"knight", @"hunter123", @"killer123", @"ghost",
+        @"shadow123", @"darkness", @"midnight", @"sunshine123", @"rainbow",
+        @"butterfly", @"flower123", @"rose", @"tulip", @"daisy", @"lily",
+        @"jasmine", @"violet", @"purple123", @"pink", @"blue123", @"green",
+        @"yellow", @"black", @"white", @"golden123", @"silver123",
+        @"diamond123", @"crystal", @"emerald", @"ruby", @"sapphire",
+        @"football123", @"baseball123", @"basketball", @"hockey123",
+        @"tennis123", @"golf", @"golf123", @"fishing", @"hunting",
+        @"racing", @"nascar", @"yankees", @"lakers", @"cowboys",
+        @"patriots", @"steelers", @"packers", @"broncos", @"raiders",
+        @"superman123", @"batman123", @"spiderman", @"ironman", @"hulk",
+        @"thor", @"avengers", @"starwars123", @"jedi", @"vader", @"yoda",
+        @"harrypotter", @"hogwarts", @"gandalf", @"frodo", @"matrix",
+        @"terminator", @"robocop", @"predator", @"alien", @"avatar",
+        @"michael123", @"jennifer123", @"jessica123", @"ashley", @"amanda",
+        @"nicole", @"michelle", @"kimberly", @"elizabeth", @"rebecca",
+        @"samantha", @"stephanie", @"christina", @"danielle", @"rachel",
+        @"lauren", @"megan", @"brittany", @"amber", @"crystal123",
+        @"andrew", @"joshua", @"matthew", @"nicholas", @"jonathan",
+        @"christopher", @"anthony", @"william", @"richard", @"charles",
+        @"joseph", @"thomas123", @"donald", @"george", @"kenneth",
+        @"steven", @"edward", @"brian", @"ronald", @"kevin", @"jason",
+        @"jeffrey", @"ryan", @"jacob", @"gary", @"eric", @"stephen",
+        @"jonathan123", @"larry", @"justin", @"scott", @"brandon",
+        @"benjamin", @"samuel", @"gregory", @"alexander", @"patrick",
+        @"frank", @"raymond", @"jack", @"dennis", @"jerry", @"tyler",
+        @"aaron", @"jose", @"adam", @"nathan", @"henry", @"douglas",
+        @"zachary", @"kyle", @"noah", @"ethan", @"jeremy", @"walter",
+        @"christian", @"keith", @"roger", @"terry", @"austin", @"sean",
+        @"gerald", @"carl", @"harold", @"jordan123", @"bryan", @"billy",
+        @"bruce", @"gabriel", @"logan", @"alan", @"juan", @"albert",
+        @"willie", @"philip", @"arthur", @"lawrence", @"dylan", @"jesse",
+        @"jordan23", @"mickey", @"minnie", @"donald123", @"goofy",
+        @"scooby", @"pokemon123", @"pikachu", @"charizard", @"mario",
+        @"luigi", @"zelda", @"sonic", @"minecraft123", @"fortnite123",
+        @"roblox123", @"gamer", @"gaming", @"player", @"winner",
+        @"champion", @"legend", @"master123", @"king", @"queen",
+        @"prince", @"princess123", @"royal", @"crown", @"throne",
+        @"computer123", @"internet123", @"google123", @"yahoo", @"hotmail",
+        @"gmail", @"outlook", @"facebook123", @"twitter123", @"instagram123",
+        @"youtube123", @"netflix", @"spotify", @"amazon", @"microsoft",
+        @"apple1234", @"iphone123", @"android123", @"samsung1234",
+        @"huawei", @"xiaomi", @"oppo", @"vivo", @"lenovo", @"dell",
+        @"summer123", @"winter123", @"spring123", @"autumn123", @"fall",
+        @"january", @"february", @"march", @"april", @"may123", @"june",
+        @"july", @"august", @"september", @"october", @"november",
+        @"december", @"monday", @"tuesday", @"wednesday", @"thursday",
+        @"friday", @"saturday", @"sunday", @"happy1234", @"smile",
+        @"smiley", @"laugh", @"funny", @"crazy", @"cool123", @"awesome",
+        @"amazing", @"beautiful", @"pretty", @"sexy", @"hot123", @"love",
+        @"loveme", @"iloveyou123", @"sweet", @"sweet123", @"honey",
+        @"darling", @"baby", @"babygirl", @"cutie", @"angel123",
+        @"devil", @"demon", @"hell", @"heaven", @"god123", @"jesus",
+        @"christ", @"bible", @"church", @"faith", @"hope", @"grace",
+        @"mercy", @"blessed", @"spirit", @"soul", @"heart", @"forever",
+        @"always", @"never", @"dream", @"dreamer", @"wish", @"star",
+        @"moon", @"sun123", @"earth", @"mars", @"venus", @"jupiter",
+        @"galaxy", @"cosmos", @"universe", @"planet", @"ocean", @"sea",
+        @"river", @"lake", @"mountain", @"forest", @"island", @"beach",
+        @"sunset", @"sunrise", @"thunder", @"lightning", @"storm",
+        @"rain123", @"snow", @"snow123", @"fire123", @"flame", @"blaze",
+        @"inferno", @"phoenix123", @"dragonfly", @"firefly", @"butter",
+        @"chocolate", @"coffee", @"coffee123", @"tea123", @"beer",
+        @"wine", @"whiskey", @"vodka", @"pizza", @"burger", @"cookie",
+        @"candy", @"sugar", @"honey123", @"peanut", @"banana123",
+        @"orange123", @"strawberry", @"cherry", @"peach", @"mango",
+        @"lemon", @"melon", @"grape", @"kiwi", @"panda", @"koala",
+        @"tiger1234", @"elephant", @"giraffe", @"zebra", @"horse",
+        @"dog123", @"cat123", @"puppy", @"kitty", @"rabbit", @"bunny",
+        @"turtle", @"fish123", @"shark123", @"whale", @"dolphin",
+        @"penguin", @"owl123", @"fox123", @"deer", @"moose", @"buffalo",
+        @"woaini123", @"5201314520", @"1314521", @"5211314", @"7758258",
+        @"123456789a", @"a123456789", @"aa123123", @"abc123456",
+        @"q1234567", @"qq123123", @"woaini520", @"xiaomi123", @"huawei123",
+        @"taobao", @"weixin", @"alipay", @"baidu", @"tencent", @"wang123",
+        @"li123456", @"zhang123", @"liu123", @"chen123", @"yang123",
+        @"huang123", @"zhou123", @"wu123456", @"xu123456", @"sun123456",
     ]];
 }
 
@@ -288,15 +379,48 @@ static NSString *LCStrippingTrailingNonLetters(NSString *string) {
     return [string substringToIndex:end];
 }
 
+static NSString *LCStrippingLeadingNonLetters(NSString *string) {
+    NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
+    NSUInteger start = 0;
+    while (start < string.length &&
+           ![letters characterIsMember:[string characterAtIndex:start]]) {
+        start++;
+    }
+    return [string substringFromIndex:start];
+}
+
+/// Letters only: Password2026! / 2026Password! / P@ssw0rd!2026
+/// all reduce to the dictionary word they decorate. Leet decoding
+/// runs first so @/0/1 substitutions become letters before the
+/// digit/symbol strip; the raw letters-only form is also tried so
+/// a trailing digit that is not leet (Summer2) still reduces.
+static NSString *LCLettersOnly(NSString *string) {
+    NSCharacterSet *letters = [NSCharacterSet letterCharacterSet];
+    NSMutableString *result = [NSMutableString stringWithCapacity:string.length];
+    for (NSUInteger i = 0; i < string.length; i++) {
+        unichar c = [string characterAtIndex:i];
+        if ([letters characterIsMember:c]) {
+            [result appendFormat:@"%C", c];
+        }
+    }
+    return result;
+}
+
 static BOOL LCIsCommonPassword(NSString *password) {
     NSString *lower = [password lowercaseString];
     NSSet<NSString *> *common = LCCommonPasswords();
+    NSString *leet = LCLeetDecoded(lower);
     NSArray<NSString *> *candidates = @[
         lower,
         LCStrippingTrailingNonLetters(lower),
-        LCLeetDecoded(lower),
-        LCStrippingTrailingNonLetters(LCLeetDecoded(lower)),
+        LCStrippingLeadingNonLetters(
+            LCStrippingTrailingNonLetters(lower)),
+        leet,
+        LCStrippingTrailingNonLetters(leet),
+        LCStrippingLeadingNonLetters(LCStrippingTrailingNonLetters(leet)),
         LCLeetDecoded(LCStrippingTrailingNonLetters(lower)),
+        LCLettersOnly(lower),
+        LCLettersOnly(leet),
     ];
     for (NSString *candidate in candidates) {
         if (candidate.length > 0 && [common containsObject:candidate]) {
@@ -398,6 +522,15 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
     }
 
     NSUInteger length = password.length;
+    if (length > kSyncCryptoMaxPasswordCharacters) {
+        // Reject before the O(n^2) repeat scan and set building:
+        // a pasted megabyte must not stall the strength readout.
+        assessment.score = 0;
+        assessment.issues = LCUpdaterSyncPasswordIssueTooLong;
+        assessment.issueCodes = @[ @"tooLong" ];
+        assessment.acceptable = NO;
+        return assessment;
+    }
     BOOL hasLower = NO, hasUpper = NO, hasDigit = NO, hasSymbol = NO;
     NSCharacterSet *lowerSet = [NSCharacterSet lowercaseLetterCharacterSet];
     NSCharacterSet *upperSet = [NSCharacterSet uppercaseLetterCharacterSet];
