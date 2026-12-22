@@ -77,6 +77,8 @@ static NSString *const kSyncGistDeviceIdKey = @"LCAppUpdaterSyncDeviceId";
 static NSString *const kSyncGistMetaKey = @"LCAppUpdaterSyncMeta";
 static NSString *const kSyncGistClockWarnedKey =
     @"LCAppUpdaterSyncClockWarnedAt";
+static NSString *const kSyncGistConflictWarnedKey =
+    @"LCAppUpdaterSyncConflictWarnedAt";
 static NSString *const kSyncGistDisabledSourcesKey = @"LCAppUpdaterDisabledSources";
 static NSString *const kSyncGistSourceDetailSortKey = @"LCAppUpdaterSourceDetailSort";
 static NSString *const kSyncGistTranslationBaseURLKey =
@@ -138,6 +140,10 @@ static NSString *const kSyncGistMsgCloudNotFound =
     @"The cloud copy was not found for this GitHub account. Check the token account, then enable Cloud Sync again to create a new copy.";
 static NSString *const kSyncGistMsgEditedDuringSync =
     @"Settings changed during sync and will be pushed on the next sync.";
+static NSString *const kSyncGistMsgConflictLoss =
+    @"Some changes on this device were overwritten by newer changes from another device during sync.";
+static NSString *const kSyncGistMsgVerifyFailed =
+    @"The cloud copy could not be verified after pushing. Cloud Sync will check again on the next sync.";
 
 typedef void (^LCSyncCompletion)(BOOL success, NSString *_Nullable message);
 typedef void (^LCSyncEnableCompletion)(BOOL success, BOOL needsConfirmation,
@@ -596,6 +602,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                deferChanged:NO
                                                       dirty:NULL
                                                genuineDirty:&genuineDirty
+                                            genuineKeys:nil
                                             incompleteKinds:nil];
                 if (genuineDirty) {
                     [strongSelf scheduleAutoSync];
@@ -1177,6 +1184,9 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                deferChanged:(BOOL)deferChanged
                                                       dirty:(BOOL *_Nullable)dirty
                                                genuineDirty:(BOOL *_Nullable)genuineDirty
+                                                genuineKeys:
+                                                    (NSMutableSet<NSString *> *_Nullable)
+                                                        genuineKeys
                                             incompleteKinds:
                                                 (NSMutableSet<NSString *> *_Nullable)
                                                     incompleteKinds {
@@ -1197,6 +1207,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *hash = LCValueHash(raw[@"value"]);
         long long updatedAt;
         NSString *entryDevice = device;
+        BOOL genuineEdit = NO;
         if (record && ![record[@"del"] boolValue] &&
             [record[@"h"] isEqualToString:hash ?: @""] &&
             ![record[@"a"] boolValue]) {
@@ -1224,6 +1235,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             updatedAt = [record[@"t"] longLongValue] + 1;
             changed = YES;
             genuineChanged = YES;
+            genuineEdit = YES;
         } else {
             updatedAt = now;
             if (record) {
@@ -1234,6 +1246,10 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             changed = YES;
             genuineChanged = YES;
+            genuineEdit = YES;
+        }
+        if (genuineEdit && genuineKeys) {
+            [genuineKeys addObject:key];
         }
         [entries addObject:@{
             @"kind" : raw[@"kind"],
@@ -1259,6 +1275,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         long long updatedAt;
         NSString *entryDevice;
+        BOOL genuineEdit = NO;
         if ([record[@"del"] boolValue]) {
             updatedAt = [record[@"t"] longLongValue];
             entryDevice = record[@"d"];
@@ -1274,11 +1291,16 @@ didCompleteWithError:(NSError *_Nullable)error {
             entryDevice = device;
             changed = YES;
             genuineChanged = YES;
+            genuineEdit = YES;
         } else {
             updatedAt = MAX(now, [record[@"t"] longLongValue] + 1);
             entryDevice = device;
             changed = YES;
             genuineChanged = YES;
+            genuineEdit = YES;
+        }
+        if (genuineEdit && genuineKeys) {
+            [genuineKeys addObject:key];
         }
         [entries addObject:@{
             @"kind" : kind,
@@ -1898,6 +1920,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                              deferChanged:deferChanged
                                                     dirty:NULL
                                              genuineDirty:NULL
+                                          genuineKeys:nil
                                           incompleteKinds:incomplete];
     // An entry edited during the round-trip differs from the
     // merged snapshot; deferral stamps (epoch 1 / last-synced+1)
@@ -1947,6 +1970,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                              deferChanged:NO
                                                     dirty:NULL
                                              genuineDirty:NULL
+                                          genuineKeys:nil
                                           incompleteKinds:incomplete];
     LCUpdaterSyncMergeResult *afterResult =
         LCUpdaterSyncMergeEntries(after, final, [NSDate date]);
@@ -2590,7 +2614,11 @@ didCompleteWithError:(NSError *_Nullable)error {
          iterations:(NSUInteger)iterations
           outGistId:(NSString *_Nullable *_Nullable)outGistId
             outETag:(NSString *_Nullable *_Nullable)outETag
+             pushed:(BOOL *_Nullable)pushed
             message:(NSString *_Nullable *_Nullable)message {
+    if (pushed) {
+        *pushed = NO;
+    }
     if (!force && remoteEntries &&
         [LCCanonicalJSONString(entries) isEqualToString:
                                            LCCanonicalJSONString(
@@ -2608,12 +2636,16 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (!envelope) {
         return NO;
     }
-    return [self pushEnvelope:envelope
+    BOOL ok = [self pushEnvelope:envelope
                         token:token
                        gistId:gistId
                     outGistId:outGistId
                       outETag:outETag
                       message:message];
+    if (ok && pushed) {
+        *pushed = YES;
+    }
+    return ok;
 }
 
 
@@ -2655,6 +2687,27 @@ didCompleteWithError:(NSError *_Nullable)error {
     return kSyncGistMsgClockClamp;
 }
 
+/// Conflict-loss warning, throttled to once per day like the
+/// clock warning: the loss itself is logged every time, but a
+/// device pair editing the same items daily must not pin the
+/// status row to "Failed" forever. Only call when the warning
+/// will actually be shown, so throttling is not consumed by a
+/// higher-priority warning.
+- (NSString *_Nullable)conflictLossWarning:(NSUInteger)losses {
+    if (!losses) {
+        return nil;
+    }
+    LCUpdaterLog(@"Cloud Sync conflict: %lu local change(s) overwritten",
+                 (unsigned long)losses);
+    double last = [[self defaults] doubleForKey:kSyncGistConflictWarnedKey];
+    double now = [[NSDate date] timeIntervalSince1970];
+    if (last > 0 && now - last < 24 * 60 * 60) {
+        return nil;
+    }
+    [self setDefaultsObject:@(now) forKey:kSyncGistConflictWarnedKey];
+    return kSyncGistMsgConflictLoss;
+}
+
 /// Push `merged`, apply it, and if the user edited during the
 /// round-trip (final != pushed), re-fetch, re-merge and push
 /// again, up to three rounds. This is the single exit path for
@@ -2681,6 +2734,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                  outETag:(NSString *_Nullable *_Nullable)outETag
                  mismatch:(BOOL *_Nullable)mismatch
              clockClamped:(BOOL *_Nullable)clockClamped
+              genuineKeys:(NSSet<NSString *> *_Nullable)genuineKeys
+           conflictLosses:(NSUInteger *_Nullable)conflictLosses
                   warning:(NSString *_Nullable *_Nullable)warning
                   message:(NSString *_Nullable *_Nullable)message {
     NSArray<NSDictionary *> *currentMerged = merged;
@@ -2692,6 +2747,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     for (NSUInteger round = 0; round < 3; round++) {
         NSString *pushedGistId = nil;
         NSString *pushedETag = currentETag;
+        BOOL didPush = NO;
         if (![self pushEntries:currentMerged
                  remoteEntries:currentRemote
                          force:currentForce
@@ -2702,6 +2758,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                     iterations:iterations
                      outGistId:&pushedGistId
                        outETag:&pushedETag
+                        pushed:&didPush
                        message:message]) {
             return NO;
         }
@@ -2713,16 +2770,79 @@ didCompleteWithError:(NSError *_Nullable)error {
                       deferChanged:deferChanged
                    incompleteKinds:incomplete
                           mismatch:&mismatched];
-        if ([LCCanonicalJSONString(final)
-                isEqualToString:LCCanonicalJSONString(currentMerged) ?: @""]) {
+        // Read back what we just pushed: Gist PATCH is
+        // unconditional, so another device pushing in the
+        // fetch-PATCH window silently overwrites our copy.
+        // A mismatch re-enters the converge loop (bounded by
+        // the same three rounds) instead of certifying the
+        // overwritten state via meta/ETag.
+        BOOL overwritten = NO;
+        BOOL verifyFailed = NO;
+        NSArray<NSDictionary *> *overwrittenRemote = nil;
+        NSString *overwrittenETag = nil;
+        if (didPush && currentGistId.length) {
+            LCSyncRemote *readback = nil;
+            NSString *readbackFailure = nil;
+            if (![self fetchGist:currentGistId
+token: <redacted>
+                            etag:nil
+                          remote:&readback
+                         message:&readbackFailure] ||
+                readback.notFound) {
+                verifyFailed = YES;
+            } else {
+                LCUpdaterSyncMergeResult *parsed =
+                    [self parseEnvelope:readback.envelope
+                                keyData:keyData
+                                   salt:salt
+                             iterations:iterations
+                                message:&readbackFailure];
+                if (!parsed) {
+                    // Includes a concurrent password change:
+                    // our push landed but cannot be verified
+                    // under this key. Surface it and let the
+                    // next sync re-check from scratch.
+                    verifyFailed = YES;
+                } else {
+                    if (clockClamped && parsed.clockClamped) {
+                        *clockClamped = YES;
+                    }
+                    // Clock-clamped entries cannot be compared
+                    // byte-for-byte; treat as verified rather
+                    // than looping on a false overwrite.
+                    if (!parsed.clockClamped &&
+                        !LCUpdaterSyncEntriesEqual(parsed.entries,
+                                                   currentMerged)) {
+                        overwritten = YES;
+                        overwrittenRemote = parsed.entries;
+                        overwrittenETag = readback.etag;
+                    } else if (readback.etag) {
+                        currentETag = readback.etag;
+                    }
+                }
+            }
+            if (verifyFailed) {
+                LCUpdaterLog(@"Cloud Sync readback verify failed: %@",
+                             readbackFailure ?: @"not found");
+            }
+        }
+        BOOL settled = [LCCanonicalJSONString(final)
+            isEqualToString:LCCanonicalJSONString(currentMerged) ?: @""];
+        if (settled && !overwritten) {
             if (outGistId) {
                 *outGistId = currentGistId;
             }
             if (outETag) {
-                *outETag = currentETag;
+                *outETag = verifyFailed ? nil : currentETag;
             }
             if (mismatch) {
                 *mismatch = mismatched;
+            }
+            if (verifyFailed) {
+                if (warning) {
+                    *warning = kSyncGistMsgVerifyFailed;
+                }
+                [self scheduleAutoSync];
             }
             return YES;
         }
@@ -2740,14 +2860,48 @@ didCompleteWithError:(NSError *_Nullable)error {
                 *mismatch = mismatched;
             }
             if (warning) {
-                *warning = kSyncGistMsgEditedDuringSync;
+                *warning = verifyFailed ? kSyncGistMsgVerifyFailed
+                                        : kSyncGistMsgEditedDuringSync;
             }
             [self scheduleAutoSync];
             return YES;
         }
-        // Edited during the round-trip: re-fetch and re-merge
+        // Edited during the round-trip (or overwritten by
+        // another device, detected by readback): re-merge
         // before pushing again, so a concurrent remote edit is
         // merged rather than overwritten by the stale snapshot.
+        if (overwritten) {
+            NSMutableSet<NSString *> *freshIncomplete = [NSMutableSet set];
+            NSMutableSet<NSString *> *freshGenuine = [NSMutableSet set];
+            NSArray<NSDictionary *> *local =
+                [self collectLocalEntriesDeferUnseen:NO
+                                        deferChanged:NO
+                                               dirty:NULL
+                                        genuineDirty:NULL
+                                         genuineKeys:freshGenuine
+                                     incompleteKinds:freshIncomplete];
+            [incomplete setSet:freshIncomplete];
+            LCUpdaterSyncMergeResult *remerged = LCUpdaterSyncMergeEntries(
+                local, overwrittenRemote, [NSDate date]);
+            if (clockClamped && remerged.clockClamped) {
+                *clockClamped = YES;
+            }
+            if (conflictLosses) {
+                NSMutableSet<NSString *> *keys =
+                    [NSMutableSet setWithSet:genuineKeys ?: [NSSet set]];
+                [keys unionSet:freshGenuine];
+                *conflictLosses += LCUpdaterSyncConflictLossCount(
+                    local, remerged.entries, keys);
+            }
+            currentMerged = remerged.entries;
+            currentRemote = overwrittenRemote;
+            currentETag = overwrittenETag;
+            currentForce = NO;
+            deferUnseen = NO;
+            deferChanged = NO;
+            continue;
+        }
+        // before pushing again, so a concurrent remote edit is
         LCSyncRemote *remote = nil;
         NSString *failure = nil;
         if (![self fetchGist:currentGistId
@@ -2786,17 +2940,23 @@ didCompleteWithError:(NSError *_Nullable)error {
             currentETag = remote.etag;
         }
         NSMutableSet<NSString *> *freshIncomplete = [NSMutableSet set];
+        NSMutableSet<NSString *> *freshGenuine = [NSMutableSet set];
         NSArray<NSDictionary *> *local =
             [self collectLocalEntriesDeferUnseen:NO
                                     deferChanged:NO
                                            dirty:NULL
                                     genuineDirty:NULL
+                                 genuineKeys:freshGenuine
                                  incompleteKinds:freshIncomplete];
         [incomplete setSet:freshIncomplete];
         LCUpdaterSyncMergeResult *remerged =
             LCUpdaterSyncMergeEntries(local, freshRemote, [NSDate date]);
         if (clockClamped && remerged.clockClamped) {
             *clockClamped = YES;
+        }
+        if (conflictLosses && freshGenuine.count) {
+            *conflictLosses += LCUpdaterSyncConflictLossCount(
+                local, remerged.entries, freshGenuine);
         }
         currentMerged = remerged.entries;
         currentRemote = remote.notFound ? nil : freshRemote;
@@ -2877,12 +3037,14 @@ didCompleteWithError:(NSError *_Nullable)error {
     // take the ETag fast path and skip decrypt/merge entirely.
     NSArray *localEntries = nil;
     NSMutableSet *incomplete = [NSMutableSet set];
+    NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
     BOOL dirty = YES;
     if (!metaEmpty) {
         localEntries = [self collectLocalEntriesDeferUnseen:NO
                                                       deferChanged:NO
                                                       dirty:&dirty
                                                       genuineDirty:NULL
+                                            genuineKeys:genuineKeys
                                             incompleteKinds:incomplete];
     }
     LCSyncRemote *remote = nil;
@@ -2942,11 +3104,14 @@ didCompleteWithError:(NSError *_Nullable)error {
                                            deferChanged:NO
                                            dirty:NULL
                                            genuineDirty:NULL
+                                 genuineKeys:genuineKeys
                                  incompleteKinds:incomplete];
     }
     LCUpdaterSyncMergeResult *merged =
         LCUpdaterSyncMergeEntries(localEntries, remoteEntries, [NSDate date]);
     clockClamped = clockClamped || merged.clockClamped;
+    NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+        localEntries, merged.entries, genuineKeys);
 
     NSString *outGistId = nil;
     NSString *outETag = remote.etag;
@@ -2968,6 +3133,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                         outETag:&outETag
                         mismatch:&mismatch
                     clockClamped:&clockClamped
+                     genuineKeys:genuineKeys
+                  conflictLosses:&conflictLosses
                          warning:&convergeWarning
                          message:&failure]) {
         if (message) {
@@ -2977,8 +3144,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         return NO;
     }
     NSString *warning = convergeWarning
-        ?: ([self clockClampWarning:clockClamped]
-                ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
+        ?: ([self conflictLossWarning:conflictLosses]
+                ?: ([self clockClampWarning:clockClamped]
+                        ?: (mismatch ? kSyncGistMsgApplyWarning : nil)));
     warning = [self preferredWarning:warning];
     [self persistEnabled:YES
                   gistId:outGistId ?: remote.gistId
@@ -3066,6 +3234,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                               deferChanged:NO
                                                      dirty:NULL
                                               genuineDirty:NULL
+                                           genuineKeys:nil
                                            incompleteKinds:incomplete];
             LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
                 local, @[], [NSDate date]);
@@ -3117,6 +3286,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                       outETag:&outETag
                                       mismatch:&mismatch
                                   clockClamped:NULL
+                                       genuineKeys:nil
+                                       conflictLosses:NULL
                                        warning:&convergeWarning
                                        message:&failure]) {
                 finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
@@ -3174,6 +3345,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                  deferChanged:deferChanged
                                                  dirty:NULL
                                                  genuineDirty:NULL
+                                       genuineKeys:nil
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, parsed.entries, [NSDate date]);
@@ -3226,6 +3398,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                   outETag:&outETag
                                   mismatch:&mismatch
                               clockClamped:&clockClamped
+                                   genuineKeys:nil
+                                   conflictLosses:NULL
                                    warning:&convergeWarning
                                    message:&failure]) {
             finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
@@ -3334,6 +3508,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                               deferChanged:strongSelf->_pendingDeferChanged
                                      dirty:NULL
                               genuineDirty:NULL
+                           genuineKeys:nil
                            incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, remoteEntries, [NSDate date]);
@@ -3360,6 +3535,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                   outETag:&outETag
                                   mismatch:&mismatch
                               clockClamped:&clockClamped
+                                   genuineKeys:nil
+                                   conflictLosses:NULL
                                    warning:&convergeWarning
                                    message:&failure]) {
             [strongSelf finish:completion
@@ -3467,6 +3644,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                  deferChanged:NO
                                                  dirty:NULL
                                                  genuineDirty:NULL
+                                       genuineKeys:nil
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, parsed.entries, [NSDate date]);
@@ -3492,6 +3670,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                   outETag:&outETag
                                   mismatch:&mismatch
                               clockClamped:&clockClamped
+                                   genuineKeys:nil
+                                   conflictLosses:NULL
                                    warning:&convergeWarning
                                    message:&failure]) {
             // Remote still opens with the old password unless the
@@ -3583,6 +3763,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                   deferChanged:NO
                                                          dirty:NULL
                                                   genuineDirty:NULL
+                                               genuineKeys:nil
                                                incompleteKinds:incomplete];
                             NSSet *included = [strongSelf includedKinds];
                             NSMutableArray *carry =
@@ -3631,6 +3812,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                                           deferChanged:NO
                                                  dirty:NULL
                                           genuineDirty:NULL
+                                       genuineKeys:nil
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged =
             LCUpdaterSyncMergeEntries(local, carryOver, [NSDate date]);
@@ -3655,6 +3837,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                   outETag:&outETag
                                   mismatch:&mismatch
                               clockClamped:NULL
+                                   genuineKeys:nil
+                                   conflictLosses:NULL
                                    warning:&convergeWarning
                                    message:&failure]) {
             if (gistId &&
@@ -3678,6 +3862,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                           outETag:&outETag
                                           mismatch:&mismatch
                                       clockClamped:NULL
+                                           genuineKeys:nil
+                                           conflictLosses:NULL
                                            warning:&convergeWarning
                                            message:&failure]) {
                     [strongSelf finish:completion
