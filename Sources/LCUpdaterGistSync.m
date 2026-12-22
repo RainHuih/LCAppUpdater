@@ -2784,7 +2784,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             LCSyncRemote *readback = nil;
             NSString *readbackFailure = nil;
             if (![self fetchGist:currentGistId
-token: <redacted>
+                             token:token
                             etag:nil
                           remote:&readback
                          message:&readbackFailure] ||
