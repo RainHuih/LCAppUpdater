@@ -59,43 +59,58 @@ Chinese, kept in the language they were originally written in.
   地址/Key 配置下合并，手动失败弹窗只在页面仍是当前
   可见顶层页面时呈现，不再只看是否还在窗口里。
 
-- EN: Source refresh zombies and Browse retry: a fetch
-  finishing after its build deadline no longer records
-  health or notes a GitHub rate limit, so it cannot
-  overwrite a newer build's state; its success may still
-  refresh the disk cache when that cache predates the
-  build, so tail sources that always finish late stop
-  starving with an ever-older cache. Browse now retries
-  (throttled) when a complete snapshot has every enabled
-  source in error or is older than the cache TTL,
-  instead of treating it as loaded forever.
-- 源刷新僵尸请求与 Browse 重试：构建截止后才完成的抓取
-  不再记录健康状态、也不再标记 GitHub 限流，无法覆盖
-  更新构建的状态；其成功结果仍可在缓存早于本次构建时
-  刷新磁盘缓存，总排在队尾、总迟到的源不再饿死、缓存
-  不再无限变旧。Browse 在完整快照的全部启用源都报错、
-  或快照超过缓存 TTL 时会（限流地）重试，不再把它当作
-  已加载而永远不重试。
+- EN: Source refresh zombies, tail sources and Browse
+  retry: a fetch finishing after its build deadline no
+  longer records health or notes a GitHub rate limit, so
+  it cannot overwrite a newer build's state; its success
+  may still refresh the disk cache only when that cache
+  still exists and predates the build, so a deleted
+  source's cache is never resurrected. Fetches enqueue
+  oldest-refreshed first, JSON and GitHub interleaved,
+  so tail sources stop timing out queued every build.
+  Every published snapshot now broadcasts to all pages
+  and the badge (config restore and stale-rebuild
+  results included), and the rebuild cap never
+  overwrites a newer publish with a discarded build.
+  Browse retries (throttled) when any enabled source is
+  in error, never refreshed, or past the cache TTL,
+  instead of treating a partial failure as loaded
+  forever; cache-only snapshots report the newest cache
+  time, never a fabricated now.
+- 源刷新僵尸请求、队尾源与 Browse 重试：构建截止后才
+  完成的抓取不再记录健康状态、也不再标记 GitHub 限流，
+  无法覆盖更新构建的状态；其成功结果仅在磁盘缓存仍
+  存在且早于本次构建时才可刷新缓存，已删除源的缓存
+  不会被复活。抓取按上次刷新时间从旧到新入队，JSON 与
+  GitHub 交错，队尾源不再每次构建都排队超时。每个发布
+  的快照现在都会广播到全部页面和角标（含配置恢复与
+  过期重建结果），重建上限也不会用被丢弃的构建覆盖
+  更新的发布。Browse 在任一启用源报错、从未刷新或超过
+  缓存 TTL 时会（限流地）重试，不再把部分失败当作已
+  加载而永远不重试；仅缓存快照报告最新缓存时间，不再
+  伪造当前时间。
 
-- EN: Translation account errors (HTTP 401/402/403, quota /
-  insufficient balance) no longer storm: the first failure
+- EN: Phrase-classified translation account errors
+  (auth / payment / quota / insufficient-balance wording,
+  including in a 200 body; a plain HTTP 401/402/403 alone
+  does not trip it) no longer storm: the first failure
   trips a circuit breaker, repeat requests for the same
   provider/base/model/key fail fast without a network
   request until the config changes or a 5-minute cooldown
-  passes, and manual failure alerts coalesce to one per
-  distinct error instead of one per row.
-- 翻译账号类错误（HTTP 401/402/403、额度/余额不足）不再
-  连环弹窗：首次失败触发熔断，相同服务商/地址/模型/Key
-  的后续请求直接失败、不再发网络请求，直到配置变更或
-  5 分钟冷却结束；手动失败弹窗按错误合并为一次，不再
-  每行弹一次。
+  passes, HTTP 429 breaks for 60 seconds, and manual
+  failure alerts coalesce instead of one per row.
+- 短语分类的翻译账号类错误（鉴权/付费/额度/余额不足
+  措辞，含 200 响应体；普通 HTTP 401/402/403 本身不
+  触发）不再连环弹窗：首次失败触发熔断，相同服务商/
+  地址/模型/Key 的后续请求直接失败、不再发网络请求，
+  直到配置变更或 5 分钟冷却结束，HTTP 429 熔断 60 秒，
+  手动失败弹窗合并为一次、不再每行弹一次。
 
 - EN: A source fetch that finishes after its build's
-  deadline no longer writes the disk cache, records health,
-  or persists the GitHub tweak-asset marker: the late
-  success is dropped and reported as the usual timeout /
-  cache fallback, so it cannot overwrite a newer build's
-  fresher cache or certify stale data as fresh. Browse's
+  deadline no longer records health or persists the
+  GitHub tweak-asset marker, and its result is reported
+  as the usual timeout / cache fallback, so it cannot
+  certify stale data as fresh. Browse's
   empty state no longer sticks on Loading when a load
   completes with an unchanged snapshot (no sources, all
   disabled, identical cache paint). Waiters already
@@ -103,10 +118,9 @@ Chinese, kept in the language they were originally written in.
   released immediately instead of being held through every
   stale rebuild, so refresh spinners end promptly; only
   unsatisfied waiters wait for the rebuild.
-- 源抓取在构建截止时间之后才完成时，不再写磁盘缓存、
-  记录健康状态或持久化 GitHub tweak 资源标记：迟到的
-  成功结果被丢弃，按常规超时/缓存回退报告，无法覆盖
-  更新构建的更新缓存，也不会把过期数据认证为新鲜。
+- 源抓取在构建截止时间之后才完成时，不再记录健康状态
+  或持久化 GitHub tweak 资源标记，迟到的成功结果按
+  常规超时/缓存回退报告，不会把过期数据认证为新鲜。
   加载以未变化的快照完成时（无源、全部禁用、缓存渲染
   与结果相同），Browse 空状态不再卡在 Loading。已被
   因状态变更而丢弃的构建满足的等待方立即释放，不再
