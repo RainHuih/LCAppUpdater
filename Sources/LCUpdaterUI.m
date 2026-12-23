@@ -5620,8 +5620,14 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
         return;
     }
     _translating = YES;
+    // Never reload synchronously: auto-translate starts from
+    // viewDidLoad/viewWillAppear/viewDidLayoutSubviews (via
+    // reloadAppHeader), and the reload block rebuilds the header
+    // and calls reloadData. Doing that nested inside layout /
+    // page-load re-enters UIKit table updates and crashes on
+    // device (#38). Defer to the next main-queue turn.
     if (reload) {
-        reload();
+        dispatch_async(dispatch_get_main_queue(), reload);
     }
     NSUInteger generation = _generation;
     NSString *language = _language;
@@ -5643,7 +5649,7 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
         if (firstError.length && !descriptionResult.length &&
             !subtitleResult.length) {
             if (reload) {
-                reload();
+                dispatch_async(dispatch_get_main_queue(), reload);
             }
             if (manual && host) {
                 UIAlertController *alert = [UIAlertController
@@ -5666,7 +5672,7 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
         translator->_incomplete = firstError.length > 0;
         translator->_showing = YES;
         if (reload) {
-            reload();
+            dispatch_async(dispatch_get_main_queue(), reload);
         }
     };
     if (_needsDescription) {
@@ -5711,14 +5717,14 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
     if (_showing) {
         _showing = NO;
         if (reload) {
-            reload();
+            dispatch_async(dispatch_get_main_queue(), reload);
         }
         return;
     }
     if ([self hasTranslation] && !_incomplete) {
         _showing = YES;
         if (reload) {
-            reload();
+            dispatch_async(dispatch_get_main_queue(), reload);
         }
         return;
     }

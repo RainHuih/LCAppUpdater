@@ -1206,7 +1206,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         LCSourceVersion *translateVersion = version;
         cell.translateHandler = ^{
             [weakSelfForExpand translateNotesForRow:expandRow
-                                            version:translateVersion];
+                                            version:translateVersion
+                                             manual:YES];
         };
         // Auto-translate: key configured + language differs, no
         // manual tap needed. Once per row per page visit; a
@@ -1226,7 +1227,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                     return;
                 }
                 [controller translateNotesForRow:expandRow
-                                         version:translateVersion];
+                                         version:translateVersion
+                                          manual:NO];
             });
         }
     } else {
@@ -1310,6 +1312,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 
 - (void)reloadVersionRow:(NSInteger)versionIndex {
+    if (!self.isViewLoaded) {
+        return;
+    }
     NSInteger row = versionIndex;
     if ([self versionsCollapsed]) {
         row = (NSInteger)[[self collapsedVersionIndexes]
@@ -1318,13 +1323,26 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             return;
         }
     }
+    NSInteger section = [self versionsSectionIndex];
+    // A snapshot refresh / description reload may have replaced
+    // the table's cached counts since this row was captured;
+    // reloadRows against a stale count is an invalid-update
+    // crash. Fall back to a full reload when out of bounds.
+    if (section < 0 || section >= [self.tableView numberOfSections] ||
+        row < 0 || row >= [self.tableView numberOfRowsInSection:section]) {
+        [self.tableView reloadData];
+        return;
+    }
     [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row
-        inSection:[self versionsSectionIndex]]]
-                          withRowAnimation:UITableViewRowAnimationAutomatic];
+        inSection:section]]
+                          withRowAnimation:self.view.window
+                              ? UITableViewRowAnimationAutomatic
+                              : UITableViewRowAnimationNone];
 }
 
 - (void)translateNotesForRow:(NSInteger)versionIndex
-                     version:(LCSourceVersion *)version {
+                     version:(LCSourceVersion *)version
+                      manual:(BOOL)manual {
     if (!LCUpdaterTranslationEnabled()) {
         return;
     }
@@ -1366,7 +1384,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             controller->_translatedNotes[key] = result;
             [controller->_translationHidden removeObject:key];
             [controller->_expandedRows addObject:key];
-        } else {
+        } else if (manual) {
+            // Auto-translate failure is silent (manual Translate
+            // stays for retry): alerting per auto row presented
+            // stacked alerts during the push transition (#38).
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                  message:error
@@ -1389,16 +1410,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     } else {
         [_expandedRows addObject:key];
     }
-    NSInteger row = versionIndex;
-    if ([self versionsCollapsed]) {
-        row = (NSInteger)[[self collapsedVersionIndexes] indexOfObject:key];
-        if (row == NSNotFound) {
-            return;
-        }
-    }
-    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row
-        inSection:[self versionsSectionIndex]]]
-                          withRowAnimation:UITableViewRowAnimationAutomatic];
+    [self reloadVersionRow:versionIndex];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];

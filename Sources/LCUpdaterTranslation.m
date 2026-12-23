@@ -584,6 +584,15 @@ static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
 
 NSString *LCUpdaterTranslationParseResponse(NSData *data,
                                             NSString **errorMessage) {
+    // A translation is bounded by max_tokens; an unbounded body
+    // (proxy error page, thought-signature payload) must not be
+    // parsed into memory on the completion queue.
+    if (data.length > 4 * 1024 * 1024) {
+        if (errorMessage) {
+            *errorMessage = LCLocalized(@"Invalid response");
+        }
+        return nil;
+    }
     id parsed = LCParseJSON(data);
     if (![parsed isKindOfClass:[NSDictionary class]]) {
         if (errorMessage) {
@@ -622,7 +631,9 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
     // complete translation, even when partial content is present.
     id finishReason = first[@"finish_reason"];
     if ([finishReason isKindOfClass:[NSString class]] &&
-        [finishReason isEqualToString:@"length"]) {
+        ([finishReason isEqualToString:@"length"] ||
+         [finishReason isEqualToString:@"max_tokens"] ||
+         [finishReason isEqualToString:@"MAX_TOKENS"])) {
         if (errorMessage) {
             // English key, not localized text: the caller matches
             // it to drive split-and-retry, which must work in any
@@ -632,6 +643,11 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
         return nil;
     }
     id message = first[@"message"];
+    if (![message isKindOfClass:[NSDictionary class]]) {
+        // Some OpenAI-compatible gateways (Gemini included) can
+        // answer with a delta-shaped choice even non-streaming.
+        message = first[@"delta"];
+    }
     if (![message isKindOfClass:[NSDictionary class]]) {
         if (errorMessage) {
             *errorMessage = LCLocalized(@"Invalid response");
@@ -660,6 +676,15 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
             }
         }
         text = LCTrimmed(joined);
+    } else if ([content isKindOfClass:[NSDictionary class]]) {
+        // Single content-part object instead of an array.
+        text = LCTrimmed(content[@"text"]);
+        if (!text) {
+            if (errorMessage) {
+                *errorMessage = LCLocalized(@"Invalid response");
+            }
+            return nil;
+        }
     } else if (content && ![content isKindOfClass:[NSNull class]]) {
         if (errorMessage) {
             *errorMessage = LCLocalized(@"Invalid response");
@@ -1052,6 +1077,7 @@ NSArray<NSString *> *LCUpdaterTranslationChunks(NSString *text,
 static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                              NSString *apiKey, NSString *model,
                              NSString *targetLanguage,
+                             NSUInteger splitsRemaining,
                              void (^completion)(NSString *, NSString *)) {
     NSDictionary *body = @{
         @"model": model,
@@ -1099,7 +1125,11 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         if (!translated) {
             BOOL truncated = [parseError isEqualToString:
                 @"Translation truncated (output limit reached)"];
-            if (truncated && chunk.length > 800) {
+            // Bounded split budget: thinking models (Gemini)
+            // count reasoning against max_tokens and can report
+            // truncation repeatedly; unbounded halving turned one
+            // overview page into dozens of requests (#38).
+            if (truncated && chunk.length > 800 && splitsRemaining > 0) {
                 NSArray<NSString *> *halves =
                     LCUpdaterTranslationChunks(chunk, chunk.length / 2 + 1);
                 if (halves.count > 1) {
@@ -1116,6 +1146,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                         }
                         LCTranslateChunk(halves[index++], endpoint, apiKey,
                                          model, targetLanguage,
+                                         splitsRemaining - 1,
                             ^(NSString *part, NSString *error) {
                             if (!part) {
                                 next = nil;
@@ -1214,7 +1245,7 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             return;
         }
         LCTranslateChunk(chunks[index++], endpoint, apiKey, model,
-                         targetLanguage,
+                         targetLanguage, 2,
             ^(NSString *part, NSString *error) {
             if (!part) {
                 next = nil;

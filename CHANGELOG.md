@@ -8,6 +8,17 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Fixed a crash when auto-translation triggered on entering
+  an app overview page (#38): translation reloads are deferred
+  out of page load/layout, auto-translate failures no longer
+  present stacked alerts, and Gemini/OpenAI-compatible response
+  shapes (delta choices, single content-part objects,
+  max_tokens finish) parse safely.
+- 修复进入 App 概览页自动翻译触发闪退（#38）：翻译刷新延后到
+  页面加载/布局之外，自动翻译失败不再叠弹提示，
+  Gemini/OpenAI 兼容响应形态（delta choice、单个 content
+  对象、max_tokens 结束）安全解析。
+
 - EN: Installed page now paints the cached app list immediately
   on open and refreshes in the background, instead of sitting on
   "Reading Installed Apps" with zero counts until a full network

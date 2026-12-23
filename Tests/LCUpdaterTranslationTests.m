@@ -141,6 +141,29 @@ int main(void) {
               [error containsString:@"truncated"],
               "parse finish_reason=length is truncated error");
 
+        // --- Parse: Gemini/OpenAI-compatible shapes (#38) ---
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"finish_reason\":\"stop\","
+                  @"\"delta\":{\"content\":\"你好\"}}]}"), &error)
+                  isEqualToString:@"你好"],
+              "parse delta-shaped choice");
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":"
+                  @"{\"type\":\"text\",\"text\":\"你好\"},"
+                  @"\"extra_content\":{\"google\":"
+                  @"{\"thought_signature\":\"abc\"}}}}]}"), &error)
+                  isEqualToString:@"你好"],
+              "parse single content-part object, extra_content ignored");
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"finish_reason\":\"max_tokens\","
+                  @"\"message\":{\"content\":\"partial\"}}]}"),
+                  &error) == nil && [error containsString:@"truncated"],
+              "parse finish_reason=max_tokens is truncated error");
+        CHECK(LCUpdaterTranslationParseResponse(
+                  [NSMutableData dataWithLength:4 * 1024 * 1024 + 1],
+                  &error) == nil && error.length,
+              "parse oversized body rejected");
+
         // --- Parse: model list ---
         NSArray<NSString *> *models = LCUpdaterTranslationParseModels(
             LCJSON(@"{\"data\":[{\"id\":\"b-model\"},{\"id\":\"a-model\"},"
