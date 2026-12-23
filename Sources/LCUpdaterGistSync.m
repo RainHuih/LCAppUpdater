@@ -787,6 +787,20 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (BOOL)adoptKeyData:(NSData *)keyData
                 salt:(NSData *)salt
           iterations:(NSUInteger)iterations {
+    // Defense in depth: never adopt (or build the stored
+    // dictionary from) missing/short key material — a nil key
+    // or salt would crash the dictionary literal below and
+    // clobber a good cached key. Lengths match the cache-load
+    // validation; a rejected adopt leaves the cache untouched.
+    if (keyData.length != 64 || salt.length != 16 || !iterations) {
+        LCUpdaterLog(@"Cloud Sync refusing to adopt invalid key "
+                     @"material (key %lu bytes, salt %lu bytes, "
+                     @"iterations %lu)",
+                     (unsigned long)keyData.length,
+                     (unsigned long)salt.length,
+                     (unsigned long)iterations);
+        return NO;
+    }
     _keyData = keyData;
     _keySalt = salt;
     _keyIterations = iterations;
@@ -3444,9 +3458,6 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         [strongSelf adoptKeyData:keyData salt:salt iterations:iterations];
-        [strongSelf adoptKeyData:strongSelf->_pendingKeyData
-                            salt:strongSelf->_pendingKeySalt
-                      iterations:strongSelf->_pendingKeyIterations];
         NSString *warning = convergeWarning
             ?: ([strongSelf clockClampWarning:clockClamped]
                     ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
@@ -3582,6 +3593,15 @@ didCompleteWithError:(NSError *_Nullable)error {
                        message:failure ?: kSyncGistMsgGeneric];
             return;
         }
+        // Adopt the pending key now that the merge landed:
+        // without this the device is enabled but holds no key,
+        // so every later sync fails until the password is
+        // re-entered. Before preferredWarning so a Keychain
+        // write failure surfaces as the memory-only warning,
+        // and before the pending fields are cleared below.
+        [strongSelf adoptKeyData:strongSelf->_pendingKeyData
+                            salt:strongSelf->_pendingKeySalt
+                      iterations:strongSelf->_pendingKeyIterations];
         NSString *warning = convergeWarning
             ?: ([strongSelf clockClampWarning:clockClamped]
                     ?: (mismatch ? kSyncGistMsgApplyWarning : nil));
