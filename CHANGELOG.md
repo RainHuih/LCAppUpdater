@@ -8,6 +8,19 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Translation account errors (HTTP 401/402/403, quota /
+  insufficient balance) no longer storm: the first failure
+  trips a circuit breaker, repeat requests for the same
+  provider/base/model/key fail fast without a network
+  request until the config changes or a 5-minute cooldown
+  passes, and manual failure alerts coalesce to one per
+  distinct error instead of one per row.
+- 翻译账号类错误（HTTP 401/402/403、额度/余额不足）不再
+  连环弹窗：首次失败触发熔断，相同服务商/地址/模型/Key
+  的后续请求直接失败、不再发网络请求，直到配置变更或
+  5 分钟冷却结束；手动失败弹窗按错误合并为一次，不再
+  每行弹一次。
+
 - EN: A source fetch that finishes after its build's
   deadline no longer writes the disk cache, records health,
   or persists the GitHub tweak-asset marker: the late

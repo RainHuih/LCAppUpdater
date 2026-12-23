@@ -90,6 +90,114 @@ static const NSUInteger kMaxTranslatedCharactersTotal = 262144;
 // Extra split-retry requests allowed per top-level text, across
 // all chunks and split levels (see LCUpdaterTranslationSplitBudget).
 static const NSUInteger kSplitExtraRequestBudget = 8;
+// Account-error circuit breaker + failure-alert coalescing.
+// An exhausted balance / bad key fails identically for every
+// row: without this, manual translation of a page of rows
+// fired one billed request and one alert per row (HTTP 402
+// storm). The breaker is keyed by a config fingerprint
+// (provider/base/model/key hash — the key itself is never
+// stored), so changing any of them retries immediately;
+// otherwise requests fail fast for the cooldown. Alert
+// coalescing is keyed by the message text.
+static const NSTimeInterval kAccountErrorCooldown = 300;
+static const NSTimeInterval kFailureAlertWindow = 60;
+static NSLock *LCTranslationFailureLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+static NSString *LCAccountBreakerFingerprint;
+static NSString *LCAccountBreakerMessage;
+static NSDate *LCAccountBreakerUntil;
+static NSString *LCLastFailureAlertMessage;
+static NSDate *LCLastFailureAlertAt;
+
+BOOL LCUpdaterTranslationFailureIsAccountError(
+        NSString *errorMessage) {
+    if (!errorMessage.length) {
+        return NO;
+    }
+    if ([errorMessage hasPrefix:@"HTTP 401"] ||
+        [errorMessage hasPrefix:@"HTTP 402"] ||
+        [errorMessage hasPrefix:@"HTTP 403"]) {
+        return YES;
+    }
+    NSString *lower = errorMessage.lowercaseString;
+    for (NSString *needle in @[@"insufficient", @"quota",
+             @"balance", @"billing", @"余额", @"额度",
+             @"欠费", @"insufficient_quota"]) {
+        if ([lower containsString:needle]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+BOOL LCUpdaterTranslationConsumeFailureAlert(
+        NSString *errorMessage) {
+    if (!errorMessage.length) {
+        return NO;
+    }
+    NSTimeInterval window =
+        LCUpdaterTranslationFailureIsAccountError(errorMessage)
+            ? kAccountErrorCooldown : kFailureAlertWindow;
+    [LCTranslationFailureLock() lock];
+    BOOL present = ![LCLastFailureAlertMessage
+                         isEqualToString:errorMessage] ||
+        !LCLastFailureAlertAt ||
+        [[NSDate date] timeIntervalSinceDate:LCLastFailureAlertAt] >=
+            window;
+    if (present) {
+        LCLastFailureAlertMessage = [errorMessage copy];
+        LCLastFailureAlertAt = [NSDate date];
+    }
+    [LCTranslationFailureLock() unlock];
+    return present;
+}
+
+/// Stored breaker message when the breaker is open for this
+/// config fingerprint, else nil (expired breakers clear).
+static NSString *LCAccountBreakerMessageFor(NSString *fingerprint) {
+    [LCTranslationFailureLock() lock];
+    NSString *message = nil;
+    if ([LCAccountBreakerFingerprint isEqualToString:fingerprint]) {
+        if (LCAccountBreakerUntil &&
+            [[NSDate date] compare:LCAccountBreakerUntil] ==
+                NSOrderedAscending) {
+            message = LCAccountBreakerMessage;
+        } else {
+            LCAccountBreakerFingerprint = nil;
+            LCAccountBreakerMessage = nil;
+            LCAccountBreakerUntil = nil;
+        }
+    }
+    [LCTranslationFailureLock() unlock];
+    return message;
+}
+
+static void LCTripAccountBreaker(NSString *fingerprint,
+                                 NSString *message) {
+    if (!fingerprint || !message.length) {
+        return;
+    }
+    [LCTranslationFailureLock() lock];
+    LCAccountBreakerFingerprint = [fingerprint copy];
+    LCAccountBreakerMessage = [message copy];
+    LCAccountBreakerUntil = [NSDate dateWithTimeIntervalSinceNow:
+        kAccountErrorCooldown];
+    [LCTranslationFailureLock() unlock];
+}
+
+static void LCClearAccountBreaker(NSString *fingerprint) {
+    [LCTranslationFailureLock() lock];
+    if ([LCAccountBreakerFingerprint isEqualToString:fingerprint]) {
+        LCAccountBreakerFingerprint = nil;
+        LCAccountBreakerMessage = nil;
+        LCAccountBreakerUntil = nil;
+    }
+    [LCTranslationFailureLock() unlock];
+}
 
 static NSString *LCTrimmed(NSString *value) {
     if (![value isKindOfClass:[NSString class]]) {
@@ -1484,6 +1592,7 @@ BOOL LCUpdaterTranslationConsumeSplitBudget(
 /// per-text split budget, not just the per-chunk split depth.
 static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                              NSString *apiKey, NSString *model,
+                             NSString *configFingerprint,
                              NSString *targetLanguage,
                              NSUInteger splitsRemaining,
                              NSMutableArray<NSNumber *> *splitBudget,
@@ -1515,11 +1624,28 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         forHTTPHeaderField:@"Authorization"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body
                                                        options:0 error:nil];
+    // Breaker already open (an earlier/concurrent row hit an
+    // account error): fail fast, no slot, no request.
+    NSString *breakerMessage =
+        LCAccountBreakerMessageFor(configFingerprint);
+    if (breakerMessage) {
+        completion(nil, breakerMessage);
+        return;
+    }
     // Global concurrency cap + streamed 4 MiB body cap. The
     // slot is released before completion runs, so sequential
     // chunks and split-retry halves acquire a fresh slot (queued
     // FIFO behind earlier arrivals) instead of holding this one.
     LCAcquireTranslationSlot(^{
+    // Re-check after queueing: a concurrent row may have
+    // tripped the breaker while this chunk waited for a slot.
+    NSString *queuedBreaker =
+        LCAccountBreakerMessageFor(configFingerprint);
+    if (queuedBreaker) {
+        LCReleaseTranslationSlot();
+        completion(nil, queuedBreaker);
+        return;
+    }
     LCPerformCappedRequest(request,
         ^(NSData *data, NSURLResponse *response,
           NSError *networkError) {
@@ -1532,10 +1658,19 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         NSString *parseError = nil;
         NSString *translated = LCUpdaterTranslationParseResponse(data, &parseError);
         if (!LCIsHTTPSuccess(status)) {
-            completion(nil, LCFailureMessage(status, parseError));
+            NSString *failure = LCFailureMessage(status, parseError);
+            if (LCUpdaterTranslationFailureIsAccountError(failure)) {
+                LCTripAccountBreaker(configFingerprint, failure);
+            }
+            completion(nil, failure);
             return;
         }
         if (!translated) {
+            // Quota/balance reported in a 200 error body trips
+            // the breaker too; truncation never matches.
+            if (LCUpdaterTranslationFailureIsAccountError(parseError)) {
+                LCTripAccountBreaker(configFingerprint, parseError);
+            }
             BOOL truncated = [parseError isEqualToString:
                 @"Translation truncated (output limit reached)"];
             // Bounded split budget: thinking models (Gemini)
@@ -1571,7 +1706,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                             return;
                         }
                         LCTranslateChunk(halves[index++], endpoint, apiKey,
-                                         model, targetLanguage,
+                                         model, configFingerprint,
+                                         targetLanguage,
                                          splitsRemaining - 1, splitBudget,
                             ^(NSString *part, NSString *error) {
                             if (!part) {
@@ -1593,6 +1729,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                 : (parseError ?: LCLocalized(@"Empty translation")));
             return;
         }
+        LCClearAccountBreaker(configFingerprint);
         completion(translated, nil);
     });
     }, ^{
@@ -1681,6 +1818,19 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         finish(nil, LCLocalized(@"Invalid API base URL"));
         return;
     }
+    // Config fingerprint for the account-error breaker: any
+    // provider/base/model/key change is a new fingerprint and
+    // retries at once; the key enters only as its hash.
+    NSString *configFingerprint = LCUpdaterTranslationCacheKey(
+        apiKey, provider, base, model);
+    NSString *breakerMessage =
+        LCAccountBreakerMessageFor(configFingerprint);
+    if (breakerMessage) {
+        // Fail fast: no request, no in-flight slot. The UI
+        // coalesces the alert to once per cooldown.
+        finish(nil, breakerMessage);
+        return;
+    }
     NSArray<NSString *> *chunks = LCUpdaterTranslationChunks(text, 4000);
     if (chunks.count > kMaxTranslationChunks) {
         // Within the character cap but boundary spacing made
@@ -1758,7 +1908,8 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             return;
         }
         LCTranslateChunk(chunks[index++], endpoint, apiKey, model,
-                         targetLanguage, 2, splitBudget,
+                         configFingerprint, targetLanguage, 2,
+                         splitBudget,
             ^(NSString *part, NSString *error) {
             if (!part) {
                 next = nil;

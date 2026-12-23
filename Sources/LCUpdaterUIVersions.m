@@ -1407,7 +1407,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             controller->_translatedNotes[key] = result;
             [controller->_translationHidden removeObject:key];
             [controller->_expandedRows addObject:key];
-        } else if (manual && controller.view.window) {
+        } else if (manual && controller.view.window &&
+                   LCUpdaterTranslationConsumeFailureAlert(error)) {
             // Auto-translate failure is silent (manual Translate
             // stays for retry): alerting per auto row presented
             // stacked alerts during the push transition (#38).

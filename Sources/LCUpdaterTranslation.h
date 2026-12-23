@@ -290,6 +290,29 @@ BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
 /// in flight (identical concurrent requests coalesce onto
 /// one), and translated output is character-capped per
 /// response and in total.
+/// Whether a failure message is an account error that will
+/// fail identically for every row until the user fixes the
+/// account/config: HTTP 401/402/403, or quota/balance/billing
+/// wording (some gateways report those with a 200 error body).
+/// Such failures trip a circuit breaker in
+/// LCUpdaterTranslateText: repeat requests for the same
+/// provider/base/model/key fail fast with the same message,
+/// without a network request, until the config changes
+/// (different fingerprint) or a 5-minute cooldown passes.
+BOOL LCUpdaterTranslationFailureIsAccountError(
+    NSString * _Nullable errorMessage);
+
+/// Alert coalescing for manual translation failures: returns
+/// YES once per distinct error message (account errors: once
+/// per breaker cooldown; other errors: once per minute), NO
+/// for repeats inside the window. Manual multi-row failures
+/// (every row hitting the same HTTP 402) therefore present a
+/// single alert instead of one per row. Call only when about
+/// to present; auto-translate failures never call this and
+/// stay silent. A different error always returns YES.
+BOOL LCUpdaterTranslationConsumeFailureAlert(
+    NSString * _Nullable errorMessage);
+
 void LCUpdaterTranslateText(NSString *text, NSString * _Nullable targetLanguage,
                             void (^completion)(NSString * _Nullable translated,
                                                NSString * _Nullable errorMessage));

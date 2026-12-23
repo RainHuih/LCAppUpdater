@@ -5672,7 +5672,8 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
             // Manual failure only, and only while the host is
             // still on screen: a page popped mid-request must
             // not surface an alert over whatever replaced it.
-            if (manual && host.view.window) {
+            if (manual && host.view.window &&
+                LCUpdaterTranslationConsumeFailureAlert(firstError)) {
                 UIAlertController *alert = [UIAlertController
                     alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                      message:firstError
@@ -5876,7 +5877,8 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                     applyText(result);
                 } else {
                     weakItem.title = LCLocalized(@"Translate");
-                    if (manual && weakPage.view.window) {
+                    if (manual && weakPage.view.window &&
+                        LCUpdaterTranslationConsumeFailureAlert(error)) {
                         UIAlertController *alert = [UIAlertController
                             alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                              message:error

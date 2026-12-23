@@ -740,6 +740,35 @@ int main(void) {
               LCUpdaterTranslationTextWithinLimit(nil),
               "short/nil text within translation limit");
 
+        // Account-error classification + alert coalescing:
+        // 401/402/403 and quota/balance wording trip the
+        // breaker; other failures do not. Same message alerts
+        // once per window, a different message alerts again.
+        CHECK(LCUpdaterTranslationFailureIsAccountError(
+                  @"HTTP 402: Insufficient Balance"),
+              "402 balance is account error");
+        CHECK(LCUpdaterTranslationFailureIsAccountError(
+                  @"HTTP 401: invalid key"),
+              "401 is account error");
+        CHECK(LCUpdaterTranslationFailureIsAccountError(
+                  @"insufficient_quota"),
+              "quota body is account error");
+        CHECK(!LCUpdaterTranslationFailureIsAccountError(
+                  @"HTTP 500: server error"),
+              "500 is not account error");
+        CHECK(!LCUpdaterTranslationFailureIsAccountError(nil),
+              "nil is not account error");
+        NSString *storm = @"HTTP 402: Insufficient Balance (test)";
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
+              "first failure alert presents");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(storm),
+              "repeat failure alert coalesced");
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  @"HTTP 500: other (test)"),
+              "different failure alert presents");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(nil),
+              "nil failure never alerts");
+
         // Restore every defaults key touched above.
         for (NSString *key in touchedKeys) {
             id value = snapshot[key];
