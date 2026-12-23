@@ -8,6 +8,16 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Translation billing is bounded in aggregate: at most
+  12 distinct texts translate at once (identical concurrent
+  requests coalesce into one), and translated output is
+  capped per response and in total, so a hostile gateway
+  cannot fan one page into a thousand billed requests or
+  hundreds of megabytes of text.
+- 翻译计费总量封顶：最多 12 个不同文本同时翻译（相同
+  并发请求合并为一个），译文按单响应和总量双重封顶，
+  恶意网关无法把一页扇出上千个计费请求或数百 MB 文本。
+
 - EN: Cache-first paint no longer invalidates a refresh
   already running (it only paints, never publishes over a
   live build, and never paints a pre-toggle classification);

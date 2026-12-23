@@ -267,6 +267,16 @@ BOOL LCUpdaterTranslationConsumeSplitBudget(
 /// requests; a cached translation is still served.
 BOOL LCUpdaterTranslationTextWithinLimit(NSString * _Nullable text);
 
+/// Whether adding `adding` translated characters to `current`
+/// stays within `limit` (overflow-safe). Per-response output
+/// is capped at 32,768 characters in the parser and the
+/// joined top-level result at 262,144; over either bound the
+/// translation is an invalid response, never presented or
+/// cached.
+BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
+                                           NSUInteger adding,
+                                           NSUInteger limit);
+
 /// Translate text (cache first). Provider/base/key/model are
 /// captured when the call starts, and the result is cached under
 /// the captured provider+model even if settings change mid-flight.
@@ -275,8 +285,11 @@ BOOL LCUpdaterTranslationTextWithinLimit(NSString * _Nullable text);
 /// API error text, truncated output); the key is never logged.
 /// At most 4 chat-completions requests run concurrently across
 /// all callers; excess chunk requests queue FIFO (cache hits
-/// never queue), and each response body is capped at 4 MiB
-/// while streaming.
+/// never queue), each response body is capped at 4 MiB while
+/// streaming, at most 12 distinct top-level translations are
+/// in flight (identical concurrent requests coalesce onto
+/// one), and translated output is character-capped per
+/// response and in total.
 void LCUpdaterTranslateText(NSString *text, NSString * _Nullable targetLanguage,
                             void (^completion)(NSString * _Nullable translated,
                                                NSString * _Nullable errorMessage));

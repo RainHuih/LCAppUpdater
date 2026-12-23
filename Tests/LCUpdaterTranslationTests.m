@@ -321,6 +321,32 @@ int main(void) {
               !LCUpdaterTranslationConsumeSplitBudget(tight, 1),
               "split budget all-or-nothing, failed spend keeps balance");
 
+        // --- Output bounds: per-response + aggregate ---
+        CHECK(LCUpdaterTranslationOutputWithinLimit(0, 262144, 262144) &&
+              LCUpdaterTranslationOutputWithinLimit(262142, 2, 262144) &&
+              !LCUpdaterTranslationOutputWithinLimit(262143, 2, 262144) &&
+              !LCUpdaterTranslationOutputWithinLimit(262145, 0, 262144) &&
+              !LCUpdaterTranslationOutputWithinLimit(
+                  NSUIntegerMax, 1, NSUIntegerMax),
+              "output limit boundary, overflow-safe");
+        for (NSUInteger length = 32768; length <= 32769; length++) {
+            NSString *content = [@"" stringByPaddingToLength:length
+                                                  withString:@"a"
+                                             startingAtIndex:0];
+            NSString *json = [NSString stringWithFormat:
+                @"{\"choices\":[{\"message\":{\"content\":\"%@\"}}]}",
+                content];
+            error = nil;
+            NSString *parsed = LCUpdaterTranslationParseResponse(
+                LCJSON(json), &error);
+            CHECK(length == 32768
+                      ? parsed.length == 32768
+                      : (parsed == nil && error.length),
+                  length == 32768
+                      ? "parse output at 32768 cap accepted"
+                      : "parse output over 32768 cap rejected");
+        }
+
         // --- Parse: model list ---
         NSArray<NSString *> *models = LCUpdaterTranslationParseModels(
             LCJSON(@"{\"data\":[{\"id\":\"b-model\"},{\"id\":\"a-model\"},"

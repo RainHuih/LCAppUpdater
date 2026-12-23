@@ -69,6 +69,24 @@ static const NSUInteger kMaxConcurrentTranslationRequests = 4;
 /// cancelled, so an unbounded FIFO only defers a request
 /// storm and starves manual translation behind it.
 static const NSUInteger kMaxPendingTranslationRequests = 24;
+// Distinct top-level translations in flight. The request gate
+// alone allowed 4 active + 24 pending chunk requests belonging
+// to up to 28 different texts, each fanning out to ~40 billed
+// requests (chunks + split retries) as slots freed — over a
+// thousand billed calls from one page. Twelve distinct texts
+// still covers a screen of rows plus description/full-notes;
+// identical texts coalesce onto one entry (below) and cache
+// hits never occupy a slot.
+static const NSUInteger kMaxInFlightTopLevelTranslations = 12;
+// Translated-output bounds. The 4 MiB streamed body cap is
+// per response; 32 chunks could still aggregate ~128 MiB of
+// retained/rendered text. A faithful translation of a
+// 4,000-char chunk is far under 32,768 chars, and 262,144
+// total is 4x the 64,000-char input cap. Over either bound
+// the result is an invalid response: never presented, never
+// cached.
+static const NSUInteger kMaxTranslatedCharactersPerResponse = 32768;
+static const NSUInteger kMaxTranslatedCharactersTotal = 262144;
 // Extra split-retry requests allowed per top-level text, across
 // all chunks and split levels (see LCUpdaterTranslationSplitBudget).
 static const NSUInteger kSplitExtraRequestBudget = 8;
@@ -987,6 +1005,12 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
         }
         return nil;
     }
+    if (text.length > kMaxTranslatedCharactersPerResponse) {
+        if (errorMessage) {
+            *errorMessage = LCLocalized(@"Invalid response");
+        }
+        return nil;
+    }
     if (!text && errorMessage) {
         *errorMessage = LCLocalized(@"Empty translation");
     }
@@ -1356,6 +1380,12 @@ BOOL LCUpdaterTranslationTextWithinLimit(NSString *text) {
     return text.length <= kMaxTranslationCharacters;
 }
 
+BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
+                                           NSUInteger adding,
+                                           NSUInteger limit) {
+    return current <= limit && adding <= limit - current;
+}
+
 BOOL LCUpdaterTextNeedsTranslation(NSString *text,
                                    NSString *targetLanguage) {
     NSUInteger cjk = 0, latin = 0;
@@ -1528,8 +1558,16 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                     void (^step)(void) = ^{
                         if (index >= halves.count) {
                             next = nil;
-                            completion([parts componentsJoinedByString:@"\n\n"],
-                                       nil);
+                            NSString *joined =
+                                [parts componentsJoinedByString:@"\n\n"];
+                            if (!LCUpdaterTranslationOutputWithinLimit(
+                                    0, joined.length,
+                                    kMaxTranslatedCharactersTotal)) {
+                                completion(nil, LCLocalized(
+                                    @"Invalid response"));
+                                return;
+                            }
+                            completion(joined, nil);
                             return;
                         }
                         LCTranslateChunk(halves[index++], endpoint, apiKey,
@@ -1561,6 +1599,25 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         completion(nil, LCLocalized(@"Translation queue is full, try again later"));
     });
 }
+
+/// In-flight top-level translations by cache key, each with
+/// the finish blocks waiting on it. Identical concurrent
+/// requests (snapshot refresh re-triggering auto-translate,
+/// leave/re-enter, description/subtitle/full-notes carrying
+/// the same text) coalesce onto one billed translation
+/// instead of each paying for its own. Guarded by its lock;
+/// entries are removed before fan-out so a waiter that
+/// re-enters from its completion starts fresh (or hits the
+/// cache the leader just stored).
+static NSLock *LCInFlightTranslationsLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+static NSMutableDictionary<NSString *,
+    NSMutableArray<void (^)(NSString *, NSString *)> *>
+    *LCInFlightTranslations;
 
 void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
                             void (^completion)(NSString *, NSString *)) {
@@ -1596,8 +1653,9 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
     // In-memory mirror, like stores: re-reading/re-parsing the
     // whole cache file on every lookup defeated it, and a
     // failed file write made a just-stored entry unfindable.
-    NSString *cached = LCTrimmed(LCInMemoryCacheLocked(nil)[
-        LCUpdaterTranslationCacheKey(text, provider, model, targetLanguage)]);
+    NSString *cacheKey = LCUpdaterTranslationCacheKey(
+        text, provider, model, targetLanguage);
+    NSString *cached = LCTrimmed(LCInMemoryCacheLocked(nil)[cacheKey]);
     [LCTranslationCacheLock() unlock];
     if (cached) {
         finish(cached, nil);
@@ -1632,12 +1690,55 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             (unsigned long)kMaxTranslationCharacters]);
         return;
     }
+    // Coalesce identical in-flight requests and bound distinct
+    // top-level translations. Registration is after cache +
+    // config validation, so cache hits and config errors never
+    // occupy a slot; a coalesced waiter shares the leader's
+    // result exactly once via finishAll below.
+    [LCInFlightTranslationsLock() lock];
+    if (!LCInFlightTranslations) {
+        LCInFlightTranslations = [NSMutableDictionary dictionary];
+    }
+    NSMutableArray<void (^)(NSString *, NSString *)> *waiters =
+        LCInFlightTranslations[cacheKey];
+    if (waiters) {
+        [waiters addObject:[finish copy]];
+        [LCInFlightTranslationsLock() unlock];
+        return;
+    }
+    if (LCInFlightTranslations.count >=
+            kMaxInFlightTopLevelTranslations) {
+        [LCInFlightTranslationsLock() unlock];
+        // Same fail-fast as a full request queue: auto
+        // failures are silent, manual ones can retry.
+        finish(nil, LCLocalized(
+            @"Translation queue is full, try again later"));
+        return;
+    }
+    LCInFlightTranslations[cacheKey] =
+        [NSMutableArray arrayWithObject:[finish copy]];
+    [LCInFlightTranslationsLock() unlock];
+    __block BOOL finishedAll = NO;
+    void (^finishAll)(NSString *, NSString *) =
+        ^(NSString *translated, NSString *error) {
+        if (finishedAll) { return; }
+        finishedAll = YES;
+        [LCInFlightTranslationsLock() lock];
+        NSMutableArray<void (^)(NSString *, NSString *)> *all =
+            LCInFlightTranslations[cacheKey];
+        [LCInFlightTranslations removeObjectForKey:cacheKey];
+        [LCInFlightTranslationsLock() unlock];
+        for (void (^waiter)(NSString *, NSString *) in all ?: @[]) {
+            waiter(translated, error);
+        }
+    };
     // One budget for the whole text: chunks run sequentially in
     // order, so consumption (and the joined result) stays ordered.
     NSMutableArray<NSNumber *> *splitBudget =
         LCUpdaterTranslationSplitBudget(kSplitExtraRequestBudget);
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     __block NSUInteger index = 0;
+    __block NSUInteger totalCharacters = 0;
     __block void (^next)(void);
     void (^step)(void) = ^{
         if (index >= chunks.count) {
@@ -1645,12 +1746,15 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             NSString *translated =
                 [parts componentsJoinedByString:@"\n\n"];
             if (!translated.length) {
-                finish(nil, LCLocalized(@"Empty translation"));
+                finishAll(nil, LCLocalized(@"Empty translation"));
                 return;
             }
+            // Store before fan-out: a waiter re-entering from
+            // its completion hits the cache instead of paying
+            // for the same translation again.
             LCStoreTranslation(text, targetLanguage, provider, model,
                                translated);
-            finish(translated, nil);
+            finishAll(translated, nil);
             return;
         }
         LCTranslateChunk(chunks[index++], endpoint, apiKey, model,
@@ -1658,9 +1762,19 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             ^(NSString *part, NSString *error) {
             if (!part) {
                 next = nil;
-                finish(nil, error);
+                finishAll(nil, error);
                 return;
             }
+            // Aggregate bound checked per part, so retained
+            // parts never grow past the cap plus one part.
+            if (!LCUpdaterTranslationOutputWithinLimit(
+                    totalCharacters, part.length + 2,
+                    kMaxTranslatedCharactersTotal)) {
+                next = nil;
+                finishAll(nil, LCLocalized(@"Invalid response"));
+                return;
+            }
+            totalCharacters += part.length + 2;
             [parts addObject:part];
             next();
         });
