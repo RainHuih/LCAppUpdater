@@ -788,7 +788,40 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         ? _snapshot.jsonStatuses.count +
               _snapshot.gitHubStatuses.count
         : 0;
-    if (_snapshot && snapshotStatusCount >= savedCount) { return; }
+    if (_snapshot && snapshotStatusCount >= savedCount) {
+        // Complete is not the same as usable: a snapshot
+        // where every enabled source errored (offline cold
+        // open, all timeouts) or one older than the source
+        // cache TTL used to satisfy this check forever, so
+        // Browse never retried until a manual pull. Fall
+        // through to the throttled load below in those
+        // cases. All-disabled (no enabled statuses) stays
+        // loaded: there is nothing to fetch. TTL 0 means
+        // always refresh, so any age counts as stale; the
+        // 60 s throttle below still bounds the retry rate.
+        NSUInteger enabledCount = 0;
+        BOOL allEnabledFailed = YES;
+        for (LCSourceStatus *status in
+             [(_snapshot.jsonStatuses ?: @[])
+                 arrayByAddingObjectsFromArray:
+                     _snapshot.gitHubStatuses ?: @[]]) {
+            if (!status.enabled) {
+                continue;
+            }
+            enabledCount++;
+            if (!status.errorMessage.length) {
+                allEnabledFailed = NO;
+            }
+        }
+        BOOL snapshotStale = _snapshot.refreshedAt &&
+            [[NSDate date] timeIntervalSinceDate:
+                _snapshot.refreshedAt] >=
+                LCUpdaterSourceCacheTTL();
+        if (enabledCount == 0 ||
+            (!allEnabledFailed && !snapshotStale)) {
+            return;
+        }
+    }
     // Throttle from the previous load's completion, and
     // throttle a nil/empty result too: stamping the attempt
     // let a load longer than the window re-fire on the next
