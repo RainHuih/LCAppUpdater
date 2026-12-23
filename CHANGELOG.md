@@ -9,8 +9,10 @@ Chinese, kept in the language they were originally written in.
 ## Unreleased — 2.1-beta.4 (unpublished) / 未发布
 
 - EN: Translation failure storms are bounded: phrase-classified
-  account errors (auth / payment / quota wording, including in a
-  200 body; a plain HTTP 401/402/403 alone does not trip it) open
+  account errors (HTTP 401/402, or auth / payment / quota
+  wording including in a 200 body; a plain HTTP 403 alone does
+  not trip it — it needs account wording, and HTTP 429 is a
+  rate limit unless the body says the quota/balance is gone) open
   a circuit breaker — repeat requests for the same
   provider/base/model/key fail fast with no network request for
   5 minutes or until the config changes; HTTP 429 breaks for
@@ -26,14 +28,15 @@ Chinese, kept in the language they were originally written in.
   entry (token-checked), never a newer one. Provider error
   detail is truncated to 512 characters before
   classification/storage/display; the model list keeps at most
-  1,000 ids of at most 256 characters (on top of the 4 MiB
+  1,000 ids of at most 256 characters (on top of the 512 KiB
   streamed body cap); a rate-limit trip can only extend an open
   account breaker, never downgrade it. Queue-full / breaker
   rejections no longer consume the auto-translate attempt, and
   small chunks merge back up instead of rejecting within-limit
   text.
-- 翻译失败风暴封顶：短语分类的账号类错误（鉴权 / 付费 / 额度措辞，
-  含 200 响应体；普通 HTTP 401/402/403 本身不触发）触发熔断——相同
+- 翻译失败风暴封顶：账号类错误（HTTP 401/402，或鉴权 / 付费 / 额度
+  措辞，含 200 响应体；普通 HTTP 403 本身不触发、需带账号措辞，
+  HTTP 429 按限流处理、除非响应体表明额度 / 余额已耗尽）触发熔断——相同
   服务商 / 地址 / 模型 / Key 的后续请求 5 分钟内（或配置变更前）直接
   失败、不再发网络请求；HTTP 429 熔断 60 秒。熔断结果先于请求槽位
   释放落地，排队请求不再按熔断前状态启动。手动失败弹窗按归一化错误
@@ -42,7 +45,7 @@ Chinese, kept in the language they were originally written in.
   可见顶层页面时呈现（每次呈现重试都重新检查），呈现被丢弃时只回滚
   自己那条合并记录（token 校验），不误删更新的记录。服务商错误详情
   在分类 / 存储 / 展示前截断到 512 字符；模型列表最多保留 1,000 个
-  id、单个上限 256 字符（另有 4 MiB 流式响应上限）；限流触发只能延长
+  id、单个上限 256 字符（另有 512 KiB 流式响应上限）；限流触发只能延长
   已打开的账号熔断、不能降级。队列满 / 熔断拒绝不再消耗自动翻译
   机会，小分段会合并、不再拒绝限额内的文本。
 
@@ -204,6 +207,54 @@ Chinese, kept in the language they were originally written in.
   重新输入密码不再崩溃（移除了空 pending 状态下的多余第二次密钥
   写入，密钥写入现在会拒绝缺失/过短的密钥材料，不再覆盖已缓存的
   密钥）。
+
+- EN: Page stability and sync safety, final behavior: Manage
+  and Versions reloads coalesce and wait out transitions,
+  modals, scrolling and row animations; snapshot models swap
+  atomically with their reload, pages only show the published
+  snapshot (a disk-cache paint is provisional, display-only,
+  and replaced on publish), and Auto-Link plans only from the
+  latest published snapshot. Manual translation alerts retry
+  with bounded backoff only while the page is the visible top
+  and the app is active, then drop with rollback. Subtitles
+  display at most about 300 characters / 3 lines, collapsed
+  version rows render a preview, and leaving a page cancels
+  its pending auto-translation. The translation cache loads
+  and saves off the main thread, responses are capped at
+  512 KiB streamed with an incremental joined-output cap,
+  breakers are kept per config (bounded), unsupported-
+  parameter downgrades apply only to 400/422 or 200-error
+  responses after account/rate classification and are
+  remembered per config, and coalesced requests never join a
+  leader from before a config change. Cloud sync never
+  resurrects a deleted entry, never deletes a cloud
+  translation key it could not read locally, skips a layer
+  whose cloud API address is invalid (keeping the local key
+  binding), and fails instead of silently recreating a cloud
+  copy that was deleted mid-sync. Source health/marker/cache
+  stamps record fetch start, so a slow older fetch cannot
+  block a newer one or flip its success to an error; a GitHub
+  rate-limit pause is suppressed when a newer GitHub success
+  already landed; single-source retries get a 120-second
+  watchdog that re-arms while the retry is in flight.
+- 页面稳定性与同步安全（最终行为）：Manage 与版本历史页的重载
+  合并执行，并等待转场、弹窗、滚动与行改动画结束；快照模型与
+  重载原子切换，页面只显示已发布快照（磁盘缓存先行渲染为临时
+  展示、不做角标与决策，发布后即被替换），Auto-Link 只按最新
+  已发布快照生成计划。手动翻译弹窗仅在页面为可见顶层且 App
+  活跃时有界退避重试，超时丢弃并回滚。副标题最多显示约 300
+  字符 / 3 行，折叠的版本行只渲染预览，离开页面取消其待处理
+  自动翻译。翻译缓存的加载与保存不在主线程，响应流式上限
+  512 KiB 且拼接输出增量封顶，熔断按配置分别保存（有界），
+  unsupported-parameter 降级仅在账号 / 限流分类之后对 400/422
+  或 200 错误响应执行并按配置记忆，合并请求不会加入配置变更
+  前的旧请求。云同步不会复活已删除条目，不会删除本地读不到的
+  云端翻译 Key，云端 API 地址无效时跳过该层并保留本地 Key
+  绑定，同步中云端副本被删除时直接失败、不静默重建。源健康 /
+  标记 / 缓存的时间戳记录抓取开始时间，慢的旧抓取不能阻挡新
+  抓取或把其成功翻成错误；已有更新的 GitHub 成功时不再记
+  GitHub 限流暂停；单源重试看门狗为 120 秒且重试进行中会
+  重新布防。
 
 ## v2.1-beta.1 – v2.1-beta.3 — Cloud Sync / 云同步 (published prereleases)
 

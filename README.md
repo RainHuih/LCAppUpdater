@@ -151,7 +151,13 @@ install flow.
   API keys, sync inside the encrypted payload while that option is
   on (on by default; it can be turned off); interface preferences
   are a separate
-  opt-in, off by default. This is not the config backup file: backups
+  opt-in, off by default. Set the password when enabling on the
+  first device, then enable on each other device and enter the
+  same password to join the existing cloud copy; use a unique
+  password (not a common password and not your GitHub password) —
+  it cannot be recovered, and forgetting it means resetting the
+  cloud copy and joining again with a new password. This is not
+  the config backup file: backups
   never contain the token or translation keys, synced translation
   keys travel only inside the encrypted Gist.
 - **Export Diagnostics** (Settings → Data) shows a preview of what is
