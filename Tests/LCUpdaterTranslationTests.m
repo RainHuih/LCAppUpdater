@@ -541,7 +541,7 @@ int main(void) {
                   &error) == nil && [error isEqualToString:@"bad key"],
               "parse models api error");
         CHECK(LCUpdaterTranslationParseModels(
-                  [NSMutableData dataWithLength:4 * 1024 * 1024 + 1],
+                  [NSMutableData dataWithLength:512 * 1024 + 1],
                   &error) == nil && error.length,
               "parse models oversized body rejected");
         // Exactly at the cap still parses (trailing whitespace
@@ -549,7 +549,7 @@ int main(void) {
         NSMutableData *atCap = [NSMutableData dataWithData:
             LCJSON(@"{\"data\":[{\"id\":\"a-model\"}]}")];
         NSUInteger jsonLength = atCap.length;
-        [atCap setLength:4 * 1024 * 1024];
+        [atCap setLength:512 * 1024];
         // Zero padding is not whitespace; fill with spaces.
         memset((char *)atCap.mutableBytes + jsonLength, ' ',
                atCap.length - jsonLength);
@@ -557,7 +557,7 @@ int main(void) {
             LCUpdaterTranslationParseModels(atCap, &error);
         CHECK(atCapModels.count == 1 &&
               [atCapModels[0] isEqualToString:@"a-model"],
-              "parse models body at 4MB cap accepted");
+              "parse models body at 512KiB cap accepted");
         // Provider error detail is truncated to 512 chars
         // (ellipsis included) in both error shapes, before
         // classification/storage/display copy it.
