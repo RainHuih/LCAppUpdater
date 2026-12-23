@@ -1458,7 +1458,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             [alert addAction:[UIAlertAction
                 actionWithTitle:LCLocalized(@"OK")
                           style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(controller, alert);
+            // Re-check visible-top on every queue retry; drop
+            // + roll back the consumed coalescing entry if
+            // this page is no longer on top, instead of the
+            // alert surfacing over whatever replaced it.
+            LCUpdaterPresentResultIfVisibleTop(controller, alert, ^{
+                LCUpdaterTranslationReleaseFailureAlert(error);
+            });
         }
         [controller reloadVersionRow:versionIndex];
     });

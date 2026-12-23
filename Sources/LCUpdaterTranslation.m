@@ -108,13 +108,29 @@ static const NSUInteger kSplitExtraRequestBudget = 8;
 // keyed by normalized failure class + fingerprint in a
 // small timestamped dictionary, so alternating errors
 // (A-B-A) do not re-alert and volatile detail (request
-// ids, amounts) does not defeat coalescing; a success or
-// a config change clears it, so a fixed-then-recurring
-// failure alerts again.
+// ids, amounts) does not defeat coalescing. A chunk
+// success must NOT clear it: one row succeeding while
+// others keep failing would re-arm the alert for every
+// subsequent failure (alert storm through the success
+// path). Entries expire with their window, and a config
+// change clears the state, so a fixed-then-recurring
+// failure alerts again after the window or a config fix.
 static const NSTimeInterval kAccountErrorCooldown = 300;
 static const NSTimeInterval kRateLimitCooldown = 60;
 static const NSTimeInterval kFailureAlertWindow = 60;
 static const NSUInteger kMaxRecentFailureAlerts = 32;
+// Provider-controlled text bounds. An API error message is
+// classified, stored in the breaker, normalized into the
+// alert key, and displayed; a hostile/broken gateway
+// returning megabytes of "error" text must not ride
+// through all four. 512 characters keeps the actionable
+// head (status phrases sit at the front) and bounds every
+// downstream copy. Model lists are likewise capped: at
+// most 1,000 ids retained, ids over 256 characters
+// skipped (no real model id is anywhere near that).
+static const NSUInteger kMaxProviderErrorCharacters = 512;
+static const NSUInteger kMaxModelCount = 1000;
+static const NSUInteger kMaxModelIDCharacters = 256;
 static NSLock *LCTranslationFailureLock(void) {
     static NSLock *lock;
     static dispatch_once_t once;
@@ -258,8 +274,20 @@ static NSString *LCFailureAlertKey(NSString *errorMessage) {
                    ? @"rate-limit"
                    : [NSString stringWithFormat:@"other-%ld",
                                                 (long)status]);
-    return [NSString stringWithFormat:@"%@|%@",
-                                      className, normalized];
+    // Config fingerprint (provider/base/model/key hash, the
+    // same material the breaker keys on): a config change
+    // through the setters already clears the state, but a
+    // backup restore writes the defaults directly without
+    // clearing, and a failure under the new config must not
+    // stay suppressed by an alert consumed under the old.
+    NSString *fingerprint = LCUpdaterTranslationCacheKey(
+        LCUpdaterTranslationAPIKeyRead() ?: @"",
+        LCUpdaterTranslationProvider(),
+        LCUpdaterTranslationBaseURL(),
+        LCUpdaterTranslationModel());
+    return [NSString stringWithFormat:@"%@|%@|%@",
+                                      className, fingerprint,
+                                      normalized];
 }
 
 BOOL LCUpdaterTranslationConsumeFailureAlert(
@@ -328,6 +356,20 @@ void LCUpdaterTranslationClearFailureAlertState(void) {
     [LCTranslationFailureLock() unlock];
 }
 
+void LCUpdaterTranslationReleaseFailureAlert(
+        NSString *errorMessage) {
+    if (!errorMessage.length) {
+        return;
+    }
+    // Roll back one consumed alert (the presentation was
+    // dropped before it ever showed): only this failure's
+    // key, so other coalesced failures stay suppressed.
+    NSString *key = LCFailureAlertKey(errorMessage);
+    [LCTranslationFailureLock() lock];
+    [LCRecentFailureAlerts removeObjectForKey:key];
+    [LCTranslationFailureLock() unlock];
+}
+
 BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
         NSString *errorMessage) {
     if (!errorMessage.length) {
@@ -389,16 +431,44 @@ static void LCTripAccountBreaker(NSString *fingerprint,
     if (!fingerprint || !message.length) {
         return;
     }
+    LCUpdaterTranslationFailureClass failureClass =
+        LCUpdaterTranslationFailureClassify(message);
     NSTimeInterval cooldown =
-        LCUpdaterTranslationFailureClassify(message) ==
-                LCUpdaterTranslationFailureClassRateLimit
+        failureClass == LCUpdaterTranslationFailureClassRateLimit
             ? kRateLimitCooldown
             : kAccountErrorCooldown;
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:cooldown];
     [LCTranslationFailureLock() lock];
-    LCAccountBreakerFingerprint = [fingerprint copy];
-    LCAccountBreakerMessage = [message copy];
-    LCAccountBreakerUntil = [NSDate dateWithTimeIntervalSinceNow:
-        cooldown];
+    BOOL sameOpenBreaker =
+        [LCAccountBreakerFingerprint isEqualToString:fingerprint] &&
+        LCAccountBreakerUntil &&
+        [[NSDate date] compare:LCAccountBreakerUntil] ==
+            NSOrderedAscending;
+    if (sameOpenBreaker) {
+        // Extend only, never downgrade: a rate-limit trip
+        // landing inside an open account breaker must not
+        // replace the 5-minute account cooldown (and its
+        // message) with a 60-second one, or requests resume
+        // against a dead account after a minute. An account
+        // trip inside a rate-limit breaker upgrades both.
+        if ([until compare:LCAccountBreakerUntil] ==
+                NSOrderedDescending) {
+            LCAccountBreakerUntil = until;
+        }
+        BOOL existingIsAccount =
+            LCUpdaterTranslationFailureClassify(
+                LCAccountBreakerMessage) ==
+            LCUpdaterTranslationFailureClassAccount;
+        if (!existingIsAccount ||
+            failureClass ==
+                LCUpdaterTranslationFailureClassAccount) {
+            LCAccountBreakerMessage = [message copy];
+        }
+    } else {
+        LCAccountBreakerFingerprint = [fingerprint copy];
+        LCAccountBreakerMessage = [message copy];
+        LCAccountBreakerUntil = until;
+    }
     [LCTranslationFailureLock() unlock];
 }
 
@@ -1138,19 +1208,47 @@ static id LCParseJSON(NSData *data) {
         : nil;
 }
 
+/// Provider error detail bounded to kMaxProviderErrorCharacters
+/// (ellipsis included), cut on a composed-character boundary
+/// so a surrogate pair / grapheme is never split. Applied at
+/// parse time, before classification, breaker storage, alert
+/// coalescing, and display all copy the text.
+static NSString *LCTruncatedProviderError(NSString *detail) {
+    if (detail.length <= kMaxProviderErrorCharacters) {
+        return detail;
+    }
+    NSUInteger cut = kMaxProviderErrorCharacters - 1;
+    // The composed sequence containing the cut index: if it
+    // starts before the cut it straddles it, so the prefix
+    // ends where that sequence begins (dropped whole, never
+    // split); if it starts exactly at the cut, the prefix
+    // is the full cut.
+    NSRange sequence =
+        [detail rangeOfComposedCharacterSequenceAtIndex:cut];
+    NSUInteger prefix = sequence.location < cut
+        ? sequence.location : cut;
+    return [[detail substringToIndex:prefix]
+        stringByAppendingString:@"…"];
+}
+
 /// API error message from a parsed body, or nil when the body has
 /// no error field. Handles {"error":{"message":...}} and
 /// {"error":"..."}; other shapes are a generic API error.
+/// Provider detail is truncated (see above) in both shapes.
 static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
     id error = parsed[@"error"];
     if (!error || [error isKindOfClass:[NSNull class]]) {
         return nil;
     }
     if ([error isKindOfClass:[NSDictionary class]]) {
-        return LCTrimmed(error[@"message"]) ?: LCLocalized(@"API error");
+        NSString *detail = LCTrimmed(error[@"message"]);
+        return detail ? LCTruncatedProviderError(detail)
+                      : LCLocalized(@"API error");
     }
     if ([error isKindOfClass:[NSString class]]) {
-        return LCTrimmed(error) ?: LCLocalized(@"API error");
+        NSString *detail = LCTrimmed(error);
+        return detail ? LCTruncatedProviderError(detail)
+                      : LCLocalized(@"API error");
     }
     return LCLocalized(@"API error");
 }
@@ -1378,13 +1476,26 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
         }
         return nil;
     }
+    // Bounded retention: at most kMaxModelCount ids, each at
+    // most kMaxModelIDCharacters, deduped through a set (the
+    // old containsObject: scan was O(n^2) on a gateway
+    // returning tens of thousands of entries). The body is
+    // already byte-capped; this bounds what is kept, sorted,
+    // and handed to the model picker.
     NSMutableArray<NSString *> *models = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id entry in (NSArray *)entries) {
+        if (models.count >= kMaxModelCount) {
+            break;
+        }
         if (![entry isKindOfClass:[NSDictionary class]]) {
             continue;
         }
         NSString *modelId = LCTrimmed(entry[@"id"]);
-        if (modelId && ![models containsObject:modelId]) {
+        if (modelId &&
+            modelId.length <= kMaxModelIDCharacters &&
+            ![seen containsObject:modelId]) {
+            [seen addObject:modelId];
             [models addObject:modelId];
         }
     }
@@ -2002,11 +2113,15 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
             return;
         }
         // Success proves the config works again: clear the
-        // breaker and the alert coalescing state before
-        // releasing the slot, so queued work and any
-        // recurring failure start from a clean slate.
+        // breaker before releasing the slot, so queued work
+        // does not fail fast against a stale verdict. The
+        // alert coalescing state is deliberately NOT cleared
+        // here: this is one chunk of one row, and clearing on
+        // every chunk success re-armed the failure alert for
+        // the rows still failing (success/failure interleave
+        // = one alert per failure). Coalescing entries expire
+        // with their window; a config change clears them.
         LCClearAccountBreaker(configFingerprint);
-        LCUpdaterTranslationClearFailureAlertState();
         releaseOnce();
         completion(translated, nil);
     });

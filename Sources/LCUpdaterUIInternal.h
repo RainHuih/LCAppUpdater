@@ -302,6 +302,16 @@ void LCUpdaterPresentResultWithHandlers(UIViewController *host,
                                                UIViewController *result,
                                                void (^ _Nullable onPresented)(void),
                                                void (^ _Nullable onDrop)(void));
+/// PresentResult variant for results that may only show over
+/// their own page (manual translation failure alerts): the
+/// visible-top gate is re-checked on every queue retry, and
+/// the moment host is no longer the visible top page the
+/// result is dropped and onDrop fires (roll back consumed
+/// alert-coalescing state there) instead of surfacing over
+/// whatever covered or replaced the page.
+void LCUpdaterPresentResultIfVisibleTop(UIViewController *host,
+                                        UIViewController *result,
+                                        void (^ _Nullable onDrop)(void));
 NSString *LCUpdaterTweakSourceDescription(LCUpdaterTweakSource * _Nullable source);
 UIImage * _Nullable LCUpdaterTweakSymbol(LCUpdaterTweakItem * _Nullable item);
 /// Plugin page container: modal sheet uses UITabBarController,

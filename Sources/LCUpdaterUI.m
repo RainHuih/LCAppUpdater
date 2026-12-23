@@ -695,11 +695,13 @@ void LCUpdaterEndWaitingOperation(id alert) {
 void LCUpdaterPresentResultAttempt(UIViewController *host,
                                           UIViewController *result,
                                           NSUInteger attempt,
+                                          BOOL requireVisibleTop,
                                           void (^onPresented)(void),
                                           void (^onDrop)(void)) {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterPresentResultAttempt(host, result, attempt,
+                                          requireVisibleTop,
                                           onPresented, onDrop);
         });
         return;
@@ -708,11 +710,35 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         if (onDrop) { onDrop(); }
         return;
     }
+    if (requireVisibleTop && result.presentingViewController &&
+        !result.isBeingDismissed) {
+        // Already up (it is what covers the host now): that
+        // is a successful presentation, not a gate failure.
+        if (onPresented) { onPresented(); }
+        return;
+    }
+    // Visible-top gate, re-checked on EVERY attempt (the
+    // retries below recurse through here): a result that may
+    // only show over its own page — a manual translation
+    // failure alert — must not queue behind whatever covered
+    // or replaced that page and then surface over it minutes
+    // later. The moment the host is no longer the visible
+    // top page the result is dropped and onDrop rolls back
+    // any state consumed for it (alert coalescing). Other
+    // PresentResult callers pass requireVisibleTop NO and
+    // keep the queue-until-free behaviour unchanged.
+    if (requireVisibleTop && !LCUpdaterHostIsVisibleTop(host)) {
+        LCUpdaterLog(@"Result dropped (host no longer visible top): %@",
+                     result.title ?: NSStringFromClass([result class]));
+        if (onDrop) { onDrop(); }
+        return;
+    }
     if (result.isBeingDismissed && attempt < 2000) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(0.3 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             LCUpdaterPresentResultAttempt(host, result, attempt + 1,
+                                          requireVisibleTop,
                                           onPresented, onDrop);
         });
         return;
@@ -741,6 +767,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
                                          (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentResultAttempt(host, result, attempt + 1,
+                                              requireVisibleTop,
                                               onPresented, onDrop);
             });
         } else {
@@ -757,6 +784,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         } else if (weakPresenter.presentedViewController != result &&
                    attempt < 2000) {
             LCUpdaterPresentResultAttempt(host, result, attempt + 1,
+                                          requireVisibleTop,
                                           onPresented, onDrop);
         } else if (onDrop) {
             onDrop();
@@ -767,11 +795,17 @@ void LCUpdaterPresentResultWithHandlers(UIViewController *host,
                                                UIViewController *result,
                                                void (^onPresented)(void),
                                                void (^onDrop)(void)) {
-    LCUpdaterPresentResultAttempt(host, result, 0, onPresented, onDrop);
+    LCUpdaterPresentResultAttempt(host, result, 0, NO,
+                                  onPresented, onDrop);
 }
 void LCUpdaterPresentResult(UIViewController *host,
                                    UIViewController *result) {
-    LCUpdaterPresentResultAttempt(host, result, 0, nil, nil);
+    LCUpdaterPresentResultAttempt(host, result, 0, NO, nil, nil);
+}
+void LCUpdaterPresentResultIfVisibleTop(UIViewController *host,
+                                        UIViewController *result,
+                                        void (^onDrop)(void)) {
+    LCUpdaterPresentResultAttempt(host, result, 0, YES, nil, onDrop);
 }
 
 /// Present a waiting alert and only then start its work. If the host
@@ -5740,9 +5774,17 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                 [alert addAction:[UIAlertAction
                     actionWithTitle:LCLocalized(@"OK")
                               style:UIAlertActionStyleDefault handler:nil]];
-                // Async completion: a dialog may be open by now;
-                // queue instead of dropping the failure.
-                LCUpdaterPresentResult(host, alert);
+                // Visible-top is re-checked on every queue
+                // retry: if this page stops being the visible
+                // top page while the alert waits, it is dropped
+                // instead of surfacing over whatever replaced
+                // it, and the consumed coalescing entry is
+                // rolled back so a later manual failure can
+                // alert again.
+                NSString *alertError = firstError;
+                LCUpdaterPresentResultIfVisibleTop(host, alert, ^{
+                    LCUpdaterTranslationReleaseFailureAlert(alertError);
+                });
             }
             return;
         }
@@ -5952,7 +5994,15 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                         [alert addAction:[UIAlertAction
                             actionWithTitle:LCLocalized(@"OK")
                                       style:UIAlertActionStyleDefault handler:nil]];
-                        LCUpdaterPresentResult(weakPage, alert);
+                        // Re-check visible-top on every queue
+                        // retry; drop + roll back the consumed
+                        // coalescing entry if the page is no
+                        // longer on top.
+                        LCUpdaterPresentResultIfVisibleTop(
+                            weakPage, alert, ^{
+                            LCUpdaterTranslationReleaseFailureAlert(
+                                error);
+                        });
                     }
                 }
             });

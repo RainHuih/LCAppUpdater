@@ -388,6 +388,50 @@ int main(void) {
         CHECK(atCapModels.count == 1 &&
               [atCapModels[0] isEqualToString:@"a-model"],
               "parse models body at 4MB cap accepted");
+        // Provider error detail is truncated to 512 chars
+        // (ellipsis included) in both error shapes, before
+        // classification/storage/display copy it.
+        NSString *longDetail = [@"" stringByPaddingToLength:5000
+            withString:@"x" startingAtIndex:0];
+        NSString *longErrorJSON = [NSString stringWithFormat:
+            @"{\"error\":{\"message\":\"%@\"}}", longDetail];
+        CHECK(LCUpdaterTranslationParseResponse(
+                  LCJSON(longErrorJSON), &error) == nil &&
+              error.length == 512 &&
+              [error hasPrefix:@"xxxx"],
+              "parse api error dict detail truncated to 512");
+        NSString *longErrorStringJSON = [NSString stringWithFormat:
+            @"{\"error\":\"%@\"}", longDetail];
+        CHECK(LCUpdaterTranslationParseModels(
+                  LCJSON(longErrorStringJSON), &error) == nil &&
+              error.length == 512,
+              "parse models api error string truncated to 512");
+        // Model retention caps: 1,500 unique ids keep 1,000;
+        // an id over 256 chars is skipped, a 256-char id kept.
+        NSMutableString *manyJSON =
+            [NSMutableString stringWithString:@"{\"data\":["];
+        for (NSUInteger i = 0; i < 1500; i++) {
+            [manyJSON appendFormat:@"%s{\"id\":\"m-%04lu\"}",
+                i ? "," : "", (unsigned long)i];
+        }
+        [manyJSON appendString:@"]} "];
+        NSArray<NSString *> *manyModels =
+            LCUpdaterTranslationParseModels(LCJSON(manyJSON), &error);
+        CHECK(manyModels.count == 1000,
+              "parse models capped at 1000 ids");
+        NSString *id256 = [@"" stringByPaddingToLength:256
+            withString:@"a" startingAtIndex:0];
+        NSString *id257 = [@"" stringByPaddingToLength:257
+            withString:@"b" startingAtIndex:0];
+        NSString *idCapJSON = [NSString stringWithFormat:
+            @"{\"data\":[{\"id\":\"%@\"},{\"id\":\"%@\"},"
+            @"{\"id\":\"ok-model\"}]}", id256, id257];
+        NSArray<NSString *> *idCapModels =
+            LCUpdaterTranslationParseModels(LCJSON(idCapJSON), &error);
+        CHECK(idCapModels.count == 2 &&
+              [idCapModels containsObject:id256] &&
+              ![idCapModels containsObject:id257],
+              "parse models id length capped at 256");
 
         // --- Provider presets ---
         CHECK([LCUpdaterTranslationProviderBaseURL(@"deepseek")
@@ -862,8 +906,9 @@ int main(void) {
 
         // Alert coalescing: same class+fingerprint once,
         // varying request-id detail coalesced, A-B-A does
-        // not re-alert, clear (success/config change) lets
-        // a recurring failure alert again.
+        // not re-alert, clear (config change only — chunk
+        // success must not clear) lets a recurring failure
+        // alert again.
         NSString *storm =
             @"HTTP 402: Insufficient Balance request_id=abc123";
         CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
@@ -887,6 +932,19 @@ int main(void) {
               "cleared alert state alerts again");
         CHECK(!LCUpdaterTranslationConsumeFailureAlert(nil),
               "nil failure never alerts");
+        // Release rolls back only the dropped alert's entry:
+        // storm can alert again, the other failure stays
+        // coalesced.
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  @"HTTP 500: other (test)"),
+              "second failure alert presents before release");
+        LCUpdaterTranslationReleaseFailureAlert(storm);
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
+              "released failure alert presents again");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  @"HTTP 500: other (test)"),
+              "release leaves other failures coalesced");
+        LCUpdaterTranslationReleaseFailureAlert(nil);
         LCUpdaterTranslationClearFailureAlertState();
 
         // Auto-retry gate rejections: queue-full and

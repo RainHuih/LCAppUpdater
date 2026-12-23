@@ -13,10 +13,21 @@ Chinese, kept in the language they were originally written in.
   released (queued work can no longer start against the
   pre-outcome breaker state); failure alerts coalesce by
   normalized error class + fingerprint, so alternating
-  errors and varying request ids no longer re-alert, and
-  a success or config change clears the state so a
-  recurring failure alerts again. Classification is
-  phrase-only (a plain HTTP 403 or "load balancer" /
+  errors and varying request ids no longer re-alert; a
+  chunk success no longer clears the state (interleaved
+  success/failure re-armed the alert for rows still
+  failing), entries expire with their window and a config
+  change clears them, so a recurring failure alerts again.
+  Provider error detail is truncated to 512 characters
+  before classification/storage/display, the model list
+  is capped at 1,000 ids of at most 256 characters, a
+  rate-limit trip can only extend an open account breaker
+  (never downgrade it to the 60-second cooldown), and the
+  manual failure alert re-checks the visible-top gate on
+  every presentation retry — dropping and rolling back
+  its coalescing entry if the page is no longer on top
+  instead of surfacing over whatever replaced it.
+  Classification is phrase-only (a plain HTTP 403 or "load balancer" /
   "insufficient capacity" wording no longer trips the
   breaker; 200-body auth/payment phrases do), and HTTP
   429 rate limits break for 60 seconds instead of five
@@ -31,7 +42,14 @@ Chinese, kept in the language they were originally written in.
 - 翻译失败处理收紧：熔断结果先于请求槽位释放落地（排队
   请求不再按熔断前的状态启动）；失败弹窗按归一化的错误
   类别+指纹合并，交替错误和变化的 request id 不再重复
-  弹窗，成功或配置变更会清状态、复发时重新弹窗。分类
+  弹窗；单个分段成功不再清状态（成功/失败交替会让仍在
+  失败的行重新弹窗），条目随窗口过期、配置变更时清除，
+  复发时仍会重新弹窗。服务商错误详情在分类/存储/展示前
+  截断到 512 字符，模型列表上限 1,000 个、单个 id 上限
+  256 字符，限流触发只能延长已打开的账号熔断（不能降级
+  成 60 秒冷却），手动失败弹窗在每次呈现重试时重新检查
+  可见顶层页面，页面已不在顶层时直接丢弃并回滚其合并
+  条目，不再浮到替代页面之上。分类
   改为短语匹配（普通 HTTP 403、「load balancer」、
   「insufficient capacity」不再误触发熔断；200 响应体
   里的鉴权/付费短语会触发），HTTP 429 限流熔断 60 秒

@@ -207,6 +207,10 @@ NSString * _Nullable LCUpdaterTranslationParseResponse(NSData * _Nullable data,
 /// nil + error message when the body is over 4 MB, an API error,
 /// or malformed (data must be an array; entries without a string
 /// id are skipped, and a body yielding no ids is an error).
+/// Retention is bounded: at most 1,000 ids, ids over 256
+/// characters skipped, duplicates removed. API error detail
+/// (here and in ParseResponse) is truncated to 512 characters
+/// before it is classified, stored, or displayed.
 NSArray<NSString *> * _Nullable LCUpdaterTranslationParseModels(NSData * _Nullable data,
                                                                 NSString * _Nullable * _Nullable errorMessage);
 
@@ -343,11 +347,21 @@ BOOL LCUpdaterTranslationFailureIsAccountError(
 BOOL LCUpdaterTranslationConsumeFailureAlert(
     NSString * _Nullable errorMessage);
 
-/// Clear alert coalescing state. Called on translation
-/// success and on config change (provider/base/model/key/
-/// enabled), so a failure that was fixed and later recurs
-/// alerts again instead of staying suppressed.
+/// Clear alert coalescing state. Called on config change
+/// (provider/base/model/key/enabled) only — never on chunk
+/// success, which would re-arm the alert for rows still
+/// failing. Entries otherwise expire with their window, so
+/// a failure that was fixed and later recurs alerts again
+/// instead of staying suppressed.
 void LCUpdaterTranslationClearFailureAlertState(void);
+
+/// Roll back one consumed failure alert whose presentation
+/// was dropped before it showed (e.g. the host stopped being
+/// the visible top page while queued): removes only that
+/// failure's coalescing entry, so the next manual failure
+/// can alert again. Other failures stay coalesced.
+void LCUpdaterTranslationReleaseFailureAlert(
+    NSString * _Nullable errorMessage);
 
 /// Whether an auto-translate failure was a transient gate
 /// rejection — queue full or an open account/rate-limit
