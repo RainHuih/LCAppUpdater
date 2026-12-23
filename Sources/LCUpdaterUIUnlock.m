@@ -584,9 +584,6 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                     refreshSingleSourceWithStatus:status
                                        completion:^(LCUpdaterSnapshot *snapshot) {
                     [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-                    [[NSNotificationCenter defaultCenter]
-                        postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                                      object:snapshot];
                     // Rebind to the refreshed app by exact source +
                     // bundle identity (canonical source as fallback).
                     NSMutableArray<LCSourceApp *> *candidates =

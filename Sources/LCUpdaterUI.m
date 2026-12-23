@@ -6129,7 +6129,6 @@ void LCUpdaterRefreshAfterSourceChange(void) {
     [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSourcesDidChangeNotification object:nil];
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
     }];
 }
 
@@ -6138,7 +6137,6 @@ void LCUpdaterRefreshAfterSourceChange(void) {
 void LCUpdaterRefreshAfterIgnoreChange(void) {
     [[LCUpdaterService sharedService] refreshCacheOnlyWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
     }];
 }
 

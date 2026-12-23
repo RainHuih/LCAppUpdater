@@ -262,17 +262,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
             loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
                 LCUpdaterInstalledViewController *controller = weakSelf;
                 if (cached) {
-                    [[NSNotificationCenter defaultCenter]
-                        postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                                      object:cached];
                     [controller applySnapshot:cached];
                 }
                 [[LCUpdaterService sharedService]
                     refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
                         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-                        [[NSNotificationCenter defaultCenter]
-                            postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                                          object:snapshot];
                         [weakSelf applySnapshot:snapshot];
                     }];
             }];
@@ -638,9 +632,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         [controller->_tableRefresh endRefreshing];
         [controller->_collectionRefresh endRefreshing];
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                          object:snapshot];
         [controller applySnapshot:snapshot];
         [controller presentAutoLinkPlanForUnmatched:originalUnmatched
                                            snapshot:snapshot];
@@ -931,7 +922,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
@@ -2302,8 +2292,6 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                                                            object:snapshot];
         LCUpdaterInstalledManageViewController *controller = weakSelf;
         if (controller) {
             [controller applySnapshot:snapshot];

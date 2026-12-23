@@ -215,7 +215,6 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
@@ -378,7 +377,6 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         [[LCUpdaterService sharedService] refreshSingleSourceWithStatus:status completion:^(LCUpdaterSnapshot *snapshot) {
             LCUpdaterNotifyHaptic(YES);
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-            [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
             [controller applySnapshot:snapshot];
         }];
         completionHandler(YES);
@@ -822,7 +820,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             return;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
@@ -838,7 +835,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         }
         LCUpdaterNotifyHaptic(YES);
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }

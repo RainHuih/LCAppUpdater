@@ -245,6 +245,48 @@ BOOL LCUpdaterFullRefreshCanPublish(
     NSUInteger buildGeneration,
     NSUInteger currentGeneration);
 
+/// Whether a snapshot handed to a page/badge may be applied:
+/// only the currently published snapshot (identity), never an
+/// unpublished disk-cache paint, an early-released discarded
+/// build, or a completion superseded by a newer publish.
+/// Nil is never applicable (applying it would wipe the page).
+BOOL LCUpdaterSnapshotIsPublished(
+    id _Nullable snapshot,
+    id _Nullable latestSnapshot);
+
+/// Whether a fetch may write its payload to the disk cache.
+/// A cache written at or after this fetch started belongs to
+/// a newer fetch and must not be overwritten by this one's
+/// older-start data, deadline or not. Past the deadline the
+/// write additionally requires a pre-existing cache (a
+/// missing file was deleted/cleared while fetching and must
+/// not be resurrected); before the deadline a missing cache
+/// is the ordinary first write. Nil fetchStart (legacy
+/// callers) keeps the deadline-only rule with the deadline
+/// itself as the floor.
+BOOL LCUpdaterCacheWriteAllowed(
+    NSDate * _Nullable cacheModificationDate,
+    NSDate * _Nullable fetchStart,
+    BOOL deadlinePassed);
+
+/// Whether a fetch may stamp health / tweak-marker state: a
+/// stored stamp newer than this fetch's start means a newer
+/// fetch already recorded its outcome, and this older-start
+/// fetch must not overwrite it. No stored stamp (0) or no
+/// fetchStart (unconditional writer, e.g. source removal)
+/// always allows.
+BOOL LCUpdaterStampWriteAllowed(
+    NSTimeInterval storedStamp,
+    NSDate * _Nullable fetchStart);
+
+/// How many queued fetch jobs a bounded dispatcher may start
+/// now: refill up to the in-flight cap, never past it, and
+/// queued jobs stay off any thread until dispatched.
+NSUInteger LCUpdaterFetchDispatchCount(
+    NSUInteger queuedCount,
+    NSUInteger inFlightCount,
+    NSUInteger cap);
+
 /// Cache policy for source-payload fetches (JSON source and
 /// its ysign refetch, GitHub Releases): always
 /// NSURLRequestReloadIgnoringLocalCacheData. Provenance

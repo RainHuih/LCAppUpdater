@@ -683,6 +683,26 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    // Only the published snapshot may be shown: a completion
+    // can hold an unpublished disk-cache paint, an
+    // early-released base, or a snapshot a newer publish
+    // already superseded, and applying it regressed Browse
+    // (and, via the old re-posts, every page). Substitute
+    // the published snapshot; with nothing published yet,
+    // keep the current page, still end the spinner, and
+    // let the publish broadcast paint when it lands.
+    // Callers clear their manual/content/retry flags before
+    // landing here, so ending refreshing is always safe.
+    LCUpdaterSnapshot *latest =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+        if (!latest) {
+            [self endRefreshingUnlessManualRefreshInFlight];
+            [self applyFilter];
+            return;
+        }
+        snapshot = latest;
+    }
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
     if (!_retrying && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
@@ -839,9 +859,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         LCUpdaterBrowseViewController *controller = weakSelf;
         if (cached && (cached.jsonStatuses.count +
                        cached.gitHubStatuses.count) > 0) {
-            [[NSNotificationCenter defaultCenter]
-                postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                              object:cached];
             [controller applySnapshot:cached];
         }
         [[LCUpdaterService sharedService]
@@ -852,9 +869,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
                 inner->_lastContentLoadCompletion = [NSDate date];
             }
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-            [[NSNotificationCenter defaultCenter]
-                postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                              object:snapshot];
             [inner applySnapshot:snapshot];
         }];
     }];
@@ -931,7 +945,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
             controller->_manualRefreshInFlight = NO;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         [controller applySnapshot:snapshot];
     }];
 }
@@ -1735,6 +1748,41 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     [self.navigationController pushViewController:page animated:YES];
 }
 
+/// Retry watchdog, mirroring the manual-refresh one: the
+/// single-source load is slot- and deadline-bound and its
+/// full-refresh fallback is bounded too, but a lost
+/// completion must never strand the Retry button in its
+/// Retrying state forever. Re-arm while the service
+/// reports a refresh in flight (the fallback build),
+/// capped at 240 s; expiry clears the retry state and
+/// bumps the generation so a late completion is ignored
+/// (its publish broadcast, if any, already applied).
+- (void)armRetryWatchdogGeneration:(NSUInteger)generation
+                         startedAt:(NSDate *)startedAt
+                             delay:(NSTimeInterval)delay {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_retryGeneration != generation ||
+            !controller->_retrying) { return; }
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (elapsed < 240 &&
+            [LCUpdaterService sharedService].refreshInFlight) {
+            [controller armRetryWatchdogGeneration:generation
+                                         startedAt:startedAt
+                                             delay:MIN(30.0, 240 - elapsed)];
+            return;
+        }
+        controller->_retrying = NO;
+        controller->_retrySourceKey = nil;
+        controller->_retryGeneration++;
+        [controller applyFilter];
+    });
+}
+
 - (void)retrySelectedSource {
     if (_retrying || !_snapshot) {
         return;
@@ -1747,6 +1795,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _retrySourceKey = [LCUpdaterSourceKeyForStatus(selected) copy];
     NSUInteger generation = ++_retryGeneration;
     [self applyFilter];
+    [self armRetryWatchdogGeneration:generation
+                           startedAt:[NSDate date]
+                               delay:90];
     NSString *sourceKey = [_retrySourceKey copy];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshSingleSourceWithStatus:selected
@@ -1765,9 +1816,6 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             controller->_retryGeneration++;
             [controller applyFilter];
         }
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                          object:snapshot];
     }];
 }
 

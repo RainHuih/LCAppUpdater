@@ -548,6 +548,44 @@ BOOL LCUpdaterFullRefreshCanPublish(
         buildGeneration == currentGeneration;
 }
 
+BOOL LCUpdaterSnapshotIsPublished(
+    id snapshot,
+    id latestSnapshot) {
+    return snapshot != nil && snapshot == latestSnapshot;
+}
+
+BOOL LCUpdaterCacheWriteAllowed(
+    NSDate *cacheModificationDate,
+    NSDate *fetchStart,
+    BOOL deadlinePassed) {
+    if (deadlinePassed && !cacheModificationDate) {
+        return NO;
+    }
+    if (cacheModificationDate && fetchStart &&
+        [cacheModificationDate compare:fetchStart] !=
+            NSOrderedAscending) {
+        return NO;
+    }
+    return YES;
+}
+
+BOOL LCUpdaterStampWriteAllowed(
+    NSTimeInterval storedStamp,
+    NSDate *fetchStart) {
+    return !fetchStart || storedStamp <= 0 ||
+        storedStamp <= fetchStart.timeIntervalSince1970;
+}
+
+NSUInteger LCUpdaterFetchDispatchCount(
+    NSUInteger queuedCount,
+    NSUInteger inFlightCount,
+    NSUInteger cap) {
+    if (inFlightCount >= cap) {
+        return 0;
+    }
+    return MIN(queuedCount, cap - inFlightCount);
+}
+
 NSURLRequestCachePolicy LCUpdaterSourcePayloadCachePolicy(void) {
     // Bypass URLCache for source payloads: a URLCache-served
     // response must never pose as the successful network

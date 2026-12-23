@@ -1640,6 +1640,89 @@ int main(void) {
         CHECK(!LCUpdaterFullRefreshCanPublish(YES, 7, 7, 3, 4),
               "full refresh blocked when generation moved");
 
+        // Only the published snapshot may be applied/badged:
+        // unpublished disk paint and superseded completions
+        // are identity-unequal to latest, nil never applies.
+        {
+            NSObject *latest = [[NSObject alloc] init];
+            NSObject *other = [[NSObject alloc] init];
+            CHECK(LCUpdaterSnapshotIsPublished(latest, latest),
+                  "published snapshot applies");
+            CHECK(!LCUpdaterSnapshotIsPublished(other, latest),
+                  "unpublished/superseded snapshot blocked");
+            CHECK(!LCUpdaterSnapshotIsPublished(nil, latest),
+                  "nil snapshot blocked");
+            CHECK(!LCUpdaterSnapshotIsPublished(other, nil),
+                  "snapshot blocked with nothing published");
+            CHECK(!LCUpdaterSnapshotIsPublished(nil, nil),
+                  "nil blocked with nothing published");
+        }
+
+        // Cache writes: a cache written at/after fetch start
+        // is a newer fetch's and stands; past the deadline a
+        // missing cache is never resurrected, while before it
+        // a missing cache is the first write.
+        {
+            NSDate *start =
+                [NSDate dateWithTimeIntervalSince1970:1000];
+            NSDate *before =
+                [NSDate dateWithTimeIntervalSince1970:999];
+            NSDate *at =
+                [NSDate dateWithTimeIntervalSince1970:1000];
+            NSDate *after =
+                [NSDate dateWithTimeIntervalSince1970:1001];
+            CHECK(LCUpdaterCacheWriteAllowed(before, start, NO),
+                  "cache older than fetch start writable");
+            CHECK(LCUpdaterCacheWriteAllowed(before, start, YES),
+                  "zombie may refresh pre-fetch cache");
+            CHECK(!LCUpdaterCacheWriteAllowed(at, start, NO),
+                  "cache written at fetch start stands");
+            CHECK(!LCUpdaterCacheWriteAllowed(after, start, NO),
+                  "newer cache not overwritten in-deadline");
+            CHECK(!LCUpdaterCacheWriteAllowed(after, start, YES),
+                  "newer cache not overwritten by zombie");
+            CHECK(LCUpdaterCacheWriteAllowed(nil, start, NO),
+                  "first cache write allowed");
+            CHECK(!LCUpdaterCacheWriteAllowed(nil, start, YES),
+                  "zombie never resurrects deleted cache");
+            CHECK(LCUpdaterCacheWriteAllowed(after, nil, NO),
+                  "legacy caller without fetch start writes");
+            CHECK(!LCUpdaterCacheWriteAllowed(nil, nil, YES),
+                  "legacy zombie missing cache blocked");
+        }
+
+        // Health/marker stamps: a stamp newer than fetch
+        // start blocks the older-start fetch; equal/older/no
+        // stamp and unconditional writers pass.
+        {
+            NSDate *start =
+                [NSDate dateWithTimeIntervalSince1970:1000];
+            CHECK(LCUpdaterStampWriteAllowed(0, start),
+                  "no stored stamp allows");
+            CHECK(LCUpdaterStampWriteAllowed(999, start),
+                  "older stamp allows");
+            CHECK(LCUpdaterStampWriteAllowed(1000, start),
+                  "equal stamp allows");
+            CHECK(!LCUpdaterStampWriteAllowed(1001, start),
+                  "newer stamp blocks older-start fetch");
+            CHECK(LCUpdaterStampWriteAllowed(1001, nil),
+                  "unconditional writer always stamps");
+        }
+
+        // Bounded dispatcher refill: never past the cap.
+        CHECK(LCUpdaterFetchDispatchCount(10, 0, 6) == 6,
+              "dispatcher fills to cap");
+        CHECK(LCUpdaterFetchDispatchCount(10, 4, 6) == 2,
+              "dispatcher refills freed slots");
+        CHECK(LCUpdaterFetchDispatchCount(10, 6, 6) == 0,
+              "dispatcher starts nothing at cap");
+        CHECK(LCUpdaterFetchDispatchCount(10, 7, 6) == 0,
+              "dispatcher starts nothing over cap");
+        CHECK(LCUpdaterFetchDispatchCount(3, 0, 6) == 3,
+              "dispatcher starts only queued jobs");
+        CHECK(LCUpdaterFetchDispatchCount(0, 0, 6) == 0,
+              "dispatcher idle with empty queue");
+
         if (failures) {
             NSLog(@"%d follow policy test(s) failed", failures);
             return 1;

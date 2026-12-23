@@ -499,10 +499,9 @@ static void *LCUpdaterPluginTabsKVOContext =
 
 - (void)snapshotDidRefresh:(NSNotification *)note {
     // Only the currently published snapshot drives the
-    // badge: cache-first paint and early-released discarded
-    // builds also post, and their callers already badged
-    // them; a stale completion posting after a newer
-    // publish must not regress the count.
+    // badge. publishSnapshot is the sole broadcaster and
+    // already skips superseded publishes; this identity
+    // check is the belt to that braces.
     if ([note.object isKindOfClass:[LCUpdaterSnapshot class]] &&
         note.object == [LCUpdaterService sharedService].latestSnapshot) {
         [self updateBadgeWithSnapshot:note.object];
@@ -534,10 +533,6 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         strongSelf->_aliasSnapshotRefreshInFlight = NO;
         [strongSelf updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:
-                LCUpdaterSnapshotDidRefreshNotification
-                          object:snapshot];
         if (strongSelf->_aliasSnapshotRefreshPending) {
             strongSelf->_aliasSnapshotRefreshPending = NO;
             [strongSelf installedReleaseAliasDidChange];
@@ -664,8 +659,6 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         strongSelf->_badgePollInFlight = NO;
         [strongSelf updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         if ([strongSelf badgePollTargetLandedInSnapshot:snapshot] ||
             snapshot.updateCount != strongSelf->_preHandoffBadgeCount) {
             [strongSelf finishBadgePoll];
@@ -741,8 +734,6 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
     }];
     [[LCUpdaterTweakManager sharedManager] checkAllTweakUpdatesInBackgroundForced];
     [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:YES completion:nil];
@@ -3324,7 +3315,6 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (![LCUpdaterService sharedService].latestSnapshot) {
         [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-            [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
         }];
     }
     static BOOL autoCheckedPluginUpdate = NO;
@@ -3508,6 +3498,20 @@ static void *LCUpdaterPluginTabsKVOContext =
             [self updateBadgeWithSnapshot:snapshot];
         });
         return;
+    }
+    // Guard at the badge itself, not just at callers: a
+    // completion can hold an unpublished disk paint, an
+    // early-released base, or a snapshot a newer publish
+    // superseded, and badging it regressed the count.
+    // Substitute the published snapshot; with nothing
+    // published yet keep the current count.
+    LCUpdaterSnapshot *latest =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+        if (!latest) {
+            return;
+        }
+        snapshot = latest;
     }
     _badgeCount = snapshot.updateCount;
     [self updateBadgeLabel];

@@ -8,6 +8,30 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Source-refresh publication and fetch bounds:
+  publishing a snapshot is now the only broadcast, and
+  Browse/badge only apply the currently published
+  snapshot, so an unpublished disk-cache paint or a
+  superseded completion can no longer regress pages.
+  Waiters released early during a stale rebuild receive
+  the published base, never the discarded pre-change
+  build. Single-source retry and unlock loads are
+  slot- and deadline-bound like full builds, and a fetch
+  can no longer overwrite cache, health, or tweak-marker
+  state recorded by a newer fetch. Full builds dispatch
+  at most six fetches at a time (queued jobs no longer
+  park threads), with the 75-second window starting at
+  first dispatch instead of before cache parsing.
+- 源刷新发布与抓取边界：发布快照成为唯一广播，Browse
+  与角标只应用当前已发布快照，未发布的磁盘缓存或已被
+  取代的完成回调不再让页面回退。过期重建时提前释放的
+  等待者拿到已发布基线，不再拿到被丢弃的变更前构建。
+  单源重试与解锁抓取和全量构建一样受槽位与截止时间
+  约束，抓取不再覆盖更新抓取已写入的缓存、健康状态
+  或 tweak 标记。全量构建最多同时抓取六个源（排队任务
+  不再占用线程），75 秒窗口从首次派发开始计，不再
+  包含此前的缓存解析。
+
 - EN: Translation endpoint/config hardening: redirects from
   the configured endpoint are refused (3xx is a configuration
   error, never followed, no breaker trip, nothing cached),
