@@ -8,6 +8,17 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Cache-first paint no longer invalidates a refresh
+  already running (it only paints, never publishes over a
+  live build, and never paints a pre-toggle classification);
+  queued source fetches now leave the fetch-slot queue at
+  the build deadline instead of blocking threads, and a
+  wrapped source stops re-fetching once its build timed out.
+- 缓存先行渲染不再打废正在跑的刷新（只渲染、不覆盖正在
+  进行的构建，也不渲染开关变更前的分类）；排队的源抓取
+  到构建截止时间即离开抓取槽位队列、不再占线程，包裹源
+  在构建超时后不再继续重抓。
+
 - EN: Sources refresh no longer hands waiters a stale or
   empty snapshot when repeated state changes (toggle /
   ignore) exhaust the rebuild cap: they get the last build

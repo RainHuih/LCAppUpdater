@@ -51,6 +51,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
 - (NSArray<LCSourceApp *> *)loadJSONSource:(NSURL *)url
                                    status:(LCSourceStatus *)status
                                forcedUDID:(NSString *)forcedUDID;
+- (NSArray<LCSourceApp *> *)loadJSONSource:(NSURL *)url
+                                   status:(LCSourceStatus *)status
+                               forcedUDID:(NSString *)forcedUDID
+                                 deadline:(NSDate * _Nullable)deadline;
 - (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
                                            repo:(LCGitHubRepo *)repo
                                       installed:(NSArray<LCInstalledApp *> *)installed
@@ -3420,17 +3424,36 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 
 /// Installs the disk-cache snapshot if nothing has been loaded yet. Runs off
 /// the main thread; a network refresh that lands first wins.
+///
+/// The publish decision runs on _refreshStateQueue, serialized
+/// with refreshWithMode/runBuildMode: publishing while a build
+/// is running moved _publishSequence under it, so canPublish
+/// failed and the whole (possibly 75 s) build was discarded
+/// and rebuilt. While a refresh runs, the disk snapshot is
+/// only handed to the completion for cache-first paint, never
+/// published. A snapshot classified before a state change
+/// (toggle/add/remove during the disk scan) is neither
+/// published nor painted; the completion then gets the
+/// published snapshot only (nil when none — callers handle it).
 - (void)loadCachedSnapshotWithCompletion:(void (^)(LCUpdaterSnapshot * _Nullable snapshot))completion {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         LCUpdaterSnapshot *snapshot = [self snapshotFromDiskCaches];
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(self->_refreshStateQueue, ^{
+            BOOL generationCurrent = snapshot &&
+                snapshot.stateGeneration == [self stateGeneration];
+            LCUpdaterSnapshot *result = nil;
             @synchronized (self->_persistLock) {
-                if (snapshot && !self.latestSnapshot) {
+                if (generationCurrent && !self->_refreshing &&
+                    !self->_hasPendingMode && !self.latestSnapshot) {
                     [self publishSnapshot:snapshot];
                 }
+                result = self.latestSnapshot ?:
+                    (generationCurrent ? snapshot : nil);
             }
             if (completion) {
-                completion(self.latestSnapshot ?: snapshot);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(result);
+                });
             }
         });
     });
@@ -3520,11 +3543,32 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                    cachePolicy:(NSURLRequestCachePolicy)cachePolicy
                       response:(NSHTTPURLResponse **)response
                          error:(NSError **)error {
+    return [self fetchJSONSourceURL:url cachePolicy:cachePolicy
+                           deadline:nil response:response error:error];
+}
+- (NSData *)fetchJSONSourceURL:(NSURL *)url
+                   cachePolicy:(NSURLRequestCachePolicy)cachePolicy
+                      deadline:(NSDate * _Nullable)deadline
+                      response:(NSHTTPURLResponse **)response
+                         error:(NSError **)error {
     NSData *data = [self fetchURL:url headers:nil
                       cachePolicy:cachePolicy
                          response:response error:error];
     if (!LCUpdaterSourceDataIsAppstoreV2Rejection(data)) {
         return data;
+    }
+    if (deadline && deadline.timeIntervalSinceNow <= 0) {
+        // Build already timed out: the compatibility retry is
+        // another full request holding a fetch slot ahead of
+        // the next build. Report the timeout, not the
+        // rejection, so the status reads as degraded-timeout.
+        if (response) *response = nil;
+        if (error) {
+            *error = [self errorWithCode:3
+                             messageKey:@"Source refresh timed out"
+                              arguments:nil];
+        }
+        return nil;
     }
     LCUpdaterLog(@"JSON source rejected this client; retrying with compatible UA: %@",
                  LCUpdaterDiagnosticSourceOrigin(url));
@@ -3767,6 +3811,21 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 - (NSArray<LCSourceApp *> *)loadJSONSource:(NSURL *)url
                                    status:(LCSourceStatus *)status
                                forcedUDID:(NSString *)forcedUDID {
+    return [self loadJSONSource:url status:status
+                     forcedUDID:forcedUDID deadline:nil];
+}
+
+/// deadline: the owning build's fetch deadline (nil for
+/// single-source/unlock loads, which are not slot-bound).
+/// Checked before the initial fetch and before every ysign
+/// refetch: a load that keeps fetching after its build timed
+/// out holds a shared fetch slot for up to ~8 more requests
+/// (initial + UA retry, then refetch + retry per wrapper
+/// attempt), starving the next build into timeout fallback.
+- (NSArray<LCSourceApp *> *)loadJSONSource:(NSURL *)url
+                                   status:(LCSourceStatus *)status
+                               forcedUDID:(NSString *)forcedUDID
+                                 deadline:(NSDate * _Nullable)deadline {
     status.url = url;
     status.name = url.host.length ? url.host : LCLocalized(@"JSON Source");
     status.isGitHub = NO;
@@ -3795,9 +3854,17 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         LCUpdaterSourcePayloadCachePolicy();
     NSURL *fetchURL = [self fetchURLForJSONSource:url
                                              udid:fetchUDID];
-    NSData *data = [self fetchJSONSourceURL:fetchURL
-                                cachePolicy:cachePolicy
-                                   response:&response error:&error];
+    NSData *data = nil;
+    if (deadline && deadline.timeIntervalSinceNow <= 0) {
+        error = [self errorWithCode:3
+                        messageKey:@"Source refresh timed out"
+                         arguments:nil];
+    } else {
+        data = [self fetchJSONSourceURL:fetchURL
+                            cachePolicy:cachePolicy
+                               deadline:deadline
+                               response:&response error:&error];
+    }
     BOOL fromCache = NO;
     // Cache variant from the captured fetch UDID, never from
     // authorization alone or a post-fetch UDID re-read.
@@ -3896,9 +3963,16 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     LCUpdaterSafeFetchURLForConfiguredSourceURL(
                         refetch);
             }
+            if (deadline && deadline.timeIntervalSinceNow <= 0) {
+                decodeFailure = [self errorWithCode:3
+                    messageKey:@"Source refresh timed out"
+                     arguments:nil];
+                break;
+            }
             NSHTTPURLResponse *reResponse = nil; NSError *reError = nil;
             NSData *reData = [self fetchJSONSourceURL:refetchURL
                                           cachePolicy:cachePolicy
+                                             deadline:deadline
                                              response:&reResponse error:&reError];
             if (!reData.length || reError || reResponse.statusCode >= 400) {
                 NSError *detail = reError
@@ -5365,17 +5439,24 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             }
         }
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            dispatch_semaphore_wait(fetchSlots, DISPATCH_TIME_FOREVER);
-            if ([NSDate date].timeIntervalSince1970 >
-                    fetchDeadline.timeIntervalSince1970) {
-                // This build already timed out and published
-                // fallbacks; running now would only burn a
-                // slot ahead of the next build's fetches.
-                dispatch_semaphore_signal(fetchSlots);
+            // Timed wait, not FOREVER: a queued fetch whose
+            // build deadline passes while it waits must leave
+            // the wait queue (and free its thread) instead of
+            // sitting ahead of the next build's fetches until
+            // a slot frees. On timeout no slot was acquired,
+            // so nothing is signalled.
+            NSTimeInterval slotWait = fetchDeadline.timeIntervalSinceNow;
+            if (slotWait <= 0 ||
+                dispatch_semaphore_wait(fetchSlots,
+                    dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)(slotWait * NSEC_PER_SEC))) != 0) {
                 return;
             }
             LCSourceStatus *status = [[LCSourceStatus alloc] init];
-            NSArray<LCSourceApp *> *apps = [self loadJSONSource:url status:status];
+            NSArray<LCSourceApp *> *apps = [self loadJSONSource:url
+                                                         status:status
+                                                     forcedUDID:nil
+                                                       deadline:fetchDeadline];
             dispatch_semaphore_signal(fetchSlots);
             @synchronized (lock) {
                 [jsonStatuses addObject:status];
@@ -5404,12 +5485,19 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             }
         }
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            dispatch_semaphore_wait(fetchSlots, DISPATCH_TIME_FOREVER);
-            if ([NSDate date].timeIntervalSince1970 >
-                    fetchDeadline.timeIntervalSince1970) {
-                // This build already timed out and published
-                // fallbacks; running now would only burn a
-                // slot ahead of the next build's fetches.
+            // Timed slot wait, same zombie-queue reasoning as
+            // the JSON fetch above.
+            NSTimeInterval slotWait = fetchDeadline.timeIntervalSinceNow;
+            if (slotWait <= 0 ||
+                dispatch_semaphore_wait(fetchSlots,
+                    dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)(slotWait * NSEC_PER_SEC))) != 0) {
+                return;
+            }
+            if (fetchDeadline.timeIntervalSinceNow <= 0) {
+                // Slot freed in a race with the wait timeout:
+                // do not start a full GitHub fetch for a build
+                // that already published fallbacks.
                 dispatch_semaphore_signal(fetchSlots);
                 return;
             }
