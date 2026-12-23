@@ -246,6 +246,16 @@ BOOL LCUpdaterTextNeedsTranslation(NSString *text,
 NSArray<NSString *> *LCUpdaterTranslationChunks(NSString *text,
                                                 NSUInteger maxLength);
 
+/// Merge adjacent chunks while the joined length (blank-line
+/// separator included) stays within maxLength. Boundary
+/// spacing can split a text inside the 64,000-character
+/// limit into many ~1,400-character chunks; merging them
+/// back up keeps the request count (and the chunk cap)
+/// from rejecting text the character limit already passed.
+/// Chunk order and content are preserved.
+NSArray<NSString *> *LCUpdaterTranslationMergeSmallChunks(
+    NSArray<NSString *> *chunks, NSUInteger maxLength);
+
 /// Shared split-retry budget for ONE top-level translation: at
 /// most `extraRequests` additional requests across every chunk
 /// and every split level combined (depth alone let each chunk
@@ -290,27 +300,70 @@ BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
 /// in flight (identical concurrent requests coalesce onto
 /// one), and translated output is character-capped per
 /// response and in total.
-/// Whether a failure message is an account error that will
-/// fail identically for every row until the user fixes the
-/// account/config: HTTP 401/402/403, or quota/balance/billing
-/// wording (some gateways report those with a 200 error body).
-/// Such failures trip a circuit breaker in
+/// Failure classes that trip the circuit breaker in
 /// LCUpdaterTranslateText: repeat requests for the same
 /// provider/base/model/key fail fast with the same message,
 /// without a network request, until the config changes
-/// (different fingerprint) or a 5-minute cooldown passes.
+/// (different fingerprint) or the cooldown passes.
+typedef NS_ENUM(NSInteger, LCUpdaterTranslationFailureClass) {
+    /// Ordinary failure: no breaker.
+    LCUpdaterTranslationFailureClassNone = 0,
+    /// Account/config error (bad key, exhausted balance /
+    /// quota, suspended/expired account): 5-minute cooldown.
+    /// HTTP 401/402 always; HTTP 403 only with account
+    /// wording (a plain forbidden must not trip it); 200
+    /// error bodies by auth/payment phrases. Phrase needles
+    /// only — bare "balance" ("load balancer"),
+    /// "insufficient" ("insufficient capacity") and
+    /// "billing"/"quota" never match.
+    LCUpdaterTranslationFailureClassAccount,
+    /// Rate limit (HTTP 429 or rate-limit wording, unless
+    /// the body says the quota/balance is actually gone):
+    /// 60-second cooldown.
+    LCUpdaterTranslationFailureClassRateLimit,
+};
+LCUpdaterTranslationFailureClass
+LCUpdaterTranslationFailureClassify(
+    NSString * _Nullable errorMessage);
+
+/// Whether a failure is an account error (see above).
 BOOL LCUpdaterTranslationFailureIsAccountError(
     NSString * _Nullable errorMessage);
 
 /// Alert coalescing for manual translation failures: returns
-/// YES once per distinct error message (account errors: once
-/// per breaker cooldown; other errors: once per minute), NO
-/// for repeats inside the window. Manual multi-row failures
-/// (every row hitting the same HTTP 402) therefore present a
-/// single alert instead of one per row. Call only when about
-/// to present; auto-translate failures never call this and
-/// stay silent. A different error always returns YES.
+/// YES once per normalized failure class + fingerprint
+/// (account: once per 5-minute cooldown; rate-limit and
+/// other errors: once per minute), NO for repeats inside
+/// the window. Volatile detail (request ids, amounts) is
+/// normalized out, and alternating errors (A-B-A) do not
+/// re-alert. Manual multi-row failures (every row hitting
+/// the same HTTP 402) therefore present a single alert
+/// instead of one per row. Call only when about to present;
+/// auto-translate failures never call this and stay silent.
 BOOL LCUpdaterTranslationConsumeFailureAlert(
+    NSString * _Nullable errorMessage);
+
+/// Clear alert coalescing state. Called on translation
+/// success and on config change (provider/base/model/key/
+/// enabled), so a failure that was fixed and later recurs
+/// alerts again instead of staying suppressed.
+void LCUpdaterTranslationClearFailureAlertState(void);
+
+/// Whether an auto-translate failure was a transient gate
+/// rejection — queue full or an open account/rate-limit
+/// breaker — rather than a verdict on the text/config.
+/// Auto callers clear their attempted flag for these (with
+/// the delay below) so re-auto stays possible once the
+/// queue drains, the config is fixed, or the cooldown
+/// passes, instead of the row staying untranslated until
+/// the page is rebuilt.
+BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
+    NSString * _Nullable errorMessage);
+/// Minimum delay before re-auto after such a failure
+/// (queue full 5 s, breaker 30 s; 0 when not retryable).
+/// Guards the immediate row-reload reconfiguration from
+/// looping on a fail-fast rejection.
+NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
     NSString * _Nullable errorMessage);
 
 void LCUpdaterTranslateText(NSString *text, NSString * _Nullable targetLanguage,

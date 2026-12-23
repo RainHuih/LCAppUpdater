@@ -686,6 +686,48 @@ int main(void) {
         CHECK(LCUpdaterTranslationChunks(@"", 4000).count == 0,
               "empty text no chunks");
 
+        // Small-chunk merging: boundary spacing inside the
+        // 64,000-char limit must not fan out past the chunk
+        // cap. ~1,400-char paragraphs chunk 1:1, then merge
+        // back under 4,000.
+        // Mixed boundary types can chunk a within-limit
+        // text into >32 small pieces (a paragraph break at
+        // ~1,400 chars wins over later spaces); merging is
+        // what keeps that text translatable.
+        NSMutableArray<NSString *> *smallChunks =
+            [NSMutableArray array];
+        NSString *smallPiece = [@"" stringByPaddingToLength:1400
+            withString:@"x" startingAtIndex:0];
+        for (int i = 0; i < 40; i++) {
+            [smallChunks addObject:smallPiece];
+        }
+        CHECK(smallChunks.count > 32,
+              "small chunks past old cap");
+        NSArray<NSString *> *mergedChunks =
+            LCUpdaterTranslationMergeSmallChunks(smallChunks, 4000);
+        CHECK(mergedChunks.count <= 32,
+              "merged small chunks within cap");
+        BOOL mergedSizesOK = YES;
+        for (NSString *chunk in mergedChunks) {
+            if (chunk.length > 4000 || !chunk.length) {
+                mergedSizesOK = NO;
+            }
+        }
+        CHECK(mergedSizesOK, "merged chunks within limit");
+        CHECK([[mergedChunks componentsJoinedByString:@"\n\n"]
+                  length] >= 40 * 1400,
+              "merged chunks keep the content");
+        CHECK(LCUpdaterTranslationMergeSmallChunks(
+                  @[@"aaaa", @"bbbb"], 4000).count == 1,
+              "adjacent small chunks merge");
+        NSString *nearFull = [@"" stringByPaddingToLength:3995
+            withString:@"y" startingAtIndex:0];
+        CHECK(LCUpdaterTranslationMergeSmallChunks(
+                  @[nearFull, @"bbbb"], 4000).count == 2,
+              "chunks that would exceed limit stay split");
+        CHECK(LCUpdaterTranslationMergeSmallChunks(@[], 4000).count == 0,
+              "merging no chunks is empty");
+
         // B08 FIFO eviction: oldest first, re-store refreshes.
         NSMutableDictionary *fifoCache = [@{@"a": @"1", @"b": @"2",
                                             @"c": @"3"} mutableCopy];
@@ -740,10 +782,12 @@ int main(void) {
               LCUpdaterTranslationTextWithinLimit(nil),
               "short/nil text within translation limit");
 
-        // Account-error classification + alert coalescing:
-        // 401/402/403 and quota/balance wording trip the
-        // breaker; other failures do not. Same message alerts
-        // once per window, a different message alerts again.
+        // Account/rate-limit classification + alert
+        // coalescing: phrase needles only, 403 needs account
+        // wording, 429 is a short-cooldown rate limit unless
+        // the quota is actually gone, and load-balancer /
+        // capacity wording never trips the breaker.
+        LCUpdaterTranslationClearFailureAlertState();
         CHECK(LCUpdaterTranslationFailureIsAccountError(
                   @"HTTP 402: Insufficient Balance"),
               "402 balance is account error");
@@ -753,21 +797,120 @@ int main(void) {
         CHECK(LCUpdaterTranslationFailureIsAccountError(
                   @"insufficient_quota"),
               "quota body is account error");
-        CHECK(!LCUpdaterTranslationFailureIsAccountError(
-                  @"HTTP 500: server error"),
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 403: unauthorized") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "403 with account wording is account error");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 403: forbidden") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "plain 403 is not account error");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 403: load balancer balance check failed") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "load balancer 403 is not account error");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 503: insufficient capacity on load "
+                  @"balancer, billing service unavailable") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "capacity/billing wording is not account error");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 500: quota service unavailable") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "bare quota wording is not account error");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 500: server error") ==
+                  LCUpdaterTranslationFailureClassNone,
               "500 is not account error");
-        CHECK(!LCUpdaterTranslationFailureIsAccountError(nil),
+        CHECK(LCUpdaterTranslationFailureClassify(nil) ==
+                  LCUpdaterTranslationFailureClassNone,
               "nil is not account error");
-        NSString *storm = @"HTTP 402: Insufficient Balance (test)";
+        // 200-body auth/payment phrases.
+        for (NSString *body in @[
+                 @"Invalid API key provided",
+                 @"Incorrect API key provided: sk-***",
+                 @"unauthorized", @"Payment Required",
+                 @"You are out of credits",
+                 @"Your account has been suspended",
+                 @"API key expired", @"余额不足，请充值",
+                 @"账户欠费", @"额度已用完"]) {
+            CHECK(LCUpdaterTranslationFailureClassify(body) ==
+                      LCUpdaterTranslationFailureClassAccount,
+                  "200-body auth/payment phrase is account error");
+        }
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"certificate expired") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "bare expired is not account error");
+        // Rate limits: 429 / wording, short cooldown class;
+        // exhausted quota reported as 429 stays account.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 429: too many requests") ==
+                  LCUpdaterTranslationFailureClassRateLimit,
+              "429 is rate limit");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"rate_limit_error: slow down") ==
+                  LCUpdaterTranslationFailureClassRateLimit,
+              "rate_limit_error body is rate limit");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 429: insufficient_quota") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "429 exhausted quota is account error");
+        CHECK(!LCUpdaterTranslationFailureIsAccountError(
+                  @"HTTP 429: too many requests"),
+              "rate limit is not account error");
+
+        // Alert coalescing: same class+fingerprint once,
+        // varying request-id detail coalesced, A-B-A does
+        // not re-alert, clear (success/config change) lets
+        // a recurring failure alert again.
+        NSString *storm =
+            @"HTTP 402: Insufficient Balance request_id=abc123";
         CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
               "first failure alert presents");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  @"HTTP 402: Insufficient Balance "
+                  @"request_id=xyz789"),
+              "varying request id coalesced");
         CHECK(!LCUpdaterTranslationConsumeFailureAlert(storm),
               "repeat failure alert coalesced");
         CHECK(LCUpdaterTranslationConsumeFailureAlert(
                   @"HTTP 500: other (test)"),
               "different failure alert presents");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(storm),
+              "A-B-A does not re-alert A");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  @"HTTP 500: other (test)"),
+              "A-B-A does not re-alert B");
+        LCUpdaterTranslationClearFailureAlertState();
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
+              "cleared alert state alerts again");
         CHECK(!LCUpdaterTranslationConsumeFailureAlert(nil),
               "nil failure never alerts");
+        LCUpdaterTranslationClearFailureAlertState();
+
+        // Auto-retry gate rejections: queue-full and
+        // breaker classes clear the attempted flag (with a
+        // delay); ordinary failures do not.
+        CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(
+                  @"Translation queue is full, try again later"),
+              "queue full allows auto retry");
+        CHECK(LCUpdaterTranslationAutoRetryDelay(
+                  @"Translation queue is full, try again later") == 5,
+              "queue full retry delay");
+        CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(storm),
+              "account breaker allows auto retry");
+        CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(
+                  @"HTTP 429: too many requests"),
+              "rate-limit breaker allows auto retry");
+        CHECK(LCUpdaterTranslationAutoRetryDelay(storm) == 30,
+              "breaker retry delay");
+        CHECK(!LCUpdaterTranslationFailureAllowsAutoRetry(
+                  @"HTTP 500: server error"),
+              "ordinary failure keeps attempted flag");
+        CHECK(LCUpdaterTranslationAutoRetryDelay(
+                  @"HTTP 500: server error") == 0,
+              "ordinary failure has no retry delay");
 
         // Restore every defaults key touched above.
         for (NSString *key in touchedKeys) {

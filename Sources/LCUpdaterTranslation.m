@@ -46,12 +46,17 @@ static const NSUInteger kCacheMaxFileBytes = 4 * 1024 * 1024;
 // left the request count unbounded: 400 KB of source notes
 // auto-translated into ~100 billed requests. 64,000 chars is
 // ~16 chunks at the 4,000-char chunk size — far beyond real
-// release notes, manual full-notes included — and the chunk
-// cap below backstops pathological boundary spacing (chunks
-// can be as small as ~1/3 of the window). Cache hits are
-// served before the cap: they bill nothing.
+// release notes, manual full-notes included. Adjacent small
+// chunks are merged back up to the chunk size before the cap
+// below is applied, and the cap itself is the arithmetic
+// worst case inside the character limit (boundary spacing
+// can make chunks as small as ~1/3 of the 4,000-char window,
+// so 64,000 characters can legitimately need 48 chunks):
+// text within the character limit is never rejected for
+// chunk count alone. Cache hits are served before the cap:
+// they bill nothing.
 static const NSUInteger kMaxTranslationCharacters = 64000;
-static const NSUInteger kMaxTranslationChunks = 32;
+static const NSUInteger kMaxTranslationChunks = 48;
 // Hard cap on a translation/models response body, enforced while
 // streaming (see LCCappedRequestDelegate), not after the whole
 // body has been buffered: a hostile/broken gateway must not be
@@ -79,7 +84,7 @@ static const NSUInteger kMaxPendingTranslationRequests = 24;
 // hits never occupy a slot.
 static const NSUInteger kMaxInFlightTopLevelTranslations = 12;
 // Translated-output bounds. The 4 MiB streamed body cap is
-// per response; 32 chunks could still aggregate ~128 MiB of
+// per response; 48 chunks could still aggregate ~192 MiB of
 // retained/rendered text. A faithful translation of a
 // 4,000-char chunk is far under 32,768 chars, and 262,144
 // total is 4x the 64,000-char input cap. Over either bound
@@ -90,17 +95,26 @@ static const NSUInteger kMaxTranslatedCharactersTotal = 262144;
 // Extra split-retry requests allowed per top-level text, across
 // all chunks and split levels (see LCUpdaterTranslationSplitBudget).
 static const NSUInteger kSplitExtraRequestBudget = 8;
-// Account-error circuit breaker + failure-alert coalescing.
-// An exhausted balance / bad key fails identically for every
-// row: without this, manual translation of a page of rows
-// fired one billed request and one alert per row (HTTP 402
-// storm). The breaker is keyed by a config fingerprint
-// (provider/base/model/key hash — the key itself is never
-// stored), so changing any of them retries immediately;
-// otherwise requests fail fast for the cooldown. Alert
-// coalescing is keyed by the message text.
+// Account/rate-limit circuit breaker + failure-alert
+// coalescing. An exhausted balance / bad key (or a rate
+// limit) fails identically for every row: without this,
+// manual translation of a page of rows fired one billed
+// request and one alert per row (HTTP 402 storm). The
+// breaker is keyed by a config fingerprint (provider/base/
+// model/key hash — the key itself is never stored), so
+// changing any of them retries immediately; otherwise
+// requests fail fast for the cooldown (account errors
+// 5 minutes, rate limits 60 seconds). Alert coalescing is
+// keyed by normalized failure class + fingerprint in a
+// small timestamped dictionary, so alternating errors
+// (A-B-A) do not re-alert and volatile detail (request
+// ids, amounts) does not defeat coalescing; a success or
+// a config change clears it, so a fixed-then-recurring
+// failure alerts again.
 static const NSTimeInterval kAccountErrorCooldown = 300;
+static const NSTimeInterval kRateLimitCooldown = 60;
 static const NSTimeInterval kFailureAlertWindow = 60;
+static const NSUInteger kMaxRecentFailureAlerts = 32;
 static NSLock *LCTranslationFailureLock(void) {
     static NSLock *lock;
     static dispatch_once_t once;
@@ -110,28 +124,142 @@ static NSLock *LCTranslationFailureLock(void) {
 static NSString *LCAccountBreakerFingerprint;
 static NSString *LCAccountBreakerMessage;
 static NSDate *LCAccountBreakerUntil;
-static NSString *LCLastFailureAlertMessage;
-static NSDate *LCLastFailureAlertAt;
+static NSMutableDictionary<NSString *, NSDate *>
+    *LCRecentFailureAlerts;
+
+/// HTTP status from a leading "HTTP <code>" failure prefix,
+/// or 0 when the message carries none (200 error bodies,
+/// localized network errors). The code must be a whole
+/// token: "HTTP 4010" is not a 401.
+static NSInteger LCFailureHTTPStatus(NSString *errorMessage) {
+    if (![errorMessage hasPrefix:@"HTTP "]) {
+        return 0;
+    }
+    NSString *rest = [errorMessage substringFromIndex:5];
+    NSUInteger digits = 0;
+    while (digits < rest.length) {
+        unichar c = [rest characterAtIndex:digits];
+        if (c < '0' || c > '9') {
+            break;
+        }
+        digits++;
+    }
+    if (digits != 3) {
+        return 0;
+    }
+    return [rest substringToIndex:3].integerValue;
+}
+
+LCUpdaterTranslationFailureClass
+LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
+    if (!errorMessage.length) {
+        return LCUpdaterTranslationFailureClassNone;
+    }
+    NSInteger status = LCFailureHTTPStatus(errorMessage);
+    // 401/402 are account errors whatever the detail says.
+    // 403 is not: a plain forbidden (WAF, load balancer,
+    // geo block) must not trip the breaker, so it needs
+    // account wording below. 429 is a rate limit unless
+    // the body says the quota/balance is actually gone
+    // (OpenAI reports insufficient_quota as 429), which
+    // the account phrases below catch first.
+    if (status == 401 || status == 402) {
+        return LCUpdaterTranslationFailureClassAccount;
+    }
+    // Phrase needles only. Bare "balance" matched "load
+    // balancer", bare "insufficient" matched "insufficient
+    // capacity", bare "billing"/"quota" matched unrelated
+    // service errors — each false positive silenced
+    // translation for the whole cooldown.
+    NSString *lower = errorMessage.lowercaseString;
+    for (NSString *needle in @[
+             @"insufficient balance", @"insufficient_quota",
+             @"insufficient quota", @"insufficient funds",
+             @"insufficient credit", @"insufficient credits",
+             @"quota exceeded", @"quota_exceeded",
+             @"exceeded your current quota", @"quota exhausted",
+             @"out of quota", @"out of credit", @"out of credits",
+             @"no credits", @"credits exhausted",
+             @"credit exhausted", @"payment required",
+             @"invalid api key", @"invalid_api_key",
+             @"invalid api-key", @"incorrect api key",
+             @"incorrect_api_key", @"api key is invalid",
+             @"api key invalid", @"invalid authentication",
+             @"unauthorized", @"account suspended",
+             @"account has been suspended", @"suspended account",
+             @"api key expired", @"expired api key",
+             @"key expired", @"token expired",
+             @"subscription expired", @"account expired",
+             @"余额不足", @"余额已用完", @"余额耗尽",
+             @"额度不足", @"额度已用完", @"额度耗尽",
+             @"欠费", @"请充值"]) {
+        if ([lower containsString:needle]) {
+            return LCUpdaterTranslationFailureClassAccount;
+        }
+    }
+    if (status == 429) {
+        return LCUpdaterTranslationFailureClassRateLimit;
+    }
+    for (NSString *needle in @[
+             @"rate_limit_error", @"rate limit", @"rate_limit",
+             @"too many requests", @"请求过于频繁",
+             @"请求频繁", @"触发限流", @"限流"]) {
+        if ([lower containsString:needle]) {
+            return LCUpdaterTranslationFailureClassRateLimit;
+        }
+    }
+    return LCUpdaterTranslationFailureClassNone;
+}
 
 BOOL LCUpdaterTranslationFailureIsAccountError(
         NSString *errorMessage) {
-    if (!errorMessage.length) {
-        return NO;
+    return LCUpdaterTranslationFailureClassify(errorMessage) ==
+        LCUpdaterTranslationFailureClassAccount;
+}
+
+/// Normalized alert fingerprint: lowercase, volatile detail
+/// (request/trace ids, UUIDs, long hex/alphanumeric tokens,
+/// numbers such as balances and retry delays) removed, so
+/// the same failure with a fresh request id coalesces.
+/// The HTTP status is kept for unclassified errors, where
+/// it is the main distinguishing detail.
+static NSString *LCFailureAlertKey(NSString *errorMessage) {
+    LCUpdaterTranslationFailureClass failureClass =
+        LCUpdaterTranslationFailureClassify(errorMessage);
+    NSString *normalized = errorMessage.lowercaseString;
+    NSArray<NSString *> *patterns = @[
+        @"(request|trace|correlation)[_-]?id\\s*[:=]?\\s*\\S+",
+        @"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        @"\\b[0-9a-f]{12,}\\b",
+        @"\\b(?=[a-z0-9]*[0-9])[a-z0-9]{12,}\\b",
+        @"[0-9]+(\\.[0-9]+)?",
+        @"\\s+",
+    ];
+    NSArray<NSString *> *replacements =
+        @[@"id", @"#", @"#", @"#", @"#", @" "];
+    for (NSUInteger i = 0; i < patterns.count; i++) {
+        NSRegularExpression *regex = [NSRegularExpression
+            regularExpressionWithPattern:patterns[i]
+                                 options:0 error:nil];
+        normalized = [regex
+            stringByReplacingMatchesInString:normalized
+                                     options:0
+                                       range:NSMakeRange(0, normalized.length)
+                                withTemplate:replacements[i]];
     }
-    if ([errorMessage hasPrefix:@"HTTP 401"] ||
-        [errorMessage hasPrefix:@"HTTP 402"] ||
-        [errorMessage hasPrefix:@"HTTP 403"]) {
-        return YES;
-    }
-    NSString *lower = errorMessage.lowercaseString;
-    for (NSString *needle in @[@"insufficient", @"quota",
-             @"balance", @"billing", @"余额", @"额度",
-             @"欠费", @"insufficient_quota"]) {
-        if ([lower containsString:needle]) {
-            return YES;
-        }
-    }
-    return NO;
+    normalized = [normalized stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSInteger status = LCFailureHTTPStatus(errorMessage);
+    NSString *className =
+        failureClass == LCUpdaterTranslationFailureClassAccount
+            ? @"account"
+            : (failureClass ==
+                       LCUpdaterTranslationFailureClassRateLimit
+                   ? @"rate-limit"
+                   : [NSString stringWithFormat:@"other-%ld",
+                                                (long)status]);
+    return [NSString stringWithFormat:@"%@|%@",
+                                      className, normalized];
 }
 
 BOOL LCUpdaterTranslationConsumeFailureAlert(
@@ -139,21 +267,101 @@ BOOL LCUpdaterTranslationConsumeFailureAlert(
     if (!errorMessage.length) {
         return NO;
     }
+    LCUpdaterTranslationFailureClass failureClass =
+        LCUpdaterTranslationFailureClassify(errorMessage);
     NSTimeInterval window =
-        LCUpdaterTranslationFailureIsAccountError(errorMessage)
-            ? kAccountErrorCooldown : kFailureAlertWindow;
+        failureClass == LCUpdaterTranslationFailureClassAccount
+            ? kAccountErrorCooldown
+            : (failureClass ==
+                       LCUpdaterTranslationFailureClassRateLimit
+                   ? kRateLimitCooldown
+                   : kFailureAlertWindow);
+    NSString *key = LCFailureAlertKey(errorMessage);
+    NSDate *now = [NSDate date];
     [LCTranslationFailureLock() lock];
-    BOOL present = ![LCLastFailureAlertMessage
-                         isEqualToString:errorMessage] ||
-        !LCLastFailureAlertAt ||
-        [[NSDate date] timeIntervalSinceDate:LCLastFailureAlertAt] >=
-            window;
+    if (!LCRecentFailureAlerts) {
+        LCRecentFailureAlerts = [NSMutableDictionary dictionary];
+    }
+    // Prune entries older than the longest window; they can
+    // never suppress an alert again.
+    NSMutableArray<NSString *> *expired = [NSMutableArray array];
+    for (NSString *storedKey in LCRecentFailureAlerts) {
+        if ([now timeIntervalSinceDate:
+                LCRecentFailureAlerts[storedKey]] >=
+            kAccountErrorCooldown) {
+            [expired addObject:storedKey];
+        }
+    }
+    [LCRecentFailureAlerts removeObjectsForKeys:expired];
+    NSDate *lastAlertAt = LCRecentFailureAlerts[key];
+    BOOL present = !lastAlertAt ||
+        [now timeIntervalSinceDate:lastAlertAt] >= window;
     if (present) {
-        LCLastFailureAlertMessage = [errorMessage copy];
-        LCLastFailureAlertAt = [NSDate date];
+        LCRecentFailureAlerts[key] = now;
+        // Bound the dictionary: drop oldest first.
+        while (LCRecentFailureAlerts.count >
+               kMaxRecentFailureAlerts) {
+            NSString *oldestKey = nil;
+            NSDate *oldestDate = nil;
+            for (NSString *storedKey in LCRecentFailureAlerts) {
+                NSDate *date = LCRecentFailureAlerts[storedKey];
+                if (!oldestDate ||
+                    [date compare:oldestDate] ==
+                        NSOrderedAscending) {
+                    oldestKey = storedKey;
+                    oldestDate = date;
+                }
+            }
+            if (!oldestKey) {
+                break;
+            }
+            [LCRecentFailureAlerts removeObjectForKey:oldestKey];
+        }
     }
     [LCTranslationFailureLock() unlock];
     return present;
+}
+
+void LCUpdaterTranslationClearFailureAlertState(void) {
+    [LCTranslationFailureLock() lock];
+    [LCRecentFailureAlerts removeAllObjects];
+    [LCTranslationFailureLock() unlock];
+}
+
+BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
+        NSString *errorMessage) {
+    if (!errorMessage.length) {
+        return NO;
+    }
+    if (LCUpdaterTranslationFailureClassify(errorMessage) !=
+        LCUpdaterTranslationFailureClassNone) {
+        return YES;
+    }
+    // Queue-full is a local gate rejection, not a provider
+    // verdict. Match the English key, the current localized
+    // rendering, and the Chinese rendering, so a language
+    // switch mid-flight does not lose the retry.
+    return [errorMessage isEqualToString:
+                @"Translation queue is full, try again later"] ||
+        [errorMessage isEqualToString:LCLocalized(
+            @"Translation queue is full, try again later")] ||
+        [errorMessage isEqualToString:@"翻译队列已满，请稍后重试"];
+}
+
+NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
+        NSString *errorMessage) {
+    if (!LCUpdaterTranslationFailureAllowsAutoRetry(errorMessage)) {
+        return 0;
+    }
+    // Queue-full drains in seconds. Breaker rejections fail
+    // fast with no network request, so a short delay is
+    // enough to stop a reload loop while still letting a
+    // config fix (which clears the breaker by fingerprint)
+    // or the cooldown expiry re-auto promptly on the next
+    // natural reconfiguration.
+    return LCUpdaterTranslationFailureClassify(errorMessage) ==
+            LCUpdaterTranslationFailureClassNone
+        ? 5 : 30;
 }
 
 /// Stored breaker message when the breaker is open for this
@@ -181,11 +389,16 @@ static void LCTripAccountBreaker(NSString *fingerprint,
     if (!fingerprint || !message.length) {
         return;
     }
+    NSTimeInterval cooldown =
+        LCUpdaterTranslationFailureClassify(message) ==
+                LCUpdaterTranslationFailureClassRateLimit
+            ? kRateLimitCooldown
+            : kAccountErrorCooldown;
     [LCTranslationFailureLock() lock];
     LCAccountBreakerFingerprint = [fingerprint copy];
     LCAccountBreakerMessage = [message copy];
     LCAccountBreakerUntil = [NSDate dateWithTimeIntervalSinceNow:
-        kAccountErrorCooldown];
+        cooldown];
     [LCTranslationFailureLock() unlock];
 }
 
@@ -215,6 +428,7 @@ BOOL LCUpdaterTranslationEnabled(void) {
 void LCUpdaterSetTranslationEnabled(BOOL enabled) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled
                                             forKey:kEnabledKey];
+    LCUpdaterTranslationClearFailureAlertState();
 }
 
 #pragma mark - Providers
@@ -378,6 +592,7 @@ void LCUpdaterTranslationSetProvider(NSString *provider) {
     // to that host, so nothing leaks in either direction).
     [[NSUserDefaults standardUserDefaults]
         setObject:LCValidatedProvider(provider) forKey:kProviderKey];
+    LCUpdaterTranslationClearFailureAlertState();
 }
 
 NSString *LCUpdaterTranslationBaseURL(void) {
@@ -401,6 +616,7 @@ void LCUpdaterTranslationSetBaseURL(NSString *url) {
     if (!url) {
         if (!preset) {
             [defaults removeObjectForKey:kBaseURLKey]; // clear custom
+            LCUpdaterTranslationClearFailureAlertState();
         }
         // Empty while preset: no-op, stay on the preset and keep
         // any stored custom base for a later switch to custom.
@@ -419,6 +635,7 @@ void LCUpdaterTranslationSetBaseURL(NSString *url) {
         [defaults setObject:@"custom" forKey:kProviderKey];
     }
     [defaults setObject:url forKey:kBaseURLKey];
+    LCUpdaterTranslationClearFailureAlertState();
 }
 
 NSURL *LCUpdaterTranslationEndpoint(NSString *baseURL) {
@@ -451,6 +668,7 @@ void LCUpdaterTranslationSetModel(NSString *model) {
     } else {
         [defaults removeObjectForKey:key];
     }
+    LCUpdaterTranslationClearFailureAlertState();
 }
 
 #pragma mark - API key (origin-bound)
@@ -616,6 +834,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         [defaults removeObjectForKey:kFallbackKey];
         [defaults removeObjectForKey:keyHostKey];
         [defaults removeObjectForKey:keyStoreKey];
+        LCUpdaterTranslationClearFailureAlertState();
         return LCUpdaterTranslationKeyWriteKeychain;
     }
     // Bind to the origin effective right now. With no effective
@@ -646,6 +865,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         [defaults setObject:@"keychain" forKey:keyStoreKey];
         [defaults removeObjectForKey:fallbackKey];
         [defaults removeObjectForKey:kFallbackKey];
+        LCUpdaterTranslationClearFailureAlertState();
         return LCUpdaterTranslationKeyWriteKeychain;
     }
     if (!allowPlaintext) {
@@ -665,6 +885,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
     }
     [defaults setObject:key forKey:fallbackKey];
     [defaults setObject:@"fallback" forKey:keyStoreKey];
+    LCUpdaterTranslationClearFailureAlertState();
     NSLog(@"LCAppUpdater: Translation API key: Keychain write failed (OSStatus %d); saved to UserDefaults fallback with consent", (int)status);
     return LCUpdaterTranslationKeyWritePlaintextConsented;
 }
@@ -1565,6 +1786,27 @@ NSArray<NSString *> *LCUpdaterTranslationChunks(NSString *text,
     return chunks;
 }
 
+NSArray<NSString *> *LCUpdaterTranslationMergeSmallChunks(
+        NSArray<NSString *> *chunks, NSUInteger maxLength) {
+    if (chunks.count < 2 || maxLength < 200) {
+        return chunks ?: @[];
+    }
+    NSMutableArray<NSString *> *merged = [NSMutableArray array];
+    for (NSString *chunk in chunks) {
+        NSString *last = merged.lastObject;
+        // +2 for the blank-line separator, matching how
+        // translated parts are joined.
+        if (last.length && chunk.length &&
+            last.length + 2 + chunk.length <= maxLength) {
+            merged[merged.count - 1] =
+                [last stringByAppendingFormat:@"\n\n%@", chunk];
+        } else if (chunk.length) {
+            [merged addObject:chunk];
+        }
+    }
+    return merged;
+}
+
 NSMutableArray<NSNumber *> *LCUpdaterTranslationSplitBudget(
         NSUInteger extraRequests) {
     return [NSMutableArray arrayWithObject:@(extraRequests)];
@@ -1649,9 +1891,29 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
     LCPerformCappedRequest(request,
         ^(NSData *data, NSURLResponse *response,
           NSError *networkError) {
-        LCReleaseTranslationSlot();
+        // Outcome first, slot second, completion last: the
+        // breaker trip/clear for this result must land
+        // before the slot frees, or a queued chunk (or a
+        // completion-triggered retry) can start against
+        // the pre-outcome breaker state and fire a request
+        // the breaker was about to suppress — or fail fast
+        // against a breaker this success was about to
+        // clear. releaseOnce makes the exactly-once
+        // release explicit on every path below, including
+        // the split-retry path (which releases before its
+        // halves queue for fresh slots).
+        __block BOOL slotReleased = NO;
+        void (^releaseOnce)(void) = ^{
+            if (!slotReleased) {
+                slotReleased = YES;
+                LCReleaseTranslationSlot();
+            }
+        };
         if (networkError) {
-            completion(nil, LCUpdaterLocalizedErrorMessage(networkError));
+            NSString *failure =
+                LCUpdaterLocalizedErrorMessage(networkError);
+            releaseOnce();
+            completion(nil, failure);
             return;
         }
         NSInteger status = LCHTTPStatus(response);
@@ -1659,16 +1921,20 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         NSString *translated = LCUpdaterTranslationParseResponse(data, &parseError);
         if (!LCIsHTTPSuccess(status)) {
             NSString *failure = LCFailureMessage(status, parseError);
-            if (LCUpdaterTranslationFailureIsAccountError(failure)) {
+            if (LCUpdaterTranslationFailureClassify(failure) !=
+                LCUpdaterTranslationFailureClassNone) {
                 LCTripAccountBreaker(configFingerprint, failure);
             }
+            releaseOnce();
             completion(nil, failure);
             return;
         }
         if (!translated) {
-            // Quota/balance reported in a 200 error body trips
-            // the breaker too; truncation never matches.
-            if (LCUpdaterTranslationFailureIsAccountError(parseError)) {
+            // Account/rate-limit wording reported in a 200
+            // error body trips the breaker too; truncation
+            // never matches.
+            if (LCUpdaterTranslationFailureClassify(parseError) !=
+                LCUpdaterTranslationFailureClassNone) {
                 LCTripAccountBreaker(configFingerprint, parseError);
             }
             BOOL truncated = [parseError isEqualToString:
@@ -1720,16 +1986,28 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                         });
                     };
                     next = step;
+                    // Halves queue for fresh slots; this
+                    // chunk's slot must be free first, and
+                    // the joined completion runs after it.
+                    releaseOnce();
                     step();
                     return;
                 }
             }
-            completion(nil, truncated
+            NSString *failure = truncated
                 ? LCLocalized(parseError)
-                : (parseError ?: LCLocalized(@"Empty translation")));
+                : (parseError ?: LCLocalized(@"Empty translation"));
+            releaseOnce();
+            completion(nil, failure);
             return;
         }
+        // Success proves the config works again: clear the
+        // breaker and the alert coalescing state before
+        // releasing the slot, so queued work and any
+        // recurring failure start from a clean slate.
         LCClearAccountBreaker(configFingerprint);
+        LCUpdaterTranslationClearFailureAlertState();
+        releaseOnce();
         completion(translated, nil);
     });
     }, ^{
@@ -1737,7 +2015,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
     });
 }
 
-/// In-flight top-level translations by cache key, each with
+/// In-flight top-level translations by cache key + config
+/// fingerprint, each with
 /// the finish blocks waiting on it. Identical concurrent
 /// requests (snapshot refresh re-triggering auto-translate,
 /// leave/re-enter, description/subtitle/full-notes carrying
@@ -1831,26 +2110,37 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         finish(nil, breakerMessage);
         return;
     }
-    NSArray<NSString *> *chunks = LCUpdaterTranslationChunks(text, 4000);
+    NSArray<NSString *> *chunks =
+        LCUpdaterTranslationMergeSmallChunks(
+            LCUpdaterTranslationChunks(text, 4000), 4000);
     if (chunks.count > kMaxTranslationChunks) {
-        // Within the character cap but boundary spacing made
-        // many small chunks: same bound, same message.
-        finish(nil, [NSString stringWithFormat:
-            LCLocalized(@"Text is too long to translate (%lu character limit)"),
-            (unsigned long)kMaxTranslationCharacters]);
+        // Unreachable within the character cap (48 is its
+        // arithmetic worst case, and merging only lowers
+        // the count); kept as a backstop with a message
+        // that names the actual bound instead of blaming
+        // the character limit the text already passed.
+        finish(nil, LCLocalized(
+            @"Text is too long to translate (too many sections)"));
         return;
     }
     // Coalesce identical in-flight requests and bound distinct
     // top-level translations. Registration is after cache +
     // config validation, so cache hits and config errors never
     // occupy a slot; a coalesced waiter shares the leader's
-    // result exactly once via finishAll below.
+    // result exactly once via finishAll below. The key is
+    // cacheKey + config fingerprint: cacheKey alone excludes
+    // base URL and key, so the same text under a changed
+    // endpoint/key would have coalesced onto a leader still
+    // billing the old config (and inherited its breaker
+    // verdict) instead of starting fresh.
+    NSString *inFlightKey = [NSString stringWithFormat:@"%@|%@",
+        cacheKey, configFingerprint];
     [LCInFlightTranslationsLock() lock];
     if (!LCInFlightTranslations) {
         LCInFlightTranslations = [NSMutableDictionary dictionary];
     }
     NSMutableArray<void (^)(NSString *, NSString *)> *waiters =
-        LCInFlightTranslations[cacheKey];
+        LCInFlightTranslations[inFlightKey];
     if (waiters) {
         [waiters addObject:[finish copy]];
         [LCInFlightTranslationsLock() unlock];
@@ -1865,7 +2155,7 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             @"Translation queue is full, try again later"));
         return;
     }
-    LCInFlightTranslations[cacheKey] =
+    LCInFlightTranslations[inFlightKey] =
         [NSMutableArray arrayWithObject:[finish copy]];
     [LCInFlightTranslationsLock() unlock];
     __block BOOL finishedAll = NO;
@@ -1875,8 +2165,8 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         finishedAll = YES;
         [LCInFlightTranslationsLock() lock];
         NSMutableArray<void (^)(NSString *, NSString *)> *all =
-            LCInFlightTranslations[cacheKey];
-        [LCInFlightTranslations removeObjectForKey:cacheKey];
+            LCInFlightTranslations[inFlightKey];
+        [LCInFlightTranslations removeObjectForKey:inFlightKey];
         [LCInFlightTranslationsLock() unlock];
         for (void (^waiter)(NSString *, NSString *) in all ?: @[]) {
             waiter(translated, error);
