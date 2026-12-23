@@ -1549,6 +1549,23 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     /// scanned once, only when a declared size is missing.
     NSArray<LCUpdaterArchivedIPA *> *_archivedIPAsCache;
     BOOL _archivedIPAsLoaded;
+    /// Coalesced-reload state (#38), ported from the Versions
+    /// page: description auto-translate, snapshot arrivals and
+    /// layout/trait changes never rebuild the header or
+    /// reloadData synchronously (layout/transition re-entry).
+    /// They mark dirty + schedule one flush, gated on appeared /
+    /// no transition / no modal / app active / not dragging.
+    /// A snapshot stages until the flush so the model applies
+    /// atomically with the reload that publishes it (no stale
+    /// section/row index against a shrunken model).
+    BOOL _pendingReloadData;
+    BOOL _pendingHeaderRebuild;
+    BOOL _pendingDownloadsRefresh;
+    BOOL _coalescedReloadScheduled;
+    BOOL _transitionFlushHooked;
+    BOOL _viewAppeared;
+    BOOL _hasPainted;
+    LCUpdaterSnapshot *_pendingSnapshot;
 }
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
@@ -1590,13 +1607,149 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    _viewAppeared = NO;
+    // Appearance reloads in full below, satisfying any work
+    // dirtied while covered; the latest snapshot applies
+    // immediately (pre-appearance, same turn as its reload).
+    _pendingSnapshot = nil;
+    _pendingReloadData = NO;
+    _pendingHeaderRebuild = NO;
+    _pendingDownloadsRefresh = NO;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    _viewAppeared = YES;
+    if (_pendingReloadData || _pendingHeaderRebuild ||
+        _pendingDownloadsRefresh || _pendingSnapshot) {
+        [self scheduleCoalescedReloadData:NO header:NO];
+    }
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    _viewAppeared = NO;
+    if (self.isMovingFromParentViewController ||
+        self.isBeingDismissed) {
+        [_descriptionTranslator cancelPendingTranslation];
+        _pendingSnapshot = nil;
+    }
+}
+- (BOOL)coalescedReloadCanRun {
+    return self.isViewLoaded && self.view.window && _viewAppeared &&
+        UIApplication.sharedApplication.applicationState ==
+            UIApplicationStateActive &&
+        !self.presentedViewController &&
+        !self.transitionCoordinator &&
+        !self.navigationController.transitionCoordinator &&
+        !self.tableView.isDragging &&
+        !self.tableView.isDecelerating &&
+        !self.tableView.isTracking;
+}
+- (void)scheduleCoalescedReloadData:(BOOL)reloadData
+                             header:(BOOL)header {
+    if (!self.isViewLoaded) {
+        return;
+    }
+    _pendingReloadData = _pendingReloadData || reloadData;
+    _pendingHeaderRebuild = _pendingHeaderRebuild || header;
+    if (_coalescedReloadScheduled) {
+        return;
+    }
+    _coalescedReloadScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterInstalledManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_coalescedReloadScheduled = NO;
+        [controller flushCoalescedReload];
+    });
+}
+- (void)flushCoalescedReload {
+    if (!self.isViewLoaded ||
+        (!_pendingReloadData && !_pendingHeaderRebuild &&
+         !_pendingDownloadsRefresh && !_pendingSnapshot)) {
+        return;
+    }
+    if (![self coalescedReloadCanRun]) {
+        if (_viewAppeared && self.view.window) {
+            __weak typeof(self) weakRetry = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.4 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                LCUpdaterInstalledManageViewController *controller =
+                    weakRetry;
+                if (controller &&
+                    (controller->_pendingReloadData ||
+                     controller->_pendingHeaderRebuild ||
+                     controller->_pendingDownloadsRefresh ||
+                     controller->_pendingSnapshot)) {
+                    [controller scheduleCoalescedReloadData:NO
+                                                     header:NO];
+                }
+            });
+        }
+        id<UIViewControllerTransitionCoordinator> coordinator =
+            self.transitionCoordinator ?:
+            self.navigationController.transitionCoordinator;
+        if (coordinator && !_transitionFlushHooked) {
+            _transitionFlushHooked = YES;
+            __weak typeof(self) weakSelf = self;
+            [coordinator animateAlongsideTransition:nil
+                                         completion:^(
+                __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                LCUpdaterInstalledManageViewController *controller =
+                    weakSelf;
+                if (!controller) {
+                    return;
+                }
+                controller->_transitionFlushHooked = NO;
+                if (controller->_pendingReloadData ||
+                    controller->_pendingHeaderRebuild ||
+                    controller->_pendingDownloadsRefresh ||
+                    controller->_pendingSnapshot) {
+                    [controller scheduleCoalescedReloadData:NO
+                                                     header:NO];
+                }
+            }];
+        }
+        return;
+    }
+    BOOL reloadData = _pendingReloadData;
+    BOOL header = _pendingHeaderRebuild;
+    BOOL downloads = _pendingDownloadsRefresh;
+    _pendingReloadData = NO;
+    _pendingHeaderRebuild = NO;
+    _pendingDownloadsRefresh = NO;
+    LCUpdaterSnapshot *staged = _pendingSnapshot;
+    _pendingSnapshot = nil;
+    if (staged) {
+        // Model + sections + header + reload in one turn.
+        [self applySnapshotModel:staged];
+        return;
+    }
+    if (downloads) {
+        [self refreshRollbackArchive];
+        [self rebuildSections];
+        header = YES;
+        reloadData = YES;
+    }
+    if (header) {
+        [self refreshHeader];
+    }
+    if (reloadData) {
+        [self.tableView reloadData];
+    }
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // Layout only marks the header dirty (#38): rebuilding
+    // assigns tableHeaderView / adjusts contentOffset, which
+    // re-enters layout when done inside a layout pass.
     if (LCTableHeaderNeedsRefresh(self.tableView, self.tableView.bounds.size.width)) {
-        [self refreshHeader];
+        [self scheduleCoalescedReloadData:NO header:YES];
     }
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -1610,23 +1763,37 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             self.traitCollection.legibilityWeight;
     }
     if (categoryChanged || boldChanged) {
-        [self refreshHeader];
+        [self scheduleCoalescedReloadData:NO header:YES];
     }
 }
 - (void)contentSizeCategoryDidChange:(__unused NSNotification *)note {
     if (self.isViewLoaded) {
-        [self refreshHeader];
+        [self scheduleCoalescedReloadData:NO header:YES];
     }
 }
 
 - (void)dealloc {
+    [_descriptionTranslator cancelPendingTranslation];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)snapshotArrived:(NSNotification *)note {
-    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
-        [self applySnapshot:note.object];
+    if (![note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
+        return;
     }
+    // Identity guard: a stale re-post must not roll the page
+    // back past the service's latest published snapshot.
+    if (note.object !=
+        [LCUpdaterService sharedService].latestSnapshot) {
+        return;
+    }
+    if (!_hasPainted) {
+        [self applySnapshot:note.object];
+        return;
+    }
+    // Stage until the coalesced flush (atomic with reload).
+    _pendingSnapshot = note.object;
+    [self scheduleCoalescedReloadData:YES header:YES];
 }
 
 - (void)downloadsChanged:(__unused NSNotification *)note {
@@ -1660,9 +1827,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         [previousVersion isEqualToString:_rollbackArchive.version]) {
         return;
     }
-    [self rebuildSections];
-    [self refreshHeader];
-    [self.tableView reloadData];
+    // Coalesced/deferred like every other reload on this page.
+    _pendingDownloadsRefresh = YES;
+    [self scheduleCoalescedReloadData:YES header:YES];
 }
 
 - (void)refreshRollbackArchive {
@@ -1673,6 +1840,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    [self applySnapshotModel:snapshot];
+}
+- (void)applySnapshotModel:(LCUpdaterSnapshot *)snapshot {
     // Published-only, like the tab pages: substitute the
     // published snapshot for an unpublished/superseded
     // one; with nothing published, keep the page as held
@@ -1710,6 +1880,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [self rebuildSections];
     [self refreshHeader];
     [self.tableView reloadData];
+    _hasPainted = YES;
 }
 
 - (void)rebuildSections {
@@ -1730,7 +1901,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 
 - (LCUpdaterManageSectionKind)sectionKind:(NSInteger)section {
-    return (LCUpdaterManageSectionKind)_sections[section].integerValue;
+    if (section < 0 || section >= (NSInteger)_sections.count) {
+        return LCUpdaterManageSectionInfo;
+    }
+    return (LCUpdaterManageSectionKind)
+        _sections[(NSUInteger)section].integerValue;
 }
 
 - (LCSourceVersion *)updateVersion {
@@ -1826,8 +2001,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         if (!controller || !controller.isViewLoaded) {
             return;
         }
-        [controller refreshHeader];
-        [controller.tableView reloadData];
+        // Coalesced + deferred past layout/transition (#38),
+        // like the Versions page.
+        [controller scheduleCoalescedReloadData:YES header:YES];
     }];
 }
 - (NSNumber *)displaySizeForVersion:(LCSourceVersion *)version {
@@ -2188,13 +2364,21 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     switch ([self sectionKind:indexPath.section]) {
         case LCUpdaterManageSectionActions: {
             NSArray<NSNumber *> *rows = [self actionRows];
+            if (indexPath.row < 0 ||
+                indexPath.row >= (NSInteger)rows.count) {
+                return [[UITableViewCell alloc] init];
+            }
             return [self actionCellForTableView:tableView
-                                            row:(LCUpdaterManageActionRow)rows[indexPath.row].integerValue];
+                                            row:(LCUpdaterManageActionRow)rows[(NSUInteger)indexPath.row].integerValue];
         }
         case LCUpdaterManageSectionSource: {
             NSArray<NSNumber *> *rows = [self sourceRows];
+            if (indexPath.row < 0 ||
+                indexPath.row >= (NSInteger)rows.count) {
+                return [[UITableViewCell alloc] init];
+            }
             return [self sourceCellForTableView:tableView
-                                            row:(LCUpdaterManageSourceRow)rows[indexPath.row].integerValue];
+                                            row:(LCUpdaterManageSourceRow)rows[(NSUInteger)indexPath.row].integerValue];
         }
         case LCUpdaterManageSectionDescription: {
             if (indexPath.row > 0) {
@@ -2267,8 +2451,12 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     switch ([self sectionKind:indexPath.section]) {
         case LCUpdaterManageSectionActions: {
             NSArray<NSNumber *> *rows = [self actionRows];
+            if (indexPath.row < 0 ||
+                indexPath.row >= (NSInteger)rows.count) {
+                return;
+            }
             LCUpdaterManageActionRow row =
-                (LCUpdaterManageActionRow)rows[indexPath.row].integerValue;
+                (LCUpdaterManageActionRow)rows[(NSUInteger)indexPath.row].integerValue;
             if (row == LCUpdaterManageActionFollow ||
                 row == LCUpdaterManageActionUnfollow) {
                 __weak typeof(self) weakSelf = self;
@@ -2341,8 +2529,12 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         }
         case LCUpdaterManageSectionSource: {
             NSArray<NSNumber *> *rows = [self sourceRows];
+            if (indexPath.row < 0 ||
+                indexPath.row >= (NSInteger)rows.count) {
+                return;
+            }
             LCUpdaterManageSourceRow row =
-                (LCUpdaterManageSourceRow)rows[indexPath.row].integerValue;
+                (LCUpdaterManageSourceRow)rows[(NSUInteger)indexPath.row].integerValue;
             if (row == LCUpdaterManageSourceStatus) {
                 return;
             }
@@ -2363,8 +2555,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                     if (!controller) {
                         return;
                     }
-                    [controller refreshHeader];
-                    [controller.tableView reloadData];
+                    [controller scheduleCoalescedReloadData:YES
+                                                     header:YES];
                 }];
             }
             return;

@@ -220,6 +220,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     BOOL _coalescedReloadScheduled;
     BOOL _transitionFlushHooked;
     BOOL _viewAppeared;
+    /// Snapshot staged until the coalesced flush: mutating the
+    /// model (_versions/_sourceApps/sections) while the table
+    /// still holds the old cached counts lets UIKit ask for a
+    /// stale row index against the new, shorter list (OOB).
+    /// The model applies atomically inside the flush, in the
+    /// same turn as the reloadData that publishes it.
+    LCUpdaterSnapshot *_pendingSnapshot;
+    /// An animated row reload is in flight; a coalesced
+    /// reloadData must not land inside that animation.
+    BOOL _rowAnimationInFlight;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -308,6 +318,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self reloadAppHeader];
 }
 - (void)dealloc {
+    [_descriptionTranslator cancelPendingTranslation];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 - (void)viewDidLayoutSubviews {
@@ -328,10 +339,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 /// controller. view.window alone is set throughout the push
 /// transition, which is exactly when reloads crashed.
 - (BOOL)coalescedReloadCanRun {
+    // Beyond appeared/no-transition: no modal covering the
+    // page (reload under a sheet re-lays-out behind it and can
+    // fight its dismissal), app active (no table surgery while
+    // backgrounded), user not dragging/decelerating the list,
+    // and no animated row reload in flight.
     return self.isViewLoaded && self.view.window && _viewAppeared &&
+        UIApplication.sharedApplication.applicationState ==
+            UIApplicationStateActive &&
+        !self.presentedViewController &&
         !self.transitionCoordinator &&
         !self.navigationController.transitionCoordinator &&
-        !self.presentedViewController.transitionCoordinator;
+        !self.tableView.isDragging &&
+        !self.tableView.isDecelerating &&
+        !self.tableView.isTracking &&
+        !_rowAnimationInFlight;
 }
 /// Mark reload work dirty and schedule the single flush.
 /// Repeated calls before the flush runs coalesce into it:
@@ -360,10 +382,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)flushCoalescedReload {
     if (!self.isViewLoaded ||
-        (!_pendingReloadData && !_pendingHeaderRebuild)) {
+        (!_pendingReloadData && !_pendingHeaderRebuild &&
+         !_pendingSnapshot)) {
         return;
     }
     if (![self coalescedReloadCanRun]) {
+        // Transient blockers on an appeared page (modal up,
+        // dragging, row animation, brief backgrounding) have no
+        // appearance/transition hook to wake us: re-check on a
+        // short timer while work stays pending. A covered /
+        // not-yet-appeared page waits for viewDidAppear instead
+        // of polling.
+        if (_viewAppeared && self.view.window) {
+            __weak typeof(self) weakRetry = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.4 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                LCUpdaterVersionsViewController *controller = weakRetry;
+                if (controller &&
+                    (controller->_pendingReloadData ||
+                     controller->_pendingHeaderRebuild ||
+                     controller->_pendingSnapshot)) {
+                    [controller scheduleCoalescedReloadData:NO
+                                                     header:NO];
+                }
+            });
+        }
         // Stay dirty until viewDidAppear; if a transition is
         // running, also hook its completion so a cancelled /
         // covered transition still flushes once it settles.
@@ -398,12 +442,33 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // of being swallowed by (or recursing into) this flush.
     _pendingReloadData = NO;
     _pendingHeaderRebuild = NO;
+    // Apply the staged snapshot model atomically with the
+    // reload that publishes it (same main-queue turn, no
+    // interleaving data-source query can see new model +
+    // old cached counts).
+    LCUpdaterSnapshot *staged = _pendingSnapshot;
+    _pendingSnapshot = nil;
+    if (staged) {
+        [self applySnapshotModel:staged];
+        header = YES;
+        reloadData = YES;
+    }
     if (header) {
         [self reloadAppHeader];
     }
     if (reloadData) {
         [self.tableView reloadData];
     }
+}
+/// Apply any staged snapshot immediately (appearance / source
+/// switch paths that reload in full themselves).
+- (void)applyPendingSnapshotIfNeeded {
+    LCUpdaterSnapshot *staged = _pendingSnapshot;
+    if (!staged) {
+        return;
+    }
+    _pendingSnapshot = nil;
+    [self applySnapshotModel:staged];
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
@@ -442,6 +507,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (!snapshot || !self.isViewLoaded) {
         return;
     }
+    // Identity guard: only the service's latest published
+    // snapshot may rebind this page. A stale re-post (an older
+    // snapshot object re-notified after a newer one landed)
+    // must not roll the page back.
+    if (snapshot != [LCUpdaterService sharedService].latestSnapshot) {
+        return;
+    }
+    // Stage, do not mutate: the model applies inside the
+    // coalesced flush, atomically with its reloadData. Until
+    // then the table keeps querying the old, consistent model.
+    // A newer arrival simply replaces the staged snapshot.
+    _pendingSnapshot = snapshot;
+    [self scheduleCoalescedReloadData:YES header:YES];
+}
+- (void)applySnapshotModel:(LCUpdaterSnapshot *)snapshot {
     _displayMap = LCUpdaterSourceDisplayMap(snapshot);
     NSString *bundle = LCTrimmedBundleIdentifier(
         _installed.bundleIdentifier.length
@@ -571,14 +651,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     _archivedIPAsCache = nil;
     _archivedIPAsLoaded = NO;
     [self refreshDetailNavigationButtons];
-    // Coalesced + deferred like translation reloads: a
-    // snapshot landing mid-transition (post-unlock refresh
-    // while this page is still pushing) must not rebuild
-    // the header / reloadData inside the transition (#38).
-    // Until the flush, reloadVersionRow sees the live vs
-    // cached count mismatch and merges instead of issuing
-    // reloadRows against stale counts.
-    [self scheduleCoalescedReloadData:YES header:YES];
+    // Caller (the coalesced flush, or an appearance path that
+    // reloads in full) rebuilds the header + reloadData in
+    // this same turn, publishing the model atomically.
 }
 /// Bundle ID this detail page can follow by, or nil when there is
 /// no stable identity: a source app without a bundle ID can be
@@ -727,7 +802,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             _installed.version, _installed.buildVersion);
     }
     // This appearance rebuilds header + table in full, so
-    // any coalesced work dirtied while covered is satisfied.
+    // any coalesced work dirtied while covered is satisfied;
+    // a staged snapshot applies first, in this same turn.
+    [self applyPendingSnapshotIfNeeded];
     _pendingReloadData = NO;
     _pendingHeaderRebuild = NO;
     [self reloadAppHeader];
@@ -739,13 +816,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // Translation/snapshot reloads deferred during the push
     // transition flush now, coalesced into one reloadData
     // on the next main-queue turn.
-    if (_pendingReloadData || _pendingHeaderRebuild) {
+    if (_pendingReloadData || _pendingHeaderRebuild ||
+        _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
     }
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     _viewAppeared = NO;
+    // Leaving for good (pop/dismiss, not covered by a push):
+    // abandon auto-translation instead of letting completions
+    // reload a page that is going away.
+    if (self.isMovingFromParentViewController ||
+        self.isBeingDismissed) {
+        [_descriptionTranslator cancelPendingTranslation];
+        _pendingSnapshot = nil;
+    }
 }
 /// Declared size if valid, else the archived IPA's actual size
 /// for this page's bundle (scanned once, then cached for the
@@ -785,6 +871,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     return [self hasSourcePicker] ? 1 : 0;
 }
 - (void)selectSourceAtIndex:(NSInteger)index {
+    if (_pendingSnapshot) {
+        // The picker rows on screen are the old model's; the
+        // tapped index may not mean the same source in the
+        // staged one. Publish the staged snapshot and let the
+        // user tap again on fresh rows.
+        [self applyPendingSnapshotIfNeeded];
+        _pendingReloadData = NO;
+        _pendingHeaderRebuild = NO;
+        [self reloadAppHeader];
+        [self.tableView reloadData];
+        return;
+    }
     if (index < 0 || index >= (NSInteger)_sourceApps.count ||
         index == _selectedSourceIndex) {
         return;
@@ -1028,11 +1126,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 /// Display row -> index into _versions (identity when expanded).
 - (NSInteger)versionIndexForDisplayRow:(NSInteger)row {
+    if (row < 0) {
+        return -1;
+    }
     if (_showAllVersions || _versions.count <= kLCUpdaterCollapsedVersionCount) {
-        return row;
+        return row < (NSInteger)_versions.count ? row : -1;
     }
     NSArray<NSNumber *> *indexes = [self collapsedVersionIndexes];
-    return row < (NSInteger)indexes.count ? indexes[row].integerValue : row;
+    if (row < 0 || row >= (NSInteger)indexes.count) {
+        return -1;
+    }
+    NSInteger index = indexes[(NSUInteger)row].integerValue;
+    return index >= 0 && index < (NSInteger)_versions.count
+        ? index : -1;
 }
 - (void)showAllVersionsTapped {
     _showAllVersions = YES;
@@ -1132,6 +1238,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"source"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"source"];
+        }
+        if (indexPath.row < 0 ||
+            indexPath.row >= (NSInteger)_sourceApps.count) {
+            return [[UITableViewCell alloc] init];
         }
         LCSourceApp *app = _sourceApps[(NSUInteger)indexPath.row];
         LCUpdaterSourceDisplayIdentity *identity =
@@ -1273,7 +1383,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     LCUpdaterVersionCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ver" forIndexPath:indexPath];
     NSInteger versionIndex = [self versionIndexForDisplayRow:indexPath.row];
-    LCSourceVersion *version = _versions[versionIndex];
+    if (versionIndex < 0 || versionIndex >= (NSInteger)_versions.count) {
+        // Stale row index (model shrank under a cached count):
+        // render blank; the coalesced reload is already queued.
+        [self scheduleCoalescedReloadData:YES header:NO];
+        return cell;
+    }
+    LCSourceVersion *version = _versions[(NSUInteger)versionIndex];
     LCUpdaterTargetResolution *rowResolution =
         LCUpdaterResolutionForSingleVersion(version, _installed);
     BOOL current = rowResolution.state == LCUpdaterTargetStateCurrent;
@@ -1321,14 +1437,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     BOOL showingTranslation = LCUpdaterTranslationEnabled() &&
         translatedNotes.length &&
         ![_translationHidden containsObject:@(versionIndex)];
-    NSAttributedString *notes = LCNotesAttributedString(
-        showingTranslation ? translatedNotes : version.localizedDescription);
+    BOOL expanded = [_expandedRows containsObject:@(versionIndex)];
+    NSString *notesText = showingTranslation ? translatedNotes
+        : version.localizedDescription;
+    // Collapsed rows render a preview only: parsing/attributing
+    // the full (up to 20k) notes for a 3-line label was the
+    // per-cell main-thread cost behind transition jank (#38).
+    // Expanded rows render the full text.
+    BOOL previewTruncated = NO;
+    NSString *renderedText = expanded ? notesText
+        : LCUpdaterBoundedTextPrefix(notesText, 700, 560, @"…",
+                                     &previewTruncated);
+    NSAttributedString *notes = LCNotesAttributedString(renderedText);
     cell.notesLabel.attributedText = notes;
     cell.notesLabel.hidden = notes.length == 0;
     // Compact rows: notes preview ~3 lines, expand on demand. "Has more"
     // is approximated by length so short notes show no expand button.
-    BOOL expanded = [_expandedRows containsObject:@(versionIndex)];
-    [cell setNotesExpanded:expanded hasMore:notes.length > 180];
+    [cell setNotesExpanded:expanded
+                   hasMore:previewTruncated || notesText.length > 180];
     __weak typeof(self) weakSelfForExpand = self;
     NSInteger expandRow = versionIndex;
     cell.expandHandler = ^{
@@ -1517,17 +1643,40 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [self scheduleCoalescedReloadData:YES header:NO];
         return;
     }
-    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row
-        inSection:section]]
-                          withRowAnimation:animated
-                              ? UITableViewRowAnimationAutomatic
-                              : UITableViewRowAnimationNone];
+    if (animated) {
+        _rowAnimationInFlight = YES;
+        __weak typeof(self) weakSelf = self;
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:^{
+            LCUpdaterVersionsViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            controller->_rowAnimationInFlight = NO;
+            if (controller->_pendingReloadData ||
+                controller->_pendingHeaderRebuild ||
+                controller->_pendingSnapshot) {
+                [controller scheduleCoalescedReloadData:NO header:NO];
+            }
+        }];
+        [self.tableView reloadRowsAtIndexPaths:
+            @[[NSIndexPath indexPathForRow:row inSection:section]]
+                              withRowAnimation:
+                                  UITableViewRowAnimationAutomatic];
+        [CATransaction commit];
+    } else {
+        [self.tableView reloadRowsAtIndexPaths:
+            @[[NSIndexPath indexPathForRow:row inSection:section]]
+                              withRowAnimation:
+                                  UITableViewRowAnimationNone];
+    }
 }
 
 - (void)translateNotesForRow:(NSInteger)versionIndex
                      version:(LCSourceVersion *)version
                       manual:(BOOL)manual {
-    if (!LCUpdaterTranslationEnabled()) {
+    if (!LCUpdaterTranslationEnabled() || versionIndex < 0 ||
+        versionIndex >= (NSInteger)_versions.count || !version) {
         return;
     }
     NSNumber *key = @(versionIndex);
@@ -1648,6 +1797,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 /// `versionIndex` indexes _versions, not the display row (the two
 /// differ while the list is collapsed to the latest few + pinned).
 - (void)toggleNotesExpandedForRow:(NSInteger)versionIndex {
+    if (versionIndex < 0 ||
+        versionIndex >= (NSInteger)_versions.count) {
+        return;
+    }
     NSNumber *key = @(versionIndex);
     if ([_expandedRows containsObject:key]) {
         [_expandedRows removeObject:key];
@@ -1663,6 +1816,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         return;
     }
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionVersions &&
+        indexPath.row >= 0 &&
         indexPath.row < [self visibleVersionCount]) {
         [self toggleNotesExpandedForRow:[self versionIndexForDisplayRow:indexPath.row]];
         return;
@@ -1701,11 +1855,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                         point:(CGPoint)point {
     (void)point;
     if ([self sectionKindAtIndex:indexPath.section] != LCUpdaterVersionsSectionVersions ||
+        indexPath.row < 0 ||
         indexPath.row >= [self visibleVersionCount]) {
         return nil;
     }
+    NSInteger contextVersionIndex =
+        [self versionIndexForDisplayRow:indexPath.row];
+    if (contextVersionIndex < 0 ||
+        contextVersionIndex >= (NSInteger)_versions.count) {
+        return nil;
+    }
     LCSourceVersion *version =
-        _versions[[self versionIndexForDisplayRow:indexPath.row]];
+        _versions[(NSUInteger)contextVersionIndex];
     LCUpdaterTargetResolution *rowResolution =
         LCUpdaterResolutionForSingleVersion(version, _installed);
     if (!rowResolution.hasAllowedDownload && !_bundleIdentifier.length) {

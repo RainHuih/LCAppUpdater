@@ -692,6 +692,24 @@ void LCUpdaterEndWaitingOperation(id alert) {
 /// 30s). onDrop fires only if that whole window passes, so callers
 /// holding dedupe state (restart prompt) can clear it instead of
 /// being poisoned forever.
+/// Retry budget for a visible-top (manual-alert) result: it may
+/// only surface over its own page, so queueing ~10 minutes like
+/// a general result would surface a stale alert long after the
+/// failure. ~40 attempts with backoff covers a push/pop
+/// transition, a brief backgrounding, or a modal dismissal
+/// (~25s worst case); past that it drops and onDrop rolls back.
+static NSUInteger LCUpdaterPresentResultMaxAttempt(BOOL requireVisibleTop) {
+    return requireVisibleTop ? 40 : 2000;
+}
+static NSTimeInterval LCUpdaterPresentResultRetryDelay(
+        BOOL requireVisibleTop, NSUInteger attempt) {
+    if (!requireVisibleTop) {
+        return 0.3;
+    }
+    // Backoff: 0.3s while a transition settles, then widen so a
+    // covered/backgrounded page is not polled at full rate.
+    return attempt < 10 ? 0.3 : (attempt < 20 ? 0.6 : 1.0);
+}
 void LCUpdaterPresentResultAttempt(UIViewController *host,
                                           UIViewController *result,
                                           NSUInteger attempt,
@@ -733,14 +751,20 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         if (onDrop) { onDrop(); }
         return;
     }
-    if (result.isBeingDismissed && attempt < 2000) {
+    if (result.isBeingDismissed &&
+        attempt < LCUpdaterPresentResultMaxAttempt(requireVisibleTop)) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.3 * NSEC_PER_SEC)),
+            (int64_t)(LCUpdaterPresentResultRetryDelay(
+                          requireVisibleTop, attempt) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             LCUpdaterPresentResultAttempt(host, result, attempt + 1,
                                           requireVisibleTop,
                                           onPresented, onDrop);
         });
+        return;
+    }
+    if (result.isBeingDismissed) {
+        if (onDrop) { onDrop(); }
         return;
     }
     if (result.presentingViewController) {
@@ -756,22 +780,35 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         [presenter isKindOfClass:NSClassFromString(@"LCUpdaterWaitingViewController")] ||
         [presenter isKindOfClass:NSClassFromString(@"LCUpdaterDownloadProgressViewController")] ||
         [presenter isKindOfClass:NSClassFromString(@"LCUpdaterConfirmInstallViewController")];
-    BOOL busy = !presenter || transientCard ||
+    // A transition on the host/presenter/nav or a backgrounded
+    // app is busy too: presenting into a running push/pop (or
+    // while inactive) is silently refused or lands under the
+    // transition (#38). Visible-top results retry these with
+    // backoff up to their cap, then drop + roll back.
+    BOOL transitioning = host.transitionCoordinator != nil ||
+        host.navigationController.transitionCoordinator != nil ||
+        presenter.transitionCoordinator != nil ||
+        presenter.navigationController.transitionCoordinator != nil;
+    BOOL appActive = UIApplication.sharedApplication.applicationState ==
+        UIApplicationStateActive;
+    BOOL busy = !presenter || transientCard || transitioning ||
+        !appActive ||
         [presenter isKindOfClass:[UIAlertController class]] ||
         presenter.presentedViewController != nil ||
         presenter.isBeingPresented || presenter.isBeingDismissed ||
         !presenter.view.window;
     if (busy) {
-        if (attempt < 2000) {
+        if (attempt < LCUpdaterPresentResultMaxAttempt(requireVisibleTop)) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.3 * NSEC_PER_SEC)),
+                (int64_t)(LCUpdaterPresentResultRetryDelay(
+                              requireVisibleTop, attempt) * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentResultAttempt(host, result, attempt + 1,
                                               requireVisibleTop,
                                               onPresented, onDrop);
             });
         } else {
-            LCUpdaterLog(@"Result not presented (host busy for 10m): %@",
+            LCUpdaterLog(@"Result not presented (host busy): %@",
                          result.title ?: NSStringFromClass([result class]));
             if (onDrop) { onDrop(); }
         }
@@ -782,7 +819,8 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         if (result.presentingViewController) {
             if (onPresented) { onPresented(); }
         } else if (weakPresenter.presentedViewController != result &&
-                   attempt < 2000) {
+                   attempt < LCUpdaterPresentResultMaxAttempt(
+                                 requireVisibleTop)) {
             LCUpdaterPresentResultAttempt(host, result, attempt + 1,
                                           requireVisibleTop,
                                           onPresented, onDrop);
@@ -2650,7 +2688,33 @@ NSAttributedString *LCNotesAttributedString(NSString *notes) {
 // the cell's own 14pt primary styling. The generous cap is only a safety
 // valve against pathological source metadata.
 NSAttributedString *LCDescriptionAttributedString(NSString *description) {
-    return LCNotesAttributedStringUncached(description, NO);
+    // Cached like release notes: the Description cell re-renders
+    // on every reload/scroll pass, and re-parsing up to 20k chars
+    // each time was main-thread churn during transitions (#38).
+    if (!description.length ||
+        description.length > LCUpdaterChangelogHighlightMaxLength) {
+        return LCNotesAttributedStringUncached(description, NO);
+    }
+    static NSCache<NSString *, NSAttributedString *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 8;
+    });
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    NSString *key = [NSString stringWithFormat:@"%@\n%@",
+                     category, description];
+    NSAttributedString *cached = [cache objectForKey:key];
+    if (cached) {
+        return cached;
+    }
+    NSAttributedString *rendered =
+        LCNotesAttributedStringUncached(description, NO);
+    if (rendered) {
+        [cache setObject:rendered forKey:key];
+    }
+    return rendered;
 }
 
 @implementation LCUpdaterActionButton
@@ -5687,9 +5751,15 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
         ? _translatedDescription : _description;
 }
 - (NSString *)displaySubtitle {
-    return LCUpdaterTranslationEnabled() && _showing &&
+    NSString *subtitle = LCUpdaterTranslationEnabled() && _showing &&
             _translatedSubtitle.length
         ? _translatedSubtitle : _subtitle;
+    // A subtitle is a tagline, but source metadata can carry a
+    // whole paragraph (or a translation can expand one): cap
+    // the DISPLAY at ~300 chars so the header cannot grow
+    // unboundedly / re-layout in a storm (#38). The full text
+    // stays in the Description section.
+    return LCUpdaterBoundedTextPrefix(subtitle, 300, 240, @"…", NULL);
 }
 - (BOOL)hasTranslation {
     return _translatedDescription.length || _translatedSubtitle.length;
@@ -5713,6 +5783,10 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
         return;
     }
     _translating = YES;
+    // Weak host: the completion chain must not retain the page
+    // (and its whole table) until a slow request lands; a popped
+    // page drops the manual alert via the visible-top check.
+    __weak UIViewController *weakHost = host;
     // Never reload synchronously: auto-translate starts from
     // viewDidLoad/viewWillAppear/viewDidLayoutSubviews (via
     // reloadAppHeader), and the reload block rebuilds the header
@@ -5729,15 +5803,21 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     __block NSString *descriptionResult = nil;
     __block NSString *subtitleResult = nil;
     __block NSString *firstError = nil;
+    __block BOOL finished = NO;
     __weak typeof(self) weakSelf = self;
     void (^finishOne)(void) = ^{
         LCUpdaterDescriptionTranslator *translator = weakSelf;
-        if (!translator || translator->_generation != generation) {
+        if (!translator || translator->_generation != generation ||
+            finished) {
             return;
         }
         if (--pending > 0) {
             return;
         }
+        // Exactly-once: a duplicate completion (coalesced waiter
+        // + leader, retry) must not re-run the finish path,
+        // re-alert, or drive pending negative.
+        finished = YES;
         translator->_translating = NO;
         if (firstError.length && !descriptionResult.length &&
             !subtitleResult.length) {
@@ -5765,7 +5845,7 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
             // coalescing state is consumed only when the
             // alert will actually present.
             NSDate *alertToken = nil;
-            if (manual && LCUpdaterHostIsVisibleTop(host) &&
+            if (manual && LCUpdaterHostIsVisibleTop(weakHost) &&
                 LCUpdaterTranslationConsumeFailureAlert(
                     firstError, &alertToken)) {
                 UIAlertController *alert = [UIAlertController
@@ -5783,7 +5863,7 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                 // rolled back so a later manual failure can
                 // alert again.
                 NSString *alertError = firstError;
-                LCUpdaterPresentResultIfVisibleTop(host, alert, ^{
+                LCUpdaterPresentResultIfVisibleTop(weakHost, alert, ^{
                     LCUpdaterTranslationReleaseFailureAlert(
                         alertError, alertToken);
                 });
@@ -5801,8 +5881,13 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
         }
     };
     if (_needsDescription) {
+        __block BOOL descriptionDone = NO;
         LCUpdaterTranslateText(_description, language,
             ^(NSString *result, NSString *error) {
+            if (descriptionDone) {
+                return;
+            }
+            descriptionDone = YES;
             if (result.length) {
                 descriptionResult = result;
             } else if (!firstError.length) {
@@ -5812,8 +5897,17 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
         });
     }
     if (_needsSubtitle) {
-        LCUpdaterTranslateText(_subtitle, language,
+        __block BOOL subtitleDone = NO;
+        // Cap the subtitle INPUT too: translating a paragraph-
+        // length tagline wastes quota for a 300-char display.
+        NSString *subtitleInput =
+            LCUpdaterBoundedTextPrefix(_subtitle, 600, 480, @"…", NULL);
+        LCUpdaterTranslateText(subtitleInput, language,
             ^(NSString *result, NSString *error) {
+            if (subtitleDone) {
+                return;
+            }
+            subtitleDone = YES;
             if (result.length) {
                 subtitleResult = result;
             } else if (!firstError.length) {
@@ -5822,6 +5916,20 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
             finishOne();
         });
     }
+}
+/// Abandon any in-flight translation (page popped/dismissed):
+/// bump the generation so completions drop, and clear the busy
+/// flags so a page that comes back can start again. The network
+/// request itself is shared/coalesced and may still land in the
+/// translation cache for other pages.
+- (void)cancelPendingTranslation {
+    if (!_translating) {
+        return;
+    }
+    _generation++;
+    _translating = NO;
+    _autoAttempted = NO;
+    _autoRetryAfter = nil;
 }
 - (void)autoTranslateWithReload:(void (^)(void))reload {
     if (_autoRetryAfter &&
@@ -7768,9 +7876,9 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     tagline.translatesAutoresizingMaskIntoConstraints = NO;
     tagline.font = LCScaledFont(13, UIFontWeightRegular);
     tagline.textColor = [UIColor secondaryLabelColor];
-    tagline.numberOfLines = 0;
+    tagline.numberOfLines = 3;
     tagline.adjustsFontForContentSizeCategory = YES;
-    tagline.lineBreakMode = NSLineBreakByWordWrapping;
+    tagline.lineBreakMode = NSLineBreakByTruncatingTail;
     [tagline setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     tagline.text = subtitle.length ? subtitle : nil;
     tagline.hidden = subtitle.length == 0;

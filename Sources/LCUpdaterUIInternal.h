@@ -604,6 +604,9 @@ NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nulla
 - (void)autoTranslateWithReload:(nullable void (^)(void))reload;
 - (void)toggleFromHost:(nullable UIViewController *)host
                 reload:(nullable void (^)(void))reload;
+/// Abandon in-flight translation (page popped/dismissed):
+/// completions drop, busy flags clear for a later return.
+- (void)cancelPendingTranslation;
 @end
 
 LCUpdaterSourceDisplayIdentity * _Nullable LCUpdaterDisplayIdentityForResolutionSource(
