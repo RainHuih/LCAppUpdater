@@ -1929,7 +1929,7 @@ void LCUpdaterTranslationFetchModels(
     // discards its result, so a model list from the old
     // endpoint is never offered under the new config.
     NSString *fetchFingerprint = LCCurrentFetchFingerprint();
-    BOOL (^stillValid)(void) = ^{
+    BOOL (^stillValid)(void) = ^BOOL {
         return LCInConfigBatch() ||
             [fetchFingerprint isEqualToString:
                 LCCurrentFetchFingerprint()];
@@ -2486,7 +2486,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
     // sequential, split half, downgrade retry): disabling
     // translation or switching provider/base/model/key since
     // capture aborts here, before any slot or request.
-    BOOL (^stillValid)(void) = ^{
+    BOOL (^stillValid)(void) = ^BOOL {
         return LCConfigStillValid(configEpoch, configFingerprint);
     };
     if (!stillValid()) {
