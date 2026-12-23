@@ -8,6 +8,57 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Translation failure handling tightened: the circuit
+  breaker outcome now lands before the request slot is
+  released (queued work can no longer start against the
+  pre-outcome breaker state); failure alerts coalesce by
+  normalized error class + fingerprint, so alternating
+  errors and varying request ids no longer re-alert, and
+  a success or config change clears the state so a
+  recurring failure alerts again. Classification is
+  phrase-only (a plain HTTP 403 or "load balancer" /
+  "insufficient capacity" wording no longer trips the
+  breaker; 200-body auth/payment phrases do), and HTTP
+  429 rate limits break for 60 seconds instead of five
+  minutes. Queue-full / breaker rejections no longer
+  consume the auto-translate attempt, small chunks merge
+  back up instead of rejecting within-limit text, the
+  chunk cap matches the 64,000-character worst case,
+  identical in-flight requests only coalesce under the
+  same endpoint/key config, and manual failure alerts
+  only present while the page is still the visible top
+  page, not merely still in a window.
+- 翻译失败处理收紧：熔断结果先于请求槽位释放落地（排队
+  请求不再按熔断前的状态启动）；失败弹窗按归一化的错误
+  类别+指纹合并，交替错误和变化的 request id 不再重复
+  弹窗，成功或配置变更会清状态、复发时重新弹窗。分类
+  改为短语匹配（普通 HTTP 403、「load balancer」、
+  「insufficient capacity」不再误触发熔断；200 响应体
+  里的鉴权/付费短语会触发），HTTP 429 限流熔断 60 秒
+  而非 5 分钟。队列满/熔断拒绝不再消耗自动翻译机会，
+  小分段会合并、不再拒绝限额内的文本，分段上限与
+  64,000 字符的最坏情况对齐，相同并发请求只在相同
+  地址/Key 配置下合并，手动失败弹窗只在页面仍是当前
+  可见顶层页面时呈现，不再只看是否还在窗口里。
+
+- EN: Source refresh zombies and Browse retry: a fetch
+  finishing after its build deadline no longer records
+  health or notes a GitHub rate limit, so it cannot
+  overwrite a newer build's state; its success may still
+  refresh the disk cache when that cache predates the
+  build, so tail sources that always finish late stop
+  starving with an ever-older cache. Browse now retries
+  (throttled) when a complete snapshot has every enabled
+  source in error or is older than the cache TTL,
+  instead of treating it as loaded forever.
+- 源刷新僵尸请求与 Browse 重试：构建截止后才完成的抓取
+  不再记录健康状态、也不再标记 GitHub 限流，无法覆盖
+  更新构建的状态；其成功结果仍可在缓存早于本次构建时
+  刷新磁盘缓存，总排在队尾、总迟到的源不再饿死、缓存
+  不再无限变旧。Browse 在完整快照的全部启用源都报错、
+  或快照超过缓存 TTL 时会（限流地）重试，不再把它当作
+  已加载而永远不重试。
+
 - EN: Translation account errors (HTTP 401/402/403, quota /
   insufficient balance) no longer storm: the first failure
   trips a circuit breaker, repeat requests for the same
