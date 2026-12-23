@@ -4659,11 +4659,17 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // per-source data fetched before that merge.
         dispatch_async(dispatch_get_main_queue(), ^{
             BOOL canPublish = NO;
+            BOOL newerPublished = NO;
+            LCUpdaterSnapshot *latestAtCheck = nil;
             @synchronized (self->_persistLock) {
                 canPublish = LCUpdaterFullRefreshCanPublish(
                     self.latestSnapshot == baseSnapshot,
                     baseSequence, self->_publishSequence,
                     generation, self->_stateGeneration);
+                newerPublished =
+                    self.latestSnapshot != baseSnapshot ||
+                    baseSequence != self->_publishSequence;
+                latestAtCheck = self.latestSnapshot;
                 if (canPublish) {
                     [self publishSnapshot:snapshot];
                 }
@@ -4680,8 +4686,26 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 LCUpdaterSeedPendingFollowBaselinesFromSnapshot(
                     snapshot);
             }
-            LCUpdaterSnapshot *published = canPublish
-                ? snapshot : self.latestSnapshot;
+            // What waiters receive if this build ends the
+            // refresh (published, or the stale-rebuild cap
+            // below). A build discarded only because the
+            // state generation moved (toggle / ignore /
+            // unlock during the build) still holds the
+            // freshest fetched data, while latestSnapshot
+            // may predate that change — or be nil on cold
+            // start, which completions must never receive
+            // (nonnull; a nil apply wipes Browse and drops
+            // the Sources spinner completion). So the
+            // discarded build itself is the fallback, unless
+            // a snapshot classified from at least this
+            // build's generation published over the base
+            // while building, which wins instead (an older-
+            // generation publish is staler than this build).
+            __block LCUpdaterSnapshot *published = canPublish
+                ? snapshot
+                : (newerPublished && latestAtCheck &&
+                   latestAtCheck.stateGeneration >= generation
+                       ? latestAtCheck : snapshot);
             dispatch_async(self->_refreshStateQueue, ^{
                 if (!canPublish && self->_staleRebuilds < 3) {
                     // State changed while building, or a
@@ -4691,8 +4715,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     // waiters still held for the fresh
                     // result. Capped so continuous changes
                     // cannot starve waiters — at the cap the
-                    // waiters get the currently published
-                    // (newer) snapshot, never this stale one.
+                    // waiters get `published` above: a newer
+                    // snapshot that landed during the build
+                    // if there is one, otherwise this last
+                    // discarded build, never a stale-or-nil
+                    // latestSnapshot.
                     self->_staleRebuilds++;
                     LCUpdaterRefreshMode pending =
                         self->_hasPendingMode
@@ -4708,6 +4735,30 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     return;
                 }
                 self->_staleRebuilds = 0;
+                if (!canPublish && published == snapshot) {
+                    // Cap hit with the discarded build as
+                    // fallback: publish it when nothing newer
+                    // has landed since the check above, so
+                    // latestSnapshot matches what waiters
+                    // receive (and is non-nil after a cold
+                    // start). Its generation stamp still
+                    // predates the state change, so guarded
+                    // merges keep rejecting it as a base. If
+                    // a newer snapshot did land meanwhile,
+                    // hand that out instead. No baseline
+                    // seeding: classification may predate
+                    // the toggle/ignore that discarded it.
+                    @synchronized (self->_persistLock) {
+                        if (self.latestSnapshot == baseSnapshot ||
+                            !self.latestSnapshot ||
+                            self.latestSnapshot.stateGeneration <
+                                generation) {
+                            [self publishSnapshot:snapshot];
+                        } else {
+                            published = self.latestSnapshot;
+                        }
+                    }
+                }
                 // Release waiters this build satisfies even if a
                 // stronger pending rebuild follows; holding them
                 // let repeated stronger requests starve the
@@ -4716,8 +4767,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // that arrived after a state change this build
                 // predates (waiter generation > build
                 // generation) is held for the pending rebuild
-                // its arrival scheduled, never handed this
-                // build's pre-change snapshot.
+                // its arrival scheduled, not handed this
+                // build's pre-change snapshot — except at the
+                // stale-rebuild cap with no pending rebuild,
+                // where the defensive release below hands it
+                // the fallback rather than stranding it.
                 NSMutableArray *ready = [NSMutableArray array];
                 NSMutableArray *held = [NSMutableArray array];
                 for (NSDictionary *waiter in self->_refreshWaiters) {
@@ -4752,8 +4806,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // Defensive: never strand a held completion.
                 // With no pending rebuild there is nothing
                 // fresher coming (held here means the stale-
-                // rebuild cap was hit), so release with the
-                // currently published snapshot.
+                // rebuild cap was hit), so release with
+                // `published` — the newer snapshot that
+                // landed during the build, or the last
+                // discarded build as fallback; never nil
+                // and never a pre-change latestSnapshot.
                 NSMutableArray *waiters = [NSMutableArray array];
                 for (NSDictionary *waiter in self->_refreshWaiters) {
                     [waiters addObject:waiter[@"block"]];

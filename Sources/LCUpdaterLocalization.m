@@ -1074,6 +1074,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Invalid response": @"响应无效",
             @"Empty translation": @"翻译结果为空",
             @"Translation queue is full, try again later": @"翻译队列已满，请稍后重试",
+            @"Text is too long to translate (%lu character limit)": @"文本过长，无法翻译（上限 %lu 个字符）",
             @"Translation truncated (output limit reached)": @"翻译被截断（已达到输出上限）",
             @"No models returned": @"未返回模型",
             @"No API base URL configured": @"未配置 API 地址",

@@ -29,6 +29,29 @@ static NSString * const kProviderKey = @"LCAppUpdaterTranslationProvider";
 static NSString * const kEnabledKey = @"LCAppUpdaterTranslationEnabled";
 static NSString * const kOpenAIBaseURL = @"https://api.openai.com/v1";
 static const NSUInteger kCacheLimit = 200;
+// Cache byte bounds, on top of the entry count: entries are
+// source/provider-controlled text, so count alone let 200 huge
+// entries (or one tampered file) be parsed and rewritten whole
+// under the cache lock on the caller's thread. One entry over
+// kCacheMaxEntryBytes is never stored; FIFO eviction also
+// trims to kCacheMaxBytes total (key + value UTF-8); a cache
+// file over kCacheMaxFileBytes is refused before parsing and
+// overwritten by the next store. 2 MiB holds ~200 typical
+// notes translations with room to spare.
+static const NSUInteger kCacheMaxBytes = 2 * 1024 * 1024;
+static const NSUInteger kCacheMaxEntryBytes = 256 * 1024;
+static const NSUInteger kCacheMaxFileBytes = 4 * 1024 * 1024;
+// Total input bound per translate call (auto and manual share
+// this entry point, so they share the cap). Chunking alone
+// left the request count unbounded: 400 KB of source notes
+// auto-translated into ~100 billed requests. 64,000 chars is
+// ~16 chunks at the 4,000-char chunk size — far beyond real
+// release notes, manual full-notes included — and the chunk
+// cap below backstops pathological boundary spacing (chunks
+// can be as small as ~1/3 of the window). Cache hits are
+// served before the cap: they bill nothing.
+static const NSUInteger kMaxTranslationCharacters = 64000;
+static const NSUInteger kMaxTranslationChunks = 32;
 // Hard cap on a translation/models response body, enforced while
 // streaming (see LCCappedRequestDelegate), not after the whole
 // body has been buffered: a hostile/broken gateway must not be
@@ -1139,10 +1162,15 @@ static NSURL *LCCacheFileURL(void) {
 }
 
 static NSLock *LCTranslationCacheLock(void) { static NSLock *lock; static dispatch_once_t once; dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; }); return lock; }
-void LCUpdaterTranslationCacheEvictFIFO(
+static NSUInteger LCCacheEntryBytes(NSString *key, NSString *value) {
+    return [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] +
+        [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+}
+
+void LCUpdaterTranslationCacheEvictFIFOBytes(
     NSMutableDictionary<NSString *, NSString *> *cache,
     NSMutableArray<NSString *> *order,
-    NSUInteger limit) {
+    NSUInteger limit, NSUInteger byteLimit) {
     // Normalize order: keep known keys once, append unknown
     // cache keys sorted so legacy files evict deterministically.
     NSMutableArray<NSString *> *normalized = [NSMutableArray array];
@@ -1160,8 +1188,14 @@ void LCUpdaterTranslationCacheEvictFIFO(
             [normalized addObject:key];
         }
     }
-    while (cache.count > limit && normalized.count) {
+    NSUInteger totalBytes = 0;
+    for (NSString *key in normalized) {
+        totalBytes += LCCacheEntryBytes(key, cache[key]);
+    }
+    while (normalized.count &&
+           (cache.count > limit || totalBytes > byteLimit)) {
         NSString *oldest = normalized.firstObject;
+        totalBytes -= LCCacheEntryBytes(oldest, cache[oldest]);
         [normalized removeObjectAtIndex:0];
         [cache removeObjectForKey:oldest];
     }
@@ -1169,12 +1203,30 @@ void LCUpdaterTranslationCacheEvictFIFO(
     [order addObjectsFromArray:normalized];
 }
 
+void LCUpdaterTranslationCacheEvictFIFO(
+    NSMutableDictionary<NSString *, NSString *> *cache,
+    NSMutableArray<NSString *> *order,
+    NSUInteger limit) {
+    LCUpdaterTranslationCacheEvictFIFOBytes(cache, order, limit,
+                                            NSUIntegerMax);
+}
+
 /// Cache file: {"entries": {...}, "order": [oldest...]}.
 /// Legacy plain-dictionary files load as entries with sorted-key
 /// order and are rewritten in the new shape on next store.
 static NSMutableDictionary<NSString *, NSString *> *LCLoadCacheLocked(
     NSMutableArray<NSString *> **outOrder) {
-    NSData *data = [NSData dataWithContentsOfURL:LCCacheFileURL()];
+    // Refuse an oversized file before reading/parsing it: a
+    // tampered or legacy cache must not be loaded whole under
+    // the lock. Treated as empty; the next store overwrites it.
+    NSURL *cacheURL = LCCacheFileURL();
+    NSDictionary *attributes = cacheURL.path
+        ? [[NSFileManager defaultManager]
+              attributesOfItemAtPath:cacheURL.path error:nil]
+        : nil;
+    NSData *data = attributes.fileSize > kCacheMaxFileBytes
+        ? nil
+        : [NSData dataWithContentsOfURL:cacheURL];
     id parsed = data ? [NSJSONSerialization JSONObjectWithData:data
                                                         options:0 error:nil] : nil;
     NSMutableDictionary<NSString *, NSString *> *cache =
@@ -1191,7 +1243,9 @@ static NSMutableDictionary<NSString *, NSString *> *LCLoadCacheLocked(
         for (id key in entries) {
             id value = entries[key];
             if ([key isKindOfClass:[NSString class]] &&
-                [value isKindOfClass:[NSString class]]) {
+                [value isKindOfClass:[NSString class]] &&
+                LCCacheEntryBytes(key, value) <=
+                    kCacheMaxEntryBytes) {
                 cache[key] = value;
             }
         }
@@ -1211,8 +1265,11 @@ static NSMutableDictionary<NSString *, NSString *> *LCLoadCacheLocked(
         }
     }
     // A tampered/oversized cache file must not load without
-    // bound: evict to the same FIFO limit stores enforce.
-    LCUpdaterTranslationCacheEvictFIFO(cache, order, kCacheLimit);
+    // bound: evict to the same count + byte limits stores
+    // enforce.
+    LCUpdaterTranslationCacheEvictFIFOBytes(cache, order,
+                                            kCacheLimit,
+                                            kCacheMaxBytes);
     if (outOrder) {
         *outOrder = order;
     }
@@ -1244,7 +1301,11 @@ static void LCSaveCacheLocked(NSDictionary<NSString *, NSString *> *cache,
     NSData *data = [NSJSONSerialization
         dataWithJSONObject:@{@"entries": cache, @"order": order ?: @[]}
                    options:0 error:nil];
-    [data writeToURL:LCCacheFileURL() atomically:YES];
+    // Byte eviction keeps this well under the load cap; never
+    // write a file the loader would refuse.
+    if (data.length && data.length <= kCacheMaxFileBytes) {
+        [data writeToURL:LCCacheFileURL() atomically:YES];
+    }
 }
 
 void LCUpdaterTranslationClearCache(void) {
@@ -1266,6 +1327,13 @@ void LCUpdaterTranslationClearCache(void) {
 static void LCStoreTranslation(NSString *text, NSString *targetLanguage,
                                NSString *provider, NSString *model,
                                NSString *translated) {
+    // Oversized results are delivered but never cached: one
+    // entry must not evict the whole cache or bloat every
+    // whole-file rewrite.
+    if ([translated lengthOfBytesUsingEncoding:
+            NSUTF8StringEncoding] > kCacheMaxEntryBytes) {
+        return;
+    }
     [LCTranslationCacheLock() lock];
     NSMutableArray<NSString *> *order = nil;
     NSMutableDictionary *cache = LCInMemoryCacheLocked(&order);
@@ -1275,12 +1343,18 @@ static void LCStoreTranslation(NSString *text, NSString *targetLanguage,
     [order removeObject:key];
     [order addObject:key];
     cache[key] = translated;
-    LCUpdaterTranslationCacheEvictFIFO(cache, order, kCacheLimit);
+    LCUpdaterTranslationCacheEvictFIFOBytes(cache, order,
+                                            kCacheLimit,
+                                            kCacheMaxBytes);
     LCSaveCacheLocked(cache, order);
     [LCTranslationCacheLock() unlock];
 }
 
 #pragma mark - Translate
+
+BOOL LCUpdaterTranslationTextWithinLimit(NSString *text) {
+    return text.length <= kMaxTranslationCharacters;
+}
 
 BOOL LCUpdaterTextNeedsTranslation(NSString *text,
                                    NSString *targetLanguage) {
@@ -1529,6 +1603,12 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         finish(cached, nil);
         return;
     }
+    if (!LCUpdaterTranslationTextWithinLimit(text)) {
+        finish(nil, [NSString stringWithFormat:
+            LCLocalized(@"Text is too long to translate (%lu character limit)"),
+            (unsigned long)kMaxTranslationCharacters]);
+        return;
+    }
     if (!base) {
         finish(nil, LCLocalized(@"No API base URL configured"));
         return;
@@ -1544,6 +1624,14 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         return;
     }
     NSArray<NSString *> *chunks = LCUpdaterTranslationChunks(text, 4000);
+    if (chunks.count > kMaxTranslationChunks) {
+        // Within the character cap but boundary spacing made
+        // many small chunks: same bound, same message.
+        finish(nil, [NSString stringWithFormat:
+            LCLocalized(@"Text is too long to translate (%lu character limit)"),
+            (unsigned long)kMaxTranslationCharacters]);
+        return;
+    }
     // One budget for the whole text: chunks run sequentially in
     // order, so consumption (and the joined result) stays ordered.
     NSMutableArray<NSNumber *> *splitBudget =

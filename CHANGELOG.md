@@ -8,6 +8,23 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Sources refresh no longer hands waiters a stale or
+  empty snapshot when repeated state changes (toggle /
+  ignore) exhaust the rebuild cap: they get the last build
+  (or a newer snapshot that landed meanwhile), so Browse
+  is not wiped and the Sources spinner always ends.
+  Translation input is capped at 64,000 characters per call
+  (cache hits exempt), so huge source notes cannot fan out
+  into ~100 billed requests; the translation cache is also
+  byte-bounded (2 MiB total, oversized entries/files
+  refused).
+- Sources 刷新在反复状态变更（开关/忽略）耗尽重建上限时，
+  不再把过期或空快照交给等待方：改为交付最后一次构建
+  （或期间落地的更新快照），Browse 不再被清空，Sources
+  转圈必定结束。翻译单次输入上限 64,000 字符（缓存命中
+  不受限），超大源说明不再扇出约 100 个计费请求；翻译
+  缓存同时按字节封顶（总计 2 MiB，超大条目/文件拒绝）。
+
 - EN: Final-review hardening: fetches queued by a timed-out
   source refresh no longer run late and starve the next
   refresh; the translation request queue is bounded and

@@ -220,6 +220,14 @@ void LCUpdaterTranslationCacheEvictFIFO(
     NSMutableArray<NSString *> *order,
     NSUInteger limit);
 
+/// As above, additionally evicting oldest-first until the
+/// total key + value UTF-8 size fits `byteLimit` (a single
+/// entry over the byte limit is evicted too).
+void LCUpdaterTranslationCacheEvictFIFOBytes(
+    NSMutableDictionary<NSString *, NSString *> *cache,
+    NSMutableArray<NSString *> *order,
+    NSUInteger limit, NSUInteger byteLimit);
+
 /// Drop every cached translation.
 void LCUpdaterTranslationClearCache(void);
 
@@ -251,6 +259,13 @@ NSMutableArray<NSNumber *> *LCUpdaterTranslationSplitBudget(
 /// nothing when fewer than `requests` remain.
 BOOL LCUpdaterTranslationConsumeSplitBudget(
     NSMutableArray<NSNumber *> *budget, NSUInteger requests);
+
+/// Whether text is within the per-call input bound
+/// (64,000 characters; auto and manual share it). Longer
+/// text is rejected by LCUpdaterTranslateText after a cache
+/// miss instead of fanning out into unbounded billed chunk
+/// requests; a cached translation is still served.
+BOOL LCUpdaterTranslationTextWithinLimit(NSString * _Nullable text);
 
 /// Translate text (cache first). Provider/base/key/model are
 /// captured when the call starts, and the result is cached under

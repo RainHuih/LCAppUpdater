@@ -676,6 +676,44 @@ int main(void) {
         CHECK(!legacyCache[@"a"] && legacyCache[@"m"] && legacyCache[@"z"],
               "B08 legacy order evicts deterministically");
 
+        // Byte-bounded eviction: under the count limit, over
+        // the byte limit evicts oldest first (key+value UTF-8).
+        NSMutableDictionary *byteCache = [@{
+            @"a": [@"" stringByPaddingToLength:100
+                                    withString:@"x" startingAtIndex:0],
+            @"b": [@"" stringByPaddingToLength:100
+                                    withString:@"y" startingAtIndex:0],
+            @"c": @"z"} mutableCopy];
+        NSMutableArray *byteOrder = [@[@"a", @"b", @"c"] mutableCopy];
+        LCUpdaterTranslationCacheEvictFIFOBytes(byteCache, byteOrder,
+                                                200, 150);
+        CHECK(!byteCache[@"a"] && byteCache[@"b"] && byteCache[@"c"] &&
+              ([byteOrder isEqualToArray:@[@"b", @"c"]]),
+              "byte eviction drops oldest under count limit");
+        // A single entry over the byte limit is evicted too.
+        NSMutableDictionary *hugeCache = [@{
+            @"a": [@"" stringByPaddingToLength:500
+                                    withString:@"x" startingAtIndex:0]}
+            mutableCopy];
+        NSMutableArray *hugeOrder = [@[@"a"] mutableCopy];
+        LCUpdaterTranslationCacheEvictFIFOBytes(hugeCache, hugeOrder,
+                                                200, 100);
+        CHECK(hugeCache.count == 0 && hugeOrder.count == 0,
+              "byte eviction drops single oversized entry");
+
+        // Per-call input bound: boundary inclusive.
+        NSString *atLimit = [@"" stringByPaddingToLength:64000
+                                              withString:@"a"
+                                         startingAtIndex:0];
+        CHECK(LCUpdaterTranslationTextWithinLimit(atLimit),
+              "64000 chars within translation limit");
+        CHECK(!LCUpdaterTranslationTextWithinLimit(
+                  [atLimit stringByAppendingString:@"a"]),
+              "64001 chars over translation limit");
+        CHECK(LCUpdaterTranslationTextWithinLimit(@"short") &&
+              LCUpdaterTranslationTextWithinLimit(nil),
+              "short/nil text within translation limit");
+
         // Restore every defaults key touched above.
         for (NSString *key in touchedKeys) {
             id value = snapshot[key];
