@@ -474,7 +474,8 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
              // key instead of tripping the breaker (#38).
              @"api key not valid", @"api_key_invalid",
              @"api key invalid", @"invalid authentication",
-             @"unauthorized", @"account suspended",
+             @"unauthorized", @"account_deactivated",
+             @"deactivated account", @"account suspended",
              @"account has been suspended", @"suspended account",
              @"api key expired", @"expired api key",
              @"key expired", @"token expired",
@@ -491,7 +492,8 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
     }
     for (NSString *needle in @[
              @"rate_limit_error", @"rate limit", @"rate_limit",
-             @"too many requests", @"请求过于频繁",
+             @"resource_exhausted", @"too many requests",
+             @"请求过于频繁",
              @"请求频繁", @"触发限流", @"限流"]) {
         if ([lower containsString:needle]) {
             return LCUpdaterTranslationFailureClassRateLimit;
@@ -756,6 +758,10 @@ static void LCTripAccountBreaker(NSString *fingerprint,
         LCAccountBreakers[fingerprint] = @{
             @"message": [mergedMessage copy],
             @"until": mergedUntil,
+            // Latest trip wins for the success-clear gate: an
+            // in-flight chunk that started before this trip
+            // must not clear the verdict it predates.
+            @"trippedAt": [NSDate date],
         };
     } else {
         // Bound the dict: expired first, then soonest expiry.
@@ -788,17 +794,40 @@ static void LCTripAccountBreaker(NSString *fingerprint,
         LCAccountBreakers[fingerprint] = @{
             @"message": [message copy],
             @"until": until,
+            @"trippedAt": [NSDate date],
         };
     }
     [LCTranslationFailureLock() unlock];
 }
 
-static void LCClearAccountBreaker(NSString *fingerprint) {
+BOOL LCUpdaterTranslationBreakerSuccessClears(
+        NSDate *trippedAt, NSDate *chunkStartedAt) {
+    if (!trippedAt) {
+        return YES;
+    }
+    return chunkStartedAt &&
+        [trippedAt compare:chunkStartedAt] !=
+            NSOrderedDescending;
+}
+
+/// Clear the breaker after a chunk success — but only when
+/// the open breaker tripped at or before that chunk started.
+/// A success from a chunk already in flight when a concurrent
+/// chunk tripped the breaker is stale evidence: clearing on
+/// it re-armed requests against the dead account/rate limit
+/// the newer failure had just proven.
+static void LCClearAccountBreaker(NSString *fingerprint,
+                                  NSDate *chunkStartedAt) {
     if (!fingerprint) {
         return;
     }
     [LCTranslationFailureLock() lock];
-    [LCAccountBreakers removeObjectForKey:fingerprint];
+    NSDate *trippedAt =
+        LCAccountBreakers[fingerprint][@"trippedAt"];
+    if (LCUpdaterTranslationBreakerSuccessClears(
+            trippedAt, chunkStartedAt)) {
+        [LCAccountBreakers removeObjectForKey:fingerprint];
+    }
     [LCTranslationFailureLock() unlock];
 }
 
@@ -1882,11 +1911,12 @@ static id LCParseJSON(NSData *data) {
 /// so a surrogate pair / grapheme is never split. Applied at
 /// parse time, before classification, breaker storage, alert
 /// coalescing, and display all copy the text.
-static NSString *LCTruncatedProviderError(NSString *detail) {
-    if (detail.length <= kMaxProviderErrorCharacters) {
+static NSString *LCTruncatedText(NSString *detail,
+                                 NSUInteger limit) {
+    if (detail.length <= limit) {
         return detail;
     }
-    NSUInteger cut = kMaxProviderErrorCharacters - 1;
+    NSUInteger cut = limit - 1;
     // The composed sequence containing the cut index: if it
     // starts before the cut it straddles it, so the prefix
     // ends where that sequence begins (dropped whole, never
@@ -1900,26 +1930,82 @@ static NSString *LCTruncatedProviderError(NSString *detail) {
         stringByAppendingString:@"…"];
 }
 
+static NSString *LCTruncatedProviderError(NSString *detail) {
+    return LCTruncatedText(detail, kMaxProviderErrorCharacters);
+}
+
+/// One provider error metadata field (code/status/type) as
+/// bounded text, or nil. Strings and numbers only (Gemini
+/// sends a numeric code plus a string status; OpenAI sends
+/// string code/type); nested/array values are not detail.
+static NSString *LCProviderErrorField(id value) {
+    if ([value isKindOfClass:[NSString class]]) {
+        NSString *trimmed = LCTrimmed(value);
+        return trimmed ? LCTruncatedText(trimmed, 128) : nil;
+    }
+    if ([value isKindOfClass:[NSNumber class]]) {
+        return ((NSNumber *)value).stringValue;
+    }
+    return nil;
+}
+
 /// API error message from a parsed body, or nil when the body has
 /// no error field. Handles {"error":{"message":...}} and
 /// {"error":"..."}; other shapes are a generic API error.
-/// Provider detail is truncated (see above) in both shapes.
+/// The provider's code/status/type fields ride along in the
+/// detail ("message (code: …; status: …; type: …)"): they are
+/// often the only machine-readable account/rate-limit signal
+/// (insufficient_quota, invalid_api_key, API_KEY_INVALID,
+/// rate_limit_error) when the human message is generic, and
+/// breaker classification, alert coalescing, and display all
+/// consume this one string. Fields missing from the error
+/// object fall back to top-level code/status/type. The whole
+/// detail stays within the 512-character bound with the
+/// metadata preserved: the message is truncated to fit it,
+/// never the other way round.
 static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
     id error = parsed[@"error"];
     if (!error || [error isKindOfClass:[NSNull class]]) {
         return nil;
     }
+    NSString *detail = nil;
+    NSDictionary *fields = nil;
     if ([error isKindOfClass:[NSDictionary class]]) {
-        NSString *detail = LCTrimmed(error[@"message"]);
+        detail = LCTrimmed(error[@"message"]);
+        fields = error;
+    } else if ([error isKindOfClass:[NSString class]]) {
+        detail = LCTrimmed(error);
+    } else {
+        return LCLocalized(@"API error");
+    }
+    NSMutableArray<NSString *> *meta = [NSMutableArray array];
+    for (NSString *key in @[@"code", @"status", @"type"]) {
+        NSString *value = LCProviderErrorField(fields[key]) ?:
+            LCProviderErrorField(parsed[key]);
+        // A field repeating the message adds nothing.
+        if (value.length && ![value isEqualToString:detail]) {
+            [meta addObject:[NSString stringWithFormat:
+                @"%@: %@", key, value]];
+        }
+    }
+    if (!meta.count) {
         return detail ? LCTruncatedProviderError(detail)
                       : LCLocalized(@"API error");
     }
-    if ([error isKindOfClass:[NSString class]]) {
-        NSString *detail = LCTrimmed(error);
-        return detail ? LCTruncatedProviderError(detail)
-                      : LCLocalized(@"API error");
+    NSString *suffix = [NSString stringWithFormat:@"(%@)",
+        [meta componentsJoinedByString:@"; "]];
+    if (!detail.length) {
+        return LCTruncatedProviderError(suffix);
     }
-    return LCLocalized(@"API error");
+    NSUInteger budget = kMaxProviderErrorCharacters >
+            suffix.length + 1
+        ? kMaxProviderErrorCharacters - suffix.length - 1
+        : 0;
+    NSString *head = budget
+        ? LCTruncatedText(detail, budget) : @"";
+    return head.length
+        ? [NSString stringWithFormat:@"%@ %@", head, suffix]
+        : LCTruncatedProviderError(suffix);
 }
 
 /// A content part carries translation text only when its type
@@ -2875,6 +2961,18 @@ NSDictionary *LCUpdaterTranslationRequestBody(
         // Reasoning models: no temperature (only the default
         // is accepted), max_completion_tokens not max_tokens.
         body[@"max_completion_tokens"] = @4096;
+    } else if ([LCTrimmed(model).lowercaseString
+                   hasPrefix:@"gemini"]) {
+        // Gemini thinking counts against max_tokens: at the
+        // ordinary 4096 budget a reasoning-heavy chunk reports
+        // finish_reason=length and split-retries (billed) until
+        // the budget runs out (#38). Low reasoning effort plus
+        // a doubled budget keeps one request per chunk; a
+        // gateway that rejects reasoning_effort downgrades by
+        // stripping it (remembered per config below).
+        body[@"temperature"] = @0;
+        body[@"reasoning_effort"] = @"low";
+        body[@"max_tokens"] = @8192;
     } else {
         body[@"temperature"] = @0;
         body[@"max_tokens"] = @4096;
@@ -2920,11 +3018,17 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         [downgraded removeObjectForKey:@"temperature"];
         changed = YES;
     }
+    if (body[@"reasoning_effort"] &&
+        [lower containsString:@"reasoning_effort"]) {
+        [downgraded removeObjectForKey:@"reasoning_effort"];
+        changed = YES;
+    }
     return changed ? downgraded : nil;
 }
 
 /// Negotiated parameter shape by config fingerprint: once a
-/// gateway rejects max_tokens/temperature for this config,
+/// gateway rejects max_tokens/temperature/reasoning_effort
+/// for this config,
 /// every later chunk starts from the downgraded shape instead
 /// of re-paying a rejected request per chunk to rediscover
 /// it. Bounded like the breaker dict.
@@ -2943,7 +3047,8 @@ static void LCRememberDowngradeShape(NSString *fingerprint,
     }
     NSMutableDictionary *shape = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"temperature", @"max_tokens",
-                             @"max_completion_tokens"]) {
+                             @"max_completion_tokens",
+                             @"reasoning_effort"]) {
         if (body[key]) {
             shape[key] = body[key];
         }
@@ -2973,7 +3078,8 @@ static NSDictionary *LCApplyDowngradeShape(NSString *fingerprint,
     }
     NSMutableDictionary *body = [template mutableCopy];
     for (NSString *key in @[@"temperature", @"max_tokens",
-                             @"max_completion_tokens"]) {
+                             @"max_completion_tokens",
+                             @"reasoning_effort"]) {
         if (shape[key]) {
             body[key] = shape[key];
         } else {
@@ -3132,6 +3238,10 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         completion(nil, queuedBreaker);
         return;
     }
+    // Chunk start for the breaker success-clear gate: only a
+    // breaker that tripped at or before this moment may be
+    // cleared by this chunk's success.
+    NSDate *chunkStartedAt = [NSDate date];
     LCPerformCappedRequest(request, stillValid,
         ^(NSData *data, NSURLResponse *response,
           NSError *networkError) {
@@ -3345,7 +3455,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         // the rows still failing (success/failure interleave
         // = one alert per failure). Coalescing entries expire
         // with their window; a config change clears them.
-        LCClearAccountBreaker(configFingerprint);
+        LCClearAccountBreaker(configFingerprint,
+                              chunkStartedAt);
         releaseOnce();
         completion(translated, nil);
     });

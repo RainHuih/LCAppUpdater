@@ -2652,12 +2652,38 @@ static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL
     }];
 }
 
+/// Cache key for a rendered notes/description string: the
+/// Dynamic Type category the fonts were scaled for plus the
+/// text. Text past the highlight bound keys by SHA-256 of the
+/// bounded prefix that actually renders (the uncached path
+/// renders exactly that prefix), so >20k notes/descriptions
+/// cache too — keying by the full text retained a second
+/// unbounded copy per entry, and skipping the cache re-parsed
+/// up to 20k characters on every reload/scroll pass (#38).
+/// Two texts differing only past the rendered prefix render
+/// identically and correctly share the entry.
+static NSString *LCAttributedCacheKey(NSString *text) {
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    if (text.length <= LCUpdaterChangelogHighlightMaxLength) {
+        return [NSString stringWithFormat:@"%@\n%@",
+                                          category, text];
+    }
+    NSString *bounded = LCUpdaterBoundedTextPrefix(
+        text, 30000, 20000, @"…", NULL);
+    // "#hash#" prefix cannot collide with a short-text key,
+    // which starts with the content-size category.
+    return [NSString stringWithFormat:@"#hash#%@\n%@",
+        category, LCSHA256Hex(bounded ?: @"")];
+}
+
 /// Detail cells re-render the same notes on every reload/scroll
-/// pass; cache the rendered string (bounded, keyed by the notes
-/// plus the Dynamic Type category the fonts were scaled for).
+/// pass; cache the rendered string (count- and cost-bounded,
+/// keyed as above). Cost is rendered characters: count alone
+/// let 24 entries of ~20k attributed characters (plus keys)
+/// sit resident through a memory warning.
 NSAttributedString *LCNotesAttributedString(NSString *notes) {
-    if (!notes.length ||
-        notes.length > LCUpdaterChangelogHighlightMaxLength) {
+    if (!notes.length) {
         return LCNotesAttributedStringUncached(notes, YES);
     }
     static NSCache<NSString *, NSAttributedString *> *cache;
@@ -2665,11 +2691,9 @@ NSAttributedString *LCNotesAttributedString(NSString *notes) {
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
         cache.countLimit = 24;
+        cache.totalCostLimit = 262144;
     });
-    NSString *category = UIApplication.sharedApplication
-        .preferredContentSizeCategory ?: @"";
-    NSString *key = [NSString stringWithFormat:@"%@\n%@",
-                     category, notes];
+    NSString *key = LCAttributedCacheKey(notes);
     NSAttributedString *cached = [cache objectForKey:key];
     if (cached) {
         return cached;
@@ -2677,7 +2701,8 @@ NSAttributedString *LCNotesAttributedString(NSString *notes) {
     NSAttributedString *rendered =
         LCNotesAttributedStringUncached(notes, YES);
     if (rendered) {
-        [cache setObject:rendered forKey:key];
+        [cache setObject:rendered forKey:key
+                    cost:rendered.length];
     }
     return rendered;
 }
@@ -2691,8 +2716,7 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
     // Cached like release notes: the Description cell re-renders
     // on every reload/scroll pass, and re-parsing up to 20k chars
     // each time was main-thread churn during transitions (#38).
-    if (!description.length ||
-        description.length > LCUpdaterChangelogHighlightMaxLength) {
+    if (!description.length) {
         return LCNotesAttributedStringUncached(description, NO);
     }
     static NSCache<NSString *, NSAttributedString *> *cache;
@@ -2700,11 +2724,9 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
         cache.countLimit = 8;
+        cache.totalCostLimit = 131072;
     });
-    NSString *category = UIApplication.sharedApplication
-        .preferredContentSizeCategory ?: @"";
-    NSString *key = [NSString stringWithFormat:@"%@\n%@",
-                     category, description];
+    NSString *key = LCAttributedCacheKey(description);
     NSAttributedString *cached = [cache objectForKey:key];
     if (cached) {
         return cached;
@@ -2712,7 +2734,8 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
     NSAttributedString *rendered =
         LCNotesAttributedStringUncached(description, NO);
     if (rendered) {
-        [cache setObject:rendered forKey:key];
+        [cache setObject:rendered forKey:key
+                    cost:rendered.length];
     }
     return rendered;
 }
@@ -2968,6 +2991,9 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     if (self) {
         _memory = [[NSCache alloc] init];
         _memory.countLimit = 200;
+        // Cost is decoded pixels (w*h*4): count alone let 200
+        // large icons sit resident through a memory warning.
+        _memory.totalCostLimit = 32 * 1024 * 1024;
         _pending = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("com.lcappupdater.icons", DISPATCH_QUEUE_SERIAL);
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
@@ -2999,7 +3025,10 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     if (!error && data.length > 0 && data.length <= 5 * 1024 * 1024) {
         image = [UIImage imageWithData:data];
         if (image) {
-            [_memory setObject:image forKey:key];
+            [_memory setObject:image forKey:key
+                          cost:(NSUInteger)(image.size.width *
+                              image.scale * image.size.height *
+                              image.scale * 4)];
             [data writeToFile:[self diskPathForKey:key] atomically:YES];
         }
     }
@@ -3034,7 +3063,10 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
         if (diskData.length) {
             UIImage *diskImage = [UIImage imageWithData:diskData];
             if (diskImage) {
-                [self->_memory setObject:diskImage forKey:key];
+                [self->_memory setObject:diskImage forKey:key
+                    cost:(NSUInteger)(diskImage.size.width *
+                        diskImage.scale * diskImage.size.height *
+                        diskImage.scale * 4)];
                 [self deliverImage:diskImage toBlocks:completion ? @[completion] : @[]];
                 return;
             }
@@ -5717,6 +5749,15 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     NSDate *_autoRetryAfter;
     BOOL _incomplete;
     NSUInteger _generation;
+    /// Auto-retry wakeup (queue-full / breaker rejection):
+    /// the retry stamp alone never re-fired on a static page,
+    /// so one coalesced dispatch_after wakeup re-runs
+    /// auto-translate when the stamp expires. Token +
+    /// generation checked: a source switch, cancel, or a
+    /// superseding earlier wakeup drops the stale block.
+    void (^_autoRetryReload)(void);
+    NSDate *_autoRetryWakeupDate;
+    NSUInteger _autoRetryWakeupToken;
 }
 - (void)setDescription:(NSString *)description
               subtitle:(NSString *)subtitle {
@@ -5740,6 +5781,9 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     _autoRetryAfter = nil;
     _incomplete = NO;
     _generation++;
+    _autoRetryWakeupToken++;
+    _autoRetryWakeupDate = nil;
+    _autoRetryReload = nil;
     _needsDescription = _description.length &&
         LCUpdaterTextNeedsTranslation(_description, language);
     _needsSubtitle = _subtitle.length &&
@@ -5775,6 +5819,47 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     }
     return _showing ? LCLocalized(@"Original")
                     : LCLocalized(@"Translate");
+}
+/// Schedule the single auto-retry wakeup for the current
+/// retry stamp, remembering the latest reload block. A wakeup
+/// already pending at or before the stamp coalesces (it
+/// re-checks on fire); an earlier stamp supersedes a later
+/// wakeup via the token.
+- (void)scheduleAutoRetryWakeupWithReload:
+        (void (^ _Nullable)(void))reload {
+    if (reload) {
+        _autoRetryReload = [reload copy];
+    }
+    NSDate *retryAfter = _autoRetryAfter;
+    if (!retryAfter ||
+        [[NSDate date] compare:retryAfter] !=
+            NSOrderedAscending) {
+        return;
+    }
+    if (_autoRetryWakeupDate &&
+        [_autoRetryWakeupDate compare:retryAfter] !=
+            NSOrderedDescending) {
+        return;
+    }
+    NSUInteger token = ++_autoRetryWakeupToken;
+    NSUInteger generation = _generation;
+    _autoRetryWakeupDate = retryAfter;
+    NSTimeInterval delay =
+        [retryAfter timeIntervalSinceNow] + 0.05;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        LCUpdaterDescriptionTranslator *translator = weakSelf;
+        if (!translator ||
+            translator->_autoRetryWakeupToken != token ||
+            translator->_generation != generation) {
+            return;
+        }
+        translator->_autoRetryWakeupDate = nil;
+        [translator autoTranslateWithReload:
+            translator->_autoRetryReload];
+    });
 }
 - (void)startFromHost:(UIViewController * _Nullable)host
                manual:(BOOL)manual
@@ -5833,6 +5918,13 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                     [NSDate dateWithTimeIntervalSinceNow:
                         LCUpdaterTranslationAutoRetryDelay(
                             firstError)];
+                if (!manual) {
+                    // Wake up when the stamp expires instead
+                    // of waiting for a natural reconfiguration
+                    // that may never come on a static page.
+                    [translator
+                        scheduleAutoRetryWakeupWithReload:reload];
+                }
             }
             if (reload) {
                 dispatch_async(dispatch_get_main_queue(), reload);
@@ -5923,6 +6015,14 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
 /// request itself is shared/coalesced and may still land in the
 /// translation cache for other pages.
 - (void)cancelPendingTranslation {
+    // Drop any pending wakeup even when not translating: a
+    // popped page must not auto-translate from the timer.
+    // The retry stamp itself is kept, so returning re-arms
+    // the wakeup through autoTranslateWithReload instead of
+    // re-firing immediately against an open breaker.
+    _autoRetryWakeupToken++;
+    _autoRetryWakeupDate = nil;
+    _autoRetryReload = nil;
     if (!_translating) {
         return;
     }
@@ -5931,10 +6031,23 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     _autoAttempted = NO;
     _autoRetryAfter = nil;
 }
+- (void)clearCachedTranslation {
+    _translatedDescription = nil;
+    _translatedSubtitle = nil;
+    _showing = NO;
+    _incomplete = NO;
+    // _autoAttempted is deliberately kept: clearing under a
+    // memory warning must not arm an immediate auto
+    // re-translate (and its reload) on the next header sync.
+}
 - (void)autoTranslateWithReload:(void (^)(void))reload {
     if (_autoRetryAfter &&
         [[NSDate date] compare:_autoRetryAfter] ==
             NSOrderedAscending) {
+        // Blocked by the stamp: make sure a wakeup is armed
+        // (e.g. returning to the page after cancel dropped
+        // the previous one).
+        [self scheduleAutoRetryWakeupWithReload:reload];
         return;
     }
     _autoRetryAfter = nil;

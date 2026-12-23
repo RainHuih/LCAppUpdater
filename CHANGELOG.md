@@ -33,7 +33,15 @@ Chinese, kept in the language they were originally written in.
   account breaker, never downgrade it. Queue-full / breaker
   rejections no longer consume the auto-translate attempt, and
   small chunks merge back up instead of rejecting within-limit
-  text.
+  text. Provider code/status/type fields ride along in the
+  error detail (preserved through the 512-character bound), so
+  a generic message with a machine-readable code still
+  classifies; a chunk success clears the breaker only when
+  the trip predates that chunk's start, never on stale
+  in-flight evidence. Gemini models send reasoning_effort
+  "low" with a doubled output budget instead of truncating on
+  thinking tokens, with the same remembered downgrade when a
+  gateway rejects the parameter.
 - 翻译失败风暴封顶：账号类错误（HTTP 401/402，或鉴权 / 付费 / 额度
   措辞，含 200 响应体；普通 HTTP 403 本身不触发、需带账号措辞，
   HTTP 429 按限流处理、除非响应体表明额度 / 余额已耗尽）触发熔断——相同
@@ -47,7 +55,13 @@ Chinese, kept in the language they were originally written in.
   在分类 / 存储 / 展示前截断到 512 字符；模型列表最多保留 1,000 个
   id、单个上限 256 字符（另有 512 KiB 流式响应上限）；限流触发只能延长
   已打开的账号熔断、不能降级。队列满 / 熔断拒绝不再消耗自动翻译
-  机会，小分段会合并、不再拒绝限额内的文本。
+  机会，小分段会合并、不再拒绝限额内的文本。服务商的
+  code/status/type 字段随错误详情一起保留（512 字符截断时优先
+  保留），通用文案带机器可读 code 时也能正确分类；分段成功只在
+  熔断触发早于该分段启动时才清除熔断，不再被在途的过期成功
+  证据清掉。Gemini 模型发送 reasoning_effort "low" 并加倍输出
+  预算，不再因思考 token 截断；网关拒绝该参数时同样走按配置
+  记忆的降级。
 
 - EN: Translation endpoint/config hardening: redirects from the
   configured endpoint are refused (3xx is a configuration error,
@@ -237,6 +251,20 @@ Chinese, kept in the language they were originally written in.
   rate-limit pause is suppressed when a newer GitHub success
   already landed; single-source retries get a 120-second
   watchdog that re-arms while the retry is in flight.
+  Queue-full/breaker auto-translate rejections wake up on
+  their own when the retry stamp expires (one coalesced,
+  generation-checked timer for the description and the
+  version rows) instead of waiting for a scroll or reload;
+  Manage's post-source-change refresh stages through the
+  same coalesced snapshot path as every other arrival.
+  Retained translations are capped (per-row LRU by count and
+  characters; rendered notes/descriptions and icons by
+  NSCache cost, with >20k text cached by hash of its rendered
+  prefix), memory warnings drop the Versions/Manage caches,
+  Manage's plain description fallback is bounded like the
+  Versions page, and a snapshot whose source vanished clears
+  the stale description/subtitle and resets the expanded
+  version list.
 - 页面稳定性与同步安全（最终行为）：Manage 与版本历史页的重载
   合并执行，并等待转场、弹窗、滚动与行改动画结束；快照模型与
   重载原子切换，页面只显示已发布快照（磁盘缓存先行渲染为临时
@@ -254,7 +282,14 @@ Chinese, kept in the language they were originally written in.
   标记 / 缓存的时间戳记录抓取开始时间，慢的旧抓取不能阻挡新
   抓取或把其成功翻成错误；已有更新的 GitHub 成功时不再记
   GitHub 限流暂停；单源重试看门狗为 120 秒且重试进行中会
-  重新布防。
+  重新布防。队列满 / 熔断拒绝的自动翻译会在重试时间到期时
+  自行唤醒（简介与版本行各一个合并、代次校验的定时器），不再
+  等滚动或重载；Manage 在源变更后的刷新与其它快照到达一样走
+  合并暂存路径。保留的译文封顶（版本行按条数与字符数 LRU；
+  渲染后的更新说明 / 简介与图标按 NSCache cost，超过 20k 的
+  文本按渲染前缀的哈希缓存），内存警告时清除 Versions /
+  Manage 缓存，Manage 的纯文本简介兜底与版本历史页一样有界，
+  快照中源消失时清除过期简介 / 副标题并重置展开的版本列表。
 
 ## v2.1-beta.1 – v2.1-beta.3 — Cloud Sync / 云同步 (published prereleases)
 

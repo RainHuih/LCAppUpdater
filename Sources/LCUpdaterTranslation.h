@@ -254,7 +254,11 @@ BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status);
 /// Chat-completions request body for one chunk. OpenAI-preset
 /// reasoning models (o-series, gpt-5 family) reject a custom
 /// temperature and require max_completion_tokens, so those get
-/// neither temperature nor max_tokens; every other
+/// neither temperature nor max_tokens. Gemini models (model id
+/// with a "gemini" prefix, any provider/gateway) count thinking
+/// against the output budget, so they get reasoning_effort
+/// "low" plus a doubled max_tokens instead of truncating (and
+/// split-retrying) on reasoning alone. Every other
 /// provider/model keeps temperature 0 + max_tokens unchanged.
 NSDictionary *LCUpdaterTranslationRequestBody(
     NSString * _Nullable provider, NSString *model,
@@ -263,8 +267,9 @@ NSDictionary *LCUpdaterTranslationRequestBody(
 /// Bounded downgrade for a gateway that rejects a request
 /// parameter (unsupported_parameter): given the provider error
 /// text and the body that was sent, returns a copy with the
-/// offending parameter removed/swapped (temperature dropped;
-/// max_tokens <-> max_completion_tokens), or nil when the
+/// offending parameter removed/swapped (temperature and
+/// reasoning_effort dropped; max_tokens <->
+/// max_completion_tokens), or nil when the
 /// error names no parameter this body carries. Callers retry
 /// at most twice and only with a changed body, so a gateway
 /// cannot loop the client into unbounded requests.
@@ -293,8 +298,12 @@ NSString * _Nullable LCUpdaterTranslationParseResponse(NSData * _Nullable data,
 /// id are skipped, and a body yielding no ids is an error).
 /// Retention is bounded: at most 1,000 ids, ids over 256
 /// characters skipped, duplicates removed. API error detail
-/// (here and in ParseResponse) is truncated to 512 characters
-/// before it is classified, stored, or displayed.
+/// (here and in ParseResponse) carries the provider's
+/// code/status/type fields alongside the message (they are
+/// often the only machine-readable account/rate-limit signal,
+/// e.g. insufficient_quota or API_KEY_INVALID) and is
+/// truncated to 512 characters — metadata preserved — before
+/// it is classified, stored, or displayed.
 NSArray<NSString *> * _Nullable LCUpdaterTranslationParseModels(NSData * _Nullable data,
                                                                 NSString * _Nullable * _Nullable errorMessage);
 
@@ -416,6 +425,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterTranslationFailureClass) {
 LCUpdaterTranslationFailureClass
 LCUpdaterTranslationFailureClassify(
     NSString * _Nullable errorMessage);
+
+/// Whether a successful chunk may clear an open breaker: only
+/// when the breaker tripped at or before the chunk started
+/// (or never tripped). A chunk that started before a
+/// concurrent chunk tripped the breaker proves nothing about
+/// the newer verdict and must not clear it.
+BOOL LCUpdaterTranslationBreakerSuccessClears(
+    NSDate * _Nullable trippedAt,
+    NSDate * _Nullable chunkStartedAt);
 
 /// Whether a failure is an account error (see above).
 BOOL LCUpdaterTranslationFailureIsAccountError(

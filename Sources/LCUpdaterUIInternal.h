@@ -607,6 +607,10 @@ NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nulla
 /// Abandon in-flight translation (page popped/dismissed):
 /// completions drop, busy flags clear for a later return.
 - (void)cancelPendingTranslation;
+/// Drop the cached translated description/subtitle (memory
+/// warning): the originals show again and a manual toggle
+/// re-translates; no auto re-translate is armed by the clear.
+- (void)clearCachedTranslation;
 @end
 
 LCUpdaterSourceDisplayIdentity * _Nullable LCUpdaterDisplayIdentityForResolutionSource(

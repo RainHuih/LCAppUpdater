@@ -182,6 +182,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     BOOL _directSource;
     NSMutableSet<NSNumber *> *_expandedRows;
     NSMutableDictionary<NSNumber *, NSString *> *_translatedNotes;
+    /// LRU order for _translatedNotes (oldest first), capped
+    /// by count and total characters in storeTranslatedNotes:
+    /// a long history page otherwise retained every row's
+    /// full translation (up to the 262k output cap each) for
+    /// the page's lifetime.
+    NSMutableArray<NSNumber *> *_translatedNotesOrder;
     NSMutableSet<NSNumber *> *_translationHidden;
     NSMutableSet<NSNumber *> *_translatingRows;
     NSMutableSet<NSNumber *> *_autoTranslateAttempted;
@@ -189,6 +195,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// breaker rejection cleared its attempted flag.
     NSMutableDictionary<NSNumber *, NSDate *>
         *_autoTranslateRetryAfter;
+    /// Coalesced auto-retry wakeup: one dispatch_after for
+    /// the earliest retry stamp (token-superseded when an
+    /// earlier stamp lands), generation-checked on fire.
+    /// Without it a queue-full/breaker rejection on a static
+    /// page never re-fired until a natural reload/scroll.
+    NSDate *_autoRetryWakeupDate;
+    NSUInteger _autoRetryWakeupToken;
     /// Bumped whenever _versions is replaced (snapshot
     /// refresh / source switch): row indexes are reused by
     /// the new list, so a translation completing after the
@@ -252,6 +265,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _iconURL = iconURL;
         _expandedRows = [NSMutableSet set];
         _translatedNotes = [NSMutableDictionary dictionary];
+        _translatedNotesOrder = [NSMutableArray array];
         _translationHidden = [NSMutableSet set];
         _translatingRows = [NSMutableSet set];
         _autoTranslateAttempted = [NSMutableSet set];
@@ -320,6 +334,102 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)dealloc {
     [_descriptionTranslator cancelPendingTranslation];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // Drop retained translations/caches; visible labels keep
+    // their rendered text until the coalesced reload below
+    // republishes originals. No auto re-translate is armed:
+    // attempted flags stay, manual Translate still works.
+    [self clearTranslatedNotes];
+    [_translationHidden removeAllObjects];
+    [_descriptionTranslator clearCachedTranslation];
+    _archivedIPAsCache = nil;
+    _archivedIPAsLoaded = NO;
+    [self scheduleCoalescedReloadData:YES header:YES];
+}
+/// Translated notes for a row, LRU-touched, or nil.
+- (NSString *)translatedNotesForKey:(NSNumber *)key {
+    NSString *notes = _translatedNotes[key];
+    if (notes) {
+        [_translatedNotesOrder removeObject:key];
+        [_translatedNotesOrder addObject:key];
+    }
+    return notes;
+}
+- (void)clearTranslatedNotes {
+    [_translatedNotes removeAllObjects];
+    [_translatedNotesOrder removeAllObjects];
+}
+/// Store one row's translation under the LRU caps (32 rows,
+/// 1M characters total): evict oldest-first until both fit.
+/// A single translation is output-capped at 262,144
+/// characters, so the just-stored row always fits alone.
+- (void)storeTranslatedNotes:(NSString *)notes
+                      forKey:(NSNumber *)key {
+    if (!notes.length || !key) {
+        return;
+    }
+    _translatedNotes[key] = notes;
+    [_translatedNotesOrder removeObject:key];
+    [_translatedNotesOrder addObject:key];
+    NSUInteger total = 0;
+    for (NSNumber *storedKey in _translatedNotesOrder) {
+        total += _translatedNotes[storedKey].length;
+    }
+    while (_translatedNotesOrder.count > 1 &&
+           (_translatedNotesOrder.count > 32 ||
+            total > 1048576)) {
+        NSNumber *oldest = _translatedNotesOrder.firstObject;
+        total -= _translatedNotes[oldest].length;
+        [_translatedNotes removeObjectForKey:oldest];
+        [_translatedNotesOrder removeObjectAtIndex:0];
+        [_translationHidden removeObject:oldest];
+    }
+}
+/// Arm the coalesced wakeup for the earliest future
+/// auto-retry stamp. An already-pending wakeup at or before
+/// that stamp coalesces; an earlier stamp supersedes a
+/// later wakeup via the token. On fire (generation-checked)
+/// a coalesced reload reconfigures visible rows, whose cell
+/// configuration re-autos rows whose stamp expired; the
+/// next future stamp, if any, re-arms.
+- (void)scheduleAutoTranslateRetryWakeup {
+    NSDate *earliest = nil;
+    NSDate *now = [NSDate date];
+    for (NSDate *stamp in _autoTranslateRetryAfter.allValues) {
+        if ([now compare:stamp] == NSOrderedAscending &&
+            (!earliest ||
+             [stamp compare:earliest] == NSOrderedAscending)) {
+            earliest = stamp;
+        }
+    }
+    if (!earliest) {
+        return;
+    }
+    if (_autoRetryWakeupDate &&
+        [_autoRetryWakeupDate compare:earliest] !=
+            NSOrderedDescending) {
+        return;
+    }
+    NSUInteger token = ++_autoRetryWakeupToken;
+    NSUInteger generation = _translationGeneration;
+    _autoRetryWakeupDate = earliest;
+    NSTimeInterval delay = [earliest timeIntervalSinceNow] + 0.05;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        LCUpdaterVersionsViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_autoRetryWakeupToken != token ||
+            controller->_translationGeneration != generation) {
+            return;
+        }
+        controller->_autoRetryWakeupDate = nil;
+        [controller scheduleCoalescedReloadData:YES header:NO];
+        [controller scheduleAutoTranslateRetryWakeup];
+    });
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -614,8 +724,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             self.appSubtitle = rebound.subtitle;
         } else {
             // The source is gone from the refreshed library: do
-            // not keep showing (or unlocking) the stale capture.
+            // not keep showing (or unlocking) the stale capture,
+            // including its description/subtitle in the header
+            // and Description section.
             self.selectedSourceApp = nil;
+            self.appDescription = nil;
+            self.appSubtitle = nil;
             _sourceApps = nil;
             _selectedSourceIndex = -1;
             _directSource = NO;
@@ -636,17 +750,28 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         self.appDescription = newMatch.sourceApp.appDescription;
         self.appSubtitle = newMatch.sourceApp.subtitle;
     } else if (bundle.length) {
+        // Source gone on the aggregate page too: clear the
+        // stale description/subtitle with the version list.
         _versions = @[];
+        self.appDescription = nil;
+        self.appSubtitle = nil;
         _resolution = LCUpdaterResolveAggregateTarget(
             @[], _installed.version, _installed.buildVersion);
     }
     [_expandedRows removeAllObjects];
-    [_translatedNotes removeAllObjects];
+    [self clearTranslatedNotes];
     [_translationHidden removeAllObjects];
     [_translatingRows removeAllObjects];
     [_autoTranslateAttempted removeAllObjects];
     [_autoTranslateRetryAfter removeAllObjects];
+    _autoRetryWakeupToken++;
+    _autoRetryWakeupDate = nil;
     _translationGeneration++;
+    // Expanded/translated row state resets with the swapped
+    // list; the show-all expansion does too, or a source-gone
+    // (or shrunken) list stays fully expanded against rows
+    // the user never asked to expand.
+    _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
     _archivedIPAsCache = nil;
     _archivedIPAsLoaded = NO;
@@ -902,11 +1027,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     self.appDescription = app.appDescription;
     self.appSubtitle = app.subtitle;
     [_expandedRows removeAllObjects];
-    [_translatedNotes removeAllObjects];
+    [self clearTranslatedNotes];
     [_translationHidden removeAllObjects];
     [_translatingRows removeAllObjects];
     [_autoTranslateAttempted removeAllObjects];
     [_autoTranslateRetryAfter removeAllObjects];
+    _autoRetryWakeupToken++;
+    _autoRetryWakeupDate = nil;
     _translationGeneration++;
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
@@ -1433,7 +1560,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     cell.metaLabel.text = [meta componentsJoinedByString:@" · "];
     cell.metaLabel.hidden = meta.count == 0;
-    NSString *translatedNotes = _translatedNotes[@(versionIndex)];
+    NSString *translatedNotes =
+        [self translatedNotesForKey:@(versionIndex)];
     BOOL showingTranslation = LCUpdaterTranslationEnabled() &&
         translatedNotes.length &&
         ![_translationHidden containsObject:@(versionIndex)];
@@ -1496,7 +1624,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         }
         if (needsTranslation && !showingTranslation &&
             autoRetryReady &&
-            !_translatedNotes[@(versionIndex)].length &&
+            !translatedNotes.length &&
             ![_translatingRows containsObject:@(versionIndex)] &&
             ![_autoTranslateAttempted containsObject:@(versionIndex)] &&
             LCUpdaterTranslationAPIKeyRead()) {
@@ -1687,12 +1815,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if ([_translatingRows containsObject:key]) {
         return;
     }
-    if (!manual && _translatedNotes[key].length) {
+    if (!manual && [self translatedNotesForKey:key].length) {
         // Auto entry never toggles a translation the user
         // already has (or hid) back off/on.
         return;
     }
-    if (_translatedNotes[key].length) {
+    if ([self translatedNotesForKey:key].length) {
         if ([_translationHidden containsObject:key]) {
             [_translationHidden removeObject:key];
             // Manual toggle only (auto entry returned above):
@@ -1749,10 +1877,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             controller->_autoTranslateRetryAfter[key] =
                 [NSDate dateWithTimeIntervalSinceNow:
                     LCUpdaterTranslationAutoRetryDelay(error)];
+            if (!manual) {
+                [controller scheduleAutoTranslateRetryWakeup];
+            }
         }
         NSDate *alertToken = nil;
         if (result.length) {
-            controller->_translatedNotes[key] = result;
+            [controller storeTranslatedNotes:result forKey:key];
             [controller->_translationHidden removeObject:key];
             // Auto-translate success does NOT auto-expand
             // (#38): every visible row growing to full notes

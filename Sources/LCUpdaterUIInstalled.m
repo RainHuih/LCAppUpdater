@@ -1810,6 +1810,37 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // Drop retained translation/archive caches; the coalesced
+    // reload republishes originals. No auto re-translate is
+    // armed by the clear (manual toggle still works).
+    [_descriptionTranslator clearCachedTranslation];
+    _archivedIPAsCache = nil;
+    _archivedIPAsLoaded = NO;
+    [self scheduleCoalescedReloadData:YES header:YES];
+}
+
+/// Stage a snapshot for the coalesced flush (atomic model +
+/// reload, gated on appeared/no-transition/no-modal), or
+/// apply immediately before first paint. Every post-paint
+/// arrival routes here — notification and the
+/// refreshAfterSourceChange completion alike — so no path
+/// swaps the model synchronously under a transition, modal,
+/// or scroll (#38).
+- (void)stageSnapshotForCoalescedApply:
+        (LCUpdaterSnapshot *)snapshot {
+    if (!snapshot) {
+        return;
+    }
+    if (!_hasPainted) {
+        [self applySnapshot:snapshot];
+        return;
+    }
+    _pendingSnapshot = snapshot;
+    [self scheduleCoalescedReloadData:YES header:YES];
+}
+
 - (void)snapshotArrived:(NSNotification *)note {
     if (![note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
         return;
@@ -1820,13 +1851,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         [LCUpdaterService sharedService].latestSnapshot) {
         return;
     }
-    if (!_hasPainted) {
-        [self applySnapshot:note.object];
-        return;
-    }
-    // Stage until the coalesced flush (atomic with reload).
-    _pendingSnapshot = note.object;
-    [self scheduleCoalescedReloadData:YES header:YES];
+    [self stageSnapshotForCoalescedApply:note.object];
 }
 
 - (void)downloadsChanged:(__unused NSNotification *)note {
@@ -2446,8 +2471,15 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             if (notes.length) {
                 cell.textLabel.attributedText = notes;
             } else {
-                cell.textLabel.text = [displayDescription stringByTrimmingCharactersInSet:
-                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                // Bounded like the Versions page: the plain
+                // fallback must not hand UIKit an unbounded
+                // source-metadata string to lay out (#38).
+                NSString *bounded = LCUpdaterBoundedTextPrefix(
+                    displayDescription, 30000, 20000, @"…", NULL);
+                cell.textLabel.text = [bounded
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet
+                            whitespaceAndNewlineCharacterSet]];
             }
             cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
@@ -2630,7 +2662,16 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         LCUpdaterInstalledManageViewController *controller = weakSelf;
         if (controller) {
-            [controller applySnapshot:snapshot];
+            // Coalesced staging like every other snapshot
+            // arrival: applying synchronously here swapped
+            // sections/header/reloadData under whatever
+            // transition/modal/scroll was running when the
+            // refresh landed (#38). Stage the published
+            // snapshot, never a superseded completion value.
+            LCUpdaterSnapshot *published =
+                [LCUpdaterService sharedService].latestSnapshot;
+            [controller stageSnapshotForCoalescedApply:
+                published ?: snapshot];
         }
     }];
 }

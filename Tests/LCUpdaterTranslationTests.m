@@ -208,6 +208,32 @@ int main(void) {
         CHECK([deepseekBody[@"temperature"] isEqual:@0] &&
               deepseekBody[@"max_tokens"] != nil,
               "deepseek body unchanged");
+        // Gemini thinking counts against max_tokens: low
+        // reasoning effort + doubled budget, any provider.
+        NSDictionary *geminiBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @"gemini-2.5-flash", @"English",
+                @"notes");
+        CHECK([geminiBody[@"temperature"] isEqual:@0] &&
+              [geminiBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [geminiBody[@"max_tokens"] isEqual:@8192] &&
+              geminiBody[@"max_completion_tokens"] == nil,
+              "gemini body: reasoning_effort low, "
+              "max_tokens 8192");
+        NSDictionary *geminiCaseBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @" Gemini-2.5-Pro ", @"English",
+                @"notes");
+        CHECK([geminiCaseBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [geminiCaseBody[@"max_tokens"] isEqual:@8192],
+              "gemini prefix match trims and lowercases");
+        CHECK(LCUpdaterTranslationRequestBody(
+                  @"custom", @"google/gemini-2.5-flash",
+                  @"English", @"notes")[@"reasoning_effort"] ==
+                  nil,
+              "non-prefix gemini name unchanged up front");
 
         // --- Bounded unsupported-parameter downgrade ---
         NSDictionary *downgradedTemp =
@@ -249,6 +275,16 @@ int main(void) {
               "no downgrade when body lacks the parameter");
         CHECK(LCUpdaterTranslationDowngradedBody(nil, customBody) == nil,
               "nil error does not downgrade");
+        NSDictionary *downgradedEffort =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unknown parameter: 'reasoning_effort'.",
+                geminiBody);
+        CHECK(downgradedEffort &&
+              downgradedEffort[@"reasoning_effort"] == nil &&
+              [downgradedEffort[@"max_tokens"] isEqual:@8192] &&
+              downgradedEffort[@"temperature"] != nil,
+              "downgrade strips unsupported reasoning_effort "
+              "only");
 
         // --- Parse: happy paths ---
         NSString *error = nil;
@@ -272,6 +308,86 @@ int main(void) {
         NSData *apiErrorString = LCJSON(@"{\"error\":\"bad key\"}");
         CHECK(LCUpdaterTranslationParseResponse(apiErrorString, &error) == nil &&
               [error isEqualToString:@"bad key"], "parse api error string");
+        // Provider code/status/type ride along in the detail:
+        // a generic message with a machine-readable code must
+        // still classify for the breaker.
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"error\":{\"message\":\"request failed\","
+                  @"\"code\":\"insufficient_quota\","
+                  @"\"type\":\"insufficient_quota\"}}"),
+                  &error) == nil &&
+              [error containsString:@"code: insufficient_quota"] &&
+              LCUpdaterTranslationFailureClassify(error) ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "provider code in detail classifies account");
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"error\":{\"code\":400,"
+                  @"\"message\":\"bad request\","
+                  @"\"status\":\"API_KEY_INVALID\"}}"),
+                  &error) == nil &&
+              [error containsString:@"code: 400"] &&
+              [error containsString:@"status: API_KEY_INVALID"] &&
+              LCUpdaterTranslationFailureClassify(error) ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "gemini numeric code + status in detail");
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"error\":{\"message\":\"slow down\","
+                  @"\"code\":\"rate_limit_exceeded\"}}"),
+                  &error) == nil &&
+              LCUpdaterTranslationFailureClassify(error) ==
+                  LCUpdaterTranslationFailureClassRateLimit,
+              "provider rate code in detail classifies "
+              "rate-limit");
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"error\":{\"message\":\"quota gone\","
+                  @"\"status\":\"RESOURCE_EXHAUSTED\"}}"),
+                  &error) == nil &&
+              LCUpdaterTranslationFailureClassify(error) ==
+                  LCUpdaterTranslationFailureClassRateLimit,
+              "resource_exhausted status classifies "
+              "rate-limit");
+        // No message: the metadata alone is the detail, not a
+        // generic API error.
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"error\":{\"code\":\"invalid_api_key\"}}"),
+                  &error) == nil &&
+              [error containsString:@"code: invalid_api_key"] &&
+              LCUpdaterTranslationFailureClassify(error) ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "code-only error detail classifies account");
+        // Long message: detail stays within 512 and the code
+        // survives truncation.
+        NSString *longMessage = [@"" stringByPaddingToLength:2000
+            withString:@"x" startingAtIndex:0];
+        NSData *longError = [NSJSONSerialization
+            dataWithJSONObject:@{@"error": @{
+                @"message": longMessage,
+                @"code": @"insufficient_quota"}}
+                       options:0 error:nil];
+        CHECK(LCUpdaterTranslationParseResponse(longError,
+                  &error) == nil &&
+              error.length <= 512 &&
+              [error containsString:@"code: insufficient_quota"],
+              "long provider detail bounded, code preserved");
+        // Breaker success-clear gate: a chunk that started
+        // before the trip must not clear the newer verdict.
+        NSDate *trip = [NSDate dateWithTimeIntervalSince1970:1000];
+        CHECK(LCUpdaterTranslationBreakerSuccessClears(nil, trip),
+              "breaker clear: no trip clears");
+        CHECK(LCUpdaterTranslationBreakerSuccessClears(
+                  trip,
+                  [NSDate dateWithTimeIntervalSince1970:1000]),
+              "breaker clear: trip at chunk start clears");
+        CHECK(LCUpdaterTranslationBreakerSuccessClears(
+                  trip,
+                  [NSDate dateWithTimeIntervalSince1970:1001]),
+              "breaker clear: trip before chunk start clears");
+        CHECK(!LCUpdaterTranslationBreakerSuccessClears(
+                  trip,
+                  [NSDate dateWithTimeIntervalSince1970:999]),
+              "breaker clear: trip after chunk start kept");
+        CHECK(!LCUpdaterTranslationBreakerSuccessClears(trip, nil),
+              "breaker clear: unknown chunk start kept");
         CHECK(LCUpdaterTranslationParseResponse(LCJSON(@"<html>"), &error) == nil,
               "parse garbage");
 
