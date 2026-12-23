@@ -1835,14 +1835,20 @@ int main(void) {
                   "no facts means nil refreshedAt");
             CHECK(LCUpdaterRefreshedAtFromFetchFacts(nil) == nil,
                   "nil facts means nil refreshedAt");
-            CHECK([LCUpdaterRefreshedAtFromFetchFacts(@[
-                      @{@"fetched": @YES},
-                      @{@"fetched": @"yes",
-                        @"lastSuccessAt": t3},
-                      @"junk",
-                      @{@"fetched": @YES,
-                        @"lastSuccessAt": t1},
-                  ]) isEqualToDate:t1],
+            // Untyped collection: the junk entry is an
+            // intentional malformed fixture, and a typed
+            // array literal would not compile under
+            // -Werror literal conversion.
+            NSMutableArray *malformedFacts =
+                [NSMutableArray array];
+            [malformedFacts addObject:@{@"fetched": @YES}];
+            [malformedFacts addObject:@{@"fetched": @"yes",
+                                        @"lastSuccessAt": t3}];
+            [malformedFacts addObject:@"junk"];
+            [malformedFacts addObject:@{@"fetched": @YES,
+                                        @"lastSuccessAt": t1}];
+            CHECK([LCUpdaterRefreshedAtFromFetchFacts(
+                       malformedFacts) isEqualToDate:t1],
                   "malformed facts ignored");
         }
 
