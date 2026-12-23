@@ -85,9 +85,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
 - (BOOL)jsonSourceFetchIsUnlocked:(NSURL *)url;
 - (NSURL *)cacheFileURLForGitHubRepo:(LCGitHubRepo *)repo;
 - (NSString *)healthKeyForJSONURL:(NSURL *)url;
+- (NSString *)healthKeyForStatus:(LCSourceStatus *)status;
 - (void)migrateJSONSourceArtifactsFromURL:(NSURL *)droppedURL
                                     toURL:(NSURL *)survivorURL;
 - (void)removeHealthEntryForKey:(NSString *)key;
+/// Still-configured / deletion-tombstone gates for fetch
+/// side effects (cache write, health, tweak marker): see
+/// the definitions near unlockAuthorizationStillConfigured.
+- (BOOL)jsonSourceStillConfigured:(NSURL *)url;
+- (BOOL)gitHubRepoStillConfigured:(NSString *)fullName;
+- (BOOL)sourceStillConfiguredForStatus:(LCSourceStatus *)status;
+- (BOOL)deletionTombstoneBlocksStatus:(LCSourceStatus *)status
+                           fetchStart:(NSDate * _Nullable)fetchStart;
+- (void)noteSourceDeletionTombstoneForKey:(NSString * _Nullable)key;
+- (NSDate * _Nullable)honestRefreshedAtForStatuses:
+    (NSArray<LCSourceStatus *> *)statuses;
+- (void)runSingleSourceRefreshWithStatus:(LCSourceStatus *)status
+                             completions:(NSArray *)completions
+                           coalescingKey:(NSString * _Nullable)key;
 @end
 
 static NSString * const kUserAgent = @"LCAppUpdater/1.0 (LiveContainer; iOS)";
@@ -294,6 +309,24 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     // cancelled waiting card cannot leave work running that a
     // second redeem races (consuming a second code).
     NSMutableSet<NSString *> *_unlockInFlightKeys;
+    // Source identity key (health key) -> deletion time.
+    // A fetch that started before its source was deleted
+    // must not resurrect the source's cache/health/marker
+    // when it lands, even inside its deadline and even if
+    // the source was re-added meanwhile (the still-
+    // configured check alone passes again after a re-add).
+    // In-memory only: a fetch cannot outlive the process.
+    // Guarded by _persistLock; pruned on insert.
+    NSMutableDictionary<NSString *, NSDate *>
+        *_sourceDeletionTombstones;
+    // Single-source refresh coalescing: source identity
+    // key -> completion blocks waiting on the one load
+    // already in flight for that source. Concurrent
+    // callers join instead of each spending a fetch slot
+    // (and racing the same cache/health writes).
+    // Guarded by _persistLock.
+    NSMutableDictionary<NSString *, NSMutableArray *>
+        *_singleSourceRefreshWaiters;
 }
 
 + (instancetype)sharedService {
@@ -332,6 +365,9 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
         _fetchSlots = dispatch_semaphore_create(
             (long)kSourceFetchConcurrencyCap);
         _unlockInFlightKeys = [NSMutableSet set];
+        _sourceDeletionTombstones = [NSMutableDictionary dictionary];
+        _singleSourceRefreshWaiters =
+            [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -876,6 +912,18 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
     NSString *key = LCUpdaterGitHubSourceKey(fullName);
     if (!key.length) { return; }
     @synchronized (_persistLock) {
+        // A fetch that started before this repo was deleted
+        // (or whose repo is no longer configured) must not
+        // resurrect the marker removal cleared — checked
+        // here, under the lock, not by a racy pre-check at
+        // the callsite. Nil fetchStart is the unconditional
+        // writer (removal itself) and always passes.
+        if (fetchStart &&
+            (![self gitHubRepoStillConfigured:fullName] ||
+             LCUpdaterDeletionTombstoneBlocks(
+                 _sourceDeletionTombstones[key], fetchStart))) {
+            return;
+        }
         NSMutableDictionary *stamps = [LCSafeDictionary(
             [[self defaults]
                 dictionaryForKey:kTweakAssetRepoStampsKey])
@@ -1144,6 +1192,155 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
         [self releaseFetchSlot];
     }
     return apps;
+}
+
+/// Whether this exact JSON source spelling is still in
+/// the stored source list. Exact, not canonical: after a
+/// duplicate-merge migration the dropped spelling is no
+/// longer configured, and an in-flight fetch for it must
+/// not rewrite its (removed) cache file as an orphan a
+/// later re-add of that spelling would serve. Reads the
+/// stored list directly, never jsonSourceURLs (its merge
+/// writeback/migration must not run inside a fetch's
+/// persist gate). Caller holds _persistLock, making the
+/// check atomic against the removal persist (same lock):
+/// a fetch write either lands wholly before the removal
+/// (which then clears cache/health) or sees the source
+/// gone and stands down.
+- (BOOL)jsonSourceStillConfigured:(NSURL *)url {
+    if (!url.absoluteString.length) {
+        return NO;
+    }
+    NSArray *stored = LCSafeArray([[self defaults]
+        arrayForKey:LCUpdaterJSONSourceDefaultsKey]);
+    for (id item in stored ?: @[]) {
+        NSString *text = [LCSafeString(item)
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        // Compare parsed forms: a stored spelling written
+        // by LiveContainer may not be NSURL-normalized,
+        // while the fetch URL always is.
+        NSURL *storedURL = text.length
+            ? LCSafeURL(text, nil) : nil;
+        if ([storedURL.absoluteString
+                isEqualToString:url.absoluteString]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// GitHub counterpart: repo identity is the full name,
+/// case-insensitive everywhere. Stored entries read
+/// directly (no merge writeback inside a persist gate).
+/// Caller holds _persistLock (see above).
+- (BOOL)gitHubRepoStillConfigured:(NSString *)fullName {
+    if (!fullName.length) {
+        return NO;
+    }
+    NSArray *stored = LCSafeArray([[self defaults]
+        arrayForKey:LCUpdaterGitHubReposDefaultsKey]);
+    for (id item in stored ?: @[]) {
+        LCGitHubRepo *repo = [LCGitHubRepo fromDictionary:item];
+        if (repo &&
+            [repo.fullName caseInsensitiveCompare:fullName] ==
+                NSOrderedSame) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)sourceStillConfiguredForStatus:(LCSourceStatus *)status {
+    if (!status) {
+        return NO;
+    }
+    return status.isGitHub
+        ? [self gitHubRepoStillConfigured:status.gitHubFullName]
+        : [self jsonSourceStillConfigured:status.url];
+}
+
+/// Record a deletion tombstone (see the ivar). Called at
+/// the START of source removal, before the list persist
+/// and artifact clearing: a fetch write landing before
+/// the tombstone is cleared by the removal that follows;
+/// one landing after is blocked by the tombstone (its
+/// fetch started earlier) or by the still-configured
+/// check (it started after the persist). Pruned to the
+/// last hour / 1000 entries on insert — a fetch (75 s
+/// deadline, bounded request timeouts) cannot still be
+/// landing an hour later, and the re-added source's own
+/// fetches start after the tombstone either way.
+- (void)noteSourceDeletionTombstoneForKey:(NSString *)key {
+    if (!key.length) {
+        return;
+    }
+    @synchronized (_persistLock) {
+        NSDate *now = [NSDate date];
+        _sourceDeletionTombstones[key] = now;
+        NSDate *cutoff = [now dateByAddingTimeInterval:-3600];
+        for (NSString *stale in
+             [_sourceDeletionTombstones.allKeys copy]) {
+            if ([_sourceDeletionTombstones[stale]
+                    compare:cutoff] == NSOrderedAscending) {
+                [_sourceDeletionTombstones
+                    removeObjectForKey:stale];
+            }
+        }
+        while (_sourceDeletionTombstones.count > 1000) {
+            NSString *oldestKey = nil;
+            NSDate *oldest = nil;
+            for (NSString *candidate in
+                 _sourceDeletionTombstones) {
+                NSDate *date =
+                    _sourceDeletionTombstones[candidate];
+                if (!oldest ||
+                    [date compare:oldest] ==
+                        NSOrderedAscending) {
+                    oldest = date;
+                    oldestKey = candidate;
+                }
+            }
+            if (!oldestKey) {
+                break;
+            }
+            [_sourceDeletionTombstones
+                removeObjectForKey:oldestKey];
+        }
+    }
+}
+
+/// Caller holds _persistLock.
+- (BOOL)deletionTombstoneBlocksStatus:(LCSourceStatus *)status
+                           fetchStart:(NSDate *)fetchStart {
+    NSString *key = [self healthKeyForStatus:status];
+    if (!key.length) {
+        return NO;
+    }
+    return LCUpdaterDeletionTombstoneBlocks(
+        _sourceDeletionTombstones[key], fetchStart);
+}
+
+/// Snapshot refreshedAt, honestly: the newest
+/// lastSuccessAt among sources whose payload was
+/// successfully fetched, nil when none was. Assembly
+/// time / cache mtimes / failure times never pose as a
+/// refresh.
+- (NSDate *)honestRefreshedAtForStatuses:
+    (NSArray<LCSourceStatus *> *)statuses {
+    NSMutableArray<NSDictionary *> *facts =
+        [NSMutableArray arrayWithCapacity:statuses.count];
+    for (LCSourceStatus *status in statuses ?: @[]) {
+        NSMutableDictionary *fact = [NSMutableDictionary
+            dictionaryWithObject:
+                @(status.payloadSuccessfullyFetched)
+                          forKey:@"fetched"];
+        if (status.lastSuccessAt) {
+            fact[@"lastSuccessAt"] = status.lastSuccessAt;
+        }
+        [facts addObject:fact];
+    }
+    return LCUpdaterRefreshedAtFromFetchFacts(facts);
 }
 
 /// Whether a source this authorization would actually unlock
@@ -1988,6 +2185,16 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
             [next addObject:item];
         }
     }
+    // Tombstone before the persist/clearing below: an
+    // in-flight fetch for this source (any spelling)
+    // landing from here on is blocked from rewriting the
+    // cache/health this removal clears, even inside its
+    // deadline and even if the source is re-added before
+    // it lands.
+    for (NSURL *item in variants) {
+        [self noteSourceDeletionTombstoneForKey:
+            [self healthKeyForJSONURL:item]];
+    }
     [self persistJSONSourceURLs:next];
     [self clearDisabledKey:[self disabledKeyForJSONURL:url]];
     // Removal also revokes the unlock authorization for every
@@ -2134,6 +2341,13 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         } else {
             [next addObject:item];
         }
+    }
+    // Tombstone first, like JSON removal: an in-flight
+    // fetch landing from here on must not resurrect the
+    // cache/health/marker cleared below.
+    for (LCGitHubRepo *item in removed) {
+        [self noteSourceDeletionTombstoneForKey:
+            LCUpdaterGitHubSourceKey(item.fullName)];
     }
     [self persistGitHubRepos:next];
     [self clearDisabledKey:[self disabledKeyForGitHubFullName:repo.fullName]];
@@ -2802,6 +3016,20 @@ static NSString * const kSourceHealthDefaultsKey =
         return;
     }
     @synchronized (_persistLock) {
+        // Deleted-source resurrection guard, atomic with
+        // the write: a fetch that started before its
+        // source was deleted (tombstone) or whose source
+        // is no longer configured records no health, even
+        // inside its deadline — removal already cleared
+        // the entry, and re-adding the source must not
+        // inherit this fetch's outcome. (Every loader
+        // passes fetchStart; a nil-start record for a
+        // configured source with no tombstone still lands.)
+        if (![self sourceStillConfiguredForStatus:status] ||
+            [self deletionTombstoneBlocksStatus:status
+                                     fetchStart:fetchStart]) {
+            return;
+        }
         NSMutableDictionary *all = [LCSafeDictionary(
             [[self defaults] dictionaryForKey:kSourceHealthDefaultsKey])
             mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -3591,11 +3819,23 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                        toURL:(NSURL *)cacheURL
                     deadline:(NSDate * _Nullable)deadline
                   fetchStart:(NSDate * _Nullable)fetchStart
-                redirectBase:(NSURL * _Nullable)redirectBase {
+                redirectBase:(NSURL * _Nullable)redirectBase
+                   forStatus:(LCSourceStatus *)status {
     if (!data.length || !cacheURL) {
         return NO;
     }
     @synchronized (_persistLock) {
+        // Deleted-source resurrection guard, atomic with
+        // the write (see recordHealthForStatus:): the
+        // missing-file zombie rule below only covered
+        // post-deadline writes; an in-deadline fetch
+        // landing after deletion rewrote the cache (and
+        // its redirect sidecar) removal had just cleared.
+        if (![self sourceStillConfiguredForStatus:status] ||
+            [self deletionTombstoneBlocksStatus:status
+                                     fetchStart:fetchStart]) {
+            return NO;
+        }
         BOOL deadlinePassed = deadline &&
             deadline.timeIntervalSinceNow <= 0;
         NSDate *mtime =
@@ -4429,7 +4669,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
-                      redirectBase:baseURL];
+                      redirectBase:baseURL
+                         forStatus:status];
         NSError *timeoutError = [self errorWithCode:3
             messageKey:@"Source refresh timed out"
              arguments:nil];
@@ -4486,7 +4727,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
-                      redirectBase:baseURL];
+                      redirectBase:baseURL
+                         forStatus:status];
     }
     status.usedCache = fromCache;
     status.payloadSuccessfullyFetched = !fromCache;
@@ -4782,18 +5024,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // Post-deadline zombie: its marker must not
                 // overwrite a newer build's persisted marker.
                 status.hasTweakReleaseAssets = YES;
-                for (LCGitHubRepo *configured
-                         in [self gitHubRepos]) {
-                    if ([configured.fullName
-                            caseInsensitiveCompare:
-                                repo.fullName] ==
-                            NSOrderedSame) {
-                        [self storeHasTweakAssets:YES
-                            forGitHubFullName:repo.fullName
-                                   fetchStart:fetchStart];
-                        break;
-                    }
-                }
+                // Still-configured + tombstone gate lives
+                // inside the store, under _persistLock.
+                [self storeHasTweakAssets:YES
+                    forGitHubFullName:repo.fullName
+                           fetchStart:fetchStart];
             }
         }
         if (!fromCache || apps.count == 0) {
@@ -4842,7 +5077,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
-                      redirectBase:nil];
+                      redirectBase:nil
+                         forStatus:status];
         NSError *timeoutError = [self errorWithCode:3
             messageKey:@"Source refresh timed out"
              arguments:nil];
@@ -4893,7 +5129,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
-                      redirectBase:nil];
+                      redirectBase:nil
+                         forStatus:status];
     }
     status.usedCache = fromCache;
     status.payloadSuccessfullyFetched = !fromCache;
@@ -5027,19 +5264,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     status.hasTweakReleaseAssets =
         (LCUpdaterRepoAssetsInReleases(releases) &
          LCUpdaterRepoAssetTweak) != 0;
-    // A fetch that was in flight while the user removed this repo
-    // must not resurrect its marker (removal cleared it): persist
-    // only while the repo is still configured.
-    BOOL stillConfigured = NO;
-    for (LCGitHubRepo *configured in [self gitHubRepos]) {
-        if ([configured.fullName caseInsensitiveCompare:repo.fullName] ==
-                NSOrderedSame) {
-            stillConfigured = YES;
-            break;
-        }
-    }
-    if (stillConfigured &&
-        !(deadline && deadline.timeIntervalSinceNow <= 0)) {
+    // A fetch that was in flight while the user removed
+    // this repo must not resurrect its marker (removal
+    // cleared it): the store's still-configured +
+    // tombstone gate, under _persistLock, decides.
+    if (!(deadline && deadline.timeIntervalSinceNow <= 0)) {
         [self storeHasTweakAssets:status.hasTweakReleaseAssets
              forGitHubFullName:repo.fullName
                     fetchStart:fetchStart];
@@ -5465,35 +5694,66 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                       usableForJSONSource:url]) {
             status = nil;
         }
-        // A status built fresh from the disk cache is not
-        // shared with any published snapshot: reuse it
-        // as-is instead of shallow-copying every status
-        // on every cache-only rebuild. Only the previous-
-        // snapshot fallback below needs the copy, so the
-        // published snapshot never changes under the UI.
+        // Previous-status candidate, guarded like the full
+        // build: a status fetched under the old UDID (or
+        // before redeem, or after authorization removal)
+        // must never be resurrected as the current result
+        // just because the disk cache missed.
+        LCSourceStatus *prior =
+            previous[LCUpdaterCanonicalArchiveURLString(url)
+                         ?: @""];
+        if (prior && ![self cachedStatus:prior
+                    usableForJSONSource:url]) {
+            prior = nil;
+        }
+        // Prefer the previous status when it is newer than
+        // the disk cache (its lastRefresh vs the cache
+        // mtime): the disk read used to win unconditionally
+        // whenever a cache file existed, regressing a
+        // fresher in-memory success/failure to older disk
+        // data on every cache-only rebuild.
         BOOL statusIsFresh = status != nil;
+        if (prior &&
+            (!status ||
+             LCUpdaterCacheOnlyPrefersPrevious(
+                 prior.lastRefresh, status.lastRefresh))) {
+            status = prior;
+            statusIsFresh = NO;
+        }
         if (!status) {
-            // Previous-status fallback, guarded like the full
-            // build: a status fetched under the old UDID (or
-            // before redeem, or after authorization removal)
-            // must never be resurrected as the current result
-            // just because the disk cache missed.
-            LCSourceStatus *prior =
-                previous[LCUpdaterCanonicalArchiveURLString(url)
-                             ?: @""];
-            if (prior && [self cachedStatus:prior
-                        usableForJSONSource:url]) {
-                status = prior;
-            }
+            // Neither disk cache nor previous snapshot has
+            // this enabled source: list a placeholder
+            // instead of dropping it (a dropped source
+            // vanished from Sources/Browse counts and read
+            // as "not configured"). Stored health still
+            // shows; lastRefresh stays nil so the next
+            // content load retries instead of treating the
+            // placeholder as loaded.
+            status = [[LCSourceStatus alloc] init];
+            status.url = url;
+            status.name = url.host.length ? url.host
+                : LCLocalized(@"JSON Source");
+            status.isGitHub = NO;
+            status.apps = @[];
+            status.appCount = 0;
+            status.usedCache = NO;
+            status.payloadSuccessfullyFetched = NO;
+            [self applyStoredHealthToStatus:status];
+            statusIsFresh = YES;
         }
-        if (status) {
-            if (!statusIsFresh) {
-                status = [status shallowCopy];
-            }
-            status.enabled = YES;
-            [jsonStatuses addObject:status];
-            [library addObjectsFromArray:status.apps];
+        // A status built fresh from the disk cache (or the
+        // placeholder) is not shared with any published
+        // snapshot: reuse it as-is instead of shallow-
+        // copying every status on every cache-only
+        // rebuild. Only the previous-snapshot fallback
+        // needs the copy, so the published snapshot never
+        // changes under the UI.
+        if (!statusIsFresh) {
+            status = [status shallowCopy];
         }
+        status.enabled = YES;
+        [jsonStatuses addObject:status];
+        [library addObjectsFromArray:status.apps];
     }
     for (LCGitHubRepo *repo in [self gitHubRepos]) {
         if (![self isGitHubSourceEnabled:repo.fullName]) {
@@ -5501,18 +5761,37 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             continue;
         }
         LCSourceStatus *status = [self cachedStatusForGitHubRepo:repo installed:installed];
+        LCSourceStatus *prior =
+            previous[LCUpdaterGitHubSourceKey(repo.fullName) ?: @""];
+        // Newer previous status beats older disk cache,
+        // like the JSON path above.
         BOOL statusIsFresh = status != nil;
+        if (prior &&
+            (!status ||
+             LCUpdaterCacheOnlyPrefersPrevious(
+                 prior.lastRefresh, status.lastRefresh))) {
+            status = prior;
+            statusIsFresh = NO;
+        }
         if (!status) {
-            status = previous[LCUpdaterGitHubSourceKey(repo.fullName) ?: @""];
+            // Placeholder, like the JSON path: an enabled
+            // repo with no cache and no previous status is
+            // listed, not dropped.
+            status = [[LCSourceStatus alloc] init];
+            [self prepareStatus:status forGitHubRepo:repo];
+            status.apps = @[];
+            status.appCount = 0;
+            status.usedCache = NO;
+            status.payloadSuccessfullyFetched = NO;
+            [self applyStoredHealthToStatus:status];
+            statusIsFresh = YES;
         }
-        if (status) {
-            if (!statusIsFresh) {
-                status = [status shallowCopy];
-            }
-            status.enabled = YES;
-            [gitHubStatuses addObject:status];
-            [library addObjectsFromArray:status.apps];
+        if (!statusIsFresh) {
+            status = [status shallowCopy];
         }
+        status.enabled = YES;
+        [gitHubStatuses addObject:status];
+        [library addObjectsFromArray:status.apps];
     }
     [jsonStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
         return [a.name localizedStandardCompare:b.name];
@@ -5988,11 +6267,34 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // reusable for the fetch as it would run now.
                 cached = nil;
             }
+            if (cached &&
+                !LCUpdaterCachedStatusReusableForIfNeeded(
+                    cached.errorMessage.length > 0,
+                    cached.usedCache, cached.lastFailureAt,
+                    cached.lastSuccessAt)) {
+                // Error / cache-fallback / failure-newer-
+                // than-success: due a retry now. Reusing it
+                // (its failure-time lastRefresh is inside
+                // the TTL) defeated the stale retry until
+                // the TTL expired.
+                cached = nil;
+            }
             if (![self statusIsFresh:cached]) {
                 NSURL *cacheURL = [self cacheFileURLForJSONSource:url];
                 cached = [self cacheIsFresh:cacheURL] ? [self cachedStatusForJSONSource:url] : nil;
                 if (cached && ![self cachedStatus:cached
                               usableForJSONSource:url]) {
+                    cached = nil;
+                }
+                if (cached &&
+                    !LCUpdaterCachedStatusReusableForIfNeeded(
+                        cached.errorMessage.length > 0,
+                        cached.usedCache, cached.lastFailureAt,
+                        cached.lastSuccessAt)) {
+                    // Fresh cache file, but stored health
+                    // says the last attempt failed after the
+                    // cache was written: fetch (the loader
+                    // still falls back to this cache).
                     cached = nil;
                 }
             }
@@ -6039,9 +6341,24 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         if (!forced) {
             NSString *key = LCUpdaterGitHubSourceKey(repo.fullName) ?: @"";
             LCSourceStatus *cached = previous[key];
+            if (cached &&
+                !LCUpdaterCachedStatusReusableForIfNeeded(
+                    cached.errorMessage.length > 0,
+                    cached.usedCache, cached.lastFailureAt,
+                    cached.lastSuccessAt)) {
+                // Due a retry now, like the JSON path.
+                cached = nil;
+            }
             if (![self statusIsFresh:cached]) {
                 NSURL *cacheURL = [self cacheFileURLForGitHubRepo:repo];
                 cached = [self cacheIsFresh:cacheURL] ? [self cachedStatusForGitHubRepo:repo installed:installed] : nil;
+                if (cached &&
+                    !LCUpdaterCachedStatusReusableForIfNeeded(
+                        cached.errorMessage.length > 0,
+                        cached.usedCache, cached.lastFailureAt,
+                        cached.lastSuccessAt)) {
+                    cached = nil;
+                }
             }
             if (cached) {
                 @synchronized (lock) {
@@ -6298,25 +6615,19 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         return [a.name localizedStandardCompare:b.name];
     }];
 
-    // "Last refreshed" is the newest source actually fetched, not the time
-    // this snapshot was assembled: with the TTL most sources are reused.
-    NSDate *latest = nil;
-    for (LCSourceStatus *status in jsonStatuses) {
-        if (status.lastRefresh && (!latest || [status.lastRefresh compare:latest] == NSOrderedDescending)) {
-            latest = status.lastRefresh;
-        }
-    }
-    for (LCSourceStatus *status in gitHubStatuses) {
-        if (status.lastRefresh && (!latest || [status.lastRefresh compare:latest] == NSOrderedDescending)) {
-            latest = status.lastRefresh;
-        }
-    }
+    // "Last refreshed" is the newest lastSuccessAt among
+    // sources whose payload was successfully fetched —
+    // not assembly time, not a cache mtime, not a failure
+    // time, and nil (never a fabricated now) when no
+    // source in this snapshot was actually fetched.
     LCUpdaterSnapshot *snapshot = [[LCUpdaterSnapshot alloc] init];
     snapshot.installedApps = installed;
     snapshot.library = library;
     snapshot.jsonStatuses = jsonStatuses;
     snapshot.gitHubStatuses = gitHubStatuses;
-    snapshot.refreshedAt = latest ?: [NSDate date];
+    snapshot.refreshedAt = [self honestRefreshedAtForStatuses:
+        [jsonStatuses arrayByAddingObjectsFromArray:
+            gitHubStatuses]];
     snapshot.stateGeneration = generation;
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
     return snapshot;
@@ -6345,12 +6656,99 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         [self refreshAllWithCompletion:completion];
         return;
     }
+    // Coalesce per source: concurrent callers for the
+    // same source (Retry taps, detail + list, post-unlock
+    // + manual) share the one load already in flight
+    // instead of each spending a fetch slot and racing
+    // the same cache/health writes. Joiners' completions
+    // all fire with the shared result; the entry is
+    // drained by finish() before any completion runs, so
+    // a completion that re-requests the same source
+    // starts a fresh load instead of joining a dead one.
+    NSString *key = nil;
+    if (status.isGitHub) {
+        if (status.gitHubFullName.length) {
+            key = [@"github:" stringByAppendingString:
+                status.gitHubFullName.lowercaseString];
+        }
+    } else {
+        NSString *identity =
+            LCUpdaterCanonicalJSONSourceKey(
+                status.url.absoluteString) ?:
+            status.url.absoluteString;
+        if (identity.length) {
+            key = [@"json:" stringByAppendingString:identity];
+        }
+    }
+    NSMutableArray *waiters = nil;
+    if (key) {
+        @synchronized (_persistLock) {
+            waiters = _singleSourceRefreshWaiters[key];
+            if (waiters) {
+                if (completion) {
+                    [waiters addObject:[completion copy]];
+                }
+                return;
+            }
+            waiters = [NSMutableArray array];
+            if (completion) {
+                [waiters addObject:[completion copy]];
+            }
+            _singleSourceRefreshWaiters[key] = waiters;
+        }
+    }
+    [self runSingleSourceRefreshWithStatus:status
+                               completions:waiters ?:
+            (completion ? @[[completion copy]] : @[])
+                             coalescingKey:key];
+}
+
+- (void)runSingleSourceRefreshWithStatus:(LCSourceStatus *)status
+                             completions:(NSArray *)completions
+                           coalescingKey:(NSString *)key {
+    __block BOOL finished = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        // Drain the coalescing entry and fan the result
+        // out to every joined caller, exactly once.
+        // Runs on the main queue on both paths (publish
+        // below, refreshAll completion), like the single
+        // completion it replaces.
+        void (^finish)(LCUpdaterSnapshot *) =
+            ^(LCUpdaterSnapshot *snapshot) {
+            NSArray *waiters = nil;
+            @synchronized (self->_persistLock) {
+                if (finished) {
+                    return;
+                }
+                finished = YES;
+                if (key) {
+                    waiters = [self->_singleSourceRefreshWaiters[key]
+                        copy];
+                    [self->_singleSourceRefreshWaiters
+                        removeObjectForKey:key];
+                }
+            }
+            for (void (^block)(LCUpdaterSnapshot *) in
+                 waiters ?: completions) {
+                block(snapshot);
+            }
+        };
+        // Full-refresh fallback: the coalescing entry
+        // stays registered until the full refresh lands,
+        // so callers arriving meanwhile join and share
+        // its (forced, includes this source) result
+        // instead of starting a competing single load.
+        void (^fallbackToFullRefresh)(void) = ^{
+            [self refreshAllWithCompletion:
+                ^(LCUpdaterSnapshot *snapshot) {
+                    finish(snapshot);
+                }];
+        };
         LCUpdaterSnapshot *base = self.latestSnapshot;
         NSUInteger generationAtCapture = [self stateGeneration];
         if (!base) {
             // Nothing to merge into yet: a full refresh is the honest fallback.
-            [self refreshAllWithCompletion:completion];
+            fallbackToFullRefresh();
             return;
         }
         // The merge below is only valid while `base` is still
@@ -6374,7 +6772,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 generationAtCapture, [self stateGeneration]);
         };
         if (!mergeCanPublish()) {
-            [self refreshAllWithCompletion:completion];
+            fallbackToFullRefresh();
             return;
         }
         NSArray<LCInstalledApp *> *installed = base.installedApps.count ? base.installedApps : [self scanInstalledApps];
@@ -6412,14 +6810,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             for (LCGitHubRepo *item in [self gitHubRepos]) {
                 if ([item.fullName caseInsensitiveCompare:status.gitHubFullName ?: @""] == NSOrderedSame) { repo = item; break; }
             }
-            if (!repo) { [self refreshAllWithCompletion:completion]; return; }
+            if (!repo) { fallbackToFullRefresh(); return; }
             slotAcquired =
                 [self acquireFetchSlotUntilDeadline:fetchDeadline];
             if (!slotAcquired) {
                 // Queued behind zombies past the deadline:
                 // a full refresh (bounded dispatcher) is the
                 // honest fallback, never a late zombie load.
-                [self refreshAllWithCompletion:completion];
+                fallbackToFullRefresh();
                 return;
             }
             apps = [self loadGitHubRepo:repo installed:installed
@@ -6430,7 +6828,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             slotAcquired =
                 [self acquireFetchSlotUntilDeadline:fetchDeadline];
             if (!slotAcquired) {
-                [self refreshAllWithCompletion:completion];
+                fallbackToFullRefresh();
                 return;
             }
             apps = [self loadJSONSource:status.url status:fresh
@@ -6438,7 +6836,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                                deadline:fetchDeadline
                              fetchStart:fetchStart];
         } else {
-            [self refreshAllWithCompletion:completion];
+            fallbackToFullRefresh();
             return;
         }
         if (slotAcquired) {
@@ -6450,11 +6848,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             // UDID/authorization changed while loading: the
             // fresh status is the old UDID's payload and must
             // not merge into the published snapshot.
-            [self refreshAllWithCompletion:completion];
+            fallbackToFullRefresh();
             return;
         }
         if (!mergeCanPublish()) {
-            [self refreshAllWithCompletion:completion];
+            fallbackToFullRefresh();
             return;
         }
         // Merge the freshly loaded status into a copy of the latest snapshot.
@@ -6469,7 +6867,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 if ([self status:github[i] matchesStatus:status]) { github[i] = fresh; replaced = YES; break; }
             }
         }
-        if (!replaced) { [self refreshAllWithCompletion:completion]; return; }
+        if (!replaced) { fallbackToFullRefresh(); return; }
         // The loops below mutate enabled/error on every status;
         // copy them first so the published base snapshot never
         // changes under the UI (fresh is already ours).
@@ -6516,9 +6914,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         snapshot.library = library;
         snapshot.jsonStatuses = json;
         snapshot.gitHubStatuses = github;
-        // refreshedAt = when this single source was reloaded; the other
-        // statuses keep their own lastRefresh, shown per source.
-        snapshot.refreshedAt = [NSDate date];
+        // Same honesty rule as a full build: newest
+        // lastSuccessAt among payloadSuccessfullyFetched
+        // statuses (this reload, or an earlier fetch the
+        // base still carries), nil when none — a failed
+        // reload must not stamp the snapshot refreshed now.
+        snapshot.refreshedAt =
+            [self honestRefreshedAtForStatuses:
+                [json arrayByAddingObjectsFromArray:github]];
         // A merge into the base snapshot is only as fresh as
         // the base for every other source: keep its stamp so
         // a pre-restore base cannot pose as post-restore.
@@ -6557,7 +6960,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // not seed from it, and do not deliver it —
                 // the completion gets the full refresh's
                 // current-state snapshot instead.
-                [self refreshAllWithCompletion:completion];
+                fallbackToFullRefresh();
                 return;
             }
             // Same publication seeding as a full refresh: the
@@ -6565,9 +6968,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             // pending baselines from the fetched payload even
             // though it never evaluates.
             LCUpdaterSeedPendingFollowBaselinesFromSnapshot(snapshot);
-            if (completion) {
-                completion(snapshot);
-            }
+            finish(snapshot);
         });
     });
 }

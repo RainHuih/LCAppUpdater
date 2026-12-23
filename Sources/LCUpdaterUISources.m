@@ -71,6 +71,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *_displayMap;
     UIRefreshControl *_refresh;
     NSString *_lastDisplaySignature; // C08
+    // Manual-refresh spinner ownership, mirroring Browse.
+    BOOL _manualRefreshInFlight;
+    NSUInteger _manualRefreshGeneration;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -167,12 +170,82 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     _displayMap = LCUpdaterSourceDisplayMap(_snapshot);
     [self.tableView reloadData];
 }
+/// Spinner ownership, mirroring Browse: only the manual
+/// refresh that started it (its completion or watchdog)
+/// may end it; an intermediate snapshot landing
+/// mid-refresh must not stop it early.
+- (void)endRefreshingUnlessManualRefreshInFlight {
+    if (_manualRefreshInFlight) { return; }
+    [_refresh endRefreshing];
+}
+
+/// Watchdog mirroring Browse: re-arm while the service
+/// reports a refresh in flight, capped at 240 s, one
+/// 2 s grace recheck on a quiet service.
+- (void)armManualRefreshWatchdogGeneration:(NSUInteger)generation
+                                 startedAt:(NSDate *)startedAt
+                                     delay:(NSTimeInterval)delay
+                           graceRechecked:(BOOL)graceRechecked {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterSourcesViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_manualRefreshGeneration != generation ||
+            !controller->_manualRefreshInFlight) { return; }
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (elapsed < 240 &&
+            [LCUpdaterService sharedService].refreshInFlight) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(30.0, 240 - elapsed)
+                                           graceRechecked:NO];
+            return;
+        }
+        if (elapsed < 240 && !graceRechecked) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(2.0, 240 - elapsed)
+                                           graceRechecked:YES];
+            return;
+        }
+        controller->_manualRefreshInFlight = NO;
+        [controller->_refresh endRefreshing];
+        [controller.tableView reloadData];
+    });
+}
+
+- (NSUInteger)beginManualRefreshOwnership {
+    _manualRefreshInFlight = YES;
+    NSUInteger generation = ++_manualRefreshGeneration;
+    [self armManualRefreshWatchdogGeneration:generation
+                                   startedAt:[NSDate date]
+                                       delay:90
+                             graceRechecked:NO];
+    return generation;
+}
+
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    // Only the published snapshot may be shown, mirroring
+    // Browse: substitute the published one for an
+    // unpublished/superseded completion; with nothing
+    // published yet, keep the current page.
+    LCUpdaterSnapshot *latest =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+        if (!latest) {
+            [self endRefreshingUnlessManualRefreshInFlight];
+            [self.tableView reloadData];
+            return;
+        }
+        snapshot = latest;
+    }
     // C08: badge-poll ticks with no display change skip the
     // reload entirely (Browse/Installed already dedupe this way);
     // same source rows in same order reload visible rows only.
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
-    [_refresh endRefreshing];
+    [self endRefreshingUnlessManualRefreshInFlight];
     if (_snapshot && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
         return;
@@ -208,11 +281,15 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
 }
 - (void)manualRefresh {
     [_refresh beginRefreshing];
+    NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterSourcesViewController *controller = weakSelf;
         if (!controller) {
             return;
+        }
+        if (controller->_manualRefreshGeneration == generation) {
+            controller->_manualRefreshInFlight = NO;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
@@ -547,6 +624,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     NSArray<LCSourceApp *> *_displayedApps;
     NSUInteger _searchGeneration;
     NSString *_lastDisplaySignature; // C08
+    // Manual-refresh / retry spinner ownership, mirroring
+    // Browse.
+    BOOL _manualRefreshInFlight;
+    NSUInteger _manualRefreshGeneration;
 }
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo *)repo {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -639,9 +720,76 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         ? [statusKey isEqualToString:ownKey]
         : [status.url.absoluteString isEqualToString:_status.url.absoluteString];
 }
-- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
-    NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
+/// Spinner ownership, mirroring Browse (see the list
+/// page): only the owning manual refresh / retry (its
+/// completion or watchdog) may end the spinner.
+- (void)endRefreshingUnlessManualRefreshInFlight {
+    if (_manualRefreshInFlight) { return; }
     [_refresh endRefreshing];
+}
+
+- (void)armManualRefreshWatchdogGeneration:(NSUInteger)generation
+                                 startedAt:(NSDate *)startedAt
+                                     delay:(NSTimeInterval)delay
+                           graceRechecked:(BOOL)graceRechecked {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterSourceDetailViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_manualRefreshGeneration != generation ||
+            !controller->_manualRefreshInFlight) { return; }
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (elapsed < 240 &&
+            [LCUpdaterService sharedService].refreshInFlight) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(30.0, 240 - elapsed)
+                                           graceRechecked:NO];
+            return;
+        }
+        if (elapsed < 240 && !graceRechecked) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(2.0, 240 - elapsed)
+                                           graceRechecked:YES];
+            return;
+        }
+        controller->_manualRefreshInFlight = NO;
+        [controller->_refresh endRefreshing];
+        [controller.tableView reloadData];
+    });
+}
+
+- (NSUInteger)beginManualRefreshOwnership {
+    _manualRefreshInFlight = YES;
+    NSUInteger generation = ++_manualRefreshGeneration;
+    [self armManualRefreshWatchdogGeneration:generation
+                                   startedAt:[NSDate date]
+                                       delay:90
+                             graceRechecked:NO];
+    return generation;
+}
+
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    // Published-only, mirroring Browse: substitute the
+    // published snapshot; with nothing published, keep
+    // the current page (apps rebuilt from the status
+    // already held, so first paint still renders).
+    LCUpdaterSnapshot *latest =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+        if (!latest) {
+            [self endRefreshingUnlessManualRefreshInFlight];
+            [self rebuildDisplayedApps];
+            [self.tableView reloadData];
+            return;
+        }
+        snapshot = latest;
+    }
+    NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
+    [self endRefreshingUnlessManualRefreshInFlight];
     if (_snapshot && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
         return; // C08: no display change
@@ -813,11 +961,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
 }
 - (void)manualRefresh {
     [_refresh beginRefreshing];
+    NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterSourceDetailViewController *controller = weakSelf;
         if (!controller) {
             return;
+        }
+        if (controller->_manualRefreshGeneration == generation) {
+            controller->_manualRefreshInFlight = NO;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
@@ -827,11 +979,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
 // instead of re-fetching every source (the old behaviour of this page).
 - (void)retrySingleSource {
     [_refresh beginRefreshing];
+    NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshSingleSourceWithStatus:_status completion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterSourceDetailViewController *controller = weakSelf;
         if (!controller) {
             return;
+        }
+        if (controller->_manualRefreshGeneration == generation) {
+            controller->_manualRefreshInFlight = NO;
         }
         LCUpdaterNotifyHaptic(YES);
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];

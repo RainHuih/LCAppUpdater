@@ -279,6 +279,52 @@ BOOL LCUpdaterStampWriteAllowed(
     NSTimeInterval storedStamp,
     NSDate * _Nullable fetchStart);
 
+/// Whether a source deletion tombstone blocks a fetch's
+/// cache/health/marker write: a fetch that started before
+/// the deletion must not resurrect the deleted source's
+/// artifacts, even if the source was re-added meanwhile
+/// (the re-added source's own fetches start after the
+/// tombstone and pass). No tombstone never blocks. A nil
+/// fetchStart cannot prove it started after the deletion,
+/// so an existing tombstone blocks it.
+BOOL LCUpdaterDeletionTombstoneBlocks(
+    NSDate * _Nullable tombstone,
+    NSDate * _Nullable fetchStart);
+
+/// Whether a cached/previous status may stand in for a
+/// fetch in an IfNeeded build: only a clean success. An
+/// error, a cache-fallback status (usedCache), or a last
+/// failure newer than the last success means the source
+/// is due a retry now — reusing it for the rest of the
+/// TTL defeated the stale-retry path (the failure's own
+/// lastRefresh kept it "fresh").
+BOOL LCUpdaterCachedStatusReusableForIfNeeded(
+    BOOL hasError,
+    BOOL usedCache,
+    NSDate * _Nullable lastFailureAt,
+    NSDate * _Nullable lastSuccessAt);
+
+/// Whether a cache-only build prefers the previous
+/// snapshot's status over the disk-cache status: the
+/// previous status wins when its lastRefresh is newer
+/// than the cache file's mtime (the disk status's
+/// lastRefresh), so a fresher in-memory result (success
+/// or failure) is never regressed to older disk data.
+/// A previous status with no lastRefresh never wins; a
+/// dated previous status wins over an undated cache.
+BOOL LCUpdaterCacheOnlyPrefersPrevious(
+    NSDate * _Nullable previousLastRefresh,
+    NSDate * _Nullable cacheLastRefresh);
+
+/// Honest snapshot refreshedAt from per-source fetch
+/// facts ({@"fetched": NSNumber BOOL,
+/// @"lastSuccessAt": NSDate, both optional}): the newest
+/// lastSuccessAt among sources whose payload was
+/// successfully fetched, nil when none was — never a
+/// fabricated assembly time. Malformed facts are ignored.
+NSDate * _Nullable LCUpdaterRefreshedAtFromFetchFacts(
+    NSArray<NSDictionary *> * _Nullable facts);
+
 /// How many queued fetch jobs a bounded dispatcher may start
 /// now: refill up to the in-flight cap, never past it, and
 /// queued jobs stay off any thread until dispatched.

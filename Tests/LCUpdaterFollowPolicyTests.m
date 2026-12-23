@@ -1709,6 +1709,143 @@ int main(void) {
                   "unconditional writer always stamps");
         }
 
+        // Deletion tombstone: a fetch started before the
+        // deletion is blocked (even after a re-add); one
+        // started at/after it passes; no tombstone never
+        // blocks; a nil start cannot prove it postdates
+        // the deletion.
+        {
+            NSDate *deleted =
+                [NSDate dateWithTimeIntervalSince1970:2000];
+            NSDate *before =
+                [NSDate dateWithTimeIntervalSince1970:1999];
+            NSDate *at =
+                [NSDate dateWithTimeIntervalSince1970:2000];
+            NSDate *after =
+                [NSDate dateWithTimeIntervalSince1970:2001];
+            CHECK(LCUpdaterDeletionTombstoneBlocks(
+                      deleted, before),
+                  "pre-deletion fetch blocked by tombstone");
+            CHECK(!LCUpdaterDeletionTombstoneBlocks(
+                      deleted, at),
+                  "fetch starting at deletion passes");
+            CHECK(!LCUpdaterDeletionTombstoneBlocks(
+                      deleted, after),
+                  "post-deletion (re-added) fetch passes");
+            CHECK(!LCUpdaterDeletionTombstoneBlocks(
+                      nil, before),
+                  "no tombstone never blocks");
+            CHECK(LCUpdaterDeletionTombstoneBlocks(
+                      deleted, nil),
+                  "nil fetch start blocked by tombstone");
+            CHECK(!LCUpdaterDeletionTombstoneBlocks(
+                      nil, nil),
+                  "no tombstone, nil start passes");
+        }
+
+        // IfNeeded reuse: only a clean success stands in
+        // for a fetch; error, cache fallback, or a failure
+        // newer than the last success forces a retry.
+        {
+            NSDate *success =
+                [NSDate dateWithTimeIntervalSince1970:1000];
+            NSDate *failureBefore =
+                [NSDate dateWithTimeIntervalSince1970:999];
+            NSDate *failureAfter =
+                [NSDate dateWithTimeIntervalSince1970:1001];
+            CHECK(LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, NO, nil, success),
+                  "clean cached success reusable");
+            CHECK(LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, NO, failureBefore, success),
+                  "older failure does not block reuse");
+            CHECK(LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, NO, success, success),
+                  "failure at last success reusable");
+            CHECK(!LCUpdaterCachedStatusReusableForIfNeeded(
+                      YES, NO, nil, success),
+                  "error status not reusable");
+            CHECK(!LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, YES, nil, success),
+                  "cache-fallback status not reusable");
+            CHECK(!LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, NO, failureAfter, success),
+                  "failure newer than success not reusable");
+            CHECK(!LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, NO, failureAfter, nil),
+                  "failure with no success not reusable");
+            CHECK(LCUpdaterCachedStatusReusableForIfNeeded(
+                      NO, NO, nil, nil),
+                  "no error/failure facts reusable");
+        }
+
+        // Cache-only preference: newer previous status
+        // beats older disk cache; undated previous never
+        // wins; dated previous beats undated cache.
+        {
+            NSDate *older =
+                [NSDate dateWithTimeIntervalSince1970:1000];
+            NSDate *newer =
+                [NSDate dateWithTimeIntervalSince1970:2000];
+            CHECK(LCUpdaterCacheOnlyPrefersPrevious(
+                      newer, older),
+                  "newer previous beats older cache");
+            CHECK(!LCUpdaterCacheOnlyPrefersPrevious(
+                      older, newer),
+                  "older previous loses to newer cache");
+            CHECK(!LCUpdaterCacheOnlyPrefersPrevious(
+                      older, older),
+                  "equal times keep disk cache");
+            CHECK(!LCUpdaterCacheOnlyPrefersPrevious(
+                      nil, older),
+                  "undated previous never wins");
+            CHECK(LCUpdaterCacheOnlyPrefersPrevious(
+                      older, nil),
+                  "dated previous beats undated cache");
+            CHECK(!LCUpdaterCacheOnlyPrefersPrevious(
+                      nil, nil),
+                  "both undated keep disk cache");
+        }
+
+        // Honest refreshedAt: newest lastSuccessAt among
+        // successfully fetched sources only; nil when
+        // none fetched; malformed facts ignored.
+        {
+            NSDate *t1 =
+                [NSDate dateWithTimeIntervalSince1970:1000];
+            NSDate *t2 =
+                [NSDate dateWithTimeIntervalSince1970:2000];
+            NSDate *t3 =
+                [NSDate dateWithTimeIntervalSince1970:3000];
+            CHECK([LCUpdaterRefreshedAtFromFetchFacts(@[
+                      @{@"fetched": @YES,
+                        @"lastSuccessAt": t1},
+                      @{@"fetched": @YES,
+                        @"lastSuccessAt": t2},
+                      @{@"fetched": @NO,
+                        @"lastSuccessAt": t3},
+                  ]) isEqualToDate:t2],
+                  "newest fetched success wins");
+            CHECK(LCUpdaterRefreshedAtFromFetchFacts(@[
+                      @{@"fetched": @NO,
+                        @"lastSuccessAt": t3},
+                  ]) == nil,
+                  "none fetched means nil refreshedAt");
+            CHECK(LCUpdaterRefreshedAtFromFetchFacts(@[]) == nil,
+                  "no facts means nil refreshedAt");
+            CHECK(LCUpdaterRefreshedAtFromFetchFacts(nil) == nil,
+                  "nil facts means nil refreshedAt");
+            CHECK([LCUpdaterRefreshedAtFromFetchFacts(@[
+                      @{@"fetched": @YES},
+                      @{@"fetched": @"yes",
+                        @"lastSuccessAt": t3},
+                      @"junk",
+                      @{@"fetched": @YES,
+                        @"lastSuccessAt": t1},
+                  ]) isEqualToDate:t1],
+                  "malformed facts ignored");
+        }
+
         // Bounded dispatcher refill: never past the cap.
         CHECK(LCUpdaterFetchDispatchCount(10, 0, 6) == 6,
               "dispatcher fills to cap");

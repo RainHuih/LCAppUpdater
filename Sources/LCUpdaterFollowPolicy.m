@@ -576,6 +576,70 @@ BOOL LCUpdaterStampWriteAllowed(
         storedStamp <= fetchStart.timeIntervalSince1970;
 }
 
+BOOL LCUpdaterDeletionTombstoneBlocks(
+    NSDate *tombstone,
+    NSDate *fetchStart) {
+    if (!tombstone) {
+        return NO;
+    }
+    return !fetchStart ||
+        [fetchStart compare:tombstone] ==
+            NSOrderedAscending;
+}
+
+BOOL LCUpdaterCachedStatusReusableForIfNeeded(
+    BOOL hasError,
+    BOOL usedCache,
+    NSDate *lastFailureAt,
+    NSDate *lastSuccessAt) {
+    if (hasError || usedCache) {
+        return NO;
+    }
+    if (lastFailureAt &&
+        (!lastSuccessAt ||
+         [lastFailureAt compare:lastSuccessAt] ==
+             NSOrderedDescending)) {
+        return NO;
+    }
+    return YES;
+}
+
+BOOL LCUpdaterCacheOnlyPrefersPrevious(
+    NSDate *previousLastRefresh,
+    NSDate *cacheLastRefresh) {
+    if (!previousLastRefresh) {
+        return NO;
+    }
+    return !cacheLastRefresh ||
+        [previousLastRefresh compare:cacheLastRefresh] ==
+            NSOrderedDescending;
+}
+
+NSDate *LCUpdaterRefreshedAtFromFetchFacts(
+    NSArray<NSDictionary *> *facts) {
+    NSDate *latest = nil;
+    for (id item in facts ?: @[]) {
+        NSDictionary *fact =
+            [item isKindOfClass:[NSDictionary class]]
+                ? item : nil;
+        id fetched = fact[@"fetched"];
+        if (![fetched isKindOfClass:[NSNumber class]] ||
+            ![(NSNumber *)fetched boolValue]) {
+            continue;
+        }
+        id success = fact[@"lastSuccessAt"];
+        if (![success isKindOfClass:[NSDate class]]) {
+            continue;
+        }
+        if (!latest ||
+            [(NSDate *)success compare:latest] ==
+                NSOrderedDescending) {
+            latest = success;
+        }
+    }
+    return latest;
+}
+
 NSUInteger LCUpdaterFetchDispatchCount(
     NSUInteger queuedCount,
     NSUInteger inFlightCount,

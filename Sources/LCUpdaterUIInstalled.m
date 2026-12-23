@@ -130,6 +130,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     LCUpdaterTopBarCollapser *_topCollapser;
     BOOL _autoLinkInFlight;
     NSArray<NSString *> *_lastReloadedItemKeys; // C08
+    // Manual-refresh spinner ownership, mirroring Browse:
+    // only the owning refresh's completion (or watchdog)
+    // may end the spinner.
+    BOOL _manualRefreshInFlight;
+    NSUInteger _manualRefreshGeneration;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -336,10 +341,41 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     }
 }
 
-- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
-    NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
+/// The pull-to-refresh spinner is owned by the manual
+/// refresh (or auto-link refresh) that started it: only
+/// its completion (or watchdog) may end it. An
+/// intermediate snapshot landing mid-refresh must not
+/// stop the spinner while the forced build still runs.
+- (void)endRefreshingUnlessManualRefreshInFlight {
+    if (_manualRefreshInFlight) { return; }
     [_tableRefresh endRefreshing];
     [_collectionRefresh endRefreshing];
+}
+
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    // Only the published snapshot may be shown, mirroring
+    // Browse: a completion can hold an unpublished
+    // disk-cache paint or a snapshot a newer publish
+    // already superseded. Substitute the published one;
+    // with nothing published yet, keep the current page
+    // (rebuilt from the snapshot already held, so first
+    // paint still shows its empty state) and let the
+    // publish broadcast paint when it lands.
+    LCUpdaterSnapshot *latest =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+        if (!latest) {
+            [self endRefreshingUnlessManualRefreshInFlight];
+            [_topCollapser refreshMetrics];
+            [self rebuildItems];
+            [self refreshWarningHeader];
+            [self reloadContent];
+            return;
+        }
+        snapshot = latest;
+    }
+    NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
+    [self endRefreshingUnlessManualRefreshInFlight];
     [_topCollapser refreshMetrics];
     if (signature.length && [signature isEqualToString:_lastDisplaySignature]) {
         // Badge-poll tick with no display change. Keep the old
@@ -621,6 +657,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     } else if (!_collectionView.hidden) {
         [_collectionRefresh beginRefreshing];
     }
+    // Own the spinner like a manual refresh: an
+    // intermediate snapshot must not end it, and this
+    // completion must not end a newer manual refresh's.
+    NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService]
         refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
@@ -629,8 +669,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
             return;
         }
         controller->_autoLinkInFlight = NO;
-        [controller->_tableRefresh endRefreshing];
-        [controller->_collectionRefresh endRefreshing];
+        if (controller->_manualRefreshGeneration == generation) {
+            controller->_manualRefreshInFlight = NO;
+            [controller->_tableRefresh endRefreshing];
+            [controller->_collectionRefresh endRefreshing];
+        }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
         [controller presentAutoLinkPlanForUnmatched:originalUnmatched
@@ -908,6 +951,61 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     [self rebuildItems];
     [self reloadContent];
 }
+/// Watchdog mirroring Browse: never strand the refresh
+/// control spinning, but never kill it mid-refresh
+/// either. Re-arm while the service reports a refresh in
+/// flight, capped at 240 s total, with one 2 s grace
+/// recheck on a quiet service (chained builds flip
+/// refreshInFlight NO then YES between them).
+- (void)armManualRefreshWatchdogGeneration:(NSUInteger)generation
+                                 startedAt:(NSDate *)startedAt
+                                     delay:(NSTimeInterval)delay
+                           graceRechecked:(BOOL)graceRechecked {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_manualRefreshGeneration != generation ||
+            !controller->_manualRefreshInFlight) { return; }
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (elapsed < 240 &&
+            [LCUpdaterService sharedService].refreshInFlight) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(30.0, 240 - elapsed)
+                                           graceRechecked:NO];
+            return;
+        }
+        if (elapsed < 240 && !graceRechecked) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(2.0, 240 - elapsed)
+                                           graceRechecked:YES];
+            return;
+        }
+        controller->_manualRefreshInFlight = NO;
+        [controller->_tableRefresh endRefreshing];
+        [controller->_collectionRefresh endRefreshing];
+        [controller reloadContent];
+    });
+}
+
+/// Take spinner ownership for a refresh this page starts;
+/// returns its generation. The completion clears the
+/// flag only if it still owns the spinner (a newer
+/// manual refresh supersedes an older completion).
+- (NSUInteger)beginManualRefreshOwnership {
+    _manualRefreshInFlight = YES;
+    NSUInteger generation = ++_manualRefreshGeneration;
+    [self armManualRefreshWatchdogGeneration:generation
+                                   startedAt:[NSDate date]
+                                       delay:90
+                             graceRechecked:NO];
+    return generation;
+}
+
 - (void)manualRefresh {
     // Nav-bar refresh feedback: spin the visible list's refresh control.
     if (!_tableView.hidden) {
@@ -915,11 +1013,15 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     } else if (!_collectionView.hidden) {
         [_collectionRefresh beginRefreshing];
     }
+    NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterInstalledViewController *controller = weakSelf;
         if (!controller) {
             return;
+        }
+        if (controller->_manualRefreshGeneration == generation) {
+            controller->_manualRefreshInFlight = NO;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
@@ -1571,6 +1673,15 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    // Published-only, like the tab pages: substitute the
+    // published snapshot for an unpublished/superseded
+    // one; with nothing published, keep the page as held
+    // (the rebuild below still runs for first paint).
+    LCUpdaterSnapshot *latest =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+        snapshot = latest;
+    }
     if (snapshot) {
         _snapshot = snapshot;
         _displayMap = LCUpdaterSourceDisplayMap(snapshot);
