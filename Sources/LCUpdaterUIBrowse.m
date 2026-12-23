@@ -789,18 +789,20 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
               _snapshot.gitHubStatuses.count
         : 0;
     if (_snapshot && snapshotStatusCount >= savedCount) {
-        // Complete is not the same as usable: a snapshot
-        // where every enabled source errored (offline cold
-        // open, all timeouts) or one older than the source
-        // cache TTL used to satisfy this check forever, so
-        // Browse never retried until a manual pull. Fall
-        // through to the throttled load below in those
-        // cases. All-disabled (no enabled statuses) stays
+        // Complete is not the same as usable: partial
+        // failure used to satisfy this check forever —
+        // one enabled source erroring (or never refreshed,
+        // or past the cache TTL) while the rest succeeded
+        // read as loaded, so Browse never auto-retried it
+        // until a manual pull. Any enabled source in error
+        // or stale falls through to the throttled load
+        // below. All-disabled (no enabled statuses) stays
         // loaded: there is nothing to fetch. TTL 0 means
         // always refresh, so any age counts as stale; the
         // 60 s throttle below still bounds the retry rate.
-        NSUInteger enabledCount = 0;
-        BOOL allEnabledFailed = YES;
+        NSTimeInterval ttl = LCUpdaterSourceCacheTTL();
+        NSDate *now = [NSDate date];
+        BOOL needsRetry = NO;
         for (LCSourceStatus *status in
              [(_snapshot.jsonStatuses ?: @[])
                  arrayByAddingObjectsFromArray:
@@ -808,17 +810,15 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
             if (!status.enabled) {
                 continue;
             }
-            enabledCount++;
-            if (!status.errorMessage.length) {
-                allEnabledFailed = NO;
+            if (status.errorMessage.length ||
+                !status.lastRefresh || ttl <= 0 ||
+                [now timeIntervalSinceDate:status.lastRefresh] >=
+                    ttl) {
+                needsRetry = YES;
+                break;
             }
         }
-        BOOL snapshotStale = _snapshot.refreshedAt &&
-            [[NSDate date] timeIntervalSinceDate:
-                _snapshot.refreshedAt] >=
-                LCUpdaterSourceCacheTTL();
-        if (enabledCount == 0 ||
-            (!allEnabledFailed && !snapshotStale)) {
+        if (!needsRetry) {
             return;
         }
     }

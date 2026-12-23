@@ -480,12 +480,33 @@ static void *LCUpdaterPluginTabsKVOContext =
                                                  selector:@selector(installedReleaseAliasDidChange)
                                                      name:LCUpdaterInstalledReleaseAliasDidChangeNotification
                                                    object:nil];
+        // Every published snapshot broadcasts (Service layer);
+        // the badge follows the broadcast so publish paths
+        // with no UI completion (config restore, stale
+        // rebuild, single-source merge) cannot leave it on
+        // the pre-publish count.
+        [[NSNotificationCenter defaultCenter] addObserver:instance
+                                                 selector:@selector(snapshotDidRefresh:)
+                                                     name:LCUpdaterSnapshotDidRefreshNotification
+                                                   object:nil];
     });
     return instance;
 }
 
 - (void)selfUpdateDidChange {
     [self updateBadgeLabel];
+}
+
+- (void)snapshotDidRefresh:(NSNotification *)note {
+    // Only the currently published snapshot drives the
+    // badge: cache-first paint and early-released discarded
+    // builds also post, and their callers already badged
+    // them; a stale completion posting after a newer
+    // publish must not regress the count.
+    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]] &&
+        note.object == [LCUpdaterService sharedService].latestSnapshot) {
+        [self updateBadgeWithSnapshot:note.object];
+    }
 }
 
 /// Alias recorded/cleared on the download-manager queue:

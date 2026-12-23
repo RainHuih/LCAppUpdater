@@ -2172,7 +2172,6 @@ const CGFloat kCellPaddingY = 12.0;
 const CGFloat kAppCellPaddingY = 10.0;
 const CGFloat kIconTextGap = 12.0;
 const CGFloat kTextButtonGap = 10.0;
-NSString * const LCUpdaterSnapshotDidRefreshNotification = @"LCUpdaterSnapshotDidRefresh";
 NSString * const LCUpdaterSourcesDidChangeNotification = @"LCUpdaterSourcesDidChange";
 
 // Tweaks tab view controllers (defined below the tab-wiring function;

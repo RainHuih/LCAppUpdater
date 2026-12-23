@@ -507,7 +507,6 @@ extern NSString * const LCUpdaterSourcesDidChangeNotification;
 
 extern NSString * const kLCUpdaterSourceDetailSortKey;
 
-extern NSString * const LCUpdaterSnapshotDidRefreshNotification;
 
 void LCUpdaterOpenSourceManagement(id<LCUpdaterPageContainer> _Nullable tabs);
 void LCUpdaterOpenSourceDetail(id<LCUpdaterPageContainer> _Nullable tabs, LCSourceStatus * _Nullable status);

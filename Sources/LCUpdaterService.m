@@ -20,6 +20,9 @@
 #import "LCUpdaterUnlockPolicy.h"
 #import <UIKit/UIKit.h>
 
+NSString * const LCUpdaterSnapshotDidRefreshNotification =
+    @"LCUpdaterSnapshotDidRefresh";
+
 /// Refresh strength, weakest first: a stronger request arriving while a
 /// weaker build runs schedules one more build at the stronger mode.
 typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
@@ -747,11 +750,30 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
 /// can tell that a newer snapshot landed while it ran.
 /// Callers that must check-then-assign hold _persistLock
 /// across both (@synchronized recurses).
+/// Publication also broadcasts (main queue): several
+/// publish paths have no UI completion to post from — a
+/// config restore's refresh, a stale rebuild's result, a
+/// single-source merge — and without this the Sources
+/// spinner spun forever and Browse/badge stayed on the
+/// pre-publish snapshot. Callers that also post from their
+/// completion just duplicate the apply, which every page
+/// dedupes by display signature. A publish superseded
+/// before its broadcast runs is skipped: the newer
+/// publish queued its own broadcast, and applying the
+/// stale one after it would regress every page.
 - (void)publishSnapshot:(LCUpdaterSnapshot *)snapshot {
     @synchronized (_persistLock) {
         self.latestSnapshot = snapshot;
         _publishSequence++;
     }
+    if (!snapshot) { return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.latestSnapshot != snapshot) { return; }
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:
+                LCUpdaterSnapshotDidRefreshNotification
+                          object:snapshot];
+    });
 }
 - (NSUInteger)stateGeneration {
     @synchronized (_persistLock) {
@@ -2009,9 +2031,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         }
         [cleared addObject:fullName];
         NSURL *cache = [self cacheFileURLForGitHubRepo:item];
-        if (cache) {
-            [[NSFileManager defaultManager] removeItemAtURL:cache error:nil];
-        }
+        [self removeCacheAndRedirectBaseAtURL:cache];
         [self removeHealthEntryForKey:
             LCUpdaterGitHubSourceKey(item.fullName)];
     }
@@ -3251,12 +3271,19 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     if (!cacheURL) {
         return;
     }
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm removeItemAtURL:cacheURL error:nil];
-    NSURL *sidecar =
-        [self redirectBaseSidecarURLForCacheURL:cacheURL];
-    if (sidecar) {
-        [fm removeItemAtURL:sidecar error:nil];
+    // Under _persistLock, serialized against the zombie
+    // cache write's check-and-write: a fetch finishing
+    // after its deadline either writes before the delete
+    // (and is deleted) or sees the missing file and
+    // stands down — never resurrects a deleted cache.
+    @synchronized (_persistLock) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm removeItemAtURL:cacheURL error:nil];
+        NSURL *sidecar =
+            [self redirectBaseSidecarURLForCacheURL:cacheURL];
+        if (sidecar) {
+            [fm removeItemAtURL:sidecar error:nil];
+        }
     }
 }
 
@@ -3396,11 +3423,16 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 /// the same sources start last every build, finish late,
 /// and their success was dropped, so the next build
 /// repeated the cycle with an ever-older cache) — but
-/// only when the cache on disk predates this build's
-/// start, so it can never overwrite a newer build's
-/// fresher cache. Check and write hold _persistLock
-/// together, and every loader cache write goes through
-/// here, so a zombie racing a newer build's write either
+/// only when a cache file still exists on disk and
+/// predates this build's start, so it can never overwrite
+/// a newer build's fresher cache — and a missing file
+/// (source removed / cache cleared while the fetch ran)
+/// is never resurrected by the zombie. Check and write
+/// hold _persistLock, as does cache deletion
+/// (removeCacheAndRedirectBaseAtURL:), so delete-vs-zombie
+/// is serialized either way. Every loader cache write
+/// goes through here, so a zombie racing a newer build's
+/// write either
 /// sees its mtime and stands down or writes first and is
 /// overwritten by it. Health/marker side effects stay
 /// deadline-gated elsewhere: the cache mtime alone
@@ -3418,7 +3450,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             NSDate *mtime =
                 [self modificationDateOfFileAtURL:cacheURL];
             NSDate *floor = buildStart ?: deadline;
-            if (mtime &&
+            if (!mtime ||
                 [mtime compare:floor] != NSOrderedAscending) {
                 return NO;
             }
@@ -3492,7 +3524,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     snapshot.library = library;
     snapshot.jsonStatuses = jsonStatuses;
     snapshot.gitHubStatuses = gitHubStatuses;
-    snapshot.refreshedAt = latest ?: [NSDate date];
+    // Cache mtimes only: no cache time known means nil
+    // ("not refreshed yet"), never a fabricated now that
+    // would read as fresh for a whole TTL.
+    snapshot.refreshedAt = latest;
     snapshot.stateGeneration = generation;
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
     return snapshot;
@@ -5143,22 +5178,26 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 self->_staleRebuilds = 0;
                 if (!canPublish && published == snapshot) {
                     // Cap hit with the discarded build as
-                    // fallback: publish it when nothing newer
-                    // has landed since the check above, so
+                    // fallback: publish it only when the
+                    // published snapshot is still the base
+                    // this build started from, so
                     // latestSnapshot matches what waiters
                     // receive (and is non-nil after a cold
                     // start). Its generation stamp still
                     // predates the state change, so guarded
                     // merges keep rejecting it as a base. If
-                    // a newer snapshot did land meanwhile,
-                    // hand that out instead. No baseline
+                    // anything else published over the base
+                    // meanwhile — a single-source merge, a
+                    // restore's refresh, even one stamped
+                    // with an older generation — that
+                    // snapshot wins and is handed out
+                    // instead: overwriting it with this
+                    // discarded build would resurrect
+                    // pre-merge source data. No baseline
                     // seeding: classification may predate
                     // the toggle/ignore that discarded it.
                     @synchronized (self->_persistLock) {
-                        if (self.latestSnapshot == baseSnapshot ||
-                            !self.latestSnapshot ||
-                            self.latestSnapshot.stateGeneration <
-                                generation) {
+                        if (self.latestSnapshot == baseSnapshot) {
                             [self publishSnapshot:snapshot];
                         } else {
                             published = self.latestSnapshot;
@@ -5320,9 +5359,24 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     snapshot.library = library;
     snapshot.jsonStatuses = jsonStatuses;
     snapshot.gitHubStatuses = gitHubStatuses;
-    // Source data did not refresh; keep the previous refresh time so
-    // "last refreshed" does not claim a fetch that never happened.
-    snapshot.refreshedAt = self.latestSnapshot.refreshedAt ?: [NSDate date];
+    // Source data did not refresh: refreshedAt is the
+    // newest cache time behind this snapshot (status
+    // lastRefresh is the cache mtime for disk reads, the
+    // fetch time for a previous-status fallback), never
+    // now — a fabricated now read as fresh for a whole
+    // TTL and hid partial failures from Browse's retry.
+    // No dated status means nil, not a claimed refresh.
+    NSDate *latestCache = nil;
+    for (LCSourceStatus *status in
+         [jsonStatuses arrayByAddingObjectsFromArray:gitHubStatuses]) {
+        if (status.enabled && status.lastRefresh &&
+            (!latestCache ||
+             [status.lastRefresh compare:latestCache] ==
+                 NSOrderedDescending)) {
+            latestCache = status.lastRefresh;
+        }
+    }
+    snapshot.refreshedAt = latestCache;
     snapshot.stateGeneration = generation;
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
     return snapshot;
@@ -5735,6 +5789,20 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     NSDate *buildStart = [NSDate date];
     NSDate *fetchDeadline =
         [buildStart dateByAddingTimeInterval:75];
+    // Fetch jobs are collected, not enqueued in configured
+    // order: with a 6-slot cap and a 75 s deadline, tail
+    // sources started last every build, timed out queued,
+    // and repeated the cycle forever (GitHub sources, all
+    // enqueued after every JSON source, starved first).
+    // Jobs enqueue oldest-lastRefresh first within each
+    // kind — a source that timed out keeps its old
+    // lastRefresh, so it goes first next build — and the
+    // two kinds interleave, so neither kind monopolizes
+    // the early slots.
+    NSMutableArray<NSDictionary *> *jsonJobs =
+        [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *gitHubJobs =
+        [NSMutableArray array];
 
     for (NSURL *url in jsonURLs) {
         if (![self isJSONSourceEnabled:url]) {
@@ -5771,7 +5839,13 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 continue;
             }
         }
-        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *jsonJobDate =
+            previous[LCUpdaterCanonicalArchiveURLString(url) ?: @""]
+                .lastRefresh ?:
+            [self modificationDateOfFileAtURL:
+                [self cacheFileURLForJSONSource:url]] ?:
+            [NSDate distantPast];
+        void (^jsonJob)(void) = ^{
             // Timed wait, not FOREVER: a queued fetch whose
             // build deadline passes while it waits must leave
             // the wait queue (and free its thread) instead of
@@ -5796,7 +5870,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 [jsonStatuses addObject:status];
                 [library addObjectsFromArray:apps];
             }
-        });
+        };
+        [jsonJobs addObject:@{
+            @"date": jsonJobDate, @"block": jsonJob,
+        }];
     }
     for (LCGitHubRepo *repo in repos) {
         if (![self isGitHubSourceEnabled:repo.fullName]) {
@@ -5818,7 +5895,13 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 continue;
             }
         }
-        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *gitHubJobDate =
+            previous[LCUpdaterGitHubSourceKey(repo.fullName) ?: @""]
+                .lastRefresh ?:
+            [self modificationDateOfFileAtURL:
+                [self cacheFileURLForGitHubRepo:repo]] ?:
+            [NSDate distantPast];
+        void (^gitHubJob)(void) = ^{
             // Timed slot wait, same zombie-queue reasoning as
             // the JSON fetch above.
             NSTimeInterval slotWait = fetchDeadline.timeIntervalSinceNow;
@@ -5846,7 +5929,31 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 [gitHubStatuses addObject:status];
                 [library addObjectsFromArray:apps];
             }
-        });
+        };
+        [gitHubJobs addObject:@{
+            @"date": gitHubJobDate, @"block": gitHubJob,
+        }];
+    }
+    NSComparator oldestFirst =
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"date"] compare:b[@"date"]];
+        };
+    [jsonJobs sortUsingComparator:oldestFirst];
+    [gitHubJobs sortUsingComparator:oldestFirst];
+    for (NSUInteger i = 0;
+         i < MAX(jsonJobs.count, gitHubJobs.count); i++) {
+        if (i < jsonJobs.count) {
+            void (^job)(void) = jsonJobs[i][@"block"];
+            dispatch_group_async(group,
+                dispatch_get_global_queue(
+                    QOS_CLASS_USER_INITIATED, 0), job);
+        }
+        if (i < gitHubJobs.count) {
+            void (^job)(void) = gitHubJobs[i][@"block"];
+            dispatch_group_async(group,
+                dispatch_get_global_queue(
+                    QOS_CLASS_USER_INITIATED, 0), job);
+        }
     }
     // Bounded wait: 75 s covers two request-timeout waves at
     // the 6-fetch cap; 180 s read as a stuck spinner. Missing

@@ -15,6 +15,13 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSourceRefreshIntervalDefaultsKey;
 /// Effective cache TTL in seconds. A missing or out-of-range stored value
 /// means the 15-minute default.
 NSTimeInterval LCUpdaterSourceCacheTTL(void);
+/// Posted on the main queue whenever a snapshot is published
+/// (object = the snapshot), whoever triggered the refresh:
+/// config restore, a stale-rebuild result and single-source
+/// merges publish without a UI completion to broadcast from,
+/// and pages/badge must not sit on the pre-publish snapshot
+/// (or a refresh spinner) until some unrelated refresh.
+FOUNDATION_EXPORT NSString * const LCUpdaterSnapshotDidRefreshNotification;
 
 /// B09 thread contract: synchronous accessors/mutators are safe
 /// from any queue (persisted state is lock-guarded; snapshot
