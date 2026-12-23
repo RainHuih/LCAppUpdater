@@ -119,6 +119,92 @@ Chinese, kept in the language they were originally written in.
   重试；加载以未变化的快照完成时空状态不再卡在 Loading；仅缓存
   快照报告最新缓存时间，不再伪造当前时间。
 
+- EN: Overview translation crash (#38) round 5: translation-
+  driven reloads on the version-history page are coalesced
+  (dirty flag, one reloadData per runloop) and deferred
+  until the page has appeared and the push transition has
+  finished; a row reload whose live data-source counts no
+  longer match the table's cached counts merges into that
+  full reload instead of issuing reloadRows against stale
+  counts, and layout passes only mark the header dirty
+  instead of assigning tableHeaderView/contentOffset
+  mid-layout. Auto-translate success no longer auto-expands
+  every row (manual Translate/Expand still expands). The
+  Gemini custom-endpoint auth wording ("API key not valid"
+  / API_KEY_INVALID, HTTP 400) now trips the account
+  breaker instead of retrying a dead key per row. No new
+  translation or model-list request starts while a config
+  batch (settings/cloud-sync apply) is in progress; starts
+  defer to the batch end and re-validate. Lone surrogates
+  in release notes are sanitized before chunking, the cache
+  key hashes UTF-16LE code units (distinct texts no longer
+  collide; existing entries miss once), and a request body
+  that fails to serialize fails invalid instead of sending
+  an empty POST. The API-key Keychain read is memoized per
+  config epoch/identity, so cell configuration no longer
+  hits the Keychain per row. Request completion is atomic
+  exactly-once under concurrent finish/cancel.
+- 概览翻译崩溃（#38）第五轮：版本历史页的翻译驱动重载改为合并
+  （脏标记、每 runloop 最多一次 reloadData）并延迟到页面已出现、
+  push 转场结束后执行；行重载时若数据源实时计数与表格缓存计数
+  不一致，合并进全量重载，不再对过期计数发 reloadRows；布局
+  过程只标记表头脏，不再在布局中赋值 tableHeaderView /
+  contentOffset。自动翻译成功不再自动展开每一行（手动
+  Translate / Expand 仍展开）。Gemini 自定义接口的鉴权措辞
+  （"API key not valid" / API_KEY_INVALID，HTTP 400）现在会
+  触发账号熔断，不再逐行重试失效 Key。配置批次（设置 / 云同步
+  应用）进行中不再启动新的翻译或模型列表请求，启动延迟到批次
+  结束并重新校验。更新日志中的孤立代理字符在分段前净化，缓存键
+  改为哈希 UTF-16LE 码元（不同文本不再碰撞；已有缓存条目失效
+  一次），请求体序列化失败时直接报无效、不再发送空 POST。API
+  Key 的 Keychain 读取按配置 epoch / 身份记忆化，cell 配置不再
+  逐行访问 Keychain。请求完成回调在并发 finish / cancel 下
+  原子地只执行一次。
+
+- EN: Source-refresh correctness, round 5: deleting a source
+  now tombstones it, so a fetch that started before the
+  deletion — even one landing inside its deadline, or after
+  the source was re-added — can no longer rewrite the cleared
+  cache, health, or tweak marker; cache/health/marker writes
+  re-check still-configured under the persist lock. Installed,
+  Sources, and Source detail mirror Browse: the pull-to-refresh
+  spinner is owned by the manual refresh that started it
+  (generation + watchdog), and only the published snapshot is
+  applied. An IfNeeded refresh no longer reuses an error /
+  cache-fallback / failed-after-success status for the rest of
+  the TTL — it retries. Cache-only snapshots list every enabled
+  source (placeholder when neither cache nor previous snapshot
+  has it) and prefer a newer previous status over older disk
+  cache. Concurrent single-source refreshes for the same source
+  coalesce into one load with all completions sharing the
+  result. Snapshot "last refreshed" is the newest successful
+  fetch time among actually-fetched sources, or not refreshed
+  yet — never the assembly time.
+- 源刷新正确性（第五轮）：删除源时写入墓碑，删除前启动的抓取——
+  即使在截止时间内完成、或源已被重新添加——也不再能回写已清除的
+  缓存、健康状态或 tweak 标记；缓存 / 健康 / 标记写入在持久化锁内
+  复查源是否仍在配置中。Installed、Sources 与源详情页与 Browse
+  一致：下拉刷新转圈由启动它的手动刷新独占（代次 + 看门狗），且只
+  应用已发布快照。IfNeeded 刷新不再在整个 TTL 内复用报错 / 用缓存
+  兜底 / 成功后又失败的状态，而是重新抓取。仅缓存快照列出每个启用
+  源（缓存与上一快照都没有时显示占位），且上一状态比磁盘缓存新时
+  优先用上一状态。同一源的并发单源刷新合并为一次抓取，所有完成
+  回调共享同一结果。快照「上次刷新」为实际抓取成功源的最新成功
+  时间，没有则显示尚未刷新，不再伪造组装时间。
+
+- EN: Cloud sync enable fixed: confirming the first-sync merge on a
+  joining device now actually stores the derived key, so sync keeps
+  working afterwards instead of failing until the password is
+  re-entered; re-entering the password on an already-enabled device
+  no longer crashes (a stray second key adoption with empty pending
+  state was removed, and key adoption now refuses missing/short key
+  material instead of overwriting the cached key).
+- 云同步启用修复：新设备确认首次同步合并后现在会真正保存派生密钥，
+  之后同步可直接工作，不再需要重新输入密码才能恢复；在已启用设备上
+  重新输入密码不再崩溃（移除了空 pending 状态下的多余第二次密钥
+  写入，密钥写入现在会拒绝缺失/过短的密钥材料，不再覆盖已缓存的
+  密钥）。
+
 ## v2.1-beta.1 – v2.1-beta.3 — Cloud Sync / 云同步 (published prereleases)
 
 - EN: Optional cross-device cloud sync (#35) via a private

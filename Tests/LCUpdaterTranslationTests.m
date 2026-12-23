@@ -104,6 +104,57 @@ int main(void) {
                     @"notes", @"a", @"o", @"b\nc", @"English")],
               "cache key fields cannot collide across boundaries");
 
+        // Lone surrogates: no UTF-8 encoding exists, so the
+        // cache key hashes UTF-16LE code units — never nil
+        // material, and distinct lone-surrogate texts must
+        // not collide with each other or with the text
+        // minus the surrogate.
+        unichar loneHigh[] = {'a', 0xD800, 'b'};
+        unichar loneHigh2[] = {'a', 0xD801, 'b'};
+        unichar loneLow[] = {'a', 0xDC00, 'b'};
+        NSString *loneText = [NSString
+            stringWithCharacters:loneHigh length:3];
+        NSString *loneKey = LCUpdaterTranslationCacheKey(
+            loneText, @"custom", originA, @"m1", @"English");
+        CHECK(loneKey.length == 64,
+              "lone-surrogate cache key is a full hash");
+        CHECK([loneKey isEqualToString:
+                  LCUpdaterTranslationCacheKey(
+                      loneText, @"custom", originA, @"m1",
+                      @"English")],
+              "lone-surrogate cache key stable");
+        CHECK(![loneKey isEqualToString:
+                   LCUpdaterTranslationCacheKey(
+                       [NSString stringWithCharacters:loneHigh2
+                                               length:3],
+                       @"custom", originA, @"m1", @"English")],
+              "distinct lone surrogates, distinct cache keys");
+        CHECK(![loneKey isEqualToString:
+                   LCUpdaterTranslationCacheKey(
+                       [NSString stringWithCharacters:loneLow
+                                               length:3],
+                       @"custom", originA, @"m1", @"English")],
+              "lone high vs lone low, distinct cache keys");
+        CHECK(![loneKey isEqualToString:
+                   LCUpdaterTranslationCacheKey(
+                       @"ab", @"custom", originA, @"m1",
+                       @"English")],
+              "lone surrogate does not alias dropped text");
+        // Chunking sanitizes unpaired surrogates to U+FFFD
+        // so the JSON request body always serializes.
+        NSArray<NSString *> *loneChunks =
+            LCUpdaterTranslationChunks(loneText, 4000);
+        CHECK(loneChunks.count == 1 &&
+              [loneChunks.firstObject
+                  containsString:@"\uFFFD"],
+              "chunk sanitizes lone surrogate to U+FFFD");
+        NSDictionary *loneBody = LCUpdaterTranslationRequestBody(
+            @"custom", @"m1", @"English", loneText);
+        CHECK([NSJSONSerialization
+                  dataWithJSONObject:loneBody options:0
+                               error:nil].length > 0,
+              "request body with lone surrogate serializes");
+
         // --- Redirect refusal classification ---
         CHECK(LCUpdaterTranslationIsRedirectStatus(301) &&
               LCUpdaterTranslationIsRedirectStatus(302) &&
@@ -1024,6 +1075,18 @@ int main(void) {
                       LCUpdaterTranslationFailureClassAccount,
                   "200-body auth/payment phrase is account error");
         }
+        // Gemini custom endpoint: HTTP 400 + API_KEY_INVALID
+        // wording must trip the account breaker, not retry
+        // the dead key on every row.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: API key not valid. Please pass a "
+                  @"valid API key.") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "Gemini api key not valid is account error");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: API_KEY_INVALID") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "api_key_invalid is account error");
         CHECK(LCUpdaterTranslationFailureClassify(
                   @"certificate expired") ==
                   LCUpdaterTranslationFailureClassNone,

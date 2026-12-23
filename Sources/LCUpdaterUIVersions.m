@@ -205,6 +205,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// snapshot refresh and on return to the page.
     NSArray<LCUpdaterArchivedIPA *> *_archivedIPAsCache;
     BOOL _archivedIPAsLoaded;
+    /// Coalesced-reload state (#38): translation-driven
+    /// reloads (description/notes landing, snapshot refresh,
+    /// header rebuilds) never touch the table synchronously.
+    /// They set these dirty flags and schedule ONE flush on
+    /// the next main-queue turn; the flush itself waits until
+    /// the page has appeared and no transition is running, so
+    /// a burst of completions during the push transition
+    /// becomes a single reloadData after viewDidAppear
+    /// instead of stacked reloadData/reloadRows inside the
+    /// transition (the beta.3 overview crash).
+    BOOL _pendingReloadData;
+    BOOL _pendingHeaderRebuild;
+    BOOL _coalescedReloadScheduled;
+    BOOL _transitionFlushHooked;
+    BOOL _viewAppeared;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -297,8 +312,97 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // Layout only marks the header dirty: rebuilding assigns
+    // tableHeaderView and adjusts contentOffset
+    // (LCSizeTableHeader), which re-enters layout/table
+    // updates when done inside a layout pass (#38). The
+    // coalesced flush rebuilds on the next main-queue turn,
+    // after appearance/transition.
     if (LCTableHeaderNeedsRefresh(self.tableView, self.tableView.bounds.size.width)) {
+        [self scheduleCoalescedReloadData:NO header:YES];
+    }
+}
+/// Whether a coalesced flush may touch the table now: page
+/// appeared (viewDidAppear) and no push/pop/present
+/// transition is running on this page or its navigation
+/// controller. view.window alone is set throughout the push
+/// transition, which is exactly when reloads crashed.
+- (BOOL)coalescedReloadCanRun {
+    return self.isViewLoaded && self.view.window && _viewAppeared &&
+        !self.transitionCoordinator &&
+        !self.navigationController.transitionCoordinator &&
+        !self.presentedViewController.transitionCoordinator;
+}
+/// Mark reload work dirty and schedule the single flush.
+/// Repeated calls before the flush runs coalesce into it:
+/// at most one reloadData per main-queue turn from this
+/// path, however many translations land together.
+- (void)scheduleCoalescedReloadData:(BOOL)reloadData
+                             header:(BOOL)header {
+    if (!self.isViewLoaded) {
+        return;
+    }
+    _pendingReloadData = _pendingReloadData || reloadData;
+    _pendingHeaderRebuild = _pendingHeaderRebuild || header;
+    if (_coalescedReloadScheduled) {
+        return;
+    }
+    _coalescedReloadScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterVersionsViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_coalescedReloadScheduled = NO;
+        [controller flushCoalescedReload];
+    });
+}
+- (void)flushCoalescedReload {
+    if (!self.isViewLoaded ||
+        (!_pendingReloadData && !_pendingHeaderRebuild)) {
+        return;
+    }
+    if (![self coalescedReloadCanRun]) {
+        // Stay dirty until viewDidAppear; if a transition is
+        // running, also hook its completion so a cancelled /
+        // covered transition still flushes once it settles.
+        id<UIViewControllerTransitionCoordinator> coordinator =
+            self.transitionCoordinator ?:
+            self.navigationController.transitionCoordinator;
+        if (coordinator && !_transitionFlushHooked) {
+            _transitionFlushHooked = YES;
+            __weak typeof(self) weakSelf = self;
+            [coordinator animateAlongsideTransition:nil
+                                         completion:^(
+                __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                LCUpdaterVersionsViewController *controller = weakSelf;
+                if (!controller) {
+                    return;
+                }
+                controller->_transitionFlushHooked = NO;
+                if (controller->_pendingReloadData ||
+                    controller->_pendingHeaderRebuild) {
+                    [controller scheduleCoalescedReloadData:NO
+                                                     header:NO];
+                }
+            }];
+        }
+        return;
+    }
+    BOOL reloadData = _pendingReloadData;
+    BOOL header = _pendingHeaderRebuild;
+    // Clear before running: the header rebuild re-syncs the
+    // description translator, whose auto-translate reload
+    // must be able to dirty/schedule the NEXT turn instead
+    // of being swallowed by (or recursing into) this flush.
+    _pendingReloadData = NO;
+    _pendingHeaderRebuild = NO;
+    if (header) {
         [self reloadAppHeader];
+    }
+    if (reloadData) {
+        [self.tableView reloadData];
     }
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -312,11 +416,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             self.traitCollection.legibilityWeight;
     }
     if (categoryChanged || boldChanged) {
-        [self reloadAppHeader];
+        [self scheduleCoalescedReloadData:NO header:YES];
     }
 }
 - (void)contentSizeCategoryDidChange:(__unused NSNotification *)note {
-    [self reloadAppHeader];
+    [self scheduleCoalescedReloadData:NO header:YES];
 }
 - (NSString *)sourceIdentityKeyForApp:(LCSourceApp *)app {
     if (!app) {
@@ -467,8 +571,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     _archivedIPAsCache = nil;
     _archivedIPAsLoaded = NO;
     [self refreshDetailNavigationButtons];
-    [self reloadAppHeader];
-    [self.tableView reloadData];
+    // Coalesced + deferred like translation reloads: a
+    // snapshot landing mid-transition (post-unlock refresh
+    // while this page is still pushing) must not rebuild
+    // the header / reloadData inside the transition (#38).
+    // Until the flush, reloadVersionRow sees the live vs
+    // cached count mismatch and merges instead of issuing
+    // reloadRows against stale counts.
+    [self scheduleCoalescedReloadData:YES header:YES];
 }
 /// Bundle ID this detail page can follow by, or nil when there is
 /// no stable identity: a source app without a bundle ID can be
@@ -562,7 +672,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                             if (controller && LCUpdaterIgnoreApp(controller->_installed.displayName, controller->_installed.bundleIdentifier)) {
                                 controller->_match.ignored = YES;
                                 [controller refreshDetailNavigationButtons];
-                                [controller.tableView reloadData];
+                                [controller scheduleCoalescedReloadData:YES
+                                                                 header:NO];
                             }
                         }]];
         }
@@ -579,7 +690,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                             LCUpdaterRestoreIgnoredBundle(controller->_bundleIdentifier);
                             controller->_match.ignored = NO;
                             [controller refreshDetailNavigationButtons];
-                            [controller.tableView reloadData];
+                            [controller scheduleCoalescedReloadData:YES
+                                                             header:NO];
                         }]];
         }
     }
@@ -596,6 +708,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    _viewAppeared = NO;
     [self refreshDetailNavigationButtons];
     // Returning from translation settings may have added a key or
     // changed the UI language: re-sync and auto-translate now.
@@ -613,8 +726,26 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             _installed.bundleIdentifier,
             _installed.version, _installed.buildVersion);
     }
+    // This appearance rebuilds header + table in full, so
+    // any coalesced work dirtied while covered is satisfied.
+    _pendingReloadData = NO;
+    _pendingHeaderRebuild = NO;
     [self reloadAppHeader];
     [self.tableView reloadData];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    _viewAppeared = YES;
+    // Translation/snapshot reloads deferred during the push
+    // transition flush now, coalesced into one reloadData
+    // on the next main-queue turn.
+    if (_pendingReloadData || _pendingHeaderRebuild) {
+        [self scheduleCoalescedReloadData:NO header:NO];
+    }
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    _viewAppeared = NO;
 }
 /// Declared size if valid, else the archived IPA's actual size
 /// for this page's bundle (scanned once, then cached for the
@@ -686,6 +817,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // blank bundle): refresh it, or it stays stale across the
     // source switch.
     [self refreshDetailNavigationButtons];
+    _pendingReloadData = NO;
+    _pendingHeaderRebuild = NO;
     [self reloadAppHeader];
     [self.tableView reloadData];
 }
@@ -730,13 +863,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         if (!controller || !controller.isViewLoaded) {
             return;
         }
-        [controller reloadAppHeader];
-        // reloadData, not reloadSections: translation landing
-        // flips showsToggle, so the Description section grows
-        // 1 -> 2 rows; a section reload against the table's
-        // cached count crashed on device (row-count mismatch).
-        // The Installed manage page already reloads fully here.
-        [controller.tableView reloadData];
+        // Full reloadData (not reloadSections: translation
+        // landing flips showsToggle, so the Description
+        // section grows 1 -> 2 rows), coalesced and deferred
+        // until after appearance/transition (#38): the
+        // description + subtitle + version-row completions
+        // landing together during the push become ONE
+        // header rebuild + reloadData, not a stack of them.
+        [controller scheduleCoalescedReloadData:YES header:YES];
     }];
 }
 - (void)reloadAppHeader {
@@ -902,9 +1036,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)showAllVersionsTapped {
     _showAllVersions = YES;
-    // Row count changes here too; reloadData avoids the same
-    // cached-count mismatch as the translation reload above.
-    [self.tableView reloadData];
+    // Row count changes here too; coalesced reloadData
+    // avoids the cached-count mismatch and cannot stack
+    // with a translation flush in the same turn.
+    [self scheduleCoalescedReloadData:YES header:NO];
 }
 - (LCUpdaterVersionsSectionKind)sectionKindAtIndex:(NSInteger)section {
     NSInteger index = section;
@@ -1334,6 +1469,23 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 
 - (void)reloadVersionRow:(NSInteger)versionIndex {
+    [self reloadVersionRow:versionIndex animated:NO];
+}
+/// Reload one version row, or merge into the coalesced full
+/// reload when a row reload is not provably safe (#38):
+///  * live data-source counts vs the table's cached counts
+///    differ (snapshot/description state changed since the
+///    last reloadData) — reloadRows against stale counts
+///    is the invalid-update crash;
+///  * the page has not appeared yet, has no window, or a
+///    transition is running — the reload defers to
+///    viewDidAppear/transition completion instead of
+///    animating rows inside the push.
+/// Translation-driven reloads pass animated:NO
+/// (AnimationNone); only a manual expand/collapse or manual
+/// translation toggle animates, and only while stable.
+- (void)reloadVersionRow:(NSInteger)versionIndex
+                animated:(BOOL)animated {
     if (!self.isViewLoaded) {
         return;
     }
@@ -1346,18 +1498,28 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         }
     }
     NSInteger section = [self versionsSectionIndex];
-    // A snapshot refresh / description reload may have replaced
-    // the table's cached counts since this row was captured;
-    // reloadRows against a stale count is an invalid-update
-    // crash. Fall back to a full reload when out of bounds.
-    if (section < 0 || section >= [self.tableView numberOfSections] ||
-        row < 0 || row >= [self.tableView numberOfRowsInSection:section]) {
-        [self.tableView reloadData];
+    NSInteger liveSections = [self numberOfSectionsInTableView:self.tableView];
+    NSInteger cachedSections = [self.tableView numberOfSections];
+    BOOL countsMatch = liveSections == cachedSections;
+    for (NSInteger i = 0; countsMatch && i < liveSections; i++) {
+        countsMatch =
+            [self tableView:self.tableView numberOfRowsInSection:i] ==
+            [self.tableView numberOfRowsInSection:i];
+    }
+    if (!countsMatch || section < 0 || section >= liveSections ||
+        row < 0 ||
+        row >= [self tableView:self.tableView
+            numberOfRowsInSection:section]) {
+        [self scheduleCoalescedReloadData:YES header:YES];
+        return;
+    }
+    if (![self coalescedReloadCanRun]) {
+        [self scheduleCoalescedReloadData:YES header:NO];
         return;
     }
     [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:row
         inSection:section]]
-                          withRowAnimation:self.view.window
+                          withRowAnimation:animated
                               ? UITableViewRowAnimationAutomatic
                               : UITableViewRowAnimationNone];
 }
@@ -1384,11 +1546,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (_translatedNotes[key].length) {
         if ([_translationHidden containsObject:key]) {
             [_translationHidden removeObject:key];
+            // Manual toggle only (auto entry returned above):
+            // showing a translation the user asked for expands.
             [_expandedRows addObject:key];
         } else {
             [_translationHidden addObject:key];
         }
-        [self reloadVersionRow:versionIndex];
+        [self reloadVersionRow:versionIndex animated:YES];
         return;
     }
     if (!LCUpdaterTranslationAPIKeyRead()) {
@@ -1441,7 +1605,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         if (result.length) {
             controller->_translatedNotes[key] = result;
             [controller->_translationHidden removeObject:key];
-            [controller->_expandedRows addObject:key];
+            // Auto-translate success does NOT auto-expand
+            // (#38): every visible row growing to full notes
+            // at once during/just after the push transition
+            // was a height-change storm. The translated
+            // preview shows collapsed; manual Translate /
+            // Expand taps still expand.
+            if (manual) {
+                [controller->_expandedRows addObject:key];
+            }
         } else if (manual &&
                    LCUpdaterHostIsVisibleTop(controller) &&
                    LCUpdaterTranslationConsumeFailureAlert(
@@ -1482,7 +1654,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     } else {
         [_expandedRows addObject:key];
     }
-    [self reloadVersionRow:versionIndex];
+    [self reloadVersionRow:versionIndex animated:YES];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -1503,8 +1675,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 if (!controller) {
                     return;
                 }
-                [controller reloadAppHeader];
-                [controller.tableView reloadData];
+                [controller scheduleCoalescedReloadData:YES
+                                                 header:YES];
             }];
         }
         return;

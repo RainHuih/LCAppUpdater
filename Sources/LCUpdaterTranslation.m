@@ -6,6 +6,7 @@
 #import "LCUpdaterLog.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
+#import <stdlib.h>
 
 static NSString * const kKeychainService = @"LCAppUpdater";
 static NSString * const kKeychainAccount = @"TranslationAPIKey";
@@ -167,6 +168,18 @@ static NSString *LCConfigBatchStartFingerprint;
 /// Registered in-flight requests: token + validity + cancel.
 /// Guarded by LCConfigLock; validity/cancel run outside it.
 static NSMutableArray<NSDictionary *> *LCActiveRequests;
+/// Starts deferred because a config batch is in progress:
+/// no NEW request (translation chunk, model-list fetch, or
+/// a queued chunk whose gate slot freed) may start while
+/// the effective config is transient mid-batch. Each block
+/// re-validates its captured config when the outermost
+/// batch ends (after the epoch decision), so work captured
+/// under a config the batch replaced fails config-changed
+/// instead of billing it, and work the batch left unchanged
+/// proceeds. Guarded by LCConfigLock; blocks run outside it.
+static NSMutableArray<void (^)(void)> *LCDeferredConfigStarts;
+static const NSUInteger kMaxDeferredConfigStarts = 256;
+static void LCInvalidateAPIKeyMemo(void);
 
 static NSString *LCCurrentConfigFingerprint(void);
 static NSString *LCEffectiveOrigin(void);
@@ -181,6 +194,29 @@ static uint64_t LCCurrentCacheEpoch(void) {
     uint64_t epoch = LCCacheEpoch;
     [LCConfigLock() unlock];
     return epoch;
+}
+/// Defer `start` until the outermost config batch ends.
+/// Returns 0 when no batch is in progress (caller starts
+/// now), 1 when deferred (the block runs after the batch,
+/// and must re-validate before sending), 2 when the
+/// deferred queue is full (caller fails config-changed;
+/// the auto-retry stamp recovers the row later).
+static NSInteger LCDeferStartIfInConfigBatch(void (^start)(void)) {
+    [LCConfigLock() lock];
+    if (LCConfigBatchDepth == 0) {
+        [LCConfigLock() unlock];
+        return 0;
+    }
+    if (LCDeferredConfigStarts.count >= kMaxDeferredConfigStarts) {
+        [LCConfigLock() unlock];
+        return 2;
+    }
+    if (!LCDeferredConfigStarts) {
+        LCDeferredConfigStarts = [NSMutableArray array];
+    }
+    [LCDeferredConfigStarts addObject:[start copy]];
+    [LCConfigLock() unlock];
+    return 1;
 }
 /// Whether work captured under (epoch, fingerprint) may still
 /// start/complete. Inside a config batch the verdict is
@@ -247,6 +283,11 @@ static void LCUnregisterActiveRequest(id token) {
 /// Inside a batch, only mark dirty; the outermost End decides
 /// by comparing fingerprints.
 static void LCConfigDidChange(void) {
+    // Any effective-config change (including one still
+    // inside a batch, before the epoch decision) drops the
+    // memoized API key: the next read re-reads the Keychain
+    // under the new provider/origin/store identity.
+    LCInvalidateAPIKeyMemo();
     [LCConfigLock() lock];
     if (LCConfigBatchDepth > 0) {
         LCConfigBatchDirty = YES;
@@ -298,6 +339,26 @@ void LCUpdaterTranslationEndConfigBatch(void) {
     if (dirty &&
         ![start isEqualToString:LCCurrentConfigFingerprint()]) {
         LCConfigDidChange();
+    }
+    // Batch settled (epoch bumped iff the config actually
+    // changed): run deferred starts outside the lock. Each
+    // re-validates before sending. A start that itself
+    // opens a new batch re-defers into the queue and is
+    // drained by that batch's end, not here.
+    for (;;) {
+        [LCConfigLock() lock];
+        if (LCConfigBatchDepth > 0 ||
+            !LCDeferredConfigStarts.count) {
+            [LCConfigLock() unlock];
+            break;
+        }
+        NSArray<void (^)(void)> *starts =
+            [LCDeferredConfigStarts copy];
+        [LCDeferredConfigStarts removeAllObjects];
+        [LCConfigLock() unlock];
+        for (void (^deferredStart)(void) in starts) {
+            deferredStart();
+        }
     }
 }
 
@@ -358,6 +419,12 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
              @"invalid api key", @"invalid_api_key",
              @"invalid api-key", @"incorrect api key",
              @"incorrect_api_key", @"api key is invalid",
+             // Gemini (custom endpoint): HTTP 400 "API key not
+             // valid. Please pass a valid API key." with
+             // status API_KEY_INVALID — neither matched the
+             // needles above, so every row retried the dead
+             // key instead of tripping the breaker (#38).
+             @"api key not valid", @"api_key_invalid",
              @"api key invalid", @"invalid authentication",
              @"unauthorized", @"account suspended",
              @"account has been suspended", @"suspended account",
@@ -661,6 +728,46 @@ static NSString *LCTrimmed(NSString *value) {
     NSString *trimmed = [value stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     return trimmed.length ? trimmed : nil;
+}
+
+/// Replace unpaired surrogates with U+FFFD. Release notes
+/// from a source feed can carry a lone surrogate (broken
+/// JSON escape, truncated UTF-16): such a string has no
+/// UTF-8 encoding, so JSON serialization of the request
+/// body fails (nil HTTPBody) and the cache-key material
+/// hashed empty. Valid surrogate pairs pass through
+/// untouched; well-formed text is returned as-is.
+static NSString *LCSanitizedText(NSString *text) {
+    if (!text.length) {
+        return text;
+    }
+    NSUInteger length = text.length;
+    unichar *units = malloc(length * sizeof(unichar));
+    if (!units) {
+        return text;
+    }
+    [text getCharacters:units range:NSMakeRange(0, length)];
+    BOOL changed = NO;
+    for (NSUInteger i = 0; i < length; i++) {
+        unichar c = units[i];
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 < length &&
+                units[i + 1] >= 0xDC00 && units[i + 1] <= 0xDFFF) {
+                i++; // valid pair
+            } else {
+                units[i] = 0xFFFD;
+                changed = YES;
+            }
+        } else if (c >= 0xDC00 && c <= 0xDFFF) {
+            units[i] = 0xFFFD;
+            changed = YES;
+        }
+    }
+    NSString *result = changed
+        ? [NSString stringWithCharacters:units length:length]
+        : text;
+    free(units);
+    return result;
 }
 
 BOOL LCUpdaterTranslationEnabled(void) {
@@ -975,7 +1082,82 @@ static NSString *LCEffectiveOrigin(void) {
         LCUpdaterTranslationBaseURL());
 }
 
+/// Memoized API-key read (#38): cell configuration, the
+/// description auto-translate check, and every config
+/// fingerprint used to hit the Keychain per row. The read
+/// is cached per config epoch + identity (provider,
+/// effective origin, bound origin, authoritative store,
+/// fallback-copy hash), so a direct defaults write that
+/// changes any of those (config-backup restore) misses the
+/// memo even though it bumps no epoch. Every setter-driven
+/// change invalidates via LCConfigDidChange, and key writes
+/// invalidate explicitly; a generation counter keeps a
+/// read that raced an invalidation from re-storing the
+/// stale key afterwards. A Keychain item changed outside
+/// this process under an unchanged identity is picked up
+/// at the next epoch/identity change.
+static NSLock *LCAPIKeyMemoLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+static NSString *LCAPIKeyMemoIdentity;
+static NSString *LCAPIKeyMemoKey;
+static uint64_t LCAPIKeyMemoEpoch;
+static uint64_t LCAPIKeyMemoGeneration;
+static BOOL LCAPIKeyMemoValid;
+static void LCInvalidateAPIKeyMemo(void) {
+    [LCAPIKeyMemoLock() lock];
+    LCAPIKeyMemoValid = NO;
+    LCAPIKeyMemoIdentity = nil;
+    LCAPIKeyMemoKey = nil;
+    LCAPIKeyMemoGeneration++;
+    [LCAPIKeyMemoLock() unlock];
+}
+static NSString *LCUpdaterTranslationAPIKeyReadUncached(void);
 NSString *LCUpdaterTranslationAPIKeyRead(void) {
+    NSString *provider = LCUpdaterTranslationProvider();
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *effectiveOrigin = LCEffectiveOrigin();
+    NSString *boundOrigin = LCTrimmed([defaults
+        stringForKey:LCKeyHostKeyForProvider(provider)]);
+    NSString *fallback = LCTrimmed([defaults
+        stringForKey:LCFallbackKeyForProvider(provider)]);
+    NSString *store = LCUpdaterTranslationAuthoritativeKeyStore(
+        LCTrimmed([defaults
+            stringForKey:LCKeyStoreKeyForProvider(provider)]),
+        fallback != nil);
+    NSString *identity = [NSString stringWithFormat:
+        @"%@|%@|%@|%@|%@", provider ?: @"",
+        effectiveOrigin ?: @"", boundOrigin ?: @"",
+        store ?: @"",
+        fallback ? LCUpdaterTranslationCacheKey(
+            fallback, provider, effectiveOrigin, @"memo", @"")
+                 : @""];
+    uint64_t epoch = LCCurrentConfigEpoch();
+    uint64_t generation;
+    [LCAPIKeyMemoLock() lock];
+    generation = LCAPIKeyMemoGeneration;
+    if (LCAPIKeyMemoValid && LCAPIKeyMemoEpoch == epoch &&
+        [LCAPIKeyMemoIdentity isEqualToString:identity]) {
+        NSString *memoized = LCAPIKeyMemoKey;
+        [LCAPIKeyMemoLock() unlock];
+        return memoized;
+    }
+    [LCAPIKeyMemoLock() unlock];
+    NSString *key = LCUpdaterTranslationAPIKeyReadUncached();
+    [LCAPIKeyMemoLock() lock];
+    if (LCAPIKeyMemoGeneration == generation) {
+        LCAPIKeyMemoIdentity = identity;
+        LCAPIKeyMemoKey = key;
+        LCAPIKeyMemoEpoch = epoch;
+        LCAPIKeyMemoValid = YES;
+    }
+    [LCAPIKeyMemoLock() unlock];
+    return key;
+}
+static NSString *LCUpdaterTranslationAPIKeyReadUncached(void) {
     NSString *provider = LCUpdaterTranslationProvider();
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     // Origin gate first: a key is usable only for the exact
@@ -1194,6 +1376,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         [defaults removeObjectForKey:fallbackKey];
         [defaults removeObjectForKey:keyHostKey];
         [defaults removeObjectForKey:keyStoreKey];
+        LCInvalidateAPIKeyMemo();
         if (hadStored) {
             // Deleting the key aborts work captured under it.
             LCConfigDidChange();
@@ -1229,6 +1412,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         [defaults setObject:@"keychain" forKey:keyStoreKey];
         [defaults removeObjectForKey:fallbackKey];
         LCCleanLegacyKeyStores(defaults);
+        LCInvalidateAPIKeyMemo();
         if (![key isEqualToString:previousKey ?: @""]) {
             // Rotating (or first binding) the key aborts work
             // captured under the old one; rewriting the same
@@ -1255,6 +1439,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
     [defaults setObject:key forKey:fallbackKey];
     [defaults setObject:@"fallback" forKey:keyStoreKey];
     LCCleanLegacyKeyStores(defaults);
+    LCInvalidateAPIKeyMemo();
     if (![key isEqualToString:previousKey ?: @""]) {
         LCConfigDidChange();
     }
@@ -1343,28 +1528,46 @@ BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status) {
     return self;
 }
 
-/// Terminal callback, exactly once. Invalidating the session
-/// breaks the session<->delegate retain cycle.
+/// Terminal callback, exactly once. finish can race itself:
+/// start's cancelled-before-send path runs on the caller's
+/// queue while didCompleteWithError runs on the session's
+/// delegate queue, and a config-change cancel can land
+/// between them. The finished flag and every captured
+/// field swap atomically under @synchronized; session
+/// invalidation and the completion run OUTSIDE the lock
+/// (the completion unregisters, releases gate slots, and
+/// may start the next chunk — none of that may serialize
+/// on, or re-enter, this delegate). Invalidating the
+/// session breaks the session<->delegate retain cycle.
 - (void)finishWithError:(NSError *)error {
-    if (_finished) {
-        return;
+    void (^completion)(NSData *, NSURLResponse *, NSError *);
+    NSURLSession *session;
+    NSData *data;
+    NSURLResponse *response;
+    BOOL noBody;
+    @synchronized (self) {
+        if (_finished) {
+            return;
+        }
+        _finished = YES;
+        completion = _completion;
+        _completion = nil;
+        session = _session;
+        _session = nil;
+        // Over-cap / refused redirect: no data (buffer
+        // already dropped or never read), no error — the
+        // response alone drives the caller's failure
+        // message.
+        noBody = _tooLarge || _redirected;
+        data = noBody ? nil : _data;
+        response = _response;
+        _data = nil;
+        _response = nil;
     }
-    _finished = YES;
-    void (^completion)(NSData *, NSURLResponse *, NSError *) =
-        _completion;
-    _completion = nil;
-    NSURLSession *session = _session;
-    _session = nil;
     [session finishTasksAndInvalidate];
     if (completion) {
-        // Over-cap / refused redirect: no data (buffer already
-        // dropped or never read), no error — the response
-        // alone drives the caller's failure message.
-        BOOL noBody = _tooLarge || _redirected;
-        completion(noBody ? nil : _data, _response,
-                   noBody ? nil : error);
+        completion(data, response, noBody ? nil : error);
     }
-    _data = nil;
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -1475,12 +1678,30 @@ static void LCPerformCappedRequest(
     // Register before starting so the completion can never
     // run (and unregister) before the token exists; a cancel
     // landing in between makes start finish without sending.
-    if (valid) {
+    // A config batch that began after the caller captured
+    // its config defers registration + start until the
+    // batch ends: no new request starts against a transient
+    // mid-batch config, and registration then re-validates
+    // (an invalidated request cancels without sending).
+    void (^begin)(void) = ^{
+        if (valid) {
         token = LCRegisterActiveRequest(valid, ^{
             [delegate cancel];
         });
+        }
+        [delegate start];
+    };
+    NSInteger deferral = LCDeferStartIfInConfigBatch(begin);
+    if (deferral == 0) {
+        begin();
+    } else if (deferral == 2) {
+        // Deferred queue full: finish cancelled without
+        // sending; callers map it via their validity check
+        // to the config-changed failure.
+        [delegate finishWithError:[NSError
+            errorWithDomain:NSURLErrorDomain
+                       code:NSURLErrorCancelled userInfo:nil]];
     }
-    [delegate start];
 }
 
 /// User-presentable config error for a refused redirect.
@@ -1903,6 +2124,25 @@ static NSString *LCFailureMessage(NSInteger status, NSString *detail) {
 
 void LCUpdaterTranslationFetchModels(
         void (^completion)(NSArray<NSString *> *, NSString *)) {
+    // No new request starts mid-batch, and the base/key are
+    // captured only once the batch settles: capturing a
+    // transient mid-batch provider/base/key pairing is
+    // exactly what the batch exists to prevent.
+    NSInteger deferral = LCDeferStartIfInConfigBatch(^{
+        LCUpdaterTranslationFetchModels(completion);
+    });
+    if (deferral == 1) {
+        return;
+    }
+    if (deferral == 2) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(nil, LCLocalized(
+                    @"Translation configuration changed"));
+            }
+        });
+        return;
+    }
     void (^finish)(NSArray<NSString *> *, NSString *) =
         ^(NSArray<NSString *> *models, NSString *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1999,14 +2239,41 @@ NSString *LCUpdaterTranslationCacheKey(NSString *text, NSString *provider,
     // name on two custom endpoints must not serve each
     // other's cached translations. Existing cache entries
     // (pre-origin material) simply miss once under the new key.
-    NSMutableString *material = [NSMutableString string];
+    // Hash UTF-16LE code units, built by hand: a field
+    // carrying a lone surrogate has no UTF-8 encoding, so
+    // the old material data was nil and every such text
+    // hashed the empty string — distinct notes collided
+    // on one cache key (and one config fingerprint).
+    // UTF-16LE preserves every code unit exactly, so the
+    // key is never nil-material and lone-surrogate texts
+    // stay distinct. (Keys change vs the UTF-8 material:
+    // existing cache entries miss once.)
+    NSMutableData *data = [NSMutableData data];
     for (NSString *field in @[provider ?: @"", origin ?: @"",
                               model ?: @"",
                               targetLanguage ?: @"", text ?: @""]) {
-        [material appendFormat:@"%lu:%@",
-            (unsigned long)field.length, field];
+        NSString *prefix = [NSString stringWithFormat:@"%lu:",
+            (unsigned long)field.length];
+        [data appendData:[prefix
+            dataUsingEncoding:NSASCIIStringEncoding]];
+        NSUInteger length = field.length;
+        if (!length) {
+            continue;
+        }
+        unichar *units = malloc(length * sizeof(unichar));
+        if (!units) {
+            continue;
+        }
+        [field getCharacters:units range:NSMakeRange(0, length)];
+        for (NSUInteger i = 0; i < length; i++) {
+            unsigned char bytes[2] = {
+                (unsigned char)(units[i] & 0xFF),
+                (unsigned char)(units[i] >> 8),
+            };
+            [data appendBytes:bytes length:2];
+        }
+        free(units);
     }
-    NSData *data = [material dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
     NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
@@ -2272,6 +2539,9 @@ BOOL LCUpdaterTextNeedsTranslation(NSString *text,
 
 NSArray<NSString *> *LCUpdaterTranslationChunks(NSString *text,
                                                 NSUInteger maxLength) {
+    // Sanitize first: a lone surrogate in the source must
+    // never reach a chunk (JSON body) unsanitized.
+    text = LCSanitizedText(text);
     if (!text.length) {
         return @[];
     }
@@ -2381,7 +2651,7 @@ NSDictionary *LCUpdaterTranslationRequestBody(
         NSString *provider, NSString *model,
         NSString *targetLanguage, NSString *chunk) {
     NSMutableDictionary *body = [@{
-        @"model": model ?: @"",
+        @"model": LCSanitizedText(model) ?: @"",
         @"messages": @[
             @{@"role": @"system",
               @"content": [NSString stringWithFormat:
@@ -2390,8 +2660,10 @@ NSDictionary *LCUpdaterTranslationRequestBody(
                   @"truncate anything. Preserve Markdown formatting "
                   @"exactly (headings, lists, links, code blocks), "
                   @"version numbers and URLs. Output only the translation.",
-                  targetLanguage ?: @"Simplified Chinese"]},
-            @{@"role": @"user", @"content": chunk ?: @""},
+                  LCSanitizedText(targetLanguage)
+                      ?: @"Simplified Chinese"]},
+            @{@"role": @"user",
+              @"content": LCSanitizedText(chunk) ?: @""},
         ],
     } mutableCopy];
     // Generous output budget per chunk; chunks are capped at
@@ -2460,7 +2732,7 @@ static NSDictionary *LCBodyWithChunk(NSDictionary *template,
     if (messages.count > 1 &&
         [messages[1] isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *user = [messages[1] mutableCopy];
-        user[@"content"] = chunk ?: @"";
+        user[@"content"] = LCSanitizedText(chunk) ?: @"";
         messages[1] = user;
         body[@"messages"] = messages;
     }
@@ -2494,6 +2766,28 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
             @"Translation configuration changed"));
         return;
     }
+    // Sequential / split-half / downgrade-retry chunks are
+    // new request starts: while a config batch is in
+    // progress they wait for it to settle, then re-validate
+    // the captured epoch/fingerprint above (a batch that
+    // changed the config fails them config-changed instead
+    // of billing the old config; an unchanged batch lets
+    // them proceed).
+    NSInteger deferral = LCDeferStartIfInConfigBatch(^{
+        LCTranslateChunk(chunk, endpoint, apiKey, model,
+                         configFingerprint, configEpoch,
+                         targetLanguage, bodyTemplate,
+                         downgradesRemaining, splitsRemaining,
+                         splitBudget, completion);
+    });
+    if (deferral == 1) {
+        return;
+    }
+    if (deferral == 2) {
+        completion(nil, LCLocalized(
+            @"Translation configuration changed"));
+        return;
+    }
     NSDictionary *body = LCBodyWithChunk(bodyTemplate, chunk);
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:endpoint];
     request.HTTPMethod = @"POST";
@@ -2503,6 +2797,15 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         forHTTPHeaderField:@"Authorization"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body
                                                        options:0 error:nil];
+    if (!request.HTTPBody.length) {
+        // Serialization failed (e.g. a field still carrying
+        // an unencodable character): fail invalid instead
+        // of sending an empty POST the provider would bill
+        // or reject as a malformed request. No slot taken,
+        // no breaker trip.
+        completion(nil, LCLocalized(@"Invalid response"));
+        return;
+    }
     // Breaker already open (an earlier/concurrent row hit an
     // account error): fail fast, no slot, no request.
     NSString *breakerMessage =
@@ -2516,6 +2819,25 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
     // chunks and split-retry halves acquire a fresh slot (queued
     // FIFO behind earlier arrivals) instead of holding this one.
     LCAcquireTranslationSlot(^{
+    // A batch that began while this chunk queued in the
+    // gate: starting now would send against a transient
+    // config. Release the slot and re-enter after the
+    // batch settles (entry re-validates + re-acquires).
+    NSInteger gateDeferral = LCDeferStartIfInConfigBatch(^{
+        LCTranslateChunk(chunk, endpoint, apiKey, model,
+                         configFingerprint, configEpoch,
+                         targetLanguage, bodyTemplate,
+                         downgradesRemaining, splitsRemaining,
+                         splitBudget, completion);
+    });
+    if (gateDeferral != 0) {
+        LCReleaseTranslationSlot();
+        if (gateDeferral == 2) {
+            completion(nil, LCLocalized(
+                @"Translation configuration changed"));
+        }
+        return;
+    }
     // Re-check after queueing: the config may have changed
     // (disable/switch/rotate) while this chunk waited — a
     // queued chunk must never bill the old config — and a
@@ -2748,6 +3070,27 @@ static NSMutableDictionary<NSString *,
 
 void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
                             void (^completion)(NSString *, NSString *)) {
+    // Same batch gate as FetchModels: capture provider/
+    // base/model/key/epochs only after the batch settles,
+    // never start (or cache/coalesce) under a transient
+    // mid-batch config. Deferred work re-enters here and
+    // captures the settled config; queue-full fails
+    // config-changed, which the auto-retry stamp recovers.
+    NSInteger deferral = LCDeferStartIfInConfigBatch(^{
+        LCUpdaterTranslateText(text, targetLanguage, completion);
+    });
+    if (deferral == 1) {
+        return;
+    }
+    if (deferral == 2) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(nil, LCLocalized(
+                    @"Translation configuration changed"));
+            }
+        });
+        return;
+    }
     void (^finish)(NSString *, NSString *) = ^(NSString *translated,
                                                NSString *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
