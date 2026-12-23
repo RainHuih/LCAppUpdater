@@ -8,6 +8,13 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Final-review hardening: fetches queued by a timed-out
+  source refresh no longer run late and starve the next
+  refresh; the translation request queue is bounded and
+  slow-drip responses have a total time limit.
+- 终审加固：源刷新超时后排队的抓取不再迟跑并饿死下一次
+  刷新；翻译请求队列有上限，慢滴响应有总时长限制。
+
 - EN: Review hardening: manual-refresh spinner is no longer
   stopped by intermediate snapshots, refresh watchdog waits
   for chained builds, timed-out sources fall back to disk

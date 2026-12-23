@@ -5259,9 +5259,18 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     // them, compounding across repeated timeouts. No fetch
     // path re-acquires a slot while holding one (loads never
     // start a build), so sharing cannot self-deadlock; a
-    // queued fetch whose build already timed out simply runs
-    // late into the pre-copy arrays, as before.
+    // queued fetch whose build already timed out drops out
+    // at the deadline check below instead of running late.
     dispatch_semaphore_t fetchSlots = _fetchSlots;
+    // Build deadline shared by the bounded wait below and by
+    // queued fetches: a fetch that only acquires a slot after
+    // this build already timed out must not run. With the
+    // service-shared semaphore, zombie fetches from a dead
+    // build otherwise queue ahead of the next build's fresh
+    // fetches and starve every later refresh (each refresh
+    // enqueues another full set behind them).
+    NSDate *fetchDeadline =
+        [NSDate dateWithTimeIntervalSinceNow:75];
 
     for (NSURL *url in jsonURLs) {
         if (![self isJSONSourceEnabled:url]) {
@@ -5300,6 +5309,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             dispatch_semaphore_wait(fetchSlots, DISPATCH_TIME_FOREVER);
+            if ([NSDate date].timeIntervalSince1970 >
+                    fetchDeadline.timeIntervalSince1970) {
+                // This build already timed out and published
+                // fallbacks; running now would only burn a
+                // slot ahead of the next build's fetches.
+                dispatch_semaphore_signal(fetchSlots);
+                return;
+            }
             LCSourceStatus *status = [[LCSourceStatus alloc] init];
             NSArray<LCSourceApp *> *apps = [self loadJSONSource:url status:status];
             dispatch_semaphore_signal(fetchSlots);
@@ -5331,6 +5348,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             dispatch_semaphore_wait(fetchSlots, DISPATCH_TIME_FOREVER);
+            if ([NSDate date].timeIntervalSince1970 >
+                    fetchDeadline.timeIntervalSince1970) {
+                // This build already timed out and published
+                // fallbacks; running now would only burn a
+                // slot ahead of the next build's fetches.
+                dispatch_semaphore_signal(fetchSlots);
+                return;
+            }
             LCSourceStatus *status = [[LCSourceStatus alloc] init];
             NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo installed:installed status:status];
             dispatch_semaphore_signal(fetchSlots);
@@ -5346,8 +5371,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     // timeout status, never dropped (that left Sources on
     // All (0) / "Sources are empty" despite configured
     // sources). Late finishers append to pre-copy arrays.
+    NSTimeInterval remaining =
+        fetchDeadline.timeIntervalSinceNow;
     dispatch_group_wait(group,
-        dispatch_time(DISPATCH_TIME_NOW, 75 * NSEC_PER_SEC));
+        dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(MAX(remaining, 0) * NSEC_PER_SEC)));
     @synchronized (lock) {
         jsonStatuses = [jsonStatuses mutableCopy];
         gitHubStatuses = [gitHubStatuses mutableCopy];

@@ -41,6 +41,11 @@ static const NSUInteger kMaxResponseBytes = 4 * 1024 * 1024;
 // in flight). Excess chunk requests queue FIFO (see
 // LCAcquireTranslationSlot); cache hits never queue.
 static const NSUInteger kMaxConcurrentTranslationRequests = 4;
+/// Pending-queue bound for the gate below: auto-translate
+/// enqueues per visible row and stale requests are never
+/// cancelled, so an unbounded FIFO only defers a request
+/// storm and starves manual translation behind it.
+static const NSUInteger kMaxPendingTranslationRequests = 24;
 // Extra split-retry requests allowed per top-level text, across
 // all chunks and split levels (see LCUpdaterTranslationSplitBudget).
 static const NSUInteger kSplitExtraRequestBudget = 8;
@@ -660,8 +665,13 @@ static void LCPerformCappedRequest(
                            NSError * _Nullable)) {
     LCCappedRequestDelegate *delegate =
         [[LCCappedRequestDelegate alloc] initWithCompletion:completion];
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration defaultSessionConfiguration];
+    // Resource (not just idle) bound: a slow-drip response
+    // must not hold a gate slot indefinitely.
+    configuration.timeoutIntervalForResource = 180;
     NSURLSession *session = [NSURLSession
-        sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]
+        sessionWithConfiguration:configuration
                         delegate:delegate
                    delegateQueue:nil];
     delegate.session = session;
@@ -694,12 +704,21 @@ static dispatch_queue_t LCTranslationGateQueue(void) {
 static NSUInteger LCActiveTranslationRequests;
 static NSMutableArray<void (^)(void)> *LCPendingTranslationStarts;
 
-static void LCAcquireTranslationSlot(void (^start)(void)) {
+static void LCAcquireTranslationSlot(void (^start)(void),
+                                     void (^reject)(void)) {
     dispatch_async(LCTranslationGateQueue(), ^{
         if (LCActiveTranslationRequests <
                 kMaxConcurrentTranslationRequests) {
             LCActiveTranslationRequests++;
             start();
+            return;
+        }
+        if (LCPendingTranslationStarts.count >=
+                kMaxPendingTranslationRequests) {
+            // Queue full: fail fast instead of queueing
+            // behind stale auto-translate requests. Auto
+            // failures are silent; manual ones can retry.
+            reject();
             return;
         }
         if (!LCPendingTranslationStarts) {
@@ -1464,6 +1483,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         }
         completion(translated, nil);
     });
+    }, ^{
+        completion(nil, LCLocalized(@"Translation queue is full, try again later"));
     });
 }
 
