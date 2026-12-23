@@ -850,10 +850,25 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 - (void)selfUpdateChanged {
+    // Notifications can arrive off-main (sync apply posts
+    // from its queue in older paths); UIKit only on main.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self selfUpdateChanged];
+        });
+        return;
+    }
+    if (!self.isViewLoaded) { return; }
     [self refreshHeaderCard];
     [self.tableView reloadData];
 }
 - (void)downloadsSummaryChanged {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self downloadsSummaryChanged];
+        });
+        return;
+    }
     if (!self.isViewLoaded) { return; }
     NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:2];
     if (path.section < [self.tableView numberOfSections] &&

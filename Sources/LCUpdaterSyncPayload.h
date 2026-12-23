@@ -94,6 +94,17 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
 /// tombstones (older than LCUpdaterSyncTombstoneRetention) are
 /// pruned only after winning, so an expired tombstone in the same
 /// merge cannot resurrect an older live entry.
+/// Stamp for a locally changed entry at collect time.
+/// `deferChanged` (re-enabling after sync was off) stamps
+/// just past the last synced stamp — for a resurrected
+/// entry (meta record deleted, value live again) too, so
+/// it cannot clobber another device's intervening edit by
+/// being stamped "now". Without deferral, an edit stamps
+/// now, but always beats the last synced stamp.
+long long LCUpdaterSyncCollectStamp(
+    NSDictionary<NSString *, id> *_Nullable metaRecord,
+    BOOL deferChanged, long long now);
+
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now);

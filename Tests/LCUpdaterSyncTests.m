@@ -754,6 +754,36 @@ static void TestEntriesEqualAndConflictLoss(void) {
           "no genuine keys means no losses");
 }
 
+static void TestCollectStamp(void) {
+    NSDictionary *live = @{@"t" : @(kSyncTestNow - 1000),
+                           @"d" : @"device-a", @"h" : @"abc"};
+    NSDictionary *deleted = @{@"t" : @(kSyncTestNow - 1000),
+                              @"d" : @"device-a", @"del" : @YES};
+    CHECK(LCUpdaterSyncCollectStamp(live, YES, kSyncTestNow) ==
+              kSyncTestNow - 999,
+          "deferChanged edit stamps just past last sync");
+    // Regression: a resurrected entry (del record, live value)
+    // under deferChanged must defer too, not stamp now and
+    // clobber another device's intervening edit.
+    CHECK(LCUpdaterSyncCollectStamp(deleted, YES, kSyncTestNow) ==
+              kSyncTestNow - 999,
+          "deferChanged resurrection stamps just past deletion");
+    CHECK(LCUpdaterSyncCollectStamp(deleted, NO, kSyncTestNow) ==
+              kSyncTestNow,
+          "resurrection without deferral stamps now");
+    CHECK(LCUpdaterSyncCollectStamp(live, NO, kSyncTestNow) ==
+              kSyncTestNow,
+          "edit without deferral stamps now");
+    NSDictionary *future = @{@"t" : @(kSyncTestNow + 500),
+                             @"d" : @"device-a"};
+    CHECK(LCUpdaterSyncCollectStamp(future, NO, kSyncTestNow) ==
+              kSyncTestNow + 501,
+          "edit beats a clock-clamped future stamp");
+    CHECK(LCUpdaterSyncCollectStamp(nil, YES, kSyncTestNow) ==
+              kSyncTestNow,
+          "no record stamps now");
+}
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -762,6 +792,7 @@ int main(void) {
         TestSanitize();
         TestPayloadDictionary();
         TestEntriesEqualAndConflictLoss();
+        TestCollectStamp();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

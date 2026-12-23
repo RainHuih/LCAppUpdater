@@ -468,6 +468,16 @@ static BOOL LCCandidateWins(NSDictionary<NSString *, id> *candidate,
     return candidateJSON.length > existingJSON.length;
 }
 
+long long LCUpdaterSyncCollectStamp(
+    NSDictionary<NSString *, id> *_Nullable metaRecord,
+    BOOL deferChanged, long long now) {
+    long long last = [metaRecord[@"t"] longLongValue];
+    if (metaRecord && deferChanged) {
+        return last + 1;
+    }
+    return metaRecord ? MAX(now, last + 1) : now;
+}
+
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now) {

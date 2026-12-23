@@ -1159,13 +1159,16 @@ didCompleteWithError:(NSError *_Nullable)error {
             LCUpdaterTranslationSetProvider(provider);
         }
         NSString *apiKey = LCUpdaterTranslationAPIKeyRead();
-        NSString *keyHost = [defaults
-            stringForKey:[kSyncGistTranslationKeyHostKeyPrefix
-                             stringByAppendingString:provider]];
-        if (!apiKey.length && keyHost.length) {
-            // A key exists but is bound to a previous origin and
-            // reads as absent. Syncing now would delete the cloud
-            // key; leave the whole layer out of this merge.
+        // Per-provider stored-state, not the keyHost marker
+        // alone: an unreadable key WITHOUT a marker (unbound
+        // legacy / marker lost) reads absent and syncing would
+        // delete the cloud key, so any stored-but-unreadable
+        // key makes the layer incomplete. A stale marker with
+        // no key anywhere (state None) must not freeze the
+        // layer incomplete forever.
+        if (!apiKey.length &&
+            LCUpdaterTranslationAPIKeyStoredState() !=
+                LCUpdaterTranslationStoredKeyStateNone) {
             incomplete = YES;
         }
         NSMutableDictionary *entry = [NSMutableDictionary dictionary];
@@ -1268,23 +1271,22 @@ didCompleteWithError:(NSError *_Nullable)error {
         } else if (!record && deferUnseen) {
             updatedAt = 1;
             changed = YES;
-        } else if (record && deferChanged &&
-                   ![record[@"del"] boolValue]) {
+        } else if (record && deferChanged) {
             // Edited while sync was off (hash differs from meta,
-            // or resurrected after a synced deletion): stamp
-            // just past the last synced state, not now.
-            updatedAt = [record[@"t"] longLongValue] + 1;
+            // or resurrected after a synced deletion — del+live
+            // included): stamp just past the last synced state,
+            // not now. Excluding del records here stamped a
+            // resurrection "now" and clobbered any edit another
+            // device made while sync was off here.
+            updatedAt = LCUpdaterSyncCollectStamp(record, YES, now);
             changed = YES;
             genuineChanged = YES;
             genuineEdit = YES;
         } else {
-            updatedAt = now;
-            if (record) {
-                // An edit must beat the last synced stamp even
-                // when that stamp was clock-clamped into the
-                // future.
-                updatedAt = MAX(updatedAt, [record[@"t"] longLongValue] + 1);
-            }
+            // An edit must beat the last synced stamp even
+            // when that stamp was clock-clamped into the
+            // future (helper applies the same rule).
+            updatedAt = LCUpdaterSyncCollectStamp(record, NO, now);
             changed = YES;
             genuineChanged = YES;
             genuineEdit = YES;
@@ -1328,13 +1330,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             continue;
         } else if (deferChanged) {
             // Deleted while sync was off: same deferral as edits.
-            updatedAt = [record[@"t"] longLongValue] + 1;
+            updatedAt = LCUpdaterSyncCollectStamp(record, YES, now);
             entryDevice = device;
             changed = YES;
             genuineChanged = YES;
             genuineEdit = YES;
         } else {
-            updatedAt = MAX(now, [record[@"t"] longLongValue] + 1);
+            updatedAt = LCUpdaterSyncCollectStamp(record, NO, now);
             entryDevice = device;
             changed = YES;
             genuineChanged = YES;
@@ -1762,9 +1764,14 @@ didCompleteWithError:(NSError *_Nullable)error {
     BOOL changed = ![beforeHash isEqualToString:afterHash];
     if (changed) {
         [[LCUpdaterService sharedService] noteRestoredConfiguration];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:kSyncGistSourcesDidChangeNotification
-                          object:nil];
+        // Apply runs on the sync queue; observers (Settings)
+        // touch UIKit. Post on the main queue.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:
+                    kSyncGistSourcesDidChangeNotification
+                              object:nil];
+        });
         [[LCUpdaterService sharedService]
             refreshAllWithCompletion:^(__unused LCUpdaterSnapshot *snapshot){
             }];
@@ -1814,6 +1821,20 @@ didCompleteWithError:(NSError *_Nullable)error {
         provider = @"openai";
     }
     NSString *baseURL = LCSyncSafeString(value[@"baseURL"]);
+    if (baseURL.length &&
+        !LCUpdaterTranslationOriginForBaseURL(baseURL)) {
+        // Invalid cloud base URL (userinfo/query/non-https/
+        // garbage): skip the whole translation layer and keep
+        // the local base + key binding untouched. Writing it
+        // raw left no effective origin, so the key writes
+        // below stored keys unbound (keyHost removed) and
+        // silently unbound a working local key. Post-apply
+        // verification flags the mismatch and defers to
+        // remote instead of pushing the degraded copy back.
+        LCUpdaterLog(@"Cloud Sync translation base URL invalid; "
+                     @"layer skipped, local key preserved");
+        return;
+    }
     [self setDefaultsObject:baseURL.length ? baseURL : nil
                      forKey:kSyncGistTranslationBaseURLKey];
     NSDictionary *providers = LCSyncSafeDictionary(value[@"providers"]);
@@ -2969,6 +2990,18 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSArray<NSDictionary *> *freshRemote = @[];
         BOOL freshForce = NO;
         if (remote.notFound) {
+            if (currentGistId.length) {
+                // A known gist deleted mid-converge (or the
+                // token now points at another account): fail
+                // CloudNotFound. Silently recreating here
+                // would fork the cloud copy into whatever
+                // account the token reaches; re-enable/reset
+                // is the explicit path.
+                if (message) {
+                    *message = kSyncGistMsgCloudNotFound;
+                }
+                return NO;
+            }
             currentGistId = nil;
             currentETag = nil;
             freshForce = YES;
