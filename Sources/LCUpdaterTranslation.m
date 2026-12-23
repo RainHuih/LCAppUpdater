@@ -593,7 +593,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         return;
     }
     if (expected > 0) {
-        [_data setCapacity:(NSUInteger)expected];
+        _data = [NSMutableData dataWithCapacity:(NSUInteger)expected];
     }
     completionHandler(NSURLSessionResponseAllow);
 }
