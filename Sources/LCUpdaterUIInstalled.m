@@ -135,6 +135,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     // may end the spinner.
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
+    /// Unpublished disk-cache paint (see Browse): display
+    /// only, replaced by the first publish.
+    BOOL _provisionalSnapshot;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -267,11 +270,15 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
             loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
                 LCUpdaterInstalledViewController *controller = weakSelf;
                 if (cached) {
-                    [controller applySnapshot:cached];
+                    [controller applyProvisionalSnapshot:cached];
                 }
                 [[LCUpdaterService sharedService]
                     refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
-                        [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+                        if (snapshot == [LCUpdaterService
+                                sharedService].latestSnapshot) {
+                            [[LCUpdaterUI sharedUI]
+                                updateBadgeWithSnapshot:snapshot];
+                        }
                         [weakSelf applySnapshot:snapshot];
                     }];
             }];
@@ -353,6 +360,16 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    [self applySnapshot:snapshot provisional:NO];
+}
+- (void)applyProvisionalSnapshot:(LCUpdaterSnapshot *)snapshot {
+    if (!snapshot || (_snapshot && !_provisionalSnapshot)) {
+        return;
+    }
+    [self applySnapshot:snapshot provisional:YES];
+}
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
+          provisional:(BOOL)provisional {
     // Only the published snapshot may be shown, mirroring
     // Browse: a completion can hold an unpublished
     // disk-cache paint or a snapshot a newer publish
@@ -363,7 +380,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     // publish broadcast paint when it lands.
     LCUpdaterSnapshot *latest =
         [LCUpdaterService sharedService].latestSnapshot;
-    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+    if (provisional && latest) {
+        provisional = NO;
+        snapshot = latest;
+    }
+    if (!provisional &&
+        !LCUpdaterSnapshotIsPublished(snapshot, latest)) {
         if (!latest) {
             [self endRefreshingUnlessManualRefreshInFlight];
             [_topCollapser refreshMetrics];
@@ -374,10 +396,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         }
         snapshot = latest;
     }
+    _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
     [self endRefreshingUnlessManualRefreshInFlight];
     [_topCollapser refreshMetrics];
-    if (signature.length && [signature isEqualToString:_lastDisplaySignature]) {
+    if (!_provisionalSnapshot && signature.length &&
+        [signature isEqualToString:_lastDisplaySignature]) {
         // Badge-poll tick with no display change. Keep the old
         // snapshot object: displayed items are its objects and
         // statusOfItem: identity-checks against _snapshot.updates.
@@ -673,6 +697,15 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
             controller->_manualRefreshInFlight = NO;
             [controller->_tableRefresh endRefreshing];
             [controller->_collectionRefresh endRefreshing];
+        }
+        // Plan only from the latest published snapshot: the
+        // raw completion can be an early-released or
+        // superseded snapshot, and linking from its stale
+        // library binds apps to sources that already moved.
+        LCUpdaterSnapshot *latest =
+            [LCUpdaterService sharedService].latestSnapshot;
+        if (latest) {
+            snapshot = latest;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];

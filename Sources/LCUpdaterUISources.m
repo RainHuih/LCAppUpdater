@@ -196,7 +196,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         NSTimeInterval elapsed =
             [[NSDate date] timeIntervalSinceDate:startedAt];
         if (elapsed < 240 &&
-            [LCUpdaterService sharedService].refreshInFlight) {
+            ([LCUpdaterService sharedService].refreshInFlight ||
+             [LCUpdaterService sharedService]
+                 .singleSourceRefreshInFlight)) {
             [controller armManualRefreshWatchdogGeneration:generation
                                                  startedAt:startedAt
                                                      delay:MIN(30.0, 240 - elapsed)
@@ -742,7 +744,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         NSTimeInterval elapsed =
             [[NSDate date] timeIntervalSinceDate:startedAt];
         if (elapsed < 240 &&
-            [LCUpdaterService sharedService].refreshInFlight) {
+            ([LCUpdaterService sharedService].refreshInFlight ||
+             [LCUpdaterService sharedService]
+                 .singleSourceRefreshInFlight)) {
             [controller armManualRefreshWatchdogGeneration:generation
                                                  startedAt:startedAt
                                                      delay:MIN(30.0, 240 - elapsed)

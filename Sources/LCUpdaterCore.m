@@ -278,11 +278,12 @@ NSString *LCUpdaterHomePath(void) {
     [[LCUpdaterService sharedService] loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         if (snapshot) {
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-            // An already-open page must paint the cached list now,
-            // not wait for the network refresh to land.
-            [[NSNotificationCenter defaultCenter]
-                postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                              object:snapshot];
+            // No re-post: publishSnapshot is the sole broadcast.
+            // This completion can hold an unpublished cache paint
+            // (refresh already in flight) or a superseded
+            // snapshot; re-posting it regressed every page.
+            // Pages paint the cache provisionally themselves and
+            // the publish broadcast replaces it.
         }
     }];
     [self refreshInBackground];
@@ -403,9 +404,9 @@ NSString *LCUpdaterHomePath(void) {
             }
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
-        [[NSNotificationCenter defaultCenter]
-            postNotificationName:LCUpdaterSnapshotDidRefreshNotification
-                          object:snapshot];
+        // No re-post (see loadCachedSnapshot above): the
+        // publish broadcast already carried this snapshot, or
+        // a newer publish superseded it.
         LCUpdaterEvaluateUpdateNotification();
     };
     if (autoCheckDue) {

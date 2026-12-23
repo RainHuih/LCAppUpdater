@@ -40,6 +40,12 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSnapshotDidRefreshNotification;
 /// Notification coalescing waits on this leg like the tweak and
 /// plugin legs instead of announcing a partial set.
 @property (atomic, assign, readonly) BOOL refreshInFlight;
+/// A single-source retry load (or its full-refresh fallback)
+/// is in flight. Retry watchdogs re-arm on this too: the
+/// load is slot/deadline-bound (~75 s) plus a possible
+/// fallback build, so a flat 90 s watchdog expired under a
+/// legitimate retry.
+@property (atomic, assign, readonly) BOOL singleSourceRefreshInFlight;
 /// Configuration written outside the service (a config
 /// restore replacing sources/bindings/disabled sources, or
 /// the ignored/followed/baseline classification state a

@@ -934,10 +934,15 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
                                         fetchStart)) {
             return;
         }
-        // Stamp every accepted write, marker unchanged or
-        // not: the stamp is what blocks an older-start
-        // fetch carrying the opposite value.
-        stamps[key] = @([NSDate date].timeIntervalSince1970);
+        // Stamp every accepted write with the FETCH START,
+        // not completion time: a completion-time stamp
+        // blocked a newer-start fetch that finished after
+        // an older-start one (its start predated the stamp),
+        // and re-applying a cached payload advanced the
+        // stamp to now on every paint. Nil fetchStart (the
+        // unconditional removal writer) stamps now.
+        stamps[key] = @((fetchStart ?: [NSDate date])
+                            .timeIntervalSince1970);
         if (stamps.count > 1000) {
             NSArray<NSString *> *ranked =
                 [stamps.allKeys sortedArrayUsingComparator:
@@ -3007,6 +3012,44 @@ static NSString * const kSourceHealthDefaultsKey =
         }
     }
 }
+/// Whether any GitHub source recorded a health success
+/// from a fetch that started after `fetchStart` (the stamp
+/// field; legacy entries fall back to lastSuccess). Used to
+/// suppress a stale rate-limit pause.
+- (BOOL)gitHubSuccessRecordedSince:(NSDate * _Nullable)fetchStart {
+    if (!fetchStart) {
+        return NO;
+    }
+    NSDictionary *all = LCSafeDictionary(
+        [[self defaults] dictionaryForKey:kSourceHealthDefaultsKey]);
+    for (NSString *key in all) {
+        // GitHub health keys only: a JSON source succeeding
+        // says nothing about the GitHub API limit.
+        if (![key hasPrefix:@"gh:"]) {
+            continue;
+        }
+        NSDictionary *entry = LCSafeDictionary(all[key]);
+        NSTimeInterval stamp =
+            LCSafeNumber(entry[@"stamp"]).doubleValue;
+        NSTimeInterval success =
+            LCSafeNumber(entry[@"lastSuccess"]).doubleValue;
+        NSTimeInterval failure =
+            LCSafeNumber(entry[@"lastFailure"]).doubleValue;
+        NSTimeInterval recordedStart =
+            stamp > 0 ? stamp : success;
+        if (success > 0 && success >= failure &&
+            recordedStart >
+                fetchStart.timeIntervalSince1970) {
+            return YES;
+        }
+    }
+    return NO;
+}
+- (BOOL)singleSourceRefreshInFlight {
+    @synchronized (_persistLock) {
+        return _singleSourceRefreshWaiters.count > 0;
+    }
+}
 - (void)recordHealthForStatus:(LCSourceStatus *)status
                       success:(BOOL)success
                          date:(NSDate *)date
@@ -3041,14 +3084,49 @@ static NSString * const kSourceHealthDefaultsKey =
         // start belongs to a newer fetch, and this
         // older-start fetch finishing late (deadline or
         // not) must not overwrite it or its error text.
-        NSTimeInterval storedStamp = MAX(
-            LCSafeNumber(entry[@"lastSuccess"]).doubleValue,
-            LCSafeNumber(entry[@"lastFailure"]).doubleValue);
+        // Compare fetch-start stamps: entry[@"stamp"] is the
+        // start of the fetch that last recorded health.
+        // Legacy entries have no stamp field; their
+        // success/failure times are the fallback. Persisting
+        // completion times as the guard stamp blocked a
+        // newer-start fetch finishing after an older-start
+        // one.
+        NSTimeInterval storedStamp =
+            LCSafeNumber(entry[@"stamp"]).doubleValue;
+        if (storedStamp <= 0) {
+            storedStamp = MAX(
+                LCSafeNumber(entry[@"lastSuccess"]).doubleValue,
+                LCSafeNumber(entry[@"lastFailure"]).doubleValue);
+        }
         if (!LCUpdaterStampWriteAllowed(storedStamp,
                                         fetchStart)) {
-            [self applyStoredHealthToStatus:status];
+            // Blocked: a newer fetch already recorded health.
+            // Never flip this status against that verdict: a
+            // blocked success must not restore the stored
+            // failure as its error, and a blocked failure
+            // must not error over a stored newer success.
+            NSTimeInterval storedSuccess =
+                LCSafeNumber(entry[@"lastSuccess"]).doubleValue;
+            NSTimeInterval storedFailure =
+                LCSafeNumber(entry[@"lastFailure"]).doubleValue;
+            if (success) {
+                status.errorMessage = nil;
+                status.error = nil;
+                status.lastSuccessAt = date;
+            } else if (storedSuccess >= storedFailure &&
+                       storedSuccess > 0) {
+                status.errorMessage = nil;
+                status.error = nil;
+                status.lastSuccessAt =
+                    [NSDate dateWithTimeIntervalSince1970:
+                                storedSuccess];
+            } else {
+                [self applyStoredHealthToStatus:status];
+            }
             return;
         }
+        entry[@"stamp"] = @((fetchStart ?: date)
+                                .timeIntervalSince1970);
         if (success) {
             status.lastSuccessAt = date;
         } else {
@@ -3846,6 +3924,18 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
         if (![data writeToURL:cacheURL atomically:YES]) {
             return NO;
+        }
+        if (fetchStart) {
+            // Persist the fetch START as the cache mtime, the
+            // stamp every later guard compares against: a
+            // completion-time mtime blocked a newer-start
+            // fetch finishing after an older-start one, and
+            // cached-marker applies advanced from it. Age/TTL
+            // reads stay conservative (start <= completion).
+            [[NSFileManager defaultManager]
+                setAttributes:@{NSFileModificationDate: fetchStart}
+                 ofItemAtPath:cacheURL.path
+                        error:nil];
         }
         if (redirectBase) {
             [self persistRedirectBase:redirectBase
@@ -4903,10 +4993,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             (response.statusCode == 403 &&
              [LCUpdaterSelfUpdate responseIndicatesGitHubRateLimit:response data:data]);
         if (rateLimited &&
-            !(deadline && deadline.timeIntervalSinceNow <= 0)) {
+            !(deadline && deadline.timeIntervalSinceNow <= 0) &&
+            ![self gitHubSuccessRecordedSince:fetchStart]) {
             // A zombie's late 403/429 must not pause GitHub
             // checks now: a newer build may already have
-            // succeeded against the API since.
+            // succeeded against the API since. Deadline alone
+            // was not enough — an in-deadline older-start
+            // fetch landing after a newer success still
+            // paused everything for 15 minutes.
             [LCUpdaterSelfUpdate noteGitHubRateLimited];
         }
         error = [self errorWithCode:response.statusCode

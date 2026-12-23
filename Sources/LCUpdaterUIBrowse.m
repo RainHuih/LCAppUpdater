@@ -229,6 +229,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     NSUInteger _retryGeneration;
     NSArray<NSString *> *_lastReloadedEntryKeys; // C08
     BOOL _contentLoadInFlight;
+    /// Showing an unpublished disk-cache paint (cold race:
+    /// refresh already in flight, so loadCachedSnapshot
+    /// could not publish). Display only — no badge or
+    /// decisions from it — replaced by the first publish.
+    BOOL _provisionalSnapshot;
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
     NSDate *_lastContentLoadCompletion;
@@ -683,6 +688,21 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    [self applySnapshot:snapshot provisional:NO];
+}
+/// Explicit provisional paint for the disk-cache snapshot
+/// when nothing is published yet. Without this the cold
+/// race (Core's refresh already in flight) refused the
+/// cache paint entirely and Browse sat empty until the
+/// network build landed.
+- (void)applyProvisionalSnapshot:(LCUpdaterSnapshot *)snapshot {
+    if (!snapshot || (_snapshot && !_provisionalSnapshot)) {
+        return;
+    }
+    [self applySnapshot:snapshot provisional:YES];
+}
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
+          provisional:(BOOL)provisional {
     // Only the published snapshot may be shown: a completion
     // can hold an unpublished disk-cache paint, an
     // early-released base, or a snapshot a newer publish
@@ -695,7 +715,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     // landing here, so ending refreshing is always safe.
     LCUpdaterSnapshot *latest =
         [LCUpdaterService sharedService].latestSnapshot;
-    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+    if (provisional && latest) {
+        // A publish landed first: it wins, provisional is moot.
+        provisional = NO;
+        snapshot = latest;
+    }
+    if (!provisional &&
+        !LCUpdaterSnapshotIsPublished(snapshot, latest)) {
         if (!latest) {
             [self endRefreshingUnlessManualRefreshInFlight];
             [self applyFilter];
@@ -703,8 +729,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         }
         snapshot = latest;
     }
+    _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
-    if (!_retrying && signature.length &&
+    if (!_retrying && !_provisionalSnapshot && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
         [self endRefreshingUnlessManualRefreshInFlight];
         // Empty-state unstick: ensureContentLoaded /
@@ -859,7 +886,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         LCUpdaterBrowseViewController *controller = weakSelf;
         if (cached && (cached.jsonStatuses.count +
                        cached.gitHubStatuses.count) > 0) {
-            [controller applySnapshot:cached];
+            [controller applyProvisionalSnapshot:cached];
         }
         [[LCUpdaterService sharedService]
             refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
@@ -868,7 +895,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
                 inner->_contentLoadInFlight = NO;
                 inner->_lastContentLoadCompletion = [NSDate date];
             }
-            [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+            if (snapshot ==
+                [LCUpdaterService sharedService].latestSnapshot) {
+                [[LCUpdaterUI sharedUI]
+                    updateBadgeWithSnapshot:snapshot];
+            }
             [inner applySnapshot:snapshot];
         }];
     }];
@@ -1770,7 +1801,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         NSTimeInterval elapsed =
             [[NSDate date] timeIntervalSinceDate:startedAt];
         if (elapsed < 240 &&
-            [LCUpdaterService sharedService].refreshInFlight) {
+            ([LCUpdaterService sharedService].refreshInFlight ||
+             [LCUpdaterService sharedService]
+                 .singleSourceRefreshInFlight)) {
             [controller armRetryWatchdogGeneration:generation
                                          startedAt:startedAt
                                              delay:MIN(30.0, 240 - elapsed)];
@@ -1795,9 +1828,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _retrySourceKey = [LCUpdaterSourceKeyForStatus(selected) copy];
     NSUInteger generation = ++_retryGeneration;
     [self applyFilter];
+    // 120 s initial: slot wait (75 s deadline) + fetch +
+    // possible full-refresh fallback legitimately exceeds
+    // the old 90 s; generation guard keeps a late expiry
+    // from clearing a newer retry.
     [self armRetryWatchdogGeneration:generation
                            startedAt:[NSDate date]
-                               delay:90];
+                               delay:120];
     NSString *sourceKey = [_retrySourceKey copy];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] refreshSingleSourceWithStatus:selected

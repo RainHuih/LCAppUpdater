@@ -1691,9 +1691,12 @@ int main(void) {
                   "legacy zombie missing cache blocked");
         }
 
-        // Health/marker stamps: a stamp newer than fetch
-        // start blocks the older-start fetch; equal/older/no
-        // stamp and unconditional writers pass.
+        // Health/marker stamps are FETCH-START stamps: a
+        // stamp newer than fetch start blocks the older-start
+        // fetch; equal/older/no stamp and unconditional
+        // writers pass. An older-start fetch that completed
+        // late (stamp = its start, 900) must not block a
+        // newer-start fetch (1000) finishing after it.
         {
             NSDate *start =
                 [NSDate dateWithTimeIntervalSince1970:1000];
@@ -1707,6 +1710,8 @@ int main(void) {
                   "newer stamp blocks older-start fetch");
             CHECK(LCUpdaterStampWriteAllowed(1001, nil),
                   "unconditional writer always stamps");
+            CHECK(LCUpdaterStampWriteAllowed(900, start),
+                  "late completion of older-start fetch does not block newer start");
         }
 
         // Deletion tombstone: a fetch started before the
