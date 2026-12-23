@@ -231,7 +231,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     BOOL _contentLoadInFlight;
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
-    NSDate *_lastContentLoadAttempt;
+    NSDate *_lastContentLoadCompletion;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -671,12 +671,22 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     [self.view setNeedsLayout];
 }
 
+/// The pull-to-refresh spinner is owned by manualRefresh:
+/// only its completion (or watchdog) may end it. An
+/// intermediate snapshot (cached paint, badge poll, another
+/// caller's refresh) landing mid-manual-refresh must not
+/// stop the spinner while the forced build is still running.
+- (void)endRefreshingUnlessManualRefreshInFlight {
+    if (_manualRefreshInFlight) { return; }
+    [_tableRefresh endRefreshing];
+    [_collectionRefresh endRefreshing];
+}
+
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
     if (!_retrying && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
-        [_tableRefresh endRefreshing];
-        [_collectionRefresh endRefreshing];
+        [self endRefreshingUnlessManualRefreshInFlight];
         return; // badge-poll tick with no display change
     }
     _lastDisplaySignature = signature;
@@ -691,8 +701,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     _snapshotGeneration++;
     _displayMapSignature = nil;
     [_resolutionCache removeAllObjects];
-    [_tableRefresh endRefreshing];
-    [_collectionRefresh endRefreshing];
+    [self endRefreshingUnlessManualRefreshInFlight];
     [_topCollapser refreshMetrics];
     NSArray *allSources = [(_snapshot.jsonStatuses ?: @[]) arrayByAddingObjectsFromArray:_snapshot.gitHubStatuses ?: @[]];
     NSMutableArray<LCSourceStatus *> *enabledSources = [NSMutableArray array];
@@ -748,16 +757,30 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 /// until a manual pull finished a full forced refresh.
 - (void)ensureContentLoaded {
     if (_contentLoadInFlight || _manualRefreshInFlight) { return; }
-    if (_snapshot && _sources.count > 0) { return; }
     NSUInteger savedCount =
         [[LCUpdaterService sharedService] jsonSourceURLs].count +
         [[LCUpdaterService sharedService] gitHubRepos].count;
-    if (_snapshot && savedCount == 0) { return; }
-    if (_snapshot && _lastContentLoadAttempt &&
-        [[NSDate date] timeIntervalSinceDate:_lastContentLoadAttempt] < 60) {
+    // Count every status in the snapshot, disabled included:
+    // _sources is enabled-only, so an all-disabled snapshot
+    // read as "not loaded" and re-ran this load on every
+    // appearance past the throttle. A snapshot accounting
+    // for every saved source is loaded, whatever its mix of
+    // enabled/disabled/failed; a partial one (disk-cache
+    // subset) still falls through and gets filled.
+    NSUInteger snapshotStatusCount = _snapshot
+        ? _snapshot.jsonStatuses.count +
+              _snapshot.gitHubStatuses.count
+        : 0;
+    if (_snapshot && snapshotStatusCount >= savedCount) { return; }
+    // Throttle from the previous load's completion, and
+    // throttle a nil/empty result too: stamping the attempt
+    // let a load longer than the window re-fire on the next
+    // appearance, and requiring a snapshot let a nil result
+    // retry on every appearance with no window at all.
+    if (_lastContentLoadCompletion &&
+        [[NSDate date] timeIntervalSinceDate:_lastContentLoadCompletion] < 60) {
         return;
     }
-    _lastContentLoadAttempt = [NSDate date];
     _contentLoadInFlight = YES;
     [self applyFilter];
     __weak typeof(self) weakSelf = self;
@@ -774,7 +797,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         [[LCUpdaterService sharedService]
             refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
             LCUpdaterBrowseViewController *inner = weakSelf;
-            if (inner) { inner->_contentLoadInFlight = NO; }
+            if (inner) {
+                inner->_contentLoadInFlight = NO;
+                inner->_lastContentLoadCompletion = [NSDate date];
+            }
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
             [[NSNotificationCenter defaultCenter]
                 postNotificationName:LCUpdaterSnapshotDidRefreshNotification
@@ -782,6 +808,56 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
             [inner applySnapshot:snapshot];
         }];
     }];
+}
+
+/// Watchdog: never strand the refresh control spinning,
+/// but never kill it mid-refresh either. One build is
+/// bounded at 75 s, yet a manual refresh can chain builds
+/// (join a weaker build, then the pending forced one; stale
+/// rebuilds), so a flat 90 s expiry fired while the service
+/// was still refreshing — spinner stopped and the empty
+/// state flipped from Loading to "Sources are empty" under
+/// a live refresh. Re-arm while the service reports a
+/// refresh in flight, capped at 240 s total so a truly lost
+/// completion still releases the control. One 2 s grace
+/// recheck before expiring on a quiet service: between two
+/// chained builds refreshInFlight flips NO then YES on the
+/// refresh queue, and expiring inside that gap (or while
+/// the completion is still queued on main) would stop the
+/// spinner a beat before the real completion lands.
+- (void)armManualRefreshWatchdogGeneration:(NSUInteger)generation
+                                 startedAt:(NSDate *)startedAt
+                                     delay:(NSTimeInterval)delay
+                           graceRechecked:(BOOL)graceRechecked {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_manualRefreshGeneration != generation ||
+            !controller->_manualRefreshInFlight) { return; }
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (elapsed < 240 &&
+            [LCUpdaterService sharedService].refreshInFlight) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(30.0, 240 - elapsed)
+                                           graceRechecked:NO];
+            return;
+        }
+        if (elapsed < 240 && !graceRechecked) {
+            [controller armManualRefreshWatchdogGeneration:generation
+                                                 startedAt:startedAt
+                                                     delay:MIN(2.0, 240 - elapsed)
+                                           graceRechecked:YES];
+            return;
+        }
+        controller->_manualRefreshInFlight = NO;
+        [controller->_tableRefresh endRefreshing];
+        [controller->_collectionRefresh endRefreshing];
+        [controller applyFilter];
+    });
 }
 
 - (void)manualRefresh {
@@ -793,19 +869,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     _manualRefreshInFlight = YES;
     NSUInteger generation = ++_manualRefreshGeneration;
     [self applyFilter];
-    // Watchdog: never strand the refresh control spinning.
+    [self armManualRefreshWatchdogGeneration:generation
+                                   startedAt:[NSDate date]
+                                       delay:90
+                             graceRechecked:NO];
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-        (int64_t)(90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        LCUpdaterBrowseViewController *controller = weakSelf;
-        if (!controller ||
-            controller->_manualRefreshGeneration != generation ||
-            !controller->_manualRefreshInFlight) { return; }
-        controller->_manualRefreshInFlight = NO;
-        [controller->_tableRefresh endRefreshing];
-        [controller->_collectionRefresh endRefreshing];
-        [controller applyFilter];
-    });
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterBrowseViewController *controller = weakSelf;
         if (!controller) { return; }
@@ -1438,7 +1506,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         _entries.count);
     // Empty while loading is Loading, never "Sources are
     // empty" — that is only honest for a finished snapshot.
-    if ((_contentLoadInFlight || _manualRefreshInFlight) &&
+    // The service flag covers the tail past the manual
+    // watchdog's cap (and refreshes this page did not start):
+    // the empty state must not flip mid-refresh just because
+    // this controller stopped owning the spinner.
+    if ((_contentLoadInFlight || _manualRefreshInFlight ||
+         [LCUpdaterService sharedService].refreshInFlight) &&
         _entries.count == 0 &&
         (_browseState.state == LCUpdaterBrowsePresentationStateNoSources ||
          _browseState.state == LCUpdaterBrowsePresentationStateEmptyAllSources)) {

@@ -262,6 +262,11 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     LCUpdaterRefreshMode _pendingMode;
     BOOL _hasPendingMode;
     NSMutableArray *_refreshWaiters;
+    // Service-wide cap on concurrent source fetches (see
+    // buildSnapshotForced): shared across builds so late
+    // finishers from a timed-out build still count against
+    // the cap instead of the next build minting a fresh six.
+    dispatch_semaphore_t _fetchSlots;
     // Authorization keys with a redeem/recovery in flight:
     // one at a time per source, held to completion, so a
     // cancelled waiting card cannot leave work running that a
@@ -302,6 +307,7 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
               object:nil];
         _refreshStateQueue = dispatch_queue_create("com.lcappupdater.refresh", DISPATCH_QUEUE_SERIAL);
         _refreshWaiters = [NSMutableArray array];
+        _fetchSlots = dispatch_semaphore_create(6);
         _unlockInFlightKeys = [NSMutableSet set];
     }
     return self;
@@ -4590,8 +4596,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
              completion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
     dispatch_async(_refreshStateQueue, ^{
         if (completion) {
+            // Record the state generation at arrival: a waiter
+            // that arrived after a state change (toggle /
+            // ignore / unlock) must not be early-released by
+            // a build classified from before that change,
+            // however strong that build's mode is.
             [self->_refreshWaiters addObject:@{
                 @"mode": @(mode),
+                @"generation": @([self stateGeneration]),
                 @"block": [completion copy],
             }];
         }
@@ -4700,10 +4712,18 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // stronger pending rebuild follows; holding them
                 // let repeated stronger requests starve the
                 // original caller (pull-to-refresh spinner).
+                // Satisfies means mode AND generation: a waiter
+                // that arrived after a state change this build
+                // predates (waiter generation > build
+                // generation) is held for the pending rebuild
+                // its arrival scheduled, never handed this
+                // build's pre-change snapshot.
                 NSMutableArray *ready = [NSMutableArray array];
                 NSMutableArray *held = [NSMutableArray array];
                 for (NSDictionary *waiter in self->_refreshWaiters) {
-                    if ([waiter[@"mode"] integerValue] <= mode) {
+                    if ([waiter[@"mode"] integerValue] <= mode &&
+                        [waiter[@"generation"] unsignedIntegerValue] <=
+                            generation) {
                         [ready addObject:waiter[@"block"]];
                     } else { [held addObject:waiter]; }
                 }
@@ -4730,6 +4750,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     return;
                 }
                 // Defensive: never strand a held completion.
+                // With no pending rebuild there is nothing
+                // fresher coming (held here means the stale-
+                // rebuild cap was hit), so release with the
+                // currently published snapshot.
                 NSMutableArray *waiters = [NSMutableArray array];
                 for (NSDictionary *waiter in self->_refreshWaiters) {
                     [waiters addObject:waiter[@"block"]];
@@ -5189,6 +5213,26 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     return map;
 }
 
+/// Degraded copy of a previous/cached status standing in for
+/// a fetch that timed out: apps kept, but provenance must not
+/// claim this build fetched anything — payloadSuccessfullyFetched
+/// NO (follow baselines must not seed from it), usedCache YES,
+/// and the timeout as the structured error, replacing whatever
+/// error (or clean bill) the status carried before. The
+/// published snapshot's status is never mutated: shallow copy.
+- (LCSourceStatus *)timeoutFallbackStatusFromStatus:(LCSourceStatus *)status {
+    LCSourceStatus *fallback = [status shallowCopy];
+    fallback.enabled = YES;
+    fallback.apps = status.apps ?: @[];
+    fallback.appCount = fallback.apps.count;
+    fallback.usedCache = YES;
+    fallback.payloadSuccessfullyFetched = NO;
+    [self setErrorForStatus:fallback
+                      error:nil
+                 messageKey:@"Source refresh timed out"];
+    return fallback;
+}
+
 /// `forced` = the user asked for a refresh: every source is re-fetched.
 /// Otherwise a source younger than the Settings TTL is taken from the
 /// previous snapshot, then from its (shared) cache file, and only then
@@ -5208,8 +5252,16 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     NSObject *lock = [[NSObject alloc] init];
     // Cap concurrent source fetches: each blocks a thread on a
     // semaphore inside sendRequest, so unbounded sources mean
-    // unbounded threads.
-    dispatch_semaphore_t fetchSlots = dispatch_semaphore_create(6);
+    // unbounded threads. The semaphore is service-shared, not
+    // per-build: a build that hits the bounded wait below
+    // leaves late finishers still fetching, and a per-build
+    // semaphore let the next build add six more on top of
+    // them, compounding across repeated timeouts. No fetch
+    // path re-acquires a slot while holding one (loads never
+    // start a build), so sharing cannot self-deadlock; a
+    // queued fetch whose build already timed out simply runs
+    // late into the pre-copy arrays, as before.
+    dispatch_semaphore_t fetchSlots = _fetchSlots;
 
     for (NSURL *url in jsonURLs) {
         if (![self isJSONSourceEnabled:url]) {
@@ -5311,15 +5363,30 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             if (![self isJSONSourceEnabled:url]) { continue; }
             NSString *key = LCUpdaterCanonicalArchiveURLString(url) ?: @"";
             if ([present containsObject:key]) { continue; }
-            LCSourceStatus *fallback = previous[key];
-            if (fallback && ![self cachedStatus:fallback usableForJSONSource:url]) { fallback = nil; }
+            // An empty or disabled previous status is a
+            // placeholder, not data: it must fall through to
+            // the disk cache instead of posing as this
+            // source's (empty, error-free) result while a
+            // usable cache sits on disk. Only a previous
+            // status actually carrying apps is a candidate,
+            // and a disabled one only after the cache misses.
+            LCSourceStatus *previousStatus = previous[key];
+            if (previousStatus &&
+                ![self cachedStatus:previousStatus usableForJSONSource:url]) {
+                previousStatus = nil;
+            }
+            LCSourceStatus *fallback =
+                (previousStatus.enabled && previousStatus.apps.count)
+                    ? previousStatus : nil;
             if (!fallback) {
                 fallback = [self cachedStatusForJSONSource:url];
                 if (fallback && ![self cachedStatus:fallback usableForJSONSource:url]) { fallback = nil; }
             }
+            if (!fallback && previousStatus.apps.count) {
+                fallback = previousStatus;
+            }
             if (fallback) {
-                fallback = [fallback shallowCopy];
-                fallback.enabled = YES;
+                fallback = [self timeoutFallbackStatusFromStatus:fallback];
                 [jsonStatuses addObject:fallback];
                 [library addObjectsFromArray:fallback.apps];
             } else {
@@ -5329,7 +5396,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 status.isGitHub = NO;
                 status.enabled = YES;
                 status.apps = @[];
-                status.errorMessage = LCLocalized(@"Source refresh timed out");
+                status.appCount = 0;
+                status.usedCache = NO;
+                status.payloadSuccessfullyFetched = NO;
+                [self setErrorForStatus:status
+                                  error:nil
+                             messageKey:@"Source refresh timed out"];
                 [jsonStatuses addObject:status];
             }
         }
@@ -5342,18 +5414,36 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             if (![self isGitHubSourceEnabled:repo.fullName]) { continue; }
             NSString *key = LCUpdaterGitHubSourceKey(repo.fullName) ?: @"";
             if ([present containsObject:key]) { continue; }
-            LCSourceStatus *fallback = previous[key] ?:
-                [self cachedStatusForGitHubRepo:repo installed:installed];
+            // Same placeholder rule as JSON above: an empty
+            // or disabled previous status falls through to
+            // the disk cache; a disabled status carrying apps
+            // is only the last resort after a cache miss.
+            LCSourceStatus *previousStatus = previous[key];
+            LCSourceStatus *fallback =
+                (previousStatus.enabled && previousStatus.apps.count)
+                    ? previousStatus : nil;
+            if (!fallback) {
+                fallback = [self cachedStatusForGitHubRepo:repo
+                                                 installed:installed];
+            }
+            if (!fallback && previousStatus.apps.count) {
+                fallback = previousStatus;
+            }
             if (fallback) {
-                fallback = [fallback shallowCopy];
-                fallback.enabled = YES;
+                fallback = [self timeoutFallbackStatusFromStatus:fallback];
                 [gitHubStatuses addObject:fallback];
                 [library addObjectsFromArray:fallback.apps];
             } else {
                 LCSourceStatus *status = [[LCSourceStatus alloc] init];
                 [self prepareStatus:status forGitHubRepo:repo];
                 status.enabled = YES;
-                status.errorMessage = LCLocalized(@"Source refresh timed out");
+                status.apps = @[];
+                status.appCount = 0;
+                status.usedCache = NO;
+                status.payloadSuccessfullyFetched = NO;
+                [self setErrorForStatus:status
+                                  error:nil
+                             messageKey:@"Source refresh timed out"];
                 [gitHubStatuses addObject:status];
             }
         }
