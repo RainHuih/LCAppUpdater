@@ -221,6 +221,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"List": @"列表",
             @"Load Saved Sources": @"加载已保存的软件源",
             @"Loading sources": @"正在加载软件源",
+            @"Source refresh timed out": @"软件源刷新超时",
             @"Name A–Z": @"名称 A–Z",
             @"New sources: %lu": @"新增软件源：%lu",
             @"No apps in this source": @"此软件源没有应用",

@@ -4590,7 +4590,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
              completion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
     dispatch_async(_refreshStateQueue, ^{
         if (completion) {
-            [self->_refreshWaiters addObject:[completion copy]];
+            [self->_refreshWaiters addObject:@{
+                @"mode": @(mode),
+                @"block": [completion copy],
+            }];
         }
         if (self->_refreshing) {
             // A stronger request schedules a rebuild; so does any
@@ -4693,6 +4696,25 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     return;
                 }
                 self->_staleRebuilds = 0;
+                // Release waiters this build satisfies even if a
+                // stronger pending rebuild follows; holding them
+                // let repeated stronger requests starve the
+                // original caller (pull-to-refresh spinner).
+                NSMutableArray *ready = [NSMutableArray array];
+                NSMutableArray *held = [NSMutableArray array];
+                for (NSDictionary *waiter in self->_refreshWaiters) {
+                    if ([waiter[@"mode"] integerValue] <= mode) {
+                        [ready addObject:waiter[@"block"]];
+                    } else { [held addObject:waiter]; }
+                }
+                [self->_refreshWaiters setArray:held];
+                if (ready.count) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        for (void (^block)(LCUpdaterSnapshot *) in ready) {
+                            block(published);
+                        }
+                    });
+                }
                 self->_refreshing = NO;
                 self.refreshInFlight = self->_hasPendingMode;
                 if (self->_hasPendingMode) {
@@ -4707,15 +4729,19 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     [self runBuildMode:pending];
                     return;
                 }
-                NSArray *waiters =
-                    [self->_refreshWaiters copy];
+                // Defensive: never strand a held completion.
+                NSMutableArray *waiters = [NSMutableArray array];
+                for (NSDictionary *waiter in self->_refreshWaiters) {
+                    [waiters addObject:waiter[@"block"]];
+                }
                 [self->_refreshWaiters removeAllObjects];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    for (void (^block)(LCUpdaterSnapshot *)
-                             in waiters) {
-                        block(published);
-                    }
-                });
+                if (waiters.count) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        for (void (^block)(LCUpdaterSnapshot *) in waiters) {
+                            block(published);
+                        }
+                    });
+                }
             });
         });
     });
@@ -5262,15 +5288,75 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             }
         });
     }
-    // Bounded wait: a hung source must not hang the refresh
-    // forever. Late finishers still append under lock; the
-    // snapshot below may miss them, next refresh picks them up.
+    // Bounded wait: 75 s covers two request-timeout waves at
+    // the 6-fetch cap; 180 s read as a stuck spinner. Missing
+    // sources are filled from previous/cache or an explicit
+    // timeout status, never dropped (that left Sources on
+    // All (0) / "Sources are empty" despite configured
+    // sources). Late finishers append to pre-copy arrays.
     dispatch_group_wait(group,
-        dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC));
+        dispatch_time(DISPATCH_TIME_NOW, 75 * NSEC_PER_SEC));
     @synchronized (lock) {
         jsonStatuses = [jsonStatuses mutableCopy];
         gitHubStatuses = [gitHubStatuses mutableCopy];
         library = [library mutableCopy];
+    }
+    {
+        NSMutableSet<NSString *> *present = [NSMutableSet set];
+        for (LCSourceStatus *status in jsonStatuses) {
+            NSString *key = LCUpdaterCanonicalArchiveURLString(status.url);
+            if (key.length) { [present addObject:key]; }
+        }
+        for (NSURL *url in jsonURLs) {
+            if (![self isJSONSourceEnabled:url]) { continue; }
+            NSString *key = LCUpdaterCanonicalArchiveURLString(url) ?: @"";
+            if ([present containsObject:key]) { continue; }
+            LCSourceStatus *fallback = previous[key];
+            if (fallback && ![self cachedStatus:fallback usableForJSONSource:url]) { fallback = nil; }
+            if (!fallback) {
+                fallback = [self cachedStatusForJSONSource:url];
+                if (fallback && ![self cachedStatus:fallback usableForJSONSource:url]) { fallback = nil; }
+            }
+            if (fallback) {
+                fallback = [fallback shallowCopy];
+                fallback.enabled = YES;
+                [jsonStatuses addObject:fallback];
+                [library addObjectsFromArray:fallback.apps];
+            } else {
+                LCSourceStatus *status = [[LCSourceStatus alloc] init];
+                status.url = url;
+                status.name = url.host.length ? url.host : LCLocalized(@"JSON Source");
+                status.isGitHub = NO;
+                status.enabled = YES;
+                status.apps = @[];
+                status.errorMessage = LCLocalized(@"Source refresh timed out");
+                [jsonStatuses addObject:status];
+            }
+        }
+        [present removeAllObjects];
+        for (LCSourceStatus *status in gitHubStatuses) {
+            NSString *key = LCUpdaterGitHubSourceKey(status.gitHubFullName);
+            if (key.length) { [present addObject:key]; }
+        }
+        for (LCGitHubRepo *repo in repos) {
+            if (![self isGitHubSourceEnabled:repo.fullName]) { continue; }
+            NSString *key = LCUpdaterGitHubSourceKey(repo.fullName) ?: @"";
+            if ([present containsObject:key]) { continue; }
+            LCSourceStatus *fallback = previous[key] ?:
+                [self cachedStatusForGitHubRepo:repo installed:installed];
+            if (fallback) {
+                fallback = [fallback shallowCopy];
+                fallback.enabled = YES;
+                [gitHubStatuses addObject:fallback];
+                [library addObjectsFromArray:fallback.apps];
+            } else {
+                LCSourceStatus *status = [[LCSourceStatus alloc] init];
+                [self prepareStatus:status forGitHubRepo:repo];
+                status.enabled = YES;
+                status.errorMessage = LCLocalized(@"Source refresh timed out");
+                [gitHubStatuses addObject:status];
+            }
+        }
     }
 
     [jsonStatuses sortUsingComparator:^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {

@@ -8,6 +8,16 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Sources page no longer gets stuck on All (0) /
+  "Sources are empty" with a spinning refresh control:
+  cache-first paint like Installed, loading state while
+  refreshing, timed-out sources keep previous/cached
+  status instead of vanishing, and refresh completions
+  are not starved by stronger pending rebuilds.
+- Sources 页不再卡在 All (0) /「软件源还是空的」且刷新
+  一直转：同 Installed 先显示缓存，刷新中显示加载状态，
+  超时源保留上次/缓存状态，刷新回调不被待重建饿死。
+
 - EN: Fixed a crash when auto-translation triggered on entering
   an app overview page (#38): translation reloads are deferred
   out of page load/layout, auto-translate failures no longer

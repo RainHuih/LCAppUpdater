@@ -228,6 +228,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     NSString *_retrySourceKey;
     NSUInteger _retryGeneration;
     NSArray<NSString *> *_lastReloadedEntryKeys; // C08
+    BOOL _contentLoadInFlight;
+    BOOL _manualRefreshInFlight;
+    NSUInteger _manualRefreshGeneration;
+    NSDate *_lastContentLoadAttempt;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -456,6 +460,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     [self.view layoutIfNeeded];
     [_topCollapser registerScrollView:_tableView];
     [_topCollapser registerScrollView:_collectionView];
+    [self ensureContentLoaded];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(contentSizeCategoryDidChange:)
@@ -485,6 +490,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         }
         [self applyFilter];
     }
+    [self ensureContentLoaded];
     dispatch_async(dispatch_get_main_queue(), ^{
         [self scrollSelectedPillIntoViewAnimated:NO];
     });
@@ -736,17 +742,75 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     }
 }
 
+/// Cache-first load mirroring Installed (beta.2): Sources
+/// only applied latestSnapshot, so cold open / an empty
+/// timed-out snapshot sat on All (0) / "Sources are empty"
+/// until a manual pull finished a full forced refresh.
+- (void)ensureContentLoaded {
+    if (_contentLoadInFlight || _manualRefreshInFlight) { return; }
+    if (_snapshot && _sources.count > 0) { return; }
+    NSUInteger savedCount =
+        [[LCUpdaterService sharedService] jsonSourceURLs].count +
+        [[LCUpdaterService sharedService] gitHubRepos].count;
+    if (_snapshot && savedCount == 0) { return; }
+    if (_snapshot && _lastContentLoadAttempt &&
+        [[NSDate date] timeIntervalSinceDate:_lastContentLoadAttempt] < 60) {
+        return;
+    }
+    _lastContentLoadAttempt = [NSDate date];
+    _contentLoadInFlight = YES;
+    [self applyFilter];
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService]
+        loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (cached && (cached.jsonStatuses.count +
+                       cached.gitHubStatuses.count) > 0) {
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                              object:cached];
+            [controller applySnapshot:cached];
+        }
+        [[LCUpdaterService sharedService]
+            refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+            LCUpdaterBrowseViewController *inner = weakSelf;
+            if (inner) { inner->_contentLoadInFlight = NO; }
+            [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:LCUpdaterSnapshotDidRefreshNotification
+                              object:snapshot];
+            [inner applySnapshot:snapshot];
+        }];
+    }];
+}
+
 - (void)manualRefresh {
     if (_layout == LCUpdaterBrowseLayoutList || _entries.count == 0) {
         [_tableRefresh beginRefreshing];
     } else {
         [_collectionRefresh beginRefreshing];
     }
+    _manualRefreshInFlight = YES;
+    NSUInteger generation = ++_manualRefreshGeneration;
+    [self applyFilter];
+    // Watchdog: never strand the refresh control spinning.
     __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_manualRefreshGeneration != generation ||
+            !controller->_manualRefreshInFlight) { return; }
+        controller->_manualRefreshInFlight = NO;
+        [controller->_tableRefresh endRefreshing];
+        [controller->_collectionRefresh endRefreshing];
+        [controller applyFilter];
+    });
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterBrowseViewController *controller = weakSelf;
-        if (!controller) {
-            return;
+        if (!controller) { return; }
+        if (controller->_manualRefreshGeneration == generation) {
+            controller->_manualRefreshInFlight = NO;
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSnapshotDidRefreshNotification object:snapshot];
@@ -1372,6 +1436,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         _sources.count,
         query,
         _entries.count);
+    // Empty while loading is Loading, never "Sources are
+    // empty" — that is only honest for a finished snapshot.
+    if ((_contentLoadInFlight || _manualRefreshInFlight) &&
+        _entries.count == 0 &&
+        (_browseState.state == LCUpdaterBrowsePresentationStateNoSources ||
+         _browseState.state == LCUpdaterBrowsePresentationStateEmptyAllSources)) {
+        _browseState.state = LCUpdaterBrowsePresentationStateLoading;
+    }
     if (_browseState.showsTopErrorBar && selected.errorMessage.length) {
         _errorLabel.text = selected.errorMessage;
         _errorContainer.hidden = NO;
