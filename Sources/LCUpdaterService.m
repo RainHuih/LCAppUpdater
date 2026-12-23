@@ -55,10 +55,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
                                    status:(LCSourceStatus *)status
                                forcedUDID:(NSString *)forcedUDID
                                  deadline:(NSDate * _Nullable)deadline;
+- (NSArray<LCSourceApp *> *)loadGitHubRepo:(LCGitHubRepo *)repo
+                                  installed:(NSArray<LCInstalledApp *> *)installed
+                                    status:(LCSourceStatus *)status;
+- (NSArray<LCSourceApp *> *)loadGitHubRepo:(LCGitHubRepo *)repo
+                                  installed:(NSArray<LCInstalledApp *> *)installed
+                                    status:(LCSourceStatus *)status
+                                  deadline:(NSDate * _Nullable)deadline;
 - (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
                                            repo:(LCGitHubRepo *)repo
                                       installed:(NSArray<LCInstalledApp *> *)installed
                                          status:(LCSourceStatus *)status;
+- (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
+                                           repo:(LCGitHubRepo *)repo
+                                      installed:(NSArray<LCInstalledApp *> *)installed
+                                         status:(LCSourceStatus *)status
+                                       deadline:(NSDate * _Nullable)deadline;
 - (LCUpdaterSnapshot *)buildSnapshotForced:(BOOL)forced;
 - (LCUpdaterSnapshot *)buildCacheOnlySnapshot;
 - (void)noteInstalledReleaseAliasChanged;
@@ -4142,6 +4154,66 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             return @[];
         }
     }
+    // Zombie guard: the deadline checks above gate starting
+    // fetches, not their side effects. A fetch that started
+    // before the deadline can return long after this build
+    // published its timeout fallback (and after a newer build
+    // already wrote fresher cache/health); writing its cache
+    // or recording health success now would overwrite that
+    // newer state and certify stale data as fresh. Re-check
+    // immediately before the cache write: a post-deadline
+    // success is dropped entirely and reported exactly like
+    // the pre-fetch timeout — cache fallback when usable,
+    // timeout error otherwise — with no cache write and no
+    // health record. Nil deadline (single-source/unlock)
+    // is unaffected.
+    BOOL deadlineDropped = NO;
+    if (!fromCache && deadline &&
+        deadline.timeIntervalSinceNow <= 0) {
+        NSError *timeoutError = [self errorWithCode:3
+            messageKey:@"Source refresh timed out"
+             arguments:nil];
+        NSData *cachedDecoded = [self decodedCachedSourceData:
+            (cacheURL ? LCReadCacheDataCapped(cacheURL) : nil)
+            url:url];
+        NSDictionary *cachedDict = cachedDecoded.length
+            ? LCSafeDictionary([NSJSONSerialization
+                  JSONObjectWithData:cachedDecoded
+                             options:0 error:nil])
+            : nil;
+        NSArray<LCSourceApp *> *cachedApps = cachedDict
+            ? [self appsFromSourceJSON:cachedDict
+                               baseURL:[self
+                                   persistedRedirectBaseForCacheURL:
+                                       cacheURL
+                                   configuredURL:url] ?: url
+                           identityURL:url status:status]
+            : @[];
+        if (cachedApps.count) {
+            fromCache = YES;
+            rawDataForCache = nil;
+            error = timeoutError;
+            apps = cachedApps;
+            deadlineDropped = YES;
+        } else {
+            status.usedCache = NO;
+            status.payloadSuccessfullyFetched = NO;
+            status.unlockedFetch = unlocked;
+            status.unlockedUDIDHash = unlocked
+                ? LCSHA256Hex(fetchUDID) : nil;
+            status.name = url.host.length ? url.host
+                : LCLocalized(@"JSON Source");
+            status.lastRefresh = [NSDate date];
+            status.apps = @[];
+            status.appCount = 0;
+            [self setErrorForStatus:status error:timeoutError
+                         messageKey:nil];
+            LCUpdaterLog(@"JSON source fetch finished after "
+                         @"the build deadline; dropped: %@",
+                         LCUpdaterDiagnosticSourceOrigin(url));
+            return @[];
+        }
+    }
     if (!fromCache && cacheURL && rawDataForCache.length) {
         // Cache the bytes as fetched (encrypted wrapper included), so
         // the next load decodes again; plaintext never lands on disk.
@@ -4172,7 +4244,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             // cause duplicated or mislabelled it.
             [self setErrorForStatus:status error:error
                          messageKey:@"Using cache. %@"];
-            [self recordHealthForStatus:status success:NO date:[NSDate date]];
+            if (!deadlineDropped) {
+                // A dropped zombie records no health at all:
+                // even a failure stamp now could overwrite a
+                // newer build's success.
+                [self recordHealthForStatus:status success:NO date:[NSDate date]];
+            }
         }
         status.lastSuccessAt =
             [self modificationDateOfFileAtURL:cacheURL] ?: status.lastSuccessAt;
@@ -4241,6 +4318,22 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 - (NSArray<LCSourceApp *> *)loadGitHubRepo:(LCGitHubRepo *)repo
                                   installed:(NSArray<LCInstalledApp *> *)installed
                                     status:(LCSourceStatus *)status {
+    return [self loadGitHubRepo:repo installed:installed
+                         status:status deadline:nil];
+}
+
+/// deadline: the owning build's fetch deadline (nil for
+/// single-source loads). Checked before the fetch and again
+/// immediately before the cache write / health record: a
+/// fetch that only acquired its slot near the deadline can
+/// return long after the build published its fallback, and
+/// its late success must not overwrite a newer build's
+/// cache or certify stale data as fresh (see the zombie
+/// guard below).
+- (NSArray<LCSourceApp *> *)loadGitHubRepo:(LCGitHubRepo *)repo
+                                  installed:(NSArray<LCInstalledApp *> *)installed
+                                    status:(LCSourceStatus *)status
+                                  deadline:(NSDate * _Nullable)deadline {
     [self prepareStatus:status forGitHubRepo:repo];
     // Same newest-100 window as unified-import detection, so the
     // tweak-asset marker (Import as Tweak row) and the no-.ipa
@@ -4260,7 +4353,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     NSHTTPURLResponse *response = nil;
     NSError *error = nil;
     NSData *data = nil;
-    if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+    if (deadline && deadline.timeIntervalSinceNow <= 0) {
+        error = [self errorWithCode:3
+                        messageKey:@"Source refresh timed out"
+                         arguments:nil];
+    } else if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
         // 1.5.16: paused after a rate limit — do not spend a request. The
         // cache fallback below still applies, so a cached source keeps
         // working while the API is paused.
@@ -4355,7 +4452,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     // failure, with the previous cache as fallback.
     NSArray<LCSourceApp *> *apps =
         [self applyGitHubReleases:releases repo:repo
-                        installed:installed status:status];
+                        installed:installed status:status
+                         deadline:deadline];
     if (apps.count == 0) {
         NSString *detailKey = status.errorMessageKey.length
             ? status.errorMessageKey
@@ -4377,7 +4475,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     [self applyGitHubReleases:cachedReleases
                                          repo:repo
                                     installed:installed
-                                       status:status];
+                                       status:status
+                                     deadline:deadline];
                 if (cachedApps.count) {
                     fromCache = YES;
                     error = [self errorWithCode:4
@@ -4392,7 +4491,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             // cached apply's older one, whether the cached
             // fallback yielded apps or not.
             if (networkTweakAssets &&
-                !status.hasTweakReleaseAssets) {
+                !status.hasTweakReleaseAssets &&
+                !(deadline &&
+                  deadline.timeIntervalSinceNow <= 0)) {
+                // Post-deadline zombie: its marker must not
+                // overwrite a newer build's persisted marker.
                 status.hasTweakReleaseAssets = YES;
                 for (LCGitHubRepo *configured
                          in [self gitHubRepos]) {
@@ -4433,6 +4536,58 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             return @[];
         }
     }
+    // Zombie guard, mirroring the JSON path: re-check the
+    // deadline immediately before the cache write. A
+    // post-deadline success is dropped entirely — no cache
+    // write, no health record, no tweak-marker persist (the
+    // deadline passed into applyGitHubReleases: above) —
+    // and reported like the pre-fetch timeout: cache
+    // fallback when usable, timeout error otherwise. Nil
+    // deadline (single-source) is unaffected.
+    BOOL deadlineDropped = NO;
+    if (!fromCache && deadline &&
+        deadline.timeIntervalSinceNow <= 0) {
+        NSError *timeoutError = [self errorWithCode:3
+            messageKey:@"Source refresh timed out"
+             arguments:nil];
+        NSData *cached = cacheURL
+            ? LCReadCacheDataCapped(cacheURL) : nil;
+        NSArray *cachedReleases = cached.length
+            ? LCSafeArray([NSJSONSerialization
+                  JSONObjectWithData:cached options:0 error:nil])
+            : nil;
+        NSArray<LCSourceApp *> *cachedApps = @[];
+        if (cachedReleases) {
+            status.error = nil;
+            status.errorMessage = nil;
+            status.errorMessageKey = nil;
+            status.errorMessageArguments = nil;
+            cachedApps =
+                [self applyGitHubReleases:cachedReleases
+                                     repo:repo
+                                installed:installed
+                                   status:status
+                                 deadline:deadline];
+        }
+        if (cachedApps.count) {
+            fromCache = YES;
+            error = timeoutError;
+            apps = cachedApps;
+            deadlineDropped = YES;
+        } else {
+            status.usedCache = NO;
+            status.payloadSuccessfullyFetched = NO;
+            status.lastRefresh = [NSDate date];
+            status.apps = @[];
+            status.appCount = 0;
+            [self setErrorForStatus:status error:timeoutError
+                         messageKey:nil];
+            LCUpdaterLog(@"GitHub source fetch finished after "
+                         @"the build deadline; dropped: %@",
+                         repo.fullName);
+            return @[];
+        }
+    }
     if (!fromCache && cacheURL && data.length) {
         [data writeToURL:cacheURL atomically:YES];
     }
@@ -4443,7 +4598,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         if (error) {
             [self setErrorForStatus:status error:error
                          messageKey:@"Using cache. %@"];
-            [self recordHealthForStatus:status success:NO date:[NSDate date]];
+            if (!deadlineDropped) {
+                // A dropped zombie records no health at all:
+                // even a failure stamp now could overwrite a
+                // newer build's success.
+                [self recordHealthForStatus:status success:NO date:[NSDate date]];
+            }
         }
         status.lastSuccessAt =
             [self modificationDateOfFileAtURL:cacheURL] ?: status.lastSuccessAt;
@@ -4460,6 +4620,22 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                                            repo:(LCGitHubRepo *)repo
                                       installed:(NSArray<LCInstalledApp *> *)installed
                                          status:(LCSourceStatus *)status {
+    return [self applyGitHubReleases:releases repo:repo
+                           installed:installed status:status
+                            deadline:nil];
+}
+
+/// deadline: when the owning build already timed out, the
+/// tweak-asset marker is still computed on the (unpublished)
+/// status but never persisted — a zombie apply must not
+/// overwrite a newer build's marker, and the cached-fallback
+/// apply after a dropped zombie must not resurrect the
+/// older cached marker over it either.
+- (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
+                                           repo:(LCGitHubRepo *)repo
+                                      installed:(NSArray<LCInstalledApp *> *)installed
+                                         status:(LCSourceStatus *)status
+                                       deadline:(NSDate * _Nullable)deadline {
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     for (id item in releases) {
         NSDictionary *release = LCSafeDictionary(item);
@@ -4559,7 +4735,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             break;
         }
     }
-    if (stillConfigured) {
+    if (stillConfigured &&
+        !(deadline && deadline.timeIntervalSinceNow <= 0)) {
         [self storeHasTweakAssets:status.hasTweakReleaseAssets
              forGitHubFullName:repo.fullName];
     }
@@ -4785,20 +4962,57 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     // State changed while building, or a
                     // newer snapshot published over the base:
                     // do not publish this stale build;
-                    // rebuild at least as strong instead,
-                    // waiters still held for the fresh
-                    // result. Capped so continuous changes
-                    // cannot starve waiters — at the cap the
-                    // waiters get `published` above: a newer
-                    // snapshot that landed during the build
-                    // if there is one, otherwise this last
-                    // discarded build, never a stale-or-nil
+                    // rebuild at least as strong instead.
+                    // Capped so continuous changes cannot
+                    // starve waiters — at the cap the waiters
+                    // get `published` above: a newer snapshot
+                    // that landed during the build if there is
+                    // one, otherwise this last discarded
+                    // build, never a stale-or-nil
                     // latestSnapshot.
+                    // Release waiters this build already
+                    // satisfies (mode and generation, the same
+                    // predicate as the normal release below)
+                    // with `published` instead of holding them
+                    // through every rebuild: three stale
+                    // rebuilds held even satisfied callers for
+                    // ~300 s, spinners included. Only
+                    // unsatisfied waiters stay held for the
+                    // rebuild. Removal happens here on the
+                    // refresh queue — the only queue that
+                    // mutates _refreshWaiters — before the
+                    // main-queue dispatch, so each completion
+                    // still fires exactly once.
                     self->_staleRebuilds++;
+                    NSMutableArray *ready = [NSMutableArray array];
+                    NSMutableArray *held = [NSMutableArray array];
+                    for (NSDictionary *waiter in self->_refreshWaiters) {
+                        if ([waiter[@"mode"] integerValue] <= mode &&
+                            [waiter[@"generation"] unsignedIntegerValue] <=
+                                generation) {
+                            [ready addObject:waiter[@"block"]];
+                        } else { [held addObject:waiter]; }
+                    }
+                    [self->_refreshWaiters setArray:held];
+                    if (ready.count) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            for (void (^block)(LCUpdaterSnapshot *) in ready) {
+                                block(published);
+                            }
+                        });
+                    }
                     LCUpdaterRefreshMode pending =
                         self->_hasPendingMode
                             ? MAX(self->_pendingMode, mode)
                             : mode;
+                    // The rebuild must satisfy every held
+                    // waiter, not just the pending mode a
+                    // stronger arrival scheduled.
+                    for (NSDictionary *waiter in held) {
+                        pending = (LCUpdaterRefreshMode)MAX(
+                            pending,
+                            [waiter[@"mode"] integerValue]);
+                    }
                     self->_hasPendingMode = NO;
                     self->_refreshing = YES;
                     self.refreshInFlight = YES;
@@ -5502,7 +5716,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 return;
             }
             LCSourceStatus *status = [[LCSourceStatus alloc] init];
-            NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo installed:installed status:status];
+            NSArray<LCSourceApp *> *apps = [self loadGitHubRepo:repo
+                                                      installed:installed
+                                                         status:status
+                                                       deadline:fetchDeadline];
             dispatch_semaphore_signal(fetchSlots);
             @synchronized (lock) {
                 [gitHubStatuses addObject:status];

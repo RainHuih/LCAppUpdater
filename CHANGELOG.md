@@ -8,6 +8,29 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: A source fetch that finishes after its build's
+  deadline no longer writes the disk cache, records health,
+  or persists the GitHub tweak-asset marker: the late
+  success is dropped and reported as the usual timeout /
+  cache fallback, so it cannot overwrite a newer build's
+  fresher cache or certify stale data as fresh. Browse's
+  empty state no longer sticks on Loading when a load
+  completes with an unchanged snapshot (no sources, all
+  disabled, identical cache paint). Waiters already
+  satisfied by a build discarded for a state change are
+  released immediately instead of being held through every
+  stale rebuild, so refresh spinners end promptly; only
+  unsatisfied waiters wait for the rebuild.
+- 源抓取在构建截止时间之后才完成时，不再写磁盘缓存、
+  记录健康状态或持久化 GitHub tweak 资源标记：迟到的
+  成功结果被丢弃，按常规超时/缓存回退报告，无法覆盖
+  更新构建的更新缓存，也不会把过期数据认证为新鲜。
+  加载以未变化的快照完成时（无源、全部禁用、缓存渲染
+  与结果相同），Browse 空状态不再卡在 Loading。已被
+  因状态变更而丢弃的构建满足的等待方立即释放，不再
+  被扣留贯穿每次过期重建，刷新转圈及时结束；只有未
+  被满足的等待方才等待重建。
+
 - EN: Translation billing is bounded in aggregate: at most
   12 distinct texts translate at once (identical concurrent
   requests coalesce into one), and translated output is

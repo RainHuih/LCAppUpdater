@@ -687,6 +687,23 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     if (!_retrying && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
         [self endRefreshingUnlessManualRefreshInFlight];
+        // Empty-state unstick: ensureContentLoaded /
+        // manualRefresh set the Loading empty state via
+        // applyFilter while their load was in flight, then
+        // clear the in-flight flag and land here when the
+        // completion snapshot's signature is unchanged
+        // (no sources, all disabled, cache paint identical
+        // to the result). Without recomputing, _browseState
+        // stayed Loading forever. Recompute once when no
+        // local load is in flight; applyFilter itself still
+        // honours the service refresh flag, and it never
+        // calls back into applySnapshot/ensureContentLoaded,
+        // so this cannot loop.
+        if (_entries.count == 0 &&
+            !_contentLoadInFlight &&
+            !_manualRefreshInFlight) {
+            [self applyFilter];
+        }
         return; // badge-poll tick with no display change
     }
     _lastDisplaySignature = signature;
