@@ -185,6 +185,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSMutableSet<NSNumber *> *_translationHidden;
     NSMutableSet<NSNumber *> *_translatingRows;
     NSMutableSet<NSNumber *> *_autoTranslateAttempted;
+    /// Earliest re-auto time per row after a queue-full /
+    /// breaker rejection cleared its attempted flag.
+    NSMutableDictionary<NSNumber *, NSDate *>
+        *_autoTranslateRetryAfter;
     /// Bumped whenever _versions is replaced (snapshot
     /// refresh / source switch): row indexes are reused by
     /// the new list, so a translation completing after the
@@ -226,6 +230,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _translationHidden = [NSMutableSet set];
         _translatingRows = [NSMutableSet set];
         _autoTranslateAttempted = [NSMutableSet set];
+        _autoTranslateRetryAfter = [NSMutableDictionary dictionary];
         _descriptionTranslator = [[LCUpdaterDescriptionTranslator alloc] init];
     }
     return self;
@@ -456,6 +461,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [_translationHidden removeAllObjects];
     [_translatingRows removeAllObjects];
     [_autoTranslateAttempted removeAllObjects];
+    [_autoTranslateRetryAfter removeAllObjects];
     _translationGeneration++;
     _collapsedVersionIndexes = nil;
     _archivedIPAsCache = nil;
@@ -671,6 +677,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [_translationHidden removeAllObjects];
     [_translatingRows removeAllObjects];
     [_autoTranslateAttempted removeAllObjects];
+    [_autoTranslateRetryAfter removeAllObjects];
     _translationGeneration++;
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
@@ -1212,7 +1219,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // Auto-translate: key configured + language differs, no
         // manual tap needed. Once per row per page visit; a
         // failure leaves the manual Translate button for retry.
+        // A queue-full / breaker rejection clears the attempt
+        // (see the completion below) but stamps a retry time:
+        // the row reload that follows the failure reconfigures
+        // this cell immediately, and without the stamp that
+        // re-auto would loop on the fail-fast rejection.
+        NSDate *autoRetryAfter =
+            _autoTranslateRetryAfter[@(versionIndex)];
+        BOOL autoRetryReady = !autoRetryAfter ||
+            [[NSDate date] compare:autoRetryAfter] !=
+                NSOrderedAscending;
+        if (autoRetryReady && autoRetryAfter) {
+            [_autoTranslateRetryAfter
+                removeObjectForKey:@(versionIndex)];
+        }
         if (needsTranslation && !showingTranslation &&
+            autoRetryReady &&
             !_translatedNotes[@(versionIndex)].length &&
             ![_translatingRows containsObject:@(versionIndex)] &&
             ![_autoTranslateAttempted containsObject:@(versionIndex)] &&
@@ -1403,18 +1425,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             return;
         }
         [controller->_translatingRows removeObject:key];
+        if (!result.length &&
+            LCUpdaterTranslationFailureAllowsAutoRetry(error)) {
+            // Queue-full / breaker rejection consumed the
+            // auto attempt without a verdict on this row:
+            // clear it so re-auto stays possible once the
+            // queue drains / config is fixed / cooldown
+            // passes, gated by the retry stamp above.
+            [controller->_autoTranslateAttempted removeObject:key];
+            controller->_autoTranslateRetryAfter[key] =
+                [NSDate dateWithTimeIntervalSinceNow:
+                    LCUpdaterTranslationAutoRetryDelay(error)];
+        }
         if (result.length) {
             controller->_translatedNotes[key] = result;
             [controller->_translationHidden removeObject:key];
             [controller->_expandedRows addObject:key];
-        } else if (manual && controller.view.window &&
+        } else if (manual &&
+                   LCUpdaterHostIsVisibleTop(controller) &&
                    LCUpdaterTranslationConsumeFailureAlert(error)) {
             // Auto-translate failure is silent (manual Translate
             // stays for retry): alerting per auto row presented
             // stacked alerts during the push transition (#38).
             // Manual failure alerts only while this page is
-            // still on screen — never over whatever replaced it
-            // after a pop mid-request.
+            // still the visible top page — view.window alone
+            // stays set under a pushed page or modal, so the
+            // alert could surface over whatever covered it.
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                  message:error

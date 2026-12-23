@@ -289,6 +289,14 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
 void LCUpdaterApplySolidSheetBackground(UIViewController * _Nullable controller);
 void LCUpdaterArmWaitingAlert(UIViewController * _Nullable alert);
 UIViewController * _Nullable LCUpdaterPresentableHost(UIViewController * _Nullable host);
+/// Whether host is the visible top page right now: in a
+/// window, top of its navigation stack (through any
+/// container ancestors), selected in its tab bar, and not
+/// covered by a presented controller. view.window alone
+/// stays non-nil for a page covered by a pushed page or a
+/// modal, which let async failure alerts surface over
+/// whatever replaced the page that started the work.
+BOOL LCUpdaterHostIsVisibleTop(UIViewController * _Nullable host);
 void LCUpdaterPresentFromHost(UIViewController *host, UIViewController *controller);
 void LCUpdaterPresentResultWithHandlers(UIViewController *host,
                                                UIViewController *result,

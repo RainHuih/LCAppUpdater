@@ -393,6 +393,46 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 @end
 // Every alert call site below renders as the card sheet above.
 
+BOOL LCUpdaterHostIsVisibleTop(UIViewController *host) {
+    if (!host || !host.isViewLoaded || !host.view.window ||
+        host.isBeingDismissed || host.isMovingFromParentViewController) {
+        return NO;
+    }
+    // Walk the ancestor chain: at every container the child
+    // on the path to host must be the visible one, and no
+    // controller on the path may be covered by a modal.
+    for (UIViewController *ancestor = host;
+         ancestor;
+         ancestor = ancestor.parentViewController) {
+        if (ancestor.presentedViewController &&
+            !ancestor.presentedViewController.isBeingDismissed) {
+            return NO;
+        }
+        UIViewController *parent = ancestor.parentViewController;
+        if ([parent isKindOfClass:[UINavigationController class]] &&
+            ((UINavigationController *)parent).topViewController !=
+                ancestor) {
+            return NO;
+        }
+        if ([parent isKindOfClass:[UITabBarController class]] &&
+            ((UITabBarController *)parent).selectedViewController !=
+                ancestor) {
+            return NO;
+        }
+    }
+    // A navigation controller host is visible only through
+    // its top page; a tab controller through its selection.
+    if ([host isKindOfClass:[UINavigationController class]]) {
+        return LCUpdaterHostIsVisibleTop(
+            ((UINavigationController *)host).topViewController);
+    }
+    if ([host isKindOfClass:[UITabBarController class]]) {
+        return LCUpdaterHostIsVisibleTop(
+            ((UITabBarController *)host).selectedViewController);
+    }
+    return YES;
+}
+
 /// Resolve a caller-supplied host to the controller that can actually
 /// present right now: descend tab/navigation containers to their
 /// visible page and follow the presented chain. Presenting from a
@@ -5577,6 +5617,7 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     BOOL _showing;
     BOOL _translating;
     BOOL _autoAttempted;
+    NSDate *_autoRetryAfter;
     BOOL _incomplete;
     NSUInteger _generation;
 }
@@ -5599,6 +5640,7 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     _showing = NO;
     _translating = NO;
     _autoAttempted = NO;
+    _autoRetryAfter = nil;
     _incomplete = NO;
     _generation++;
     _needsDescription = _description.length &&
@@ -5666,13 +5708,30 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
         translator->_translating = NO;
         if (firstError.length && !descriptionResult.length &&
             !subtitleResult.length) {
+            if (LCUpdaterTranslationFailureAllowsAutoRetry(
+                    firstError)) {
+                // Queue-full / breaker rejection is not a
+                // verdict on this text: clear the auto
+                // attempt so re-auto stays possible, gated
+                // by the retry delay so the reload below
+                // cannot loop on a fail-fast rejection.
+                translator->_autoAttempted = NO;
+                translator->_autoRetryAfter =
+                    [NSDate dateWithTimeIntervalSinceNow:
+                        LCUpdaterTranslationAutoRetryDelay(
+                            firstError)];
+            }
             if (reload) {
                 dispatch_async(dispatch_get_main_queue(), reload);
             }
             // Manual failure only, and only while the host is
-            // still on screen: a page popped mid-request must
-            // not surface an alert over whatever replaced it.
-            if (manual && host.view.window &&
+            // still the visible top page: view.window stays
+            // set under a pushed page or modal, so it alone
+            // let the alert surface over whatever covered
+            // (or replaced) this page mid-request. The
+            // coalescing state is consumed only when the
+            // alert will actually present.
+            if (manual && LCUpdaterHostIsVisibleTop(host) &&
                 LCUpdaterTranslationConsumeFailureAlert(firstError)) {
                 UIAlertController *alert = [UIAlertController
                     alertControllerWithTitle:LCLocalized(@"Translation Failed")
@@ -5721,6 +5780,12 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     }
 }
 - (void)autoTranslateWithReload:(void (^)(void))reload {
+    if (_autoRetryAfter &&
+        [[NSDate date] compare:_autoRetryAfter] ==
+            NSOrderedAscending) {
+        return;
+    }
+    _autoRetryAfter = nil;
     if (!LCUpdaterTranslationEnabled() ||
         _autoAttempted || _translating || _showing ||
         [self hasTranslation] ||
@@ -5877,7 +5942,8 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                     applyText(result);
                 } else {
                     weakItem.title = LCLocalized(@"Translate");
-                    if (manual && weakPage.view.window &&
+                    if (manual &&
+                        LCUpdaterHostIsVisibleTop(weakPage) &&
                         LCUpdaterTranslationConsumeFailureAlert(error)) {
                         UIAlertController *alert = [UIAlertController
                             alertControllerWithTitle:LCLocalized(@"Translation Failed")
