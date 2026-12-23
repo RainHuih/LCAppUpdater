@@ -5803,7 +5803,12 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                     style:UIBarButtonItemStylePlain
                    target:nil action:nil];
         __weak UIBarButtonItem *weakItem = translateItem;
-        void (^toggleTranslation)(void) = ^{
+        // manual=NO is the auto-translate on open: its failure
+        // stays silent (the Translate button remains for retry),
+        // matching the version-row auto-translate (#38). Only a
+        // manual tap alerts, and only while the page is still
+        // on screen — never after dismissal.
+        void (^toggleTranslation)(BOOL) = ^(BOOL manual) {
             if (showingTranslation) {
                 showingTranslation = NO;
                 weakItem.title = LCLocalized(@"Translate");
@@ -5836,19 +5841,21 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                     applyText(result);
                 } else {
                     weakItem.title = LCLocalized(@"Translate");
-                    UIAlertController *alert = [UIAlertController
-                        alertControllerWithTitle:LCLocalized(@"Translation Failed")
-                                         message:error
-                                  preferredStyle:UIAlertControllerStyleAlert];
-                    [alert addAction:[UIAlertAction
-                        actionWithTitle:LCLocalized(@"OK")
-                                  style:UIAlertActionStyleDefault handler:nil]];
-                    LCUpdaterPresentResult(weakPage, alert);
+                    if (manual && weakPage.view.window) {
+                        UIAlertController *alert = [UIAlertController
+                            alertControllerWithTitle:LCLocalized(@"Translation Failed")
+                                             message:error
+                                      preferredStyle:UIAlertControllerStyleAlert];
+                        [alert addAction:[UIAlertAction
+                            actionWithTitle:LCLocalized(@"OK")
+                                      style:UIAlertActionStyleDefault handler:nil]];
+                        LCUpdaterPresentResult(weakPage, alert);
+                    }
                 }
             });
         };
         translateItem.primaryAction = [UIAction actionWithHandler:
-            ^(__unused UIAction *action) { toggleTranslation(); }];
+            ^(__unused UIAction *action) { toggleTranslation(YES); }];
         if (LCUpdaterTextNeedsTranslation(
                 plain, LCUpdaterTranslationTargetLanguage())) {
             page.navigationItem.leftBarButtonItem = translateItem;
@@ -5859,7 +5866,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
             // Auto-translate on open; the button then toggles
             // Original/Translate like a manual tap would.
             dispatch_async(dispatch_get_main_queue(), ^{
-                toggleTranslation();
+                toggleTranslation(NO);
             });
         }
     }

@@ -18,6 +18,15 @@ Chinese, kept in the language they were originally written in.
   页面加载/布局之外，自动翻译失败不再叠弹提示，
   Gemini/OpenAI 兼容响应形态（delta choice、单个 content
   对象、max_tokens 结束）安全解析。
+- EN: Full-notes auto-translate failures are silent too (manual
+  Translate still alerts, never after the page is dismissed);
+  split-retries share one budget of 8 extra requests per text;
+  unknown/non-normal finish reasons no longer cache partial
+  content as complete; the model list parse is capped at 4 MB.
+- 全文页自动翻译失败同样静默（手动翻译仍提示，页面关闭后
+  不再弹）；拆分重试改为全文共享 8 次额外请求预算；未知/
+  非正常 finish_reason 的部分内容不再当完整译文缓存；
+  模型列表解析上限 4 MB。
 
 - EN: Installed page now paints the cached app list immediately
   on open and refreshes in the background, instead of sitting on

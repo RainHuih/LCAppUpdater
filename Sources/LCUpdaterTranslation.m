@@ -29,6 +29,9 @@ static NSString * const kProviderKey = @"LCAppUpdaterTranslationProvider";
 static NSString * const kEnabledKey = @"LCAppUpdaterTranslationEnabled";
 static NSString * const kOpenAIBaseURL = @"https://api.openai.com/v1";
 static const NSUInteger kCacheLimit = 200;
+// Extra split-retry requests allowed per top-level text, across
+// all chunks and split levels (see LCUpdaterTranslationSplitBudget).
+static const NSUInteger kSplitExtraRequestBudget = 8;
 
 static NSString *LCTrimmed(NSString *value) {
     if (![value isKindOfClass:[NSString class]]) {
@@ -627,18 +630,50 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
         }
         return nil;
     }
-    // Truncated output must never be presented or cached as a
-    // complete translation, even when partial content is present.
+    // Only a known-normal finish may present/cache content.
+    // Truncated output (length/max_tokens) is the split-retry
+    // signal; any other non-normal reason (content_filter,
+    // SAFETY, refusal, tool_calls, an unknown value, or a
+    // non-string) may carry partial content and must never be
+    // presented or cached as a complete translation. Absent,
+    // null, or empty means the gateway did not report one.
     id finishReason = first[@"finish_reason"];
-    if ([finishReason isKindOfClass:[NSString class]] &&
-        ([finishReason isEqualToString:@"length"] ||
-         [finishReason isEqualToString:@"max_tokens"] ||
-         [finishReason isEqualToString:@"MAX_TOKENS"])) {
+    NSString *reason = [finishReason isKindOfClass:[NSString class]]
+        ? LCTrimmed(finishReason).lowercaseString : nil;
+    if (finishReason && ![finishReason isKindOfClass:[NSNull class]] &&
+        reason) {
+        static NSSet<NSString *> *normalReasons;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            normalReasons = [NSSet setWithArray:@[
+                @"stop", @"end_turn", @"stop_sequence", @"eos",
+                @"complete", @"completed", @"done", @"finish",
+                @"finished",
+            ]];
+        });
+        if ([reason isEqualToString:@"length"] ||
+            [reason isEqualToString:@"max_tokens"]) {
+            if (errorMessage) {
+                // English key, not localized text: the caller
+                // matches it to drive split-and-retry, which must
+                // work in any UI language. Localized at
+                // presentation time.
+                *errorMessage =
+                    @"Translation truncated (output limit reached)";
+            }
+            return nil;
+        }
+        if (![normalReasons containsObject:reason]) {
+            if (errorMessage) {
+                *errorMessage = LCLocalized(@"Invalid response");
+            }
+            return nil;
+        }
+    } else if (finishReason &&
+               ![finishReason isKindOfClass:[NSNull class]] &&
+               ![finishReason isKindOfClass:[NSString class]]) {
         if (errorMessage) {
-            // English key, not localized text: the caller matches
-            // it to drive split-and-retry, which must work in any
-            // UI language. Localized at presentation time.
-            *errorMessage = @"Translation truncated (output limit reached)";
+            *errorMessage = LCLocalized(@"Invalid response");
         }
         return nil;
     }
@@ -699,6 +734,15 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
 
 NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
                                                      NSString **errorMessage) {
+    // Same bound as the translation response: a model list is
+    // small; an unbounded body (proxy error page, hostile
+    // gateway) must not be parsed into memory.
+    if (data.length > 4 * 1024 * 1024) {
+        if (errorMessage) {
+            *errorMessage = LCLocalized(@"Invalid response");
+        }
+        return nil;
+    }
     id parsed = LCParseJSON(data);
     if (![parsed isKindOfClass:[NSDictionary class]]) {
         if (errorMessage) {
@@ -1070,14 +1114,36 @@ NSArray<NSString *> *LCUpdaterTranslationChunks(NSString *text,
     return chunks;
 }
 
+NSMutableArray<NSNumber *> *LCUpdaterTranslationSplitBudget(
+        NSUInteger extraRequests) {
+    return [NSMutableArray arrayWithObject:@(extraRequests)];
+}
+
+BOOL LCUpdaterTranslationConsumeSplitBudget(
+        NSMutableArray<NSNumber *> *budget, NSUInteger requests) {
+    @synchronized (budget) {
+        if (!budget.count) {
+            return NO;
+        }
+        NSUInteger remaining = budget.firstObject.unsignedIntegerValue;
+        if (requests > remaining) {
+            return NO;
+        }
+        budget[0] = @(remaining - requests);
+        return YES;
+    }
+}
+
 /// One chat-completions request for a single chunk. A truncated
 /// (finish_reason=length) chunk is split in half and retried, so
 /// a long changelog is translated completely instead of failing
-/// or silently dropping its tail.
+/// or silently dropping its tail. Retries draw on the shared
+/// per-text split budget, not just the per-chunk split depth.
 static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                              NSString *apiKey, NSString *model,
                              NSString *targetLanguage,
                              NSUInteger splitsRemaining,
+                             NSMutableArray<NSNumber *> *splitBudget,
                              void (^completion)(NSString *, NSString *)) {
     NSDictionary *body = @{
         @"model": model,
@@ -1128,11 +1194,16 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
             // Bounded split budget: thinking models (Gemini)
             // count reasoning against max_tokens and can report
             // truncation repeatedly; unbounded halving turned one
-            // overview page into dozens of requests (#38).
+            // overview page into dozens of requests (#38). Depth
+            // alone still allowed ~7 requests per chunk, so the
+            // shared budget caps extra requests for the whole
+            // top-level text; halves are spent all-or-nothing.
             if (truncated && chunk.length > 800 && splitsRemaining > 0) {
                 NSArray<NSString *> *halves =
                     LCUpdaterTranslationChunks(chunk, chunk.length / 2 + 1);
-                if (halves.count > 1) {
+                if (halves.count > 1 &&
+                    LCUpdaterTranslationConsumeSplitBudget(
+                        splitBudget, halves.count)) {
                     NSMutableArray<NSString *> *parts =
                         [NSMutableArray array];
                     __block NSUInteger index = 0;
@@ -1146,7 +1217,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                         }
                         LCTranslateChunk(halves[index++], endpoint, apiKey,
                                          model, targetLanguage,
-                                         splitsRemaining - 1,
+                                         splitsRemaining - 1, splitBudget,
                             ^(NSString *part, NSString *error) {
                             if (!part) {
                                 next = nil;
@@ -1227,6 +1298,10 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         return;
     }
     NSArray<NSString *> *chunks = LCUpdaterTranslationChunks(text, 4000);
+    // One budget for the whole text: chunks run sequentially in
+    // order, so consumption (and the joined result) stays ordered.
+    NSMutableArray<NSNumber *> *splitBudget =
+        LCUpdaterTranslationSplitBudget(kSplitExtraRequestBudget);
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     __block NSUInteger index = 0;
     __block void (^next)(void);
@@ -1245,7 +1320,7 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
             return;
         }
         LCTranslateChunk(chunks[index++], endpoint, apiKey, model,
-                         targetLanguage, 2,
+                         targetLanguage, 2, splitBudget,
             ^(NSString *part, NSString *error) {
             if (!part) {
                 next = nil;

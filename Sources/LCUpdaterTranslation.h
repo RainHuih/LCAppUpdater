@@ -186,16 +186,21 @@ NSString *LCUpdaterTranslationCacheKey(NSString *text,
                                        NSString * _Nullable targetLanguage);
 
 /// Extract translated text from a chat-completions response body;
-/// nil + error message when the body is an API error, malformed,
-/// empty, or truncated (finish_reason=length). Content may be a
-/// string or an array of text parts, which are joined.
+/// nil + error message when the body is over 4 MB, an API error,
+/// malformed, empty, truncated (finish_reason=length/max_tokens),
+/// or finished for any other non-normal reason (content_filter,
+/// SAFETY, refusal, unknown values — partial content is never
+/// returned as a complete translation). Absent/null/empty
+/// finish_reason and known-normal values (stop/STOP, end_turn,
+/// stop_sequence, eos, …) are accepted. Content may be a string
+/// or an array of text parts, which are joined.
 NSString * _Nullable LCUpdaterTranslationParseResponse(NSData * _Nullable data,
                                                        NSString * _Nullable * _Nullable errorMessage);
 
 /// Extract sorted model ids from a GET /models response body;
-/// nil + error message when the body is an API error or malformed
-/// (data must be an array; entries without a string id are
-/// skipped, and a body yielding no ids is an error).
+/// nil + error message when the body is over 4 MB, an API error,
+/// or malformed (data must be an array; entries without a string
+/// id are skipped, and a body yielding no ids is an error).
 NSArray<NSString *> * _Nullable LCUpdaterTranslationParseModels(NSData * _Nullable data,
                                                                 NSString * _Nullable * _Nullable errorMessage);
 
@@ -226,6 +231,20 @@ BOOL LCUpdaterTextNeedsTranslation(NSString *text,
 /// whitespace).
 NSArray<NSString *> *LCUpdaterTranslationChunks(NSString *text,
                                                 NSUInteger maxLength);
+
+/// Shared split-retry budget for ONE top-level translation: at
+/// most `extraRequests` additional requests across every chunk
+/// and every split level combined (depth alone let each chunk
+/// branch into up to 7 requests). Create one per
+/// LCUpdaterTranslateText call and pass it down; consumption is
+/// in chunk order, so earlier chunks keep priority and result
+/// order is unchanged.
+NSMutableArray<NSNumber *> *LCUpdaterTranslationSplitBudget(
+    NSUInteger extraRequests);
+/// Spend `requests` from the budget. Returns NO and spends
+/// nothing when fewer than `requests` remain.
+BOOL LCUpdaterTranslationConsumeSplitBudget(
+    NSMutableArray<NSNumber *> *budget, NSUInteger requests);
 
 /// Translate text (cache first). Provider/base/key/model are
 /// captured when the call starts, and the result is cached under

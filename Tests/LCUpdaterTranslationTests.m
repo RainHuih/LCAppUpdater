@@ -7,6 +7,7 @@
 // writing a key, so they never touch the host Keychain (the
 // mismatch/missing-binding gate runs before any Keychain read).
 #import <Foundation/Foundation.h>
+#import <string.h>
 #import "LCUpdaterTranslation.h"
 
 static int failures = 0;
@@ -164,6 +165,75 @@ int main(void) {
                   &error) == nil && error.length,
               "parse oversized body rejected");
 
+        // --- Parse: finish_reason allowlist ---
+        // Known-normal finishes (any case) return content.
+        for (NSString *reason in @[@"STOP", @"end_turn",
+                                   @"stop_sequence", @"eos"]) {
+            NSString *json = [NSString stringWithFormat:
+                @"{\"choices\":[{\"finish_reason\":\"%@\","
+                @"\"message\":{\"content\":\"你好\"}}]}", reason];
+            CHECK([LCUpdaterTranslationParseResponse(LCJSON(json),
+                      &error) isEqualToString:@"你好"],
+                  "parse normal finish_reason accepted");
+        }
+        // Absent / null / empty: gateway reported none.
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"finish_reason\":null,"
+                  @"\"message\":{\"content\":\"你好\"}}]}"),
+                  &error) isEqualToString:@"你好"],
+              "parse null finish_reason accepted");
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"finish_reason\":\"\","
+                  @"\"message\":{\"content\":\"你好\"}}]}"),
+                  &error) isEqualToString:@"你好"],
+              "parse empty finish_reason accepted");
+        // Non-normal / unknown finishes never return partial
+        // content (so it can never be cached as complete), and
+        // are not the truncated split-retry signal.
+        for (NSString *reason in @[@"content_filter", @"SAFETY",
+                                   @"refusal", @"tool_calls",
+                                   @"some_future_reason"]) {
+            NSString *json = [NSString stringWithFormat:
+                @"{\"choices\":[{\"finish_reason\":\"%@\","
+                @"\"message\":{\"content\":\"partial\"}}]}",
+                reason];
+            error = nil;
+            CHECK(LCUpdaterTranslationParseResponse(LCJSON(json),
+                      &error) == nil && error.length &&
+                  ![error containsString:@"truncated"],
+                  "parse non-normal finish_reason rejected");
+        }
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"finish_reason\":42,"
+                  @"\"message\":{\"content\":\"partial\"}}]}"),
+                  &error) == nil && error.length,
+              "parse numeric finish_reason rejected");
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"finish_reason\":\"MAX_TOKENS\","
+                  @"\"message\":{\"content\":\"partial\"}}]}"),
+                  &error) == nil &&
+              [error containsString:@"truncated"],
+              "parse finish_reason=MAX_TOKENS is truncated error");
+
+        // --- Split budget: global per top-level text ---
+        NSMutableArray<NSNumber *> *budget =
+            LCUpdaterTranslationSplitBudget(8);
+        CHECK(LCUpdaterTranslationConsumeSplitBudget(budget, 2) &&
+              LCUpdaterTranslationConsumeSplitBudget(budget, 2) &&
+              LCUpdaterTranslationConsumeSplitBudget(budget, 2) &&
+              LCUpdaterTranslationConsumeSplitBudget(budget, 2),
+              "split budget spends 8 extra requests");
+        CHECK(!LCUpdaterTranslationConsumeSplitBudget(budget, 1),
+              "split budget exhausted at cap");
+        NSMutableArray<NSNumber *> *tight =
+            LCUpdaterTranslationSplitBudget(3);
+        CHECK(!LCUpdaterTranslationConsumeSplitBudget(tight, 4) &&
+              LCUpdaterTranslationConsumeSplitBudget(tight, 3) &&
+              !LCUpdaterTranslationConsumeSplitBudget(tight, 1),
+              "split budget all-or-nothing, failed spend keeps balance");
+
         // --- Parse: model list ---
         NSArray<NSString *> *models = LCUpdaterTranslationParseModels(
             LCJSON(@"{\"data\":[{\"id\":\"b-model\"},{\"id\":\"a-model\"},"
@@ -187,6 +257,24 @@ int main(void) {
                   LCJSON(@"{\"error\":{\"message\":\"bad key\"}}"),
                   &error) == nil && [error isEqualToString:@"bad key"],
               "parse models api error");
+        CHECK(LCUpdaterTranslationParseModels(
+                  [NSMutableData dataWithLength:4 * 1024 * 1024 + 1],
+                  &error) == nil && error.length,
+              "parse models oversized body rejected");
+        // Exactly at the cap still parses (trailing whitespace
+        // padding is valid JSON).
+        NSMutableData *atCap = [NSMutableData dataWithData:
+            LCJSON(@"{\"data\":[{\"id\":\"a-model\"}]}")];
+        NSUInteger jsonLength = atCap.length;
+        [atCap setLength:4 * 1024 * 1024];
+        // Zero padding is not whitespace; fill with spaces.
+        memset((char *)atCap.mutableBytes + jsonLength, ' ',
+               atCap.length - jsonLength);
+        NSArray<NSString *> *atCapModels =
+            LCUpdaterTranslationParseModels(atCap, &error);
+        CHECK(atCapModels.count == 1 &&
+              [atCapModels[0] isEqualToString:@"a-model"],
+              "parse models body at 4MB cap accepted");
 
         // --- Provider presets ---
         CHECK([LCUpdaterTranslationProviderBaseURL(@"deepseek")
