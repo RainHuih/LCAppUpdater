@@ -29,6 +29,18 @@ static NSString * const kProviderKey = @"LCAppUpdaterTranslationProvider";
 static NSString * const kEnabledKey = @"LCAppUpdaterTranslationEnabled";
 static NSString * const kOpenAIBaseURL = @"https://api.openai.com/v1";
 static const NSUInteger kCacheLimit = 200;
+// Hard cap on a translation/models response body, enforced while
+// streaming (see LCCappedRequestDelegate), not after the whole
+// body has been buffered: a hostile/broken gateway must not be
+// able to OOM the host process with an unbounded response.
+static const NSUInteger kMaxResponseBytes = 4 * 1024 * 1024;
+// Global cap on concurrent chat-completions requests. Every
+// version row / description / full-notes page auto-translates
+// independently; without this a page of rows fired one request
+// per row at once (unbounded sockets, memory, and billed calls
+// in flight). Excess chunk requests queue FIFO (see
+// LCAcquireTranslationSlot); cache hits never queue.
+static const NSUInteger kMaxConcurrentTranslationRequests = 4;
 // Extra split-retry requests allowed per top-level text, across
 // all chunks and split levels (see LCUpdaterTranslationSplitBudget).
 static const NSUInteger kSplitExtraRequestBudget = 8;
@@ -503,15 +515,113 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
     return LCUpdaterTranslationKeyWritePlaintextConsented;
 }
 
-#pragma mark - Redirect-safe session
+#pragma mark - Redirect-safe, size-capped requests
 
-/// Strips the Authorization header when a redirect would carry it
-/// to a different host/port or downgrade https->http. (A manually
-/// set Authorization header is otherwise replayed by URLSession.)
-@interface LCRedirectGuard : NSObject <NSURLSessionTaskDelegate>
+/// One-shot request delegate: redirect guard + streaming size
+/// cap. Strips the Authorization header when a redirect would
+/// carry it to a different host/port or downgrade https->http
+/// (a manually set Authorization header is otherwise replayed
+/// by URLSession), and enforces kMaxResponseBytes while the
+/// body streams in — a declared Content-Length over the cap is
+/// refused up front, and accumulation past the cap cancels the
+/// task and drops the buffer, so an unbounded body is never
+/// fully buffered in memory. An over-cap body completes as
+/// (nil data, response, nil error): the parsers then report the
+/// same "Invalid response" / HTTP status the old post-download
+/// size check produced. All callbacks run on the session's
+/// serial delegate queue, so the ivars need no locking.
+@interface LCCappedRequestDelegate : NSObject <NSURLSessionDataDelegate>
+- (instancetype)initWithCompletion:
+    (void (^)(NSData * _Nullable, NSURLResponse * _Nullable,
+              NSError * _Nullable))completion;
+@property (nonatomic, strong) NSURLSession *session;
 @end
 
-@implementation LCRedirectGuard
+@implementation LCCappedRequestDelegate {
+    NSMutableData *_data;
+    NSURLResponse *_response;
+    void (^_completion)(NSData *, NSURLResponse *, NSError *);
+    BOOL _tooLarge;
+    BOOL _finished;
+}
+
+- (instancetype)initWithCompletion:
+        (void (^)(NSData *, NSURLResponse *, NSError *))completion {
+    self = [super init];
+    if (self) {
+        _data = [NSMutableData data];
+        _completion = [completion copy];
+    }
+    return self;
+}
+
+/// Terminal callback, exactly once. Invalidating the session
+/// breaks the session<->delegate retain cycle.
+- (void)finishWithError:(NSError *)error {
+    if (_finished) {
+        return;
+    }
+    _finished = YES;
+    void (^completion)(NSData *, NSURLResponse *, NSError *) =
+        _completion;
+    _completion = nil;
+    NSURLSession *session = _session;
+    _session = nil;
+    [session finishTasksAndInvalidate];
+    if (completion) {
+        // Over-cap: no data (buffer already dropped), no error —
+        // the response alone drives the caller's failure message.
+        completion(_tooLarge ? nil : _data, _response,
+                   _tooLarge ? nil : error);
+    }
+    _data = nil;
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    _response = response;
+    // A redirect chain can deliver a fresh response; only the
+    // final body counts.
+    [_data setLength:0];
+    long long expected = response.expectedContentLength;
+    if (expected > (long long)kMaxResponseBytes) {
+        _tooLarge = YES;
+        [_data setLength:0];
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    if (expected > 0) {
+        [_data setCapacity:(NSUInteger)expected];
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    if (_tooLarge) {
+        return;
+    }
+    // Check before appending: the buffer never exceeds the cap,
+    // however large a single delivered chunk is.
+    if (data.length > kMaxResponseBytes - _data.length) {
+        _tooLarge = YES;
+        [_data setLength:0]; // free what accumulated, now
+        [dataTask cancel];
+        return;
+    }
+    [_data appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+    didCompleteWithError:(NSError *)error {
+    // Cancellation we caused for size is not a network error;
+    // finishWithError maps _tooLarge to (nil, response, nil).
+    [self finishWithError:error];
+}
 
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
@@ -540,13 +650,84 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
 
 @end
 
-/// One-shot session with the redirect guard. The caller must call
-/// finishTasksAndInvalidate from the task completion handler.
-static NSURLSession *LCGuardedSession(void) {
-    return [NSURLSession
+/// Run one request on a one-shot capped/guarded session.
+/// Completion runs on the session's serial delegate queue,
+/// exactly once, with at most kMaxResponseBytes of data.
+static void LCPerformCappedRequest(
+        NSURLRequest *request,
+        void (^completion)(NSData * _Nullable,
+                           NSURLResponse * _Nullable,
+                           NSError * _Nullable)) {
+    LCCappedRequestDelegate *delegate =
+        [[LCCappedRequestDelegate alloc] initWithCompletion:completion];
+    NSURLSession *session = [NSURLSession
         sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]
-                        delegate:[[LCRedirectGuard alloc] init]
+                        delegate:delegate
                    delegateQueue:nil];
+    delegate.session = session;
+    [[session dataTaskWithRequest:request] resume];
+}
+
+#pragma mark - Concurrent translation request cap
+
+/// FIFO gate for chat-completions requests: at most
+/// kMaxConcurrentTranslationRequests in flight globally, the
+/// rest queue in arrival order. Deliberately asynchronous (no
+/// semaphore wait): callers run on the main queue, and blocking
+/// it until a slot frees would freeze the UI for up to the
+/// request timeout. State lives only on the serial gate queue.
+/// A queued request's timeout starts when it actually starts,
+/// not while it waits. The models fetch is not gated: it is a
+/// single user-initiated request and must not queue behind a
+/// page of auto-translating rows (its body is still capped).
+static dispatch_queue_t LCTranslationGateQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create(
+            "LCAppUpdater.TranslationGate", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+/// Gate state; touched only on LCTranslationGateQueue.
+static NSUInteger LCActiveTranslationRequests;
+static NSMutableArray<void (^)(void)> *LCPendingTranslationStarts;
+
+static void LCAcquireTranslationSlot(void (^start)(void)) {
+    dispatch_async(LCTranslationGateQueue(), ^{
+        if (LCActiveTranslationRequests <
+                kMaxConcurrentTranslationRequests) {
+            LCActiveTranslationRequests++;
+            start();
+            return;
+        }
+        if (!LCPendingTranslationStarts) {
+            LCPendingTranslationStarts = [NSMutableArray array];
+        }
+        [LCPendingTranslationStarts addObject:[start copy]];
+    });
+}
+
+/// Release one slot and start queued requests while slots are
+/// free. Callers release before running their completion, so a
+/// split-retry half re-queues fairly behind earlier arrivals
+/// instead of holding its parent's slot (no self-deadlock: a
+/// chunk never waits on a request that needs its own slot).
+static void LCReleaseTranslationSlot(void) {
+    dispatch_async(LCTranslationGateQueue(), ^{
+        if (LCActiveTranslationRequests > 0) {
+            LCActiveTranslationRequests--;
+        }
+        while (LCActiveTranslationRequests <
+                   kMaxConcurrentTranslationRequests &&
+               LCPendingTranslationStarts.count) {
+            void (^next)(void) = LCPendingTranslationStarts.firstObject;
+            [LCPendingTranslationStarts removeObjectAtIndex:0];
+            LCActiveTranslationRequests++;
+            next();
+        }
+    });
 }
 
 /// HTTP status, or -1 when the response is not an HTTP response
@@ -585,12 +766,67 @@ static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
     return LCLocalized(@"API error");
 }
 
+/// A content part carries translation text only when its type
+/// is absent (some gateways omit it) or explicitly text /
+/// output_text. Any other type (refusal, image, reasoning, a
+/// non-string) must never be presented as the translation.
+static BOOL LCContentPartIsText(NSDictionary *part) {
+    id type = part[@"type"];
+    return !type || [type isEqual:@"text"] ||
+           [type isEqual:@"output_text"];
+}
+
+/// Text from a message/delta `content` value: a string, an array
+/// of content parts (text parts joined in order), or a single
+/// content-part object. Returns nil with *invalid NO for merely
+/// empty content (absent/null/empty/whitespace, no text parts,
+/// an empty text part) — the caller may then fall back to the
+/// delta — and nil with *invalid YES for malformed content (a
+/// number, a single part of a non-text type), which no fallback
+/// may mask.
+static NSString *LCTextFromContent(id content, BOOL *invalid) {
+    *invalid = NO;
+    if (!content || [content isKindOfClass:[NSNull class]]) {
+        return nil;
+    }
+    if ([content isKindOfClass:[NSString class]]) {
+        return LCTrimmed(content);
+    }
+    if ([content isKindOfClass:[NSArray class]]) {
+        NSMutableString *joined = [NSMutableString string];
+        for (id part in (NSArray *)content) {
+            if (![part isKindOfClass:[NSDictionary class]] ||
+                !LCContentPartIsText(part)) {
+                continue;
+            }
+            if ([part[@"text"] isKindOfClass:[NSString class]]) {
+                [joined appendString:part[@"text"]];
+            }
+        }
+        return LCTrimmed(joined);
+    }
+    if ([content isKindOfClass:[NSDictionary class]]) {
+        // Single content-part object instead of an array: same
+        // type rule as array parts (a refusal/reasoning object
+        // is not a translation).
+        if (!LCContentPartIsText(content)) {
+            *invalid = YES;
+            return nil;
+        }
+        return LCTrimmed(content[@"text"]);
+    }
+    *invalid = YES;
+    return nil;
+}
+
 NSString *LCUpdaterTranslationParseResponse(NSData *data,
                                             NSString **errorMessage) {
     // A translation is bounded by max_tokens; an unbounded body
     // (proxy error page, thought-signature payload) must not be
-    // parsed into memory on the completion queue.
-    if (data.length > 4 * 1024 * 1024) {
+    // parsed into memory on the completion queue. (The download
+    // itself is already capped while streaming; this keeps the
+    // parser safe for any caller-supplied body.)
+    if (data.length > kMaxResponseBytes) {
         if (errorMessage) {
             *errorMessage = LCLocalized(@"Invalid response");
         }
@@ -677,50 +913,33 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
         }
         return nil;
     }
+    // Some OpenAI-compatible gateways (Gemini included) answer
+    // with a delta-shaped choice even non-streaming, and some
+    // send an empty message alongside a populated delta. Fall
+    // back to the delta whenever the message yields no text —
+    // but never when the message content is malformed, which a
+    // delta must not mask.
     id message = first[@"message"];
-    if (![message isKindOfClass:[NSDictionary class]]) {
-        // Some OpenAI-compatible gateways (Gemini included) can
-        // answer with a delta-shaped choice even non-streaming.
-        message = first[@"delta"];
-    }
-    if (![message isKindOfClass:[NSDictionary class]]) {
-        if (errorMessage) {
-            *errorMessage = LCLocalized(@"Invalid response");
-        }
-        return nil;
-    }
-    id content = message[@"content"];
     NSString *text = nil;
-    if ([content isKindOfClass:[NSString class]]) {
-        text = LCTrimmed(content);
-    } else if ([content isKindOfClass:[NSArray class]]) {
-        // Array of content parts: join the text parts in order.
-        NSMutableString *joined = [NSMutableString string];
-        for (id part in (NSArray *)content) {
-            if (![part isKindOfClass:[NSDictionary class]]) {
-                continue;
-            }
-            id type = part[@"type"];
-            if ([type isKindOfClass:[NSString class]] &&
-                ![type isEqualToString:@"text"] &&
-                ![type isEqualToString:@"output_text"]) {
-                continue;
-            }
-            if ([part[@"text"] isKindOfClass:[NSString class]]) {
-                [joined appendString:part[@"text"]];
-            }
+    BOOL invalid = NO;
+    if ([message isKindOfClass:[NSDictionary class]]) {
+        text = LCTextFromContent(message[@"content"], &invalid);
+    }
+    if (!text && !invalid) {
+        id delta = first[@"delta"];
+        if ([delta isKindOfClass:[NSDictionary class]]) {
+            text = LCTextFromContent(delta[@"content"], &invalid);
+        } else if (delta && ![delta isKindOfClass:[NSNull class]]) {
+            invalid = YES; // malformed delta, empty message
+        } else if (![message isKindOfClass:[NSDictionary class]]) {
+            // No usable message and no delta (message absent,
+            // null, or a non-object): malformed, not empty. An
+            // empty message object with no delta is merely an
+            // empty translation, handled below.
+            invalid = YES;
         }
-        text = LCTrimmed(joined);
-    } else if ([content isKindOfClass:[NSDictionary class]]) {
-        // Single content-part object instead of an array.
-        text = LCTrimmed(content[@"text"]);
-        if (!text) {
-            if (errorMessage) {
-                *errorMessage = LCLocalized(@"Invalid response");
-            }
-            return nil;
-        }
-    } else if (content && ![content isKindOfClass:[NSNull class]]) {
+    }
+    if (invalid) {
         if (errorMessage) {
             *errorMessage = LCLocalized(@"Invalid response");
         }
@@ -737,7 +956,7 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
     // Same bound as the translation response: a model list is
     // small; an unbounded body (proxy error page, hostile
     // gateway) must not be parsed into memory.
-    if (data.length > 4 * 1024 * 1024) {
+    if (data.length > kMaxResponseBytes) {
         if (errorMessage) {
             *errorMessage = LCLocalized(@"Invalid response");
         }
@@ -840,11 +1059,12 @@ void LCUpdaterTranslationFetchModels(
     request.timeoutInterval = 30;
     [request setValue:[@"Bearer " stringByAppendingString:apiKey]
         forHTTPHeaderField:@"Authorization"];
-    NSURLSession *session = LCGuardedSession();
-    [[session dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response,
-                            NSError *networkError) {
-        [session finishTasksAndInvalidate];
+    // Streamed under the 4 MiB cap: an over-cap body arrives as
+    // nil data + response, so the parse below reports Invalid
+    // response / the HTTP status without ever buffering it all.
+    LCPerformCappedRequest(request,
+        ^(NSData *data, NSURLResponse *response,
+          NSError *networkError) {
         if (networkError) {
             finish(nil, LCUpdaterLocalizedErrorMessage(networkError));
             return;
@@ -862,7 +1082,7 @@ void LCUpdaterTranslationFetchModels(
             return;
         }
         finish(models, nil);
-    }] resume];
+    });
 }
 
 #pragma mark - Cache
@@ -1172,11 +1392,15 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         forHTTPHeaderField:@"Authorization"];
     request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body
                                                        options:0 error:nil];
-    NSURLSession *session = LCGuardedSession();
-    [[session dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response,
-                            NSError *networkError) {
-        [session finishTasksAndInvalidate];
+    // Global concurrency cap + streamed 4 MiB body cap. The
+    // slot is released before completion runs, so sequential
+    // chunks and split-retry halves acquire a fresh slot (queued
+    // FIFO behind earlier arrivals) instead of holding this one.
+    LCAcquireTranslationSlot(^{
+    LCPerformCappedRequest(request,
+        ^(NSData *data, NSURLResponse *response,
+          NSError *networkError) {
+        LCReleaseTranslationSlot();
         if (networkError) {
             completion(nil, LCUpdaterLocalizedErrorMessage(networkError));
             return;
@@ -1239,7 +1463,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
             return;
         }
         completion(translated, nil);
-    }] resume];
+    });
+    });
 }
 
 void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,

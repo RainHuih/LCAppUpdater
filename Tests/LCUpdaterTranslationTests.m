@@ -155,6 +155,93 @@ int main(void) {
                   @"{\"thought_signature\":\"abc\"}}}}]}"), &error)
                   isEqualToString:@"你好"],
               "parse single content-part object, extra_content ignored");
+        // Single content-part object: same type rule as array
+        // parts. output_text and a missing type are text; any
+        // other type (refusal/reasoning/image, non-string) is
+        // never the translation, even with a text field.
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":"
+                  @"{\"type\":\"output_text\",\"text\":\"你好\"}}}]}"),
+                  &error) isEqualToString:@"你好"],
+              "parse single output_text part");
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":"
+                  @"{\"text\":\"你好\"}}}]}"),
+                  &error) isEqualToString:@"你好"],
+              "parse single untyped part");
+        for (NSString *type in @[@"refusal", @"reasoning",
+                                 @"image", @"tool_use"]) {
+            NSString *json = [NSString stringWithFormat:
+                @"{\"choices\":[{\"message\":{\"content\":"
+                @"{\"type\":\"%@\",\"text\":\"partial\"}}}]}", type];
+            error = nil;
+            CHECK(LCUpdaterTranslationParseResponse(LCJSON(json),
+                      &error) == nil && error.length,
+                  "parse single non-text part rejected");
+        }
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":"
+                  @"{\"type\":42,\"text\":\"partial\"}}}]}"),
+                  &error) == nil && error.length,
+              "parse single part numeric type rejected");
+        // Array parts with a non-string type are skipped, not
+        // joined (only absent/text/output_text count).
+        CHECK([LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":["
+                  @"{\"type\":42,\"text\":\"ignored\"},"
+                  @"{\"type\":null,\"text\":\"ignored\"},"
+                  @"{\"type\":\"text\",\"text\":\"你好\"}]}}]}"),
+                  &error) isEqualToString:@"你好"],
+              "parse array parts non-string type skipped");
+        // Empty message falls back to a populated delta (some
+        // gateways send both): empty string, null, missing
+        // content, empty array, and an empty text part.
+        for (NSString *message in @[
+                 @"{\"content\":\"\"}", @"{\"content\":\"  \"}",
+                 @"{\"content\":null}", @"{}",
+                 @"{\"content\":[]}",
+                 @"{\"content\":{\"type\":\"text\",\"text\":\"\"}}"]) {
+            NSString *json = [NSString stringWithFormat:
+                @"{\"choices\":[{\"message\":%@,"
+                @"\"delta\":{\"content\":\"你好\"}}]}", message];
+            CHECK([LCUpdaterTranslationParseResponse(LCJSON(json),
+                      &error) isEqualToString:@"你好"],
+                  "parse empty message falls back to delta");
+        }
+        // Malformed message content is not masked by a delta.
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":42},"
+                  @"\"delta\":{\"content\":\"你好\"}}]}"),
+                  &error) == nil && error.length,
+              "parse malformed message not masked by delta");
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":"
+                  @"{\"type\":\"refusal\",\"text\":\"no\"}},"
+                  @"\"delta\":{\"content\":\"你好\"}}]}"),
+                  &error) == nil && error.length,
+              "parse refusal message not masked by delta");
+        // Empty message + empty/absent delta is an error, and a
+        // malformed delta with an empty message is rejected.
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":\"\"},"
+                  @"\"delta\":{\"content\":\"\"}}]}"),
+                  &error) == nil && error.length,
+              "parse empty message and delta rejected");
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":\"\"}}]}"),
+                  &error) == nil && error.length,
+              "parse empty message without delta rejected");
+        error = nil;
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"{\"choices\":[{\"message\":{\"content\":\"\"},"
+                  @"\"delta\":\"x\"}]}"),
+                  &error) == nil && error.length,
+              "parse empty message malformed delta rejected");
         CHECK(LCUpdaterTranslationParseResponse(LCJSON(
                   @"{\"choices\":[{\"finish_reason\":\"max_tokens\","
                   @"\"message\":{\"content\":\"partial\"}}]}"),

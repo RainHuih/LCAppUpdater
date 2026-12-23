@@ -5539,6 +5539,24 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
     return LCUpdaterUsesEnglish() ? @"English" : @"Simplified Chinese";
 }
 
+/// Push translation settings for a MANUAL translate tap with no
+/// key configured. Deduped: a double tap (or two entry points
+/// racing) must not stack settings pages, and a stale handler
+/// whose host already left the window must not push at all.
+/// Auto-translate never calls this — it stays silent with no key.
+static void LCUpdaterPushTranslationSettings(UIViewController *host) {
+    UINavigationController *nav = host.navigationController;
+    if (!nav || !host.view.window ||
+        [nav.topViewController
+            isKindOfClass:[LCUpdaterTranslationSettingsViewController class]]) {
+        return;
+    }
+    LCUpdaterTranslationSettingsViewController *settings =
+        [[LCUpdaterTranslationSettingsViewController alloc]
+            initWithStyle:UITableViewStyleInsetGrouped];
+    [nav pushViewController:settings animated:YES];
+}
+
 /// Auto/manual translation state for an app's description + subtitle
 /// (tagline), shared by the detail page and the Manage page. Same
 /// rules as release-notes translation: with an API key configured
@@ -5651,7 +5669,10 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
             if (reload) {
                 dispatch_async(dispatch_get_main_queue(), reload);
             }
-            if (manual && host) {
+            // Manual failure only, and only while the host is
+            // still on screen: a page popped mid-request must
+            // not surface an alert over whatever replaced it.
+            if (manual && host.view.window) {
                 UIAlertController *alert = [UIAlertController
                     alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                      message:firstError
@@ -5729,11 +5750,9 @@ NSString *LCUpdaterTranslationTargetLanguage(void) {
         return;
     }
     if (!LCUpdaterTranslationAPIKeyRead()) {
-        LCUpdaterTranslationSettingsViewController *settings =
-            [[LCUpdaterTranslationSettingsViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
-        [host.navigationController pushViewController:settings
-                                             animated:YES];
+        // Manual toggle only (auto-translate checks the key and
+        // stays silent); deduped against double taps.
+        LCUpdaterPushTranslationSettings(host);
         return;
     }
     [self startFromHost:host manual:YES reload:reload];
@@ -5787,6 +5806,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
     page.navigationItem.rightBarButtonItem = doneItem;
     if (markdown && notes.length && LCUpdaterTranslationEnabled()) {
         __block BOOL showingTranslation = NO;
+        __block BOOL translating = NO;
         __block NSString *translated = nil;
         __weak UITextView *weakText = textView;
         void (^applyText)(NSString *) = ^(NSString *text) {
@@ -5809,6 +5829,18 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
         // manual tap alerts, and only while the page is still
         // on screen — never after dismissal.
         void (^toggleTranslation)(BOOL) = ^(BOOL manual) {
+            // In-flight dedupe: the auto-translate dispatch and a
+            // manual tap can race (the button is only disabled
+            // once a request starts, and the auto block was
+            // queued before the tap). One request per page.
+            if (translating) {
+                return;
+            }
+            if (!manual && (showingTranslation || translated.length)) {
+                // Auto entry never toggles a translation the user
+                // already has (or hid) back off/on.
+                return;
+            }
             if (showingTranslation) {
                 showingTranslation = NO;
                 weakItem.title = LCLocalized(@"Translate");
@@ -5822,17 +5854,20 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                 return;
             }
             if (!LCUpdaterTranslationAPIKeyRead()) {
-                UIViewController *settings =
-                    [[LCUpdaterTranslationSettingsViewController alloc]
-                        initWithStyle:UITableViewStyleInsetGrouped];
-                [weakPage.navigationController pushViewController:settings
-                                                         animated:YES];
+                // Settings page is a manual-tap destination only:
+                // auto-translate with no key (e.g. key removed
+                // after the auto check below) stays silent.
+                if (manual) {
+                    LCUpdaterPushTranslationSettings(weakPage);
+                }
                 return;
             }
+            translating = YES;
             weakItem.enabled = NO;
             weakItem.title = LCLocalized(@"Translating…");
             LCUpdaterTranslateText(plain, LCUpdaterTranslationTargetLanguage(),
                 ^(NSString *result, NSString *error) {
+                translating = NO;
                 weakItem.enabled = YES;
                 if (result.length) {
                     translated = result;

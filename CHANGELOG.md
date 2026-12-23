@@ -8,6 +8,18 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Review hardening: manual-refresh spinner is no longer
+  stopped by intermediate snapshots, refresh watchdog waits
+  for chained builds, timed-out sources fall back to disk
+  cache with degraded status, translation responses are
+  capped while streaming (4 MB), at most 4 translation
+  requests run at once, and auto-translation never pushes
+  the settings page.
+- Review 加固：中间快照不再误停手动刷新转圈，刷新看门狗
+  等待链式构建，超时源回退磁盘缓存并降级状态，翻译响应
+  流式上限 4 MB，翻译请求最多 4 个并发，自动翻译不再
+  跳转设置页。
+
 - EN: Sources page no longer gets stuck on All (0) /
   "Sources are empty" with a spinning refresh control:
   cache-first paint like Installed, loading state while

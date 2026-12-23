@@ -1347,6 +1347,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         return;
     }
     NSNumber *key = @(versionIndex);
+    // In-flight dedupe: the auto-translate dispatch and a manual
+    // tap can race (auto was queued from cell configuration,
+    // before the tap disabled the button), and a stale cell
+    // handler can re-fire. One request per row.
+    if ([_translatingRows containsObject:key]) {
+        return;
+    }
+    if (!manual && _translatedNotes[key].length) {
+        // Auto entry never toggles a translation the user
+        // already has (or hid) back off/on.
+        return;
+    }
     if (_translatedNotes[key].length) {
         if ([_translationHidden containsObject:key]) {
             [_translationHidden removeObject:key];
@@ -1358,10 +1370,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         return;
     }
     if (!LCUpdaterTranslationAPIKeyRead()) {
-        LCUpdaterTranslationSettingsViewController *settings =
-            [[LCUpdaterTranslationSettingsViewController alloc]
-                initWithStyle:UITableViewStyleInsetGrouped];
-        [self.navigationController pushViewController:settings animated:YES];
+        // Settings page is a manual-tap destination only:
+        // auto-translate with no key (e.g. key removed after
+        // the cell-configuration check queued this call) stays
+        // silent instead of pushing settings unprompted.
+        // Deduped: double taps / racing rows must not stack
+        // settings pages, nor push from a page off-screen.
+        UINavigationController *nav = self.navigationController;
+        if (manual && nav && self.view.window &&
+            ![nav.topViewController
+                isKindOfClass:[LCUpdaterTranslationSettingsViewController class]]) {
+            LCUpdaterTranslationSettingsViewController *settings =
+                [[LCUpdaterTranslationSettingsViewController alloc]
+                    initWithStyle:UITableViewStyleInsetGrouped];
+            [nav pushViewController:settings animated:YES];
+        }
         return;
     }
     [_translatingRows addObject:key];
@@ -1384,10 +1407,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             controller->_translatedNotes[key] = result;
             [controller->_translationHidden removeObject:key];
             [controller->_expandedRows addObject:key];
-        } else if (manual) {
+        } else if (manual && controller.view.window) {
             // Auto-translate failure is silent (manual Translate
             // stays for retry): alerting per auto row presented
             // stacked alerts during the push transition (#38).
+            // Manual failure alerts only while this page is
+            // still on screen — never over whatever replaced it
+            // after a pop mid-request.
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                  message:error

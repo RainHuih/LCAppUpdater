@@ -149,7 +149,9 @@ NSString * _Nullable LCUpdaterTranslationProviderBaseURL(NSString * _Nullable pr
 /// Provider/base/key are captured when the call starts. Completion
 /// on the main queue; ids sorted, error user-presentable. Fails
 /// without a request when there is no effective base URL or no
-/// origin-bound key.
+/// origin-bound key. The response body is capped at 4 MiB while
+/// streaming (declared length refused up front, accumulation
+/// past the cap cancels), never buffered unbounded.
 void LCUpdaterTranslationFetchModels(
     void (^completion)(NSArray<NSString *> * _Nullable models,
                        NSString * _Nullable errorMessage));
@@ -192,8 +194,12 @@ NSString *LCUpdaterTranslationCacheKey(NSString *text,
 /// SAFETY, refusal, unknown values — partial content is never
 /// returned as a complete translation). Absent/null/empty
 /// finish_reason and known-normal values (stop/STOP, end_turn,
-/// stop_sequence, eos, …) are accepted. Content may be a string
-/// or an array of text parts, which are joined.
+/// stop_sequence, eos, …) are accepted. Content may be a string,
+/// an array of text parts (joined), or a single content-part
+/// object; a part counts as text only when its type is absent,
+/// "text", or "output_text" (a refusal/reasoning part is never
+/// the translation). An empty/absent message falls back to a
+/// populated delta; malformed message content does not.
 NSString * _Nullable LCUpdaterTranslationParseResponse(NSData * _Nullable data,
                                                        NSString * _Nullable * _Nullable errorMessage);
 
@@ -252,6 +258,10 @@ BOOL LCUpdaterTranslationConsumeSplitBudget(
 /// Completion on the main queue. Errors are user-presentable
 /// messages (no base URL / model / key configured, HTTP status,
 /// API error text, truncated output); the key is never logged.
+/// At most 4 chat-completions requests run concurrently across
+/// all callers; excess chunk requests queue FIFO (cache hits
+/// never queue), and each response body is capped at 4 MiB
+/// while streaming.
 void LCUpdaterTranslateText(NSString *text, NSString * _Nullable targetLanguage,
                             void (^completion)(NSString * _Nullable translated,
                                                NSString * _Nullable errorMessage));
