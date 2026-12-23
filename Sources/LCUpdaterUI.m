@@ -5764,8 +5764,10 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
             // (or replaced) this page mid-request. The
             // coalescing state is consumed only when the
             // alert will actually present.
+            NSDate *alertToken = nil;
             if (manual && LCUpdaterHostIsVisibleTop(host) &&
-                LCUpdaterTranslationConsumeFailureAlert(firstError)) {
+                LCUpdaterTranslationConsumeFailureAlert(
+                    firstError, &alertToken)) {
                 UIAlertController *alert = [UIAlertController
                     alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                      message:firstError
@@ -5782,7 +5784,8 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                 // alert again.
                 NSString *alertError = firstError;
                 LCUpdaterPresentResultIfVisibleTop(host, alert, ^{
-                    LCUpdaterTranslationReleaseFailureAlert(alertError);
+                    LCUpdaterTranslationReleaseFailureAlert(
+                        alertError, alertToken);
                 });
             }
             return;
@@ -5983,9 +5986,11 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                     applyText(result);
                 } else {
                     weakItem.title = LCLocalized(@"Translate");
+                    NSDate *alertToken = nil;
                     if (manual &&
                         LCUpdaterHostIsVisibleTop(weakPage) &&
-                        LCUpdaterTranslationConsumeFailureAlert(error)) {
+                        LCUpdaterTranslationConsumeFailureAlert(
+                            error, &alertToken)) {
                         UIAlertController *alert = [UIAlertController
                             alertControllerWithTitle:LCLocalized(@"Translation Failed")
                                              message:error
@@ -6000,7 +6005,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
                         LCUpdaterPresentResultIfVisibleTop(
                             weakPage, alert, ^{
                             LCUpdaterTranslationReleaseFailureAlert(
-                                error);
+                                error, alertToken);
                         });
                     }
                 }

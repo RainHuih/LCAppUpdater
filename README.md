@@ -136,9 +136,24 @@ install flow.
   lists), Sources, Downloads, Interface (language, translation,
   entry mode), GitHub Access, and Data (config backup/restore — sources,
   tweak update sources, links, ignored apps, followed apps, and
-  settings; the GitHub
-  token and translation keys are never exported — diagnostic logs,
+  settings; the GitHub token and translation keys are never included
+  in a backup file — **Cloud Sync**, diagnostic logs,
   **Export Diagnostics**, and **Storage**).
+- **Cloud Sync** (Settings → Data; optional, off until you enable it) —
+  syncs the core configuration (sources, repositories, tweak update
+  sources, bindings, followed/ignored apps, disabled sources) between
+  devices through a private GitHub Gist, end-to-end encrypted with your
+  sync password (PBKDF2-HMAC-SHA256 + AES-256-CBC/HMAC-SHA256; the
+  password must be at least 12 characters with 3 of
+  lower/upper/digit/symbol, or at least 16 characters). The saved
+  GitHub token needs the Gist permission to read/write that Gist, and
+  the token itself is never synced. Translation settings, including
+  API keys, sync inside the encrypted payload while that option is
+  on (on by default; it can be turned off); interface preferences
+  are a separate
+  opt-in, off by default. This is not the config backup file: backups
+  never contain the token or translation keys, synced translation
+  keys travel only inside the encrypted Gist.
 - **Export Diagnostics** (Settings → Data) shows a preview of what is
   included, then shares a redacted `.txt` bundle (versions, counts, source
   hosts only, whitelisted settings, recent log) for issue reports; tokens,
@@ -175,8 +190,11 @@ install flow.
   per provider; a plaintext fallback needs your explicit consent).
   With the switch on, release notes and app descriptions/subtitles
   translate automatically when their language differs from the UI,
-  with an Original toggle; translations are cached locally so reopening
-  never re-bills. Long notes are translated in chunks, in full.
+  with an Original toggle; translations are cached locally (2 MiB
+  total, oldest entries evicted first — an evicted entry is translated
+  and billed again on next open). Long notes are translated in chunks
+  up to 64,000 characters per call; longer text is refused with an
+  error instead of being partially translated.
 - **Localization** — Simplified Chinese and English; Settings → Interface →
   Language picks System / English / 中文 (takes effect immediately),
   other system languages fall back to English.
@@ -277,7 +295,8 @@ repos) avoids the anonymous API rate limit. It is stored in the Keychain
 migrates on first read; if the Keychain is unavailable, a plaintext
 `UserDefaults` fallback is saved only after your explicit consent in
 Settings, otherwise nothing is saved), and never included in config
-backups.
+backups or in Cloud Sync (sync only uses it, with the Gist
+permission, to reach your private Gist).
 
 ## Sources format
 

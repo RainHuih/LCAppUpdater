@@ -1437,13 +1437,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 [NSDate dateWithTimeIntervalSinceNow:
                     LCUpdaterTranslationAutoRetryDelay(error)];
         }
+        NSDate *alertToken = nil;
         if (result.length) {
             controller->_translatedNotes[key] = result;
             [controller->_translationHidden removeObject:key];
             [controller->_expandedRows addObject:key];
         } else if (manual &&
                    LCUpdaterHostIsVisibleTop(controller) &&
-                   LCUpdaterTranslationConsumeFailureAlert(error)) {
+                   LCUpdaterTranslationConsumeFailureAlert(
+                       error, &alertToken)) {
             // Auto-translate failure is silent (manual Translate
             // stays for retry): alerting per auto row presented
             // stacked alerts during the push transition (#38).
@@ -1463,7 +1465,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             // this page is no longer on top, instead of the
             // alert surfacing over whatever replaced it.
             LCUpdaterPresentResultIfVisibleTop(controller, alert, ^{
-                LCUpdaterTranslationReleaseFailureAlert(error);
+                LCUpdaterTranslationReleaseFailureAlert(
+                    error, alertToken);
             });
         }
         [controller reloadVersionRow:versionIndex];

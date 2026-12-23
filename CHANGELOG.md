@@ -6,303 +6,205 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
-## Unreleased — Cloud Sync / 云同步
+## Unreleased — 2.1-beta.4 (unpublished) / 未发布
 
-- EN: Source-refresh publication and fetch bounds:
-  publishing a snapshot is now the only broadcast, and
-  Browse/badge only apply the currently published
-  snapshot, so an unpublished disk-cache paint or a
-  superseded completion can no longer regress pages.
-  Waiters released early during a stale rebuild receive
-  the published base, never the discarded pre-change
-  build. Single-source retry and unlock loads are
-  slot- and deadline-bound like full builds, and a fetch
-  can no longer overwrite cache, health, or tweak-marker
-  state recorded by a newer fetch. Full builds dispatch
-  at most six fetches at a time (queued jobs no longer
-  park threads), with the 75-second window starting at
-  first dispatch instead of before cache parsing.
-- 源刷新发布与抓取边界：发布快照成为唯一广播，Browse
-  与角标只应用当前已发布快照，未发布的磁盘缓存或已被
-  取代的完成回调不再让页面回退。过期重建时提前释放的
-  等待者拿到已发布基线，不再拿到被丢弃的变更前构建。
-  单源重试与解锁抓取和全量构建一样受槽位与截止时间
-  约束，抓取不再覆盖更新抓取已写入的缓存、健康状态
-  或 tweak 标记。全量构建最多同时抓取六个源（排队任务
-  不再占用线程），75 秒窗口从首次派发开始计，不再
-  包含此前的缓存解析。
+- EN: Translation failure storms are bounded: phrase-classified
+  account errors (auth / payment / quota wording, including in a
+  200 body; a plain HTTP 401/402/403 alone does not trip it) open
+  a circuit breaker — repeat requests for the same
+  provider/base/model/key fail fast with no network request for
+  5 minutes or until the config changes; HTTP 429 breaks for
+  60 seconds. The breaker outcome lands before the request slot
+  is released, so queued work never starts against the
+  pre-outcome state. Manual failure alerts coalesce by
+  normalized error class + fingerprint (alternating errors and
+  varying request ids do not re-alert; a chunk success does not
+  clear the state; entries expire with their window and a config
+  change clears them), present only while the page is still the
+  visible top page — re-checked on every presentation retry —
+  and a dropped presentation rolls back only its own coalescing
+  entry (token-checked), never a newer one. Provider error
+  detail is truncated to 512 characters before
+  classification/storage/display; the model list keeps at most
+  1,000 ids of at most 256 characters (on top of the 4 MiB
+  streamed body cap); a rate-limit trip can only extend an open
+  account breaker, never downgrade it. Queue-full / breaker
+  rejections no longer consume the auto-translate attempt, and
+  small chunks merge back up instead of rejecting within-limit
+  text.
+- 翻译失败风暴封顶：短语分类的账号类错误（鉴权 / 付费 / 额度措辞，
+  含 200 响应体；普通 HTTP 401/402/403 本身不触发）触发熔断——相同
+  服务商 / 地址 / 模型 / Key 的后续请求 5 分钟内（或配置变更前）直接
+  失败、不再发网络请求；HTTP 429 熔断 60 秒。熔断结果先于请求槽位
+  释放落地，排队请求不再按熔断前状态启动。手动失败弹窗按归一化错误
+  类别 + 指纹合并（交替错误与变化的 request id 不再重复弹窗；单个
+  分段成功不清状态；条目随窗口过期、配置变更时清除），只在页面仍是
+  可见顶层页面时呈现（每次呈现重试都重新检查），呈现被丢弃时只回滚
+  自己那条合并记录（token 校验），不误删更新的记录。服务商错误详情
+  在分类 / 存储 / 展示前截断到 512 字符；模型列表最多保留 1,000 个
+  id、单个上限 256 字符（另有 4 MiB 流式响应上限）；限流触发只能延长
+  已打开的账号熔断、不能降级。队列满 / 熔断拒绝不再消耗自动翻译
+  机会，小分段会合并、不再拒绝限额内的文本。
 
-- EN: Translation endpoint/config hardening: redirects from
-  the configured endpoint are refused (3xx is a configuration
-  error, never followed, no breaker trip, nothing cached),
-  for both translation and the model list, so the key and
-  source text never replay to another host/path. Disabling
-  translation, deleting/rotating the key, or switching
-  provider/base/model aborts queued and sequential chunks,
-  cancels in-flight requests, and discards their results;
-  clearing the cache blocks in-flight writeback. The cache
-  key includes the normalized endpoint origin, so the same
-  model name on two custom endpoints no longer shares
-  cached translations. A stored key bound to a different
-  API address (or in plaintext) is now visible in Settings
-  with an explicit clear, and key writes clean legacy
-  storage in both stores. An invalid API base URL alerts
-  and aborts the key/model flow instead of silently keeping
-  the old endpoint. OpenAI reasoning models (o-series,
-  gpt-5) omit temperature and use max_completion_tokens;
-  other providers/models are unchanged, with a bounded
-  unsupported-parameter downgrade retry for custom gateways.
-- 翻译接口/配置加固：配置接口返回的重定向一律拒绝（3xx
-  视为配置错误，不跟随、不触发熔断、不写缓存），翻译与
-  模型列表均如此，Key 与原文不会被重放到其他主机/路径。
-  关闭翻译、删除/轮换 Key 或切换服务商/地址/模型会中止
-  排队与后续分段、取消进行中的请求并丢弃其结果；清除
-  缓存会阻止进行中的结果回写。缓存键包含归一化的接口
-  地址，两个自定义接口上同名模型不再共享缓存译文。已
-  保存但对应其他 API 地址（或明文存储）的 Key 现在会在
-  设置中可见并可明确清除，写 Key 时会清理两个存储中的
-  旧版残留。API 地址无效时会弹窗并中止 Key/模型流程，
-  不再静默保留旧地址。OpenAI 推理模型（o 系列、gpt-5）
-  不再发送 temperature，改用 max_completion_tokens；其他
-  服务商/模型不变，自定义网关另有有界的
+- EN: Translation endpoint/config hardening: redirects from the
+  configured endpoint are refused (3xx is a configuration error,
+  never followed, no breaker trip, nothing cached) for both
+  translation and the model list, so the key and source text
+  never replay to another host/path. Disabling translation,
+  deleting/rotating the key, or switching provider/base/model
+  aborts queued and sequential chunks, cancels in-flight
+  requests, and discards their results; clearing the cache
+  blocks in-flight writeback. The cache key includes the
+  normalized endpoint origin, so the same model name on two
+  custom endpoints no longer shares cached translations, and
+  identical in-flight requests only coalesce under the same
+  endpoint/key config. A stored key bound to a different API
+  address (or in plaintext) is visible in Settings with an
+  explicit clear, key writes clean legacy storage in both
+  stores, and an invalid API base URL alerts and aborts the
+  key/model flow instead of silently keeping the old endpoint.
+  OpenAI reasoning models (o-series, gpt-5) omit temperature and
+  use max_completion_tokens; other providers/models are
+  unchanged, with a bounded unsupported-parameter downgrade
+  retry for custom gateways.
+- 翻译接口 / 配置加固：配置接口返回的重定向一律拒绝（3xx 视为配置
+  错误，不跟随、不触发熔断、不写缓存），翻译与模型列表均如此，Key
+  与原文不会被重放到其他主机 / 路径。关闭翻译、删除 / 轮换 Key 或
+  切换服务商 / 地址 / 模型会中止排队与后续分段、取消进行中的请求并
+  丢弃其结果；清除缓存会阻止进行中的结果回写。缓存键包含归一化的
+  接口地址，两个自定义接口上同名模型不再共享缓存译文；相同并发请求
+  只在相同地址 / Key 配置下合并。已保存但对应其他 API 地址（或明文
+  存储）的 Key 在设置中可见并可明确清除，写 Key 时清理两个存储中的
+  旧版残留；API 地址无效时弹窗并中止 Key / 模型流程，不再静默保留
+  旧地址。OpenAI 推理模型（o 系列、gpt-5）不再发送 temperature，改用
+  max_completion_tokens；其他服务商 / 模型不变，自定义网关另有有界的
   unsupported-parameter 降级重试。
 
-- EN: Translation failure handling tightened: the circuit
-  breaker outcome now lands before the request slot is
-  released (queued work can no longer start against the
-  pre-outcome breaker state); failure alerts coalesce by
-  normalized error class + fingerprint, so alternating
-  errors and varying request ids no longer re-alert; a
-  chunk success no longer clears the state (interleaved
-  success/failure re-armed the alert for rows still
-  failing), entries expire with their window and a config
-  change clears them, so a recurring failure alerts again.
-  Provider error detail is truncated to 512 characters
-  before classification/storage/display, the model list
-  is capped at 1,000 ids of at most 256 characters, a
-  rate-limit trip can only extend an open account breaker
-  (never downgrade it to the 60-second cooldown), and the
-  manual failure alert re-checks the visible-top gate on
-  every presentation retry — dropping and rolling back
-  its coalescing entry if the page is no longer on top
-  instead of surfacing over whatever replaced it.
-  Classification is phrase-only (a plain HTTP 403 or "load balancer" /
-  "insufficient capacity" wording no longer trips the
-  breaker; 200-body auth/payment phrases do), and HTTP
-  429 rate limits break for 60 seconds instead of five
-  minutes. Queue-full / breaker rejections no longer
-  consume the auto-translate attempt, small chunks merge
-  back up instead of rejecting within-limit text, the
-  chunk cap matches the 64,000-character worst case,
-  identical in-flight requests only coalesce under the
-  same endpoint/key config, and manual failure alerts
-  only present while the page is still the visible top
-  page, not merely still in a window.
-- 翻译失败处理收紧：熔断结果先于请求槽位释放落地（排队
-  请求不再按熔断前的状态启动）；失败弹窗按归一化的错误
-  类别+指纹合并，交替错误和变化的 request id 不再重复
-  弹窗；单个分段成功不再清状态（成功/失败交替会让仍在
-  失败的行重新弹窗），条目随窗口过期、配置变更时清除，
-  复发时仍会重新弹窗。服务商错误详情在分类/存储/展示前
-  截断到 512 字符，模型列表上限 1,000 个、单个 id 上限
-  256 字符，限流触发只能延长已打开的账号熔断（不能降级
-  成 60 秒冷却），手动失败弹窗在每次呈现重试时重新检查
-  可见顶层页面，页面已不在顶层时直接丢弃并回滚其合并
-  条目，不再浮到替代页面之上。分类
-  改为短语匹配（普通 HTTP 403、「load balancer」、
-  「insufficient capacity」不再误触发熔断；200 响应体
-  里的鉴权/付费短语会触发），HTTP 429 限流熔断 60 秒
-  而非 5 分钟。队列满/熔断拒绝不再消耗自动翻译机会，
-  小分段会合并、不再拒绝限额内的文本，分段上限与
-  64,000 字符的最坏情况对齐，相同并发请求只在相同
-  地址/Key 配置下合并，手动失败弹窗只在页面仍是当前
-  可见顶层页面时呈现，不再只看是否还在窗口里。
+- EN: Source-refresh publication, zombies, and fetch bounds:
+  publishing a snapshot is the only broadcast, and Browse/badge
+  only apply the currently published snapshot, so an unpublished
+  disk-cache paint or a superseded completion can no longer
+  regress pages; a publish superseded before its broadcast runs
+  is skipped. Waiters released early during a stale rebuild
+  receive the published base, never the discarded pre-change
+  build, and satisfied waiters are released immediately instead
+  of being held through every rebuild. A fetch finishing after
+  its build deadline records no health, rate-limit, or
+  tweak-marker state; its success may refresh the disk cache
+  only when that cache still exists, predates the build, and
+  was not written by a newer fetch, so deleted sources are never
+  resurrected and newer state is never overwritten. Fetches
+  enqueue oldest-refreshed first (JSON and GitHub interleaved),
+  full builds dispatch at most six fetches at a time (queued
+  jobs no longer park threads), and the 75-second window starts
+  at first dispatch instead of before cache parsing.
+  Single-source retry and unlock loads are slot- and
+  deadline-bound like full builds. Browse retries (throttled)
+  when any enabled source is in error, never refreshed, or past
+  the cache TTL, its empty state no longer sticks on Loading
+  after an unchanged-snapshot load, and cache-only snapshots
+  report the newest cache time, never a fabricated now.
+- 源刷新发布、僵尸请求与抓取边界：发布快照成为唯一广播，Browse 与
+  角标只应用当前已发布快照，未发布的磁盘缓存或已被取代的完成回调
+  不再让页面回退；广播执行前已被取代的发布直接跳过。过期重建时提前
+  释放的等待者拿到已发布基线，不再拿到被丢弃的变更前构建；已被满足
+  的等待方立即释放，不再被扣留贯穿每次重建。构建截止后才完成的抓取
+  不再记录健康状态、限流或 tweak 标记；其成功结果仅在磁盘缓存仍
+  存在、早于本次构建且未被更新抓取写过时才可刷新缓存，已删除源的
+  缓存不会被复活，更新状态不会被覆盖。抓取按上次刷新时间从旧到新
+  入队（JSON 与 GitHub 交错），全量构建最多同时抓取六个源（排队任务
+  不再占用线程），75 秒窗口从首次派发开始计、不再包含此前的缓存
+  解析。单源重试与解锁抓取和全量构建一样受槽位与截止时间约束。
+  Browse 在任一启用源报错、从未刷新或超过缓存 TTL 时会（限流地）
+  重试；加载以未变化的快照完成时空状态不再卡在 Loading；仅缓存
+  快照报告最新缓存时间，不再伪造当前时间。
 
-- EN: Source refresh zombies, tail sources and Browse
-  retry: a fetch finishing after its build deadline no
-  longer records health or notes a GitHub rate limit, so
-  it cannot overwrite a newer build's state; its success
-  may still refresh the disk cache only when that cache
-  still exists and predates the build, so a deleted
-  source's cache is never resurrected. Fetches enqueue
-  oldest-refreshed first, JSON and GitHub interleaved,
-  so tail sources stop timing out queued every build.
-  Every published snapshot now broadcasts to all pages
-  and the badge (config restore and stale-rebuild
-  results included), and the rebuild cap never
-  overwrites a newer publish with a discarded build.
-  Browse retries (throttled) when any enabled source is
-  in error, never refreshed, or past the cache TTL,
-  instead of treating a partial failure as loaded
-  forever; cache-only snapshots report the newest cache
-  time, never a fabricated now.
-- 源刷新僵尸请求、队尾源与 Browse 重试：构建截止后才
-  完成的抓取不再记录健康状态、也不再标记 GitHub 限流，
-  无法覆盖更新构建的状态；其成功结果仅在磁盘缓存仍
-  存在且早于本次构建时才可刷新缓存，已删除源的缓存
-  不会被复活。抓取按上次刷新时间从旧到新入队，JSON 与
-  GitHub 交错，队尾源不再每次构建都排队超时。每个发布
-  的快照现在都会广播到全部页面和角标（含配置恢复与
-  过期重建结果），重建上限也不会用被丢弃的构建覆盖
-  更新的发布。Browse 在任一启用源报错、从未刷新或超过
-  缓存 TTL 时会（限流地）重试，不再把部分失败当作已
-  加载而永远不重试；仅缓存快照报告最新缓存时间，不再
-  伪造当前时间。
-
-- EN: Phrase-classified translation account errors
-  (auth / payment / quota / insufficient-balance wording,
-  including in a 200 body; a plain HTTP 401/402/403 alone
-  does not trip it) no longer storm: the first failure
-  trips a circuit breaker, repeat requests for the same
-  provider/base/model/key fail fast without a network
-  request until the config changes or a 5-minute cooldown
-  passes, HTTP 429 breaks for 60 seconds, and manual
-  failure alerts coalesce instead of one per row.
-- 短语分类的翻译账号类错误（鉴权/付费/额度/余额不足
-  措辞，含 200 响应体；普通 HTTP 401/402/403 本身不
-  触发）不再连环弹窗：首次失败触发熔断，相同服务商/
-  地址/模型/Key 的后续请求直接失败、不再发网络请求，
-  直到配置变更或 5 分钟冷却结束，HTTP 429 熔断 60 秒，
-  手动失败弹窗合并为一次、不再每行弹一次。
-
-- EN: A source fetch that finishes after its build's
-  deadline no longer records health or persists the
-  GitHub tweak-asset marker, and its result is reported
-  as the usual timeout / cache fallback, so it cannot
-  certify stale data as fresh. Browse's
-  empty state no longer sticks on Loading when a load
-  completes with an unchanged snapshot (no sources, all
-  disabled, identical cache paint). Waiters already
-  satisfied by a build discarded for a state change are
-  released immediately instead of being held through every
-  stale rebuild, so refresh spinners end promptly; only
-  unsatisfied waiters wait for the rebuild.
-- 源抓取在构建截止时间之后才完成时，不再记录健康状态
-  或持久化 GitHub tweak 资源标记，迟到的成功结果按
-  常规超时/缓存回退报告，不会把过期数据认证为新鲜。
-  加载以未变化的快照完成时（无源、全部禁用、缓存渲染
-  与结果相同），Browse 空状态不再卡在 Loading。已被
-  因状态变更而丢弃的构建满足的等待方立即释放，不再
-  被扣留贯穿每次过期重建，刷新转圈及时结束；只有未
-  被满足的等待方才等待重建。
-
-- EN: Translation billing is bounded in aggregate: at most
-  12 distinct texts translate at once (identical concurrent
-  requests coalesce into one), and translated output is
-  capped per response and in total, so a hostile gateway
-  cannot fan one page into a thousand billed requests or
-  hundreds of megabytes of text.
-- 翻译计费总量封顶：最多 12 个不同文本同时翻译（相同
-  并发请求合并为一个），译文按单响应和总量双重封顶，
-  恶意网关无法把一页扇出上千个计费请求或数百 MB 文本。
-
-- EN: Cache-first paint no longer invalidates a refresh
-  already running (it only paints, never publishes over a
-  live build, and never paints a pre-toggle classification);
-  queued source fetches now leave the fetch-slot queue at
-  the build deadline instead of blocking threads, and a
-  wrapped source stops re-fetching once its build timed out.
-- 缓存先行渲染不再打废正在跑的刷新（只渲染、不覆盖正在
-  进行的构建，也不渲染开关变更前的分类）；排队的源抓取
-  到构建截止时间即离开抓取槽位队列、不再占线程，包裹源
-  在构建超时后不再继续重抓。
-
-- EN: Sources refresh no longer hands waiters a stale or
-  empty snapshot when repeated state changes (toggle /
-  ignore) exhaust the rebuild cap: they get the last build
-  (or a newer snapshot that landed meanwhile), so Browse
-  is not wiped and the Sources spinner always ends.
-  Translation input is capped at 64,000 characters per call
-  (cache hits exempt), so huge source notes cannot fan out
-  into ~100 billed requests; the translation cache is also
-  byte-bounded (2 MiB total, oversized entries/files
-  refused).
-- Sources 刷新在反复状态变更（开关/忽略）耗尽重建上限时，
-  不再把过期或空快照交给等待方：改为交付最后一次构建
-  （或期间落地的更新快照），Browse 不再被清空，Sources
-  转圈必定结束。翻译单次输入上限 64,000 字符（缓存命中
-  不受限），超大源说明不再扇出约 100 个计费请求；翻译
-  缓存同时按字节封顶（总计 2 MiB，超大条目/文件拒绝）。
-
-- EN: Final-review hardening: fetches queued by a timed-out
-  source refresh no longer run late and starve the next
-  refresh; the translation request queue is bounded and
-  slow-drip responses have a total time limit.
-- 终审加固：源刷新超时后排队的抓取不再迟跑并饿死下一次
-  刷新；翻译请求队列有上限，慢滴响应有总时长限制。
-
-- EN: Review hardening: manual-refresh spinner is no longer
-  stopped by intermediate snapshots, refresh watchdog waits
-  for chained builds, timed-out sources fall back to disk
-  cache with degraded status, translation responses are
-  capped while streaming (4 MB), at most 4 translation
-  requests run at once, and auto-translation never pushes
-  the settings page.
-- Review 加固：中间快照不再误停手动刷新转圈，刷新看门狗
-  等待链式构建，超时源回退磁盘缓存并降级状态，翻译响应
-  流式上限 4 MB，翻译请求最多 4 个并发，自动翻译不再
-  跳转设置页。
-
-- EN: Sources page no longer gets stuck on All (0) /
-  "Sources are empty" with a spinning refresh control:
-  cache-first paint like Installed, loading state while
-  refreshing, timed-out sources keep previous/cached
-  status instead of vanishing, and refresh completions
-  are not starved by stronger pending rebuilds.
-- Sources 页不再卡在 All (0) /「软件源还是空的」且刷新
-  一直转：同 Installed 先显示缓存，刷新中显示加载状态，
-  超时源保留上次/缓存状态，刷新回调不被待重建饿死。
-
-- EN: Fixed a crash when auto-translation triggered on entering
-  an app overview page (#38): translation reloads are deferred
-  out of page load/layout, auto-translate failures no longer
-  present stacked alerts, and Gemini/OpenAI-compatible response
-  shapes (delta choices, single content-part objects,
-  max_tokens finish) parse safely.
-- 修复进入 App 概览页自动翻译触发闪退（#38）：翻译刷新延后到
-  页面加载/布局之外，自动翻译失败不再叠弹提示，
-  Gemini/OpenAI 兼容响应形态（delta choice、单个 content
-  对象、max_tokens 结束）安全解析。
-- EN: Full-notes auto-translate failures are silent too (manual
-  Translate still alerts, never after the page is dismissed);
-  split-retries share one budget of 8 extra requests per text;
-  unknown/non-normal finish reasons no longer cache partial
-  content as complete; the model list parse is capped at 4 MB.
-- 全文页自动翻译失败同样静默（手动翻译仍提示，页面关闭后
-  不再弹）；拆分重试改为全文共享 8 次额外请求预算；未知/
-  非正常 finish_reason 的部分内容不再当完整译文缓存；
-  模型列表解析上限 4 MB。
-
-- EN: Installed page now paints the cached app list immediately
-  on open and refreshes in the background, instead of sitting on
-  "Reading Installed Apps" with zero counts until a full network
-  refresh finished.
-- Installed 页打开时先显示缓存的应用列表、后台再刷新，不再
-  停在「正在读取应用」且计数为 0 直到全量网络刷新完成。
+## v2.1-beta.1 – v2.1-beta.3 — Cloud Sync / 云同步 (published prereleases)
 
 - EN: Optional cross-device cloud sync (#35) via a private
   GitHub Gist, end-to-end encrypted with a user sync password
   (PBKDF2-HMAC-SHA256 + AES-256-CBC/HMAC-SHA256). Core sources,
   repos, tweak sources, bindings, follows and disabled sources
-  sync by default; translation settings (including API key) and
-  interface preferences are separate opt-ins. The GitHub token
-  never syncs.
-- 新增可选跨设备云同步（#35）：私有 GitHub Gist 载体，
-  同步密码端到端加密（PBKDF2-HMAC-SHA256 +
-  AES-256-CBC/HMAC-SHA256）。核心源/仓库/插件源/绑定/关注/
-  禁用源默认同步；翻译设置（含 API Key）与界面偏好为独立
-  可选开关。GitHub Token 绝不同步。
-- EN: Cloud Sync pushes are verified by reading the cloud copy
+  sync by default; translation settings (including API key) sync
+  inside the encrypted payload while that option is on (on by
+  default, can be turned off), and interface preferences are a
+  separate opt-in, off by default. The GitHub token
+  never syncs. Pushes are verified by reading the cloud copy
   back; if another device overwrote it in between, the sync
   re-merges and pushes again instead of certifying the
-  overwritten state. The Last Sync row shows this device's
-  name, and local changes overwritten by a newer change from
-  another device are reported in the sync status (throttled
-  to once a day) instead of being dropped silently.
-- 云同步推送后会回读云端副本验证；若期间被另一台设备覆盖，
-  会重新合并再推送，而不是把被覆盖状态当作已同步。上次同步
-  行显示本机设备名；本机更改被另一台设备的较新更改覆盖时，
-  会在同步状态中提示（每天最多一次），不再静默丢失。
+  overwritten state. The Last Sync row shows this device's name,
+  and local changes overwritten by a newer change from another
+  device are reported in the sync status (throttled to once a
+  day) instead of being dropped silently.
+- 新增可选跨设备云同步（#35）：私有 GitHub Gist 载体，同步密码
+  端到端加密（PBKDF2-HMAC-SHA256 + AES-256-CBC/HMAC-SHA256）。核心
+  源 / 仓库 / 插件源 / 绑定 / 关注 / 禁用源默认同步；翻译设置（含
+  API Key）在该选项开启时随加密内容同步（默认开启，可关闭），界面
+  偏好为独立可选开关、默认关闭。GitHub Token 绝不同步。推送后
+  会回读云端副本验证；若期间被另一台设备覆盖，会重新合并再推送，
+  而不是把被覆盖状态当作已同步。上次同步行显示本机设备名；本机更改
+  被另一台设备的较新更改覆盖时会在同步状态中提示（每天最多一次），
+  不再静默丢失。
+
+- EN: Installed page paints the cached app list immediately on
+  open and refreshes in the background, instead of sitting on
+  "Reading Installed Apps" with zero counts until a full network
+  refresh finished. Sources page likewise paints cache first and
+  no longer gets stuck on All (0) / "Sources are empty" with a
+  spinning refresh control: loading state while refreshing,
+  timed-out sources keep previous/cached status and fall back to
+  disk cache with degraded status, refresh completions are not
+  starved by stronger pending rebuilds, the manual-refresh
+  spinner is not stopped by intermediate snapshots, the refresh
+  watchdog waits for chained builds, cache-first paint never
+  invalidates or publishes over a live build, queued fetches
+  leave the slot queue at the build deadline instead of blocking
+  threads or running late into the next refresh, and repeated
+  state changes exhausting the rebuild cap hand waiters the last
+  build (or a newer snapshot) instead of a stale/empty one.
+- Installed 页打开时先显示缓存的应用列表、后台再刷新，不再停在
+  「正在读取应用」且计数为 0 直到全量网络刷新完成。Sources 页同样
+  先显示缓存，不再卡在 All (0) /「软件源还是空的」且刷新一直转：
+  刷新中显示加载状态，超时源保留上次 / 缓存状态并以降级状态回退
+  磁盘缓存，刷新回调不被待重建饿死，中间快照不再误停手动刷新转圈，
+  刷新看门狗等待链式构建，缓存先行渲染不打废也不覆盖正在进行的
+  构建，排队抓取到构建截止时间即离开槽位队列、不再占线程或迟跑进
+  下一次刷新，反复状态变更耗尽重建上限时等待方拿到最后一次构建
+  （或更新的快照）、不再拿到过期或空快照。
+
+- EN: Fixed a crash when auto-translation triggered on entering
+  an app overview page (#38): translation reloads are deferred
+  out of page load/layout, auto-translate failures (overview and
+  full-notes alike) present no stacked alerts — manual Translate
+  still alerts, never after the page is dismissed — and
+  Gemini/OpenAI-compatible response shapes (delta choices,
+  single content-part objects, max_tokens finish) parse safely.
+  Split-retries share one budget of 8 extra requests per text;
+  unknown/non-normal finish reasons no longer cache partial
+  content as complete. Auto-translation never pushes the
+  settings page.
+- 修复进入 App 概览页自动翻译触发闪退（#38）：翻译刷新延后到页面
+  加载 / 布局之外，自动翻译失败（概览页与全文页）不再叠弹提示
+  （手动翻译仍提示，页面关闭后不再弹），Gemini / OpenAI 兼容响应
+  形态（delta choice、单个 content 对象、max_tokens 结束）安全
+  解析。拆分重试改为全文共享 8 次额外请求预算；未知 / 非正常
+  finish_reason 的部分内容不再当完整译文缓存。自动翻译不再跳转
+  设置页。
+
+- EN: Translation billing and payloads are bounded: input is
+  capped at 64,000 characters per call (cache hits exempt), at
+  most 12 distinct texts are in flight at once with at most
+  4 concurrent requests (identical concurrent requests coalesce
+  into one; the pending queue is bounded), responses are capped
+  while streaming at 4 MiB with a total time limit for slow-drip
+  bodies, translated output is capped per response and in total,
+  and the translation cache is byte-bounded (2 MiB total,
+  oversized entries/files refused).
+- 翻译计费与载荷封顶：单次输入上限 64,000 字符（缓存命中不受限），
+  最多 12 个不同文本同时在途、最多 4 个请求并发（相同并发请求合并
+  为一个，等待队列有上限），响应流式上限 4 MiB 且慢滴响应有总时长
+  限制，译文按单响应和总量双重封顶，翻译缓存按字节封顶（总计
+  2 MiB，超大条目 / 文件拒绝）。
 
 ## v2.0.1 — Self plugin recognition / 自身插件识别
 

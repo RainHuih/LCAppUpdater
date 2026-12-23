@@ -445,7 +445,8 @@ static NSString *LCFailureAlertKey(NSString *errorMessage) {
 }
 
 BOOL LCUpdaterTranslationConsumeFailureAlert(
-        NSString *errorMessage) {
+        NSString *errorMessage, NSDate **token) {
+    if (token) { *token = nil; }
     if (!errorMessage.length) {
         return NO;
     }
@@ -500,6 +501,7 @@ BOOL LCUpdaterTranslationConsumeFailureAlert(
             [LCRecentFailureAlerts removeObjectForKey:oldestKey];
         }
     }
+    if (present && token) { *token = now; }
     [LCTranslationFailureLock() unlock];
     return present;
 }
@@ -511,16 +513,22 @@ void LCUpdaterTranslationClearFailureAlertState(void) {
 }
 
 void LCUpdaterTranslationReleaseFailureAlert(
-        NSString *errorMessage) {
-    if (!errorMessage.length) {
+        NSString *errorMessage, NSDate *token) {
+    if (!errorMessage.length || !token) {
         return;
     }
     // Roll back one consumed alert (the presentation was
     // dropped before it ever showed): only this failure's
-    // key, so other coalesced failures stay suppressed.
+    // key, and only while the stored entry is still the
+    // one the token came from. A stale rollback — entry
+    // expired/cleared and a newer failure consumed a fresh
+    // entry meanwhile — must not delete the newer entry
+    // and re-arm the alert for rows still failing.
     NSString *key = LCFailureAlertKey(errorMessage);
     [LCTranslationFailureLock() lock];
-    [LCRecentFailureAlerts removeObjectForKey:key];
+    if ([LCRecentFailureAlerts[key] isEqualToDate:token]) {
+        [LCRecentFailureAlerts removeObjectForKey:key];
+    }
     [LCTranslationFailureLock() unlock];
 }
 

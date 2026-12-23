@@ -1053,40 +1053,77 @@ int main(void) {
         // alert again.
         NSString *storm =
             @"HTTP 402: Insufficient Balance request_id=abc123";
-        CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
-              "first failure alert presents");
+        NSDate *stormToken = nil;
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  storm, &stormToken) && stormToken,
+              "first failure alert presents with token");
+        NSDate *coalescedToken = [NSDate date];
         CHECK(!LCUpdaterTranslationConsumeFailureAlert(
                   @"HTTP 402: Insufficient Balance "
-                  @"request_id=xyz789"),
-              "varying request id coalesced");
-        CHECK(!LCUpdaterTranslationConsumeFailureAlert(storm),
+                  @"request_id=xyz789", &coalescedToken) &&
+                  !coalescedToken,
+              "varying request id coalesced, token cleared");
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  storm, NULL),
               "repeat failure alert coalesced");
         CHECK(LCUpdaterTranslationConsumeFailureAlert(
-                  @"HTTP 500: other (test)"),
+                  @"HTTP 500: other (test)", NULL),
               "different failure alert presents");
-        CHECK(!LCUpdaterTranslationConsumeFailureAlert(storm),
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  storm, NULL),
               "A-B-A does not re-alert A");
         CHECK(!LCUpdaterTranslationConsumeFailureAlert(
-                  @"HTTP 500: other (test)"),
+                  @"HTTP 500: other (test)", NULL),
               "A-B-A does not re-alert B");
         LCUpdaterTranslationClearFailureAlertState();
-        CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  storm, &stormToken),
               "cleared alert state alerts again");
-        CHECK(!LCUpdaterTranslationConsumeFailureAlert(nil),
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  nil, NULL),
               "nil failure never alerts");
         // Release rolls back only the dropped alert's entry:
         // storm can alert again, the other failure stays
         // coalesced.
         CHECK(LCUpdaterTranslationConsumeFailureAlert(
-                  @"HTTP 500: other (test)"),
+                  @"HTTP 500: other (test)", NULL),
               "second failure alert presents before release");
-        LCUpdaterTranslationReleaseFailureAlert(storm);
-        CHECK(LCUpdaterTranslationConsumeFailureAlert(storm),
+        LCUpdaterTranslationReleaseFailureAlert(
+            storm, stormToken);
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  storm, &stormToken),
               "released failure alert presents again");
         CHECK(!LCUpdaterTranslationConsumeFailureAlert(
-                  @"HTTP 500: other (test)"),
+                  @"HTTP 500: other (test)", NULL),
               "release leaves other failures coalesced");
-        LCUpdaterTranslationReleaseFailureAlert(nil);
+        LCUpdaterTranslationReleaseFailureAlert(nil, nil);
+        // A nil or foreign token removes nothing.
+        LCUpdaterTranslationReleaseFailureAlert(storm, nil);
+        LCUpdaterTranslationReleaseFailureAlert(
+            storm, [NSDate dateWithTimeIntervalSince1970:0]);
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  storm, NULL),
+              "nil/foreign token release keeps entry");
+        // Stale rollback: the entry was cleared and a newer
+        // failure consumed a fresh one; releasing with the
+        // old token must not delete the newer entry.
+        NSDate *staleToken = stormToken;
+        LCUpdaterTranslationClearFailureAlertState();
+        [NSThread sleepForTimeInterval:0.01];
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  storm, &stormToken) &&
+                  ![stormToken isEqualToDate:staleToken],
+              "newer failure consumes fresh entry");
+        LCUpdaterTranslationReleaseFailureAlert(
+            storm, staleToken);
+        CHECK(!LCUpdaterTranslationConsumeFailureAlert(
+                  storm, NULL),
+              "stale token release keeps newer entry");
+        LCUpdaterTranslationReleaseFailureAlert(
+            storm, stormToken);
+        CHECK(LCUpdaterTranslationConsumeFailureAlert(
+                  storm, NULL),
+              "own token release still rolls back");
         LCUpdaterTranslationClearFailureAlertState();
 
         // Auto-retry gate rejections: queue-full and

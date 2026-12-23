@@ -431,8 +431,13 @@ BOOL LCUpdaterTranslationFailureIsAccountError(
 /// the same HTTP 402) therefore present a single alert
 /// instead of one per row. Call only when about to present;
 /// auto-translate failures never call this and stay silent.
+/// On YES, `token` (when non-NULL) receives the consumed
+/// entry's timestamp: pass it to
+/// LCUpdaterTranslationReleaseFailureAlert to roll back
+/// exactly this entry. On NO it is set to nil.
 BOOL LCUpdaterTranslationConsumeFailureAlert(
-    NSString * _Nullable errorMessage);
+    NSString * _Nullable errorMessage,
+    NSDate * _Nullable * _Nullable token);
 
 /// Clear alert coalescing state. Called on config change
 /// (provider/base/model/key/enabled) only — never on chunk
@@ -444,11 +449,15 @@ void LCUpdaterTranslationClearFailureAlertState(void);
 
 /// Roll back one consumed failure alert whose presentation
 /// was dropped before it showed (e.g. the host stopped being
-/// the visible top page while queued): removes only that
-/// failure's coalescing entry, so the next manual failure
-/// can alert again. Other failures stay coalesced.
+/// the visible top page while queued): removes the entry
+/// only when it is still the one `token` came from, so a
+/// stale rollback (the entry expired, was cleared, and a
+/// newer failure consumed a fresh one meanwhile) cannot
+/// delete the newer entry and re-arm the alert. Other
+/// failures stay coalesced. A nil token removes nothing.
 void LCUpdaterTranslationReleaseFailureAlert(
-    NSString * _Nullable errorMessage);
+    NSString * _Nullable errorMessage,
+    NSDate * _Nullable token);
 
 /// Whether an auto-translate failure was a transient gate
 /// rejection — queue full or an open account/rate-limit

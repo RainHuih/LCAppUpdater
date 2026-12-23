@@ -799,7 +799,10 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
     }
     if (!snapshot) { return; }
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.latestSnapshot != snapshot) { return; }
+        if (!LCUpdaterSnapshotIsPublished(
+                snapshot, self.latestSnapshot)) {
+            return;
+        }
         [[NSNotificationCenter defaultCenter]
             postNotificationName:
                 LCUpdaterSnapshotDidRefreshNotification
