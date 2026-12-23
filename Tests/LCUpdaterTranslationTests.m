@@ -56,29 +56,148 @@ int main(void) {
               "endpoint rejects fragment");
 
         // --- Cache key ---
+        NSString *originA = LCUpdaterTranslationOriginForBaseURL(
+            @"https://a.example/v1");
         NSString *key1 = LCUpdaterTranslationCacheKey(
-            @"notes", @"openai", @"m1", @"Simplified Chinese");
+            @"notes", @"custom", originA, @"m1",
+            @"Simplified Chinese");
         NSString *key2 = LCUpdaterTranslationCacheKey(
-            @"notes", @"openai", @"m1", @"Simplified Chinese");
+            @"notes", @"custom", originA, @"m1",
+            @"Simplified Chinese");
         NSString *key3 = LCUpdaterTranslationCacheKey(
-            @"notes", @"openai", @"m2", @"Simplified Chinese");
+            @"notes", @"custom", originA, @"m2",
+            @"Simplified Chinese");
         NSString *key4 = LCUpdaterTranslationCacheKey(
-            @"other", @"openai", @"m1", @"Simplified Chinese");
+            @"other", @"custom", originA, @"m1",
+            @"Simplified Chinese");
         NSString *key5 = LCUpdaterTranslationCacheKey(
-            @"notes", @"deepseek", @"m1", @"Simplified Chinese");
+            @"notes", @"deepseek", originA, @"m1",
+            @"Simplified Chinese");
         CHECK([key1 isEqualToString:key2] && key1.length == 64,
               "cache key stable");
         CHECK(![key1 isEqualToString:key3], "cache key varies by model");
         CHECK(![key1 isEqualToString:key4], "cache key varies by text");
         CHECK(![key1 isEqualToString:key5],
               "cache key varies by provider (same model name)");
+        // Same provider + same model name, different custom
+        // endpoint: must miss, never serve endpoint A's
+        // cached translation under endpoint B.
+        NSString *keyOtherOrigin = LCUpdaterTranslationCacheKey(
+            @"notes", @"custom",
+            LCUpdaterTranslationOriginForBaseURL(
+                @"https://b.example/v1"),
+            @"m1", @"Simplified Chinese");
+        CHECK(![key1 isEqualToString:keyOtherOrigin],
+              "cache key varies by origin (custom A vs B, same model)");
+        // Origin spelling variants normalize to the same key.
+        CHECK([key1 isEqualToString:LCUpdaterTranslationCacheKey(
+                  @"notes", @"custom",
+                  LCUpdaterTranslationOriginForBaseURL(
+                      @"https://A.example:443/v1/"),
+                  @"m1", @"Simplified Chinese")],
+              "cache key origin spelling variants match");
         // Field-boundary collision: newline in a crafted model
         // name must not alias another provider/model pair.
         CHECK(![LCUpdaterTranslationCacheKey(
-                    @"notes", @"a\nb", @"c", @"English")
+                    @"notes", @"a\nb", @"o", @"c", @"English")
                 isEqualToString:LCUpdaterTranslationCacheKey(
-                    @"notes", @"a", @"b\nc", @"English")],
+                    @"notes", @"a", @"o", @"b\nc", @"English")],
               "cache key fields cannot collide across boundaries");
+
+        // --- Redirect refusal classification ---
+        CHECK(LCUpdaterTranslationIsRedirectStatus(301) &&
+              LCUpdaterTranslationIsRedirectStatus(302) &&
+              LCUpdaterTranslationIsRedirectStatus(307) &&
+              LCUpdaterTranslationIsRedirectStatus(308),
+              "3xx statuses are redirects");
+        CHECK(!LCUpdaterTranslationIsRedirectStatus(200) &&
+              !LCUpdaterTranslationIsRedirectStatus(400) &&
+              !LCUpdaterTranslationIsRedirectStatus(-1),
+              "non-3xx statuses are not redirects");
+        // The redirect failure message must never trip the
+        // account/rate-limit breaker.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"Translation endpoint redirected (HTTP 302); "
+                  @"check the API base URL") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "redirect failure does not trip breaker");
+
+        // --- Request body: reasoning vs ordinary models ---
+        NSDictionary *reasoningBody =
+            LCUpdaterTranslationRequestBody(
+                @"openai", @"o3-mini", @"English", @"notes");
+        CHECK(reasoningBody[@"temperature"] == nil &&
+              reasoningBody[@"max_tokens"] == nil &&
+              [reasoningBody[@"max_completion_tokens"]
+                  isEqual:@4096],
+              "openai reasoning body omits temperature, uses "
+              "max_completion_tokens");
+        NSDictionary *gpt5Body = LCUpdaterTranslationRequestBody(
+            @"openai", @"gpt-5", @"English", @"notes");
+        CHECK(gpt5Body[@"temperature"] == nil &&
+              gpt5Body[@"max_completion_tokens"] != nil,
+              "gpt-5 body is reasoning-shaped");
+        NSDictionary *ordinaryBody =
+            LCUpdaterTranslationRequestBody(
+                @"openai", @"gpt-4o-mini", @"English", @"notes");
+        CHECK([ordinaryBody[@"temperature"] isEqual:@0] &&
+              [ordinaryBody[@"max_tokens"] isEqual:@4096] &&
+              ordinaryBody[@"max_completion_tokens"] == nil,
+              "openai ordinary body unchanged");
+        NSDictionary *customBody = LCUpdaterTranslationRequestBody(
+            @"custom", @"o3-mini", @"English", @"notes");
+        CHECK([customBody[@"temperature"] isEqual:@0] &&
+              customBody[@"max_tokens"] != nil,
+              "custom reasoning-named model unchanged up front "
+              "(downgrade negotiates instead)");
+        NSDictionary *deepseekBody =
+            LCUpdaterTranslationRequestBody(
+                @"deepseek", @"deepseek-chat", @"English",
+                @"notes");
+        CHECK([deepseekBody[@"temperature"] isEqual:@0] &&
+              deepseekBody[@"max_tokens"] != nil,
+              "deepseek body unchanged");
+
+        // --- Bounded unsupported-parameter downgrade ---
+        NSDictionary *downgradedTemp =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unsupported parameter: 'temperature' is not "
+                @"supported with this model.",
+                customBody);
+        CHECK(downgradedTemp &&
+              downgradedTemp[@"temperature"] == nil &&
+              downgradedTemp[@"max_tokens"] != nil,
+              "downgrade drops unsupported temperature only");
+        NSDictionary *downgradedTokens =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unsupported parameter: 'max_tokens' is not "
+                @"supported with this model. Use "
+                @"'max_completion_tokens' instead.",
+                downgradedTemp);
+        CHECK(downgradedTokens &&
+              downgradedTokens[@"max_tokens"] == nil &&
+              downgradedTokens[@"max_completion_tokens"] != nil &&
+              downgradedTokens[@"temperature"] == nil,
+              "second downgrade swaps max_tokens to "
+              "max_completion_tokens");
+        NSDictionary *downgradedBack =
+            LCUpdaterTranslationDowngradedBody(
+                @"unsupported_parameter: max_completion_tokens",
+                downgradedTokens);
+        CHECK(downgradedBack &&
+              downgradedBack[@"max_tokens"] != nil &&
+              downgradedBack[@"max_completion_tokens"] == nil,
+              "downgrade swaps back when gateway rejects "
+              "max_completion_tokens");
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"HTTP 500: server error", customBody) == nil,
+              "ordinary error does not downgrade");
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"Unsupported parameter: 'temperature'",
+                  reasoningBody) == nil,
+              "no downgrade when body lacks the parameter");
+        CHECK(LCUpdaterTranslationDowngradedBody(nil, customBody) == nil,
+              "nil error does not downgrade");
 
         // --- Parse: happy paths ---
         NSString *error = nil;
@@ -523,7 +642,8 @@ int main(void) {
               "preset base ignores stored base");
         // Clearing the base while on a preset stays on the preset
         // and preserves the stored custom base.
-        LCUpdaterTranslationSetBaseURL(@"");
+        CHECK(LCUpdaterTranslationSetBaseURL(@""),
+              "empty base while preset accepted");
         CHECK([LCUpdaterTranslationProvider() isEqualToString:@"deepseek"] &&
               [LCUpdaterTranslationBaseURL()
                   isEqualToString:@"https://api.deepseek.com"],
@@ -540,16 +660,25 @@ int main(void) {
               "custom uses stored custom base, not previous preset");
 
         // Custom with no base: nil endpoint, never OpenAI fallback.
-        LCUpdaterTranslationSetBaseURL(nil);
+        CHECK(LCUpdaterTranslationSetBaseURL(nil),
+              "clearing custom base accepted");
         CHECK(LCUpdaterTranslationBaseURL() == nil,
               "custom empty base is nil (no OpenAI fallback)");
-        // Invalid custom bases are not stored.
-        LCUpdaterTranslationSetBaseURL(@"https://user@x.example/v1");
+        // Invalid custom bases are not stored and report
+        // failure, so the UI can alert and abort the flow.
+        CHECK(!LCUpdaterTranslationSetBaseURL(
+                  @"https://user@x.example/v1"),
+              "custom userinfo base reports failure");
         CHECK(LCUpdaterTranslationBaseURL() == nil,
               "custom userinfo base rejected, not stored");
-        LCUpdaterTranslationSetBaseURL(@"https://x.example/v1?key=1");
+        CHECK(!LCUpdaterTranslationSetBaseURL(
+                  @"https://x.example/v1?key=1"),
+              "custom query base reports failure");
         CHECK(LCUpdaterTranslationBaseURL() == nil,
               "custom query base rejected, not stored");
+        CHECK(!LCUpdaterTranslationSetBaseURL(
+                  @"http://x.example/v1"),
+              "custom http non-loopback base reports failure");
 
         // Non-preset URL entered while on a preset switches to
         // custom and stores it as the custom base.
@@ -652,6 +781,16 @@ int main(void) {
         LCUpdaterTranslationSetBaseURL(@"https://elsewhere.example/v1");
         CHECK(LCUpdaterTranslationAPIKeyRead() == nil,
               "key unreadable after base host change");
+        // …but it is still stored, and must report as such so
+        // Settings can show and explicitly clear it instead of
+        // "Not configured". Seeded copy is plaintext fallback.
+        CHECK(LCUpdaterTranslationAPIKeyHasStored(),
+              "other-origin key still counts as stored");
+        CHECK(LCUpdaterTranslationAPIKeyStoredState() ==
+                  LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext,
+              "other-origin plaintext key state");
+        CHECK(LCUpdaterTranslationAPIKeyStoredInFallback(),
+              "other-origin plaintext key reports fallback");
         // Clearing the base makes the key unreadable too (no
         // fallback host ever receives it).
         LCUpdaterTranslationSetBaseURL(nil);
@@ -675,6 +814,9 @@ int main(void) {
         CHECK([LCUpdaterTranslationAPIKeyRead()
                   isEqualToString:@"stale-fallback"],
               "fallback marker: fallback copy is the current key");
+        CHECK(LCUpdaterTranslationAPIKeyStoredState() ==
+                  LCUpdaterTranslationStoredKeyStateUsablePlaintext,
+              "usable plaintext key state");
 
         // A preset key seeded for a foreign origin (backup-restore
         // scenario) is unreadable on the preset.
@@ -963,6 +1105,12 @@ int main(void) {
               "rate-limit breaker allows auto retry");
         CHECK(LCUpdaterTranslationAutoRetryDelay(storm) == 30,
               "breaker retry delay");
+        CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(
+                  @"Translation configuration changed"),
+              "config-changed allows auto retry under new config");
+        CHECK(LCUpdaterTranslationAutoRetryDelay(
+                  @"Translation configuration changed") == 5,
+              "config-changed retry delay");
         CHECK(!LCUpdaterTranslationFailureAllowsAutoRetry(
                   @"HTTP 500: server error"),
               "ordinary failure keeps attempted flag");

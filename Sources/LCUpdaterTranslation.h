@@ -37,16 +37,28 @@
 //     UserDefaults AND marks the fallback authoritative, deleting
 //     the old Keychain item, so the stale Keychain copy can never
 //     shadow the newer fallback key on read.
-//   * Redirects that change host/port or downgrade https->http
-//     have the Authorization header stripped before following.
+//   * Redirects are refused outright: a 3xx from the configured
+//     endpoint is a configuration error, never followed, so the
+//     key and the source text can never be replayed to another
+//     host or path (and a redirect body is never cached).
 //
 // Models are per provider (LCAppUpdaterTranslationModel.<provider>;
 // defaults gpt-4o-mini / deepseek-chat / qwen-turbo; custom has no
 // default). Translations are cached on disk keyed by
-// SHA-256(provider + model + target language + source text), so
-// re-opening the same notes never re-bills the user's key, and the
-// same model name on two providers never collides. Truncated
+// SHA-256(provider + normalized origin + model + target language
+// + source text), so re-opening the same notes never re-bills the
+// user's key, and the same model name on a different endpoint
+// never serves another endpoint's cached translation. Truncated
 // (finish_reason=length) output is an error and is never cached.
+//
+// Config epoch: disabling translation, deleting/rotating the
+// key, or switching provider/base/model bumps an epoch and
+// cancels in-flight requests whose captured config no longer
+// matches; queued and sequential chunks re-check enabled +
+// epoch + config fingerprint before starting, so they never
+// bill the old config. Clearing the cache bumps a separate
+// cache epoch so an in-flight result cannot write back into a
+// just-cleared cache.
 
 #import <Foundation/Foundation.h>
 
@@ -83,9 +95,32 @@ LCUpdaterTranslationKeyWriteResult
 LCUpdaterTranslationAPIKeyWrite(NSString * _Nullable key,
                                BOOL allowPlaintext);
 
-/// YES when the API key sits in plaintext UserDefaults because the
-/// Keychain was unavailable. Surfaced in settings, never silent.
+/// YES when any plaintext UserDefaults copy of the current
+/// provider's key exists (authoritative fallback, stale, or
+/// legacy), whatever origin it is bound to. Surfaced in
+/// settings, never silent.
 BOOL LCUpdaterTranslationAPIKeyStoredInFallback(void);
+
+/// Whether a key is stored for the current provider at all,
+/// including one LCUpdaterTranslationAPIKeyRead cannot return
+/// because it is bound to a different origin (or is legacy
+/// unbound storage). Settings uses this so a stored-but-
+/// unusable key is visible and explicitly clearable instead of
+/// looking "Not configured" while still on disk.
+typedef NS_ENUM(NSInteger, LCUpdaterTranslationStoredKeyState) {
+    LCUpdaterTranslationStoredKeyStateNone = 0,
+    /// Stored and readable for the current origin (Keychain).
+    LCUpdaterTranslationStoredKeyStateUsable,
+    /// Stored and readable, but in plaintext UserDefaults.
+    LCUpdaterTranslationStoredKeyStateUsablePlaintext,
+    /// Stored but bound to another origin / unbound legacy:
+    /// unreadable here, never sent, still clearable.
+    LCUpdaterTranslationStoredKeyStateOtherOrigin,
+    LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext,
+};
+LCUpdaterTranslationStoredKeyState
+LCUpdaterTranslationAPIKeyStoredState(void);
+BOOL LCUpdaterTranslationAPIKeyHasStored(void);
 
 /// Every stored translation key: all four providers, Keychain and
 /// UserDefaults fallback copies, plus legacy single-account
@@ -115,7 +150,12 @@ NSString * _Nullable LCUpdaterTranslationBaseURL(void);
 ///     base, even if it equals some preset's base.
 ///   * Invalid URLs (non-http(s), no host, userinfo, query, or
 ///     fragment) are rejected: no-op, nothing is stored.
-void LCUpdaterTranslationSetBaseURL(NSString * _Nullable url);
+/// Returns YES when the value was accepted (including the
+/// preset no-ops and clearing the custom base), NO when it was
+/// rejected as invalid — callers must not continue a key/model
+/// flow on NO, and must still validate the effective base
+/// (an accepted clear leaves no effective base).
+BOOL LCUpdaterTranslationSetBaseURL(NSString * _Nullable url);
 
 /// Model for the current provider: the per-provider saved model,
 /// else the provider default (openai gpt-4o-mini, deepseek
@@ -144,6 +184,20 @@ NSString *LCUpdaterTranslationProvider(void);
 void LCUpdaterTranslationSetProvider(NSString * _Nullable provider);
 /// Preset base URL for a provider, or nil for custom/unknown.
 NSString * _Nullable LCUpdaterTranslationProviderBaseURL(NSString * _Nullable provider);
+
+/// Batch a multi-step config rewrite (cloud-sync collect/apply
+/// switches providers and rewrites keys/models): config-epoch
+/// bumps and in-flight cancellation are deferred to the
+/// outermost End, and happen only when the effective config
+/// fingerprint actually differs from the batch start — a
+/// collect that restores the original provider never cancels
+/// translations, an apply that changes the config cancels
+/// work captured under the old one at the end. Balanced
+/// calls, main queue. Captured endpoint/key are explicit, so
+/// nothing bills a transient batch config; the epoch verdict
+/// for work completing inside the batch is deferred to End.
+void LCUpdaterTranslationBeginConfigBatch(void);
+void LCUpdaterTranslationEndConfigBatch(void);
 
 /// Fetch model ids from GET {base}/models with the saved key.
 /// Provider/base/key are captured when the call starts. Completion
@@ -180,12 +234,42 @@ NSString *LCUpdaterTranslationAuthoritativeKeyStore(
 NSURL * _Nullable LCUpdaterTranslationEndpoint(NSString * _Nullable baseURL);
 
 /// Cache key for a translation (stable across launches; includes
-/// the provider so identical model names on different providers
-/// do not collide).
+/// the provider and the normalized origin — see
+/// LCUpdaterTranslationOriginForBaseURL — so identical model
+/// names on different providers or different custom endpoints
+/// do not collide. Entries stored under the pre-origin key
+/// simply miss once).
 NSString *LCUpdaterTranslationCacheKey(NSString *text,
                                        NSString * _Nullable provider,
+                                       NSString * _Nullable origin,
                                        NSString * _Nullable model,
                                        NSString * _Nullable targetLanguage);
+
+/// Whether an HTTP status is a redirect. Translation and
+/// model-list requests refuse redirects (see the host-binding
+/// notes): a 3xx is a configuration error, never followed and
+/// never a circuit-breaker trip.
+BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status);
+
+/// Chat-completions request body for one chunk. OpenAI-preset
+/// reasoning models (o-series, gpt-5 family) reject a custom
+/// temperature and require max_completion_tokens, so those get
+/// neither temperature nor max_tokens; every other
+/// provider/model keeps temperature 0 + max_tokens unchanged.
+NSDictionary *LCUpdaterTranslationRequestBody(
+    NSString * _Nullable provider, NSString *model,
+    NSString * _Nullable targetLanguage, NSString *chunk);
+
+/// Bounded downgrade for a gateway that rejects a request
+/// parameter (unsupported_parameter): given the provider error
+/// text and the body that was sent, returns a copy with the
+/// offending parameter removed/swapped (temperature dropped;
+/// max_tokens <-> max_completion_tokens), or nil when the
+/// error names no parameter this body carries. Callers retry
+/// at most twice and only with a changed body, so a gateway
+/// cannot loop the client into unbounded requests.
+NSDictionary * _Nullable LCUpdaterTranslationDowngradedBody(
+    NSString * _Nullable errorMessage, NSDictionary *body);
 
 /// Extract translated text from a chat-completions response body;
 /// nil + error message when the body is over 4 MB, an API error,
@@ -292,8 +376,11 @@ BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
                                            NSUInteger limit);
 
 /// Translate text (cache first). Provider/base/key/model are
-/// captured when the call starts, and the result is cached under
-/// the captured provider+model even if settings change mid-flight.
+/// captured when the call starts; a config change mid-flight
+/// (disable, key delete/rotate, provider/base/model switch)
+/// aborts queued/sequential chunks, cancels the in-flight
+/// request where possible, and discards its result instead of
+/// caching it under either config.
 /// Completion on the main queue. Errors are user-presentable
 /// messages (no base URL / model / key configured, HTTP status,
 /// API error text, truncated output); the key is never logged.

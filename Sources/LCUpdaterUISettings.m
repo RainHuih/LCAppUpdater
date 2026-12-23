@@ -381,15 +381,36 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self providerDisplayName:LCUpdaterTranslationProvider()];
     } else if (indexPath.row == 2) {
         cell.textLabel.text = @"API Key";
-        BOOL keyFallback = LCUpdaterTranslationAPIKeyRead() &&
-            LCUpdaterTranslationAPIKeyStoredInFallback();
-        cell.detailTextLabel.text = keyFallback
-            ? LCLocalized(@"Saved (not in Keychain)")
-            : (LCUpdaterTranslationAPIKeyRead()
-                   ? LCLocalized(@"Saved")
-                   : LCLocalized(@"Not configured"));
-        if (keyFallback) {
-            cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+        // A stored-but-unusable key (bound to another origin,
+        // or plaintext) must be visible, not "Not configured":
+        // it is still on disk and tapping the row offers an
+        // explicit clear.
+        switch (LCUpdaterTranslationAPIKeyStoredState()) {
+            case LCUpdaterTranslationStoredKeyStateUsable:
+                cell.detailTextLabel.text = LCLocalized(@"Saved");
+                break;
+            case LCUpdaterTranslationStoredKeyStateUsablePlaintext:
+                cell.detailTextLabel.text =
+                    LCLocalized(@"Saved (not in Keychain)");
+                cell.detailTextLabel.textColor =
+                    [UIColor systemOrangeColor];
+                break;
+            case LCUpdaterTranslationStoredKeyStateOtherOrigin:
+                cell.detailTextLabel.text = LCLocalized(
+                    @"Saved for a different API address");
+                cell.detailTextLabel.textColor =
+                    [UIColor systemOrangeColor];
+                break;
+            case LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext:
+                cell.detailTextLabel.text = LCLocalized(
+                    @"Saved for a different API address (not in Keychain)");
+                cell.detailTextLabel.textColor =
+                    [UIColor systemOrangeColor];
+                break;
+            case LCUpdaterTranslationStoredKeyStateNone:
+                cell.detailTextLabel.text =
+                    LCLocalized(@"Not configured");
+                break;
         }
     } else if (indexPath.row == 3) {
         cell.textLabel.text = LCLocalized(@"API Base URL");
@@ -473,6 +494,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     _fetchingModels = YES;
     [self.tableView reloadData];
     NSString *providerAtStart = LCUpdaterTranslationProvider();
+    NSString *baseAtStart = LCUpdaterTranslationBaseURL();
     __weak typeof(self) weakSelf = self;
     LCUpdaterTranslationFetchModels(^(NSArray<NSString *> *models,
                                       NSString *error) {
@@ -482,10 +504,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         controller->_fetchingModels = NO;
         [controller.tableView reloadData];
-        if (![LCUpdaterTranslationProvider() isEqualToString:providerAtStart]) {
-            // Provider switched while fetching: these models belong
-            // to the previous provider; never save one as the new
-            // provider's model.
+        if (![LCUpdaterTranslationProvider() isEqualToString:providerAtStart] ||
+            ![LCUpdaterTranslationBaseURL() ?: @""
+                isEqualToString:baseAtStart ?: @""]) {
+            // Provider/base switched while fetching: these models
+            // belong to the previous endpoint; never save one as
+            // the new config's model.
             return;
         }
         if (!models.count) {
@@ -538,8 +562,33 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                       value:LCUpdaterTranslationBaseURL()
                      secure:NO
                        save:^(NSString *value) {
-        LCUpdaterTranslationSetBaseURL(value);
-        if (completion && LCUpdaterTranslationBaseURL()) {
+        BOOL accepted = LCUpdaterTranslationSetBaseURL(value);
+        NSString *effective = LCUpdaterTranslationBaseURL();
+        BOOL effectiveValid = effective.length &&
+            LCUpdaterTranslationOriginForBaseURL(effective).length;
+        if (!accepted || (completion && !effectiveValid)) {
+            // Invalid input (or a clear in the middle of the
+            // key flow): alert and abort — never continue to
+            // key/model entry against the old or no endpoint
+            // while the user believes the new one was saved.
+            // A standalone clear (no completion) is accepted
+            // silently above.
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:LCLocalized(
+                    @"Invalid API base URL")
+                message:LCLocalized(
+                    @"Enter an https API base URL without credentials, query, or fragment. The previous setting was kept.")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"OK")
+                style:UIAlertActionStyleDefault handler:nil]];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterPresentResult(weakSelf, alert);
+                [weakSelf.tableView reloadData];
+            });
+            return;
+        }
+        if (completion) {
             // Next alert after this one dismisses.
             dispatch_async(dispatch_get_main_queue(), ^{
                 (void)weakSelf;
@@ -550,6 +599,41 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 
 - (void)editAPIKey {
+    if (LCUpdaterTranslationAPIKeyHasStored() &&
+        !LCUpdaterTranslationAPIKeyRead()) {
+        // Stored key bound to a different API address (or
+        // legacy/plaintext): it cannot be shown or used here.
+        // Offer replacing it or explicitly clearing it, so it
+        // never sits on disk invisibly.
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"API Key"
+            message:LCLocalized(
+                @"A saved API key belongs to a different API address and cannot be used here. Enter a new key for the current address, or clear the saved key.")
+            preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Enter New Key")
+            style:UIAlertActionStyleDefault
+            handler:^(__unused UIAlertAction *action) {
+            [weakSelf editAPIKeyEntry];
+        }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Clear Saved Key")
+            style:UIAlertActionStyleDestructive
+            handler:^(__unused UIAlertAction *action) {
+            LCUpdaterTranslationAPIKeyWrite(nil, NO);
+            [weakSelf.tableView reloadData];
+        }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Cancel")
+            style:UIAlertActionStyleCancel handler:nil]];
+        LCUpdaterPresentFromHost(self, alert);
+        return;
+    }
+    [self editAPIKeyEntry];
+}
+
+- (void)editAPIKeyEntry {
     if (!LCUpdaterTranslationBaseURL()) {
         // Custom provider with no base URL yet: the key binds to
         // the host it is entered for, so set the base first —
@@ -1301,7 +1385,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             : (LCUpdaterTranslationAPIKeyRead()
                    ? (LCUpdaterTranslationModel()
                           ?: LCLocalized(@"Not configured"))
-                   : LCLocalized(@"Not configured"));
+                   : (LCUpdaterTranslationAPIKeyHasStored()
+                          ? LCLocalized(
+                                @"Saved for a different API address")
+                          : LCLocalized(@"Not configured")));
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }

@@ -8,6 +8,41 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — Cloud Sync / 云同步
 
+- EN: Translation endpoint/config hardening: redirects from
+  the configured endpoint are refused (3xx is a configuration
+  error, never followed, no breaker trip, nothing cached),
+  for both translation and the model list, so the key and
+  source text never replay to another host/path. Disabling
+  translation, deleting/rotating the key, or switching
+  provider/base/model aborts queued and sequential chunks,
+  cancels in-flight requests, and discards their results;
+  clearing the cache blocks in-flight writeback. The cache
+  key includes the normalized endpoint origin, so the same
+  model name on two custom endpoints no longer shares
+  cached translations. A stored key bound to a different
+  API address (or in plaintext) is now visible in Settings
+  with an explicit clear, and key writes clean legacy
+  storage in both stores. An invalid API base URL alerts
+  and aborts the key/model flow instead of silently keeping
+  the old endpoint. OpenAI reasoning models (o-series,
+  gpt-5) omit temperature and use max_completion_tokens;
+  other providers/models are unchanged, with a bounded
+  unsupported-parameter downgrade retry for custom gateways.
+- 翻译接口/配置加固：配置接口返回的重定向一律拒绝（3xx
+  视为配置错误，不跟随、不触发熔断、不写缓存），翻译与
+  模型列表均如此，Key 与原文不会被重放到其他主机/路径。
+  关闭翻译、删除/轮换 Key 或切换服务商/地址/模型会中止
+  排队与后续分段、取消进行中的请求并丢弃其结果；清除
+  缓存会阻止进行中的结果回写。缓存键包含归一化的接口
+  地址，两个自定义接口上同名模型不再共享缓存译文。已
+  保存但对应其他 API 地址（或明文存储）的 Key 现在会在
+  设置中可见并可明确清除，写 Key 时会清理两个存储中的
+  旧版残留。API 地址无效时会弹窗并中止 Key/模型流程，
+  不再静默保留旧地址。OpenAI 推理模型（o 系列、gpt-5）
+  不再发送 temperature，改用 max_completion_tokens；其他
+  服务商/模型不变，自定义网关另有有界的
+  unsupported-parameter 降级重试。
+
 - EN: Translation failure handling tightened: the circuit
   breaker outcome now lands before the request slot is
   released (queued work can no longer start against the

@@ -1123,6 +1123,18 @@ didCompleteWithError:(NSError *_Nullable)error {
 
 - (NSDictionary *_Nullable)collectTranslationOnMainQueue:
     (BOOL *_Nullable)incompleteOut {
+    // Provider switching below is transient (original restored
+    // before returning): batch it so it never cancels
+    // in-flight translations or clears alert coalescing.
+    LCUpdaterTranslationBeginConfigBatch();
+    NSDictionary *collected =
+        [self collectTranslationBatchedOnMainQueue:incompleteOut];
+    LCUpdaterTranslationEndConfigBatch();
+    return collected;
+}
+
+- (NSDictionary *_Nullable)collectTranslationBatchedOnMainQueue:
+    (BOOL *_Nullable)incompleteOut {
     NSUserDefaults *defaults = [self defaults];
     NSString *originalProvider = LCUpdaterTranslationProvider();
     NSMutableDictionary *providers = [NSMutableDictionary dictionary];
@@ -1762,6 +1774,18 @@ didCompleteWithError:(NSError *_Nullable)error {
 
 - (void)applyTranslationEntriesOnMainQueue:(NSArray<NSDictionary *> *)entries
                                 tombstoned:(BOOL)tombstoned {
+    // Batch the whole-layer rewrite: in-flight work captured
+    // under the old config is cancelled once at the end, and
+    // only if the effective config actually changed.
+    LCUpdaterTranslationBeginConfigBatch();
+    [self applyTranslationEntriesBatchedOnMainQueue:entries
+                                         tombstoned:tombstoned];
+    LCUpdaterTranslationEndConfigBatch();
+}
+
+- (void)applyTranslationEntriesBatchedOnMainQueue:
+        (NSArray<NSDictionary *> *)entries
+        tombstoned:(BOOL)tombstoned {
     NSDictionary *value = nil;
     for (NSDictionary *entry in entries) {
         if ([entry[@"id"] isEqualToString:@"translation"]) {
