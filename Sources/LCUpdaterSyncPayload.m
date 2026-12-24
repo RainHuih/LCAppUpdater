@@ -470,14 +470,23 @@ static BOOL LCCandidateWins(NSDictionary<NSString *, id> *candidate,
     return candidateJSON.length > existingJSON.length;
 }
 
+long long LCUpdaterSyncCappedCollectStamp(long long stamp,
+                                          long long now) {
+    long long limit = now + (long long)LCUpdaterSyncMaxClockSkew;
+    return stamp > limit ? limit : stamp;
+}
+
 long long LCUpdaterSyncCollectStamp(
     NSDictionary<NSString *, id> *_Nullable metaRecord,
     BOOL deferChanged, long long now) {
     long long last = [metaRecord[@"t"] longLongValue];
+    long long stamp;
     if (metaRecord && deferChanged) {
-        return last + 1;
+        stamp = last + 1;
+    } else {
+        stamp = metaRecord ? MAX(now, last + 1) : now;
     }
-    return metaRecord ? MAX(now, last + 1) : now;
+    return LCUpdaterSyncCappedCollectStamp(stamp, now);
 }
 
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(

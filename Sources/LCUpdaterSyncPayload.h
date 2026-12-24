@@ -111,6 +111,15 @@ long long LCUpdaterSyncCollectStamp(
     NSDictionary<NSString *, id> *_Nullable metaRecord,
     BOOL deferChanged, long long now);
 
+/// Cap a collect-time stamp at now + LCUpdaterSyncMaxClockSkew.
+/// Every stamp collect emits (unchanged carried stamp,
+/// just-past-carried +1, deferral, re-stamp) goes through
+/// this: a meta record stamped far in the future (skewed
+/// peer, clamped remote stamp re-collected) must not keep
+/// ratcheting +1 per edit and win every merge forever.
+long long LCUpdaterSyncCappedCollectStamp(long long stamp,
+                                          long long now);
+
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now);

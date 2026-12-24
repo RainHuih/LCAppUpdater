@@ -8,18 +8,42 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — 2.1-beta.5 (unpublished) / 未发布
 
-- EN: #38 follow-up: Google model ids picked in-app
-  (`models/gemini-…`) are normalized to the bare name so the
-  Gemini reasoning budget actually applies; permanent config
-  errors (model not found / invalid argument) trip the
-  breaker instead of re-firing per row; translated-notes
-  Markdown parsing is exception-guarded with a plain-text
-  fallback; overview translation landings merge into one
-  coalesced reload.
-- 中文：#38 跟进：应用内选的 Google 模型 id（`models/gemini-…`）
-  归一化为裸名，Gemini 推理预算才真正生效；模型不存在/参数
-  无效等永久配置错误触发熔断，不再逐行重发；译文 Markdown
-  解析加异常守卫、回退纯文本；概览页翻译回落合并为一次重载。
+- EN: #38 follow-up: Google model ids (`models/gemini-…`)
+  normalize to the bare name on storage, read, cache key and
+  config fingerprint, so the Gemini reasoning budget applies
+  and one model is one config; Google top-level error arrays
+  parse with their code/status, unknown-field rejections
+  (`Unknown name … Cannot find field`) downgrade by stripping
+  the field before any breaker trip on HTTP 400/422, and bare
+  `INVALID_ARGUMENT`/`NOT_FOUND` no longer trip the breaker
+  (model-not-found still does). Manage/Versions reloads are
+  fully coalesced: flush order is reloadData → header →
+  reloadData, the gate requires visible-top with no ancestor
+  transition, search/rollback/download completions stage
+  instead of reloading or mutating the model directly,
+  viewWillAppear during a transition defers to the flush,
+  and auto-translate starts only after viewDidAppear.
+  Markdown rendering is whole-build exception-guarded with a
+  plain-text fallback, strips attachment/link/presentation
+  attributes, and caps parsing; the needs-translation check
+  samples 4096 characters and descriptions are bounded.
+  Cloud-sync collect stamps cap at now + max clock skew at
+  every collect place, so a far-future stamp cannot ratchet
+  and win every merge.
+- 中文：#38 跟进：Google 模型 id（`models/gemini-…`）在存储、
+  读取、缓存键与配置指纹处统一归一化为裸名，Gemini 推理预算
+  真正生效、同一模型同一配置；Google 顶层错误数组可解析并
+  保留 code/status，未知字段拒绝（Unknown name … Cannot find
+  field）在 HTTP 400/422 时先降级去掉字段再考虑熔断，裸
+  INVALID_ARGUMENT/NOT_FOUND 不再触发熔断（模型不存在仍触发）。
+  Manage/Versions 重载全面合并：flush 顺序 reloadData → header
+  → reloadData，门控要求可见顶层且无祖先转场，搜索/回滚/下载
+  完成只暂存、不直接重载或改模型，转场中的 viewWillAppear
+  延到 flush，自动翻译只在 viewDidAppear 后启动。Markdown
+  渲染整段异常守卫回退纯文本，去掉附件/链接/presentation
+  属性并封顶解析；需翻译判断只采样 4096 字符，描述有界。
+  云同步 collect 时间戳在所有 collect 处封顶 now + 最大时钟
+  偏移，远未来时间戳不能逐次 +1 赢下所有合并。
 
 ## 2.1-beta.4
 

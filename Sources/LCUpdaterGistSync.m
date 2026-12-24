@@ -1292,7 +1292,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (record && ![record[@"del"] boolValue] &&
             [record[@"h"] isEqualToString:hash ?: @""] &&
             ![record[@"a"] boolValue]) {
-            updatedAt = [record[@"t"] longLongValue];
+            updatedAt = LCUpdaterSyncCappedCollectStamp(
+                [record[@"t"] longLongValue], now);
             entryDevice = record[@"d"];
         } else if (record && [record[@"x"] boolValue]) {
             // Layer was excluded while the cloud copy moved on.
@@ -1306,7 +1307,8 @@ didCompleteWithError:(NSError *_Nullable)error {
             BOOL editedWhileExcluded = [record[@"e"] boolValue] ||
                 (localHash && ![localHash isEqualToString:hash ?: @""]);
             if (editedWhileExcluded) {
-                updatedAt = [record[@"t"] longLongValue] + 1;
+                updatedAt = LCUpdaterSyncCappedCollectStamp(
+                    [record[@"t"] longLongValue] + 1, now);
                 genuineChanged = YES;
                 genuineEdit = YES;
             } else {
@@ -1320,7 +1322,8 @@ didCompleteWithError:(NSError *_Nullable)error {
             // stale value that was unreadable then; stamp just
             // past the carried state so it cannot resurrect over
             // a cloud edit made in the meantime.
-            updatedAt = [record[@"t"] longLongValue] + 1;
+            updatedAt = LCUpdaterSyncCappedCollectStamp(
+                [record[@"t"] longLongValue] + 1, now);
             changed = YES;
             genuineChanged = YES;
             genuineEdit = YES;
@@ -1382,7 +1385,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *entryDevice;
         BOOL genuineEdit = NO;
         if ([record[@"del"] boolValue]) {
-            updatedAt = [record[@"t"] longLongValue];
+            updatedAt = LCUpdaterSyncCappedCollectStamp(
+                [record[@"t"] longLongValue], now);
             entryDevice = record[@"d"];
         } else if ([record[@"a"] boolValue] &&
                    !LCSyncSafeString(record[@"h"]).length) {
@@ -1408,7 +1412,8 @@ didCompleteWithError:(NSError *_Nullable)error {
             // just-past-carried-state stamp as an edit, so the
             // clear wins over an unchanged cloud copy but loses
             // to an intervening cloud edit.
-            updatedAt = [record[@"t"] longLongValue] + 1;
+            updatedAt = LCUpdaterSyncCappedCollectStamp(
+                [record[@"t"] longLongValue] + 1, now);
             entryDevice = device;
             changed = YES;
             genuineChanged = YES;
@@ -2171,7 +2176,10 @@ didCompleteWithError:(NSError *_Nullable)error {
                 [snapshot[@"updatedAt"] longLongValue]) {
             NSMutableDictionary *restamped = [entry mutableCopy];
             restamped[@"updatedAt"] =
-                @(MAX(now, [snapshot[@"updatedAt"] longLongValue] + 1));
+                @(LCUpdaterSyncCappedCollectStamp(
+                    MAX(now,
+                        [snapshot[@"updatedAt"] longLongValue] + 1),
+                    now));
             restamped[@"deviceId"] = [self deviceId];
             [adjusted addObject:restamped];
         } else {

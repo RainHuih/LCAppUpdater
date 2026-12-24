@@ -827,6 +827,28 @@ static void TestCollectStamp(void) {
     CHECK(LCUpdaterSyncCollectStamp(nil, YES, kSyncTestNow) ==
               kSyncTestNow,
           "no record stamps now");
+    // Future stamps cap at now + max skew at every collect
+    // place: a far-future meta record must not ratchet +1
+    // per edit and win every merge forever.
+    long long cap = kSyncTestNow +
+        (long long)LCUpdaterSyncMaxClockSkew;
+    NSDictionary *farFuture =
+        @{@"t" : @(cap + 100000), @"d" : @"device-a"};
+    CHECK(LCUpdaterSyncCollectStamp(farFuture, NO, kSyncTestNow) ==
+              cap,
+          "collect stamp caps far-future record (edit)");
+    CHECK(LCUpdaterSyncCollectStamp(farFuture, YES, kSyncTestNow) ==
+              cap,
+          "collect stamp caps far-future record (defer)");
+    CHECK(LCUpdaterSyncCappedCollectStamp(cap + 1, kSyncTestNow) ==
+              cap &&
+          LCUpdaterSyncCappedCollectStamp(cap, kSyncTestNow) ==
+              cap &&
+          LCUpdaterSyncCappedCollectStamp(kSyncTestNow,
+                                          kSyncTestNow) ==
+              kSyncTestNow &&
+          LCUpdaterSyncCappedCollectStamp(1, kSyncTestNow) == 1,
+          "capped collect stamp bounds future, keeps past");
 }
 
 int main(void) {
