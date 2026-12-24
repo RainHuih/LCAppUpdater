@@ -291,6 +291,59 @@ Chinese, kept in the language they were originally written in.
   Manage 缓存，Manage 的纯文本简介兜底与版本历史页一样有界，
   快照中源消失时清除过期简介 / 副标题并重置展开的版本列表。
 
+- EN: Cloud sync data-loss paths closed: a failed converge
+  clears the ETag so a later 304 cannot swallow local edits;
+  clock-clamped readback compares clamp-normalized entries, so
+  a concurrent overwrite, deletion, or extra entry re-enters
+  converge instead of being certified. Changing the password
+  or resetting deletes every duplicate sync Gist except the
+  kept copy (including public ones), disable-with-delete
+  removes all of them, and a truncated Gist list fails closed.
+  Dropped entries fail closed instead of silently deleting
+  cloud data; an account switch no longer silently adopts a
+  new Gist; only explicitly private Gists are read or written;
+  layer toggles roll back cleanly and unreadable layers are
+  not resurrected; sync apply is atomic on the main queue;
+  warnings survive to the next successful sync (including a
+  304) without burning their 24-hour throttle; a pending
+  enable key expires after 15 minutes and cancel clears it.
+- 云同步数据丢失路径封堵：converge 失败后清除 ETag，后续 304
+  不再吞掉本地编辑；时钟钳制条目的回读按钳制归一化精确比较，
+  并发覆盖 / 删除 / 多余条目会重新进入 converge，不再被误认证。
+  改密或重置会删除除保留副本外的全部 duplicate 同步 Gist（含
+  public），关闭并删除云端时全部删除，Gist 列表截断时
+  fail-closed。被丢弃的条目 fail-closed，不再静默删除云端
+  数据；账号切换不再静默 adopt 新 Gist；只读写明确 private 的
+  Gist；层开关可干净回滚、不可读层不再复活；同步 apply 在
+  主队列原子执行；警告保留到下一次成功同步（含 304）再显示，
+  不误耗 24 小时节流；pending 启用密钥 15 分钟过期，取消时
+  清理。
+
+- EN: Sources provisional paint and settled refresh: a
+  same-signature provisional disk-cache paint no longer blocks
+  the published snapshot from replacing it on Browse,
+  Installed, or Manage; Sources Manage cold-loads from cache
+  with a loading state instead of falsely showing no sources;
+  Auto-Link and the Browse/Installed/Sources/detail spinners
+  wait for a settled refresh (latest snapshot, no build in
+  flight) instead of an early-released stale base; single-
+  source retry fallback is settled too. Deleted sources stay
+  deleted in Manage (placeholder, no resurrection), a
+  sources-changed spinner gets a 90s/240s watchdog, Installed
+  retries stale content on appear, a GitHub search rate limit
+  no longer pauses core checks, and the delete gate no longer
+  misjudges canonical respellings.
+- 软件源临时渲染与 settled 刷新：同签名的磁盘缓存临时渲染不再
+  阻挡已发布快照在 Browse / Installed / Manage 上替换它；
+  Sources Manage 冷启动先渲染缓存并显示加载状态，不再误报
+  没有源；Auto-Link 与 Browse / Installed / Sources / 详情页
+  转圈等待 settled 刷新（最新快照且无构建在跑），不再用
+  early-release 的旧 base；单源重试兜底同样 settled。Manage
+  中已删除的源保持删除（占位、不复活），源变更转圈有
+  90 秒 / 240 秒看门狗，Installed 出现时重试过期内容，GitHub
+  搜索限流不再暂停核心检查，删除门不再误判 canonical
+  重拼写。
+
 ## v2.1-beta.1 – v2.1-beta.3 — Cloud Sync / 云同步 (published prereleases)
 
 - EN: Optional cross-device cloud sync (#35) via a private
