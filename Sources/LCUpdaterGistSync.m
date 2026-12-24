@@ -92,6 +92,18 @@ static NSString *const kSyncGistConflictWarnedKey =
     @"LCAppUpdaterSyncConflictWarnedAt";
 static NSString *const kSyncGistPendingWarningKey =
     @"LCAppUpdaterSyncPendingWarning";
+/// Gist id of the rotated-to copy whose predecessor copies have
+/// not yet been confirmed deleted. Written before the new id is
+/// persisted and cleared only when duplicate cleanup succeeds,
+/// so a crash, a readback verify failure, or a failed deletion
+/// during password rotation cannot silently leave an old copy
+/// decryptable with the old password: the next successful sync
+/// retries the cleanup and the old-copy warning stays pinned
+/// until it lands. Only acted on while it matches the stored
+/// Gist id (a rotation that died before persisting its id must
+/// not delete the still-current copy).
+static NSString *const kSyncGistPendingCleanupKey =
+    @"LCAppUpdaterSyncPendingCleanupGistId";
 static NSString *const kSyncGistDisabledSourcesKey = @"LCAppUpdaterDisabledSources";
 static NSString *const kSyncGistSourceDetailSortKey = @"LCAppUpdaterSourceDetailSort";
 static NSString *const kSyncGistTranslationBaseURLKey =
@@ -1347,6 +1359,65 @@ didCompleteWithError:(NSError *_Nullable)error {
     return value;
 }
 
+/// Hash of the locally readable translation state, for the
+/// incomplete-layer baseline (meta `lh` on an `i` record). The
+/// full collected value cannot serve: while a key is unreadable
+/// collect returns nil, and once it is readable again the value
+/// includes the key itself. This partial state — enabled,
+/// provider, base URL, per-provider model and whether a key is
+/// stored at all — is readable in both states and unchanged by
+/// the origin recovering (stored-state collapses to presence,
+/// so OtherOrigin -> Usable does not look like an edit). A user
+/// edit to any of it while incomplete changes the hash; merely
+/// replacing a key's value while it is unreadable does not,
+/// which defers to the cloud copy instead of rolling it back.
+- (NSString *_Nullable)translationIncompleteBaselineHash {
+    __block NSString *hash = nil;
+    [self performOnMainQueueSync:^{
+        LCUpdaterTranslationBeginConfigBatch();
+        NSUserDefaults *defaults = [self defaults];
+        NSString *originalProvider = LCUpdaterTranslationProvider();
+        NSMutableDictionary *providers = [NSMutableDictionary dictionary];
+        [self beginOwnWrite];
+        for (NSString *provider in LCUpdaterTranslationProviders()) {
+            if (![provider isEqualToString:LCUpdaterTranslationProvider()]) {
+                LCUpdaterTranslationSetProvider(provider);
+            }
+            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+            NSString *model = [defaults
+                stringForKey:[kSyncGistTranslationModelKeyPrefix
+                                 stringByAppendingString:provider]];
+            if (model.length) {
+                entry[@"model"] = model;
+            }
+            if (LCUpdaterTranslationAPIKeyStoredState() !=
+                LCUpdaterTranslationStoredKeyStateNone) {
+                entry[@"hasKey"] = @YES;
+            }
+            if (entry.count) {
+                providers[provider] = entry;
+            }
+        }
+        if (![originalProvider
+                isEqualToString:LCUpdaterTranslationProvider()]) {
+            LCUpdaterTranslationSetProvider(originalProvider);
+        }
+        [self endOwnWrite];
+        NSMutableDictionary *state = [NSMutableDictionary dictionary];
+        state[@"enabled"] = @(LCUpdaterTranslationEnabled());
+        state[@"provider"] = originalProvider;
+        NSString *baseURL =
+            [defaults stringForKey:kSyncGistTranslationBaseURLKey];
+        if (baseURL.length) {
+            state[@"baseURL"] = baseURL;
+        }
+        state[@"providers"] = providers;
+        hash = LCValueHash(state);
+        LCUpdaterTranslationEndConfigBatch();
+    }];
+    return hash;
+}
+
 /// Stamp collected values against the meta store, producing local
 /// merge entries (live + tombstones). `deferUnseen` stamps entries
 /// with no meta record at epoch 1 (first join of an existing
@@ -1415,16 +1486,33 @@ didCompleteWithError:(NSError *_Nullable)error {
             changed = YES;
         } else if (record && [record[@"i"] boolValue]) {
             // Layer was unreadable at the last sync and the cloud
-            // state was carried in meta. A readable local value
-            // that differs may be a genuine edit or merely the
-            // stale value that was unreadable then; stamp just
-            // past the carried state so it cannot resurrect over
-            // a cloud edit made in the meantime.
-            updatedAt = LCUpdaterSyncCappedCollectStamp(
-                [record[@"t"] longLongValue] + 1, now);
+            // state was carried in meta. If the readable local
+            // state still matches the baseline captured while it
+            // was unreadable, nothing was edited here: defer to
+            // the carried cloud state (epoch 1), so a stale local
+            // value cannot roll back another device's update and
+            // a carried tombstone stays deleted. A changed
+            // baseline is a genuine edit made while unreadable;
+            // stamp just past the carried state so it wins over
+            // an unchanged cloud copy but loses to an intervening
+            // cloud edit. Records written before the baseline
+            // existed have no `lh` and keep the old behavior.
+            NSString *baseline = LCSyncSafeString(record[@"lh"]);
+            BOOL untouched = baseline.length &&
+                [raw[@"kind"]
+                    isEqualToString:LCUpdaterSyncKindTranslation] &&
+                [baseline isEqualToString:
+                              [self translationIncompleteBaselineHash]
+                                  ?: @""];
+            if (untouched) {
+                updatedAt = 1;
+            } else {
+                updatedAt = LCUpdaterSyncCappedCollectStamp(
+                    [record[@"t"] longLongValue] + 1, now);
+                genuineChanged = YES;
+                genuineEdit = YES;
+            }
             changed = YES;
-            genuineChanged = YES;
-            genuineEdit = YES;
         } else if (record && [record[@"a"] boolValue] &&
                    [record[@"h"] isEqualToString:hash ?: @""]) {
             // Apply could not reproduce the merged value and it
@@ -2279,6 +2367,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (BOOL)saveMetaFromMergedEntries:(NSArray<NSDictionary *> *)entries
                   incompleteKinds:(NSSet<NSString *> *)incompleteKinds {
     NSSet *included = [self includedKinds];
+    NSDictionary *previousMeta = [self loadMeta];
     NSMutableDictionary *meta = [NSMutableDictionary dictionary];
     for (NSDictionary *entry in entries) {
         NSMutableDictionary *record = [NSMutableDictionary dictionary];
@@ -2296,10 +2385,33 @@ didCompleteWithError:(NSError *_Nullable)error {
             record[@"x"] = @YES;
         } else if ([incompleteKinds containsObject:entry[@"kind"]]) {
             record[@"i"] = @YES;
+            if ([entry[@"kind"]
+                    isEqualToString:LCUpdaterSyncKindTranslation]) {
+                // Baseline of the readable local state, so the
+                // next collect can tell an untouched stale value
+                // (defer to the carried cloud state) from an
+                // edit made while unreadable. Keep the baseline
+                // captured when the layer first went unreadable:
+                // re-baselining every round would absorb edits
+                // made while incomplete, as with the excluded
+                // layer's `lh`.
+                NSString *key = LCEntryKey(entry[@"kind"], entry[@"id"]);
+                NSDictionary *previous = previousMeta[key];
+                NSString *previousBaseline =
+                    [previous[@"i"] boolValue]
+                        ? LCSyncSafeString(previous[@"lh"])
+                        : nil;
+                NSString *baseline = previousBaseline.length
+                                         ? previousBaseline
+                                         : [self
+                                               translationIncompleteBaselineHash];
+                if (baseline.length) {
+                    record[@"lh"] = baseline;
+                }
+            }
         }
         meta[LCEntryKey(entry[@"kind"], entry[@"id"])] = record;
     }
-    NSDictionary *previousMeta = [self loadMeta];
     NSDictionary *snapshots = LCSyncSafeDictionary(
         [[self defaults] dictionaryForKey:kSyncGistExcludedSnapshotKey]);
     // Recollect excluded layers whenever one is excluded, not
@@ -3457,6 +3569,45 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// to warn about). Throttles are consumed for a candidate only
 /// when it is shown or queued. A duplicate-Gist warning hidden
 /// by the memory-only warning stays latched for the next round.
+/// The rotated-to Gist id whose old copies still need deleting,
+/// or nil. See kSyncGistPendingCleanupKey.
+- (NSString *_Nullable)pendingCleanupGistId {
+    NSString *stored =
+        [[self defaults] stringForKey:kSyncGistPendingCleanupKey];
+    return LCIsValidGistId(stored) ? stored : nil;
+}
+
+- (void)setPendingCleanupGistId:(NSString *_Nullable)gistId {
+    [self setDefaultsObject:gistId forKey:kSyncGistPendingCleanupKey];
+}
+
+/// Retry deleting pre-rotation copies when a pending cleanup
+/// is recorded for the current copy. Callers run this only
+/// after a sync round has verified the current copy (fetched
+/// and parsed, or 304 against its persisted ETag): after a
+/// readback verify failure the old copy is the only verified
+/// one and must not be deleted on unverified evidence.
+/// Returns nil when no cleanup is owed or it completed (marker
+/// cleared), else the old-copy-remains warning. Serial queue
+/// only.
+- (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token {
+    NSString *pending = [self pendingCleanupGistId];
+    if (!pending || ![pending isEqualToString:self.gistId]) {
+        return nil;
+    }
+    NSString *warning =
+        [self deleteDuplicateGistsExcept:pending token:token];
+    if (!warning) {
+        [self setPendingCleanupGistId:nil];
+        return nil;
+    }
+    // The old-copy warning carries the duplicate state; do not
+    // let resolveWarning substitute the generic duplicate
+    // message for it.
+    _duplicateGistsFound = NO;
+    return warning;
+}
+
 - (NSString *_Nullable)resolveWarningWithConvergeWarning:
                             (NSString *_Nullable)convergeWarning
                                            conflictLosses:
@@ -3466,6 +3617,15 @@ didCompleteWithError:(NSError *_Nullable)error {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (convergeWarning) {
         [candidates addObject:convergeWarning];
+    }
+    // A pending rotation cleanup re-derives its warning on
+    // every round until the old copies are actually deleted,
+    // so a later clean sync cannot wash it away.
+    NSString *pendingCleanup = [self pendingCleanupGistId];
+    if (pendingCleanup &&
+        [pendingCleanup isEqualToString:self.gistId] &&
+        ![candidates containsObject:kSyncGistMsgOldCopyRemains]) {
+        [candidates addObject:kSyncGistMsgOldCopyRemains];
     }
     if ([self conflictLossWarningDue:conflictLosses]) {
         [candidates addObject:kSyncGistMsgConflictLoss];
@@ -3707,6 +3867,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         BOOL overwritten = NO;
         BOOL verifyFailed = NO;
         NSArray<NSDictionary *> *overwrittenRemote = nil;
+        LCUpdaterSyncMergeResult *overwrittenParsed = nil;
         NSString *overwrittenETag = nil;
         if (didPush && currentGistId.length) {
             LCSyncRemote *readback = nil;
@@ -3747,6 +3908,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                             parsed.clockClampLimit)) {
                         overwritten = YES;
                         overwrittenRemote = parsed.entries;
+                        overwrittenParsed = parsed;
                         overwrittenETag = readback.etag;
                     } else if (readback.etag) {
                         currentETag = readback.etag;
@@ -3818,8 +3980,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             [incomplete setSet:freshIncomplete];
             LCUpdaterSyncMergeResult *remerged = LCUpdaterSyncMergeEntries(
                 local, overwrittenRemote, [NSDate date]);
+            // Pass the readback parse: entries this build dropped
+            // while sanitizing the concurrent copy are absent
+            // from overwrittenRemote, so checking the remerge
+            // alone would push their deletion.
             NSString *droppedFailure = [self
-                droppedFailureForParsed:nil
+                droppedFailureForParsed:overwrittenParsed
                                  merged:remerged
                           remoteEntries:overwrittenRemote
                       quarantineWarning:&quarantineWarning];
@@ -3862,6 +4028,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             return NO;
         }
         NSArray<NSDictionary *> *freshRemote = @[];
+        LCUpdaterSyncMergeResult *freshParsed = nil;
         BOOL freshForce = NO;
         if (remote.notFound) {
             if (currentGistId.length) {
@@ -3895,6 +4062,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                 return NO;
             }
             freshRemote = parsed.entries;
+            freshParsed = parsed;
             if (clockClamped && parsed.clockClamped) {
                 *clockClamped = YES;
             }
@@ -3912,8 +4080,10 @@ didCompleteWithError:(NSError *_Nullable)error {
         [incomplete setSet:freshIncomplete];
         LCUpdaterSyncMergeResult *remerged =
             LCUpdaterSyncMergeEntries(local, freshRemote, [NSDate date]);
+        // Same dropped-entry check as the readback path: the
+        // remerge only sees sanitized entries.
         NSString *droppedFailure = [self
-            droppedFailureForParsed:nil
+            droppedFailureForParsed:freshParsed
                              merged:remerged
                       remoteEntries:freshRemote
                   quarantineWarning:&quarantineWarning];
@@ -4072,10 +4242,15 @@ didCompleteWithError:(NSError *_Nullable)error {
         return NO;
     }
     if (remote.notModified) {
-        NSString *warning = [self resolveWarningWithConvergeWarning:nil
-                                                     conflictLosses:0
-                                                       clockClamped:NO
-                                                           mismatch:NO];
+        // 304 against the persisted ETag verifies the current
+        // copy, so a pending rotation cleanup may proceed.
+        NSString *cleanupWarning =
+            [self retryPendingCleanupWithToken:token];
+        NSString *warning =
+            [self resolveWarningWithConvergeWarning:cleanupWarning
+                                     conflictLosses:0
+                                       clockClamped:NO
+                                           mismatch:NO];
         [self persistEnabled:YES
                       gistId:remote.gistId
                         etag:remote.etag
@@ -4164,9 +4339,18 @@ didCompleteWithError:(NSError *_Nullable)error {
         [self recordFailure:failure ?: kSyncGistMsgGeneric];
         return NO;
     }
+    // The round fetched, parsed and converged on the current
+    // copy, so a pending rotation cleanup may proceed. A
+    // verify-failed converge warning means the copy is still
+    // unverified: keep the old copy and the marker.
+    NSString *cleanupWarning = nil;
+    if (![convergeWarning isEqualToString:kSyncGistMsgVerifyFailed]) {
+        cleanupWarning = [self retryPendingCleanupWithToken:token];
+    }
     NSString *warning = [self
-        resolveWarningWithConvergeWarning:convergeWarning ?:
-                                           quarantineWarning
+        resolveWarningWithConvergeWarning:cleanupWarning ?:
+                                           (convergeWarning ?:
+                                            quarantineWarning)
                            conflictLosses:conflictLosses
                              clockClamped:clockClamped
                                  mismatch:mismatch];
@@ -4700,9 +4884,14 @@ token:token
         return NO;
     }
     [self adoptKeyData:keyData salt:salt iterations:iterations];
-    // Persist the new id before deleting anything: a crash from
-    // here on must leave this device pointing at the new copy,
-    // never at a deleted old one.
+    // Record the pending cleanup before persisting the new id,
+    // and persist the new id before deleting anything: a crash
+    // from here on must leave this device pointing at the new
+    // copy, never at a deleted old one, and must not lose track
+    // of the old copies still to delete. The marker is only
+    // acted on once it matches the stored id, so a crash
+    // between the two writes cannot delete the current copy.
+    [self setPendingCleanupGistId:outGistId];
     [self persistEnabled:YES
                   gistId:outGistId
                     etag:outETag
@@ -4711,13 +4900,18 @@ token:token
     NSString *cleanupWarning = nil;
     if ([convergeWarning isEqualToString:kSyncGistMsgVerifyFailed]) {
         // The new copy could not be verified by readback; do not
-        // delete the only verified copy on that evidence.
+        // delete the only verified copy on that evidence. The
+        // pending-cleanup marker stays: the next sync that
+        // verifies the new copy retries the deletion.
         LCUpdaterLog(@"Cloud Sync rotation: new Gist unverified, "
                      @"old copy left in place");
         cleanupWarning = kSyncGistMsgOldCopyRemains;
     } else {
         cleanupWarning =
             [self deleteDuplicateGistsExcept:outGistId token:token];
+        if (!cleanupWarning) {
+            [self setPendingCleanupGistId:nil];
+        }
     }
     if (cleanupWarning) {
         // The old-copy warning carries the duplicate state;
@@ -4915,6 +5109,7 @@ token:token
             return;
         }
         NSArray *carryOver = @[];
+        LCUpdaterSyncMergeResult *carryParsed = nil;
         NSMutableSet *incomplete = [NSMutableSet set];
         if (gistId) {
             LCSyncRemote *remote = nil;
@@ -4936,6 +5131,7 @@ token:token
                                iterations:strongSelf->_keyIterations
                                   message:NULL];
                         if (parsed) {
+                            carryParsed = parsed;
                             // Collect first to learn incomplete
                             // kinds before deciding carry-over.
                             [strongSelf
@@ -4998,8 +5194,13 @@ token:token
         LCUpdaterSyncMergeResult *merged =
             LCUpdaterSyncMergeEntries(local, carryOver, [NSDate date]);
         NSString *quarantineWarning = nil;
+        // Pass the carry-over parse: entries this build dropped
+        // while sanitizing the old copy are in neither carryOver
+        // nor the merge, and reset deletes the old Gist, so
+        // proceeding would lose them permanently. Fail closed
+        // and keep the old copy instead.
         NSString *droppedFailure = [strongSelf
-            droppedFailureForParsed:nil
+            droppedFailureForParsed:carryParsed
                              merged:merged
                       remoteEntries:carryOver
                   quarantineWarning:&quarantineWarning];
@@ -5115,6 +5316,9 @@ token:token
             [[strongSelf defaults] removeObjectForKey:kSyncGistMetaKey];
             [[strongSelf defaults]
                 removeObjectForKey:kSyncGistExcludedSnapshotKey];
+            // Every copy is gone, so no rotation cleanup is owed.
+            [[strongSelf defaults]
+                removeObjectForKey:kSyncGistPendingCleanupKey];
         }
         if (message) {
             [[strongSelf defaults] setObject:message forKey:kSyncGistLastErrorKey];
