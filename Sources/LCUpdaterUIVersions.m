@@ -455,11 +455,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // backgrounded), user not dragging/decelerating the list,
     // and no animated row reload in flight.
     return self.isViewLoaded && self.view.window && _viewAppeared &&
+        LCUpdaterHostIsVisibleTop(self) &&
         UIApplication.sharedApplication.applicationState ==
             UIApplicationStateActive &&
         !self.presentedViewController &&
-        !self.transitionCoordinator &&
-        !self.navigationController.transitionCoordinator &&
+        !LCUpdaterHostTransitionCoordinator(self) &&
         !self.tableView.isDragging &&
         !self.tableView.isDecelerating &&
         !self.tableView.isTracking &&
@@ -522,8 +522,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // running, also hook its completion so a cancelled /
         // covered transition still flushes once it settles.
         id<UIViewControllerTransitionCoordinator> coordinator =
-            self.transitionCoordinator ?:
-            self.navigationController.transitionCoordinator;
+            LCUpdaterHostTransitionCoordinator(self);
         if (coordinator && !_transitionFlushHooked) {
             _transitionFlushHooked = YES;
             __weak typeof(self) weakSelf = self;
@@ -573,9 +572,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     if (header) {
         [self reloadAppHeader];
-        if (reloadData) {
-            [self.tableView reloadData];
-        }
+        // Unconditional: the header rebuild re-syncs the
+        // description translator, whose toggle row can appear
+        // or vanish (Description section 1 <-> 2 rows) even
+        // when only the header was dirty. Reloading only when
+        // reloadData was also pending left UIKit's cached
+        // counts stale against the new row count (#38).
+        [self.tableView reloadData];
     }
 }
 /// Apply any staged snapshot immediately (appearance / source
@@ -917,6 +920,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _viewAppeared = NO;
+    // Resolution / archived-size / alias state may have moved
+    // while covered; the collapsed index cache keys off the
+    // old list state and must not survive the return.
+    _collapsedVersionIndexes = nil;
     [self refreshDetailNavigationButtons];
     // Returning from translation settings may have added a key or
     // changed the UI language: re-sync and auto-translate now.
@@ -934,24 +941,46 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             _installed.bundleIdentifier,
             _installed.version, _installed.buildVersion);
     }
+    if (animated || LCUpdaterHostTransitionCoordinator(self)) {
+        // Inside a push/pop transition the header + reload
+        // must not run synchronously (#38): stage the full
+        // rebuild in the coalesced flush, which waits for
+        // viewDidAppear + visible-top + no ancestor
+        // transition. A staged snapshot stays staged and
+        // applies atomically in that flush.
+        [self scheduleCoalescedReloadData:YES header:YES];
+        return;
+    }
     // This appearance rebuilds header + table in full, so
     // any coalesced work dirtied while covered is satisfied;
     // a staged snapshot applies first, in this same turn.
+    // Order reloadData -> header -> reloadData: publish new
+    // counts before the header assignment can lay out, then
+    // republish after the header/translator sync may have
+    // changed the description toggle row count.
     [self applyPendingSnapshotIfNeeded];
     _pendingReloadData = NO;
     _pendingHeaderRebuild = NO;
+    [self.tableView reloadData];
     [self reloadAppHeader];
     [self.tableView reloadData];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
-    // Translation/snapshot reloads deferred during the push
-    // transition flush now, coalesced into one reloadData
-    // on the next main-queue turn.
+    // Auto-translate starts only now that the page has
+    // appeared (gated in syncDescriptionTranslation and in
+    // row configuration): starting it from viewWillAppear /
+    // cell configuration during the push transition was the
+    // #38 storm. The coalesced reload reconfigures rows so
+    // their auto-translate can start from a stable page.
+    [self syncDescriptionTranslation];
     if (_pendingReloadData || _pendingHeaderRebuild ||
         _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
+    } else if (LCUpdaterTranslationEnabled() &&
+               LCUpdaterTranslationAPIKeyRead()) {
+        [self scheduleCoalescedReloadData:YES header:NO];
     }
 }
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1012,6 +1041,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [self applyPendingSnapshotIfNeeded];
         _pendingReloadData = NO;
         _pendingHeaderRebuild = NO;
+        [self.tableView reloadData];
         [self reloadAppHeader];
         [self.tableView reloadData];
         return;
@@ -1052,6 +1082,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self refreshDetailNavigationButtons];
     _pendingReloadData = NO;
     _pendingHeaderRebuild = NO;
+    [self.tableView reloadData];
     [self reloadAppHeader];
     [self.tableView reloadData];
 }
@@ -1090,6 +1121,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)syncDescriptionTranslation {
     [_descriptionTranslator setDescription:self.appDescription
                                   subtitle:self.appSubtitle];
+    if (!_viewAppeared) {
+        // Set the originals (toggle state is correct for the
+        // first paint) but do not START auto-translation
+        // before the page has appeared; viewDidAppear
+        // re-syncs and starts it from a stable page (#38).
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [_descriptionTranslator autoTranslateWithReload:^{
         LCUpdaterVersionsViewController *controller = weakSelf;
@@ -1630,8 +1668,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             [_autoTranslateRetryAfter
                 removeObjectForKey:@(versionIndex)];
         }
-        if (needsTranslation && !showingTranslation &&
-            autoRetryReady &&
+        if (_viewAppeared && needsTranslation &&
+            !showingTranslation && autoRetryReady &&
             !translatedNotes.length &&
             ![_translatingRows containsObject:@(versionIndex)] &&
             ![_autoTranslateAttempted containsObject:@(versionIndex)] &&
@@ -1643,6 +1681,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                     weakSelfForExpand;
                 if (!controller ||
                     controller->_translationGeneration != generation) {
+                    return;
+                }
+                if (!controller->_viewAppeared) {
+                    // Queued before appearance, fired before
+                    // viewDidAppear: do not start, and do not
+                    // burn the attempt — the viewDidAppear
+                    // reload reconfigures the row and retries.
+                    [controller->_autoTranslateAttempted
+                        removeObject:@(expandRow)];
                     return;
                 }
                 [controller translateNotesForRow:expandRow

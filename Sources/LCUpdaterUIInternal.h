@@ -297,6 +297,15 @@ UIViewController * _Nullable LCUpdaterPresentableHost(UIViewController * _Nullab
 /// modal, which let async failure alerts surface over
 /// whatever replaced the page that started the work.
 BOOL LCUpdaterHostIsVisibleTop(UIViewController * _Nullable host);
+/// First transition coordinator on host or any ancestor
+/// (parent chain, then presenting chain), or nil. A modal /
+/// tab / container transition above the page is invisible to
+/// host.transitionCoordinator and
+/// host.navigationController.transitionCoordinator alone, yet
+/// reloading the table inside it is the same re-entry (#38).
+id<UIViewControllerTransitionCoordinator> _Nullable
+    LCUpdaterHostTransitionCoordinator(
+        UIViewController * _Nullable host);
 void LCUpdaterPresentFromHost(UIViewController *host, UIViewController *controller);
 void LCUpdaterPresentResultWithHandlers(UIViewController *host,
                                                UIViewController *result,

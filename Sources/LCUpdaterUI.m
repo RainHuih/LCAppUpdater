@@ -433,6 +433,34 @@ BOOL LCUpdaterHostIsVisibleTop(UIViewController *host) {
     return YES;
 }
 
+id<UIViewControllerTransitionCoordinator>
+LCUpdaterHostTransitionCoordinator(UIViewController *host) {
+    // Parent chain first (navigation/tab/container ancestors),
+    // then the presenting chain above the root ancestor: a
+    // sheet presentation/dismissal transition lives on the
+    // presented/presenting controllers, not on the page.
+    for (UIViewController *ancestor = host; ancestor;) {
+        if (ancestor.transitionCoordinator) {
+            return ancestor.transitionCoordinator;
+        }
+        if (ancestor.navigationController.transitionCoordinator) {
+            return ancestor.navigationController
+                .transitionCoordinator;
+        }
+        if (ancestor.tabBarController.transitionCoordinator) {
+            return ancestor.tabBarController.transitionCoordinator;
+        }
+        UIViewController *next =
+            ancestor.parentViewController ?:
+                ancestor.presentingViewController;
+        if (!next || next == ancestor) {
+            break;
+        }
+        ancestor = next;
+    }
+    return nil;
+}
+
 /// Resolve a caller-supplied host to the controller that can actually
 /// present right now: descend tab/navigation containers to their
 /// visible page and follow the presented chain. Presenting from a
@@ -2330,9 +2358,9 @@ NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL e
 /// showing the full notes (the full-notes page included).
 /// Detail/description/confirm inputs are already capped far
 /// below this; only the full-notes page can reach it.
-static const NSUInteger LCMarkdownMaxParseLength = 200000;
+static const NSUInteger LCMarkdownMaxParseLength = 60000;
 
-NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
+static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
     // The input is never truncated here: callers apply their own
     // bounded caps (detail/description 30k/20k graphemes with an
     // ellipsis, confirm excerpt), and input past
@@ -2634,10 +2662,58 @@ NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontS
         [out addAttribute:NSForegroundColorAttributeName
                     value:[UIColor labelColor] range:range];
     }
+    // Strip parser attributes that must never reach a label /
+    // text view from untrusted (translated / source) notes:
+    // attachments (image placeholders, deleted with their
+    // U+FFFC character), links (a translated note must not
+    // mint tappable URLs the original never had), and
+    // presentation-intent runs (block/inline structure is
+    // already rendered explicitly above; the raw attributes
+    // only confuse UIKit layout). Highlight styling above has
+    // already consumed link/code ranges, so this is last.
+    NSMutableArray<NSValue *> *attachmentRanges =
+        [NSMutableArray array];
+    [out enumerateAttribute:NSAttachmentAttributeName
+                    inRange:NSMakeRange(0, out.length) options:0
+                 usingBlock:^(id value, NSRange range,
+                              __unused BOOL *stop) {
+        if (value) {
+            [attachmentRanges addObject:
+                [NSValue valueWithRange:range]];
+        }
+    }];
+    for (NSValue *value in attachmentRanges.reverseObjectEnumerator) {
+        [out deleteCharactersInRange:value.rangeValue];
+    }
+    if (out.length) {
+        NSRange remaining = NSMakeRange(0, out.length);
+        [out removeAttribute:NSLinkAttributeName range:remaining];
+        [out removeAttribute:@"NSPresentationIntent"
+                       range:remaining];
+        [out removeAttribute:@"NSInlinePresentationIntent"
+                       range:remaining];
+    }
     [out endEditing];
+    if (!out.length) {
+        return nil;
+    }
     // Immutable copy: callers cache and share the result, so it
     // must not be the mutable string still being built here.
     return [out copy];
+}
+
+NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
+    // Whole-build guard (#38): the per-line parse @try covers
+    // the Foundation parser, but attribute enumeration /
+    // font-descriptor work on untrusted translated notes can
+    // throw too. Any exception degrades to the caller's
+    // plain-text fallback, never a host crash.
+    @try {
+        return LCMarkdownAttributedStringInternal(
+            notes, maxFontSize, textColor, highlightKeywords);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
 }
 
 static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL markdown) {
@@ -5774,16 +5850,30 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
 - (void)setDescription:(NSString *)description
               subtitle:(NSString *)subtitle {
     NSString *language = LCUpdaterTranslationTargetLanguage();
-    BOOL same = (_description == description ||
-                 [_description isEqualToString:description ?: @""]) &&
-                (_subtitle == subtitle ||
-                 [_subtitle isEqualToString:subtitle ?: @""]) &&
+    // Bound what is retained / sent for translation (#38):
+    // source metadata can carry an unbounded description, and
+    // every header sync copied + language-scanned + chunked
+    // it whole. The bound matches the Description section's
+    // own render cap, so display is unchanged; the subtitle
+    // bound matches its translation-input cap. Compare the
+    // bounded forms so an over-cap original does not look
+    // "changed" on every sync and reset the translation.
+    NSString *boundedDescription = LCUpdaterBoundedTextPrefix(
+        description, 30000, 20000, @"…", NULL);
+    NSString *boundedSubtitle = LCUpdaterBoundedTextPrefix(
+        subtitle, 2000, 1600, @"…", NULL);
+    BOOL same = (_description == boundedDescription ||
+                 [_description isEqualToString:
+                     boundedDescription ?: @""]) &&
+                (_subtitle == boundedSubtitle ||
+                 [_subtitle isEqualToString:
+                     boundedSubtitle ?: @""]) &&
                 [_language isEqualToString:language];
     if (same && _language) {
         return;
     }
-    _description = [description copy];
-    _subtitle = [subtitle copy];
+    _description = [boundedDescription copy];
+    _subtitle = [boundedSubtitle copy];
     _language = language;
     _translatedDescription = nil;
     _translatedSubtitle = nil;
@@ -6153,6 +6243,9 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
         __block NSString *translated = nil;
         __weak UITextView *weakText = textView;
         void (^applyText)(NSString *) = ^(NSString *text) {
+            if (!weakText) {
+                return;
+            }
             NSAttributedString *parsed =
                 LCMarkdownAttributedString(text, 0, [UIColor labelColor], YES);
             if (parsed) {

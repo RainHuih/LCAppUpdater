@@ -1706,6 +1706,13 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     BOOL _viewAppeared;
     BOOL _hasPainted;
     LCUpdaterSnapshot *_pendingSnapshot;
+    /// Cached actionRows: numberOfRows / cellForRow /
+    /// didSelect each recomputed resolution + follow +
+    /// ignore lookups per call. Invalidated by
+    /// rebuildSections / refreshRollbackArchive / the follow
+    /// toggle — every path that can change its inputs while
+    /// this page is alive (snapshot arrivals rebuild).
+    NSArray<NSNumber *> *_cachedActionRows;
 }
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
@@ -1748,6 +1755,20 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _viewAppeared = NO;
+    if (animated || LCUpdaterHostTransitionCoordinator(self)) {
+        // Inside a push/pop transition, applying the snapshot
+        // + header + reload synchronously re-enters table
+        // layout mid-transition (#38): stage it in the
+        // coalesced flush, which waits for viewDidAppear +
+        // visible-top + no ancestor transition.
+        LCUpdaterSnapshot *latest =
+            [LCUpdaterService sharedService].latestSnapshot;
+        if (latest) {
+            _pendingSnapshot = latest;
+        }
+        [self scheduleCoalescedReloadData:YES header:YES];
+        return;
+    }
     // Appearance reloads in full below, satisfying any work
     // dirtied while covered; the latest snapshot applies
     // immediately (pre-appearance, same turn as its reload).
@@ -1760,6 +1781,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    // Auto-translate starts only after appearance (gated in
+    // syncDescriptionTranslation); viewWillAppear / header
+    // rebuilds during the push must not start it (#38).
+    [self syncDescriptionTranslation];
     if (_pendingReloadData || _pendingHeaderRebuild ||
         _pendingDownloadsRefresh || _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
@@ -1776,11 +1801,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 - (BOOL)coalescedReloadCanRun {
     return self.isViewLoaded && self.view.window && _viewAppeared &&
+        LCUpdaterHostIsVisibleTop(self) &&
         UIApplication.sharedApplication.applicationState ==
             UIApplicationStateActive &&
         !self.presentedViewController &&
-        !self.transitionCoordinator &&
-        !self.navigationController.transitionCoordinator &&
+        !LCUpdaterHostTransitionCoordinator(self) &&
         !self.tableView.isDragging &&
         !self.tableView.isDecelerating &&
         !self.tableView.isTracking;
@@ -1831,8 +1856,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             });
         }
         id<UIViewControllerTransitionCoordinator> coordinator =
-            self.transitionCoordinator ?:
-            self.navigationController.transitionCoordinator;
+            LCUpdaterHostTransitionCoordinator(self);
         if (coordinator && !_transitionFlushHooked) {
             _transitionFlushHooked = YES;
             __weak typeof(self) weakSelf = self;
@@ -1870,15 +1894,28 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return;
     }
     if (downloads) {
+        // Rollback/archive mutation lands here, inside the
+        // flush, atomically with the reload that publishes
+        // it — downloadsChanged only stages this refresh.
+        _archivedIPAsCache = nil;
+        _archivedIPAsLoaded = NO;
         [self refreshRollbackArchive];
         [self rebuildSections];
         header = YES;
         reloadData = YES;
     }
+    // Order reloadData -> header -> reloadData (#38):
+    // publish new section/row counts before assigning the
+    // header can synchronously lay out against cached
+    // counts, then republish after the header/translator
+    // sync may have flipped the description toggle row.
+    // The post-header reload is unconditional when the
+    // header rebuilt, even if only the header was dirty.
+    if (reloadData) {
+        [self.tableView reloadData];
+    }
     if (header) {
         [self refreshHeader];
-    }
-    if (reloadData) {
         [self.tableView reloadData];
     }
 }
@@ -1981,15 +2018,24 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         }
     }
     _lastDownloadsReload = [NSDate date];
-    NSString *previousPath = _rollbackArchive.filePath;
-    NSString *previousVersion = _rollbackArchive.version;
-    BOOL sizeFallbackInUse = _archivedIPAsLoaded;
-    _archivedIPAsCache = nil;
-    _archivedIPAsLoaded = NO;
-    [self refreshRollbackArchive];
-    if (!sizeFallbackInUse &&
-        [previousPath isEqualToString:_rollbackArchive.filePath] &&
-        [previousVersion isEqualToString:_rollbackArchive.version]) {
+    // Probe without mutating: _rollbackArchive / the archive
+    // cache are model the table is still querying, so they
+    // must not change until the coalesced flush publishes
+    // them with its reload (#38). A candidate equal to the
+    // current archive (both nil included) needs no reload.
+    LCUpdaterArchivedIPA *candidate =
+        [[LCUpdaterAppDownloadManager sharedManager]
+            rollbackArchiveForBundleIdentifier:_app.bundleIdentifier
+                              installedVersion:_app.version
+                                installedBuild:_app.buildVersion];
+    BOOL sameArchive =
+        (_rollbackArchive.filePath == candidate.filePath ||
+         [_rollbackArchive.filePath
+             isEqualToString:candidate.filePath]) &&
+        (_rollbackArchive.version == candidate.version ||
+         [_rollbackArchive.version
+             isEqualToString:candidate.version]);
+    if (!_archivedIPAsLoaded && sameArchive) {
         return;
     }
     // Coalesced/deferred like every other reload on this page.
@@ -1998,6 +2044,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 
 - (void)refreshRollbackArchive {
+    _cachedActionRows = nil;
     _rollbackArchive = [[LCUpdaterAppDownloadManager sharedManager]
         rollbackArchiveForBundleIdentifier:_app.bundleIdentifier
                           installedVersion:_app.version
@@ -2043,12 +2090,19 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     _archivedIPAsLoaded = NO;
     [self refreshRollbackArchive];
     [self rebuildSections];
+    // reloadData -> header -> reloadData (#38): publish the
+    // new sections/counts before the header assignment can
+    // lay out against the old cached counts, then republish
+    // after the header/translator sync may have changed the
+    // description toggle row count.
+    [self.tableView reloadData];
     [self refreshHeader];
     [self.tableView reloadData];
     _hasPainted = YES;
 }
 
 - (void)rebuildSections {
+    _cachedActionRows = nil;
     [_sections removeAllObjects];
     if ([self actionRows].count) {
         [_sections addObject:@(LCUpdaterManageSectionActions)];
@@ -2094,6 +2148,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 
 - (NSArray<NSNumber *> *)actionRows {
+    if (_cachedActionRows) {
+        return _cachedActionRows;
+    }
     NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
     if ([self updateVersion]) {
         [rows addObject:@(LCUpdaterManageActionUpdate)];
@@ -2133,7 +2190,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     if (ignoredEntry) {
         [rows addObject:@(LCUpdaterManageActionRestoreIgnored)];
     }
-    return rows;
+    _cachedActionRows = [rows copy];
+    return _cachedActionRows;
 }
 
 - (NSArray<NSNumber *> *)sourceRows {
@@ -2160,6 +2218,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (void)syncDescriptionTranslation {
     [_descriptionTranslator setDescription:_match.sourceApp.appDescription
                                   subtitle:_match.sourceApp.subtitle];
+    if (!_viewAppeared) {
+        // Originals/toggle state set for first paint; auto
+        // start waits for viewDidAppear (#38).
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     [_descriptionTranslator autoTranslateWithReload:^{
         LCUpdaterInstalledManageViewController *controller = weakSelf;
@@ -2638,8 +2701,14 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                         _app.bundleIdentifier, _snapshot), ^{
                     LCUpdaterInstalledManageViewController *controller =
                         weakSelf;
-                    [controller rebuildSections];
-                    [controller.tableView reloadData];
+                    // Async completion: coalesced reload, never
+                    // a direct reloadData under whatever is on
+                    // screen now (#38). Sections are unchanged
+                    // (Follow <-> Unfollow keeps the row); only
+                    // the cached action rows are stale.
+                    controller->_cachedActionRows = nil;
+                    [controller scheduleCoalescedReloadData:YES
+                                                     header:NO];
                 });
                 return;
             }
@@ -2668,9 +2737,16 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                             _app.icon, ^{
                     LCUpdaterInstalledManageViewController *controller =
                         weakSelf;
-                    [controller refreshRollbackArchive];
-                    [controller rebuildSections];
-                    [controller.tableView reloadData];
+                    if (!controller) {
+                        return;
+                    }
+                    // Async completion: stage the rollback
+                    // refresh for the coalesced flush instead
+                    // of mutating the model + direct reloadData
+                    // under a transition/modal (#38).
+                    controller->_pendingDownloadsRefresh = YES;
+                    [controller scheduleCoalescedReloadData:YES
+                                                     header:YES];
                 });
                 return;
             }
@@ -3009,7 +3085,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return;
     }
     _searchingGitHub = YES;
-    [self.tableView reloadData];
+    [self scheduleCoalescedReloadData:YES header:NO];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService]
         searchGitHubCandidatesForAppName:app.displayName
@@ -3021,7 +3097,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             return;
         }
         controller->_searchingGitHub = NO;
-        [controller.tableView reloadData];
+        // Async completion: coalesced reload (#38), the
+        // alert/choice below queues for a free host itself.
+        [controller scheduleCoalescedReloadData:YES header:NO];
         if (error) {
             [controller showManageAlertWithTitle:LCLocalized(@"GitHub Search Failed")
                                          message:LCUpdaterLocalizedErrorMessage(error)
