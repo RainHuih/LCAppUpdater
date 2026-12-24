@@ -968,13 +968,15 @@ static void TestDroppedSplitAndPolicyHelpers(void) {
         @{@"public" : @NO},
         @"junk",
     ];
+    NSArray *expectedAfterRotation = @[ @"old1", @"pub1" ];
     CHECK([LCUpdaterSyncGistIdsToDeleteAfterRotation(candidates, @"new1")
-              isEqualToArray:@[ @"old1", @"pub1" ]],
+              isEqualToArray:expectedAfterRotation],
           "rotation deletes old and duplicates, keeps new");
     CHECK(LCUpdaterSyncGistIdsToDeleteAfterRotation(nil, @"new1").count == 0,
           "rotation plan handles no candidates");
+    NSArray *expectedWithoutKeep = @[ @"old1", @"new1", @"pub1" ];
     CHECK([LCUpdaterSyncGistIdsToDeleteAfterRotation(candidates, nil)
-              isEqualToArray:@[ @"old1", @"new1", @"pub1" ]],
+              isEqualToArray:expectedWithoutKeep],
           "rotation plan without keep deletes all candidates");
 }
 
