@@ -6,7 +6,39 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
-## Unreleased — 2.1-beta.5 (unpublished) / 未发布
+## 2.1-beta.5
+
+- EN: Review round: Cloud Sync converge/reset re-reads now
+  fail closed on entries this build cannot read instead of
+  pushing their deletion; password rotation records a
+  pending-cleanup marker so an interrupted old-copy deletion
+  is retried on the next verified sync and its warning cannot
+  be washed away; an incomplete translation layer keeps a
+  local baseline, so a stale value no longer rolls back
+  another device's update or resurrects a deleted layer.
+  Translation: the Gemini thinking budget now applies to
+  gateway-prefixed ids (`google/gemini-…`,
+  `publishers/google/models/gemini-…`), the breaker
+  recognises more permanent-error wording (model does not
+  exist, PERMISSION_DENIED, balance too low), and a
+  downgraded parameter shape is remembered only after it
+  carries a successful request. Downloads: a weak ETag is
+  no longer a range validator (weak-only goes
+  single-connection), and a declared-size correction during
+  a multi-thread download discards the partial and restarts
+  instead of splicing the old chunk plan.
+- 中文：review 轮：云同步 converge/reset 重取时对本版本
+  读不懂的条目 fail-closed，不再把删除推上云；改密轮换
+  落盘 pending-cleanup 标记，旧副本删除被打断后在下一次
+  已验证同步时重试，警告不会被洗掉；翻译层不完整时保留
+  本地基线，陈旧值不再回滚其他设备的更新、也不复活已删
+  层。翻译：Gemini 推理预算覆盖网关前缀 id
+  （`google/gemini-…`、`publishers/google/models/gemini-…`），
+  熔断识别更多永久错误文案（模型不存在、PERMISSION_DENIED、
+  余额不足），降级参数 shape 只在成功请求后才记忆。下载：
+  弱 ETag 不再作分片校验器（只有弱 ETag 时走单连接），
+  多线程下载中声明大小被更正时丢弃 partial 重启，不再
+  拼接旧分片计划。
 
 - EN: Translation auto-retry is capped at 2 breaker
   retries per config fingerprint + text (reset on success
