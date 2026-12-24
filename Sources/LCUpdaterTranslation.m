@@ -197,6 +197,7 @@ static const NSUInteger kMaxDeferredConfigStarts = 256;
 static void LCInvalidateAPIKeyMemo(void);
 
 static NSString *LCCurrentConfigFingerprint(void);
+static NSString *LCNormalizedModelID(NSString *model);
 BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
                                            NSUInteger adding,
                                            NSUInteger limit);
@@ -492,9 +493,14 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
     // for every row: trip the breaker so overview
     // auto-translate fails fast once instead of storming
     // one request per row (#38).
+    // Bare @"not_found" / @"invalid_argument" are NOT
+    // needles: Google reports an unknown request field as
+    // INVALID_ARGUMENT / NOT_FOUND, which the bounded
+    // parameter downgrade can fix — tripping the breaker on
+    // the bare status silenced translation for the cooldown
+    // instead of retrying without the field (#38).
     for (NSString *needle in @[
              @"model not found", @"model_not_found",
-             @"not_found", @"invalid_argument",
              @"invalid argument", @"invalid auth key",
              @"invalid_auth_key", @"model is not supported",
              @"unsupported model"]) {
@@ -1154,11 +1160,28 @@ NSString *LCUpdaterTranslationModel(void) {
     NSString *provider = LCUpdaterTranslationProvider();
     NSString *saved = LCTrimmed([[NSUserDefaults standardUserDefaults]
         stringForKey:[kModelKeyPrefix stringByAppendingString:provider]]);
-    return saved ?: LCDefaultModelForProvider(provider);
+    // Normalize on READ too: a value stored before the
+    // picker normalization (or restored from a backup /
+    // sync payload) as models/gemini-… must read back as the
+    // same bare id the request body, cache key and config
+    // fingerprint use, or the same model splits into two
+    // configs (#38).
+    NSString *normalized = saved
+        ? LCNormalizedModelID(saved) : nil;
+    return normalized.length ? normalized
+        : LCDefaultModelForProvider(provider);
 }
 
 void LCUpdaterTranslationSetModel(NSString *model) {
+    // Normalize on STORAGE: models/gemini-… is stored as the
+    // bare id, so every later read/cache/fingerprint agrees.
     model = LCTrimmed(model);
+    if (model) {
+        model = LCNormalizedModelID(model);
+        if (!model.length) {
+            model = nil;
+        }
+    }
     NSString *before = LCUpdaterTranslationModel();
     NSString *key = [kModelKeyPrefix stringByAppendingString:
         LCUpdaterTranslationProvider()];
@@ -1978,6 +2001,29 @@ static NSString *LCProviderErrorField(id value) {
 /// detail stays within the 512-character bound with the
 /// metadata preserved: the message is truncated to fit it,
 /// never the other way round.
+/// Google APIs wrap errors in a top-level ARRAY
+/// ([{"error": {...}}]) where OpenAI-compatible gateways
+/// return the object directly. Unwrap the first dictionary
+/// element so its error detail (message + code/status/type)
+/// reaches classification/display instead of a generic
+/// "Invalid response" that neither downgrades nor trips
+/// the breaker correctly (#38). Non-error arrays unwrap to
+/// nil: they are not a translation/model-list body either.
+static NSDictionary *LCUnwrappedErrorDictionary(id parsed) {
+    if ([parsed isKindOfClass:[NSDictionary class]]) {
+        return parsed;
+    }
+    if ([parsed isKindOfClass:[NSArray class]]) {
+        for (id element in (NSArray *)parsed) {
+            if ([element isKindOfClass:[NSDictionary class]] &&
+                ((NSDictionary *)element)[@"error"]) {
+                return element;
+            }
+        }
+    }
+    return nil;
+}
+
 static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
     id error = parsed[@"error"];
     if (!error || [error isKindOfClass:[NSNull class]]) {
@@ -2107,9 +2153,13 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
         return nil;
     }
     id parsed = LCParseJSON(data);
+    NSDictionary *errorDictionary =
+        LCUnwrappedErrorDictionary(parsed);
     if (![parsed isKindOfClass:[NSDictionary class]]) {
         if (errorMessage) {
-            *errorMessage = LCLocalized(@"Invalid response");
+            *errorMessage = errorDictionary
+                ? LCAPIErrorMessage(errorDictionary)
+                : LCLocalized(@"Invalid response");
         }
         return nil;
     }
@@ -2245,9 +2295,13 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
         return nil;
     }
     id parsed = LCParseJSON(data);
+    NSDictionary *errorDictionary =
+        LCUnwrappedErrorDictionary(parsed);
     if (![parsed isKindOfClass:[NSDictionary class]]) {
         if (errorMessage) {
-            *errorMessage = LCLocalized(@"Invalid response");
+            *errorMessage = errorDictionary
+                ? LCAPIErrorMessage(errorDictionary)
+                : LCLocalized(@"Invalid response");
         }
         return nil;
     }
@@ -2461,8 +2515,12 @@ NSString *LCUpdaterTranslationCacheKey(NSString *text, NSString *provider,
     // stay distinct. (Keys change vs the UTF-8 material:
     // existing cache entries miss once.)
     NSMutableData *data = [NSMutableData data];
+    // Model normalized here too: the cache key and every
+    // config fingerprint built from it must treat
+    // models/gemini-… and gemini-… as one config, however
+    // the caller captured the id (#38).
     for (NSString *field in @[provider ?: @"", origin ?: @"",
-                              model ?: @"",
+                              LCNormalizedModelID(model) ?: @"",
                               targetLanguage ?: @"", text ?: @""]) {
         NSString *prefix = [NSString stringWithFormat:@"%lu:",
             (unsigned long)field.length];
@@ -2820,8 +2878,15 @@ BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
 
 BOOL LCUpdaterTextNeedsTranslation(NSString *text,
                                    NSString *targetLanguage) {
+    // Sample at most 4096 characters (#38): this runs in
+    // cell configuration / header sync over source-controlled
+    // notes and descriptions, and scanning an unbounded
+    // string per row was main-thread churn during
+    // transitions. The dominant script of the head decides;
+    // release notes do not change language 4k in.
+    NSUInteger sampleLength = MIN(text.length, (NSUInteger)4096);
     NSUInteger cjk = 0, latin = 0;
-    for (NSUInteger i = 0; i < text.length; i++) {
+    for (NSUInteger i = 0; i < sampleLength; i++) {
         unichar c = [text characterAtIndex:i];
         if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) ||
             (c >= 0x3040 && c <= 0x30FF) || (c >= 0xAC00 && c <= 0xD7AF)) {
@@ -3022,7 +3087,13 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         [lower containsString:@"not supported"] ||
         [lower containsString:@"does not support"] ||
         [lower containsString:@"unrecognized parameter"] ||
-        [lower containsString:@"unknown parameter"];
+        [lower containsString:@"unknown parameter"] ||
+        // Google: Unknown name "reasoning_effort": Cannot
+        // find field. — neither phrase above matched, so the
+        // Gemini body re-failed per row instead of stripping
+        // the field once (#38).
+        [lower containsString:@"unknown name"] ||
+        [lower containsString:@"cannot find field"];
     if (!unsupported) {
         return nil;
     }
@@ -3325,25 +3396,29 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         NSString *parseError = nil;
         NSString *translated = LCUpdaterTranslationParseResponse(data, &parseError);
         if (!LCIsHTTPSuccess(status)) {
-            // Classify account/rate-limit FIRST: a 401/402/403/
-            // 429 whose wording mentions an unsupported
-            // parameter is still an account verdict — it trips
-            // the breaker, never a downgrade retry that bills
-            // the dead account again. Downgrade is only for
-            // parameter-shape rejections (400/422 here, or a
-            // 200 error body below).
+            // Downgrade BEFORE the breaker on 400/422 (#38):
+            // a parameter-shape rejection (Google unknown
+            // field, unsupported temperature/…) can carry
+            // wording the classifier reads as a permanent
+            // config error, and classifying first tripped the
+            // breaker instead of stripping the field and
+            // retrying once. The downgrade itself is narrow
+            // (unsupported/unknown-field phrase + a parameter
+            // the body actually carries), so a genuine
+            // account verdict on 400/422 still falls through
+            // to the breaker below; other statuses (401/402/
+            // 403/429) never downgrade.
             NSString *failure = LCFailureMessage(status, parseError);
             BOOL accountOrRate =
                 LCUpdaterTranslationFailureClassify(failure) !=
                 LCUpdaterTranslationFailureClassNone;
             NSDictionary *downgraded = nil;
-            if (!accountOrRate && downgradesRemaining &&
+            if (downgradesRemaining &&
                 (status == 400 || status == 422)) {
                 downgraded = LCUpdaterTranslationDowngradedBody(
                     parseError, body);
             }
-            if (!downgraded && !accountOrRate &&
-                downgradesRemaining &&
+            if (!downgraded && downgradesRemaining &&
                 (status == 400 || status == 422) && data.length) {
                 // The code/param may sit outside the truncated
                 // message; scan the (capped) error body once.

@@ -96,6 +96,15 @@ int main(void) {
                       @"https://A.example:443/v1/"),
                   @"m1", @"Simplified Chinese")],
               "cache key origin spelling variants match");
+        // models/gemini-… and the bare id are one model for
+        // the cache key (and every fingerprint built from it).
+        CHECK([LCUpdaterTranslationCacheKey(
+                    @"notes", @"custom", originA,
+                    @"models/gemini-3.5-flash-lite", @"English")
+                isEqualToString:LCUpdaterTranslationCacheKey(
+                    @"notes", @"custom", originA,
+                    @"gemini-3.5-flash-lite", @"English")],
+              "cache key normalizes models/gemini id");
         // Field-boundary collision: newline in a crafted model
         // name must not alias another provider/model pair.
         CHECK(![LCUpdaterTranslationCacheKey(
@@ -301,6 +310,37 @@ int main(void) {
               downgradedEffort[@"temperature"] != nil,
               "downgrade strips unsupported reasoning_effort "
               "only");
+        // Google unknown-field wording downgrades the same way.
+        NSDictionary *downgradedGoogle =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unknown name \"reasoning_effort\": Cannot "
+                @"find field.",
+                geminiBody);
+        CHECK(downgradedGoogle &&
+              downgradedGoogle[@"reasoning_effort"] == nil &&
+              [downgradedGoogle[@"max_tokens"] isEqual:@8192],
+              "downgrade strips field on unknown-name error");
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"Cannot find field: temperature", customBody) &&
+              LCUpdaterTranslationDowngradedBody(
+                  @"Cannot find field: temperature",
+                  customBody)[@"temperature"] == nil,
+              "downgrade strips field on cannot-find-field");
+        // Bare Google statuses do not trip the breaker (the
+        // downgrade above is the fix); the specific
+        // model-not-found wording still does.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: INVALID_ARGUMENT") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "bare invalid_argument does not trip breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: NOT_FOUND") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "bare not_found does not trip breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: model_not_found") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "model_not_found still trips breaker");
 
         // --- Parse: happy paths ---
         NSString *error = nil;
@@ -324,6 +364,28 @@ int main(void) {
         NSData *apiErrorString = LCJSON(@"{\"error\":\"bad key\"}");
         CHECK(LCUpdaterTranslationParseResponse(apiErrorString, &error) == nil &&
               [error isEqualToString:@"bad key"], "parse api error string");
+        // Google top-level error array unwraps with metadata.
+        CHECK(LCUpdaterTranslationParseResponse(LCJSON(
+                  @"[{\"error\":{\"code\":400,\"message\":"
+                  @"\"Unknown name \\\"reasoning_effort\\\": "
+                  @"Cannot find field.\","
+                  @"\"status\":\"INVALID_ARGUMENT\"}}]"),
+                  &error) == nil &&
+              [error containsString:@"Unknown name"] &&
+              [error containsString:@"status: INVALID_ARGUMENT"],
+              "parse google top-level error array");
+        CHECK(LCUpdaterTranslationParseModels(LCJSON(
+                  @"[{\"error\":{\"message\":\"bad key\","
+                  @"\"status\":\"API_KEY_INVALID\"}}]"),
+                  &error) == nil &&
+              [error containsString:@"bad key"] &&
+              LCUpdaterTranslationFailureClassify(error) ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "parse models google top-level error array");
+        CHECK(LCUpdaterTranslationParseResponse(
+                  LCJSON(@"[{\"choices\":[]}]"), &error) == nil &&
+              error.length,
+              "non-error top-level array rejected");
         // Provider code/status/type ride along in the detail:
         // a generic message with a machine-readable code must
         // still classify for the breaker.
@@ -923,6 +985,22 @@ int main(void) {
         LCUpdaterTranslationSetModel(nil);
         CHECK([LCUpdaterTranslationModel() isEqualToString:@"deepseek-chat"],
               "clearing model reverts to provider default");
+        // models/gemini-… normalizes on storage and on read
+        // (a pre-normalization / restored value reads bare).
+        LCUpdaterTranslationSetProvider(@"custom");
+        LCUpdaterTranslationSetModel(@"models/gemini-3.5-flash-lite");
+        CHECK([LCUpdaterTranslationModel()
+                  isEqualToString:@"gemini-3.5-flash-lite"] &&
+              [[defaults stringForKey:
+                    @"LCAppUpdaterTranslationModel.custom"]
+                  isEqualToString:@"gemini-3.5-flash-lite"],
+              "model normalized on storage");
+        [defaults setObject:@"models/gemini-2.5-flash"
+                     forKey:@"LCAppUpdaterTranslationModel.custom"];
+        CHECK([LCUpdaterTranslationModel()
+                  isEqualToString:@"gemini-2.5-flash"],
+              "model normalized on read");
+        LCUpdaterTranslationSetModel(nil);
 
         // Key origin binding (seeded fallback copy; gate runs
         // before any Keychain read, so mismatch/missing are exact).
@@ -1038,6 +1116,25 @@ int main(void) {
               "chinese notes in chinese UI need no translation");
         CHECK(!LCUpdaterTextNeedsTranslation(@"1.2.3", @"English"),
               "version-only text needs no translation");
+        // Only the first 4096 characters are sampled: a long
+        // opposite-script tail does not flip the verdict (and
+        // is never scanned in cell configuration).
+        NSString *englishHead = [@"" stringByPaddingToLength:4096
+            withString:@"a" startingAtIndex:0];
+        NSString *chineseTail = [@"" stringByPaddingToLength:8192
+            withString:@"\u4e2d" startingAtIndex:0];
+        CHECK(LCUpdaterTextNeedsTranslation(
+                  [englishHead stringByAppendingString:chineseTail],
+                  @"Simplified Chinese"),
+              "needs-translation samples head only (latin)");
+        NSString *chineseHead = [@"" stringByPaddingToLength:4096
+            withString:@"\u4e2d" startingAtIndex:0];
+        NSString *englishTail = [@"" stringByPaddingToLength:8192
+            withString:@"a" startingAtIndex:0];
+        CHECK(LCUpdaterTextNeedsTranslation(
+                  [chineseHead stringByAppendingString:englishTail],
+                  @"English"),
+              "needs-translation samples head only (cjk)");
 
         // --- Chunking ---
         NSMutableString *longText = [NSMutableString string];
