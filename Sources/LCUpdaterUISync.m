@@ -3,6 +3,7 @@
 
 #import "LCUpdaterUIInternal.h"
 #import "LCUpdaterSyncCrypto.h"
+#import "LCUpdaterSyncPayload.h"
 
 #pragma mark - Shared helpers
 
@@ -111,10 +112,25 @@ static NSString *LCSyncStrengthName(NSInteger score) {
 /// Engine completions carry an English message key; render it in
 /// the UI language, falling back to a local default when absent.
 /// (An already-localized string passes through LCLocalized as-is.)
+/// A key containing %@ carries its detail after a newline (the
+/// dropped entry's kind/id, the largest kinds): localize the
+/// format, then substitute the detail verbatim.
 static NSString *LCSyncMessageText(NSString *messageKey,
                                    NSString *fallbackKey) {
-    return messageKey.length ? LCLocalized(messageKey)
-                             : LCLocalized(fallbackKey);
+    if (!messageKey.length) {
+        return fallbackKey.length ? LCLocalized(fallbackKey) : @"";
+    }
+    NSRange separator = [messageKey rangeOfString:@"\n"];
+    if (separator.location != NSNotFound) {
+        NSString *format =
+            [messageKey substringToIndex:separator.location];
+        NSString *detail =
+            [messageKey substringFromIndex:separator.location + 1];
+        if ([format containsString:@"%@"]) {
+            return LCLocalizedFormat(format, detail);
+        }
+    }
+    return LCLocalized(messageKey);
 }
 
 static BOOL LCSyncHasToken(void) {
@@ -499,11 +515,11 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
         LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
         NSMutableString *warning = [NSMutableString stringWithString:
             LCLocalized(
-                @"Resetting replaces the cloud copy in the same "
-                 @"private Gist with this device's data under the "
-                 @"new password. The old cloud copy can no longer "
-                 @"be recovered, and other devices must enable "
-                 @"again with the new password.")];
+                @"Resetting writes this device's data under the "
+                 @"new password to a new private Gist and deletes "
+                 @"the old cloud copy. The old cloud copy can no "
+                 @"longer be recovered, and other devices must "
+                 @"enable again with the new password.")];
         if (!sync.includeTranslation) {
             [warning appendFormat:@"\n%@", LCLocalized(
                 @"Translation settings are excluded on this device, "
@@ -779,13 +795,15 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 }
 
 - (BOOL)enableValid {
-    // Joining an existing copy only needs the password itself:
-    // leave Confirm empty. Confirm + strength are for creating
-    // a new copy, and the engine enforces strength there, so a
+    // Confirm is required and must match, even when joining an
+    // existing copy: the form cannot know whether a cloud copy
+    // exists before enabling, and creating one under a mistyped
+    // password would lock every other device out. Strength is
+    // still enforced by the engine only when creating, so a
     // weak-but-correct existing password is never locked out by
     // rules it predates.
-    return !_busy && LCSyncHasToken() && _password.length &&
-        (!_confirm.length || [_password isEqualToString:_confirm]);
+    return !_busy && LCSyncHasToken() &&
+           LCUpdaterSyncEnableConfirmMatches(_password, _confirm);
 }
 
 #pragma mark Table structure
@@ -923,7 +941,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                     style:UITableViewCellStyleDefault];
     UITextField *field = LCSyncFieldInCell(cell);
     field.placeholder = isConfirm
-        ? LCLocalized(@"Confirm Password (new copy only)")
+        ? LCLocalized(@"Confirm Password")
         : LCLocalized(@"Sync Password");
     field.accessibilityIdentifier = isConfirm ? @"syncconfirm"
                                               : @"syncpassword";
@@ -1048,7 +1066,8 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             LCSyncSetIcon(cell, @"exclamationmark.triangle.fill",
                           [UIColor systemRedColor]);
             cell.textLabel.text = LCLocalized(@"Last Failure");
-            cell.detailTextLabel.text = LCLocalized(sync.lastErrorText);
+            cell.detailTextLabel.text =
+                LCSyncMessageText(sync.lastErrorText, nil);
             cell.detailTextLabel.numberOfLines = 0;
             cell.detailTextLabel.textColor = [UIColor systemRedColor];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -1126,8 +1145,41 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 
 - (void)includeTranslationToggled:(UISwitch *)toggle {
     if (!toggle.on) {
-        [LCUpdaterGistSync sharedSync].includeTranslation = NO;
-        LCUpdaterLightHaptic();
+        // Turning the layer off does not remove anything from
+        // the cloud copy: keys already synced stay there until
+        // the copy itself is deleted. Say so, with the removal
+        // path, instead of letting the switch imply deletion.
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:LCLocalized(
+                                         @"Turn Off Translation Sync?")
+                             message:LCLocalized(
+                @"Translation settings already in the cloud copy, "
+                 @"including API keys, will stay there. Turning "
+                 @"this off only stops this device sending and "
+                 @"applying them. To remove them from the cloud, "
+                 @"delete the cloud copy (Disable Cloud Sync > "
+                 @"Delete Cloud Copy), then enable Cloud Sync "
+                 @"again with this off on every device; a device "
+                 @"that still includes translation will upload "
+                 @"the keys again.")
+                      preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Cancel")
+                      style:UIAlertActionStyleCancel
+                    handler:^(__unused UIAlertAction *action) {
+                        [weakSelf.tableView reloadData];
+                    }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Turn Off")
+                      style:UIAlertActionStyleDestructive
+                    handler:^(__unused UIAlertAction *action) {
+                        [LCUpdaterGistSync sharedSync]
+                            .includeTranslation = NO;
+                        LCUpdaterLightHaptic();
+                        [weakSelf.tableView reloadData];
+                    }]];
+        LCUpdaterPresentFromHost(self, alert);
         return;
     }
     // Turning translation sync (back) on puts API keys into the

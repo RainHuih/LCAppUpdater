@@ -151,12 +151,28 @@ install flow.
   API keys, sync inside the encrypted payload while that option is
   on (on by default; it can be turned off); interface preferences
   are a separate
-  opt-in, off by default. Set the password when enabling on the
-  first device, then enable on each other device and enter the
+  opt-in, off by default. Turning translation sync off only
+  stops that device sending and applying it — translation
+  settings and API keys already in the cloud copy stay there.
+  To remove them from the cloud, delete the cloud copy
+  (Disable Cloud Sync → Delete Cloud Copy), then enable Cloud
+  Sync again with translation off on every device; a device
+  that still includes translation will upload the keys again.
+  Set the password when enabling on the
+  first device (the confirm field must match), then enable on
+  each other device and enter the
   same password to join the existing cloud copy; use a unique
   password (not a common password and not your GitHub password) —
   it cannot be recovered, and forgetting it means resetting the
-  cloud copy and joining again with a new password. This is not
+  cloud copy and joining again with a new password. Changing or
+  resetting the password writes a new private Gist, verifies it,
+  and deletes the old Gist and any duplicate sync copies, so the
+  old encrypted copy does not survive in Gist revision history;
+  if that deletion fails, the app warns that the old copy may
+  still open with the old password. The encrypted copy has a
+  size limit (the Gist API truncates files over 1 MB); if sync
+  data grows past it, sync stops and names the largest entry
+  kinds instead of writing a copy it could not read back. This is not
   the config backup file: backups
   never contain the token or translation keys, synced translation
   keys travel only inside the encrypted Gist.

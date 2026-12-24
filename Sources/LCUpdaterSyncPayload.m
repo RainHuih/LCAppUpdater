@@ -27,6 +27,7 @@ const NSUInteger LCUpdaterSyncMaxArrayLength = 10000;
 const NSUInteger LCUpdaterSyncMaxDictionaryKeys = 1000;
 const NSTimeInterval LCUpdaterSyncTombstoneRetention = 90 * 24 * 60 * 60;
 const NSTimeInterval LCUpdaterSyncMaxClockSkew = 24 * 60 * 60;
+const NSUInteger LCUpdaterSyncEnvelopePlaintextBudget = 720000;
 
 NSString *const LCUpdaterSyncPayloadErrorDomain = @"LCUpdaterSyncPayloadErrorDomain";
 
@@ -411,6 +412,75 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
     return LCSanitizedEntryInternal(entry, NO, 0, NULL);
 }
 
+/// Sanitized "kind/id" descriptor for a dropped entry. The raw
+/// entry may be hostile (remote) or malformed (local): only an
+/// allowed kind is named, and the id is control-stripped and
+/// truncated so it is safe in a message or log line.
+static NSString *LCDroppedEntryDescriptor(id _Nullable rawEntry) {
+    NSDictionary *entry = [rawEntry isKindOfClass:[NSDictionary class]]
+                              ? (NSDictionary *)rawEntry
+                              : nil;
+    NSString *kind = [entry[@"kind"] isKindOfClass:[NSString class]]
+                         ? entry[@"kind"]
+                         : nil;
+    if (![LCUpdaterSyncAllowedKinds() containsObject:kind ?: @""]) {
+        kind = @"unknown";
+    }
+    NSString *entryID = [entry[@"id"] isKindOfClass:[NSString class]]
+                            ? entry[@"id"]
+                            : nil;
+    NSMutableString *cleanID = [NSMutableString string];
+    for (NSUInteger i = 0; entryID && i < entryID.length &&
+                           cleanID.length < 64;
+         i++) {
+        unichar c = [entryID characterAtIndex:i];
+        if (![[NSCharacterSet controlCharacterSet] characterIsMember:c]) {
+            [cleanID appendFormat:@"%C", c];
+        }
+    }
+    if (!cleanID.length) {
+        [cleanID appendString:@"(invalid id)"];
+    } else if (entryID.length > 64) {
+        [cleanID appendString:@"..."];
+    }
+    return [NSString stringWithFormat:@"%@/%@", kind, cleanID];
+}
+
+/// Exact "kind\nid" key of a dropped entry, or nil when kind/id
+/// were not readable strings (overlap then cannot be proven and
+/// the caller must fail closed).
+static NSString *_Nullable LCDroppedEntryKey(id _Nullable rawEntry) {
+    NSDictionary *entry = [rawEntry isKindOfClass:[NSDictionary class]]
+                              ? (NSDictionary *)rawEntry
+                              : nil;
+    NSString *kind = [entry[@"kind"] isKindOfClass:[NSString class]]
+                         ? entry[@"kind"]
+                         : nil;
+    NSString *entryID = [entry[@"id"] isKindOfClass:[NSString class]]
+                            ? entry[@"id"]
+                            : nil;
+    if (!kind.length || !entryID.length ||
+        [kind rangeOfCharacterFromSet:
+                  [NSCharacterSet controlCharacterSet]]
+                .location != NSNotFound ||
+        [entryID rangeOfCharacterFromSet:
+                     [NSCharacterSet controlCharacterSet]]
+                .location != NSNotFound) {
+        return nil;
+    }
+    // Singleton kinds are forced to their fixed ids during
+    // sanitization; mirror that so overlap checks compare the
+    // identity the entry would have synced under.
+    if ([kind isEqualToString:LCUpdaterSyncKindOrder]) {
+        entryID = @"order";
+    } else if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+        entryID = @"translation";
+    } else if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
+        entryID = @"uiPrefs";
+    }
+    return [NSString stringWithFormat:@"%@\n%@", kind, entryID];
+}
+
 #pragma mark - Merge
 
 @interface LCUpdaterSyncMergeResult ()
@@ -420,6 +490,13 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
 @property (nonatomic, readwrite) NSUInteger clampedEntryCount;
 @property (nonatomic, readwrite) long long clockClampLimit;
 @property (nonatomic, readwrite) NSUInteger droppedEntryCount;
+@property (nonatomic, readwrite) NSUInteger droppedLocalEntryCount;
+@property (nonatomic, readwrite) NSUInteger droppedRemoteEntryCount;
+@property (nonatomic, readwrite) NSUInteger droppedOverCapEntryCount;
+@property (nonatomic, readwrite) NSArray<NSString *> *droppedLocalDescriptors;
+@property (nonatomic, readwrite) NSArray<NSString *> *droppedRemoteDescriptors;
+@property (nonatomic, readwrite) NSArray<NSString *> *droppedLocalKeys;
+@property (nonatomic, readwrite) NSUInteger droppedLocalUnreadableCount;
 @property (nonatomic, readwrite) NSUInteger prunedTombstoneCount;
 @end
 
@@ -502,7 +579,15 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
 
     NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *winners =
         [NSMutableDictionary dictionary];
-    NSUInteger dropped = 0;
+    NSUInteger droppedLocal = 0;
+    NSUInteger droppedRemote = 0;
+    NSUInteger droppedOverCap = 0;
+    NSMutableArray<NSString *> *droppedLocalDescriptors =
+        [NSMutableArray array];
+    NSMutableArray<NSString *> *droppedRemoteDescriptors =
+        [NSMutableArray array];
+    NSMutableArray<NSString *> *droppedLocalKeys = [NSMutableArray array];
+    NSUInteger droppedLocalUnreadable = 0;
     NSUInteger clampedCount = 0;
 
     NSArray<NSArray *> *sides = @[
@@ -516,7 +601,26 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
             NSDictionary<NSString *, id> *entry =
                 LCSanitizedEntryInternal(rawEntry, isRemote, nowSeconds, &clamped);
             if (!entry) {
-                dropped++;
+                if (isRemote) {
+                    droppedRemote++;
+                    if (droppedRemoteDescriptors.count < 8) {
+                        [droppedRemoteDescriptors
+                            addObject:LCDroppedEntryDescriptor(rawEntry)];
+                    }
+                } else {
+                    droppedLocal++;
+                    if (droppedLocalDescriptors.count < 8) {
+                        [droppedLocalDescriptors
+                            addObject:LCDroppedEntryDescriptor(rawEntry)];
+                    }
+                    NSString *droppedKey = LCDroppedEntryKey(rawEntry);
+                    if (!droppedKey) {
+                        droppedLocalUnreadable++;
+                    } else if (![droppedLocalKeys
+                                   containsObject:droppedKey]) {
+                        [droppedLocalKeys addObject:droppedKey];
+                    }
+                }
                 continue;
             }
             if (clamped) {
@@ -562,7 +666,7 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
             return kindOrder != NSOrderedSame ? kindOrder
                                               : [a[@"id"] compare:b[@"id"]];
         }];
-        dropped += merged.count - LCUpdaterSyncMaxEntries;
+        droppedOverCap += merged.count - LCUpdaterSyncMaxEntries;
         [merged removeObjectsInRange:
                     NSMakeRange(LCUpdaterSyncMaxEntries,
                                 merged.count - LCUpdaterSyncMaxEntries)];
@@ -581,7 +685,15 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     result.clampedEntryCount = clampedCount;
     result.clockClampLimit =
         nowSeconds + (long long)LCUpdaterSyncMaxClockSkew;
-    result.droppedEntryCount = dropped;
+    result.droppedEntryCount =
+        droppedLocal + droppedRemote + droppedOverCap;
+    result.droppedLocalEntryCount = droppedLocal;
+    result.droppedRemoteEntryCount = droppedRemote;
+    result.droppedOverCapEntryCount = droppedOverCap;
+    result.droppedLocalDescriptors = [droppedLocalDescriptors copy];
+    result.droppedRemoteDescriptors = [droppedRemoteDescriptors copy];
+    result.droppedLocalKeys = [droppedLocalKeys copy];
+    result.droppedLocalUnreadableCount = droppedLocalUnreadable;
     result.prunedTombstoneCount = pruned;
     return result;
 }
@@ -773,4 +885,85 @@ LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
     }
     // Empty local side: parse = sanitize + clamp + dedupe + prune.
     return LCUpdaterSyncMergeEntries(nil, (NSArray *)entries, now);
+}
+
+#pragma mark - Sync policy helpers
+
+BOOL LCUpdaterSyncETagFastPathAllowed(BOOL metaEmpty, BOOL dirty,
+                                      NSUInteger incompleteKindCount) {
+    return !metaEmpty && !dirty && incompleteKindCount == 0;
+}
+
+BOOL LCUpdaterSyncEnableConfirmMatches(NSString *_Nullable password,
+                                       NSString *_Nullable confirm) {
+    return password.length > 0 && confirm.length > 0 &&
+           [password isEqualToString:confirm];
+}
+
+NSDictionary<NSString *, id> *LCUpdaterSyncEntrySizeReport(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable entries,
+    NSUInteger budget) {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *byKind =
+        [NSMutableDictionary dictionary];
+    NSUInteger total = 0;
+    if ([entries isKindOfClass:[NSArray class]]) {
+        for (id raw in entries) {
+            NSDictionary *entry =
+                [raw isKindOfClass:[NSDictionary class]] ? raw : nil;
+            NSString *kind =
+                [entry[@"kind"] isKindOfClass:[NSString class]]
+                    ? entry[@"kind"]
+                    : @"unknown";
+            NSUInteger bytes = entry ? LCCanonicalJSON(entry).length : 0;
+            total += bytes;
+            NSMutableDictionary *row = byKind[kind];
+            if (!row) {
+                row = [@{@"kind" : kind, @"bytes" : @0, @"count" : @0}
+                    mutableCopy];
+                byKind[kind] = row;
+            }
+            row[@"bytes"] = @([row[@"bytes"] unsignedIntegerValue] + bytes);
+            row[@"count"] = @([row[@"count"] unsignedIntegerValue] + 1);
+        }
+    }
+    NSMutableArray *largest = [byKind.allValues mutableCopy];
+    [largest sortUsingComparator:^NSComparisonResult(id lhs, id rhs) {
+        NSUInteger a = [lhs[@"bytes"] unsignedIntegerValue];
+        NSUInteger b = [rhs[@"bytes"] unsignedIntegerValue];
+        if (a != b) {
+            return a > b ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return [lhs[@"kind"] compare:rhs[@"kind"]];
+    }];
+    if (largest.count > 3) {
+        [largest removeObjectsInRange:NSMakeRange(3, largest.count - 3)];
+    }
+    return @{
+        @"totalBytes" : @(total),
+        @"overBudget" : @(total > budget),
+        @"largestKinds" : [largest copy],
+    };
+}
+
+NSArray<NSString *> *LCUpdaterSyncGistIdsToDeleteAfterRotation(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable candidates,
+    NSString *_Nullable keepGistId) {
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    if (![candidates isKindOfClass:[NSArray class]]) {
+        return [ids copy];
+    }
+    for (id raw in candidates) {
+        NSDictionary *candidate =
+            [raw isKindOfClass:[NSDictionary class]] ? raw : nil;
+        NSString *gistId =
+            [candidate[@"id"] isKindOfClass:[NSString class]]
+                ? candidate[@"id"]
+                : nil;
+        if (!gistId.length || [gistId isEqualToString:keepGistId ?: @""] ||
+            [ids containsObject:gistId]) {
+            continue;
+        }
+        [ids addObject:gistId];
+    }
+    return [ids copy];
 }

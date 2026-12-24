@@ -32,10 +32,18 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) BOOL enabled;
 /// Sync translation settings including per-provider API keys.
 /// Default YES. Persisted; changing it takes effect on the next
-/// sync and never deletes the cloud copy of the layer.
+/// sync and never deletes the cloud copy of the layer: turning
+/// it off only stops this device sending/applying it, the keys
+/// already in the cloud copy stay there until the cloud copy
+/// itself is deleted (disable with Delete Cloud Copy, then
+/// enable again with the layer off). Turning a layer off also
+/// captures its local baseline synchronously (a per-kind hash
+/// snapshot), so an edit made while excluded is never mistaken
+/// for the exclusion-time state.
 @property (nonatomic, assign) BOOL includeTranslation;
 /// Sync UI preferences (language, entry mode, browse layout/sort,
-/// source-detail sort, archive keep count). Default NO. Persisted.
+/// source-detail sort, archive keep count). Default NO. Persisted;
+/// turning it off captures the same baseline snapshot as above.
 @property (nonatomic, assign) BOOL includeUIPrefs;
 /// Last successful sync (pull-merge-apply-push, enable, confirm,
 /// password change or reset), or nil when never synced.
@@ -100,12 +108,16 @@ NS_ASSUME_NONNULL_BEGIN
     (void (^)(BOOL success, NSString *_Nullable message))completion;
 
 /// Verify `oldPassword` against the cloud copy, then re-encrypt
-/// the merged configuration under `newPassword` (fresh salt) and
-/// push it to the same Gist. Duplicate sync copies (public ones
-/// included) are deleted so none stays decryptable with the old
-/// password; a deletion failure is reported as a warning. Other
-/// devices must enable again with the new password; their cached
-/// key stops working.
+/// the merged configuration under `newPassword` (fresh salt) in
+/// a NEW private Gist, verify it by reading it back, persist the
+/// new Gist id, and only then delete the old Gist and every
+/// duplicate sync copy (public ones included). The old Gist is
+/// never PATCHed: a PATCH would leave the old ciphertext in its
+/// revision history, still decryptable with the old password.
+/// A deletion failure is reported as a warning (the new copy is
+/// already in use; the old one may still open with the old
+/// password until deleted). Other devices must enable again
+/// with the new password; their cached key stops working.
 - (void)changePassword:(NSString *)oldPassword
            newPassword:(NSString *)newPassword
             completion:(void (^)(BOOL success,
@@ -121,15 +133,16 @@ NS_ASSUME_NONNULL_BEGIN
                    completion:(void (^)(BOOL success,
                                         NSString *_Nullable message))completion;
 
-/// Forgotten-password reset: replace the cloud copy in the same
-/// Gist with this device's configuration under `password`
-/// (creating the Gist when none exists in this account) and turn
-/// sync on. Layers this device excludes or cannot read are
-/// carried over when the cached key still opens the old copy;
-/// otherwise they are wiped. Duplicate sync copies are deleted
-/// so none stays decryptable with the old password. The old
-/// cloud copy is unrecoverable afterwards; other devices must
-/// enable again with the new password.
+/// Forgotten-password reset: write this device's configuration
+/// under `password` to a NEW private Gist (never PATCH the old
+/// one, whose revision history would keep the old ciphertext),
+/// verify it by reading it back, persist the new Gist id, then
+/// delete the old Gist and every duplicate sync copy; a deletion
+/// failure is reported as a warning. Turns sync on. Layers this
+/// device excludes or cannot read are carried over when the
+/// cached key still opens the old copy; otherwise they are
+/// wiped. The old cloud copy is unrecoverable afterwards; other
+/// devices must enable again with the new password.
 - (void)resetWithNewPassword:(NSString *)password
                   completion:(void (^)(BOOL success,
                                        NSString *_Nullable message))completion;

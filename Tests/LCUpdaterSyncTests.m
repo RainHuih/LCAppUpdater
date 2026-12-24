@@ -851,6 +851,133 @@ static void TestCollectStamp(void) {
           "capped collect stamp bounds future, keeps past");
 }
 
+static void TestDroppedSplitAndPolicyHelpers(void) {
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kSyncTestNow];
+    // Local invalid (unknown kind) + remote invalid (bad schema):
+    // counts and descriptors split by side.
+    NSDictionary *localBad = Entry(@"unknownKind", @"x", kSyncTestNow,
+                                   @"device-a", @1);
+    NSDictionary *localGood = Entry(@"source", @"s1", kSyncTestNow,
+                                    @"device-a",
+                                    @{@"url" : @"https://example.com/a.json"});
+    NSDictionary *remoteBad = Entry(@"source", @"s2", kSyncTestNow,
+                                    @"device-b", @1);
+    LCUpdaterSyncMergeResult *result =
+        LCUpdaterSyncMergeEntries(@[ localBad, localGood ],
+                                  @[ remoteBad ], now);
+    CHECK(result.droppedEntryCount == 2 &&
+              result.droppedLocalEntryCount == 1 &&
+              result.droppedRemoteEntryCount == 1 &&
+              result.droppedOverCapEntryCount == 0,
+          "dropped counts split local/remote");
+    CHECK([result.droppedLocalDescriptors
+              isEqualToArray:@[ @"unknown/x" ]],
+          "dropped local descriptor sanitizes kind");
+    CHECK([result.droppedRemoteDescriptors
+              isEqualToArray:@[ @"source/s2" ]],
+          "dropped remote descriptor names kind/id");
+    CHECK([result.droppedLocalKeys
+              isEqualToArray:@[ @"unknownKind\nx" ]],
+          "dropped local key kept for overlap check");
+    CHECK(result.droppedLocalUnreadableCount == 0,
+          "readable dropped local is not unreadable");
+
+    // Unreadable local kind/id: descriptor is safe, overlap
+    // cannot be proven.
+    NSDictionary *unreadable = @{@"kind" : @42, @"id" : @7};
+    LCUpdaterSyncMergeResult *unreadableResult =
+        LCUpdaterSyncMergeEntries(@[ unreadable ], @[], now);
+    CHECK(unreadableResult.droppedLocalEntryCount == 1 &&
+              unreadableResult.droppedLocalUnreadableCount == 1 &&
+              unreadableResult.droppedLocalKeys.count == 0,
+          "unreadable dropped local counted separately");
+    CHECK([unreadableResult.droppedLocalDescriptors
+              isEqualToArray:@[ @"unknown/(invalid id)" ]],
+          "unreadable descriptor is sanitized");
+
+    // Singleton dropped local reports its fixed identity.
+    NSDictionary *badTranslation = Entry(
+        @"translation", @"other-id", kSyncTestNow, @"device-a", @1);
+    LCUpdaterSyncMergeResult *singletonResult =
+        LCUpdaterSyncMergeEntries(@[ badTranslation ], @[], now);
+    CHECK([singletonResult.droppedLocalKeys
+              isEqualToArray:@[ @"translation\ntranslation" ]],
+          "dropped singleton key uses fixed id");
+
+    // ETag fast path: incomplete collect forces a full fetch.
+    CHECK(LCUpdaterSyncETagFastPathAllowed(NO, NO, 0),
+          "etag fast path when clean and complete");
+    CHECK(!LCUpdaterSyncETagFastPathAllowed(NO, NO, 1),
+          "etag fast path blocked by incomplete collect");
+    CHECK(!LCUpdaterSyncETagFastPathAllowed(YES, NO, 0),
+          "etag fast path blocked by empty meta");
+    CHECK(!LCUpdaterSyncETagFastPathAllowed(NO, YES, 0),
+          "etag fast path blocked by dirty local");
+
+    // Enable confirm is required and must match.
+    CHECK(LCUpdaterSyncEnableConfirmMatches(@"secret", @"secret"),
+          "enable confirm matching accepted");
+    CHECK(!LCUpdaterSyncEnableConfirmMatches(@"secret", @""),
+          "enable confirm empty rejected");
+    CHECK(!LCUpdaterSyncEnableConfirmMatches(@"secret", nil),
+          "enable confirm missing rejected");
+    CHECK(!LCUpdaterSyncEnableConfirmMatches(@"secret", @"secreT"),
+          "enable confirm mismatch rejected");
+    CHECK(!LCUpdaterSyncEnableConfirmMatches(@"", @""),
+          "enable empty password rejected");
+
+    // Entry size report: largest kinds first, budget flag.
+    NSString *big = [@"" stringByPaddingToLength:5000
+                                      withString:@"a"
+                                 startingAtIndex:0];
+    NSArray *entries = @[
+        Entry(@"tweakSource", @"t1", kSyncTestNow, @"device-a",
+              @{@"kind" : @"direct", @"url" : big}),
+        Entry(@"source", @"s1", kSyncTestNow, @"device-a",
+              @{@"url" : @"https://example.com/a.json"}),
+        Entry(@"source", @"s2", kSyncTestNow, @"device-a",
+              @{@"url" : @"https://example.com/b.json"}),
+    ];
+    NSDictionary *report = LCUpdaterSyncEntrySizeReport(entries, 100000);
+    CHECK(![report[@"overBudget"] boolValue] &&
+              [report[@"totalBytes"] unsignedIntegerValue] > 5000,
+          "size report totals under budget");
+    NSArray *largest = report[@"largestKinds"];
+    CHECK(largest.count == 2 &&
+              [largest[0][@"kind"] isEqualToString:@"tweakSource"] &&
+              [largest[1][@"kind"] isEqualToString:@"source"] &&
+              [largest[1][@"count"] unsignedIntegerValue] == 2,
+          "size report ranks largest kinds with counts");
+    NSDictionary *over = LCUpdaterSyncEntrySizeReport(entries, 1000);
+    CHECK([over[@"overBudget"] boolValue], "size report flags over budget");
+    NSDictionary *empty = LCUpdaterSyncEntrySizeReport(nil, 0);
+    CHECK([empty[@"totalBytes"] unsignedIntegerValue] == 0 &&
+              ![empty[@"overBudget"] boolValue] &&
+              [empty[@"largestKinds"] count] == 0,
+          "size report handles no entries");
+    CHECK(LCUpdaterSyncEnvelopePlaintextBudget == 720000,
+          "envelope plaintext budget pinned");
+
+    // Rotation delete plan: everything except the new copy,
+    // deduplicated, malformed candidates ignored.
+    NSArray *candidates = @[
+        @{@"id" : @"old1", @"public" : @NO},
+        @{@"id" : @"new1", @"public" : @NO},
+        @{@"id" : @"old1", @"public" : @NO},
+        @{@"id" : @"pub1", @"public" : @YES},
+        @{@"public" : @NO},
+        @"junk",
+    ];
+    CHECK([LCUpdaterSyncGistIdsToDeleteAfterRotation(candidates, @"new1")
+              isEqualToArray:@[ @"old1", @"pub1" ]],
+          "rotation deletes old and duplicates, keeps new");
+    CHECK(LCUpdaterSyncGistIdsToDeleteAfterRotation(nil, @"new1").count == 0,
+          "rotation plan handles no candidates");
+    CHECK([LCUpdaterSyncGistIdsToDeleteAfterRotation(candidates, nil)
+              isEqualToArray:@[ @"old1", @"new1", @"pub1" ]],
+          "rotation plan without keep deletes all candidates");
+}
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -860,6 +987,7 @@ int main(void) {
         TestPayloadDictionary();
         TestEntriesEqualAndConflictLoss();
         TestCollectStamp();
+        TestDroppedSplitAndPolicyHelpers();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

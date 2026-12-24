@@ -894,11 +894,10 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Keep Cloud Copy": @"保留云端副本",
             @"Delete Cloud Copy": @"删除云端副本",
             @"Re-enter Password": @"重新输入密码",
-            @"Confirm Password (new copy only)": @"确认密码（仅新建云端副本时）",
             @"Include": @"包含",
             @"Include Translation Settings?": @"包含翻译设置？",
             @"Translation settings, including per-provider API keys, will be included in the encrypted cloud copy and protected only by the sync password.": @"翻译设置（含各服务商 API Key）将包含在加密的云端副本中，仅受同步密码保护。",
-            @"Resetting replaces the cloud copy in the same private Gist with this device's data under the new password. The old cloud copy can no longer be recovered, and other devices must enable again with the new password.": @"重置会用本机数据在新密码下覆盖同一个私有 Gist 中的云端副本。旧云端副本将无法恢复，其他设备需用新密码重新启用。",
+            @"Resetting writes this device's data under the new password to a new private Gist and deletes the old cloud copy. The old cloud copy can no longer be recovered, and other devices must enable again with the new password.": @"重置会用本机数据在新密码下写入新的私有 Gist 并删除旧云端副本。旧云端副本将无法恢复，其他设备需用新密码重新启用。",
             @"Translation settings are excluded on this device, so the cloud translation settings (including API keys) will be deleted unless the saved sync key can still open the old copy.": @"本机已排除翻译设置，因此云端翻译设置（含 API Key）将被删除，除非已保存的同步密钥仍能打开旧副本以保留它们。",
             @"UI preferences are excluded on this device, so the cloud UI preferences will be deleted unless the saved sync key can still open the old copy.": @"本机已排除界面偏好，因此云端界面偏好将被删除，除非已保存的同步密钥仍能打开旧副本以保留它们。",
             @"If the GitHub token now belongs to a different account, a new private Gist is created in that account instead.": @"如果 GitHub Token 现在属于另一个账号，则改为在该账号中新建私有 Gist。",
@@ -912,6 +911,15 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Settings changed during sync and will be pushed on the next sync.": @"同步期间设置发生了变化，将在下次同步时推送。",
             @"Some changes on this device were overwritten by newer changes from another device during sync.": @"同步时，本机的部分更改被另一台设备的较新更改覆盖。",
             @"The cloud copy could not be verified after pushing. Cloud Sync will check again on the next sync.": @"推送后无法验证云端副本，云同步将在下次同步时重新检查。",
+            @"The new cloud copy is in use, but an older cloud copy could not be deleted and may still open with the old password. Delete the older LCAppUpdater sync Gist in GitHub, or change the password again.": @"新的云端副本已启用，但旧云端副本删除失败，可能仍可用旧密码打开。请在 GitHub 删除旧的 LCAppUpdater 同步 Gist，或再次修改密码。",
+            @"The cloud copy contains sync entries this version cannot read (%@). Cloud Sync stopped so they are not deleted.": @"云端副本包含此版本无法读取的同步条目（%@）。云同步已停止，以免删除这些条目。",
+            @"A local sync entry cannot be synced (%@) and also exists in the cloud copy. Cloud Sync stopped so neither copy is overwritten.": @"本机同步条目无法同步（%@），且云端副本中也存在该条目。云同步已停止，以免覆盖任一副本。",
+            @"A local sync entry cannot be synced and was left out (%@). It stays on this device only.": @"本机同步条目无法同步，已跳过（%@）。该条目仅保留在本机。",
+            @"The sync data has too many entries. Cloud Sync stopped so entries are not deleted.": @"同步条目过多。云同步已停止，以免删除条目。",
+            @"The sync data is too large. Largest: %@. Remove some synced items and try again.": @"同步数据过大。占用最大：%@。请删除部分同步项目后重试。",
+            @"Turn Off Translation Sync?": @"关闭翻译同步？",
+            @"Turn Off": @"关闭",
+            @"Translation settings already in the cloud copy, including API keys, will stay there. Turning this off only stops this device sending and applying them. To remove them from the cloud, delete the cloud copy (Disable Cloud Sync > Delete Cloud Copy), then enable Cloud Sync again with this off on every device; a device that still includes translation will upload the keys again.": @"已在云端副本中的翻译设置（含 API Key）仍会保留。关闭此选项仅停止本机发送和应用这些设置。如需从云端删除，请删除云端副本（停用云同步 > 删除云端副本），然后在所有设备上关闭此选项后重新启用云同步；仍包含翻译设置的设备会再次上传 Key。",
 
         // ============================================================
         // MARK: - Download Manager

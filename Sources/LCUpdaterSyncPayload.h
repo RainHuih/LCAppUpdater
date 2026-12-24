@@ -63,8 +63,29 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
 /// seconds and reads as an overwrite.
 @property (nonatomic, readonly) long long clockClampLimit;
 /// Invalid entries dropped during sanitization (either side), plus
-/// entries dropped by the LCUpdaterSyncMaxEntries cap.
+/// entries dropped by the LCUpdaterSyncMaxEntries cap. The split
+/// below matters: a dropped remote entry must fail closed (pushing
+/// the merge would delete it from the cloud copy), while a dropped
+/// local-only entry can be quarantined on this device.
 @property (nonatomic, readonly) NSUInteger droppedEntryCount;
+@property (nonatomic, readonly) NSUInteger droppedLocalEntryCount;
+@property (nonatomic, readonly) NSUInteger droppedRemoteEntryCount;
+/// Entries trimmed by the LCUpdaterSyncMaxEntries cap after the
+/// merge (side is no longer attributable).
+@property (nonatomic, readonly) NSUInteger droppedOverCapEntryCount;
+/// Sanitized "kind/id" descriptors of dropped entries, at most
+/// eight per side, for user-facing messages and logs. Kinds that
+/// are not allowed report as "unknown"; ids are control-stripped
+/// and truncated, so a hostile payload cannot inject text.
+@property (nonatomic, readonly) NSArray<NSString *> *droppedLocalDescriptors;
+@property (nonatomic, readonly) NSArray<NSString *> *droppedRemoteDescriptors;
+/// Exact "kind\nid" keys of dropped local entries (only when both
+/// were readable strings), for overlap checks against the remote
+/// copy and the meta store before quarantining.
+@property (nonatomic, readonly) NSArray<NSString *> *droppedLocalKeys;
+/// Dropped local entries whose kind/id were not readable, so
+/// non-overlap with the cloud copy cannot be proven.
+@property (nonatomic, readonly) NSUInteger droppedLocalUnreadableCount;
 /// Expired tombstones removed after merging.
 @property (nonatomic, readonly) NSUInteger prunedTombstoneCount;
 - (instancetype)init NS_UNAVAILABLE;
@@ -174,5 +195,47 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(
 LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
     NSDictionary<NSString *, id> *_Nullable payload, NSDate *now,
     NSError *_Nullable *_Nullable error);
+
+/// YES when a sync round may take the ETag 304 fast path: meta
+/// exists, nothing local changed, and every included layer was
+/// read faithfully. An incomplete collect (for example a
+/// translation key bound to a previous origin) must force a full
+/// fetch: 304 would certify a state this device never merged.
+BOOL LCUpdaterSyncETagFastPathAllowed(BOOL metaEmpty, BOOL dirty,
+                                      NSUInteger incompleteKindCount);
+
+/// YES when an enable-form confirm field is present and matches.
+/// Required even when joining an existing copy: the form cannot
+/// know whether a cloud copy exists before enabling, and creating
+/// one under a mistyped password locks every other device out.
+BOOL LCUpdaterSyncEnableConfirmMatches(NSString *_Nullable password,
+                                       NSString *_Nullable confirm);
+
+/// Plaintext budget for one sync envelope. The Gist file must stay
+/// under 1,000,000 bytes or the API truncates it on read; base64
+/// ciphertext expands plaintext by 4/3, so the entries JSON is
+/// budgeted well below that. There is deliberately no compression:
+/// a compressed envelope would be unreadable by older builds, and
+/// mixed-version devices must keep syncing the same copy.
+extern const NSUInteger LCUpdaterSyncEnvelopePlaintextBudget; // 720000
+
+/// Size report for merge entries: @{ @"totalBytes", @"overBudget",
+/// @"largestKinds": @[ @{ @"kind", @"bytes", @"count" } ] } with
+/// largestKinds sorted by bytes descending (kind ascending on
+/// ties), at most three. Bytes are canonical-JSON lengths, the
+/// same measure the envelope budget is checked against.
+NSDictionary<NSString *, id> *LCUpdaterSyncEntrySizeReport(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable entries,
+    NSUInteger budget);
+
+/// Gist ids to delete after a password change/reset created a new
+/// private copy: every candidate except the new copy, deduplicated
+/// in candidate order. Candidates are dictionaries with an @"id"
+/// string (the engine's listing shape); anything else is ignored.
+/// Deleting the old copy (instead of PATCHing it) is what removes
+/// the old ciphertext from Gist revision history.
+NSArray<NSString *> *LCUpdaterSyncGistIdsToDeleteAfterRotation(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable candidates,
+    NSString *_Nullable keepGistId);
 
 NS_ASSUME_NONNULL_END

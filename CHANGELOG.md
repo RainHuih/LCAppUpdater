@@ -48,12 +48,7 @@ Chinese, kept in the language they were originally written in.
   plain-text fallback, strips attachment/link/presentation
   attributes, and caps parsing; the needs-translation check
   samples 4096 characters and descriptions are bounded.
-  Cloud-sync collect stamps cap at now + max clock skew at
-  every collect place, so a far-future stamp cannot ratchet
-  and win every merge. A sync layer toggled off against an
-  unchanged cloud copy (ETag 304) now records its excluded
-  baseline, so re-enabling it cannot overwrite another
-  device's edits. Downloads fetch the policy-resolved URL
+  Downloads fetch the policy-resolved URL
   from the first request (http upgraded to https), range
   chunks require a probe validator (ETag/Last-Modified)
   repeated by every chunk or fall back to single-connection
@@ -73,10 +68,7 @@ Chinese, kept in the language they were originally written in.
   延到 flush，自动翻译只在 viewDidAppear 后启动。Markdown
   渲染整段异常守卫回退纯文本，去掉附件/链接/presentation
   属性并封顶解析；需翻译判断只采样 4096 字符，描述有界。
-  云同步 collect 时间戳在所有 collect 处封顶 now + 最大时钟
-  偏移，远未来时间戳不能逐次 +1 赢下所有合并。同步层在云端
-  未变化（ETag 304）时关闭也会记录排除基线，重新开启不会
-  覆盖其他设备的修改。下载从首个请求起使用策略解析后的
+  下载从首个请求起使用策略解析后的
   URL（http 升级 https）；分片下载要求探针拿到校验器
   （ETag/Last-Modified）且每个分片重复该校验器，否则回退
   单连接，不再拼接两个版本；附加到已有下载时采用新请求
@@ -106,6 +98,38 @@ Chinese, kept in the language they were originally written in.
   （file/局域网/回环/元数据/内网名拒绝，重定向逐跳复检），
   图标以 256px 缩略图解码并封顶源像素，磁盘图标缓存有上限。
   删除软件源确认框写明源名。
+
+- EN: Cloud Sync hardening: changing or resetting the sync
+  password writes a new private Gist, verifies it by reading it
+  back, persists the new Gist id, then deletes the old Gist and
+  every duplicate copy — the old Gist is never patched, so the
+  old encrypted copy does not survive in revision history; a
+  deletion failure warns that the old copy may still open with
+  the old password. Collect stamps cap at now + max clock skew
+  at every collect place, an incomplete layer collect forces a
+  full fetch instead of the ETag 304 fast path, and toggling a
+  layer off captures its baseline snapshot synchronously, so
+  re-enabling cannot overwrite another device's edits. The
+  enable form requires a matching confirm password. Turning
+  translation sync off warns that settings and API keys already
+  in the cloud copy stay there, with the delete-and-re-enable
+  removal path. Dropped entries split by side: unreadable cloud
+  entries stop sync so they are not deleted, a local-only
+  unreadable entry is quarantined on this device with a
+  kind/id warning, and an over-limit envelope stops with the
+  largest entry kinds named.
+- 中文：云同步加固：修改或重置同步密码会写入新的私有 Gist，
+  读回验证后保存新 Gist id，再删除旧 Gist 及所有重复副本——
+  不再 patch 旧 Gist，旧加密副本不会留在修订历史中；删除
+  失败会警告旧副本可能仍可用旧密码打开。collect 时间戳在
+  所有 collect 处封顶 now + 最大时钟偏移；同步层读取不完整
+  时强制全量拉取、不走 ETag 304 快速路径；关闭同步层时同步
+  捕获基线快照，重新开启不会覆盖其他设备的修改。启用表单
+  要求确认密码一致。关闭翻译同步会警告已在云端副本中的
+  设置与 API Key 仍会保留，并给出删除后重新启用的移除
+  路径。被丢弃条目按来源区分：云端不可读条目会停止同步以免
+  被删除，本机独有的不可读条目只在本机隔离并以 kind/id
+  警告，超限的同步数据会停止并指出占用最大的条目类别。
 
 ## 2.1-beta.4
 
