@@ -2433,7 +2433,19 @@ NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontS
         }
         // Inline formatting only (bold, italic, code, links).
         NSError *error = nil;
-        NSAttributedString *parsed = [[NSAttributedString alloc] initWithMarkdownString:line options:options baseURL:nil error:&error];
+        NSAttributedString *parsed = nil;
+        // LLM-translated notes are untrusted input to the
+        // Foundation markdown parser on the main thread;
+        // a parser exception must degrade to plain text,
+        // never crash the host (#38). Very long single
+        // lines skip parsing for the same reason.
+        if (line.length <= 20000) {
+            @try {
+                parsed = [[NSAttributedString alloc] initWithMarkdownString:line options:options baseURL:nil error:&error];
+            } @catch (__unused NSException *exception) {
+                parsed = nil;
+            }
+        }
         NSMutableAttributedString *lineAttr;
         if (parsed && parsed.length > 0) {
             lineAttr = [parsed mutableCopy];

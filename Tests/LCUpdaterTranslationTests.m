@@ -229,6 +229,22 @@ int main(void) {
                   isEqualToString:@"low"] &&
               [geminiCaseBody[@"max_tokens"] isEqual:@8192],
               "gemini prefix match trims and lowercases");
+        // Google /models ids carry a models/ prefix (#38):
+        // normalized to the bare name and Gemini budget.
+        NSDictionary *prefixedBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @"models/gemini-3.5-flash-lite",
+                @"English", @"notes");
+        CHECK([prefixedBody[@"model"]
+                  isEqualToString:@"gemini-3.5-flash-lite"] &&
+              [prefixedBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [prefixedBody[@"max_tokens"] isEqual:@8192],
+              "models/gemini body normalized + budget");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: model not found (NOT_FOUND)") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "model-not-found trips breaker");
         CHECK(LCUpdaterTranslationRequestBody(
                   @"custom", @"google/gemini-2.5-flash",
                   @"English", @"notes")[@"reasoning_effort"] ==
@@ -643,6 +659,14 @@ int main(void) {
               [models[0] isEqualToString:@"a-model"] &&
               [models[1] isEqualToString:@"b-model"],
               "parse models sorted, deduped, malformed skipped");
+        NSArray<NSString *> *prefixedModels =
+            LCUpdaterTranslationParseModels(
+                LCJSON(@"{\"data\":[{\"id\":\"models/gemini-3.5-flash-lite\"}]}"),
+                &error);
+        CHECK(prefixedModels.count == 1 &&
+              [prefixedModels[0]
+                  isEqualToString:@"gemini-3.5-flash-lite"],
+              "parse models strips models/ gemini prefix");
         CHECK(LCUpdaterTranslationParseModels(
                   LCJSON(@"{\"data\":{\"id\":\"x\"}}"), &error) == nil &&
               error.length, "parse models data dict rejected");

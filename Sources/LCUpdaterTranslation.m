@@ -487,6 +487,21 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
             return LCUpdaterTranslationFailureClassAccount;
         }
     }
+    // Permanent config errors (wrong model id / invalid
+    // argument / bad auth key form) will fail identically
+    // for every row: trip the breaker so overview
+    // auto-translate fails fast once instead of storming
+    // one request per row (#38).
+    for (NSString *needle in @[
+             @"model not found", @"model_not_found",
+             @"not_found", @"invalid_argument",
+             @"invalid argument", @"invalid auth key",
+             @"invalid_auth_key", @"model is not supported",
+             @"unsupported model"]) {
+        if ([lower containsString:needle]) {
+            return LCUpdaterTranslationFailureClassAccount;
+        }
+    }
     if (status == 429) {
         return LCUpdaterTranslationFailureClassRateLimit;
     }
@@ -2216,6 +2231,8 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
     return text;
 }
 
+static NSString *LCNormalizedModelID(NSString *model);
+
 NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
                                                      NSString **errorMessage) {
     // Same bound as the translation response: a model list is
@@ -2263,8 +2280,8 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
         if (![entry isKindOfClass:[NSDictionary class]]) {
             continue;
         }
-        NSString *modelId = LCTrimmed(entry[@"id"]);
-        if (modelId &&
+        NSString *modelId = LCNormalizedModelID(LCTrimmed(entry[@"id"]));
+        if (modelId.length &&
             modelId.length <= kMaxModelIDCharacters &&
             ![seen containsObject:modelId]) {
             [seen addObject:modelId];
@@ -2934,11 +2951,25 @@ static BOOL LCIsOpenAIReasoningModel(NSString *model) {
     return NO;
 }
 
+static NSString *LCNormalizedModelID(NSString *model) {
+    NSString *trimmed = LCTrimmed(model) ?: @"";
+    // Google's OpenAI-compat /models list returns ids like
+    // "models/gemini-3.5-flash-lite"; chat completions docs
+    // use the bare name, and the Gemini budget branch below
+    // keys on the bare prefix. The picker stored the prefixed
+    // form verbatim, so beta.4's Gemini fix never applied to
+    // models picked in-app (#38). Normalize only this form.
+    if ([trimmed.lowercaseString hasPrefix:@"models/gemini"]) {
+        return [trimmed substringFromIndex:7];
+    }
+    return trimmed;
+}
+
 NSDictionary *LCUpdaterTranslationRequestBody(
         NSString *provider, NSString *model,
         NSString *targetLanguage, NSString *chunk) {
     NSMutableDictionary *body = [@{
-        @"model": LCSanitizedText(model) ?: @"",
+        @"model": LCSanitizedText(LCNormalizedModelID(model)) ?: @"",
         @"messages": @[
             @{@"role": @"system",
               @"content": [NSString stringWithFormat:
@@ -2961,7 +2992,7 @@ NSDictionary *LCUpdaterTranslationRequestBody(
         // Reasoning models: no temperature (only the default
         // is accepted), max_completion_tokens not max_tokens.
         body[@"max_completion_tokens"] = @4096;
-    } else if ([LCTrimmed(model).lowercaseString
+    } else if ([LCNormalizedModelID(model).lowercaseString
                    hasPrefix:@"gemini"]) {
         // Gemini thinking counts against max_tokens: at the
         // ordinary 4096 budget a reasoning-heavy chunk reports

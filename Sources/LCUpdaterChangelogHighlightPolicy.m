@@ -236,6 +236,11 @@ static NSArray<NSValue *> *LCIntrinsicExcludedRanges(
     NSInteger *nextSameRun = NULL;
     if (runCount) {
         nextSameRun = malloc(runCount * sizeof(NSInteger));
+        if (!nextSameRun) {
+            free(runStart); free(runEnd); free(parenMatch);
+            free(nextCloseBracket); free(nextNewline);
+            return excluded;
+        }
         NSMutableDictionary<NSNumber *, NSNumber *> *lastByLength =
             [NSMutableDictionary dictionary];
         for (NSInteger r = (NSInteger)runCount - 1; r >= 0; r--) {

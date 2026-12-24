@@ -6,7 +6,22 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
-## Unreleased — 2.1-beta.4 (unpublished) / 未发布
+## Unreleased — 2.1-beta.5 (unpublished) / 未发布
+
+- EN: #38 follow-up: Google model ids picked in-app
+  (`models/gemini-…`) are normalized to the bare name so the
+  Gemini reasoning budget actually applies; permanent config
+  errors (model not found / invalid argument) trip the
+  breaker instead of re-firing per row; translated-notes
+  Markdown parsing is exception-guarded with a plain-text
+  fallback; overview translation landings merge into one
+  coalesced reload.
+- 中文：#38 跟进：应用内选的 Google 模型 id（`models/gemini-…`）
+  归一化为裸名，Gemini 推理预算才真正生效；模型不存在/参数
+  无效等永久配置错误触发熔断，不再逐行重发；译文 Markdown
+  解析加异常守卫、回退纯文本；概览页翻译回落合并为一次重载。
+
+## 2.1-beta.4
 
 - EN: Translation failure storms are bounded: phrase-classified
   account errors (HTTP 401/402, or auth / payment / quota

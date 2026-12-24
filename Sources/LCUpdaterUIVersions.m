@@ -563,11 +563,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         header = YES;
         reloadData = YES;
     }
-    if (header) {
-        [self reloadAppHeader];
-    }
+    // Publish new counts before touching the header:
+    // assigning tableHeaderView can synchronously lay out
+    // against cached counts. Header rebuild may itself
+    // change the description row count, so reload again
+    // after it when both are pending (#38).
     if (reloadData) {
         [self.tableView reloadData];
+    }
+    if (header) {
+        [self reloadAppHeader];
+        if (reloadData) {
+            [self.tableView reloadData];
+        }
     }
 }
 /// Apply any staged snapshot immediately (appearance / source
@@ -1793,10 +1801,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                   UITableViewRowAnimationAutomatic];
         [CATransaction commit];
     } else {
-        [self.tableView reloadRowsAtIndexPaths:
-            @[[NSIndexPath indexPathForRow:row inSection:section]]
-                              withRowAnimation:
-                                  UITableViewRowAnimationNone];
+        // Translation start/finish landings are unanimated
+        // and arrive in bursts (description + subtitle +
+        // several rows within 1-2s): merge them into the
+        // single coalesced reloadData instead of interleaved
+        // per-row reloads against automatic-dimension
+        // heights (#38). Manual animated reloads keep the
+        // row path above.
+        [self scheduleCoalescedReloadData:YES header:NO];
     }
 }
 
