@@ -1308,8 +1308,10 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         actionWithTitle:LCLocalized(@"Cancel")
                   style:UIAlertActionStyleCancel
                 handler:^(__unused UIAlertAction *action) {
-        // Pending enable stays in the engine; the password
-        // fields keep their text so Enable can be retried.
+        // Cancel discards the pending merge and its retained
+        // key; the password fields keep their text so Enable
+        // can be retried from scratch.
+        [[LCUpdaterGistSync sharedSync] cancelPendingEnable];
         [weakSelf setBusy:NO];
     }]];
     UIAlertAction *merge = [UIAlertAction

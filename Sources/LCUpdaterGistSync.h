@@ -87,6 +87,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)confirmPendingEnableWithCompletion:
     (void (^)(BOOL success, NSString *_Nullable message))completion;
 
+/// Discard a pending first-enable merge and its retained key
+/// material (the user cancelled the confirmation). A pending
+/// merge also expires on its own after fifteen minutes.
+- (void)cancelPendingEnable;
+
 /// Pull, merge, apply and push now. Fails when sync is off, the
 /// token is missing, or the cached key no longer opens the cloud
 /// copy (the password was changed or reset on another device —
@@ -96,15 +101,19 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Verify `oldPassword` against the cloud copy, then re-encrypt
 /// the merged configuration under `newPassword` (fresh salt) and
-/// push it to the same Gist. Other devices must enable again with
-/// the new password; their cached key stops working.
+/// push it to the same Gist. Duplicate sync copies (public ones
+/// included) are deleted so none stays decryptable with the old
+/// password; a deletion failure is reported as a warning. Other
+/// devices must enable again with the new password; their cached
+/// key stops working.
 - (void)changePassword:(NSString *)oldPassword
            newPassword:(NSString *)newPassword
             completion:(void (^)(BOOL success,
                                  NSString *_Nullable message))completion;
 
 /// Turn sync off on this device and forget the cached key. With
-/// deleteRemote, the private Gist is deleted too; the completion
+/// deleteRemote, every sync copy in the account (duplicates and
+/// public copies included) is deleted too; the completion
 /// then reports whether the deletion succeeded, but sync is off
 /// either way and calling again with deleteRemote=YES retries the
 /// deletion. Local configuration is never removed.
@@ -117,9 +126,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// (creating the Gist when none exists in this account) and turn
 /// sync on. Layers this device excludes or cannot read are
 /// carried over when the cached key still opens the old copy;
-/// otherwise they are wiped. The old cloud copy is
-/// unrecoverable afterwards; other devices must enable again
-/// with the new password.
+/// otherwise they are wiped. Duplicate sync copies are deleted
+/// so none stays decryptable with the old password. The old
+/// cloud copy is unrecoverable afterwards; other devices must
+/// enable again with the new password.
 - (void)resetWithNewPassword:(NSString *)password
                   completion:(void (^)(BOOL success,
                                        NSString *_Nullable message))completion;

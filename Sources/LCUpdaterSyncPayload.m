@@ -3,6 +3,7 @@
 
 #import "LCUpdaterSyncPayload.h"
 
+#import <limits.h>
 #import <math.h>
 #import <string.h>
 
@@ -417,6 +418,7 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncSanitizedEntry(
 @property (nonatomic, readwrite) NSArray<NSDictionary<NSString *, id> *> *entries;
 @property (nonatomic, readwrite) BOOL clockClamped;
 @property (nonatomic, readwrite) NSUInteger clampedEntryCount;
+@property (nonatomic, readwrite) long long clockClampLimit;
 @property (nonatomic, readwrite) NSUInteger droppedEntryCount;
 @property (nonatomic, readwrite) NSUInteger prunedTombstoneCount;
 @end
@@ -568,6 +570,8 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     result.entries = [merged copy];
     result.clockClamped = clampedCount > 0;
     result.clampedEntryCount = clampedCount;
+    result.clockClampLimit =
+        nowSeconds + (long long)LCUpdaterSyncMaxClockSkew;
     result.droppedEntryCount = dropped;
     result.prunedTombstoneCount = pruned;
     return result;
@@ -595,9 +599,10 @@ static NSString *LCEntryValueIdentity(NSDictionary<NSString *, id> *entry) {
     return json ?: @"invalid";
 }
 
-BOOL LCUpdaterSyncEntriesEqual(
+static BOOL LCEntriesEqualWithClampLimit(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
-    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs) {
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs,
+    long long clampLimit) {
     NSMutableDictionary<NSString *, NSString *> *left =
         [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *right =
@@ -620,12 +625,34 @@ BOOL LCUpdaterSyncEntriesEqual(
                 // input, never silently keep only the last copy.
                 return NO;
             }
+            NSDictionary *compared = entry;
+            if ([entry[@"updatedAt"] longLongValue] > clampLimit) {
+                NSMutableDictionary *clamped = [entry mutableCopy];
+                clamped[@"updatedAt"] = @(clampLimit);
+                compared = clamped;
+            }
             target[key] =
-                [[NSString alloc] initWithData:LCCanonicalJSON(entry)
+                [[NSString alloc] initWithData:LCCanonicalJSON(compared)
                                       encoding:NSUTF8StringEncoding] ?: @"";
         }
     }
     return [left isEqualToDictionary:right];
+}
+
+BOOL LCUpdaterSyncEntriesEqual(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs) {
+    return LCEntriesEqualWithClampLimit(lhs, rhs, LLONG_MAX);
+}
+
+BOOL LCUpdaterSyncEntriesEqualWithClockClampLimit(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs,
+    long long clampLimit) {
+    if (clampLimit <= 0) {
+        return LCEntriesEqualWithClampLimit(lhs, rhs, LLONG_MAX);
+    }
+    return LCEntriesEqualWithClampLimit(lhs, rhs, clampLimit);
 }
 
 NSUInteger LCUpdaterSyncConflictLossCount(

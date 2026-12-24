@@ -56,6 +56,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
 /// YES when at least one remote entry was clock-clamped.
 @property (nonatomic, readonly) BOOL clockClamped;
 @property (nonatomic, readonly) NSUInteger clampedEntryCount;
+/// Epoch-second bound remote timestamps were clamped to in this
+/// parse/merge (now + LCUpdaterSyncMaxClockSkew). Readback
+/// verification must compare against this exact bound, not a
+/// later "now", or its own clamped stamp drifts by the elapsed
+/// seconds and reads as an overwrite.
+@property (nonatomic, readonly) long long clockClampLimit;
 /// Invalid entries dropped during sanitization (either side), plus
 /// entries dropped by the LCUpdaterSyncMaxEntries cap.
 @property (nonatomic, readonly) NSUInteger droppedEntryCount;
@@ -115,6 +121,21 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
 BOOL LCUpdaterSyncEntriesEqual(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs);
+
+/// As above, except timestamps beyond `clampLimit` (a merge
+/// result's clockClampLimit) are clamped to it on both sides
+/// before comparing.
+/// A readback of a copy this device just pushed parses remote
+/// entries through that clamp, so a future-stamped entry it wrote
+/// itself reads back with a smaller stamp; that stamp-only
+/// difference is not an overwrite. Any other difference (value,
+/// deleted state, device, or a missing/extra entry) still counts,
+/// including one carried by a clock-clamped entry, so a concurrent
+/// overwrite cannot hide behind the clamp.
+BOOL LCUpdaterSyncEntriesEqualWithClockClampLimit(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable lhs,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable rhs,
+    long long clampLimit);
 
 /// How many genuinely locally edited entries lost the merge:
 /// entries in `localEntries` whose key ("kind\\nid") is in

@@ -448,6 +448,8 @@ static void TestMerge(void) {
           "remote clock clamp flagged");
     CHECK([winner[@"updatedAt"] longLongValue] == kSyncTestNow + 24 * 60 * 60,
           "remote timestamp clamped to now+24h");
+    CHECK(result.clockClampLimit == kSyncTestNow + 24 * 60 * 60,
+          "merge result carries exact clamp limit for readback");
 
     NSDictionary *nearFuture = Entry(@"repo", @"r2", kSyncTestNow + 12 * 60 * 60,
                                      @"device-b",
@@ -725,6 +727,49 @@ static void TestEntriesEqualAndConflictLoss(void) {
           "duplicate kind/id with differing values is a mismatch");
     CHECK(!LCUpdaterSyncEntriesEqual(@[ a ], @[ a, a ]),
           "duplicate kind/id on the other side is a mismatch");
+
+    // Readback verification under the clock clamp: a future-stamped
+    // entry this device pushed reads back clamped to now + skew.
+    // That stamp-only difference is verified, but a concurrent
+    // overwrite whose entries are also clock-clamped (different
+    // value, deletion, device, or extra entry) must still read as
+    // a mismatch instead of being certified.
+    long long clampLimit =
+        kSyncTestNow + (long long)LCUpdaterSyncMaxClockSkew;
+    NSDictionary *future = Entry(@"source", @"s1", clampLimit + 100000,
+                                 @"device-a",
+                                 @{@"url" : @"https://example.com/a.json"});
+    NSDictionary *clamped = Entry(@"source", @"s1", clampLimit,
+                                  @"device-a",
+                                  @{@"url" : @"https://example.com/a.json"});
+    CHECK(!LCUpdaterSyncEntriesEqual(@[ clamped ], @[ future ]),
+          "strict equality still sees the clamped stamp");
+    CHECK(LCUpdaterSyncEntriesEqualWithClockClampLimit(
+              @[ clamped ], @[ future ], clampLimit),
+          "clamp-normalized equality accepts own future stamp");
+    NSDictionary *overwritten = Entry(
+        @"source", @"s1", clampLimit + 200000, @"device-b",
+        @{@"url" : @"https://example.com/other.json"});
+    CHECK(!LCUpdaterSyncEntriesEqualWithClockClampLimit(
+              @[ overwritten ], @[ future ], clampLimit),
+          "clamped concurrent overwrite is a mismatch");
+    NSDictionary *overwrittenTomb =
+        Tombstone(@"source", @"s1", clampLimit + 200000, @"device-b");
+    CHECK(!LCUpdaterSyncEntriesEqualWithClockClampLimit(
+              @[ overwrittenTomb ], @[ future ], clampLimit),
+          "clamped concurrent deletion is a mismatch");
+    NSDictionary *extra = Entry(@"repo", @"o/r", clampLimit + 200000,
+                                @"device-b",
+                                @{@"owner" : @"o", @"repo" : @"r"});
+    CHECK(!LCUpdaterSyncEntriesEqualWithClockClampLimit(
+              @[ clamped, extra ], @[ future ], clampLimit),
+          "clamped extra entry is a mismatch");
+    NSDictionary *withinSkew = Entry(@"source", @"s1", clampLimit - 5,
+                                     @"device-a",
+                                     @{@"url" : @"https://example.com/a.json"});
+    CHECK(!LCUpdaterSyncEntriesEqualWithClockClampLimit(
+              @[ withinSkew ], @[ clamped ], clampLimit),
+          "stamps inside the skew bound still compare exactly");
 
     // Local edit to s1 lost to a newer remote value; repo edit won;
     // a non-genuine (stale) local entry overwritten by remote is a
