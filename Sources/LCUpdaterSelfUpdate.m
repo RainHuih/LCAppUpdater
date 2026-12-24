@@ -575,6 +575,18 @@ static NSString *LCNormalizeRepo(NSString *input) {
         loaded = [NSString stringWithUTF8String:info.dli_fname];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
+    // The loaded image is the copy LiveContainer actually runs,
+    // whatever it was renamed to on import (LCAppUpdater
+    // (1).dylib). It wins over any exact-name candidate: a
+    // stale LCAppUpdater.dylib left beside the renamed loaded
+    // copy must not receive the update while the running copy
+    // stays old. Only a loaded path under a Tweaks root counts
+    // — an injected copy inside a guest app is not installable.
+    if (loaded.length &&
+        [loaded.lowercaseString containsString:@"/tweaks/"] &&
+        [fm fileExistsAtPath:loaded]) {
+        return loaded;
+    }
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (loaded.length) {
         [candidates addObject:loaded];

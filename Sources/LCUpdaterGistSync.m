@@ -2009,6 +2009,93 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
 }
 
+/// Capture the excluded-layer baseline (x/lh/e) for layers this
+/// device currently excludes. saveMetaFromMergedEntries: only
+/// runs on a full pull-merge-apply round: a layer toggled off
+/// while the cloud copy is unchanged takes the ETag 304 fast
+/// path, which never reaches it, so no baseline was recorded.
+/// Re-enabling the layer later then treated a value edited
+/// while excluded as a fresh "now" edit and overwrote whatever
+/// another device had pushed in the meantime. Capturing at the
+/// start of every sync (304 included) pins the local hash the
+/// exclusion began with: untouched layers defer to the cloud,
+/// edits made while excluded stamp just past the last synced
+/// state. A local-only excluded entry (absent from the cloud
+/// copy, so it never appears in merged entries) gets an epoch-1
+/// baseline record for the same reason. Serial queue only;
+/// callers gate on meta being non-empty so a wiped/first-join
+/// state is never certified by the 304 path.
+- (void)captureExcludedLayerBaseline {
+    NSSet *included = [self includedKinds];
+    if ([included containsObject:LCUpdaterSyncKindTranslation] &&
+        [included containsObject:LCUpdaterSyncKindUIPrefs]) {
+        return;
+    }
+    NSMutableSet *incomplete = [NSMutableSet set];
+    NSDictionary *values =
+        [self collectRawValuesWithIncompleteKinds:incomplete
+                           includeExcludedLayers:YES];
+    NSMutableDictionary *meta = [self loadMeta];
+    BOOL changed = NO;
+    for (NSString *key in meta.allKeys) {
+        NSRange separator = [key rangeOfString:@"\n"];
+        if (separator.location == NSNotFound) {
+            continue;
+        }
+        NSString *kind = [key substringToIndex:separator.location];
+        if ([included containsObject:kind] ||
+            [incomplete containsObject:kind]) {
+            continue;
+        }
+        NSDictionary *record = meta[key];
+        if ([record[@"x"] boolValue]) {
+            continue; // baseline already captured
+        }
+        NSDictionary *raw = values[key];
+        NSString *localHash =
+            raw ? (LCValueHash(raw[@"value"]) ?: @"") : @"";
+        NSMutableDictionary *updated = [record mutableCopy];
+        updated[@"x"] = @YES;
+        updated[@"lh"] = localHash;
+        // A local value that already differs from the last
+        // synced hash (edited/cleared/resurrected before this
+        // capture) is an edit the exclusion must not swallow:
+        // latch it so re-enabling stamps just past the carried
+        // state instead of deferring to the cloud copy.
+        BOOL differs = [record[@"del"] boolValue]
+            ? raw != nil
+            : ![localHash isEqualToString:record[@"h"] ?: @""];
+        if (differs) {
+            updated[@"e"] = @YES;
+        }
+        meta[key] = updated;
+        changed = YES;
+    }
+    for (NSString *key in values) {
+        NSDictionary *raw = values[key];
+        NSString *kind = raw[@"kind"];
+        if ([included containsObject:kind] ||
+            [incomplete containsObject:kind] || meta[key]) {
+            continue;
+        }
+        NSString *hash = LCValueHash(raw[@"value"]);
+        if (!hash.length) {
+            continue;
+        }
+        meta[key] = @{
+            @"t" : @1,
+            @"d" : [self deviceId],
+            @"h" : hash,
+            @"x" : @YES,
+            @"lh" : hash,
+        };
+        changed = YES;
+    }
+    if (changed) {
+        [self saveMeta:meta];
+    }
+}
+
 /// Build the meta store from merged entries, then verify apply by
 /// recollecting: an included entry whose recollected value does
 /// not hash to the merged value (sanitizer rewrote it, a key
@@ -2039,7 +2126,14 @@ didCompleteWithError:(NSError *_Nullable)error {
         meta[LCEntryKey(entry[@"kind"], entry[@"id"])] = record;
     }
     NSDictionary *previousMeta = [self loadMeta];
-    BOOL hasExcluded = NO;
+    // Recollect excluded layers whenever one is excluded, not
+    // only when merged entries carry it: a local-only excluded
+    // entry is absent from `entries`, and rebuilding meta from
+    // entries alone would drop its baseline (see
+    // captureExcludedLayerBaseline).
+    BOOL hasExcluded =
+        ![included containsObject:LCUpdaterSyncKindTranslation] ||
+        ![included containsObject:LCUpdaterSyncKindUIPrefs];
     for (NSDictionary *entry in entries) {
         if (![included containsObject:entry[@"kind"]]) {
             hasExcluded = YES;
@@ -2074,6 +2168,35 @@ didCompleteWithError:(NSError *_Nullable)error {
         } else {
             record[@"lh"] = localHash;
         }
+    }
+    // Local-only excluded entries: keep an epoch-1 baseline
+    // record so re-enabling the layer defers an untouched local
+    // value to the cloud instead of stamping it "now" over
+    // another device's entry. A previous baseline (real stamp)
+    // is carried over untouched.
+    for (NSString *key in recollected) {
+        NSDictionary *raw = recollected[key];
+        NSString *kind = raw[@"kind"];
+        if ([included containsObject:kind] ||
+            [recollectIncomplete containsObject:kind] || meta[key]) {
+            continue;
+        }
+        NSDictionary *previous = previousMeta[key];
+        if ([previous[@"x"] boolValue]) {
+            meta[key] = previous;
+            continue;
+        }
+        NSString *hash = LCValueHash(raw[@"value"]);
+        if (!hash.length) {
+            continue;
+        }
+        meta[key] = @{
+            @"t" : @1,
+            @"d" : [self deviceId],
+            @"h" : hash,
+            @"x" : @YES,
+            @"lh" : hash,
+        };
     }
     BOOL mismatch = NO;
     for (NSDictionary *entry in entries) {
@@ -3480,6 +3603,14 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         [self recordFailure:kSyncGistMsgKeyUnavailable];
         return NO;
+    }
+    // Pin the excluded-layer baseline before the ETag decision:
+    // a 304 round never reaches saveMetaFromMergedEntries:, so
+    // without this a layer toggled off against an unchanged
+    // cloud copy keeps no baseline and a later re-enable can
+    // overwrite another device (captureExcludedLayerBaseline).
+    if ([self loadMeta].count > 0) {
+        [self captureExcludedLayerBaseline];
     }
     NSString *storedETag = [[self defaults] stringForKey:kSyncGistETagKey];
     BOOL metaEmpty = [self loadMeta].count == 0;

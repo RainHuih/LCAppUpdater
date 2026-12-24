@@ -29,7 +29,17 @@ Chinese, kept in the language they were originally written in.
   samples 4096 characters and descriptions are bounded.
   Cloud-sync collect stamps cap at now + max clock skew at
   every collect place, so a far-future stamp cannot ratchet
-  and win every merge.
+  and win every merge. A sync layer toggled off against an
+  unchanged cloud copy (ETag 304) now records its excluded
+  baseline, so re-enabling it cannot overwrite another
+  device's edits. Downloads fetch the policy-resolved URL
+  from the first request (http upgraded to https), range
+  chunks require a probe validator (ETag/Last-Modified)
+  repeated by every chunk or fall back to single-connection
+  instead of splicing two versions, attaching to an existing
+  download adopts the request's fresher declared size/SHA,
+  and self-update replaces the loaded dylib even when it was
+  renamed on import instead of a stale exact-name copy.
 - 中文：#38 跟进：Google 模型 id（`models/gemini-…`）在存储、
   读取、缓存键与配置指纹处统一归一化为裸名，Gemini 推理预算
   真正生效、同一模型同一配置；Google 顶层错误数组可解析并
@@ -43,7 +53,14 @@ Chinese, kept in the language they were originally written in.
   渲染整段异常守卫回退纯文本，去掉附件/链接/presentation
   属性并封顶解析；需翻译判断只采样 4096 字符，描述有界。
   云同步 collect 时间戳在所有 collect 处封顶 now + 最大时钟
-  偏移，远未来时间戳不能逐次 +1 赢下所有合并。
+  偏移，远未来时间戳不能逐次 +1 赢下所有合并。同步层在云端
+  未变化（ETag 304）时关闭也会记录排除基线，重新开启不会
+  覆盖其他设备的修改。下载从首个请求起使用策略解析后的
+  URL（http 升级 https）；分片下载要求探针拿到校验器
+  （ETag/Last-Modified）且每个分片重复该校验器，否则回退
+  单连接，不再拼接两个版本；附加到已有下载时采用新请求
+  更新的声明大小/SHA；自更新替换实际加载的 dylib（即使
+  导入时改名），不再误替换同名的陈旧副本。
 
 ## 2.1-beta.4
 

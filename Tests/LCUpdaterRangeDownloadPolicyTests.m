@@ -130,6 +130,35 @@ int main(void) {
                   206, @"bytes 8388608-16777215/*", chunk, 32 * MB),
               "chunk star total invalid");
 
+        // Validator matching: chunks must provably be the
+        // version the probe measured, or ranges never splice.
+        CHECK(LCUpdaterRangeValidatorsMatch(
+                  @"\"abc\"", nil, @"\"abc\"", nil),
+              "validator etag match");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"\"abc\"", nil, @"\"xyz\"", nil),
+              "validator etag mismatch rejected");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"\"abc\"", nil, nil, nil),
+              "validator chunk etag missing rejected");
+        CHECK(LCUpdaterRangeValidatorsMatch(
+                  nil, @"Wed, 24 Dec 2026 00:00:00 GMT", nil,
+                  @"Wed, 24 Dec 2026 00:00:00 GMT"),
+              "validator last-modified match");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  nil, @"Wed, 24 Dec 2026 00:00:00 GMT", nil,
+                  @"Wed, 24 Dec 2026 01:00:00 GMT"),
+              "validator last-modified mismatch rejected");
+        CHECK(!LCUpdaterRangeValidatorsMatch(nil, nil, nil, nil),
+              "validator none on either side rejected");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"", @"", @"", @""),
+              "validator empty strings rejected");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"\"abc\"", @"Wed, 24 Dec 2026 00:00:00 GMT",
+                  @"\"xyz\"", @"Wed, 24 Dec 2026 00:00:00 GMT"),
+              "validator etag wins over last-modified");
+
         // Chunk failure decisions.
         CHECK(LCUpdaterRangeChunkFailureDecide(200, NO, 1) ==
                   LCUpdaterRangeChunkFallBackToSingle,

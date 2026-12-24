@@ -1865,6 +1865,24 @@ static NSString *LCUpdaterIndexBundleForDeclared(
     return request;
 }
 
+/// The URL a fresh request must actually fetch: the download
+/// policy's resolved URL (http upgraded to https, relative
+/// resolved), not the raw remoteURL. Identity/canonical forms
+/// already used the resolved URL, but the initial single task
+/// and range probe fetched remoteURL verbatim, so an http
+/// download URL went out in cleartext despite the policy.
+/// Restored paused downloads benefit too: their stored URL is
+/// re-resolved here instead of trusted as-is.
+- (NSURL *)effectiveDownloadURLForDownload:(LCUpdaterAppDownload *)download {
+    LCUpdaterDownloadURLPolicyResult *policy =
+        LCUpdaterEvaluateArchiveDownloadURL(download.remoteURL,
+                                            download.sourceURL,
+                                            download.sourceIsGitHub);
+    return policy.allowed && policy.resolvedURL
+        ? policy.resolvedURL
+        : download.remoteURL;
+}
+
 /// Range request: same token rule as requestForURL:, plus the
 /// Range header and identity encoding (a gzip-encoded range body
 /// would not line up with byte offsets). If-Range pins the
@@ -1872,8 +1890,9 @@ static NSString *LCUpdaterIndexBundleForDeclared(
 /// answers 200 and the chunk validation falls back to single.
 - (NSMutableURLRequest *)rangeRequestForDownload:(LCUpdaterAppDownload *)download
                                      rangeHeader:(NSString *)rangeHeader {
-    NSMutableURLRequest *request =
-        [self requestForURL:download.multiResolvedURL ?: download.remoteURL];
+    NSMutableURLRequest *request = [self
+        requestForURL:download.multiResolvedURL ?:
+                      [self effectiveDownloadURLForDownload:download]];
     [request setValue:rangeHeader forHTTPHeaderField:@"Range"];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
     NSString *validator = download.multiETag.length
@@ -4840,6 +4859,42 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return failed;
     }
     LCUpdaterAppDownload *existing = _byURL[key];
+    if (existing &&
+        (existing.state == LCUpdaterAppDownloadStateDownloading ||
+         existing.state == LCUpdaterAppDownloadStatePaused ||
+         existing.state == LCUpdaterAppDownloadStateFailed)) {
+        // Attach must not ignore fresher declared metadata: the
+        // same provenance slot can be re-requested after the
+        // source corrected its size/SHA, and verifying the
+        // in-flight (or resumed) bytes against the stale values
+        // fails a good download — or worse, passes bytes the
+        // source no longer declares. Adopt any declared value
+        // the new request carries; an undeclared field keeps the
+        // existing one. A size change on a paused multi-thread
+        // download invalidates its chunk plan, so that partial
+        // is discarded and the resume re-probes/restarts.
+        NSNumber *newSize =
+            LCUpdaterNormalizedDeclaredSize(request.expectedSize);
+        NSString *newSHA =
+            LCUpdaterNormalizedDeclaredSHA256(request.expectedSHA256);
+        BOOL sizeChanged = newSize &&
+            ![newSize isEqualToNumber:existing.expectedSize ?: @0];
+        if (newSHA.length) {
+            existing.expectedSHA256 = newSHA;
+        }
+        if (newSize) {
+            existing.expectedSize = newSize;
+            if (existing.multiTotalBytes == 0) {
+                existing.expectedBytes = newSize.longLongValue;
+            }
+        }
+        if (sizeChanged && existing.multiTotalBytes > 0 &&
+            existing.state != LCUpdaterAppDownloadStateDownloading) {
+            [self discardMultiDownload:existing];
+            existing.receivedBytes = 0;
+            existing.expectedBytes = newSize.longLongValue;
+        }
+    }
     if (existing) {
         if (existing.state == LCUpdaterAppDownloadStateDownloading) {
             // Already in flight: attach instead of downloading twice.
@@ -4982,11 +5037,26 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     if (!resumeData.length && download.multiTotalBytes > 0 &&
         download.multiPartialPath.length) {
-        // Paused multi-thread download: resume the missing chunks.
-        // The partial file is already preallocated at full size,
-        // so no new disk space is needed.
-        [self startChunkWorkersForDownload:download];
-        return;
+        if (!download.multiETag.length &&
+            !download.multiLastModified.length) {
+            // Partial assembled without a validator (pre-fix
+            // record, or a probe that captured none): its chunks
+            // cannot be proven to be one resource version, and
+            // resuming would splice in more. Discard it and let
+            // the fresh path below re-probe (which now requires
+            // a validator) or download single-connection.
+            LCUpdaterLog(@"Download range partial discarded (no validator): %@ %@",
+                         download.appName, download.version);
+            [self discardMultiDownload:download];
+            download.receivedBytes = 0;
+            download.expectedBytes = download.expectedSize.longLongValue;
+        } else {
+            // Paused multi-thread download: resume the missing
+            // chunks. The partial file is already preallocated
+            // at full size, so no new disk space is needed.
+            [self startChunkWorkersForDownload:download];
+            return;
+        }
     }
     if (!resumeData.length && download.expectedSize.longLongValue > 0) {
         // A05: fresh download (single or range probe) needs the
@@ -5040,10 +5110,16 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                  error:LCUpdaterDownloadErrorWithKey(@"The download link is no longer usable. Start the download again from its source.", nil)];
                 return;
             }
-            task = [_session downloadTaskWithRequest:[self requestForURL:download.remoteURL]];
+            task = [_session downloadTaskWithRequest:
+                        [self requestForURL:
+                                  [self effectiveDownloadURLForDownload:
+                                            download]]];
         }
     } else {
-        task = [_session downloadTaskWithRequest:[self requestForURL:download.remoteURL]];
+        task = [_session downloadTaskWithRequest:
+                    [self requestForURL:
+                              [self effectiveDownloadURLForDownload:
+                                        download]]];
     }
     task.taskDescription = provenanceKey;
     download.task = task;
@@ -5090,6 +5166,19 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         [self completeDownload:download archivedFileURL:nil
                          error:LCUpdaterDownloadErrorWithKey(
                              @"The download size does not match the source metadata.", nil)];
+        return;
+    }
+    if (!eTag.length && !lastModified.length) {
+        // No validator: chunks could splice two versions of a
+        // same-size resource replaced mid-download. Ranges are
+        // only a speed-up; without proof of one version the
+        // single-connection path is the correct download.
+        LCUpdaterLog(@"Download range probe has no validator, single connection: %@ %@",
+                     download.appName, download.version);
+        [self startSingleTaskForDownload:download resumeData:nil
+                           provenanceKey:[self provenanceKeyForIdentity:
+                                              [self identityForDownload:download]]
+                             redactedURL:NO];
         return;
     }
     NSArray<LCUpdaterRangeChunk *> *chunks = LCUpdaterRangeDownloadPlan(totalBytes);
@@ -5405,7 +5494,20 @@ didReceiveResponse:(NSURLResponse *)response
         }
         context.responseValid = LCUpdaterRangeChunkResponseValid(
             context.statusCode, contentRange, context.chunk,
-            context.download.multiTotalBytes);
+            context.download.multiTotalBytes) &&
+            // If-Range only binds compliant servers; a CDN node
+            // or origin that ignores it can serve a replaced
+            // resource's chunk with a perfectly valid
+            // Content-Range. The chunk must repeat the probe's
+            // validator or the whole download falls back to
+            // single-connection instead of splicing versions.
+            LCUpdaterRangeValidatorsMatch(
+                context.download.multiETag,
+                context.download.multiLastModified,
+                http.allHeaderFields[@"ETag"] ?:
+                    http.allHeaderFields[@"etag"],
+                http.allHeaderFields[@"Last-Modified"] ?:
+                    http.allHeaderFields[@"last-modified"]);
         completionHandler(context.responseValid
             ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
     });

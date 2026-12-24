@@ -158,6 +158,25 @@ LCUpdaterRangeProbeDecision LCUpdaterRangeProbeDecide(
     return LCUpdaterRangeProbeUseRanges;
 }
 
+BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
+                                   NSString *probeLastModified,
+                                   NSString *chunkETag,
+                                   NSString *chunkLastModified) {
+    // ETag is the stronger validator: when the probe captured
+    // one, the chunk must repeat it byte-for-byte (a weak ETag
+    // still identifies the version here; If-Range separately
+    // makes a compliant server answer 200 for a weak validator,
+    // which the chunk validation falls back on). Last-Modified
+    // is only consulted when no ETag exists on the probe.
+    if (probeETag.length) {
+        return [chunkETag isEqualToString:probeETag];
+    }
+    if (probeLastModified.length) {
+        return [chunkLastModified isEqualToString:probeLastModified];
+    }
+    return NO;
+}
+
 BOOL LCUpdaterRangeChunkResponseValid(NSInteger statusCode,
                                       NSString *contentRangeHeader,
                                       LCUpdaterRangeChunk *chunk,

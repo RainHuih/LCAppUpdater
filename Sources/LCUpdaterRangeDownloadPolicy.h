@@ -101,6 +101,20 @@ LCUpdaterRangeProbeDecision LCUpdaterRangeProbeDecide(
 /// server stopped honouring ranges (or the resource changed
 /// under If-Range) — the body is the whole file and must never
 /// be written at an offset.
+/// Whether a chunk response provably carries the same resource
+/// version the probe measured. Chunks are spliced into one
+/// file, so without a validator a resource replaced mid-download
+/// (same total, different bytes) would assemble a corrupt mix
+/// of two versions. The probe must have captured an ETag or a
+/// Last-Modified, and the chunk response must repeat it exactly;
+/// no validator on either side is never a match. Callers gate
+/// the whole range path on this: no probe validator means
+/// single-connection, a mismatching chunk means fall back.
+BOOL LCUpdaterRangeValidatorsMatch(NSString *_Nullable probeETag,
+                                   NSString *_Nullable probeLastModified,
+                                   NSString *_Nullable chunkETag,
+                                   NSString *_Nullable chunkLastModified);
+
 BOOL LCUpdaterRangeChunkResponseValid(NSInteger statusCode,
                                       NSString * _Nullable contentRangeHeader,
                                       LCUpdaterRangeChunk *chunk,
