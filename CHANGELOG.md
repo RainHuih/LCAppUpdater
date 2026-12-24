@@ -62,6 +62,30 @@ Chinese, kept in the language they were originally written in.
   更新的声明大小/SHA；自更新替换实际加载的 dylib（即使
   导入时改名），不再误替换同名的陈旧副本。
 
+- EN: Review round: breaker-class auto-retry waits out the
+  full cooldown (account 300s / rate-limit 60s) instead of
+  re-firing into the open breaker every 30s;
+  `invalid` + named-field rejections downgrade like
+  unknown-field ones, and a 200 error body downgrades
+  before the breaker exactly like HTTP 400/422. Source
+  Detail / Sources visible-row reloads are gated on every
+  section's row count (a hasTweakReleaseAssets flip no
+  longer invalid-updates), and the display signature
+  carries that flag. Icon URLs are public http/https only
+  (file/LAN/loopback/metadata/intranet rejected, redirects
+  re-checked), icons decode as 256px thumbnails with a
+  source-pixel cap, and the disk icon cache is capped.
+  Delete-source confirmation names the source.
+- 中文：review 轮：熔断类自动重试等满整个冷却（账号 300s /
+  限流 60s），不再每 30s 撞开着的熔断；invalid + 点名字段的
+  拒绝与未知字段一样降级，200 错误体与 HTTP 400/422 一样先
+  降级再熔断。Source Detail / Sources 可见行重载按每个
+  section 行数门控（hasTweakReleaseAssets 翻转不再 invalid
+  update），显示签名带该标记。图标 URL 只允许公网 http/https
+  （file/局域网/回环/元数据/内网名拒绝，重定向逐跳复检），
+  图标以 256px 缩略图解码并封顶源像素，磁盘图标缓存有上限。
+  删除软件源确认框写明源名。
+
 ## 2.1-beta.4
 
 - EN: Translation failure storms are bounded: phrase-classified

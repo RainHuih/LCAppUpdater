@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterUIInternal.h"
+#import <ImageIO/ImageIO.h>
 #import <sys/utsname.h>
 
 
@@ -3057,13 +3058,37 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
 #pragma mark - Remote icon cache
 
 
+@interface LCUpdaterIconLoader () <NSURLSessionDataDelegate>
+@end
+
 @implementation LCUpdaterIconLoader {
     NSCache<NSString *, UIImage *> *_memory;
     NSURLSession *_session;
     dispatch_queue_t _queue;
     NSMutableDictionary<NSString *, NSMutableArray *> *_pending;
+    // Delegate-queue only: in-flight download buffers/keys
+    // by task identifier, so the body can be capped while
+    // streaming instead of after it is fully buffered.
+    NSMutableDictionary<NSNumber *, NSMutableData *> *_taskBuffers;
+    NSMutableDictionary<NSNumber *, NSString *> *_taskKeys;
     NSString *_diskDirectory;
 }
+
+// Icon bounds. The URL and the bytes are source-controlled:
+// a 5 MiB body can still decode to a 10000x10000 bitmap
+// (~400 MB), and every distinct URL added a disk file
+// forever. So: body capped while streaming, source pixels
+// capped before decode, decode is a 256px thumbnail (the
+// largest icon slot is 48pt), only the thumbnail is
+// disk-cached, and the disk cache prunes oldest-first to
+// a byte/file cap.
+static const NSUInteger kIconMaxBodyBytes = 5 * 1024 * 1024;
+static const NSUInteger kIconMaxSourceDimension = 4096;
+static const NSUInteger kIconMaxSourcePixels = 16 * 1024 * 1024;
+static const NSUInteger kIconThumbnailPixels = 256;
+static const unsigned long long kIconDiskMaxBytes =
+    32ULL * 1024 * 1024;
+static const NSUInteger kIconDiskMaxFiles = 512;
 
 + (instancetype)sharedLoader {
     static LCUpdaterIconLoader *instance;
@@ -3083,21 +3108,132 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
         // large icons sit resident through a memory warning.
         _memory.totalCostLimit = 32 * 1024 * 1024;
         _pending = [NSMutableDictionary dictionary];
+        _taskBuffers = [NSMutableDictionary dictionary];
+        _taskKeys = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("com.lcappupdater.icons", DISPATCH_QUEUE_SERIAL);
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         config.timeoutIntervalForRequest = 15;
         config.timeoutIntervalForResource = 30;
-        _session = [NSURLSession sessionWithConfiguration:config];
+        NSOperationQueue *delegateQueue =
+            [[NSOperationQueue alloc] init];
+        delegateQueue.maxConcurrentOperationCount = 1;
+        // The session retains its delegate; the loader is a
+        // process-lifetime singleton, so no cycle to break.
+        _session = [NSURLSession sessionWithConfiguration:config
+                                                 delegate:self
+                                            delegateQueue:delegateQueue];
         NSURL *caches = [[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
         NSString *directory = [[caches URLByAppendingPathComponent:@"LCAppUpdater" isDirectory:YES] URLByAppendingPathComponent:@"icons" isDirectory:YES].path;
         [[NSFileManager defaultManager] createDirectoryAtPath:directory withIntermediateDirectories:YES attributes:nil error:nil];
         _diskDirectory = directory;
+        // Legacy caches hold full-size originals with no cap.
+        dispatch_async(_queue, ^{
+            [self pruneDiskCache];
+        });
     }
     return self;
 }
 
 - (NSString *)diskPathForKey:(NSString *)key {
     return [_diskDirectory stringByAppendingPathComponent:[LCSHA256Hex(key) stringByAppendingString:@".img"]];
+}
+
+/// Oldest-first prune to the disk byte/file caps. Runs on
+/// _queue (init + after each write).
+- (void)pruneDiskCache {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names =
+        [fm contentsOfDirectoryAtPath:_diskDirectory error:nil];
+    if (!names.count) {
+        return;
+    }
+    NSMutableArray<NSDictionary *> *files =
+        [NSMutableArray array];
+    unsigned long long total = 0;
+    for (NSString *name in names) {
+        NSString *path =
+            [_diskDirectory stringByAppendingPathComponent:name];
+        NSDictionary *attrs =
+            [fm attributesOfItemAtPath:path error:nil];
+        if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            continue;
+        }
+        unsigned long long size = [attrs[NSFileSize]
+            unsignedLongLongValue];
+        total += size;
+        [files addObject:@{
+            @"path": path,
+            @"size": @(size),
+            @"date": attrs[NSFileModificationDate] ?: [NSDate date],
+        }];
+    }
+    [files sortUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [a[@"date"] compare:b[@"date"]];
+        }];
+    NSUInteger remaining = files.count;
+    for (NSDictionary *file in files) {
+        if (total <= kIconDiskMaxBytes &&
+            remaining <= kIconDiskMaxFiles) {
+            break;
+        }
+        if ([fm removeItemAtPath:file[@"path"] error:nil]) {
+            total -= [file[@"size"] unsignedLongLongValue];
+            remaining--;
+        }
+    }
+}
+
+/// Downsampled decode: reject oversized source pixels from
+/// the image header before any bitmap is allocated, then
+/// let ImageIO produce a thumbnail instead of the full
+/// image. nil for non-images / oversized sources.
+- (UIImage *)decodedIconFromData:(NSData *)data {
+    if (!data.length || data.length > kIconMaxBodyBytes) {
+        return nil;
+    }
+    CGImageSourceRef source = CGImageSourceCreateWithData(
+        (__bridge CFDataRef)data, NULL);
+    if (!source) {
+        return nil;
+    }
+    UIImage *image = nil;
+    if (CGImageSourceGetCount(source) > 0) {
+        NSDictionary *props = (__bridge_transfer NSDictionary *)
+            CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+        NSUInteger width =
+            [props[(__bridge NSString *)kCGImagePropertyPixelWidth]
+                unsignedIntegerValue];
+        NSUInteger height =
+            [props[(__bridge NSString *)kCGImagePropertyPixelHeight]
+                unsignedIntegerValue];
+        if (width > 0 && height > 0 &&
+            width <= kIconMaxSourceDimension &&
+            height <= kIconMaxSourceDimension &&
+            width <= kIconMaxSourcePixels / height) {
+            NSDictionary *options = @{
+                (__bridge NSString *)
+                    kCGImageSourceCreateThumbnailFromImageAlways:
+                    @YES,
+                (__bridge NSString *)
+                    kCGImageSourceCreateThumbnailWithTransform:
+                    @YES,
+                (__bridge NSString *)
+                    kCGImageSourceThumbnailMaxPixelSize:
+                    @(kIconThumbnailPixels),
+                (__bridge NSString *)
+                    kCGImageSourceShouldCacheImmediately: @YES,
+            };
+            CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+                source, 0, (__bridge CFDictionaryRef)options);
+            if (thumb) {
+                image = [UIImage imageWithCGImage:thumb];
+                CGImageRelease(thumb);
+            }
+        }
+    }
+    CFRelease(source);
+    return image;
 }
 
 - (void)deliverImage:(UIImage *)image toBlocks:(NSArray *)blocks {
@@ -3108,19 +3244,27 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     });
 }
 
-- (void)resolveURL:(NSURL *)url key:(NSString *)key data:(NSData *)data error:(NSError *)error {
-    UIImage *image = nil;
-    if (!error && data.length > 0 && data.length <= 5 * 1024 * 1024) {
-        image = [UIImage imageWithData:data];
-        if (image) {
-            [_memory setObject:image forKey:key
-                          cost:(NSUInteger)(image.size.width *
-                              image.scale * image.size.height *
-                              image.scale * 4)];
-            [data writeToFile:[self diskPathForKey:key] atomically:YES];
-        }
+- (void)resolveKey:(NSString *)key
+              data:(NSData *)data
+             error:(NSError *)error {
+    UIImage *image = error ? nil
+        : [self decodedIconFromData:data];
+    if (image) {
+        [_memory setObject:image forKey:key
+                      cost:(NSUInteger)(image.size.width *
+                          image.scale * image.size.height *
+                          image.scale * 4)];
     }
+    // Only the downsampled thumbnail reaches disk (PNG keeps
+    // alpha); the source-controlled original never does.
+    NSData *thumbnailData = image
+        ? UIImagePNGRepresentation(image) : nil;
     dispatch_async(_queue, ^{
+        if (thumbnailData.length) {
+            [thumbnailData writeToFile:[self diskPathForKey:key]
+                            atomically:YES];
+            [self pruneDiskCache];
+        }
         NSArray *blocks = [self->_pending[key] copy];
         [self->_pending removeObjectForKey:key];
         [self deliverImage:image toBlocks:blocks ?: @[]];
@@ -3132,7 +3276,12 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
 }
 
 - (void)loadIconURL:(NSURL *)url completion:(void (^)(UIImage *))completion {
-    if (![url isKindOfClass:[NSURL class]] || url.absoluteString.length == 0) {
+    // Source-controlled URL: public http/https only. file://
+    // read the device filesystem, http://192.168… probed the
+    // LAN, and neither was checked before. http to a public
+    // host stays allowed (http sources exist; display-only,
+    // no credentials ride along).
+    if (!LCUpdaterIconURLAllowed(url)) {
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(nil);
@@ -3147,9 +3296,16 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
             [self deliverImage:cached toBlocks:completion ? @[completion] : @[]];
             return;
         }
-        NSData *diskData = [NSData dataWithContentsOfFile:[self diskPathForKey:key]];
-        if (diskData.length) {
-            UIImage *diskImage = [UIImage imageWithData:diskData];
+        NSString *diskPath = [self diskPathForKey:key];
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:diskPath error:nil];
+        unsigned long long diskSize =
+            [attrs[NSFileSize] unsignedLongLongValue];
+        if (diskSize > 0 && diskSize <= kIconMaxBodyBytes) {
+            NSData *diskData =
+                [NSData dataWithContentsOfFile:diskPath];
+            UIImage *diskImage =
+                [self decodedIconFromData:diskData];
             if (diskImage) {
                 [self->_memory setObject:diskImage forKey:key
                     cost:(NSUInteger)(diskImage.size.width *
@@ -3158,6 +3314,10 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
                 [self deliverImage:diskImage toBlocks:completion ? @[completion] : @[]];
                 return;
             }
+            // Corrupt / oversized legacy entry: drop it
+            // instead of re-decoding it on every display.
+            [[NSFileManager defaultManager]
+                removeItemAtPath:diskPath error:nil];
         }
         NSMutableArray *waiters = self->_pending[key];
         if (waiters) {
@@ -3174,11 +3334,83 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         request.timeoutInterval = 15;
         [request setValue:@"LCAppUpdater/1.0 (LiveContainer; iOS)" forHTTPHeaderField:@"User-Agent"];
-        NSURLSessionDataTask *task = [self->_session dataTaskWithRequest:request completionHandler:^(NSData *data, __unused NSURLResponse *response, NSError *error) {
-            [self resolveURL:url key:key data:data error:error];
+        NSURLSessionDataTask *task =
+            [self->_session dataTaskWithRequest:request];
+        // Registered before resume; the delegate queue is
+        // serial, so buffer/key access stays single-threaded
+        // once the task starts. Registration itself must not
+        // race a delegate callback for another task.
+        NSOperationQueue *delegateQueue =
+            self->_session.delegateQueue;
+        [delegateQueue addOperationWithBlock:^{
+            self->_taskBuffers[@(task.taskIdentifier)] =
+                [NSMutableData data];
+            self->_taskKeys[@(task.taskIdentifier)] = key;
+            [task resume];
         }];
-        [task resume];
     });
+}
+
+#pragma mark - NSURLSessionDataDelegate (icon downloads)
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+                    newRequest:(NSURLRequest *)request
+             completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    // A public icon URL must not redirect into the LAN /
+    // filesystem: re-check every hop against the same
+    // policy. Refusing passes nil, which surfaces the 3xx
+    // as the final response and resolves to no icon.
+    completionHandler(LCUpdaterIconURLAllowed(request.URL)
+                          ? request : nil);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    NSInteger status = [response isKindOfClass:
+        [NSHTTPURLResponse class]]
+        ? ((NSHTTPURLResponse *)response).statusCode : 0;
+    long long expected = response.expectedContentLength;
+    if (status < 200 || status >= 300 ||
+        expected > (long long)kIconMaxBodyBytes) {
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    NSMutableData *buffer =
+        _taskBuffers[@(dataTask.taskIdentifier)];
+    if (!buffer) {
+        return;
+    }
+    if (buffer.length + data.length > kIconMaxBodyBytes) {
+        // Chunked/lying-length body over the cap: cancel
+        // instead of buffering it whole. didComplete then
+        // resolves with the cancellation error (no icon).
+        [dataTask cancel];
+        return;
+    }
+    [buffer appendData:data];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+    didCompleteWithError:(NSError *)error {
+    NSNumber *taskID = @(task.taskIdentifier);
+    NSData *data = _taskBuffers[taskID];
+    NSString *key = _taskKeys[taskID];
+    [_taskBuffers removeObjectForKey:taskID];
+    [_taskKeys removeObjectForKey:taskID];
+    if (key) {
+        [self resolveKey:key data:data error:error];
+    }
 }
 
 @end
@@ -7607,6 +7839,11 @@ static void LCUpdaterSigStatuses(NSMutableString *sig, NSString *section,
         LCUpdaterSigBool(sig, status.unlockedFetch);
         LCUpdaterSigField(sig, status.gitHubFullName);
         LCUpdaterSigField(sig, status.boundBundleIdentifier);
+        // Drives the Source Detail Manage row count
+        // (Import-as-Tweak row): omitting it let a flip
+        // dedupe away as "no display change", or reach the
+        // visible-row reload with a shrunk row count.
+        LCUpdaterSigBool(sig, status.hasTweakReleaseAssets);
         LCUpdaterSigCount(sig, @"statusApps", status.apps.count);
         for (LCSourceApp *app in status.apps ?: @[]) {
             LCUpdaterSigSourceApp(sig, app);

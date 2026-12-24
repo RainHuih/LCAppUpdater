@@ -198,6 +198,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Delete JSON source?": @"删除 JSON 软件源？",
             @"Delete Repository": @"删除仓库",
             @"Delete Source": @"删除此软件源",
+            @"this repository": @"此仓库",
+            @"this source": @"此软件源",
             @"Duplicate sources: %lu": @"重复软件源：%lu",
             @"Enter a source URL.": @"请输入软件源地址。",
             @"Failed to Load": @"加载失败",

@@ -2,6 +2,8 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterDownloadURLPolicy.h"
+#import <arpa/inet.h>
+#import <string.h>
 
 @interface LCUpdaterDownloadURLPolicyResult ()
 @property (nonatomic, assign, readwrite) BOOL allowed;
@@ -272,4 +274,161 @@ NSURL *LCUpdaterSourceRedirectBaseURL(NSURL *responseURL,
                                       NSURL *configuredURL) {
     return LCUpdaterStrippedSourceBaseURL(responseURL) ?:
         LCUpdaterStrippedSourceBaseURL(configuredURL);
+}
+
+#pragma mark - Icon URL policy
+
+static BOOL LCUpdaterIconIPv4BytesAllowed(const uint8_t b[4]) {
+    // Non-public IPv4 ranges (IANA special-purpose registry).
+    if (b[0] == 0 || b[0] == 10 || b[0] == 127) {
+        return NO; // "this host", private, loopback
+    }
+    if (b[0] == 100 && (b[1] & 0xC0) == 0x40) {
+        return NO; // 100.64.0.0/10 CGNAT
+    }
+    if (b[0] == 169 && b[1] == 254) {
+        return NO; // link-local (cloud metadata lives here)
+    }
+    if (b[0] == 172 && (b[1] & 0xF0) == 0x10) {
+        return NO; // 172.16.0.0/12 private
+    }
+    if (b[0] == 192 && b[1] == 0 && b[2] == 0) {
+        return NO; // 192.0.0.0/24 protocol assignments
+    }
+    if (b[0] == 192 && b[1] == 0 && b[2] == 2) {
+        return NO; // TEST-NET-1
+    }
+    if (b[0] == 192 && b[1] == 88 && b[2] == 99) {
+        return NO; // 6to4 relay anycast (deprecated)
+    }
+    if (b[0] == 192 && b[1] == 168) {
+        return NO; // private
+    }
+    if (b[0] == 198 && (b[1] & 0xFE) == 18) {
+        return NO; // 198.18.0.0/15 benchmarking
+    }
+    if (b[0] == 198 && b[1] == 51 && b[2] == 100) {
+        return NO; // TEST-NET-2
+    }
+    if (b[0] == 203 && b[1] == 0 && b[2] == 113) {
+        return NO; // TEST-NET-3
+    }
+    if (b[0] >= 224) {
+        return NO; // multicast + reserved + broadcast
+    }
+    return YES;
+}
+
+static BOOL LCUpdaterIconHostAllowed(NSString *rawHost) {
+    NSString *host = rawHost.lowercaseString ?: @"";
+    while ([host hasSuffix:@"."]) {
+        host = [host substringToIndex:host.length - 1];
+    }
+    if (host.length == 0 || [host containsString:@"%"]) {
+        return NO;
+    }
+    // IPv6 literal (NSURL strips the brackets): parse and
+    // reject non-global ranges; an IPv4-mapped address is
+    // judged by its embedded IPv4.
+    if ([host containsString:@":"]) {
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, host.UTF8String, &addr) != 1) {
+            return NO;
+        }
+        const uint8_t *b = addr.s6_addr;
+        static const uint8_t mappedPrefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (memcmp(b, mappedPrefix, 12) == 0) {
+            return LCUpdaterIconIPv4BytesAllowed(b + 12);
+        }
+        BOOL allZero = YES;
+        for (int i = 0; i < 16; i++) {
+            if (b[i] != 0) { allZero = NO; break; }
+        }
+        if (allZero) {
+            return NO; // :: unspecified
+        }
+        if (memcmp(b, (const uint8_t[]){0,0,0,0,0,0,0,0,
+                                        0,0,0,0,0,0,0,1},
+                   16) == 0) {
+            return NO; // ::1 loopback
+        }
+        if ((b[0] & 0xFE) == 0xFC) {
+            return NO; // fc00::/7 unique-local
+        }
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) {
+            return NO; // fe80::/10 link-local
+        }
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0xC0) {
+            return NO; // fec0::/10 site-local (deprecated)
+        }
+        if (b[0] == 0xFF) {
+            return NO; // multicast
+        }
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D &&
+            b[3] == 0xB8) {
+            return NO; // 2001:db8::/32 documentation
+        }
+        return YES;
+    }
+    // Numeric-looking hosts must be a strict dotted quad:
+    // inet_aton forms (2130706433, 0x7f000001, 127.1) resolve
+    // to loopback/private in some resolvers, so anything
+    // made only of digits/dots/hex that is not a clean quad
+    // is rejected outright.
+    NSCharacterSet *numeric = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789."];
+    if ([host rangeOfCharacterFromSet:
+            numeric.invertedSet].location == NSNotFound) {
+        NSArray<NSString *> *parts =
+            [host componentsSeparatedByString:@"."];
+        if (parts.count != 4) {
+            return NO;
+        }
+        uint8_t bytes[4];
+        for (NSUInteger i = 0; i < 4; i++) {
+            NSString *part = parts[i];
+            if (part.length == 0 || part.length > 3 ||
+                (part.length > 1 && [part hasPrefix:@"0"])) {
+                return NO; // empty / octal-looking leading zero
+            }
+            NSInteger value = part.integerValue;
+            if (value < 0 || value > 255) {
+                return NO;
+            }
+            bytes[i] = (uint8_t)value;
+        }
+        return LCUpdaterIconIPv4BytesAllowed(bytes);
+    }
+    if ([host hasPrefix:@"0x"]) {
+        return NO;
+    }
+    // Names: localhost, mDNS/intranet suffixes, and
+    // single-label hosts (router/NAS names) are not public.
+    if ([host isEqualToString:@"localhost"] ||
+        [host hasSuffix:@".localhost"] ||
+        [host hasSuffix:@".local"] ||
+        [host hasSuffix:@".internal"] ||
+        [host hasSuffix:@".home.arpa"] ||
+        [host hasSuffix:@".lan"] ||
+        ![host containsString:@"."]) {
+        return NO;
+    }
+    return YES;
+}
+
+BOOL LCUpdaterIconURLAllowed(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSURL *absolute = url.absoluteURL;
+    NSString *scheme = absolute.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"http"] &&
+        ![scheme isEqualToString:@"https"]) {
+        return NO;
+    }
+    if (absolute.user.length || absolute.password.length) {
+        return NO;
+    }
+    return LCUpdaterIconHostAllowed(absolute.host);
 }

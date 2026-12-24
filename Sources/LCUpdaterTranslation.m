@@ -705,15 +705,24 @@ NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
     if (!LCUpdaterTranslationFailureAllowsAutoRetry(errorMessage)) {
         return 0;
     }
-    // Queue-full drains in seconds. Breaker rejections fail
-    // fast with no network request, so a short delay is
-    // enough to stop a reload loop while still letting a
-    // config fix (which clears the breaker by fingerprint)
-    // or the cooldown expiry re-auto promptly on the next
-    // natural reconfiguration.
-    return LCUpdaterTranslationFailureClassify(errorMessage) ==
-            LCUpdaterTranslationFailureClassNone
-        ? 5 : 30; // queue-full and config-changed both land here
+    // Queue-full drains in seconds (config-changed likewise:
+    // re-auto under the new config). A breaker-class failure
+    // must wait out the FULL cooldown for its class: the old
+    // flat 30s fired inside the 300s account / 60s rate-limit
+    // cooldown, the wakeup re-auto failed fast against the
+    // still-open breaker, and that rejection re-armed another
+    // 30s wakeup — a reload loop for the whole cooldown
+    // (#38). +1s so the wakeup lands after expiry, not on it.
+    // A manual retry / config fix is not gated by this stamp.
+    switch (LCUpdaterTranslationFailureClassify(errorMessage)) {
+        case LCUpdaterTranslationFailureClassAccount:
+            return kAccountErrorCooldown + 1;
+        case LCUpdaterTranslationFailureClassRateLimit:
+            return kRateLimitCooldown + 1;
+        case LCUpdaterTranslationFailureClassNone:
+        default:
+            return 5;
+    }
 }
 
 /// Stored breaker message when the breaker is open for this
@@ -3082,18 +3091,44 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         return nil;
     }
     NSString *lower = errorMessage.lowercaseString;
+    // A field the body actually carries, named in the error:
+    // the gate for the broad "invalid" phrasing below.
+    BOOL namesBodyField =
+        (body[@"max_tokens"] &&
+         [lower containsString:@"max_tokens"]) ||
+        (body[@"max_completion_tokens"] &&
+         [lower containsString:@"max_completion_tokens"]) ||
+        (body[@"temperature"] &&
+         [lower containsString:@"temperature"]) ||
+        (body[@"reasoning_effort"] &&
+         [lower containsString:@"reasoning_effort"]);
     BOOL unsupported =
         [lower containsString:@"unsupported"] ||
         [lower containsString:@"not supported"] ||
         [lower containsString:@"does not support"] ||
         [lower containsString:@"unrecognized parameter"] ||
         [lower containsString:@"unknown parameter"] ||
+        [lower containsString:@"unrecognized field"] ||
+        [lower containsString:@"unknown field"] ||
+        [lower containsString:@"unexpected parameter"] ||
+        [lower containsString:@"unexpected field"] ||
+        [lower containsString:@"extra fields"] ||
+        [lower containsString:@"additional properties"] ||
         // Google: Unknown name "reasoning_effort": Cannot
         // find field. — neither phrase above matched, so the
         // Gemini body re-failed per row instead of stripping
         // the field once (#38).
         [lower containsString:@"unknown name"] ||
-        [lower containsString:@"cannot find field"];
+        [lower containsString:@"cannot find field"] ||
+        // "Invalid parameter: 'reasoning_effort'" / "'temperature'
+        // is invalid" / "Invalid argument: max_tokens …": no
+        // unsupported/unknown wording, so these re-failed per
+        // row (and "invalid argument" classified as a permanent
+        // config error, tripping the breaker). "invalid" alone
+        // is too broad (invalid api key/model); it only counts
+        // when the error names a field this body carries, and
+        // the strip/swap below still requires that same field.
+        ([lower containsString:@"invalid"] && namesBodyField);
     if (!unsupported) {
         return nil;
     }
@@ -3448,17 +3483,30 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         }
         if (!translated) {
             // Same bounded downgrade for a gateway reporting
-            // unsupported_parameter in a 200 error body — but
-            // account/rate wording in a 200 body classifies
-            // first and trips the breaker below instead.
-            BOOL accountOrRate200 =
-                LCUpdaterTranslationFailureClassify(parseError) !=
-                LCUpdaterTranslationFailureClassNone;
-            NSDictionary *downgraded =
-                (!accountOrRate200 && downgradesRemaining)
-                    ? LCUpdaterTranslationDowngradedBody(
-                          parseError, body)
-                    : nil;
+            // unsupported_parameter in a 200 error body, and
+            // BEFORE the breaker exactly like the 400/422 path
+            // above: a parameter-shape rejection can carry
+            // wording the classifier reads as a permanent
+            // config error ("invalid argument: reasoning_effort"),
+            // and classifying first tripped the breaker instead
+            // of stripping the field and retrying once (#38).
+            // The downgrade is narrow (rejection phrase + a
+            // parameter the body carries), so a genuine
+            // account verdict in a 200 body still falls
+            // through to the breaker below.
+            NSDictionary *downgraded = downgradesRemaining
+                ? LCUpdaterTranslationDowngradedBody(
+                      parseError, body)
+                : nil;
+            if (!downgraded && downgradesRemaining && data.length) {
+                // The code/param may sit outside the truncated
+                // message; scan the (capped) error body once,
+                // mirroring the 400/422 path.
+                NSString *raw = [[NSString alloc]
+                    initWithData:data encoding:NSUTF8StringEncoding];
+                downgraded = LCUpdaterTranslationDowngradedBody(
+                    raw, body);
+            }
             if (downgraded) {
                 LCRememberDowngradeShape(configFingerprint,
                                          downgraded);

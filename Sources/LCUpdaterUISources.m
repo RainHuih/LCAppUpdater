@@ -32,10 +32,37 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
                                            LCSourceStatus *status,
                                            LCGitHubRepo *repo,
                                            void (^completion)(void)) {
-    NSString *title = status.isGitHub ? LCLocalized(@"Delete GitHub Repository?") : LCLocalized(@"Delete JSON source?");
-    NSString *message = status.isGitHub
+    // Name the source being deleted: a generic title let a
+    // swipe on the wrong row (or a duplicate-named source)
+    // confirm against a different source than intended.
+    // The origin line disambiguates same-named sources;
+    // credentials/query never show (diagnostic origin).
+    NSString *name = status.isGitHub
+        ? (repo.displayName.length ? repo.displayName
+           : (status.gitHubFullName.length
+                  ? status.gitHubFullName : status.name))
+        : (status.name.length ? status.name : status.url.host);
+    if (!name.length) {
+        name = status.isGitHub ? LCLocalized(@"this repository")
+                               : LCLocalized(@"this source");
+    }
+    if (name.length > 80) {
+        name = [[name substringToIndex:80]
+            stringByAppendingString:@"…"];
+    }
+    NSString *title = LCLocalizedFormat(@"Delete %@?", name);
+    NSString *origin = status.isGitHub
+        ? (status.gitHubFullName.length
+               ? status.gitHubFullName : name)
+        : LCUpdaterDiagnosticSourceOrigin(status.url);
+    NSString *detail = status.isGitHub
         ? LCLocalized(@"This only removes the repository from this plugin. It will no longer be checked for updates.")
         : LCLocalized(@"This address will also be removed from LiveContainer's source list.");
+    NSString *message = origin.length &&
+            ![origin isEqualToString:name]
+        ? [NSString stringWithFormat:@"%@\n\n%@",
+                                     origin, detail]
+        : detail;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -515,7 +542,21 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         [newKeys addObject:LCUpdaterSourceKeyForStatus(status) ?: @""];
     }
     NSArray<NSIndexPath *> *rows = self.tableView.indexPathsForVisibleRows;
-    if (hadSnapshot && newKeys.count > 0 &&
+    // Counts gate: reloadRows inside begin/endUpdates is an
+    // invalid update (crash) when any section's row count
+    // changed under it. Equal concatenated keys do not prove
+    // equal section counts (a source moving JSON<->GitHub
+    // keeps the concatenation), so compare the table's
+    // cached counts against the new data source counts.
+    BOOL countsMatch = hadSnapshot &&
+        [self.tableView numberOfSections] == 4 &&
+        [self.tableView numberOfRowsInSection:0] == 1 &&
+        [self.tableView numberOfRowsInSection:1] ==
+            (NSInteger)MAX(_snapshot.jsonStatuses.count, 1) &&
+        [self.tableView numberOfRowsInSection:2] ==
+            (NSInteger)MAX(_snapshot.gitHubStatuses.count, 1) &&
+        [self.tableView numberOfRowsInSection:3] == 2;
+    if (countsMatch && newKeys.count > 0 &&
         [newKeys isEqualToArray:oldKeys] && rows.count) {
         [self.tableView beginUpdates];
         [self.tableView reloadRowsAtIndexPaths:rows
@@ -1100,7 +1141,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         }
     }
     NSArray<NSIndexPath *> *rows = self.tableView.indexPathsForVisibleRows;
-    if (sameOrder && rows.count) {
+    // Counts gate: sameOrder only covers the Apps section.
+    // The Manage section shrinks/grows when
+    // hasTweakReleaseAssets flips (Import-as-Tweak row), and
+    // reloadRows inside begin/endUpdates with a changed
+    // section count is an invalid update (crash) — the
+    // visible rows can even name a row that no longer
+    // exists. Any count change takes the reloadData path.
+    BOOL countsMatch =
+        [self.tableView numberOfSections] == 3 &&
+        [self.tableView numberOfRowsInSection:0] == 5 &&
+        [self.tableView numberOfRowsInSection:1] ==
+            (NSInteger)[self manageRowKinds].count &&
+        [self.tableView numberOfRowsInSection:2] ==
+            (NSInteger)MAX(_displayedApps.count, 1);
+    if (sameOrder && countsMatch && rows.count) {
         [self.tableView beginUpdates];
         [self.tableView reloadRowsAtIndexPaths:rows
                               withRowAnimation:UITableViewRowAnimationNone];

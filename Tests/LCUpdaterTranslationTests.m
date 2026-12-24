@@ -326,6 +326,28 @@ int main(void) {
                   @"Cannot find field: temperature",
                   customBody)[@"temperature"] == nil,
               "downgrade strips field on cannot-find-field");
+        // "invalid" + a named body field downgrades too;
+        // "invalid" without one (bad key/model) does not.
+        NSDictionary *downgradedInvalid =
+            LCUpdaterTranslationDowngradedBody(
+                @"Invalid parameter: 'reasoning_effort' is not "
+                @"allowed for this model.",
+                geminiBody);
+        CHECK(downgradedInvalid &&
+              downgradedInvalid[@"reasoning_effort"] == nil &&
+              [downgradedInvalid[@"max_tokens"] isEqual:@8192],
+              "downgrade strips field on invalid-parameter");
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"'temperature' is invalid for this model",
+                  customBody)[@"temperature"] == nil,
+              "downgrade strips field on is-invalid");
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"Invalid API key provided", geminiBody) == nil,
+              "invalid without a body field does not downgrade");
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"Unknown field: reasoning_effort",
+                  geminiBody)[@"reasoning_effort"] == nil,
+              "downgrade strips field on unknown-field");
         // Bare Google statuses do not trip the breaker (the
         // downgrade above is the fix); the specific
         // model-not-found wording still does.
@@ -1440,8 +1462,14 @@ int main(void) {
         CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(
                   @"HTTP 429: too many requests"),
               "rate-limit breaker allows auto retry");
-        CHECK(LCUpdaterTranslationAutoRetryDelay(storm) == 30,
-              "breaker retry delay");
+        // Breaker-class delays must cover the full cooldown
+        // (account 300s / rate-limit 60s): a shorter wakeup
+        // re-autos into the still-open breaker and loops.
+        CHECK(LCUpdaterTranslationAutoRetryDelay(storm) > 300,
+              "account breaker retry delay covers cooldown");
+        CHECK(LCUpdaterTranslationAutoRetryDelay(
+                  @"HTTP 429: too many requests") > 60,
+              "rate-limit retry delay covers cooldown");
         CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(
                   @"Translation configuration changed"),
               "config-changed allows auto retry under new config");

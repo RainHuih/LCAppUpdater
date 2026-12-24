@@ -256,5 +256,47 @@ int main(void) {
             isEqualToString:@"https://cdn.example/new/app.ipa"],
         @"relative download resolves under redirect base");
 
+    // Icon URLs: public http/https only; file, LAN,
+    // loopback, metadata, intranet names rejected.
+    for (NSString *allowed in @[
+             @"https://cdn.example.com/icon.png",
+             @"http://cdn.example.com/icon.png",
+             @"https://8.8.8.8/icon.png",
+             @"https://[2606:4700:4700::1111]/icon.png"]) {
+        failures += LCCheck(
+            LCUpdaterIconURLAllowed(
+                [NSURL URLWithString:allowed]),
+            [@"icon allowed: "
+                stringByAppendingString:allowed]);
+    }
+    for (NSString *rejected in @[
+             @"file:///var/mobile/icon.png",
+             @"https://127.0.0.1/icon.png",
+             @"https://2130706433/icon.png",
+             @"https://0x7f000001/icon.png",
+             @"https://0177.0.0.1/icon.png",
+             @"http://192.168.1.1/icon.png",
+             @"http://10.0.0.5/icon.png",
+             @"http://172.16.0.9/icon.png",
+             @"http://169.254.169.254/latest/meta-data",
+             @"http://100.64.0.1/icon.png",
+             @"https://[::1]/icon.png",
+             @"https://[fe80::1]/icon.png",
+             @"https://[fd00::1]/icon.png",
+             @"https://[::ffff:127.0.0.1]/icon.png",
+             @"https://localhost/icon.png",
+             @"https://nas.local/icon.png",
+             @"https://router/icon.png",
+             @"https://user:pass@cdn.example.com/icon.png",
+             @"ftp://cdn.example.com/icon.png"]) {
+        failures += LCCheck(
+            !LCUpdaterIconURLAllowed(
+                [NSURL URLWithString:rejected]),
+            [@"icon rejected: "
+                stringByAppendingString:rejected]);
+    }
+    failures += LCCheck(!LCUpdaterIconURLAllowed(nil),
+                        @"icon nil rejected");
+
     return failures == 0 ? 0 : 1;
 }

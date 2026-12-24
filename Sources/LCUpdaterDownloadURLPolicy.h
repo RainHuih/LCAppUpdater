@@ -68,4 +68,18 @@ FOUNDATION_EXPORT NSURL * _Nullable LCUpdaterSourceRedirectBaseURL(
     NSURL * _Nullable responseURL,
     NSURL * _Nullable configuredURL);
 
+/// YES when a source-controlled icon URL may be fetched:
+/// http/https to a public host only. Plain http stays
+/// allowed (http sources exist; the icon is display-only
+/// and carries no credentials), but file/other schemes,
+/// userinfo, localhost/.local/single-label intranet names,
+/// and private/loopback/link-local/reserved IP literals
+/// are rejected, so a source cannot point the icon loader
+/// at the device filesystem or the LAN. A public hostname
+/// that resolves to a private address (DNS rebinding) is
+/// not detectable at this layer; redirects are re-checked
+/// against this same policy by the loader.
+FOUNDATION_EXPORT BOOL LCUpdaterIconURLAllowed(
+    NSURL * _Nullable url);
+
 NS_ASSUME_NONNULL_END
