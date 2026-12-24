@@ -38,6 +38,7 @@ if ! xcrun clang -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURC
   -framework UIKit \
   -framework QuartzCore \
   -framework CoreGraphics \
+  -framework ImageIO \
   -framework UniformTypeIdentifiers \
   -framework UserNotifications \
   -framework Security \
