@@ -371,6 +371,71 @@ int main(void) {
     failures += LCCheck(nameCalls == items.count,
                         @"name extractor runs once per item");
 
+    // Snapshot-apply dedupe: only published-over-published
+    // with an identical signature may skip. A provisional
+    // cache paint must be replaced by the published object
+    // even when the signature is unchanged.
+    failures += LCCheck(
+        LCUpdaterSnapshotApplyShouldDedupe(NO, NO, @"sig", @"sig"),
+        @"published over published, same signature, dedupes");
+    failures += LCCheck(
+        !LCUpdaterSnapshotApplyShouldDedupe(YES, NO, @"sig", @"sig"),
+        @"published replaces provisional despite same signature");
+    failures += LCCheck(
+        !LCUpdaterSnapshotApplyShouldDedupe(NO, YES, @"sig", @"sig"),
+        @"provisional paint never dedupes");
+    failures += LCCheck(
+        !LCUpdaterSnapshotApplyShouldDedupe(YES, YES, @"sig", @"sig"),
+        @"provisional over provisional never dedupes");
+    failures += LCCheck(
+        !LCUpdaterSnapshotApplyShouldDedupe(NO, NO, @"sig", @"other") &&
+        !LCUpdaterSnapshotApplyShouldDedupe(NO, NO, @"", @"") &&
+        !LCUpdaterSnapshotApplyShouldDedupe(NO, NO, nil, nil),
+        @"different or empty signatures never dedupe");
+
+    // Settled forced-refresh results: latest, current
+    // generation, nothing still building. Early-released
+    // bases fail at least one leg.
+    failures += LCCheck(
+        LCUpdaterRefreshResultSettled(YES, NO, 7, 7),
+        @"latest current-generation result with no build running settles");
+    failures += LCCheck(
+        !LCUpdaterRefreshResultSettled(YES, YES, 7, 7),
+        @"result while a rebuild runs does not settle");
+    failures += LCCheck(
+        !LCUpdaterRefreshResultSettled(YES, NO, 6, 7),
+        @"pre-change generation does not settle");
+    failures += LCCheck(
+        !LCUpdaterRefreshResultSettled(NO, NO, 7, 7),
+        @"unpublished or superseded result does not settle");
+
+    // Sources empty state: configured-but-unshown reads as
+    // Loading only while the snapshot is absent,
+    // provisional, or stale; a settled empty snapshot is
+    // an honest empty state.
+    failures += LCCheck(
+        LCUpdaterSourcesEmptyStateIsLoading(NO, NO, NO, 2, 0),
+        @"cold start with configured sources loads");
+    failures += LCCheck(
+        LCUpdaterSourcesEmptyStateIsLoading(YES, YES, NO, 2, 0),
+        @"provisional paint missing a kind loads");
+    failures += LCCheck(
+        LCUpdaterSourcesEmptyStateIsLoading(YES, NO, YES, 2, 0),
+        @"stale snapshot missing configured sources loads");
+    failures += LCCheck(
+        !LCUpdaterSourcesEmptyStateIsLoading(YES, NO, NO, 2, 0),
+        @"settled snapshot with none shown is honestly empty");
+    failures += LCCheck(
+        !LCUpdaterSourcesEmptyStateIsLoading(NO, NO, NO, 0, 0) &&
+        !LCUpdaterSourcesEmptyStateIsLoading(NO, NO, NO, 2, 1),
+        @"nothing configured or something shown never loads");
+
+    // Search-quota limits do not pause core GitHub checks.
+    failures += LCCheck(
+        LCUpdaterGitHubRateLimitPausesCoreChecks(NO) &&
+        !LCUpdaterGitHubRateLimitPausesCoreChecks(YES),
+        @"only core-endpoint rate limits pause core checks");
+
     if (failures == 0) {
         printf("All browse policy tests passed.\n");
     }

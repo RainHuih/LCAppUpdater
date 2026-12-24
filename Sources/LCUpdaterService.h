@@ -301,6 +301,19 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
 /// Completion on the main queue.
 - (void)refreshAllWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion;
 
+/// Like refreshAllWithCompletion:, but the completion is
+/// not handed an early-released stale base: while the
+/// result is not settled (not the latest published
+/// snapshot, classified before the current state
+/// generation, or a rebuild still running) it re-joins
+/// the forced refresh, bounded, then delivers the latest
+/// published snapshot (or the last result when nothing
+/// published). Manual-refresh spinners, Auto-Link
+/// planning and the single-source fallback use this so
+/// they never act on the pre-fetch base an early release
+/// hands satisfied waiters. Completion on the main queue.
+- (void)refreshAllSettledWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion;
+
 /// 1.5.16: like refreshAllWithCompletion:, but a source whose shared cache
 /// file is younger than the Settings TTL is not re-fetched. This is what the
 /// launch/foreground refresh and source-list changes use, so opening the

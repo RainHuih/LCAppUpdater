@@ -124,4 +124,55 @@ FOUNDATION_EXPORT NSArray *LCUpdaterBrowseSortedItems(
     NSString * _Nullable (^sourceNameOf)(id item),
     NSString * _Nullable (^bundleIdentifierOf)(id item));
 
+/// Whether a page may skip applying a snapshot because its
+/// display signature matches the last applied one. Only a
+/// published snapshot replacing a published snapshot may
+/// dedupe: a provisional disk-cache paint with the same
+/// signature must still be replaced by the published
+/// snapshot object (identity checks, status objects and
+/// the provisional flag itself all describe the cache
+/// paint until the swap), and a provisional paint never
+/// dedupes against anything.
+FOUNDATION_EXPORT BOOL LCUpdaterSnapshotApplyShouldDedupe(
+    BOOL wasProvisional,
+    BOOL provisional,
+    NSString * _Nullable signature,
+    NSString * _Nullable lastSignature);
+
+/// Whether a forced-refresh completion is settled enough
+/// to plan/bind/end a spinner from: it must be the latest
+/// published snapshot, classified from the current state
+/// generation, with no build still running. An
+/// early-released waiter holds the pre-fetch base while
+/// the stale rebuild runs (refresh in flight, and usually
+/// an older generation); planning Auto-Link or ending a
+/// manual spinner from it acts on stale data. Callers
+/// re-join a bounded number of times, then fall back.
+FOUNDATION_EXPORT BOOL LCUpdaterRefreshResultSettled(
+    BOOL isLatestPublished,
+    BOOL refreshInFlight,
+    NSUInteger snapshotGeneration,
+    NSUInteger currentGeneration);
+
+/// Whether an empty Sources section reads as Loading
+/// rather than "no sources": configured sources exist but
+/// none is shown yet because no snapshot landed, the
+/// shown snapshot is a provisional cache paint (which
+/// omits sources without a usable cache), or it predates
+/// the current configuration generation.
+FOUNDATION_EXPORT BOOL LCUpdaterSourcesEmptyStateIsLoading(
+    BOOL hasSnapshot,
+    BOOL provisional,
+    BOOL snapshotStale,
+    NSUInteger configuredCount,
+    NSUInteger shownCount);
+
+/// Whether a GitHub rate-limit response pauses core
+/// checks (Releases, self-update): only core-endpoint
+/// limits do. The search endpoint has its own, much
+/// smaller quota; a search limit must not pause every
+/// Releases check for the core backoff window.
+FOUNDATION_EXPORT BOOL LCUpdaterGitHubRateLimitPausesCoreChecks(
+    BOOL searchEndpoint);
+
 NS_ASSUME_NONNULL_END

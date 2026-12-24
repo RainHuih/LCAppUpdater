@@ -5,6 +5,7 @@
 #import "LCUpdaterArchiveProvenance.h"
 #import "LCUpdaterAutoCheckPolicy.h"
 #import "LCUpdaterBatchPolicy.h"
+#import "LCUpdaterBrowsePolicy.h"
 #import "LCUpdaterCore.h"
 #import "LCUpdaterDownloadURLPolicy.h"
 #import "LCUpdaterFollowPolicy.h"
@@ -103,6 +104,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
 - (void)runSingleSourceRefreshWithStatus:(LCSourceStatus *)status
                              completions:(NSArray *)completions
                            coalescingKey:(NSString * _Nullable)key;
+- (void)refreshAllSettledAttemptsLeft:(NSUInteger)attemptsLeft
+                           completion:(void (^)(LCUpdaterSnapshot *snapshot))completion;
+- (BOOL)gitHubSuccessRecordedSince:(NSDate * _Nullable)fetchStart;
 @end
 
 static NSString * const kUserAgent = @"LCAppUpdater/1.0 (LiveContainer; iOS)";
@@ -1231,6 +1235,20 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
                 isEqualToString:url.absoluteString]) {
             return YES;
         }
+        // Canonical variants are the same source everywhere
+        // else (dedupe, delete, health keys): a stored
+        // respelling written by LiveContainer while this
+        // fetch ran must not read as "deleted" and block
+        // its cache/health writes.
+        NSString *storedKey = storedURL
+            ? LCUpdaterCanonicalJSONSourceKey(
+                  storedURL.absoluteString) : nil;
+        NSString *key =
+            LCUpdaterCanonicalJSONSourceKey(url.absoluteString);
+        if (storedKey.length && key.length &&
+            [storedKey isEqualToString:key]) {
+            return YES;
+        }
     }
     return NO;
 }
@@ -2284,6 +2302,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         return;
     }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *fetchStart = [NSDate date];
         NSString *path = [NSString stringWithFormat:
             @"https://api.github.com/repos/%@/%@/releases?per_page=%lu",
             [owner stringByAddingPercentEncodingWithAllowedCharacters:
@@ -2298,10 +2317,14 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
                              response:&response
                                 error:&fetchError];
         if (response.statusCode >= 400 || !data.length) {
-            if (response.statusCode == 429 ||
-                (response.statusCode == 403 &&
-                 [LCUpdaterSelfUpdate responseIndicatesGitHubRateLimit:response
-                                                                  data:data])) {
+            if ((response.statusCode == 429 ||
+                 (response.statusCode == 403 &&
+                  [LCUpdaterSelfUpdate responseIndicatesGitHubRateLimit:response
+                                                                   data:data])) &&
+                ![self gitHubSuccessRecordedSince:fetchStart]) {
+                // Like loadGitHubRepo: a slow detection
+                // landing after a newer GitHub success must
+                // not pause every check for 15 minutes.
                 [LCUpdaterSelfUpdate noteGitHubRateLimited];
             }
             NSString *message = nil;
@@ -5456,6 +5479,40 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     [self refreshWithMode:LCUpdaterRefreshModeForced completion:completion];
 }
 
+- (void)refreshAllSettledWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
+    [self refreshAllSettledAttemptsLeft:3 completion:completion];
+}
+
+- (void)refreshAllSettledAttemptsLeft:(NSUInteger)attemptsLeft
+                           completion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
+    __weak typeof(self) weakSelf = self;
+    [self refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        LCUpdaterService *service = weakSelf;
+        if (!service) {
+            if (completion) { completion(snapshot); }
+            return;
+        }
+        LCUpdaterSnapshot *latest = service.latestSnapshot;
+        BOOL settled = LCUpdaterRefreshResultSettled(
+            snapshot != nil && snapshot == latest,
+            service.refreshInFlight,
+            snapshot.stateGeneration,
+            [service stateGeneration]);
+        if (settled || attemptsLeft == 0) {
+            if (completion) { completion(latest ?: snapshot); }
+            return;
+        }
+        // Early-released base (or a publish a state change
+        // already moved past): re-join instead of handing
+        // the caller stale data to plan/spin down from.
+        // Bounded so continuous state changes cannot hold
+        // the caller forever; the fallback above then
+        // delivers the freshest published snapshot.
+        [service refreshAllSettledAttemptsLeft:attemptsLeft - 1
+                                    completion:completion];
+    }];
+}
+
 - (void)refreshAllIfNeededWithCompletion:(void (^)(LCUpdaterSnapshot *snapshot))completion {
     [self refreshWithMode:LCUpdaterRefreshModeIfNeeded completion:completion];
 }
@@ -6833,7 +6890,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // its (forced, includes this source) result
         // instead of starting a competing single load.
         void (^fallbackToFullRefresh)(void) = ^{
-            [self refreshAllWithCompletion:
+            // Settled: an early-released base would finish
+            // the retry (spinner down, Retry re-enabled)
+            // while the rebuild that actually re-fetches
+            // this source is still running.
+            [self refreshAllSettledWithCompletion:
                 ^(LCUpdaterSnapshot *snapshot) {
                     finish(snapshot);
                 }];
@@ -7181,9 +7242,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         (status == 403 &&
          [LCUpdaterSelfUpdate responseIndicatesGitHubRateLimit:response data:data]);
     if (rateLimited) {
-        [LCUpdaterSelfUpdate noteGitHubRateLimited];
-        // noteGitHubRateLimited pauses GitHub checks for 15 minutes,
-        // so the message must not promise a one-minute wait.
+        // Search has its own small quota: a search limit
+        // must not note the core pause, which would block
+        // every Releases/self-update check for 15 minutes
+        // over a search-only limit.
+        if (LCUpdaterGitHubRateLimitPausesCoreChecks(YES)) {
+            [LCUpdaterSelfUpdate noteGitHubRateLimited];
+        }
+        // The message must not promise a one-minute wait.
         return [self errorWithCode:429
                            message:LCLocalized(@"GitHub search rate limit reached. Try again later, or add a token in Settings > GitHub Access to raise the limit.")];
     }

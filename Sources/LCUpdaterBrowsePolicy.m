@@ -294,3 +294,37 @@ NSArray *LCUpdaterBrowseSortedItems(NSArray *items,
     }
     return sorted;
 }
+
+BOOL LCUpdaterSnapshotApplyShouldDedupe(
+    BOOL wasProvisional,
+    BOOL provisional,
+    NSString *signature,
+    NSString *lastSignature) {
+    return !wasProvisional && !provisional &&
+        signature.length > 0 &&
+        [signature isEqualToString:lastSignature];
+}
+
+BOOL LCUpdaterRefreshResultSettled(
+    BOOL isLatestPublished,
+    BOOL refreshInFlight,
+    NSUInteger snapshotGeneration,
+    NSUInteger currentGeneration) {
+    return isLatestPublished && !refreshInFlight &&
+        snapshotGeneration == currentGeneration;
+}
+
+BOOL LCUpdaterSourcesEmptyStateIsLoading(
+    BOOL hasSnapshot,
+    BOOL provisional,
+    BOOL snapshotStale,
+    NSUInteger configuredCount,
+    NSUInteger shownCount) {
+    return shownCount == 0 && configuredCount > 0 &&
+        (!hasSnapshot || provisional || snapshotStale);
+}
+
+BOOL LCUpdaterGitHubRateLimitPausesCoreChecks(
+    BOOL searchEndpoint) {
+    return !searchEndpoint;
+}

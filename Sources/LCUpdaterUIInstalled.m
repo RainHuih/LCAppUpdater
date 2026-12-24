@@ -138,6 +138,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     /// Unpublished disk-cache paint (see Browse): display
     /// only, replaced by the first publish.
     BOOL _provisionalSnapshot;
+    BOOL _contentLoadInFlight;
+    NSDate *_lastContentLoadCompletion;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -266,6 +268,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         // background refresh. A full manualRefresh here re-downloaded
         // every source while the page sat on "Reading Installed Apps".
         __weak typeof(self) weakSelf = self;
+        _contentLoadInFlight = YES;
         [[LCUpdaterService sharedService]
             loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
                 LCUpdaterInstalledViewController *controller = weakSelf;
@@ -274,6 +277,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                 }
                 [[LCUpdaterService sharedService]
                     refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+                        LCUpdaterInstalledViewController *inner = weakSelf;
+                        if (inner) {
+                            inner->_contentLoadInFlight = NO;
+                            inner->_lastContentLoadCompletion =
+                                [NSDate date];
+                        }
                         if (snapshot == [LCUpdaterService
                                 sharedService].latestSnapshot) {
                             [[LCUpdaterUI sharedUI]
@@ -299,6 +308,79 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         [self refreshControlMenus];
         [self reloadContent];
     }
+    [self ensureContentLoaded];
+}
+
+/// Mirroring Browse: a snapshot that already existed at
+/// viewDidLoad (Core's disk-cache publish) skipped the
+/// cold load entirely, so an errored/stale source sat
+/// unretried on Installed until a manual pull, however
+/// often the page appeared. Complete-and-fresh returns;
+/// anything else runs the throttled cache-first load.
+- (void)ensureContentLoaded {
+    if (_contentLoadInFlight || _manualRefreshInFlight ||
+        _autoLinkInFlight) {
+        return;
+    }
+    NSUInteger savedCount =
+        [[LCUpdaterService sharedService] jsonSourceURLs].count +
+        [[LCUpdaterService sharedService] gitHubRepos].count;
+    NSUInteger statusCount = _snapshot
+        ? _snapshot.jsonStatuses.count +
+              _snapshot.gitHubStatuses.count
+        : 0;
+    if (_snapshot && !_provisionalSnapshot &&
+        statusCount >= savedCount) {
+        NSTimeInterval ttl = LCUpdaterSourceCacheTTL();
+        NSDate *now = [NSDate date];
+        BOOL needsRetry = NO;
+        for (LCSourceStatus *status in
+             [(_snapshot.jsonStatuses ?: @[])
+                 arrayByAddingObjectsFromArray:
+                     _snapshot.gitHubStatuses ?: @[]]) {
+            if (!status.enabled) {
+                continue;
+            }
+            if (status.errorMessage.length ||
+                !status.lastRefresh || ttl <= 0 ||
+                [now timeIntervalSinceDate:status.lastRefresh] >=
+                    ttl) {
+                needsRetry = YES;
+                break;
+            }
+        }
+        if (!needsRetry) {
+            return;
+        }
+    }
+    if (_lastContentLoadCompletion &&
+        [[NSDate date]
+            timeIntervalSinceDate:_lastContentLoadCompletion] < 60) {
+        return;
+    }
+    _contentLoadInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterService sharedService]
+        loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (cached) {
+            [controller applyProvisionalSnapshot:cached];
+        }
+        [[LCUpdaterService sharedService]
+            refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+            LCUpdaterInstalledViewController *inner = weakSelf;
+            if (inner) {
+                inner->_contentLoadInFlight = NO;
+                inner->_lastContentLoadCompletion = [NSDate date];
+            }
+            if (snapshot ==
+                [LCUpdaterService sharedService].latestSnapshot) {
+                [[LCUpdaterUI sharedUI]
+                    updateBadgeWithSnapshot:snapshot];
+            }
+            [inner applySnapshot:snapshot];
+        }];
+    }];
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -396,12 +478,18 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         }
         snapshot = latest;
     }
+    BOOL wasProvisional = _provisionalSnapshot;
     _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
     [self endRefreshingUnlessManualRefreshInFlight];
     [_topCollapser refreshMetrics];
-    if (!_provisionalSnapshot && signature.length &&
-        [signature isEqualToString:_lastDisplaySignature]) {
+    // Published replaces provisional even with an
+    // identical signature (see Browse): statusOfItem:
+    // identity-checks against _snapshot.updates, which
+    // must be the published snapshot's objects.
+    if (LCUpdaterSnapshotApplyShouldDedupe(
+            wasProvisional, provisional, signature,
+            _lastDisplaySignature)) {
         // Badge-poll tick with no display change. Keep the old
         // snapshot object: displayed items are its objects and
         // statusOfItem: identity-checks against _snapshot.updates.
@@ -686,8 +774,13 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     // completion must not end a newer manual refresh's.
     NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
+    // Settled, not plain refreshAll: an early-released
+    // waiter holds the pre-fetch base while the stale
+    // rebuild runs, and planning from that base binds
+    // apps to sources that already moved (or misses the
+    // ones the rebuild is about to load).
     [[LCUpdaterService sharedService]
-        refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+        refreshAllSettledWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterInstalledViewController *controller = weakSelf;
         if (!controller) {
             return;
@@ -704,9 +797,21 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         // library binds apps to sources that already moved.
         LCUpdaterSnapshot *latest =
             [LCUpdaterService sharedService].latestSnapshot;
-        if (latest) {
-            snapshot = latest;
+        if (!latest ||
+            latest.stateGeneration <
+                [[LCUpdaterService sharedService]
+                    stateGeneration]) {
+            // Nothing published, or the settled re-joins
+            // exhausted against continuous state changes
+            // and the latest publish still predates the
+            // current configuration: planning from it
+            // would bind from stale data. The publish
+            // broadcast paints the page, and the user can
+            // re-run Auto-Link from it.
+            [controller applySnapshot:snapshot];
+            return;
         }
+        snapshot = latest;
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
         [controller presentAutoLinkPlanForUnmatched:originalUnmatched
@@ -1048,7 +1153,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     }
     NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
-    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+    // Settled, mirroring Browse: no spinner-down on an
+    // early-released base while the rebuild runs.
+    [[LCUpdaterService sharedService] refreshAllSettledWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterInstalledViewController *controller = weakSelf;
         if (!controller) {
             return;

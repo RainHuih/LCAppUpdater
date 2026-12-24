@@ -729,10 +729,16 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         }
         snapshot = latest;
     }
+    BOOL wasProvisional = _provisionalSnapshot;
     _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
-    if (!_retrying && !_provisionalSnapshot && signature.length &&
-        [signature isEqualToString:_lastDisplaySignature]) {
+    // A published snapshot must replace a provisional
+    // cache paint even with an identical signature: the
+    // displayed objects (and identity checks against
+    // them) still describe the cache paint until the swap.
+    if (!_retrying && LCUpdaterSnapshotApplyShouldDedupe(
+            wasProvisional, provisional, signature,
+            _lastDisplaySignature)) {
         [self endRefreshingUnlessManualRefreshInFlight];
         // Empty-state unstick: ensureContentLoaded /
         // manualRefresh set the Loading empty state via
@@ -969,7 +975,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
                                        delay:90
                              graceRechecked:NO];
     __weak typeof(self) weakSelf = self;
-    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+    // Settled: an early-released base must not end the
+    // spinner (or flip the empty state) while the rebuild
+    // that actually re-fetches is still running.
+    [[LCUpdaterService sharedService] refreshAllSettledWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterBrowseViewController *controller = weakSelf;
         if (!controller) { return; }
         if (controller->_manualRefreshGeneration == generation) {

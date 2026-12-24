@@ -74,6 +74,8 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     // Manual-refresh spinner ownership, mirroring Browse.
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
+    BOOL _provisionalSnapshot;
+    NSUInteger _sourcesChangedGeneration;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -87,6 +89,32 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     [_refresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
+    if (!_snapshot) {
+        // Cold start, mirroring Browse/Installed: paint
+        // the disk caches provisionally, then a
+        // TTL-respecting refresh. Without this Manage sat
+        // on "No JSON Sources / No GitHub Repositories"
+        // (counts 0) until some other page's refresh
+        // published, however many sources were configured.
+        __weak typeof(self) weakSelf = self;
+        [[LCUpdaterService sharedService]
+            loadCachedSnapshotWithCompletion:^(LCUpdaterSnapshot *cached) {
+            LCUpdaterSourcesViewController *controller = weakSelf;
+            if (cached) {
+                [controller applyProvisionalSnapshot:cached];
+            }
+            [[LCUpdaterService sharedService]
+                refreshAllIfNeededWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+                LCUpdaterSourcesViewController *inner = weakSelf;
+                if (snapshot ==
+                    [LCUpdaterService sharedService].latestSnapshot) {
+                    [[LCUpdaterUI sharedUI]
+                        updateBadgeWithSnapshot:snapshot];
+                }
+                [inner applySnapshot:snapshot];
+            }];
+        }];
+    }
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
@@ -121,7 +149,64 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
 }
 - (void)sourcesChanged {
     [_refresh beginRefreshing];
+    // This spinner had no owner and no watchdog: it ended
+    // only if a later applySnapshot happened to run, so a
+    // lost/superseded publish spun it forever. Arm the
+    // same bounded watchdog shape as manual refresh
+    // (re-arm while the service is busy, 240 s cap, one
+    // grace recheck); it never ends a manual spinner.
+    NSUInteger generation = ++_sourcesChangedGeneration;
+    [self armSourcesChangedWatchdogGeneration:generation
+                                    startedAt:[NSDate date]
+                                        delay:90
+                              graceRechecked:NO];
+    if (_snapshot) {
+        // Reflect the new configuration immediately:
+        // deleted rows stay deleted and added sources get
+        // a placeholder row instead of waiting for the
+        // rebuild publish (an early-released base apply
+        // used to resurrect the deleted row here).
+        _snapshot = [self displaySnapshotForSnapshot:_snapshot
+                                         provisional:_provisionalSnapshot];
+        _lastDisplaySignature = nil;
+        _displayMap = LCUpdaterSourceDisplayMap(_snapshot);
+    }
     [self.tableView reloadData];
+}
+
+- (void)armSourcesChangedWatchdogGeneration:(NSUInteger)generation
+                                  startedAt:(NSDate *)startedAt
+                                      delay:(NSTimeInterval)delay
+                            graceRechecked:(BOOL)graceRechecked {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        LCUpdaterSourcesViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_sourcesChangedGeneration != generation) {
+            return;
+        }
+        NSTimeInterval elapsed =
+            [[NSDate date] timeIntervalSinceDate:startedAt];
+        if (elapsed < 240 &&
+            ([LCUpdaterService sharedService].refreshInFlight ||
+             [LCUpdaterService sharedService]
+                 .singleSourceRefreshInFlight)) {
+            [controller armSourcesChangedWatchdogGeneration:generation
+                                                  startedAt:startedAt
+                                                      delay:MIN(30.0, 240 - elapsed)
+                                            graceRechecked:NO];
+            return;
+        }
+        if (elapsed < 240 && !graceRechecked) {
+            [controller armSourcesChangedWatchdogGeneration:generation
+                                                  startedAt:startedAt
+                                                      delay:MIN(2.0, 240 - elapsed)
+                                            graceRechecked:YES];
+            return;
+        }
+        [controller endRefreshingUnlessManualRefreshInFlight];
+    });
 }
 - (void)removeSourceFromDisplay:(LCSourceStatus *)status {
     if (!_snapshot || !status) {
@@ -228,14 +313,160 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     return generation;
 }
 
+/// Display copy reconciled with the configured source
+/// list: statuses for sources no longer configured are
+/// dropped (a stale/early-released base must not
+/// resurrect a deleted row), and configured sources the
+/// snapshot does not account for yet (provisional cache
+/// paint omits cache-less sources; a stale base predates
+/// an addition) get a placeholder row, so counts and
+/// empty states never claim configured sources do not
+/// exist. Returns the snapshot itself when it already
+/// matches the configuration exactly.
+- (LCUpdaterSnapshot *)displaySnapshotForSnapshot:(LCUpdaterSnapshot *)snapshot
+                                      provisional:(BOOL)provisional {
+    if (!snapshot) {
+        return nil;
+    }
+    LCUpdaterService *service = [LCUpdaterService sharedService];
+    NSMutableSet<NSString *> *jsonKeys = [NSMutableSet set];
+    for (NSURL *url in [service jsonSourceURLs]) {
+        NSString *key =
+            LCUpdaterCanonicalJSONSourceKey(url.absoluteString);
+        [jsonKeys addObject:key.length ? key
+                                       : url.absoluteString ?: @""];
+    }
+    NSMutableSet<NSString *> *repoNames = [NSMutableSet set];
+    for (LCGitHubRepo *repo in [service gitHubRepos]) {
+        [repoNames addObject:repo.fullName.lowercaseString ?: @""];
+    }
+    NSMutableArray<LCSourceStatus *> *json = [NSMutableArray array];
+    NSMutableSet<NSString *> *shownJSON = [NSMutableSet set];
+    for (LCSourceStatus *status in snapshot.jsonStatuses ?: @[]) {
+        NSString *key =
+            LCUpdaterCanonicalJSONSourceKey(status.url.absoluteString);
+        key = key.length ? key : status.url.absoluteString ?: @"";
+        if ([jsonKeys containsObject:key]) {
+            [json addObject:status];
+            [shownJSON addObject:key];
+        }
+    }
+    NSMutableArray<LCSourceStatus *> *github = [NSMutableArray array];
+    NSMutableSet<NSString *> *shownRepos = [NSMutableSet set];
+    for (LCSourceStatus *status in snapshot.gitHubStatuses ?: @[]) {
+        NSString *name = status.gitHubFullName.lowercaseString ?: @"";
+        if ([repoNames containsObject:name]) {
+            [github addObject:status];
+            [shownRepos addObject:name];
+        }
+    }
+    BOOL changed = json.count != snapshot.jsonStatuses.count ||
+        github.count != snapshot.gitHubStatuses.count;
+    BOOL incomplete = provisional ||
+        snapshot.stateGeneration < [service stateGeneration];
+    if (incomplete) {
+        for (NSURL *url in [service jsonSourceURLs]) {
+            NSString *key =
+                LCUpdaterCanonicalJSONSourceKey(url.absoluteString);
+            key = key.length ? key : url.absoluteString ?: @"";
+            if ([shownJSON containsObject:key]) {
+                continue;
+            }
+            LCSourceStatus *placeholder =
+                [[LCSourceStatus alloc] init];
+            placeholder.url = url;
+            placeholder.name = url.host.length
+                ? url.host : LCLocalized(@"JSON Source");
+            placeholder.isGitHub = NO;
+            placeholder.enabled =
+                [service isSourceEnabled:placeholder];
+            placeholder.apps = @[];
+            placeholder.appCount = 0;
+            placeholder.usedCache = YES;
+            [json addObject:placeholder];
+            changed = YES;
+        }
+        for (LCGitHubRepo *repo in [service gitHubRepos]) {
+            if ([shownRepos containsObject:
+                    repo.fullName.lowercaseString ?: @""]) {
+                continue;
+            }
+            LCSourceStatus *placeholder =
+                [[LCSourceStatus alloc] init];
+            placeholder.url = repo.pageURL;
+            placeholder.name = repo.displayName.length
+                ? repo.displayName : repo.fullName;
+            placeholder.isGitHub = YES;
+            placeholder.gitHubFullName = repo.fullName;
+            placeholder.boundBundleIdentifier =
+                repo.bundleIdentifier;
+            placeholder.enabled =
+                [service isSourceEnabled:placeholder];
+            placeholder.apps = @[];
+            placeholder.appCount = 0;
+            placeholder.usedCache = YES;
+            [github addObject:placeholder];
+            changed = YES;
+        }
+        NSComparator byName =
+            ^NSComparisonResult(LCSourceStatus *a, LCSourceStatus *b) {
+                return [a.name localizedStandardCompare:b.name];
+            };
+        [json sortUsingComparator:byName];
+        [github sortUsingComparator:byName];
+    }
+    if (!changed) {
+        return snapshot;
+    }
+    LCUpdaterSnapshot *display = [[LCUpdaterSnapshot alloc] init];
+    display.installedApps = snapshot.installedApps;
+    display.unmatchedApps = snapshot.unmatchedApps;
+    display.updates = snapshot.updates;
+    display.upToDate = snapshot.upToDate;
+    NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
+    for (LCSourceStatus *status in
+         [json arrayByAddingObjectsFromArray:github]) {
+        if (status.enabled) {
+            [library addObjectsFromArray:status.apps ?: @[]];
+        }
+    }
+    display.library = library;
+    display.jsonStatuses = json;
+    display.gitHubStatuses = github;
+    display.refreshedAt = snapshot.refreshedAt;
+    display.updateCount = snapshot.updateCount;
+    display.stateGeneration = snapshot.stateGeneration;
+    return display;
+}
+
+- (void)applyProvisionalSnapshot:(LCUpdaterSnapshot *)snapshot {
+    if (!snapshot || (_snapshot && !_provisionalSnapshot)) {
+        return;
+    }
+    [self applySnapshot:snapshot provisional:YES];
+}
+
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    [self applySnapshot:snapshot provisional:NO];
+}
+
+- (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
+          provisional:(BOOL)provisional {
     // Only the published snapshot may be shown, mirroring
     // Browse: substitute the published one for an
     // unpublished/superseded completion; with nothing
-    // published yet, keep the current page.
+    // published yet, keep the current page. The explicit
+    // provisional paint is the one exception (disk cache
+    // at cold start), and a publish that landed first
+    // wins over it.
     LCUpdaterSnapshot *latest =
         [LCUpdaterService sharedService].latestSnapshot;
-    if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
+    if (provisional && latest) {
+        provisional = NO;
+        snapshot = latest;
+    }
+    if (!provisional &&
+        !LCUpdaterSnapshotIsPublished(snapshot, latest)) {
         if (!latest) {
             [self endRefreshingUnlessManualRefreshInFlight];
             [self.tableView reloadData];
@@ -246,12 +477,22 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     // C08: badge-poll ticks with no display change skip the
     // reload entirely (Browse/Installed already dedupe this way);
     // same source rows in same order reload visible rows only.
+    // A published snapshot still replaces a provisional
+    // paint with an identical signature.
+    BOOL wasProvisional = _provisionalSnapshot;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
     [self endRefreshingUnlessManualRefreshInFlight];
-    if (_snapshot && signature.length &&
-        [signature isEqualToString:_lastDisplaySignature]) {
+    if (_snapshot && LCUpdaterSnapshotApplyShouldDedupe(
+            wasProvisional, provisional, signature,
+            _lastDisplaySignature)) {
         return;
     }
+    _provisionalSnapshot = provisional;
+    LCUpdaterSnapshot *display =
+        [self displaySnapshotForSnapshot:snapshot
+                             provisional:provisional];
+    BOOL reconciled = display != snapshot;
+    snapshot = display;
     NSMutableArray<NSString *> *oldKeys = [NSMutableArray array];
     for (LCSourceStatus *status in _snapshot.jsonStatuses ?: @[]) {
         [oldKeys addObject:LCUpdaterSourceKeyForStatus(status) ?: @""];
@@ -261,7 +502,10 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     }
     BOOL hadSnapshot = _snapshot != nil;
     _snapshot = snapshot;
-    _lastDisplaySignature = signature;
+    // A reconciled display (placeholder/filtered rows)
+    // must not let the next settled publish dedupe away
+    // on the incoming snapshot's signature.
+    _lastDisplaySignature = reconciled ? nil : signature;
     _displayMap = LCUpdaterSourceDisplayMap(_snapshot);
     NSMutableArray<NSString *> *newKeys = [NSMutableArray array];
     for (LCSourceStatus *status in _snapshot.jsonStatuses ?: @[]) {
@@ -285,7 +529,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     [_refresh beginRefreshing];
     NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
-    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+    // Settled: no spinner-down on an early-released base
+    // while the rebuild runs (see Browse).
+    [[LCUpdaterService sharedService] refreshAllSettledWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterSourcesViewController *controller = weakSelf;
         if (!controller) {
             return;
@@ -367,6 +613,28 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     if (items.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
         BOOL json = indexPath.section == 1;
+        NSUInteger configured = json
+            ? [[LCUpdaterService sharedService] jsonSourceURLs].count
+            : [[LCUpdaterService sharedService] gitHubRepos].count;
+        BOOL stale = _snapshot &&
+            _snapshot.stateGeneration <
+                [[LCUpdaterService sharedService] stateGeneration];
+        if (LCUpdaterSourcesEmptyStateIsLoading(
+                _snapshot != nil, _provisionalSnapshot, stale,
+                configured, items.count)) {
+            // Configured sources exist but no settled
+            // snapshot accounts for them yet: Loading,
+            // never "No sources" with an Add action.
+            [empty configureSymbol:@"arrow.clockwise"
+                             title:LCLocalized(@"Loading sources")
+                            detail:nil
+                       actionTitle:nil];
+            empty.actionHandler = nil;
+            [empty setSecondaryActionTitle:nil handler:nil];
+            [empty setRecommendedSourcesVisible:NO
+                               onSourcesChanged:nil];
+            return empty;
+        }
         [empty configureSymbol:json ? @"doc.text" : @"chevron.left.forwardslash.chevron.right"
                          title:json ? LCLocalized(@"No JSON Sources") : LCLocalized(@"No GitHub Repositories")
                         detail:LCLocalized(@"Add sources to browse apps and check for updates.")
@@ -967,7 +1235,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     [_refresh beginRefreshing];
     NSUInteger generation = [self beginManualRefreshOwnership];
     __weak typeof(self) weakSelf = self;
-    [[LCUpdaterService sharedService] refreshAllWithCompletion:^(LCUpdaterSnapshot *snapshot) {
+    [[LCUpdaterService sharedService] refreshAllSettledWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterSourceDetailViewController *controller = weakSelf;
         if (!controller) {
             return;
