@@ -117,15 +117,30 @@ LCUpdaterRangeProbeDecision LCUpdaterRangeProbeDecide(
 /// server stopped honouring ranges (or the resource changed
 /// under If-Range) — the body is the whole file and must never
 /// be written at an offset.
+/// Whether an ETag is weak (`W/"..."`). A weak ETag only
+/// promises semantic equivalence, not byte identity, so it can
+/// never prove spliced chunks are one version; nor is it a
+/// legal If-Range validator. It must not be the sole validator
+/// for the range path.
+BOOL LCUpdaterRangeETagIsWeak(NSString *_Nullable eTag);
+/// The ETag usable as a range validator: the value itself when
+/// strong, nil when weak/empty/missing. Callers store/send only
+/// this form, so a weak ETag behaves as no ETag (Last-Modified
+/// may still validate; neither means single-connection).
+NSString *_Nullable LCUpdaterRangeUsableETag(
+    NSString *_Nullable eTag);
+
 /// Whether a chunk response provably carries the same resource
 /// version the probe measured. Chunks are spliced into one
 /// file, so without a validator a resource replaced mid-download
 /// (same total, different bytes) would assemble a corrupt mix
-/// of two versions. The probe must have captured an ETag or a
-/// Last-Modified, and the chunk response must repeat it exactly;
-/// no validator on either side is never a match. Callers gate
-/// the whole range path on this: no probe validator means
-/// single-connection, a mismatching chunk means fall back.
+/// of two versions. The probe must have captured a strong ETag
+/// or a Last-Modified, and the chunk response must repeat it
+/// exactly; a weak probe ETag is ignored (Last-Modified is
+/// consulted instead), and no validator on either side is
+/// never a match. Callers gate the whole range path on this:
+/// no usable probe validator means single-connection, a
+/// mismatching chunk means fall back.
 BOOL LCUpdaterRangeValidatorsMatch(NSString *_Nullable probeETag,
                                    NSString *_Nullable probeLastModified,
                                    NSString *_Nullable chunkETag,

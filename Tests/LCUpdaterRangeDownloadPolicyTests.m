@@ -211,6 +211,43 @@ int main(void) {
                   @"\"xyz\"", @"Wed, 24 Dec 2026 00:00:00 GMT"),
               "validator etag wins over last-modified");
 
+        // Weak ETag: semantic equivalence only, never proof of
+        // byte identity, so it cannot be the sole validator.
+        CHECK(LCUpdaterRangeETagIsWeak(@"W/\"abc\""),
+              "weak etag detected");
+        CHECK(LCUpdaterRangeETagIsWeak(@" W/\"abc\" "),
+              "weak etag with spaces detected");
+        CHECK(!LCUpdaterRangeETagIsWeak(@"\"abc\""),
+              "strong etag not weak");
+        CHECK(!LCUpdaterRangeETagIsWeak(nil),
+              "missing etag not weak");
+        CHECK(LCUpdaterRangeUsableETag(@"W/\"abc\"") == nil,
+              "weak etag unusable alone");
+        CHECK([LCUpdaterRangeUsableETag(@"\"abc\"")
+                  isEqualToString:@"\"abc\""],
+              "strong etag usable as-is");
+        CHECK(LCUpdaterRangeUsableETag(@"") == nil &&
+              LCUpdaterRangeUsableETag(nil) == nil,
+              "empty/missing etag unusable");
+        // Weak-only probe: even an identical weak chunk tag
+        // never matches — caller must go single-connection.
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"W/\"abc\"", nil, @"W/\"abc\"", nil),
+              "validator weak etag alone never matches");
+        // Weak ETag + Last-Modified: LM is the validator.
+        CHECK(LCUpdaterRangeValidatorsMatch(
+                  @"W/\"abc\"", @"Wed, 24 Dec 2026 00:00:00 GMT",
+                  @"W/\"xyz\"", @"Wed, 24 Dec 2026 00:00:00 GMT"),
+              "validator weak etag falls through to last-modified");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"W/\"abc\"", @"Wed, 24 Dec 2026 00:00:00 GMT",
+                  @"W/\"abc\"", @"Wed, 24 Dec 2026 01:00:00 GMT"),
+              "validator weak etag last-modified mismatch rejected");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  @"W/\"abc\"", @"Wed, 24 Dec 2026 00:00:00 GMT",
+                  @"W/\"abc\"", nil),
+              "validator weak etag chunk last-modified missing rejected");
+
         // Chunk failure decisions.
         CHECK(LCUpdaterRangeChunkFailureDecide(200, NO, 1) ==
                   LCUpdaterRangeChunkFallBackToSingle,

@@ -1895,8 +1895,12 @@ static NSString *LCUpdaterIndexBundleForDeclared(
                       [self effectiveDownloadURLForDownload:download]];
     [request setValue:rangeHeader forHTTPHeaderField:@"Range"];
     [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-    NSString *validator = download.multiETag.length
-        ? download.multiETag : download.multiLastModified;
+    // If-Range requires a strong validator: a weak ETag must
+    // never be sent (a compliant server answers 200, a lax one
+    // may splice versions), so fall through to Last-Modified.
+    NSString *usableETag = LCUpdaterRangeUsableETag(download.multiETag);
+    NSString *validator = usableETag.length
+        ? usableETag : download.multiLastModified;
     if (validator.length) {
         [request setValue:validator forHTTPHeaderField:@"If-Range"];
     }
@@ -4859,6 +4863,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return failed;
     }
     LCUpdaterAppDownload *existing = _byURL[key];
+    BOOL restartMultiAfterAttach = NO;
     if (existing &&
         (existing.state == LCUpdaterAppDownloadStateDownloading ||
          existing.state == LCUpdaterAppDownloadStatePaused ||
@@ -4870,9 +4875,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // fails a good download — or worse, passes bytes the
         // source no longer declares. Adopt any declared value
         // the new request carries; an undeclared field keeps the
-        // existing one. A size change on a paused multi-thread
-        // download invalidates its chunk plan, so that partial
-        // is discarded and the resume re-probes/restarts.
+        // existing one. A size change on a multi-thread
+        // download invalidates its chunk plan (planned against
+        // the old total), paused or in flight alike, so that
+        // partial is discarded and the download re-probes /
+        // restarts against the corrected metadata. Adopting
+        // only expectedSize/SHA mid-flight would splice the
+        // old-total plan and then verify/archive wrong bytes.
         NSNumber *newSize =
             LCUpdaterNormalizedDeclaredSize(request.expectedSize);
         NSString *newSHA =
@@ -4888,11 +4897,19 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 existing.expectedBytes = newSize.longLongValue;
             }
         }
-        if (sizeChanged && existing.multiTotalBytes > 0 &&
-            existing.state != LCUpdaterAppDownloadStateDownloading) {
-            [self discardMultiDownload:existing];
-            existing.receivedBytes = 0;
-            existing.expectedBytes = newSize.longLongValue;
+        if (sizeChanged && existing.multiTotalBytes > 0) {
+            if (existing.state ==
+                    LCUpdaterAppDownloadStateDownloading) {
+                // Restart after the attach below registers its
+                // waiter: startTask can complete synchronously
+                // (disk precheck), and that completion must
+                // reach the new waiter too.
+                restartMultiAfterAttach = YES;
+            } else {
+                [self discardMultiDownload:existing];
+                existing.receivedBytes = 0;
+                existing.expectedBytes = newSize.longLongValue;
+            }
         }
     }
     if (existing) {
@@ -4905,6 +4922,26 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     _waitersByURL[key] = waiters;
                 }
                 [waiters addObject:[completion copy]];
+            }
+            if (restartMultiAfterAttach) {
+                // Corrected declared size invalidated the chunk
+                // plan: stop the in-flight chunks (generation
+                // bump in discard makes their callbacks no-ops),
+                // drop the partial, and restart fresh — the
+                // same discard+re-probe the paused path gets on
+                // resume, done now because no resume is coming.
+                LCUpdaterLog(@"Download size corrected mid-flight, "
+                             @"restarting: %@ %@",
+                             existing.appName, existing.version);
+                [self discardMultiDownload:existing];
+                existing.receivedBytes = 0;
+                existing.expectedBytes =
+                    existing.expectedSize.longLongValue;
+                existing.speedBytesPerSecond = 0;
+                existing.lastSpeedSampleTime = 0;
+                existing.lastSpeedSampleBytes = 0;
+                [self startTaskForDownload:existing resumeData:nil];
+                [self postChangeNotification];
             }
             return existing;
         }
@@ -5037,10 +5074,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     if (!resumeData.length && download.multiTotalBytes > 0 &&
         download.multiPartialPath.length) {
-        if (!download.multiETag.length &&
+        if (!LCUpdaterRangeUsableETag(download.multiETag).length &&
             !download.multiLastModified.length) {
-            // Partial assembled without a validator (pre-fix
-            // record, or a probe that captured none): its chunks
+            // Partial assembled without a usable validator
+            // (pre-fix record, weak-ETag-only, or a probe that
+            // captured none): its chunks
             // cannot be proven to be one resource version, and
             // resuming would splice in more. Discard it and let
             // the fresh path below re-probe (which now requires
@@ -5168,6 +5206,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                              @"The download size does not match the source metadata.", nil)];
         return;
     }
+    // A weak ETag is no validator (semantic equivalence only,
+    // not byte identity): normalize it away so the gate, the
+    // stored state and If-Range all see only a strong ETag or
+    // Last-Modified. Weak-only therefore goes single-connection.
+    eTag = LCUpdaterRangeUsableETag(eTag);
     if (!eTag.length && !lastModified.length) {
         // No validator: chunks could splice two versions of a
         // same-size resource replaced mid-download. Ranges are
@@ -5447,6 +5490,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.multiChunks = nil;
     download.multiCompletedChunks = nil;
     download.multiActiveChunks = nil;
+    // Same validator/URL cleanup as discardMultiDownload: a
+    // stage failure lands in Failed, and its retry must probe
+    // fresh, not send If-Range / fetch the stale resolved URL
+    // from the finished attempt. Staging needs none of these.
+    download.multiETag = nil;
+    download.multiLastModified = nil;
+    download.multiResolvedURL = nil;
+    download.multiRetryPendingChunks = nil;
     [self clearResumeMapEntryForDownload:download];
     download.resumeFileName = nil;
     if (![self stageFinishedFileAtPath:partial download:download]) {

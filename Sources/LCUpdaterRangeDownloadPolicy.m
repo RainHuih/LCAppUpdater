@@ -194,18 +194,39 @@ LCUpdaterRangeProbeDecision LCUpdaterRangeProbeDecide(
     return LCUpdaterRangeProbeUseRanges;
 }
 
+BOOL LCUpdaterRangeETagIsWeak(NSString *eTag) {
+    if (![eTag isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSString *trimmed = [eTag stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    // RFC 9110 weak form is `W/"..."` (case-sensitive), but a
+    // lowercase `w/` can only be a weak tag too — a strong
+    // opaque tag is quoted — so treat both as weak.
+    return [trimmed hasPrefix:@"W/"] || [trimmed hasPrefix:@"w/"];
+}
+
+NSString *LCUpdaterRangeUsableETag(NSString *eTag) {
+    if (![eTag isKindOfClass:[NSString class]] || !eTag.length ||
+        LCUpdaterRangeETagIsWeak(eTag)) {
+        return nil;
+    }
+    return eTag;
+}
+
 BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
                                    NSString *probeLastModified,
                                    NSString *chunkETag,
                                    NSString *chunkLastModified) {
-    // ETag is the stronger validator: when the probe captured
-    // one, the chunk must repeat it byte-for-byte (a weak ETag
-    // still identifies the version here; If-Range separately
-    // makes a compliant server answer 200 for a weak validator,
-    // which the chunk validation falls back on). Last-Modified
-    // is only consulted when no ETag exists on the probe.
-    if (probeETag.length) {
-        return [chunkETag isEqualToString:probeETag];
+    // A strong ETag is the stronger validator: when the probe
+    // captured one, the chunk must repeat it byte-for-byte. A
+    // weak ETag (W/"...") does not guarantee byte identity —
+    // the same weak tag may cover different bytes — so it is
+    // treated as no ETag and Last-Modified is consulted
+    // instead; weak-only means no match, ever.
+    NSString *usableProbeETag = LCUpdaterRangeUsableETag(probeETag);
+    if (usableProbeETag.length) {
+        return [chunkETag isEqualToString:usableProbeETag];
     }
     if (probeLastModified.length) {
         return [chunkLastModified isEqualToString:probeLastModified];
