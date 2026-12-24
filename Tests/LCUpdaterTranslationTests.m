@@ -291,6 +291,33 @@ int main(void) {
               downgradedBack[@"max_completion_tokens"] == nil,
               "downgrade swaps back when gateway rejects "
               "max_completion_tokens");
+        // Budget is 3: one per parameter a body can carry.
+        // A gateway rejecting temperature, reasoning_effort
+        // and max_tokens one at a time must negotiate all
+        // three instead of tripping the breaker on the
+        // third rejection.
+        CHECK(LCUpdaterTranslationDowngradeBudget() == 3,
+              "downgrade budget is 3");
+        NSDictionary *step1 = LCUpdaterTranslationDowngradedBody(
+            @"Unsupported parameter: 'temperature'", geminiBody);
+        NSDictionary *step2 = LCUpdaterTranslationDowngradedBody(
+            @"Unknown parameter: 'reasoning_effort'", step1);
+        NSDictionary *step3 = LCUpdaterTranslationDowngradedBody(
+            @"Unsupported parameter: 'max_tokens'. Use "
+            @"'max_completion_tokens' instead.", step2);
+        CHECK(step1 && step1[@"temperature"] == nil &&
+              step1[@"reasoning_effort"] != nil &&
+              step1[@"max_tokens"] != nil,
+              "downgrade step 1 of 3 drops temperature only");
+        CHECK(step2 && step2[@"temperature"] == nil &&
+              step2[@"reasoning_effort"] == nil &&
+              step2[@"max_tokens"] != nil,
+              "downgrade step 2 of 3 drops reasoning_effort");
+        CHECK(step3 && step3[@"temperature"] == nil &&
+              step3[@"reasoning_effort"] == nil &&
+              step3[@"max_tokens"] == nil &&
+              [step3[@"max_completion_tokens"] isEqual:@8192],
+              "downgrade step 3 of 3 swaps max_tokens");
         CHECK(LCUpdaterTranslationDowngradedBody(
                   @"HTTP 500: server error", customBody) == nil,
               "ordinary error does not downgrade");
@@ -1482,6 +1509,62 @@ int main(void) {
         CHECK(LCUpdaterTranslationAutoRetryDelay(
                   @"HTTP 500: server error") == 0,
               "ordinary failure has no retry delay");
+
+        // Breaker auto-retry cap: 2 retries per fingerprint
+        // + text, then no more arming (manual stays free).
+        // Queue-full / config-changed never count.
+        CHECK(LCUpdaterTranslationMaxBreakerAutoRetries() == 2,
+              "breaker auto-retry cap is 2");
+        CHECK(LCUpdaterTranslationAutoRetryCapAllows(storm, 0) &&
+              LCUpdaterTranslationAutoRetryCapAllows(storm, 1),
+              "account breaker retries 1-2 allowed");
+        CHECK(!LCUpdaterTranslationAutoRetryCapAllows(storm, 2) &&
+              !LCUpdaterTranslationAutoRetryCapAllows(storm, 3),
+              "account breaker retry cap stops re-arming");
+        CHECK(LCUpdaterTranslationAutoRetryCapAllows(
+                  @"HTTP 429: too many requests", 1) &&
+              !LCUpdaterTranslationAutoRetryCapAllows(
+                  @"HTTP 429: too many requests", 2),
+              "rate-limit breaker shares the cap");
+        CHECK(LCUpdaterTranslationAutoRetryCapAllows(
+                  @"Translation queue is full, try again later",
+                  99),
+              "queue-full retry ignores breaker cap");
+        CHECK(LCUpdaterTranslationAutoRetryCapAllows(
+                  @"Translation configuration changed", 99),
+              "config-changed retry ignores breaker cap");
+        CHECK(!LCUpdaterTranslationAutoRetryCapAllows(
+                  @"HTTP 500: server error", 0),
+              "ordinary failure never arms auto retry");
+        // Retry key identity: same fingerprint+text is one
+        // budget; a config fix (new fingerprint) or edited
+        // text is a fresh one; nil inputs still key stably.
+        NSString *retryKeyA =
+            LCUpdaterTranslationAutoRetryKey(@"fp-a", @"notes");
+        CHECK([retryKeyA isEqualToString:
+                  LCUpdaterTranslationAutoRetryKey(
+                      @"fp-a", @"notes")],
+              "auto-retry key stable for fingerprint+text");
+        CHECK(![retryKeyA isEqualToString:
+                  LCUpdaterTranslationAutoRetryKey(
+                      @"fp-b", @"notes")],
+              "auto-retry key changes with fingerprint");
+        CHECK(![retryKeyA isEqualToString:
+                  LCUpdaterTranslationAutoRetryKey(
+                      @"fp-a", @"other notes")],
+              "auto-retry key changes with text");
+        CHECK(LCUpdaterTranslationAutoRetryKey(nil, nil).length ==
+                  64,
+              "auto-retry key hashes nil inputs");
+        // Config epoch/fingerprint accessors are readable
+        // and the fingerprint is a stable digest while the
+        // config does not move.
+        CHECK(LCUpdaterTranslationConfigFingerprint().length ==
+                  64 &&
+              [LCUpdaterTranslationConfigFingerprint()
+                  isEqualToString:
+                      LCUpdaterTranslationConfigFingerprint()],
+              "config fingerprint is a stable digest");
 
         // Restore every defaults key touched above.
         for (NSString *key in touchedKeys) {

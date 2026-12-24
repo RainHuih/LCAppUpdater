@@ -8,6 +8,27 @@ Chinese, kept in the language they were originally written in.
 
 ## Unreleased — 2.1-beta.5 (unpublished) / 未发布
 
+- EN: Translation auto-retry is capped at 2 breaker
+  retries per config fingerprint + text (reset on success
+  or a config fix; queue-full/config-changed do not
+  count), and a manual tap that hits the breaker now arms
+  the same cooldown wakeup as auto-translate instead of
+  waiting for a natural reload. A config epoch/fingerprint
+  change clears attempted/retry state and displayed
+  translations on the Versions rows, the Versions
+  description, and the Manage description, then re-autos
+  under the new config. The unsupported-parameter
+  downgrade budget rises from 2 to 3 (temperature,
+  reasoning_effort, and the token-parameter swap).
+- 中文：翻译自动重试按配置指纹 + 文本封顶 2 次熔断重试
+  （成功或修好配置后重置；队列满/配置变更不计数），手动
+  点击撞上熔断时也会像自动翻译一样武装冷却唤醒，不再等
+  自然重载。配置 epoch/指纹变化会清掉 Versions 行、
+  Versions 描述与 Manage 描述的已尝试/重试状态和已显示
+  译文，并按新配置重新自动翻译。不支持参数的降级预算从
+  2 提到 3（temperature、reasoning_effort 与 token 参数
+  互换）。
+
 - EN: #38 follow-up: Google model ids (`models/gemini-…`)
   normalize to the bare name on storage, read, cache key and
   config fingerprint, so the Gemini reasoning budget applies

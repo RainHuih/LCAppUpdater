@@ -725,6 +725,39 @@ NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
     }
 }
 
+NSUInteger LCUpdaterTranslationMaxBreakerAutoRetries(void) {
+    return 2;
+}
+
+BOOL LCUpdaterTranslationAutoRetryCapAllows(
+        NSString *errorMessage,
+        NSUInteger breakerRetriesUsed) {
+    if (!LCUpdaterTranslationFailureAllowsAutoRetry(
+            errorMessage)) {
+        return NO;
+    }
+    if (LCUpdaterTranslationFailureClassify(errorMessage) ==
+        LCUpdaterTranslationFailureClassNone) {
+        // Queue-full / config-changed: a local gate or a
+        // config the user just fixed, never a breaker
+        // verdict — re-auto stays possible at any count.
+        return YES;
+    }
+    return breakerRetriesUsed <
+        LCUpdaterTranslationMaxBreakerAutoRetries();
+}
+
+NSString *LCUpdaterTranslationAutoRetryKey(
+        NSString *configFingerprint, NSString *text) {
+    // Cache-key hashing (length-prefixed, UTF-16LE) with a
+    // domain tag in the origin field: distinct texts and
+    // fingerprints never collide, and the key carries no
+    // source text.
+    return LCUpdaterTranslationCacheKey(
+        text ?: @"", configFingerprint ?: @"",
+        @"auto-retry", nil, nil);
+}
+
 /// Stored breaker message when the breaker is open for this
 /// config fingerprint, else nil (expired breakers clear).
 static NSString *LCAccountBreakerMessageFor(NSString *fingerprint) {
@@ -1389,6 +1422,14 @@ static NSString *LCCurrentFetchFingerprint(void) {
         LCUpdaterTranslationAPIKeyRead() ?: @"",
         LCUpdaterTranslationProvider(),
         LCEffectiveOrigin(), @"models", @"fetch");
+}
+
+uint64_t LCUpdaterTranslationConfigEpoch(void) {
+    return LCCurrentConfigEpoch();
+}
+
+NSString *LCUpdaterTranslationConfigFingerprint(void) {
+    return LCCurrentConfigFingerprint();
 }
 
 /// Whether a Keychain item exists for an account, without
@@ -3085,6 +3126,10 @@ NSDictionary *LCUpdaterTranslationRequestBody(
     return body;
 }
 
+NSUInteger LCUpdaterTranslationDowngradeBudget(void) {
+    return 3;
+}
+
 NSDictionary *LCUpdaterTranslationDowngradedBody(
         NSString *errorMessage, NSDictionary *body) {
     if (!errorMessage.length || !body.count) {
@@ -3866,7 +3911,8 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
                          targetLanguage,
                          LCUpdaterTranslationRequestBody(
                              provider, model, targetLanguage, @""),
-                         2, 2, splitBudget,
+                         LCUpdaterTranslationDowngradeBudget(),
+                         2, splitBudget,
             ^(NSString *part, NSString *error) {
             if (aggregateFinished) {
                 return;

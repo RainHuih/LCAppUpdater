@@ -6078,6 +6078,63 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     void (^_autoRetryReload)(void);
     NSDate *_autoRetryWakeupDate;
     NSUInteger _autoRetryWakeupToken;
+    /// Config epoch/fingerprint the displayed translation
+    /// and auto state belong to. Either moving (settings
+    /// edit, key rotation, backup restore) clears the
+    /// displayed translation, attempted flag and retry
+    /// stamp/budget so the next sync re-autos under the
+    /// new config — shared by the Versions description
+    /// and the Manage page.
+    uint64_t _configEpoch;
+    NSString *_configFingerprint;
+    /// Breaker auto-retries already armed for the current
+    /// fingerprint + description/subtitle text, capped by
+    /// LCUpdaterTranslationMaxBreakerAutoRetries; reset on
+    /// success, text change, and config change.
+    NSUInteger _breakerRetriesUsed;
+    NSString *_breakerRetryKey;
+}
+/// Clear displayed translation + auto state (not the
+/// originals/needs flags) and drop in-flight completions
+/// via the generation.
+- (void)clearTranslationStateForConfigChange {
+    _translatedDescription = nil;
+    _translatedSubtitle = nil;
+    _showing = NO;
+    _translating = NO;
+    _autoAttempted = NO;
+    _autoRetryAfter = nil;
+    _incomplete = NO;
+    _breakerRetriesUsed = 0;
+    _breakerRetryKey = nil;
+    _generation++;
+    _autoRetryWakeupToken++;
+    _autoRetryWakeupDate = nil;
+    _autoRetryReload = nil;
+}
+/// Detect a config epoch/fingerprint change since capture.
+/// On a change, clear as above so the next
+/// autoTranslateWithReload re-autos under the new config
+/// instead of showing the old provider/model's text or
+/// staying burned by the old config's attempt. First call
+/// only captures. Returns YES when state was cleared.
+- (BOOL)syncConfigIfChanged {
+    uint64_t epoch = LCUpdaterTranslationConfigEpoch();
+    NSString *fingerprint =
+        LCUpdaterTranslationConfigFingerprint();
+    if (!_configFingerprint) {
+        _configEpoch = epoch;
+        _configFingerprint = fingerprint;
+        return NO;
+    }
+    if (epoch == _configEpoch &&
+        [fingerprint isEqualToString:_configFingerprint]) {
+        return NO;
+    }
+    _configEpoch = epoch;
+    _configFingerprint = fingerprint;
+    [self clearTranslationStateForConfigChange];
+    return YES;
 }
 - (void)setDescription:(NSString *)description
               subtitle:(NSString *)subtitle {
@@ -6102,22 +6159,21 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                      boundedSubtitle ?: @""]) &&
                 [_language isEqualToString:language];
     if (same && _language) {
+        // Same originals, but the config may have moved
+        // (returning from translation settings): clear the
+        // old config's displayed translation / attempt /
+        // retry state so the caller's auto-translate
+        // re-runs under the new config.
+        [self syncConfigIfChanged];
         return;
     }
     _description = [boundedDescription copy];
     _subtitle = [boundedSubtitle copy];
     _language = language;
-    _translatedDescription = nil;
-    _translatedSubtitle = nil;
-    _showing = NO;
-    _translating = NO;
-    _autoAttempted = NO;
-    _autoRetryAfter = nil;
-    _incomplete = NO;
-    _generation++;
-    _autoRetryWakeupToken++;
-    _autoRetryWakeupDate = nil;
-    _autoRetryReload = nil;
+    _configEpoch = LCUpdaterTranslationConfigEpoch();
+    _configFingerprint =
+        LCUpdaterTranslationConfigFingerprint();
+    [self clearTranslationStateForConfigChange];
     _needsDescription = _description.length &&
         LCUpdaterTextNeedsTranslation(_description, language);
     _needsSubtitle = _subtitle.length &&
@@ -6191,8 +6247,13 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
             return;
         }
         translator->_autoRetryWakeupDate = nil;
-        [translator autoTranslateWithReload:
-            translator->_autoRetryReload];
+        // Config moved while the wakeup slept: sync clears
+        // the stale stamp/budget/displayed state (and the
+        // stored reload), then auto-translate re-runs under
+        // the new config with the captured reload.
+        void (^reload)(void) = translator->_autoRetryReload;
+        [translator syncConfigIfChanged];
+        [translator autoTranslateWithReload:reload];
     });
 }
 - (void)startFromHost:(UIViewController * _Nullable)host
@@ -6217,6 +6278,23 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     }
     NSUInteger generation = _generation;
     NSString *language = _language;
+    // Retry budget identity for this attempt: config
+    // fingerprint + description/subtitle text (length-
+    // prefixed join so field boundaries cannot collide).
+    // A different key than the stored one (text or config
+    // changed without a clear) starts a fresh count.
+    NSString *retryText = [NSString stringWithFormat:
+        @"%lu:%@%lu:%@",
+        (unsigned long)(_description.length),
+        _description ?: @"",
+        (unsigned long)(_subtitle.length),
+        _subtitle ?: @""];
+    NSString *retryKey = LCUpdaterTranslationAutoRetryKey(
+        LCUpdaterTranslationConfigFingerprint(), retryText);
+    if (![retryKey isEqualToString:_breakerRetryKey ?: @""]) {
+        _breakerRetryKey = retryKey;
+        _breakerRetriesUsed = 0;
+    }
     __block NSUInteger pending =
         (_needsDescription ? 1 : 0) + (_needsSubtitle ? 1 : 0);
     __block NSString *descriptionResult = nil;
@@ -6228,6 +6306,19 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
         LCUpdaterDescriptionTranslator *translator = weakSelf;
         if (!translator || translator->_generation != generation ||
             finished) {
+            return;
+        }
+        if ([translator syncConfigIfChanged]) {
+            // Config moved mid-flight: drop the old
+            // config's result/error (state already cleared
+            // by the sync), reload originals, and re-auto
+            // under the new config. No failure alert for a
+            // change the user just made.
+            finished = YES;
+            if (reload) {
+                dispatch_async(dispatch_get_main_queue(), reload);
+            }
+            [translator autoTranslateWithReload:reload];
             return;
         }
         if (--pending > 0) {
@@ -6247,17 +6338,38 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                 // attempt so re-auto stays possible, gated
                 // by the retry delay so the reload below
                 // cannot loop on a fail-fast rejection.
-                translator->_autoAttempted = NO;
-                translator->_autoRetryAfter =
-                    [NSDate dateWithTimeIntervalSinceNow:
-                        LCUpdaterTranslationAutoRetryDelay(
-                            firstError)];
-                if (!manual) {
+                // Breaker-class retries are capped per
+                // fingerprint+text, or every cooldown expiry
+                // re-autos and re-arms forever; queue-full /
+                // config-changed do not count.
+                if (LCUpdaterTranslationAutoRetryCapAllows(
+                        firstError,
+                        translator->_breakerRetriesUsed)) {
+                    if (LCUpdaterTranslationFailureClassify(
+                            firstError) !=
+                        LCUpdaterTranslationFailureClassNone) {
+                        translator->_breakerRetriesUsed++;
+                    }
+                    translator->_autoAttempted = NO;
+                    translator->_autoRetryAfter =
+                        [NSDate dateWithTimeIntervalSinceNow:
+                            LCUpdaterTranslationAutoRetryDelay(
+                                firstError)];
                     // Wake up when the stamp expires instead
-                    // of waiting for a natural reconfiguration
-                    // that may never come on a static page.
+                    // of waiting for a natural
+                    // reconfiguration that may never come on
+                    // a static page — regardless of manual /
+                    // auto: a manual tap that hit the breaker
+                    // must still re-auto after the cooldown.
                     [translator
                         scheduleAutoRetryWakeupWithReload:reload];
+                } else {
+                    // Cap used up: no stamp, no wakeup, the
+                    // attempt stays burned so sync cannot
+                    // re-auto. Manual toggle is not gated; a
+                    // config fix or a success resets the cap.
+                    translator->_autoAttempted = YES;
+                    translator->_autoRetryAfter = nil;
                 }
             }
             if (reload) {
@@ -6295,6 +6407,12 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                 });
             }
             return;
+        }
+        if (!firstError.length) {
+            // Full success resets the breaker retry budget
+            // for this fingerprint+text.
+            translator->_breakerRetriesUsed = 0;
+            translator->_autoRetryAfter = nil;
         }
         // Partial success still shows what translated; the field
         // that failed keeps its original text.
@@ -6364,6 +6482,8 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     _translating = NO;
     _autoAttempted = NO;
     _autoRetryAfter = nil;
+    // Breaker retry budget is kept: leaving and returning
+    // must not reset the cap for the same fingerprint+text.
 }
 - (void)clearCachedTranslation {
     _translatedDescription = nil;
@@ -6375,6 +6495,9 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     // re-translate (and its reload) on the next header sync.
 }
 - (void)autoTranslateWithReload:(void (^)(void))reload {
+    // Config change clears displayed/attempted/retry state
+    // first, so this call re-autos under the new config.
+    [self syncConfigIfChanged];
     if (_autoRetryAfter &&
         [[NSDate date] compare:_autoRetryAfter] ==
             NSOrderedAscending) {
@@ -6397,6 +6520,10 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
 }
 - (void)toggleFromHost:(UIViewController *)host
                 reload:(void (^)(void))reload {
+    // Config change clears the old config's displayed
+    // translation first: the tap then translates under
+    // the new config instead of toggling the old text.
+    [self syncConfigIfChanged];
     if (!LCUpdaterTranslationEnabled() || _translating) {
         return;
     }

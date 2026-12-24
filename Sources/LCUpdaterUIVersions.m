@@ -195,6 +195,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// breaker rejection cleared its attempted flag.
     NSMutableDictionary<NSNumber *, NSDate *>
         *_autoTranslateRetryAfter;
+    /// Breaker auto-retries already armed, keyed by config
+    /// fingerprint + row text (not row index: index reuse
+    /// with different notes must not inherit a spent
+    /// budget). Capped by
+    /// LCUpdaterTranslationMaxBreakerAutoRetries; reset on
+    /// success and cleared with the rest of the translation
+    /// state on snapshot/source/config change.
+    NSMutableDictionary<NSString *, NSNumber *>
+        *_autoTranslateBreakerRetries;
+    /// Config epoch/fingerprint this page's translation
+    /// state belongs to. Either moving (settings edit,
+    /// key rotation, backup restore) clears attempted /
+    /// retry / displayed translations and re-autos under
+    /// the new config.
+    uint64_t _translationConfigEpoch;
+    NSString *_translationConfigFingerprint;
     /// Coalesced auto-retry wakeup: one dispatch_after for
     /// the earliest retry stamp (token-superseded when an
     /// earlier stamp lands), generation-checked on fire.
@@ -270,6 +286,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _translatingRows = [NSMutableSet set];
         _autoTranslateAttempted = [NSMutableSet set];
         _autoTranslateRetryAfter = [NSMutableDictionary dictionary];
+        _autoTranslateBreakerRetries =
+            [NSMutableDictionary dictionary];
         _descriptionTranslator = [[LCUpdaterDescriptionTranslator alloc] init];
     }
     return self;
@@ -361,6 +379,55 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [_translatedNotes removeAllObjects];
     [_translatedNotesOrder removeAllObjects];
 }
+/// Clear every piece of row translation state (displayed
+/// translations, attempted flags, retry stamps/budgets,
+/// wakeup) and drop in-flight completions via the
+/// generation. Shared by snapshot/source swaps (callers
+/// add their own expanded/show-all resets) and config
+/// changes.
+- (void)clearRowTranslationState {
+    [self clearTranslatedNotes];
+    [_translationHidden removeAllObjects];
+    [_translatingRows removeAllObjects];
+    [_autoTranslateAttempted removeAllObjects];
+    [_autoTranslateRetryAfter removeAllObjects];
+    [_autoTranslateBreakerRetries removeAllObjects];
+    _autoRetryWakeupToken++;
+    _autoRetryWakeupDate = nil;
+    _translationGeneration++;
+}
+/// Detect a translation config change (epoch or
+/// fingerprint) since this page captured it. On a change
+/// the old config's displayed translations, burned auto
+/// attempts and retry stamps/budgets are cleared so the
+/// next row configuration / appearance re-autos under the
+/// new config instead of showing the old provider/model's
+/// text forever or staying untranslated until the page is
+/// rebuilt. The description translator syncs itself the
+/// same way (forced here so the Description section is
+/// consistent with the rows in the same reload). First
+/// call only captures. Returns YES when state was cleared.
+- (BOOL)syncTranslationConfigIfChanged {
+    uint64_t epoch = LCUpdaterTranslationConfigEpoch();
+    NSString *fingerprint =
+        LCUpdaterTranslationConfigFingerprint();
+    if (!_translationConfigFingerprint) {
+        _translationConfigEpoch = epoch;
+        _translationConfigFingerprint = fingerprint;
+        return NO;
+    }
+    if (epoch == _translationConfigEpoch &&
+        [fingerprint isEqualToString:
+            _translationConfigFingerprint]) {
+        return NO;
+    }
+    _translationConfigEpoch = epoch;
+    _translationConfigFingerprint = fingerprint;
+    [self clearRowTranslationState];
+    [_descriptionTranslator setDescription:self.appDescription
+                                  subtitle:self.appSubtitle];
+    return YES;
+}
 /// Store one row's translation under the LRU caps (32 rows,
 /// 1M characters total): evict oldest-first until both fit.
 /// A single translation is output-capped at 262,144
@@ -427,6 +494,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             return;
         }
         controller->_autoRetryWakeupDate = nil;
+        // Config moved while the wakeup slept: clear the
+        // old config's state (the reload below re-autos
+        // under the new one) instead of firing the stale
+        // retry stamp.
+        [controller syncTranslationConfigIfChanged];
         [controller scheduleCoalescedReloadData:YES header:NO];
         [controller scheduleAutoTranslateRetryWakeup];
     });
@@ -770,14 +842,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             @[], _installed.version, _installed.buildVersion);
     }
     [_expandedRows removeAllObjects];
-    [self clearTranslatedNotes];
-    [_translationHidden removeAllObjects];
-    [_translatingRows removeAllObjects];
-    [_autoTranslateAttempted removeAllObjects];
-    [_autoTranslateRetryAfter removeAllObjects];
-    _autoRetryWakeupToken++;
-    _autoRetryWakeupDate = nil;
-    _translationGeneration++;
+    [self clearRowTranslationState];
     // Expanded/translated row state resets with the swapped
     // list; the show-all expansion does too, or a source-gone
     // (or shrunken) list stays fully expanded against rows
@@ -920,6 +985,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _viewAppeared = NO;
+    // Returning from translation settings may have changed
+    // the config: clear the old config's attempted/retry/
+    // displayed state before any reload below reconfigures
+    // rows, so they re-auto under the new config.
+    [self syncTranslationConfigIfChanged];
     // Resolution / archived-size / alias state may have moved
     // while covered; the collapsed index cache keys off the
     // old list state and must not survive the return.
@@ -968,6 +1038,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    // Config may have moved while covered without a
+    // viewWillAppear reload path running first (staged
+    // flush): sync again before auto-translate starts.
+    BOOL configChanged =
+        [self syncTranslationConfigIfChanged];
     // Auto-translate starts only now that the page has
     // appeared (gated in syncDescriptionTranslation and in
     // row configuration): starting it from viewWillAppear /
@@ -978,8 +1053,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (_pendingReloadData || _pendingHeaderRebuild ||
         _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
-    } else if (LCUpdaterTranslationEnabled() &&
-               LCUpdaterTranslationAPIKeyRead()) {
+    } else if (configChanged ||
+               (LCUpdaterTranslationEnabled() &&
+                LCUpdaterTranslationAPIKeyRead())) {
+        // configChanged: rows must reconfigure to drop the
+        // old config's displayed translations and re-auto,
+        // even when the new config has no key / is disabled
+        // (originals must show again).
         [self scheduleCoalescedReloadData:YES header:NO];
     }
 }
@@ -1065,14 +1145,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     self.appDescription = app.appDescription;
     self.appSubtitle = app.subtitle;
     [_expandedRows removeAllObjects];
-    [self clearTranslatedNotes];
-    [_translationHidden removeAllObjects];
-    [_translatingRows removeAllObjects];
-    [_autoTranslateAttempted removeAllObjects];
-    [_autoTranslateRetryAfter removeAllObjects];
-    _autoRetryWakeupToken++;
-    _autoRetryWakeupDate = nil;
-    _translationGeneration++;
+    [self clearRowTranslationState];
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
     LCUpdaterLightHaptic();
@@ -1655,7 +1728,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // manual tap needed. Once per row per page visit; a
         // failure leaves the manual Translate button for retry.
         // A queue-full / breaker rejection clears the attempt
-        // (see the completion below) but stamps a retry time:
+        // (breaker retries capped per fingerprint+text; see
+        // the completion below) but stamps a retry time:
         // the row reload that follows the failure reconfigures
         // this cell immediately, and without the stamp that
         // re-auto would loop on the fail-fast rejection.
@@ -1862,6 +1936,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)translateNotesForRow:(NSInteger)versionIndex
                      version:(LCSourceVersion *)version
                       manual:(BOOL)manual {
+    // A config change since the row was configured clears
+    // the old config's displayed translation / attempts
+    // first: a manual tap then translates under the new
+    // config instead of toggling the old text, and an auto
+    // dispatch queued under the old config re-autos fresh.
+    [self syncTranslationConfigIfChanged];
     if (!LCUpdaterTranslationEnabled() || versionIndex < 0 ||
         versionIndex >= (NSInteger)_versions.count || !version) {
         return;
@@ -1912,6 +1992,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [_translatingRows addObject:key];
     [self reloadVersionRow:versionIndex];
     NSUInteger generation = _translationGeneration;
+    // Retry budget identity for this attempt: config
+    // fingerprint + row text. Captured now so a completion
+    // landing after a config change cannot spend (or
+    // reset) the new config's budget.
+    NSString *retryKey = LCUpdaterTranslationAutoRetryKey(
+        LCUpdaterTranslationConfigFingerprint(),
+        version.localizedDescription);
     __weak typeof(self) weakSelf = self;
     LCUpdaterTranslateText(version.localizedDescription,
         LCUpdaterTranslationTargetLanguage(),
@@ -1924,20 +2011,67 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             // failure alert alike.
             return;
         }
+        if ([controller syncTranslationConfigIfChanged]) {
+            // Config moved mid-flight: the old config's
+            // result/error is dropped (state already
+            // cleared by the sync), and the reload re-autos
+            // rows + description under the new config. No
+            // failure alert for a change the user just made.
+            [controller syncDescriptionTranslation];
+            [controller scheduleCoalescedReloadData:YES
+                                             header:YES];
+            return;
+        }
         [controller->_translatingRows removeObject:key];
-        if (!result.length &&
-            LCUpdaterTranslationFailureAllowsAutoRetry(error)) {
+        if (result.length) {
+            // Success resets the breaker retry budget (and
+            // any pending stamp) for this fingerprint+text.
+            [controller->_autoTranslateBreakerRetries
+                removeObjectForKey:retryKey];
+            [controller->_autoTranslateRetryAfter
+                removeObjectForKey:key];
+        } else if (LCUpdaterTranslationFailureAllowsAutoRetry(
+                       error)) {
             // Queue-full / breaker rejection consumed the
-            // auto attempt without a verdict on this row:
-            // clear it so re-auto stays possible once the
-            // queue drains / config is fixed / cooldown
-            // passes, gated by the retry stamp above.
-            [controller->_autoTranslateAttempted removeObject:key];
-            controller->_autoTranslateRetryAfter[key] =
-                [NSDate dateWithTimeIntervalSinceNow:
-                    LCUpdaterTranslationAutoRetryDelay(error)];
-            if (!manual) {
+            // attempt without a verdict on this row: clear
+            // it so re-auto stays possible once the queue
+            // drains / config is fixed / cooldown passes,
+            // gated by the retry stamp — but breaker-class
+            // retries are capped per fingerprint+text, or
+            // every cooldown expiry re-autos and re-arms
+            // forever. Queue-full / config-changed do not
+            // count against the cap.
+            NSUInteger breakerRetriesUsed =
+                controller->_autoTranslateBreakerRetries[retryKey]
+                    .unsignedIntegerValue;
+            if (LCUpdaterTranslationAutoRetryCapAllows(
+                    error, breakerRetriesUsed)) {
+                if (LCUpdaterTranslationFailureClassify(error) !=
+                    LCUpdaterTranslationFailureClassNone) {
+                    controller->_autoTranslateBreakerRetries
+                        [retryKey] = @(breakerRetriesUsed + 1);
+                }
+                [controller->_autoTranslateAttempted
+                    removeObject:key];
+                controller->_autoTranslateRetryAfter[key] =
+                    [NSDate dateWithTimeIntervalSinceNow:
+                        LCUpdaterTranslationAutoRetryDelay(error)];
+                // Wakeup regardless of manual/auto: a manual
+                // tap that hit the breaker must still re-auto
+                // after the cooldown on a static page, not
+                // wait for a natural reload that may never
+                // come.
                 [controller scheduleAutoTranslateRetryWakeup];
+            } else {
+                // Cap used up: no stamp, no wakeup, and the
+                // attempt stays burned so cell configuration
+                // cannot re-auto. Manual Translate is not
+                // gated and still works; a config fix (new
+                // fingerprint) or a success resets the cap.
+                [controller->_autoTranslateAttempted
+                    addObject:key];
+                [controller->_autoTranslateRetryAfter
+                    removeObjectForKey:key];
             }
         }
         NSDate *alertToken = nil;

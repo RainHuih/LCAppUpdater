@@ -61,6 +61,7 @@
 // just-cleared cache.
 
 #import <Foundation/Foundation.h>
+#import <stdint.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -199,6 +200,20 @@ NSString * _Nullable LCUpdaterTranslationProviderBaseURL(NSString * _Nullable pr
 void LCUpdaterTranslationBeginConfigBatch(void);
 void LCUpdaterTranslationEndConfigBatch(void);
 
+/// Current config epoch (bumped by every effective config
+/// change through a setter / batch end) and fingerprint of
+/// the effective config (provider / normalized origin /
+/// model / key hash / enabled; a direct defaults restore
+/// changes the fingerprint without bumping the epoch).
+/// UI pages capture both and clear their attempted / retry /
+/// displayed-translation state when either moves, then
+/// re-auto under the new config instead of keeping the old
+/// config's translations and burned attempts. The
+/// fingerprint is a SHA-256 hex digest; never log it next
+/// to a key.
+uint64_t LCUpdaterTranslationConfigEpoch(void);
+NSString *LCUpdaterTranslationConfigFingerprint(void);
+
 /// Fetch model ids from GET {base}/models with the saved key.
 /// Provider/base/key are captured when the call starts. Completion
 /// on the main queue; ids sorted, error user-presentable. Fails
@@ -271,10 +286,19 @@ NSDictionary *LCUpdaterTranslationRequestBody(
 /// reasoning_effort dropped; max_tokens <->
 /// max_completion_tokens), or nil when the
 /// error names no parameter this body carries. Callers retry
-/// at most twice and only with a changed body, so a gateway
-/// cannot loop the client into unbounded requests.
+/// at most LCUpdaterTranslationDowngradeBudget() times and
+/// only with a changed body, so a gateway cannot loop the
+/// client into unbounded requests.
 NSDictionary * _Nullable LCUpdaterTranslationDowngradedBody(
     NSString * _Nullable errorMessage, NSDictionary *body);
+
+/// Downgrade retries allowed per chunk: 3, one per parameter
+/// a body can carry (temperature, reasoning_effort, and the
+/// max_tokens / max_completion_tokens swap). A gateway that
+/// rejects them one at a time needs all three; the old
+/// budget of 2 left the third rejection to trip the breaker
+/// on a request shape that would have worked.
+NSUInteger LCUpdaterTranslationDowngradeBudget(void);
 
 /// Extract translated text from a chat-completions response body;
 /// nil + error message when the body is over 4 MB, an API error,
@@ -488,11 +512,43 @@ void LCUpdaterTranslationReleaseFailureAlert(
 BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
     NSString * _Nullable errorMessage);
 /// Minimum delay before re-auto after such a failure
-/// (queue full 5 s, breaker 30 s; 0 when not retryable).
-/// Guards the immediate row-reload reconfiguration from
-/// looping on a fail-fast rejection.
+/// (queue full / config-changed 5 s, breaker the full
+/// cooldown + 1 s; 0 when not retryable). Guards the
+/// immediate row-reload reconfiguration from looping on a
+/// fail-fast rejection.
 NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
     NSString * _Nullable errorMessage);
+
+/// Breaker-class auto-retries allowed per config
+/// fingerprint + text (2): after the initial attempt, a
+/// row/description may re-auto at most twice more against
+/// an account/rate-limit breaker. Without the cap every
+/// cooldown expiry re-autoed, failed fast, and re-armed
+/// another wakeup forever on a static page. Queue-full and
+/// config-changed rejections are not breaker verdicts and
+/// do not count. Callers reset the count on success; a
+/// fingerprint change is a new key (and clears the state),
+/// so fixing the config always earns a fresh budget.
+/// Manual taps are never gated by the cap.
+NSUInteger LCUpdaterTranslationMaxBreakerAutoRetries(void);
+/// Whether one more auto-retry may be armed for this
+/// failure given how many breaker retries were already
+/// armed for the same fingerprint + text. NO for ordinary
+/// (non-retryable) failures and once the breaker cap is
+/// used up; YES for queue-full / config-changed at any
+/// count.
+BOOL LCUpdaterTranslationAutoRetryCapAllows(
+    NSString * _Nullable errorMessage,
+    NSUInteger breakerRetriesUsed);
+/// Stable identity for one auto-retry budget: SHA-256 over
+/// the config fingerprint + source text, so the same row
+/// text under a fixed config (new fingerprint) or edited
+/// text under the same config starts a fresh count, while
+/// row-index reuse with different notes never inherits
+/// another text's spent retries.
+NSString *LCUpdaterTranslationAutoRetryKey(
+    NSString * _Nullable configFingerprint,
+    NSString * _Nullable text);
 
 void LCUpdaterTranslateText(NSString *text, NSString * _Nullable targetLanguage,
                             void (^completion)(NSString * _Nullable translated,
