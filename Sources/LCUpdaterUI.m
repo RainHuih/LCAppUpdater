@@ -3065,7 +3065,18 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     NSCache<NSString *, UIImage *> *_memory;
     NSURLSession *_session;
     dispatch_queue_t _queue;
+    // Bounded decode/PNG-encode queue (max 2): ImageIO
+    // thumbnailing a source-controlled body must not run
+    // on the serial session delegate queue, where one
+    // slow decode stalled every other icon's callbacks.
+    NSOperationQueue *_decodeQueue;
+    // _queue only: waiters by key, keys waiting for an
+    // in-flight slot (FIFO), their URLs, and the number
+    // of download tasks currently started.
     NSMutableDictionary<NSString *, NSMutableArray *> *_pending;
+    NSMutableArray<NSString *> *_waitingKeys;
+    NSMutableDictionary<NSString *, NSURL *> *_waitingURLs;
+    NSUInteger _inFlightCount;
     // Delegate-queue only: in-flight download buffers/keys
     // by task identifier, so the body can be capped while
     // streaming instead of after it is fully buffered.
@@ -3089,6 +3100,14 @@ static const NSUInteger kIconThumbnailPixels = 256;
 static const unsigned long long kIconDiskMaxBytes =
     32ULL * 1024 * 1024;
 static const NSUInteger kIconDiskMaxFiles = 512;
+// Concurrency bounds: every distinct icon URL used to
+// start a task immediately, so a source listing hundreds
+// of apps opened hundreds of connections (and buffered
+// up to the body cap each). At most 8 downloads run at
+// once, the rest wait FIFO; decode + PNG encode run on
+// a separate queue capped at 2, off the delegate queue.
+static const NSUInteger kIconMaxInFlight = 8;
+static const NSUInteger kIconMaxConcurrentDecodes = 2;
 
 + (instancetype)sharedLoader {
     static LCUpdaterIconLoader *instance;
@@ -3108,6 +3127,12 @@ static const NSUInteger kIconDiskMaxFiles = 512;
         // large icons sit resident through a memory warning.
         _memory.totalCostLimit = 32 * 1024 * 1024;
         _pending = [NSMutableDictionary dictionary];
+        _waitingKeys = [NSMutableArray array];
+        _waitingURLs = [NSMutableDictionary dictionary];
+        _decodeQueue = [[NSOperationQueue alloc] init];
+        _decodeQueue.maxConcurrentOperationCount =
+            (NSInteger)kIconMaxConcurrentDecodes;
+        _decodeQueue.name = @"com.lcappupdater.icons.decode";
         _taskBuffers = [NSMutableDictionary dictionary];
         _taskKeys = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("com.lcappupdater.icons", DISPATCH_QUEUE_SERIAL);
@@ -3247,32 +3272,119 @@ static const NSUInteger kIconDiskMaxFiles = 512;
 - (void)resolveKey:(NSString *)key
               data:(NSData *)data
              error:(NSError *)error {
-    UIImage *image = error ? nil
-        : [self decodedIconFromData:data];
-    if (image) {
-        [_memory setObject:image forKey:key
-                      cost:(NSUInteger)(image.size.width *
-                          image.scale * image.size.height *
-                          image.scale * 4)];
-    }
-    // Only the downsampled thumbnail reaches disk (PNG keeps
-    // alpha); the source-controlled original never does.
-    NSData *thumbnailData = image
-        ? UIImagePNGRepresentation(image) : nil;
-    dispatch_async(_queue, ^{
-        if (thumbnailData.length) {
-            [thumbnailData writeToFile:[self diskPathForKey:key]
-                            atomically:YES];
-            [self pruneDiskCache];
-        }
-        NSArray *blocks = [self->_pending[key] copy];
-        [self->_pending removeObjectForKey:key];
-        [self deliverImage:image toBlocks:blocks ?: @[]];
-    });
+    // Called on the session delegate queue: hand the
+    // decode and the PNG encode of the thumbnail to the
+    // bounded decode queue instead of stalling every
+    // other task's delegate callbacks behind ImageIO.
+    [_decodeQueue addOperationWithBlock:^{
+        UIImage *image = error ? nil
+            : [self decodedIconFromData:data];
+        // Only the downsampled thumbnail reaches disk
+        // (PNG keeps alpha); the source-controlled
+        // original never does.
+        NSData *thumbnailData = image
+            ? UIImagePNGRepresentation(image) : nil;
+        dispatch_async(self->_queue, ^{
+            if (image) {
+                [self->_memory setObject:image forKey:key
+                    cost:(NSUInteger)(image.size.width *
+                        image.scale * image.size.height *
+                        image.scale * 4)];
+            }
+            if (thumbnailData.length) {
+                [thumbnailData
+                    writeToFile:[self diskPathForKey:key]
+                     atomically:YES];
+                [self pruneDiskCache];
+            }
+            NSArray *blocks = [self->_pending[key] copy];
+            [self->_pending removeObjectForKey:key];
+            [self deliverImage:image
+                      toBlocks:blocks ?: @[]];
+        });
+    }];
 }
 
 - (void)clearMemoryCache {
     [_memory removeAllObjects];
+}
+
+/// Start one download now. _queue only; the caller has
+/// already decided a slot is free. The slot is returned
+/// in didCompleteWithError (before decode), so a slow
+/// decode never holds a network slot.
+- (void)startIconDownloadForKey:(NSString *)key
+                            url:(NSURL *)url {
+    _inFlightCount++;
+    NSMutableURLRequest *request =
+        [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 15;
+    [request setValue:@"LCAppUpdater/1.0 (LiveContainer; iOS)"
+        forHTTPHeaderField:@"User-Agent"];
+    NSURLSessionDataTask *task =
+        [_session dataTaskWithRequest:request];
+    if (!task) {
+        _inFlightCount--;
+        [self resolveKey:key data:nil error:nil];
+        return;
+    }
+    // Registered before resume; the delegate queue is
+    // serial, so buffer/key access stays single-threaded
+    // once the task starts. Registration itself must not
+    // race a delegate callback for another task.
+    NSOperationQueue *delegateQueue = _session.delegateQueue;
+    [delegateQueue addOperationWithBlock:^{
+        self->_taskBuffers[@(task.taskIdentifier)] =
+            [NSMutableData data];
+        self->_taskKeys[@(task.taskIdentifier)] = key;
+        [task resume];
+    }];
+}
+
+/// Admit waiting keys FIFO while slots are free.
+/// _queue only.
+- (void)pumpWaitingIcons {
+    while (_inFlightCount < kIconMaxInFlight &&
+           _waitingKeys.count) {
+        NSString *key = _waitingKeys.firstObject;
+        [_waitingKeys removeObjectAtIndex:0];
+        NSURL *url = _waitingURLs[key];
+        [_waitingURLs removeObjectForKey:key];
+        // Pending is removed only when the key resolves,
+        // so a waiting key always still has waiters; the
+        // check keeps a future cancellation path from
+        // starting a download nobody wants.
+        if (url && _pending[key]) {
+            [self startIconDownloadForKey:key url:url];
+        }
+    }
+}
+
+/// Start now if a slot is free and nobody is ahead in
+/// line, else enqueue FIFO. _queue only.
+- (void)queueOrStartIconDownloadForKey:(NSString *)key
+                                   url:(NSURL *)url {
+    if (_inFlightCount < kIconMaxInFlight &&
+        !_waitingKeys.count) {
+        [self startIconDownloadForKey:key url:url];
+        return;
+    }
+    if (!_waitingURLs[key]) {
+        [_waitingKeys addObject:key];
+        _waitingURLs[key] = url;
+    }
+    [self pumpWaitingIcons];
+}
+
+/// One started task finished: return its slot and admit
+/// the next waiting key. Safe from any queue.
+- (void)iconDownloadFinished {
+    dispatch_async(_queue, ^{
+        if (self->_inFlightCount > 0) {
+            self->_inFlightCount--;
+        }
+        [self pumpWaitingIcons];
+    });
 }
 
 - (void)loadIconURL:(NSURL *)url completion:(void (^)(UIImage *))completion {
@@ -3296,29 +3408,10 @@ static const NSUInteger kIconDiskMaxFiles = 512;
             [self deliverImage:cached toBlocks:completion ? @[completion] : @[]];
             return;
         }
-        NSString *diskPath = [self diskPathForKey:key];
-        NSDictionary *attrs = [[NSFileManager defaultManager]
-            attributesOfItemAtPath:diskPath error:nil];
-        unsigned long long diskSize =
-            [attrs[NSFileSize] unsignedLongLongValue];
-        if (diskSize > 0 && diskSize <= kIconMaxBodyBytes) {
-            NSData *diskData =
-                [NSData dataWithContentsOfFile:diskPath];
-            UIImage *diskImage =
-                [self decodedIconFromData:diskData];
-            if (diskImage) {
-                [self->_memory setObject:diskImage forKey:key
-                    cost:(NSUInteger)(diskImage.size.width *
-                        diskImage.scale * diskImage.size.height *
-                        diskImage.scale * 4)];
-                [self deliverImage:diskImage toBlocks:completion ? @[completion] : @[]];
-                return;
-            }
-            // Corrupt / oversized legacy entry: drop it
-            // instead of re-decoding it on every display.
-            [[NSFileManager defaultManager]
-                removeItemAtPath:diskPath error:nil];
-        }
+        // Coalesce before the disk check: the disk decode
+        // below is asynchronous now, and repeat displays
+        // of the same icon must join this load instead of
+        // decoding / downloading it again.
         NSMutableArray *waiters = self->_pending[key];
         if (waiters) {
             if (completion) {
@@ -3331,23 +3424,56 @@ static const NSUInteger kIconDiskMaxFiles = 512;
             [waiters addObject:[completion copy]];
         }
         self->_pending[key] = waiters;
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-        request.timeoutInterval = 15;
-        [request setValue:@"LCAppUpdater/1.0 (LiveContainer; iOS)" forHTTPHeaderField:@"User-Agent"];
-        NSURLSessionDataTask *task =
-            [self->_session dataTaskWithRequest:request];
-        // Registered before resume; the delegate queue is
-        // serial, so buffer/key access stays single-threaded
-        // once the task starts. Registration itself must not
-        // race a delegate callback for another task.
-        NSOperationQueue *delegateQueue =
-            self->_session.delegateQueue;
-        [delegateQueue addOperationWithBlock:^{
-            self->_taskBuffers[@(task.taskIdentifier)] =
-                [NSMutableData data];
-            self->_taskKeys[@(task.taskIdentifier)] = key;
-            [task resume];
-        }];
+        NSString *diskPath = [self diskPathForKey:key];
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:diskPath error:nil];
+        unsigned long long diskSize =
+            [attrs[NSFileSize] unsignedLongLongValue];
+        if (diskSize > kIconMaxBodyBytes) {
+            // Oversized legacy entry: drop it instead of
+            // re-stating it on every display.
+            [[NSFileManager defaultManager]
+                removeItemAtPath:diskPath error:nil];
+            diskSize = 0;
+        }
+        if (diskSize > 0) {
+            // Read + decode on the bounded decode queue,
+            // not on _queue (which admits downloads) and
+            // not on the delegate queue.
+            [self->_decodeQueue addOperationWithBlock:^{
+                NSData *diskData =
+                    [NSData dataWithContentsOfFile:diskPath];
+                UIImage *diskImage =
+                    [self decodedIconFromData:diskData];
+                dispatch_async(self->_queue, ^{
+                    if (diskImage) {
+                        [self->_memory
+                            setObject:diskImage forKey:key
+                            cost:(NSUInteger)(
+                                diskImage.size.width *
+                                diskImage.scale *
+                                diskImage.size.height *
+                                diskImage.scale * 4)];
+                        NSArray *blocks =
+                            [self->_pending[key] copy];
+                        [self->_pending
+                            removeObjectForKey:key];
+                        [self deliverImage:diskImage
+                                  toBlocks:blocks ?: @[]];
+                        return;
+                    }
+                    // Corrupt legacy entry: drop it instead
+                    // of re-decoding it on every display,
+                    // then fetch over the network.
+                    [[NSFileManager defaultManager]
+                        removeItemAtPath:diskPath error:nil];
+                    [self queueOrStartIconDownloadForKey:key
+                                                     url:url];
+                });
+            }];
+            return;
+        }
+        [self queueOrStartIconDownloadForKey:key url:url];
     });
 }
 
@@ -3408,6 +3534,10 @@ static const NSUInteger kIconDiskMaxFiles = 512;
     NSString *key = _taskKeys[taskID];
     [_taskBuffers removeObjectForKey:taskID];
     [_taskKeys removeObjectForKey:taskID];
+    // Return the in-flight slot first (admitting the
+    // next FIFO key); decode proceeds on its own queue
+    // and must not hold a network slot.
+    [self iconDownloadFinished];
     if (key) {
         [self resolveKey:key data:data error:error];
     }

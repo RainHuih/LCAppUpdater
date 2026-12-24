@@ -262,7 +262,20 @@ int main(void) {
              @"https://cdn.example.com/icon.png",
              @"http://cdn.example.com/icon.png",
              @"https://8.8.8.8/icon.png",
-             @"https://[2606:4700:4700::1111]/icon.png"]) {
+             @"https://[2606:4700:4700::1111]/icon.png",
+             // Lookalike names are public: the intranet
+             // suffix must be the final label, and
+             // home.arpa matching is exact-or-subdomain.
+             @"https://home.example.com/icon.png",
+             @"https://example.home.com/icon.png",
+             @"https://corp.example.com/icon.png",
+             @"https://nothome.arpa/icon.png",
+             // Transition forms embedding a public IPv4.
+             @"https://[64:ff9b::808:808]/icon.png",
+             @"https://[2002:808:808::]/icon.png",
+             @"https://[2001:0:808:808:0:0:f7f7:f7f7]/icon.png",
+             @"https://[::808:808]/icon.png",
+             @"https://[::ffff:0:808:808]/icon.png"]) {
         failures += LCCheck(
             LCUpdaterIconURLAllowed(
                 [NSURL URLWithString:allowed]),
@@ -286,6 +299,23 @@ int main(void) {
              @"https://[::ffff:127.0.0.1]/icon.png",
              @"https://localhost/icon.png",
              @"https://nas.local/icon.png",
+             @"https://nas.home/icon.png",
+             @"https://host.corp/icon.png",
+             @"https://wiki.intranet/icon.png",
+             @"https://nas.private/icon.png",
+             @"https://home.arpa/icon.png",
+             @"https://nas.home.arpa/icon.png",
+             // Transition forms embedding a private IPv4:
+             // NAT64, local-use NAT64, 6to4, Teredo
+             // (private server, then private client),
+             // IPv4-compatible, IPv4-translated.
+             @"https://[64:ff9b::c0a8:101]/icon.png",
+             @"https://[64:ff9b:1::808:808]/icon.png",
+             @"https://[2002:c0a8:101::]/icon.png",
+             @"https://[2001:0:c0a8:101:0:0:f7f7:f7f7]/icon.png",
+             @"https://[2001:0:808:808:0:0:3f57:fefe]/icon.png",
+             @"https://[::c0a8:101]/icon.png",
+             @"https://[::ffff:0:c0a8:101]/icon.png",
              @"https://router/icon.png",
              @"https://user:pass@cdn.example.com/icon.png",
              @"ftp://cdn.example.com/icon.png"]) {

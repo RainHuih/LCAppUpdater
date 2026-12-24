@@ -72,9 +72,12 @@ FOUNDATION_EXPORT NSURL * _Nullable LCUpdaterSourceRedirectBaseURL(
 /// http/https to a public host only. Plain http stays
 /// allowed (http sources exist; the icon is display-only
 /// and carries no credentials), but file/other schemes,
-/// userinfo, localhost/.local/single-label intranet names,
-/// and private/loopback/link-local/reserved IP literals
-/// are rejected, so a source cannot point the icon loader
+/// userinfo, localhost/.local/.home/.corp/.intranet/
+/// .private/home.arpa/single-label intranet names, and
+/// private/loopback/link-local/reserved IP literals —
+/// including IPv4 embedded in NAT64/6to4/Teredo/
+/// IPv4-compatible IPv6 forms — are rejected, so a
+/// source cannot point the icon loader
 /// at the device filesystem or the LAN. A public hostname
 /// that resolves to a private address (DNS rebinding) is
 /// not detectable at this layer; redirects are re-checked

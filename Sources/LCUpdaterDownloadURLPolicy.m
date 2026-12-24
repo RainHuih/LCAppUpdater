@@ -341,6 +341,57 @@ static BOOL LCUpdaterIconHostAllowed(NSString *rawHost) {
         if (memcmp(b, mappedPrefix, 12) == 0) {
             return LCUpdaterIconIPv4BytesAllowed(b + 12);
         }
+        // Transition forms embed an IPv4 destination a
+        // translator/relay will actually dial, so the
+        // embedded address is judged by the IPv4 rules —
+        // 64:ff9b::c0a8:101 is 192.168.1.1 wearing IPv6
+        // clothes and must not slip past as "global".
+        // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052):
+        // IPv4 in the last 32 bits.
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF &&
+            b[3] == 0x9B && b[4] == 0 && b[5] == 0 &&
+            b[6] == 0 && b[7] == 0 && b[8] == 0 &&
+            b[9] == 0 && b[10] == 0 && b[11] == 0) {
+            return LCUpdaterIconIPv4BytesAllowed(b + 12);
+        }
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF &&
+            b[3] == 0x9B && b[4] == 0x00 && b[5] == 0x01) {
+            // 64:ff9b:1::/48 local-use NAT64: the
+            // translation is defined by the local network,
+            // so the destination is not provably public
+            // whatever it embeds. Reject the prefix.
+            return NO;
+        }
+        if (b[0] == 0x20 && b[1] == 0x02) {
+            // 6to4 2002::/16: relay IPv4 in bits 16-48.
+            return LCUpdaterIconIPv4BytesAllowed(b + 2);
+        }
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 &&
+            b[3] == 0) {
+            // Teredo 2001::/32: server IPv4 in bits 32-64,
+            // client external IPv4 XORed with 0xFFFFFFFF in
+            // the last 32 bits. Either one private means
+            // the tunnel endpoint is not public.
+            uint8_t client[4] = {
+                (uint8_t)~b[12], (uint8_t)~b[13],
+                (uint8_t)~b[14], (uint8_t)~b[15]};
+            return LCUpdaterIconIPv4BytesAllowed(b + 4) &&
+                LCUpdaterIconIPv4BytesAllowed(client);
+        }
+        static const uint8_t compatPrefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        if (memcmp(b, compatPrefix, 12) == 0) {
+            // IPv4-compatible ::a.b.c.d (deprecated; :: and
+            // ::1 land here too and their embedded 0.0.0.0 /
+            // 0.0.0.1 are rejected by the IPv4 rules).
+            return LCUpdaterIconIPv4BytesAllowed(b + 12);
+        }
+        static const uint8_t translatedPrefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0};
+        if (memcmp(b, translatedPrefix, 12) == 0) {
+            // IPv4-translated ::ffff:0:a.b.c.d (SIIT).
+            return LCUpdaterIconIPv4BytesAllowed(b + 12);
+        }
         BOOL allZero = YES;
         for (int i = 0; i < 16; i++) {
             if (b[i] != 0) { allZero = NO; break; }
@@ -406,10 +457,15 @@ static BOOL LCUpdaterIconHostAllowed(NSString *rawHost) {
     // Names: localhost, mDNS/intranet suffixes, and
     // single-label hosts (router/NAS names) are not public.
     if ([host isEqualToString:@"localhost"] ||
+        [host isEqualToString:@"home.arpa"] ||
         [host hasSuffix:@".localhost"] ||
         [host hasSuffix:@".local"] ||
         [host hasSuffix:@".internal"] ||
         [host hasSuffix:@".home.arpa"] ||
+        [host hasSuffix:@".home"] ||
+        [host hasSuffix:@".corp"] ||
+        [host hasSuffix:@".intranet"] ||
+        [host hasSuffix:@".private"] ||
         [host hasSuffix:@".lan"] ||
         ![host containsString:@"."]) {
         return NO;

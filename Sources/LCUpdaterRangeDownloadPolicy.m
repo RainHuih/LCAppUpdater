@@ -91,6 +91,42 @@ static BOOL LCUpdaterParseRangeNumber(NSString *text, int64_t *out) {
     return YES;
 }
 
+NSString *LCUpdaterRangeHeaderValue(NSDictionary *headers,
+                                    NSString *name) {
+    if (![headers isKindOfClass:[NSDictionary class]] ||
+        ![name isKindOfClass:[NSString class]] ||
+        name.length == 0) {
+        return nil;
+    }
+    id exact = headers[name];
+    if ([exact isKindOfClass:[NSString class]]) {
+        return exact;
+    }
+    // Sorted keys: allHeaderFields iteration order is
+    // unspecified, and a response carrying two spellings
+    // of one header must not flip validators between the
+    // probe and chunk reads.
+    NSMutableArray<NSString *> *stringKeys =
+        [NSMutableArray array];
+    for (id key in headers.allKeys) {
+        if ([key isKindOfClass:[NSString class]]) {
+            [stringKeys addObject:key];
+        }
+    }
+    [stringKeys sortUsingSelector:@selector(compare:)];
+    for (NSString *key in stringKeys) {
+        if ([key caseInsensitiveCompare:name] !=
+                NSOrderedSame) {
+            continue;
+        }
+        id value = headers[key];
+        if ([value isKindOfClass:[NSString class]]) {
+            return value;
+        }
+    }
+    return nil;
+}
+
 BOOL LCUpdaterParseContentRange(NSString *header,
                                 int64_t *outStart,
                                 int64_t *outEnd,

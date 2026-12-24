@@ -72,6 +72,22 @@ BOOL LCUpdaterRangeDownloadShouldProbe(BOOL featureEnabled,
 /// error).
 NSArray<LCUpdaterRangeChunk *> *LCUpdaterRangeDownloadPlan(int64_t totalBytes);
 
+/// Case-insensitive response-header lookup over an
+/// NSHTTPURLResponse allHeaderFields dictionary. Header
+/// names are case-insensitive (RFC 9110) and the casing
+/// preserved in allHeaderFields is whatever the server /
+/// CDN sent — "Content-range", "ETAG" and "Last-modified"
+/// are all legal spellings a canonical-or-lowercase check
+/// misses, which silently disabled ranges (probe) or
+/// failed validator matching (chunks). An exact-case key
+/// wins; otherwise the first case-insensitive match in
+/// sorted-key order, so duplicate spellings resolve
+/// deterministically. Non-string values are ignored;
+/// nil headers/name or no match returns nil.
+NSString *_Nullable LCUpdaterRangeHeaderValue(
+    NSDictionary *_Nullable headers,
+    NSString *_Nullable name);
+
 /// Parse a Content-Range header ("bytes <start>-<end>/<total>",
 /// total may be "*"). Returns NO on anything malformed; outputs
 /// are only written on success. outTotal is -1 for "*".

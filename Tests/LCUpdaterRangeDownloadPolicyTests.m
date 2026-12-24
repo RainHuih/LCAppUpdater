@@ -61,6 +61,58 @@ int main(void) {
               exact.lastObject.offset + exact.lastObject.length == 16 * MB,
               "plan exact multiple");
 
+        // Header lookup: casing preserved by the server
+        // must not matter for probe/chunk headers.
+        NSDictionary *mixedHeaders = @{
+            @"Content-range": @"bytes 0-0/33554432",
+            @"ETAG": @"\"abc\"",
+            @"Last-modified": @"Wed, 24 Dec 2026 00:00:00 GMT",
+        };
+        CHECK([LCUpdaterRangeHeaderValue(
+                   mixedHeaders, @"Content-Range")
+                  isEqualToString:@"bytes 0-0/33554432"],
+              "header content-range mixed case");
+        CHECK([LCUpdaterRangeHeaderValue(mixedHeaders, @"ETag")
+                  isEqualToString:@"\"abc\""],
+              "header etag upper case");
+        CHECK([LCUpdaterRangeHeaderValue(
+                   mixedHeaders, @"Last-Modified")
+                  isEqualToString:
+                      @"Wed, 24 Dec 2026 00:00:00 GMT"],
+              "header last-modified mixed case");
+        CHECK([LCUpdaterRangeHeaderValue(
+                   @{@"content-range": @"bytes 0-0/1"},
+                   @"Content-Range")
+                  isEqualToString:@"bytes 0-0/1"],
+              "header lowercase spelling");
+        // Exact-case key wins over a duplicate spelling;
+        // without one, sorted-key order is deterministic
+        // ("ETAG" sorts before "etag").
+        CHECK([LCUpdaterRangeHeaderValue(
+                   (@{@"ETag": @"exact", @"etag": @"lower"}),
+                   @"ETag") isEqualToString:@"exact"],
+              "header exact case wins");
+        CHECK([LCUpdaterRangeHeaderValue(
+                   (@{@"etag": @"lower", @"ETAG": @"upper"}),
+                   @"ETag") isEqualToString:@"upper"],
+              "header duplicate spellings deterministic");
+        CHECK(LCUpdaterRangeHeaderValue(nil, @"ETag") == nil,
+              "header nil dictionary");
+        CHECK(LCUpdaterRangeHeaderValue(mixedHeaders, nil) == nil,
+              "header nil name");
+        CHECK(LCUpdaterRangeHeaderValue(mixedHeaders, @"") == nil,
+              "header empty name");
+        CHECK(LCUpdaterRangeHeaderValue(
+                  mixedHeaders, @"X-Missing") == nil,
+              "header missing");
+        CHECK(LCUpdaterRangeHeaderValue(
+                  @{@"ETag": @42}, @"ETag") == nil,
+              "header non-string value ignored");
+        CHECK([LCUpdaterRangeHeaderValue(
+                   (@{@"ETag": @42, @"etag": @"fallback"}),
+                   @"ETag") isEqualToString:@"fallback"],
+              "header non-string exact falls through");
+
         // Content-Range parsing.
         int64_t s = -1, e = -1, t = -1;
         CHECK(LCUpdaterParseContentRange(@"bytes 0-0/179306496",

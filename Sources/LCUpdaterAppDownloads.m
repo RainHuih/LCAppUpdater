@@ -5474,19 +5474,22 @@ didReceiveResponse:(NSURLResponse *)response
             return;
         }
         context.statusCode = http ? http.statusCode : 0;
-        NSString *contentRange =
-            http.allHeaderFields[@"Content-Range"] ?:
-            http.allHeaderFields[@"content-range"];
+        // Header casing in allHeaderFields is whatever the
+        // server/CDN sent; look every Range header up
+        // case-insensitively or a legal "Content-range" /
+        // "ETAG" spelling silently disables ranges.
+        NSString *contentRange = LCUpdaterRangeHeaderValue(
+            http.allHeaderFields, @"Content-Range");
         if (context.isProbe) {
             int64_t total = 0;
             context.probeDecision = LCUpdaterRangeProbeDecide(
                 context.statusCode, contentRange, &total);
             context.probeTotalBytes = total;
-            context.probeETag = http.allHeaderFields[@"ETag"] ?:
-                http.allHeaderFields[@"etag"];
+            context.probeETag = LCUpdaterRangeHeaderValue(
+                http.allHeaderFields, @"ETag");
             context.probeLastModified =
-                http.allHeaderFields[@"Last-Modified"] ?:
-                http.allHeaderFields[@"last-modified"];
+                LCUpdaterRangeHeaderValue(
+                    http.allHeaderFields, @"Last-Modified");
             context.probeFinalURL = response.URL;
             // The 1-byte body is never needed.
             completionHandler(NSURLSessionResponseCancel);
@@ -5504,10 +5507,10 @@ didReceiveResponse:(NSURLResponse *)response
             LCUpdaterRangeValidatorsMatch(
                 context.download.multiETag,
                 context.download.multiLastModified,
-                http.allHeaderFields[@"ETag"] ?:
-                    http.allHeaderFields[@"etag"],
-                http.allHeaderFields[@"Last-Modified"] ?:
-                    http.allHeaderFields[@"last-modified"]);
+                LCUpdaterRangeHeaderValue(
+                    http.allHeaderFields, @"ETag"),
+                LCUpdaterRangeHeaderValue(
+                    http.allHeaderFields, @"Last-Modified"));
         completionHandler(context.responseValid
             ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
     });
