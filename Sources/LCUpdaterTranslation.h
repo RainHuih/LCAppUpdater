@@ -218,7 +218,7 @@ NSString *LCUpdaterTranslationConfigFingerprint(void);
 /// Provider/base/key are captured when the call starts. Completion
 /// on the main queue; ids sorted, error user-presentable. Fails
 /// without a request when there is no effective base URL or no
-/// origin-bound key. The response body is capped at 4 MiB while
+/// origin-bound key. The response body is capped at 512 KiB while
 /// streaming (declared length refused up front, accumulation
 /// past the cap cancels), never buffered unbounded.
 void LCUpdaterTranslationFetchModels(
@@ -269,8 +269,10 @@ BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status);
 /// Chat-completions request body for one chunk. OpenAI-preset
 /// reasoning models (o-series, gpt-5 family) reject a custom
 /// temperature and require max_completion_tokens, so those get
-/// neither temperature nor max_tokens. Gemini models (model id
-/// with a "gemini" prefix, any provider/gateway) count thinking
+/// neither temperature nor max_tokens. Gemini models (any
+/// "/"-separated segment of the model id starting with
+/// "gemini", any provider/gateway; the id is sent verbatim
+/// apart from the models/gemini normalization) count thinking
 /// against the output budget, so they get reasoning_effort
 /// "low" plus a doubled max_tokens instead of truncating (and
 /// split-retrying) on reasoning alone. Every other
@@ -301,7 +303,7 @@ NSDictionary * _Nullable LCUpdaterTranslationDowngradedBody(
 NSUInteger LCUpdaterTranslationDowngradeBudget(void);
 
 /// Extract translated text from a chat-completions response body;
-/// nil + error message when the body is over 4 MB, an API error,
+/// nil + error message when the body is over 512 KiB, an API error,
 /// malformed, empty, truncated (finish_reason=length/max_tokens),
 /// or finished for any other non-normal reason (content_filter,
 /// SAFETY, refusal, unknown values — partial content is never
@@ -317,7 +319,7 @@ NSString * _Nullable LCUpdaterTranslationParseResponse(NSData * _Nullable data,
                                                        NSString * _Nullable * _Nullable errorMessage);
 
 /// Extract sorted model ids from a GET /models response body;
-/// nil + error message when the body is over 4 MB, an API error,
+/// nil + error message when the body is over 512 KiB, an API error,
 /// or malformed (data must be an array; entries without a string
 /// id are skipped, and a body yielding no ids is an error).
 /// Retention is bounded: at most 1,000 ids, ids over 256
@@ -419,7 +421,7 @@ BOOL LCUpdaterTranslationOutputWithinLimit(NSUInteger current,
 /// API error text, truncated output); the key is never logged.
 /// At most 4 chat-completions requests run concurrently across
 /// all callers; excess chunk requests queue FIFO (cache hits
-/// never queue), each response body is capped at 4 MiB while
+/// never queue), each response body is capped at 512 KiB while
 /// streaming, at most 12 distinct top-level translations are
 /// in flight (identical concurrent requests coalesce onto
 /// one), and translated output is character-capped per

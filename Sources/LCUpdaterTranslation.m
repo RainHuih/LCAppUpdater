@@ -88,8 +88,8 @@ static const NSUInteger kMaxPendingTranslationRequests = 24;
 // identical texts coalesce onto one entry (below) and cache
 // hits never occupy a slot.
 static const NSUInteger kMaxInFlightTopLevelTranslations = 12;
-// Translated-output bounds. The 4 MiB streamed body cap is
-// per response; 48 chunks could still aggregate ~192 MiB of
+// Translated-output bounds. The 512 KiB streamed body cap is
+// per response; 48 chunks could still aggregate ~24 MiB of
 // retained/rendered text. A faithful translation of a
 // 4,000-char chunk is far under 32,768 chars, and 262,144
 // total is 4x the 64,000-char input cap. Over either bound
@@ -475,6 +475,15 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
              // key instead of tripping the breaker (#38).
              @"api key not valid", @"api_key_invalid",
              @"api key invalid", @"invalid authentication",
+             // Anthropic: "Your credit balance is too low to
+             // access the Anthropic API." — no needle above
+             // matched, so a dead balance re-failed per row.
+             @"balance is too low",
+             // Google 403 status PERMISSION_DENIED (key lacks
+             // access to the model/API): permanent for this
+             // config, unlike a bare WAF/geo 403, which still
+             // carries no account wording and does not trip.
+             @"permission_denied",
              @"unauthorized", @"account_deactivated",
              @"deactivated account", @"account suspended",
              @"account has been suspended", @"suspended account",
@@ -501,12 +510,31 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
     // instead of retrying without the field (#38).
     for (NSString *needle in @[
              @"model not found", @"model_not_found",
+             // Gemini: "models/gemini-x is not found for API
+             // version v1beta, or is not supported for
+             // generateContent" — only "not found", which
+             // the model-not-found needle missed. The full
+             // phrase stays specific; bare not_found remains
+             // a non-needle per the downgrade note above.
+             @"is not found for api version",
              @"invalid argument", @"invalid auth key",
              @"invalid_auth_key", @"model is not supported",
              @"unsupported model"]) {
         if ([lower containsString:needle]) {
             return LCUpdaterTranslationFailureClassAccount;
         }
+    }
+    // OpenAI: HTTP 404 "The model `x` does not exist or you
+    // do not have access to it." Bare "does not exist" is
+    // too broad (any missing resource), so it needs the
+    // model context: a 404 naming a model, or the exact
+    // "the model … does not exist" phrasing a 200 error
+    // body carries without an HTTP status prefix.
+    if ([lower containsString:@"does not exist"] &&
+        ((status == 404 &&
+          [lower containsString:@"model"]) ||
+         [lower containsString:@"the model"])) {
+        return LCUpdaterTranslationFailureClassAccount;
     }
     if (status == 429) {
         return LCUpdaterTranslationFailureClassRateLimit;
@@ -1755,7 +1783,14 @@ BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status) {
         _data = nil;
         _response = nil;
     }
-    [session finishTasksAndInvalidate];
+    // invalidateAndCancel, not finishTasksAndInvalidate: a
+    // task cancelled before start (config change, deferred
+    // queue full) was never resumed, so finish-tasks would
+    // wait forever and leak session+delegate+request
+    // (Authorization header and body included). On the
+    // normal paths the task has already completed, so
+    // cancelling is a no-op there.
+    [session invalidateAndCancel];
     if (completion) {
         completion(data, response, noBody ? nil : error);
     }
@@ -3075,9 +3110,37 @@ static NSString *LCNormalizedModelID(NSString *model) {
     // form verbatim, so beta.4's Gemini fix never applied to
     // models picked in-app (#38). Normalize only this form.
     if ([trimmed.lowercaseString hasPrefix:@"models/gemini"]) {
-        return [trimmed substringFromIndex:7];
+        NSString *bare = [trimmed substringFromIndex:7];
+        // "Models/Gemini-…" kept its capital G: a
+        // case-sensitive gateway 404s the id Google itself
+        // lists lowercase. Lowercase only the gemini segment
+        // (the first 6 chars, known to match case-insensitively);
+        // the rest of the id is sent verbatim.
+        return [@"gemini" stringByAppendingString:
+            [bare substringFromIndex:6]];
     }
     return trimmed;
+}
+
+/// Gemini family test for the thinking budget: any
+/// "/"-separated segment of the id starting with "gemini"
+/// (case-insensitive), so gateway-prefixed forms
+/// ("google/gemini-2.5-flash" on OpenRouter,
+/// "publishers/google/models/gemini-…" on Vertex) get the
+/// budget too. The id itself is still sent verbatim — only
+/// the budget decision widens; stripping a gateway prefix
+/// would send a model id the gateway does not know, which
+/// is how beta.4's bare-prefix test let thinking eat the
+/// ordinary budget on those gateways (#38).
+static BOOL LCIsGeminiModel(NSString *model) {
+    for (NSString *segment in
+         [LCNormalizedModelID(model)
+             componentsSeparatedByString:@"/"]) {
+        if ([segment.lowercaseString hasPrefix:@"gemini"]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 NSDictionary *LCUpdaterTranslationRequestBody(
@@ -3107,8 +3170,7 @@ NSDictionary *LCUpdaterTranslationRequestBody(
         // Reasoning models: no temperature (only the default
         // is accepted), max_completion_tokens not max_tokens.
         body[@"max_completion_tokens"] = @4096;
-    } else if ([LCNormalizedModelID(model).lowercaseString
-                   hasPrefix:@"gemini"]) {
+    } else if (LCIsGeminiModel(model)) {
         // Gemini thinking counts against max_tokens: at the
         // ordinary 4096 budget a reasoning-heavy chunk reports
         // finish_reason=length and split-retries (billed) until
@@ -3209,11 +3271,12 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
 }
 
 /// Negotiated parameter shape by config fingerprint: once a
-/// gateway rejects max_tokens/temperature/reasoning_effort
-/// for this config,
-/// every later chunk starts from the downgraded shape instead
+/// downgraded shape (max_tokens/temperature/reasoning_effort
+/// stripped or swapped) has carried a successful request
+/// for this config, every later chunk starts from it instead
 /// of re-paying a rejected request per chunk to rediscover
-/// it. Bounded like the breaker dict.
+/// it. A downgrade that never succeeds is never remembered.
+/// Bounded like the breaker dict.
 static NSMutableDictionary<NSString *, NSDictionary *>
     *LCDowngradeShapes;
 static NSLock *LCDowngradeShapeLock(void) {
@@ -3293,6 +3356,13 @@ static NSDictionary *LCBodyWithChunk(NSDictionary *template,
 /// a long changelog is translated completely instead of failing
 /// or silently dropping its tail. Retries draw on the shared
 /// per-text split budget, not just the per-chunk split depth.
+/// `pendingDowngradeShape` is a downgraded body negotiated by
+/// an earlier attempt of this chunk that has not succeeded
+/// yet: it is remembered for the config only when a request
+/// carrying it actually succeeds (see the success path), so
+/// a spurious downgrade trigger — an error body echoing the
+/// request, a one-off gateway glitch — cannot strip e.g.
+/// reasoning_effort from every later chunk until restart.
 static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                              NSString *apiKey, NSString *model,
                              NSString *configFingerprint,
@@ -3302,6 +3372,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                              NSUInteger downgradesRemaining,
                              NSUInteger splitsRemaining,
                              NSMutableArray<NSNumber *> *splitBudget,
+                             NSDictionary *pendingDowngradeShape,
                              void (^completion)(NSString *, NSString *)) {
     // Config epoch gate, checked before every chunk (first,
     // sequential, split half, downgrade retry): disabling
@@ -3328,7 +3399,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                          configFingerprint, configEpoch,
                          targetLanguage, bodyTemplate,
                          downgradesRemaining, splitsRemaining,
-                         splitBudget, completion);
+                         splitBudget, pendingDowngradeShape,
+                         completion);
     });
     if (deferral == 1) {
         return;
@@ -3366,7 +3438,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         completion(nil, breakerMessage);
         return;
     }
-    // Global concurrency cap + streamed 4 MiB body cap. The
+    // Global concurrency cap + streamed 512 KiB body cap. The
     // slot is released before completion runs, so sequential
     // chunks and split-retry halves acquire a fresh slot (queued
     // FIFO behind earlier arrivals) instead of holding this one.
@@ -3380,7 +3452,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                          configFingerprint, configEpoch,
                          targetLanguage, bodyTemplate,
                          downgradesRemaining, splitsRemaining,
-                         splitBudget, completion);
+                         splitBudget, pendingDowngradeShape,
+                         completion);
     });
     if (gateDeferral != 0) {
         LCReleaseTranslationSlot();
@@ -3400,7 +3473,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                          configFingerprint, configEpoch,
                          targetLanguage, bodyTemplate,
                          downgradesRemaining, splitsRemaining,
-                         splitBudget, completion);
+                         splitBudget, pendingDowngradeShape,
+                         completion);
         return;
     }
     // Re-check after queueing: the config may have changed
@@ -3508,15 +3582,16 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                     raw, body);
             }
             if (downgraded) {
-                LCRememberDowngradeShape(configFingerprint,
-                                         downgraded);
+                // Not remembered yet: the shape is proven
+                // only when the retry succeeds (pending shape
+                // threaded through; success path remembers).
                 releaseOnce();
                 LCTranslateChunk(chunk, endpoint, apiKey, model,
                                  configFingerprint, configEpoch,
                                  targetLanguage, downgraded,
                                  downgradesRemaining - 1,
                                  splitsRemaining, splitBudget,
-                                 completion);
+                                 downgraded, completion);
                 return;
             }
             if (accountOrRate) {
@@ -3553,15 +3628,16 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                     raw, body);
             }
             if (downgraded) {
-                LCRememberDowngradeShape(configFingerprint,
-                                         downgraded);
+                // Not remembered yet: the shape is proven
+                // only when the retry succeeds (pending shape
+                // threaded through; success path remembers).
                 releaseOnce();
                 LCTranslateChunk(chunk, endpoint, apiKey, model,
                                  configFingerprint, configEpoch,
                                  targetLanguage, downgraded,
                                  downgradesRemaining - 1,
                                  splitsRemaining, splitBudget,
-                                 completion);
+                                 downgraded, completion);
                 return;
             }
             // Account/rate-limit wording reported in a 200
@@ -3615,6 +3691,7 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                                          configEpoch, targetLanguage,
                                          body, downgradesRemaining,
                                          splitsRemaining - 1, splitBudget,
+                                         pendingDowngradeShape,
                             ^(NSString *part, NSString *error) {
                             if (splitFinished) {
                                 return;
@@ -3656,6 +3733,14 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         // with their window; a config change clears them.
         LCClearAccountBreaker(configFingerprint,
                               chunkStartedAt);
+        // A downgraded shape that just carried a successful
+        // request is proven: remember it so later chunks
+        // start from it. Remembered before the slot frees,
+        // like the breaker clear, so queued work picks it up.
+        if (pendingDowngradeShape) {
+            LCRememberDowngradeShape(configFingerprint,
+                                     pendingDowngradeShape);
+        }
         releaseOnce();
         completion(translated, nil);
     });
@@ -3912,7 +3997,7 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
                          LCUpdaterTranslationRequestBody(
                              provider, model, targetLanguage, @""),
                          LCUpdaterTranslationDowngradeBudget(),
-                         2, splitBudget,
+                         2, splitBudget, nil,
             ^(NSString *part, NSString *error) {
             if (aggregateFinished) {
                 return;

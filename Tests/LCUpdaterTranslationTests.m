@@ -254,11 +254,43 @@ int main(void) {
                   @"HTTP 404: model not found (NOT_FOUND)") ==
                   LCUpdaterTranslationFailureClassAccount,
               "model-not-found trips breaker");
-        CHECK(LCUpdaterTranslationRequestBody(
-                  @"custom", @"google/gemini-2.5-flash",
-                  @"English", @"notes")[@"reasoning_effort"] ==
-                  nil,
-              "non-prefix gemini name unchanged up front");
+        // Gateway-prefixed Gemini ids (OpenRouter
+        // google/gemini-…, Vertex publishers/google/models/…)
+        // get the Gemini budget too; the id itself is sent
+        // verbatim — stripping the gateway prefix would send
+        // a model the gateway does not know.
+        NSDictionary *gatewayBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @"google/gemini-2.5-flash",
+                @"English", @"notes");
+        CHECK([gatewayBody[@"model"]
+                  isEqualToString:@"google/gemini-2.5-flash"] &&
+              [gatewayBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [gatewayBody[@"max_tokens"] isEqual:@8192],
+              "google/gemini body verbatim id + budget");
+        NSDictionary *vertexBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom",
+                @"publishers/google/models/gemini-2.5-flash",
+                @"English", @"notes");
+        CHECK([vertexBody[@"model"] isEqualToString:
+                  @"publishers/google/models/gemini-2.5-flash"] &&
+              [vertexBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [vertexBody[@"max_tokens"] isEqual:@8192],
+              "vertex gemini body verbatim id + budget");
+        // Models/Gemini-… normalizes the gemini segment to
+        // lowercase for case-sensitive gateways.
+        NSDictionary *capitalPrefixedBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @"Models/Gemini-2.5-Flash",
+                @"English", @"notes");
+        CHECK([capitalPrefixedBody[@"model"]
+                  isEqualToString:@"gemini-2.5-Flash"] &&
+              [capitalPrefixedBody[@"reasoning_effort"]
+                  isEqualToString:@"low"],
+              "Models/Gemini normalized segment lowercase");
 
         // --- Bounded unsupported-parameter downgrade ---
         NSDictionary *downgradedTemp =
@@ -390,6 +422,40 @@ int main(void) {
                   @"HTTP 404: model_not_found") ==
                   LCUpdaterTranslationFailureClassAccount,
               "model_not_found still trips breaker");
+        // Real permanent-error wordings that used to slip
+        // past the needles and re-fail per row.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: The model `gpt-x` does not exist "
+                  @"or you do not have access to it.") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "openai model does-not-exist trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"The model `gpt-x` does not exist") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "model does-not-exist in 200 body trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: models/gemini-x is not found for "
+                  @"API version v1beta, or is not supported for "
+                  @"generateContent") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "gemini not-found-for-api-version trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 403: The caller does not have "
+                  @"permission (status: PERMISSION_DENIED)") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "permission_denied trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: Your credit balance is too low "
+                  @"to access the Anthropic API.") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "balance-too-low trips breaker");
+        // The gated does-not-exist needle stays narrow: no
+        // model context, no trip.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: the requested resource does not "
+                  @"exist") ==
+                  LCUpdaterTranslationFailureClassNone,
+              "bare does-not-exist does not trip breaker");
 
         // --- Parse: happy paths ---
         NSString *error = nil;
