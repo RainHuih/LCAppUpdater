@@ -302,7 +302,12 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSString *_displayMapSignature;
     NSString *_lastDisplaySignature;
     NSUInteger _snapshotGeneration;
-    NSMutableDictionary<NSString *, LCUpdaterTargetResolution *> *_resolutionCache;
+    // Pointer-keyed: building a string key per cell was a
+    // measurable scroll cost at ~8000 entries (2026-12-25).
+    // Cleared with every applyFilter/snapshot, while the
+    // entry objects are retained by _entries/_snapshot.
+    NSMutableDictionary<NSValue *, LCUpdaterTargetResolution *> *_resolutionCache;
+    NSMutableDictionary<NSValue *, id> *_groupCache;
     BOOL _retrying;
     NSString *_retrySourceKey;
     NSUInteger _retryGeneration;
@@ -386,6 +391,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _sourceMenuItems = @[];
     _displayMap = @{};
     _resolutionCache = [NSMutableDictionary dictionary];
+    _groupCache = [NSMutableDictionary dictionary];
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1178,6 +1184,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _snapshotGeneration++;
     _displayMapSignature = nil;
     [_resolutionCache removeAllObjects];
+    [_groupCache removeAllObjects];
     [_topCollapser refreshMetrics];
     NSArray *allSources = [(_snapshot.jsonStatuses ?: @[]) arrayByAddingObjectsFromArray:_snapshot.gitHubStatuses ?: @[]];
     NSMutableArray<LCSourceStatus *> *enabledSources = [NSMutableArray array];
@@ -1422,43 +1429,32 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 }
 
 - (NSArray<LCSourceApp *> *)mergedGroupForApp:(LCSourceApp *)app {
-    NSString *bundle =
-        LCTrimmedBundleIdentifier(app.bundleIdentifier).lowercaseString;
-    if (_selectedSourceKey || bundle.length == 0) {
+    if (_selectedSourceKey || !app) {
         return nil;
     }
-    NSArray<LCSourceApp *> *group = _mergedGroups[bundle];
-    return group.count > 1 ? group : nil;
+    NSValue *pointer = [NSValue valueWithPointer:(__bridge void *)app];
+    id cached = _groupCache[pointer];
+    if (cached) {
+        return cached == [NSNull null] ? nil : cached;
+    }
+    NSString *bundle =
+        LCTrimmedBundleIdentifier(app.bundleIdentifier).lowercaseString;
+    NSArray<LCSourceApp *> *group = bundle.length
+        ? _mergedGroups[bundle] : nil;
+    group = group.count > 1 ? group : nil;
+    _groupCache[pointer] = group ?: [NSNull null];
+    return group;
 }
 - (LCUpdaterTargetResolution *)resolutionForApp:(LCSourceApp *)app {
-    NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
-    // Pointer + stable key: duplicate same-source/bundle/name entries in
-    // one snapshot must not share a cached resolution. A merged All
-    // entry resolves in aggregate across its sources, so the row
-    // shows the best target and installs from that source.
-    NSString *key = nil;
-    if (group) {
-        // Key by the group's actual members, not just the bundle:
-        // a cached aggregate must never outlive the membership it
-        // was resolved from (applyFilter also clears the cache).
-        NSMutableArray<NSString *> *members = [NSMutableArray array];
-        for (LCSourceApp *member in group) {
-            [members addObject:[NSString stringWithFormat:@"%p", member]];
-        }
-        key = [NSString stringWithFormat:@"merged|%@|%@",
-            LCTrimmedBundleIdentifier(app.bundleIdentifier).lowercaseString,
-            [members componentsJoinedByString:@","]];
-    } else {
-        key = [NSString stringWithFormat:@"%p|%@",
-            app, LCUpdaterBrowseEntryStableKey(app)];
-    }
-    LCUpdaterTargetResolution *cached = key.length ? _resolutionCache[key] : nil;
+    NSValue *pointer = [NSValue valueWithPointer:(__bridge void *)app];
+    LCUpdaterTargetResolution *cached = _resolutionCache[pointer];
     if (cached) {
         return cached;
     }
+    NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
     LCUpdaterTargetResolution *resolution;
     if (group) {
-            LCAppUpdateMatch *match =
+        LCAppUpdateMatch *match =
             LCUpdaterMatchForSourceApp(_snapshot, app);
         LCInstalledApp *installed = match.installed ?:
             LCUpdaterInstalledAppForSourceApp(_snapshot, app);
@@ -1472,8 +1468,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     } else {
         resolution = LCUpdaterResolutionForSourceApp(app, _snapshot);
     }
-    if (key.length && resolution) {
-        _resolutionCache[key] = resolution;
+    if (resolution) {
+        _resolutionCache[pointer] = resolution;
     }
     return resolution;
 }
@@ -1779,6 +1775,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // row resolves over; a merged resolution cached under the old
     // filter must not install from a now-excluded source.
     [_resolutionCache removeAllObjects];
+    [_groupCache removeAllObjects];
     id focusedBefore = UIAccessibilityIsVoiceOverRunning()
         ? UIAccessibilityFocusedElement(UIAccessibilityNotificationVoiceOverIdentifier) : nil;
     NSString *focusedInstallKey = [self focusedInstallEntryKeyForElement:focusedBefore];
@@ -2330,7 +2327,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 /// Warm the resolution cache and icon loader for rows about
 /// to appear, so cellForRow does neither synchronously.
 - (void)prefetchEntriesAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    // Cap the batch: fast flings hand us hundreds of rows;
+    // resolving/icon-loading all of them starves scrolling.
+    NSUInteger budget = 24;
     for (NSIndexPath *indexPath in indexPaths) {
+        if (budget-- == 0) { break; }
         NSInteger row = indexPath.row;
         if (row < 0 || row >= (NSInteger)_entries.count) {
             continue;
