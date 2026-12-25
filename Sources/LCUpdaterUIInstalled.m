@@ -1873,7 +1873,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     heightForHeaderInSection:(NSInteger)section {
     return [self tableView:tableView
         titleForHeaderInSection:section].length
-        ? LCScaledValue(24) : 12;
+        ? LCScaledValue(36) : 12;
 }
 - (UIView *)tableView:(UITableView *)tableView
     viewForHeaderInSection:(NSInteger)section {
