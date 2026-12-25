@@ -941,6 +941,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // captured inputs and applies on main (token-guarded
     // so a source switch / follow toggle supersedes).
     NSUInteger token = ++_navButtonsToken;
+    // Disable the previous menu while the scan runs: its
+    // Follow/Ignore labels describe the pre-refresh state,
+    // and a tap mid-scan executed the opposite of the
+    // label. The fresh menu replaces these items on apply;
+    // handlers also token-check (below) as a second guard.
+    for (UIBarButtonItem *item in
+             self.navigationItem.rightBarButtonItems) {
+        if (item.menu) {
+            item.enabled = NO;
+        }
+    }
     if (!self.navigationItem.rightBarButtonItems.count && _installed) {
         self.navigationItem.rightBarButtonItems = @[
             LCSymbolBarItem(@"gearshape", LCLocalized(@"Manage"),
@@ -1007,7 +1018,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                             handler:^(__unused UIAction *action) {
                                 LCUpdaterVersionsViewController *c =
                                     weakSelf;
-                                if (!c) {
+                                if (!c ||
+                                    c->_navButtonsToken != token) {
                                     return;
                                 }
                                 NSString *b =
@@ -1031,7 +1043,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                 handler:^(__unused UIAction *action) {
                                     LCUpdaterVersionsViewController *c =
                                         weakSelf;
-                                    if (c && LCUpdaterIgnoreApp(c->_installed.displayName, c->_installed.bundleIdentifier)) {
+                                    if (c && c->_navButtonsToken == token &&
+                                        !c->_match.ignored &&
+                                        LCUpdaterIgnoreApp(c->_installed.displayName, c->_installed.bundleIdentifier)) {
                                         c->_match.ignored = YES;
                                         [c refreshDetailNavigationButtons];
                                         [c scheduleCoalescedReloadData:YES
@@ -1046,7 +1060,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                 handler:^(__unused UIAction *action) {
                                     LCUpdaterVersionsViewController *c =
                                         weakSelf;
-                                    if (!c) {
+                                    if (!c ||
+                                        c->_navButtonsToken != token ||
+                                        !c->_match.ignored) {
                                         return;
                                     }
                                     LCUpdaterRestoreIgnoredBundle(c->_bundleIdentifier);

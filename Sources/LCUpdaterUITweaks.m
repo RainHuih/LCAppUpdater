@@ -425,6 +425,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     UIButton *_batchDisableButton;
     UILabel *_batchCountLabel;
     CGFloat _batchBarContentInset; // bottom inset we applied, for restore
+    CGFloat _keyboardBottomInset; // keyboard overlap, same restore rule
     UIAction *_selectAction;
     BOOL _backingUp;
     UIRefreshControl *_refresh;
@@ -656,6 +657,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
+    // Search keyboard must not cover the last rows / batch
+    // bar: grow the bottom inset by the keyboard overlap.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(keyboardFrameWillChange:)
+            name:UIKeyboardWillChangeFrameNotification object:nil];
     // Long-press a folder row for its management page (tap still drills down).
     // C10: delegate allows simultaneous recognition with the table's
     // context-menu long-press (tweak rows), which otherwise wins the
@@ -1246,8 +1252,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
     return LCUpdaterTweakSourceCopyMenu(source);
 }
+/// Pure notification only (busy / input validation / empty
+/// state): toast, no modal. Callers opt in explicitly.
+- (void)showNoticeMessage:(NSString *)message {
+    LCUpdaterShowToastOnController(self, message,
+                                   LCUpdaterToastStyleWarning);
+}
 - (void)showErrorMessage:(NSString *)message completion:(nullable void (^)(void))completion {
-    [self showErrorMessage:message completion:completion modal:NO];
+    [self showErrorMessage:message completion:completion modal:YES];
 }
 - (void)showFailureMessage:(NSString *)message {
     [self showErrorMessage:message completion:nil modal:YES];
@@ -1255,14 +1267,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (void)showErrorMessage:(NSString *)message
               completion:(nullable void (^)(void))completion
                    modal:(BOOL)modal {
-    // Pure notification (busy/validation/short failure):
-    // toast, no modal. Long guidance, follow-up completions
-    // and download failures (modal:YES) keep the card.
-    if (!modal && !completion && message.length <= 140) {
-        LCUpdaterShowToastOnController(self, message,
-                                       LCUpdaterToastStyleWarning);
-        return;
-    }
+    // Failures keep the card with their detail regardless of
+    // length: the old <=140 length rule downgraded short
+    // download/import/sign/rollback failures to a toast
+    // that expired unread. Only showNoticeMessage toasts.
+    (void)modal;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Operation Failed")
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -1384,12 +1393,31 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         return;
     }
     _batchBarContentInset = height + 20;
+    [self applyBottomContentInset];
+}
+/// Bottom inset is whichever is taller: batch bar or
+/// keyboard overlap. One writer so the two never fight.
+- (void)applyBottomContentInset {
+    CGFloat bottom = MAX(_batchBarContentInset, _keyboardBottomInset);
     UIEdgeInsets inset = self.tableView.contentInset;
-    if (fabs(inset.bottom - _batchBarContentInset) > 0.5) {
-        inset.bottom = _batchBarContentInset;
+    if (fabs(inset.bottom - bottom) > 0.5) {
+        inset.bottom = bottom;
         self.tableView.contentInset = inset;
         self.tableView.verticalScrollIndicatorInsets = inset;
     }
+}
+- (void)keyboardFrameWillChange:(NSNotification *)note {
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey]
+        CGRectValue];
+    CGRect inView = [self.view convertRect:endFrame fromView:nil];
+    CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) -
+                             CGRectGetMinY(inView));
+    // Floating/split keyboards may not reach the bottom edge.
+    if (CGRectGetMinY(inView) >= CGRectGetMaxY(self.view.bounds)) {
+        overlap = 0;
+    }
+    _keyboardBottomInset = overlap;
+    [self applyBottomContentInset];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -1404,14 +1432,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _batchEnableButton = nil;
     _batchDisableButton = nil;
     _batchCountLabel = nil;
-    UIEdgeInsets inset = self.tableView.contentInset;
-    if (_batchBarContentInset > 0 &&
-        fabs(inset.bottom - _batchBarContentInset) < 0.5) {
-        inset.bottom = 0;
-        self.tableView.contentInset = inset;
-        self.tableView.verticalScrollIndicatorInsets = inset;
-    }
     _batchBarContentInset = 0;
+    [self applyBottomContentInset];
 }
 - (void)beginBatchSelect {
     if (self.isEditing || _backingUp || ![self hasSelectableTweaks]) {
@@ -1620,7 +1642,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             : item.displayName;
         [titles addObject:[NSString stringWithFormat:@"%@ · %@", label, LCFormatDate(date)]];
     }
-    if (!items.count) { [self showErrorMessage:LCLocalized(@"No tweak backups yet.")]; return; }
+    if (!items.count) { [self showNoticeMessage:LCLocalized(@"No tweak backups yet.")]; return; }
     __weak typeof(self) weakSelf = self;
     LCUpdaterPushChoice(self, LCLocalized(@"Restore from Backup"), titles, ^(NSInteger index) {
         LCUpdaterTweaksViewController *c = weakSelf; if (!c) return;
@@ -1652,7 +1674,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 LCLocalized(@"Restoring the backup and re-signing…"));
             if (!LCUpdaterBeginWaitingOperation(
                     LCUpdaterFileGuardKey(item.relativePath), wait)) {
-                [host showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+                [host showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
                 return;
             }
             LCUpdaterPresentWaitingAlert(host, wait, ^{
@@ -1680,7 +1702,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             }, ^{
                 // Waiting card never presented: the rollback did
                 // not run. Say so instead of failing silently.
-                [weakSelf showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+                [weakSelf showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
             });
         }]];
         LCUpdaterPresentResult(c, confirm);
@@ -1689,7 +1711,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (void)toggleItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled {
     if (LCUpdaterOperationGuardBusy(
             LCUpdaterFileGuardKey(item.relativePath))) {
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         [self reload];
         return;
     }
@@ -1929,7 +1951,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSString *currentFingerprint = [LCUpdaterTweakManager fingerprintForSource:source];
     if (info.sourceFingerprint.length && ![info.sourceFingerprint isEqualToString:currentFingerprint]) {
         [self discardUpdateResultForItem:item];
-        [self showErrorMessage:LCLocalized(@"This tweak's update source changed. Please check for updates again.")];
+        [self showNoticeMessage:LCLocalized(@"This tweak's update source changed. Please check for updates again.")];
         [self checkUpdateForItem:item];
         return;
     }
@@ -1984,7 +2006,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         if (!LCUpdaterBeginWaitingOperation(
                 LCUpdaterFileGuardKey(item.relativePath), wait)) {
             [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
-            [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+            [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
             return;
         }
         LCUpdaterPresentWaitingAlert(self, wait, ^{
@@ -2012,7 +2034,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFileGuardKey(item.relativePath), wait)) {
         [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -2051,7 +2073,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
     }, ^{
         [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
-        [weakSelf showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [weakSelf showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
     });
 }
 - (void)importFromFileTapped {
@@ -2170,7 +2192,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSObject *guardHolder = [[NSObject alloc] init];
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFolderGuardKey(_folder), guardHolder)) {
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         [self finishLocalImportWithGuardHolder:nil];
         return;
     }
@@ -2426,7 +2448,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             return;
         }
         if (!url) {
-            [weakSelf showErrorMessage:LCLocalized(@"That is not a valid URL.")];
+            [weakSelf showNoticeMessage:LCLocalized(@"That is not a valid URL.")];
             return;
         }
         [weakSelf importFromURLGuarded:url];
@@ -2484,7 +2506,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         LCLocalized(@"Search GitHub"), LCLocalized(@"Searching GitHub…"));
     if (!LCUpdaterBeginWaitingOperation(@"tweak-search-github", wait)) {
         _searchingGitHubTweaks = NO;
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -2551,7 +2573,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         LCUpdaterTweaksViewController *controller = weakSelf;
         if (controller) {
             controller->_searchingGitHubTweaks = NO;
-            [controller showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+            [controller showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         }
     });
 }
@@ -2572,7 +2594,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString *owner = nil, *repo = nil;
         if (![LCGitHubRepo parseInput:text owner:&owner repo:&repo]) {
-            [weakSelf showErrorMessage:LCLocalized(@"Invalid repository name. Enter owner/repo or a GitHub repository URL.")];
+            [weakSelf showNoticeMessage:LCLocalized(@"Invalid repository name. Enter owner/repo or a GitHub repository URL.")];
             return;
         }
         [weakSelf importFromGitHubRepo:[NSString stringWithFormat:@"%@/%@", owner, repo]];
@@ -2583,7 +2605,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     UIViewController *wait = LCUpdaterMakeWaitingCard(LCLocalized(@"Importing"), LCLocalized(@"Fetching releases…"));
     if (!LCUpdaterBeginWaitingOperation(
             [NSString stringWithFormat:@"tweak-import-repo:%@", repo], wait)) {
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -2622,7 +2644,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
     }, ^{
         // Waiting card never presented: work did not start.
-        [weakSelf showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [weakSelf showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
     });
 }
 /// Existing copies of an asset about to be imported into this
@@ -2967,7 +2989,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSString *folder = _folder;
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFolderGuardKey(folder), wait)) {
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -3113,7 +3135,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                                     guardHolder)) {
                                 [plan discard];
                                 LCUpdaterDismissWaitingAlert(wait, ^{
-                                    [page showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+                                    [page showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
                                 });
                                 return;
                             }
@@ -3178,7 +3200,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
     }, ^{
         // Waiting card never presented: work did not start.
-        [weakSelf showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [weakSelf showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
     });
 }
 /// One save-source prompt for the whole import: a multi-dylib
@@ -3265,7 +3287,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSString *folder = _folder;
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFolderGuardKey(folder), wait)) {
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -3368,7 +3390,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                                 guardHolder)) {
                             [plan discard];
                             LCUpdaterDismissWaitingAlert(wait, ^{
-                                [page showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+                                [page showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
                             });
                             return;
                         }
@@ -3399,7 +3421,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
     }, ^{
         // Waiting card never presented: work did not start.
-        [weakSelf showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [weakSelf showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
     });
 }
 - (void)offerSaveSourceForItems:(NSArray<LCUpdaterTweakItem *> *)items kind:(NSString *)kind urlString:(NSString *)urlString completion:(nullable void (^)(void))completion {
@@ -3482,7 +3504,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSString *folder = _folder;
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFolderGuardKey(folder), wait)) {
-        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -3509,7 +3531,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
     }, ^{
         // Waiting card never presented: work did not start.
-        [weakSelf showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [weakSelf showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
     });
 }
 @end

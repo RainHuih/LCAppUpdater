@@ -2818,13 +2818,23 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)showConfigBackupAlertWithTitle:(NSString *)title message:(NSString *)message success:(BOOL)success {
     LCUpdaterNotifyHaptic(success);
-    // Export/restore results are pure notifications.
+    if (!success) {
+        // Restore/export failures keep the card with their
+        // detail; a toast expired before it could be read.
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:title message:message
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"OK")
+                      style:UIAlertActionStyleDefault handler:nil]];
+        LCUpdaterPresentResult(self, alert);
+        return;
+    }
     NSString *text = message.length
         ? [NSString stringWithFormat:@"%@: %@", title, message]
         : title;
     LCUpdaterShowToastOnController(self, text,
-        success ? LCUpdaterToastStyleSuccess
-                : LCUpdaterToastStyleWarning);
+                                   LCUpdaterToastStyleSuccess);
 }
 
 #pragma mark - UIDocumentPickerDelegate (config backup / restore)

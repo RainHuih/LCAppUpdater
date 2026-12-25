@@ -163,7 +163,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     NSUInteger _counts[4];
     UIView *_headerContainer;
     NSString *_lastWarningToastText;
+    NSDate *_lastWarningToastAt;
     NSUInteger _warningToastGeneration;
+    NSUInteger _warningToastOffWindowRetries;
     UIButton *_filterMenuButton;
     LCUpdaterSortLayoutControl *_sortLayoutControl;
     UITableView *_tableView;
@@ -1158,13 +1160,25 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 /// and the same text never re-toasts.
 - (void)scheduleSourceWarningToast {
     NSString *text = LCUpdaterSourceWarningText(_snapshot, nil);
-    if (!text.length || [text isEqualToString:_lastWarningToastText]) {
+    if (!text.length) {
+        // Recovered: forget the last text so the same
+        // warning re-toasts if it returns (Browse parity).
+        _lastWarningToastText = nil;
         return;
     }
+    if ([text isEqualToString:_lastWarningToastText]) {
+        return;
+    }
+    // Same 30 s cooldown as Browse; a warning arriving
+    // inside it retries at expiry with the latest text
+    // instead of being swallowed.
+    NSTimeInterval cooldownLeft = _lastWarningToastAt
+        ? 30 - (-[_lastWarningToastAt timeIntervalSinceNow]) : 0;
+    NSTimeInterval delay = cooldownLeft > 0 ? cooldownLeft + 0.1 : 1.5;
     NSUInteger generation = ++_warningToastGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(1.5 * NSEC_PER_SEC)),
+                                 (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf ||
@@ -1177,12 +1191,26 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         }
         NSString *current =
             LCUpdaterSourceWarningText(strongSelf->_snapshot, nil);
-        if (!current.length ||
-            [current isEqualToString:strongSelf->_lastWarningToastText] ||
-            !strongSelf.view.window) {
+        if (!current.length) {
+            strongSelf->_lastWarningToastText = nil;
             return;
         }
+        if ([current isEqualToString:strongSelf->_lastWarningToastText]) {
+            return;
+        }
+        if (!strongSelf.view.window) {
+            // Covered/off-window: retry shortly instead of
+            // dropping unseen, bounded so a page left on
+            // another tab does not timer-loop forever; the
+            // next header refresh re-schedules anyway.
+            if (++strongSelf->_warningToastOffWindowRetries <= 20) {
+                [strongSelf scheduleSourceWarningToast];
+            }
+            return;
+        }
+        strongSelf->_warningToastOffWindowRetries = 0;
         strongSelf->_lastWarningToastText = [current copy];
+        strongSelf->_lastWarningToastAt = [NSDate date];
         LCUpdaterShowToast(strongSelf.view, current);
     });
 }

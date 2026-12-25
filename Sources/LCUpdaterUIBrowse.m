@@ -286,6 +286,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSString *_lastWarningToastText;
     NSDate *_lastWarningToastAt;
     NSUInteger _warningToastGeneration;
+    NSUInteger _warningToastOffWindowRetries;
     NSString *_applyTrigger;
     UIButton *_sourceMenuButton;
     /// Menu model rebuilt with each snapshot: dicts with
@@ -648,6 +649,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         _sort = sort;
         [self refreshControlMenus];
         if (layoutChanged) {
+            [self updateGridItemSize];
             [self rebuildSourceMenu];
             [_collectionView.collectionViewLayout invalidateLayout];
             _lastReloadedEntryKeys = nil;
@@ -668,6 +670,29 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // Snapshot applies deferred while covered / in a
     // transition flush now that the page has settled.
     [self flushPendingSnapshotApply];
+    [self flushPendingComputedFilter];
+}
+/// Fixed itemSize: every grid item is the same size, so the
+/// per-item delegate made flow layout ask 8000 times on
+/// every invalidate/reload. Columns always come from the
+/// Grid layout: the collection only ever renders the grid,
+/// and sizing by the active layout cached 1-column huge
+/// cards while List was up, which then stuck on switching
+/// to Grid (no width change, so no recompute). Height
+/// follows Dynamic Type, so metrics changes re-run this too.
+- (void)updateGridItemSize {
+    CGFloat width = self.view.bounds.size.width;
+    if (width < 1.0 || !_collectionView) {
+        return;
+    }
+    UICollectionViewFlowLayout *flow =
+        (UICollectionViewFlowLayout *)_collectionView.collectionViewLayout;
+    CGFloat available = width - 32;
+    NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
+    CGFloat spacing = 10 * (CGFloat)(columns - 1);
+    CGFloat itemWidth = floor((available - spacing) / (CGFloat)columns);
+    flow.itemSize = CGSizeMake(MAX(itemWidth, 1),
+        LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -675,17 +700,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     CGFloat width = self.view.bounds.size.width;
     if (width >= 1.0 && fabs(width - _lastLayoutWidth) > 0.5) {
         _lastLayoutWidth = width;
-        // Fixed itemSize: every grid item is the same size,
-        // so the per-item delegate made flow layout ask
-        // 8000 times on every invalidate/reload.
-        UICollectionViewFlowLayout *flow =
-            (UICollectionViewFlowLayout *)_collectionView.collectionViewLayout;
-        CGFloat available = width - 32;
-        NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
-        CGFloat spacing = 10 * (CGFloat)(columns - 1);
-        CGFloat itemWidth = floor((available - spacing) / (CGFloat)columns);
-        flow.itemSize = CGSizeMake(MAX(itemWidth, 1),
-            LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
+        [self updateGridItemSize];
         [self refreshWarningHeader];
         [self rebuildSourceMenu];
         [self refreshControlMenus];
@@ -717,6 +732,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     if (!self.isViewLoaded) {
         return;
     }
+    [self updateGridItemSize];
     [self refreshWarningHeader];
     [self rebuildSourceMenu];
     [self refreshControlMenus];
@@ -802,6 +818,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _scrollToTopOnNextReload = YES;
     [UIView performWithoutAnimation:^{
         [_topCollapser expandAnimated:NO];
+        [self updateGridItemSize];
         [self refreshControlMenus];
         [self rebuildSourceMenu];
         // Invalidate + full reload BEFORE the swap is visible:
@@ -851,21 +868,29 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 /// and the same text never re-toasts.
 - (void)scheduleSourceWarningToast {
     NSString *text = LCUpdaterSourceWarningText(_snapshot, _displayMap);
+    if (!text.length) {
+        // Warning recovered: forget the last text so the same
+        // warning re-toasts if it comes back, instead of
+        // staying suppressed for the page's lifetime.
+        _lastWarningToastText = nil;
+        return;
+    }
+    if ([text isEqualToString:_lastWarningToastText]) {
+        return;
+    }
     // Cooldown: progressive publishes can alternate the
     // warning text (count/names flip as sources land), and
     // text-equality alone re-toasted on every flip
-    // (2026-12-25 video). One warning toast per 30 s.
-    if (_lastWarningToastAt &&
-        -[_lastWarningToastAt timeIntervalSinceNow] < 30) {
-        return;
-    }
-    if (!text.length || [text isEqualToString:_lastWarningToastText]) {
-        return;
-    }
+    // (2026-12-25 video). One warning toast per 30 s — but
+    // a warning arriving inside the cooldown is retried at
+    // expiry with the then-latest text, not swallowed.
+    NSTimeInterval cooldownLeft = _lastWarningToastAt
+        ? 30 - (-[_lastWarningToastAt timeIntervalSinceNow]) : 0;
+    NSTimeInterval delay = cooldownLeft > 0 ? cooldownLeft + 0.1 : 1.5;
     NSUInteger generation = ++_warningToastGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(1.5 * NSEC_PER_SEC)),
+                                 (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         typeof(self) strongSelf = weakSelf;
         if (!strongSelf ||
@@ -878,11 +903,24 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         }
         NSString *current =
             LCUpdaterSourceWarningText(strongSelf->_snapshot, strongSelf->_displayMap);
-        if (!current.length ||
-            [current isEqualToString:strongSelf->_lastWarningToastText] ||
-            !strongSelf.view.window) {
+        if (!current.length) {
+            strongSelf->_lastWarningToastText = nil;
             return;
         }
+        if ([current isEqualToString:strongSelf->_lastWarningToastText]) {
+            return;
+        }
+        if (!strongSelf.view.window) {
+            // Covered/off-window: retry shortly instead of
+            // dropping unseen, bounded so a page left on
+            // another tab does not timer-loop forever; the
+            // next header refresh re-schedules anyway.
+            if (++strongSelf->_warningToastOffWindowRetries <= 20) {
+                [strongSelf scheduleSourceWarningToast];
+            }
+            return;
+        }
+        strongSelf->_warningToastOffWindowRetries = 0;
         strongSelf->_lastWarningToastText = [current copy];
         strongSelf->_lastWarningToastAt = [NSDate date];
         LCUpdaterShowToast(strongSelf.view, current);
@@ -1057,7 +1095,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // video. Stash stays latest-only; flush once settled.
     if (_manualRefreshInFlight ||
         _tableView.isDragging || _tableView.isDecelerating ||
-        _collectionView.isDragging || _collectionView.isDecelerating) {
+        _tableView.isTracking ||
+        _collectionView.isDragging || _collectionView.isDecelerating ||
+        _collectionView.isTracking) {
         [self scheduleSnapshotApplyFlushAfter:0.3];
         return;
     }
@@ -1113,9 +1153,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // (8000-app source still stuttered after applyFilter
     // moved off-main). Stash latest; flush settles it.
     BOOL scrolling = _tableView.isDragging ||
-        _tableView.isDecelerating ||
+        _tableView.isDecelerating || _tableView.isTracking ||
         _collectionView.isDragging ||
-        _collectionView.isDecelerating;
+        _collectionView.isDecelerating || _collectionView.isTracking;
     if (!_manualRefreshInFlight && !scrolling &&
         [self snapshotApplyCanRun] && since >= 0.4) {
         _lastSnapshotApplyAt = [NSDate date];
@@ -2074,7 +2114,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         _collectionView.isDragging ||
         _collectionView.isDecelerating ||
         _collectionView.isTracking;
-    if (scrollingNow && !_scrollToTopOnNextReload &&
+    // Covered/off-window landing reloads a page nobody sees
+    // and can garble the covering transition; stash like the
+    // scroll gate and flush on viewDidAppear. First paint
+    // (no entries yet) still applies synchronously.
+    BOOL coveredNow = _entries.count > 0 &&
+        self.isViewLoaded && !LCUpdaterHostIsVisibleTop(self);
+    if ((scrollingNow || coveredNow) &&
+        !_scrollToTopOnNextReload &&
         _entries.count > 0) {
         _pendingComputedFilter = computed;
         _pendingComputedGeneration = _applyFilterGeneration;
@@ -2326,6 +2373,24 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 - (void)flushPendingComputedFilter {
     if (!_pendingComputedFilter) { return; }
+    if (_entries.count > 0 && self.isViewLoaded &&
+        !LCUpdaterHostIsVisibleTop(self)) {
+        // Covered: retry on a timer while in a window;
+        // off-window waits for viewDidAppear's flush.
+        if (self.view.window && !_pendingComputedScheduled) {
+            _pendingComputedScheduled = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.45 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterBrowseViewController *c = weakSelf;
+                if (!c) { return; }
+                c->_pendingComputedScheduled = NO;
+                [c flushPendingComputedFilter];
+            });
+        }
+        return;
+    }
     BOOL scrollingNow = _tableView.isDragging ||
         _tableView.isDecelerating || _tableView.isTracking ||
         _collectionView.isDragging ||
@@ -2425,8 +2490,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 - (void)applySearchQueryChange {
     // Debounce typing; clearing the query applies immediately.
+    // Search is a user action: scroll to top and pass the
+    // computed scroll/covered gate instead of stashing the
+    // result behind the fling it was typed during.
     NSUInteger generation = ++_searchGeneration;
     if (LCUpdaterNormalizeBrowseQuery(_searchBar.text).length == 0) {
+        _scrollToTopOnNextReload = YES;
         [self applyFilter];
         return;
     }
@@ -2435,6 +2504,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                    dispatch_get_main_queue(), ^{
         LCUpdaterBrowseViewController *controller = weakSelf;
         if (controller && controller->_searchGeneration == generation) {
+            controller->_scrollToTopOnNextReload = YES;
             [controller applyFilter];
         }
     });
@@ -2746,7 +2816,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSTimeInterval cellStart =
         [NSDate timeIntervalSinceReferenceDate];
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
-    if (indexPath.row >= (NSInteger)_entries.count) { return cell; }
+    if (indexPath.row >= (NSInteger)_entries.count) {
+        // Stale-count dequeue: never leave the previous
+        // app's action handler on a recycled cell.
+        cell.actionHandler = nil;
+        cell.actionButton.hidden = YES;
+        return cell;
+    }
     LCSourceApp *app = _entries[indexPath.row];
     NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
     LCUpdaterConfigureSourceAppCellWithSourceLabel(cell, app, _snapshot,
@@ -2785,8 +2861,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.item >= (NSInteger)_entries.count) {
-        return [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
-                                                         forIndexPath:indexPath];
+        LCUpdaterBrowseGridCell *stale =
+            [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
+                                                      forIndexPath:indexPath];
+        stale.detailsHandler = nil;
+        return stale;
     }
     NSTimeInterval gridCellStart =
         [NSDate timeIntervalSinceReferenceDate];
@@ -3520,9 +3599,13 @@ static void LCUpdaterShowSourceListAlert(UIViewController *host,
         return;
     }
     LCUpdaterNotifyHaptic(success);
-    // Copied / nothing-to-copy / import counts are pure
-    // notifications; a long failures list keeps the card.
-    if (message.length > 220) {
+    // Success / pure notifications toast; failures keep the
+    // card with their detail no matter how short (a short
+    // "added: 0, failed: 1 ..." toast expired before it
+    // could be read or copied). Empty-clipboard / nothing-
+    // to-copy arrive as success=NO too, so they modal as
+    // well — acceptable: they need no action either way.
+    if (!success) {
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:title message:message
                       preferredStyle:UIAlertControllerStyleAlert];
@@ -3679,7 +3762,7 @@ void LCUpdaterImportSourcesFromClipboard(UIViewController *host) {
 }
 
 // Cell-config aggregate shared by list+grid. Flushes every
-// 40 cells and on scroll end, so a short scroll still
+// 200 cells and on scroll end, so a short scroll still
 // leaves a BrowseTiming line in an exported log (the old
 // 120-cell list-only threshold produced none).
 static NSUInteger LCUpdaterCellTimingCount;
@@ -3704,7 +3787,7 @@ static void LCUpdaterRecordBrowseCellTiming(double ms,
     LCUpdaterCellTimingTotalMs += ms;
     LCUpdaterCellTimingMaxMs = MAX(LCUpdaterCellTimingMaxMs, ms);
     LCUpdaterCellTimingEntries = entries;
-    if (LCUpdaterCellTimingCount >= 40) {
+    if (LCUpdaterCellTimingCount >= 200) {
         LCUpdaterFlushBrowseCellTiming();
     }
 }

@@ -199,6 +199,10 @@ static void LCUpdaterStorageDeleteItems(
     NSDictionary<NSNumber *, LCUpdaterStorageSummary *>
         *_pendingSummaries;
     NSDictionary<NSNumber *, NSArray<NSString *> *> *_pendingRoots;
+    /// Reload generation the pending snapshot belongs to;
+    /// a newer reload supersedes it, so its flush drops it
+    /// instead of applying stale rows over the newer scan.
+    NSUInteger _pendingGeneration;
     /// Categories ticked for the bottom Clean Selected bar.
     /// Only categories with eligible items can enter the set;
     /// Downloaded/Duplicate IPAs are mutually exclusive (the
@@ -632,6 +636,7 @@ static void LCUpdaterStorageDeleteItems(
                         controller->_pendingItems = items;
                         controller->_pendingSummaries = summaries;
                         controller->_pendingRoots = roots;
+                        controller->_pendingGeneration = generation;
                         controller->_pendingScrollReload = YES;
                     } else {
                         controller->_pendingScrollReload = NO;
@@ -677,19 +682,20 @@ static void LCUpdaterStorageDeleteItems(
                                                  _summaries);
 }
 
+- (NSUInteger)selectedEligibleCount {
+    NSUInteger count = 0;
+    for (NSNumber *key in _selected) {
+        count += _summaries[key].eligibleCount;
+    }
+    return count;
+}
+
 - (void)updateCleanButton {
+    // Same condition categoryCleanable uses (eligible
+    // count), not bytes: a selection of only 0-byte files
+    // is tickable, so the button must be tappable too.
     BOOL enabled = _selected.count > 0 && !_cleaning && _loaded &&
-        [self selectedEligibleBytes] > 0;
-    _cleanButton.enabled = enabled;
-    // Opaque in both states: tertiarySystemFill is
-    // translucent, so table text scrolling under the blur
-    // bar showed through the button as ghost digits.
-    _cleanButton.backgroundColor = enabled
-        ? [UIColor systemRedColor]
-        : [UIColor secondarySystemGroupedBackgroundColor];
-    [_cleanButton setTitleColor:enabled ? [UIColor whiteColor]
-                                         : [UIColor secondaryLabelColor]
-                       forState:UIControlStateNormal];
+        [self selectedEligibleCount] > 0;
     NSString *title;
     if (_cleaning) {
         title = LCLocalized(@"Working…");
@@ -700,27 +706,59 @@ static void LCUpdaterStorageDeleteItems(
     } else {
         title = LCLocalized(@"Clean Selected");
     }
-    if (![title isEqualToString:
-            [_cleanButton titleForState:UIControlStateNormal]]) {
-        [UIView performWithoutAnimation:^{
+    // Whole update without animation + forced layout: the
+    // tap's own highlight animation otherwise crossfaded
+    // the old/new titles into overlapping ghost text, and
+    // enabled/background/titleColor changing outside the
+    // no-animation block animated on their own.
+    [UIView performWithoutAnimation:^{
+        self->_cleanButton.enabled = enabled;
+        // Opaque in both states: tertiarySystemFill is
+        // translucent, so table text scrolling under the blur
+        // bar showed through the button as ghost digits.
+        self->_cleanButton.backgroundColor = enabled
+            ? [UIColor systemRedColor]
+            : [UIColor secondarySystemGroupedBackgroundColor];
+        [self->_cleanButton setTitleColor:enabled ? [UIColor whiteColor]
+                                             : [UIColor secondaryLabelColor]
+                           forState:UIControlStateNormal];
+        if (![title isEqualToString:
+                [self->_cleanButton titleForState:UIControlStateNormal]]) {
             [self->_cleanButton setTitle:title
                                 forState:UIControlStateNormal];
-        }];
-    }
+        }
+        [self->_cleanButton layoutIfNeeded];
+    }];
+}
+
+- (void)clearPendingScrollReload {
+    _pendingScrollReload = NO;
+    _pendingItems = nil;
+    _pendingSummaries = nil;
+    _pendingRoots = nil;
 }
 
 - (void)flushPendingScrollReload {
     if (!_pendingScrollReload) {
         return;
     }
-    _pendingScrollReload = NO;
-    if (_pendingSummaries) {
-        _items = _pendingItems;
-        _summaries = _pendingSummaries;
-        _roots = _pendingRoots;
-        _pendingItems = nil;
-        _pendingSummaries = nil;
-        _pendingRoots = nil;
+    if (_pendingGeneration != _generation) {
+        // Superseded by a newer reload still in flight; its
+        // completion publishes the fresh snapshot.
+        [self clearPendingScrollReload];
+        return;
+    }
+    NSDictionary<NSNumber *, NSArray<LCUpdaterStorageItem *> *>
+        *items = _pendingItems;
+    NSDictionary<NSNumber *, LCUpdaterStorageSummary *>
+        *summaries = _pendingSummaries;
+    NSDictionary<NSNumber *, NSArray<NSString *> *> *roots =
+        _pendingRoots;
+    [self clearPendingScrollReload];
+    if (summaries) {
+        _items = items;
+        _summaries = summaries;
+        _roots = roots;
         _loaded = YES;
     }
     [self.tableView reloadData];
@@ -1131,7 +1169,9 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
 
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    // No animated deselect: its fade crossfaded with the
+    // checkmark reload into overlapping ghost rows.
+    [tableView deselectRowAtIndexPath:indexPath animated:NO];
     if (indexPath.section == 0) {
         return;
     }
@@ -1159,9 +1199,12 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     _selected = [LCUpdaterStorageToggleSelection(
         _selected, category,
         [self categoryCleanable:category]) mutableCopy];
-    [tableView reloadSections:
-        [NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section]
-             withRowAnimation:UITableViewRowAnimationNone];
+    [UIView performWithoutAnimation:^{
+        [tableView reloadSections:
+            [NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section]
+                 withRowAnimation:UITableViewRowAnimationNone];
+        [tableView layoutIfNeeded];
+    }];
     [self updateCleanButton];
 }
 
@@ -1206,6 +1249,21 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                               (unsigned long)protectedCount,
                               LCFormatSize(@(protectedBytes)) ?: @"0")];
     }
+    // Freeze the exact eligible items (and roots) the
+    // numbers above describe. A pending snapshot flush
+    // while the alert is up swaps _items; cleaning from
+    // the new snapshot would delete a different set than
+    // the user confirmed.
+    NSMutableDictionary<NSNumber *,
+        NSArray<LCUpdaterStorageItem *> *> *frozenItems =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSArray<NSString *> *>
+        *frozenRoots = [NSMutableDictionary dictionary];
+    for (NSNumber *key in categories) {
+        frozenItems[key] =
+            LCUpdaterStorageEligibleItems(_items[key]) ?: @[];
+        frozenRoots[key] = _roots[key] ?: @[];
+    }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Clean Selected?")
                          message:message
@@ -1219,31 +1277,42 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         actionWithTitle:LCLocalized(@"Clean")
                   style:UIAlertActionStyleDestructive
                 handler:^(__unused UIAlertAction *action) {
-                    [weakSelf cleanCategories:categories];
+                    [weakSelf cleanCategories:categories
+                                  frozenItems:frozenItems
+                                  frozenRoots:frozenRoots];
                 }]];
     LCUpdaterPresentFromHost(self, alert);
 }
 
 /// Clean the ticked categories one at a time through the exact
 /// per-category paths, then report the aggregate once.
-- (void)cleanCategories:(NSArray<NSNumber *> *)categories {
+- (void)cleanCategories:(NSArray<NSNumber *> *)categories
+            frozenItems:(NSDictionary<NSNumber *,
+                NSArray<LCUpdaterStorageItem *> *> *)frozenItems
+            frozenRoots:(NSDictionary<NSNumber *,
+                NSArray<NSString *> *> *)frozenRoots {
     if (!categories.count || _cleaning) {
         return;
     }
     _cleaning = YES;
     _refreshItem.enabled = NO;
-    _pendingScrollReload = NO;
+    [self clearPendingScrollReload];
     [self.tableView reloadData];
     [self updateCleanButton];
     [self cleanNextInCategories:categories index:0 freed:0 kept:0
-                         failed:0];
+                         failed:0 frozenItems:frozenItems
+                    frozenRoots:frozenRoots];
 }
 
 - (void)cleanNextInCategories:(NSArray<NSNumber *> *)categories
                         index:(NSUInteger)index
                         freed:(int64_t)totalFreed
                          kept:(NSUInteger)totalKept
-                       failed:(NSUInteger)totalFailed {
+                       failed:(NSUInteger)totalFailed
+                  frozenItems:(NSDictionary<NSNumber *,
+                      NSArray<LCUpdaterStorageItem *> *> *)frozenItems
+                  frozenRoots:(NSDictionary<NSNumber *,
+                      NSArray<NSString *> *> *)frozenRoots {
     if (index >= categories.count) {
         _cleaning = NO;
         [_selected removeAllObjects];
@@ -1272,21 +1341,27 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         (LCUpdaterStorageCategory)categories[index].integerValue;
     __weak typeof(self) weakSelf = self;
     [self cleanCategory:category
+               eligible:frozenItems[@(category)] ?: @[]
+                  roots:frozenRoots[@(category)] ?: @[]
              completion:^(int64_t freed, NSUInteger kept,
                           NSUInteger failed) {
         [weakSelf cleanNextInCategories:categories
                                   index:index + 1
                                   freed:totalFreed + freed
                                    kept:totalKept + kept
-                                 failed:totalFailed + failed];
+                                 failed:totalFailed + failed
+                            frozenItems:frozenItems
+                            frozenRoots:frozenRoots];
     }];
 }
 
 - (void)cleanCategory:(LCUpdaterStorageCategory)category
+             eligible:(NSArray<LCUpdaterStorageItem *> *)eligible
+                roots:(NSArray<NSString *> *)frozenRoots
            completion:(void (^)(int64_t freed, NSUInteger keptProtected,
                                 NSUInteger failed))completion {
-    NSArray<LCUpdaterStorageItem *> *eligible =
-        LCUpdaterStorageEligibleItems(_items[@(category)]);
+    // Eligible set frozen at confirm time; deletion still
+    // re-validates each file (protection/inode/root).
     if (!eligible.count) {
         completion(0, 0, 0);
         return;
@@ -1337,7 +1412,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         }
         return;
     }
-    NSArray<NSString *> *roots = _roots[@(category)] ?: @[];
+    NSArray<NSString *> *roots = frozenRoots;
     void (^deleteEligible)(NSArray<LCUpdaterStorageItem *> *,
                            NSUInteger) =
         ^(NSArray<LCUpdaterStorageItem *> *items,

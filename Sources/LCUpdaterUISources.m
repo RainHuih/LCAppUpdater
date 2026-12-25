@@ -663,6 +663,21 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         NSArray<NSString *> *row = rows[MIN((NSUInteger)indexPath.row, rows.count - 1)];
         cell.textLabel.text = row[0];
         cell.detailTextLabel.text = row[1];
+        // Settings-style 29pt icon tile per row: without it
+        // the label sat at the separator inset with a blank
+        // column on the left (Hui 2026-12-25 screenshot).
+        NSArray<NSArray *> *tiles = @[
+            @[@"doc.text.fill", [UIColor systemBlueColor]],
+            @[@"chevron.left.forwardslash.chevron.right",
+              [UIColor systemGrayColor]],
+            @[@"square.grid.2x2.fill", [UIColor systemTealColor]],
+            @[@"arrow.down.circle.fill", [UIColor systemGreenColor]],
+            @[@"clock.arrow.circlepath", [UIColor systemPurpleColor]],
+            @[@"key.fill", [UIColor systemOrangeColor]],
+        ];
+        NSArray *tile = tiles[MIN((NSUInteger)indexPath.row,
+                                  tiles.count - 1)];
+        LCUpdaterSetCellIconTile(cell, tile[0], tile[1]);
         return cell;
     }
     if (indexPath.section == 3) {
@@ -780,6 +795,17 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     return cell;
 }
 
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // Status / batch rows are single-line tile rows:
+    // automatic dimension stretched them to ~93pt with the
+    // label floating in blank space (Hui screenshot).
+    // Source rows keep automatic (two-line, >=56).
+    if (indexPath.section == 0 || indexPath.section == 3) {
+        return LCScaledValue(44);
+    }
+    return UITableViewAutomaticDimension;
+}
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 || indexPath.section == 3) {
         return NO;
@@ -807,6 +833,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         completionHandler(YES);
     }];
     retry.backgroundColor = [UIColor systemBlueColor];
+    retry.image = [UIImage systemImageNamed:@"arrow.clockwise"];
     LCGitHubRepo *repo = indexPath.section == 2 ? LCUpdaterRepoForStatus(status) : nil;
     UIContextualAction *deleteAction = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
                                                                                title:LCLocalized(@"Delete")
@@ -819,7 +846,14 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         });
         completionHandler(YES);
     }];
-    return [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, retry]];
+    deleteAction.image = [UIImage systemImageNamed:@"trash"];
+    UISwipeActionsConfiguration *config =
+        [UISwipeActionsConfiguration
+            configurationWithActions:@[deleteAction, retry]];
+    // Full swipe would fire Delete (first action); require
+    // an explicit tap so a long swipe can't start deletion.
+    config.performsFirstActionWithFullSwipe = NO;
+    return config;
 }
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle != UITableViewCellEditingStyleDelete ||

@@ -8273,6 +8273,64 @@ NSString *LCUpdaterSourceWarningText(
 }
 
 static UIView *LCUpdaterCurrentToast;
+static NSMutableArray<NSDictionary *> *LCUpdaterToastQueue;
+static BOOL LCUpdaterToastShowing;
+
+static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
+                                      LCUpdaterToastStyle style,
+                                      NSUInteger attempt);
+static void LCUpdaterToastAdvanceQueue(void) {
+    if (LCUpdaterToastShowing || !LCUpdaterToastQueue.count) {
+        return;
+    }
+    NSDictionary *next = LCUpdaterToastQueue.firstObject;
+    [LCUpdaterToastQueue removeObjectAtIndex:0];
+    LCUpdaterToastShowing = YES;
+    LCUpdaterShowToastAttempt(next[@"host"], next[@"text"],
+                              (LCUpdaterToastStyle)[next[@"style"] integerValue],
+                              0);
+}
+
+/// View a toast may attach to right now, or nil when it
+/// must wait: no window yet, or the topmost presented
+/// controller is a card alert / system picker / transient
+/// card / mid-dismissal — attaching there lost the toast
+/// silently when that controller went away (document
+/// picker callbacks fired while the picker was still up).
+static UIView *LCUpdaterToastHostView(UIView *hostView) {
+    if (!hostView.window) {
+        return nil;
+    }
+    UIViewController *top = hostView.window.rootViewController;
+    while (top.presentedViewController) {
+        UIViewController *presented = top.presentedViewController;
+        if (presented.isBeingDismissed ||
+            [presented isKindOfClass:[UIAlertController class]] ||
+            [presented isKindOfClass:
+                NSClassFromString(@"UIDocumentPickerViewController")] ||
+            [presented isKindOfClass:
+                NSClassFromString(@"UIImagePickerController")] ||
+            [presented isKindOfClass:
+                NSClassFromString(@"UIActivityViewController")] ||
+            [presented isKindOfClass:
+                NSClassFromString(@"LCUpdaterWaitingViewController")] ||
+            [presented isKindOfClass:NSClassFromString(
+                @"LCUpdaterDownloadProgressViewController")] ||
+            [presented isKindOfClass:NSClassFromString(
+                @"LCUpdaterConfirmInstallViewController")]) {
+            return nil;
+        }
+        top = presented;
+    }
+    if (top.isBeingDismissed || !top.view.window) {
+        return nil;
+    }
+    if (top.view != hostView &&
+        ![hostView isDescendantOfView:top.view]) {
+        return top.view;
+    }
+    return hostView;
+}
 
 void LCUpdaterShowToast(UIView *hostView, NSString *text) {
     LCUpdaterShowToastStyled(hostView, text,
@@ -8295,18 +8353,59 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         });
         return;
     }
-    // Attach above any presented modal/waiting card: a toast
-    // added to the nav view under a presented controller
-    // expires unseen (next-launch note was lost that way).
-    UIViewController *top = hostView.window.rootViewController;
-    while (top.presentedViewController) {
-        top = top.presentedViewController;
+    // Serial queue: a new toast never overwrites the one on
+    // screen (a success used to erase a warning mid-read).
+    // Warnings jump ahead of queued success/info toasts.
+    if (!LCUpdaterToastQueue) {
+        LCUpdaterToastQueue = [NSMutableArray array];
     }
-    if (top.view.window && top.view != hostView &&
-        ![hostView isDescendantOfView:top.view]) {
-        hostView = top.view;
+    if (LCUpdaterToastQueue.count >= 5 &&
+        style != LCUpdaterToastStyleWarning) {
+        LCUpdaterLog(@"Toast dropped (queue full): %@", text);
+        return;
     }
-    [LCUpdaterCurrentToast removeFromSuperview];
+    NSDictionary *entry = @{@"host": hostView, @"text": text,
+                            @"style": @(style)};
+    if (style == LCUpdaterToastStyleWarning) {
+        NSUInteger insertAt = LCUpdaterToastQueue.count;
+        for (NSUInteger i = 0; i < LCUpdaterToastQueue.count; i++) {
+            if ([LCUpdaterToastQueue[i][@"style"] integerValue] !=
+                    LCUpdaterToastStyleWarning) {
+                insertAt = i;
+                break;
+            }
+        }
+        [LCUpdaterToastQueue insertObject:entry atIndex:insertAt];
+    } else {
+        [LCUpdaterToastQueue addObject:entry];
+    }
+    LCUpdaterToastAdvanceQueue();
+}
+
+static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
+                                      LCUpdaterToastStyle style,
+                                      NSUInteger attempt) {
+    UIView *attachView = LCUpdaterToastHostView(hostView);
+    if (!attachView) {
+        // Blocked (modal/picker/dismissing/no window): wait
+        // and retry; the expiry timer only starts once the
+        // toast is actually on screen. Bounded so a stuck
+        // host cannot jam the queue forever.
+        if (attempt < 16) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                LCUpdaterShowToastAttempt(hostView, text, style,
+                                          attempt + 1);
+            });
+        } else {
+            LCUpdaterLog(@"Toast dropped (host blocked): %@", text);
+            LCUpdaterToastShowing = NO;
+            LCUpdaterToastAdvanceQueue();
+        }
+        return;
+    }
+    hostView = attachView;
     UIButton *toast = [UIButton buttonWithType:UIButtonTypeSystem];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config =
@@ -8330,25 +8429,38 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         : style == LCUpdaterToastStyleInfo
             ? [UIColor systemBlueColor]
             : [UIColor systemOrangeColor];
+    // Stronger fill + tinted border: the old 0.16 alpha
+    // wash was near-invisible over grouped backgrounds.
     toast.backgroundColor =
-        [tint colorWithAlphaComponent:0.16];
+        [tint colorWithAlphaComponent:0.22];
     toast.layer.cornerRadius = 16;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
+    toast.layer.borderWidth = 1;
+    toast.layer.borderColor =
+        [tint colorWithAlphaComponent:0.4].CGColor;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
     toast.layer.shadowOpacity = 0.18;
     toast.layer.shadowRadius = 12;
     toast.layer.shadowOffset = CGSizeMake(0, 4);
     toast.accessibilityLabel = text;
     toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
-    [toast addAction:[UIAction actionWithHandler:^(__unused UIAction *a) {
-        [UIView animateWithDuration:0.2 animations:^{
+    __block BOOL finished = NO;
+    void (^finish)(void) = ^{
+        if (finished) { return; }
+        finished = YES;
+        [UIView animateWithDuration:0.25 animations:^{
             toast.alpha = 0;
-        } completion:^(__unused BOOL finished) {
+        } completion:^(__unused BOOL done) {
             [toast removeFromSuperview];
             if (LCUpdaterCurrentToast == toast) {
                 LCUpdaterCurrentToast = nil;
             }
+            LCUpdaterToastShowing = NO;
+            LCUpdaterToastAdvanceQueue();
         }];
+    };
+    [toast addAction:[UIAction actionWithHandler:^(__unused UIAction *a) {
+        finish();
     }] forControlEvents:UIControlEventTouchUpInside];
     toast.alpha = 0;
     [hostView addSubview:toast];
@@ -8372,19 +8484,11 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     UIAccessibilityPostNotification(
         UIAccessibilityAnnouncementNotification, text);
     NSTimeInterval toastDuration =
-        MIN(10.0, MAX(3.5, 3.0 + text.length / 18.0));
+        MIN(12.0, MAX(4.0, 3.5 + text.length / 16.0));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(toastDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (LCUpdaterCurrentToast != toast) { return; }
-        [UIView animateWithDuration:0.3 animations:^{
-            toast.alpha = 0;
-        } completion:^(__unused BOOL finished) {
-            [toast removeFromSuperview];
-            if (LCUpdaterCurrentToast == toast) {
-                LCUpdaterCurrentToast = nil;
-            }
-        }];
+        finish();
     });
 }
 
