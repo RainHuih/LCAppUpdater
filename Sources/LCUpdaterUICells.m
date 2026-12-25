@@ -315,13 +315,18 @@
             [_statusDot.widthAnchor constraintEqualToConstant:8],
             [_statusDot.heightAnchor constraintEqualToConstant:8],
             [_titleLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:8],
-            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:8],
+            // Compact like Browse List text (title 16 +
+            // meta 12): 6pt vertical padding, 1pt gap,
+            // ~50pt row. The old 8/2/8 + 56 floor read as
+            // empty next to Browse's icon-filled 64pt rows
+            // (Hui 2026-12-25 screenshot).
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:6],
             [_titleLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
             [_detailLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
             [_detailLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
-            [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
-            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8],
-            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:56]
+            [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:1],
+            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-6],
+            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:50]
         ]];
     }
     return self;
