@@ -4530,6 +4530,17 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                                                               style:UIBarButtonItemStyleDone
                                                                              target:self
                                                                              action:@selector(saveTapped)];
+    // New card language (Hui 2026-12-25): primary action blue,
+    // Cancel neutral; sheet hugs content at medium detent.
+    self.navigationItem.rightBarButtonItem.tintColor =
+        [UIColor systemBlueColor];
+    self.navigationItem.leftBarButtonItem.tintColor =
+        [UIColor labelColor];
+    UISheetPresentationController *sheet =
+        self.navigationController.sheetPresentationController;
+    sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
+                      UISheetPresentationControllerDetent.largeDetent];
+    sheet.prefersGrabberVisible = YES;
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -4585,7 +4596,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    // No explanatory Preview section (no-footer rule); the
+    // status row only appears while matching/reading.
+    return (_matchingSHA || _previewing) ? 3 : 2;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
@@ -4613,6 +4626,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (indexPath.section == 0) {
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"kind"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        // No double white card around the segmented control.
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor = [UIColor clearColor];
         UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LCLocalized(@"GitHub"), LCLocalized(@"Direct URL"), @".deb"]];
         control.selectedSegmentIndex = _kindIndex;
         [control addTarget:self action:@selector(kindChanged:) forControlEvents:UIControlEventValueChanged];

@@ -2742,6 +2742,9 @@ LCUpdaterDetectSourcesInText(NSString *text) {
                target:self action:@selector(confirm)];
     _addItem.enabled = NO;
     self.navigationItem.rightBarButtonItem = _addItem;
+    _addItem.tintColor = [UIColor systemBlueColor];
+    self.navigationItem.leftBarButtonItem.tintColor =
+        [UIColor labelColor];
 
 
     _segmented = [[UISegmentedControl alloc] initWithItems:@[
