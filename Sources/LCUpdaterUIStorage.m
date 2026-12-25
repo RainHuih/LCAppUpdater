@@ -617,12 +617,15 @@ static void LCUpdaterStorageDeleteItems(
                     // Reloading mid-scroll repositions every
                     // cell under the finger and ghosts the
                     // section cards (Hui video); publish on
-                    // scroll end instead.
+                    // scroll end instead. Tracking alone (finger
+                    // down, no drag) must not defer: lifting
+                    // without dragging fires no scroll-end
+                    // callback and the pending reload would hang.
                     if (controller.tableView.isDragging ||
-                        controller.tableView.isDecelerating ||
-                        controller.tableView.isTracking) {
+                        controller.tableView.isDecelerating) {
                         controller->_pendingScrollReload = YES;
                     } else {
+                        controller->_pendingScrollReload = NO;
                         [controller.tableView reloadData];
                     }
                     [controller updateCleanButton];
@@ -1210,6 +1213,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     }
     _cleaning = YES;
     _refreshItem.enabled = NO;
+    _pendingScrollReload = NO;
     [self.tableView reloadData];
     [self updateCleanButton];
     [self cleanNextInCategories:categories index:0 freed:0 kept:0

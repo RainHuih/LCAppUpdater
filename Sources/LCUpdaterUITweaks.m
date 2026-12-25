@@ -444,6 +444,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // scan already happens). Empty inside folders.
     NSSet<NSString *> *_installedRecommendedRepos;
     BOOL _searchingGitHubTweaks;
+    UITableView *_tweaksTableView;
+    UIView *_searchHeader;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -457,6 +459,49 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     return self;
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
+/// UITableViewController's setTableView: also assigns the
+/// table to `view`. Keep our own storage so `view` stays
+/// the container below (same pattern as Storage).
+- (UITableView *)tableView {
+    return _tweaksTableView;
+}
+- (void)setTableView:(UITableView *)tableView {
+    _tweaksTableView = tableView;
+    tableView.dataSource = self;
+    tableView.delegate = self;
+}
+/// Container view so the native-root search row can float
+/// over the table like Browse/Installed (UIViewController
+/// + sibling table). As a UITableViewController subview it
+/// landed inside the scroll view: leading/trailing anchors
+/// resolved against the content area, the width collapsed
+/// to the compressed search field, and the row rendered as
+/// a narrow capsule at the left edge (Hui screenshot
+/// 2026-12-25, head 4533c5b).
+- (void)loadView {
+    UIView *container = [[UIView alloc]
+        initWithFrame:UIScreen.mainScreen.bounds];
+    container.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    container.opaque = YES;
+    UITableView *table = [[UITableView alloc]
+        initWithFrame:CGRectZero
+                style:UITableViewStyleInsetGrouped];
+    table.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    table.opaque = YES;
+    table.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:table];
+    [NSLayoutConstraint activateConstraints:@[
+        [table.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [table.leadingAnchor
+            constraintEqualToAnchor:container.leadingAnchor],
+        [table.trailingAnchor
+            constraintEqualToAnchor:container.trailingAnchor],
+        [table.bottomAnchor
+            constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    self.view = container;
+    self.tableView = table;
+}
 - (UIMenu *)plusMenu {
     // Lazy: native container reads this before our view loads
     // (initial page is not Tweaks), so building only in
@@ -573,16 +618,19 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
                                       forAxis:UILayoutConstraintAxisHorizontal];
         // Same anchor as Browse/Installed: overlay row pinned
-        // to safeArea top + 2, height 52. The old
-        // tableHeaderView placement rode the table's
-        // adjustedContentInset, so its Y never matched the
-        // other tabs (Hui video 2026-12-25).
+        // to safeArea top + 2, height 52, leading/trailing to
+        // the container (self.view is the container, not the
+        // table — see loadView). The old tableHeaderView
+        // placement rode the table's adjustedContentInset, so
+        // its Y never matched the other tabs (Hui video
+        // 2026-12-25).
         UIView *header = [[UIView alloc] init];
         header.backgroundColor = [UIColor systemGroupedBackgroundColor];
         header.opaque = YES;
         header.translatesAutoresizingMaskIntoConstraints = NO;
         [header addSubview:searchRow];
         [self.view addSubview:header];
+        _searchHeader = header;
         UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
         [NSLayoutConstraint activateConstraints:@[
             [header.topAnchor constraintEqualToAnchor:safe.topAnchor
@@ -595,10 +643,15 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             [searchRow.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
             [searchRow.bottomAnchor constraintEqualToAnchor:header.bottomAnchor],
         ]];
+        // Header bottom is safeTop+54; Browse/Installed start
+        // content 2pt below it (collapser topInset =
+        // expanded+4). Automatic adjustment adds safeTop to
+        // this 56, so first content lands at safeTop+56.
         UIEdgeInsets inset = self.tableView.contentInset;
-        inset.top = 54;
+        inset.top = 56;
         self.tableView.contentInset = inset;
         self.tableView.verticalScrollIndicatorInsets = inset;
+        [self.view bringSubviewToFront:header];
     }
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];

@@ -2174,8 +2174,12 @@ static NSDateFormatter *LCDateFormatterForStyle(
         cache = [NSMutableDictionary dictionary];
     });
     NSLocale *locale = LCUpdaterUILocale();
-    NSString *key = [NSString stringWithFormat:@"%@|%ld|%ld",
-        locale.localeIdentifier, (long)dateStyle, (long)timeStyle];
+    // Time zone in the key: a cached formatter keeps the zone
+    // from creation, so a system zone change mid-process
+    // would keep rendering the old zone without it.
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%ld|%ld",
+        locale.localeIdentifier, NSTimeZone.localTimeZone.name,
+        (long)dateStyle, (long)timeStyle];
     NSDateFormatter *fmt = cache[key];
     if (!fmt) {
         if (cache.count > 8) {
@@ -7758,6 +7762,25 @@ static void LCUpdaterMatchIndexStoreEntry(
     LCUpdaterMatchIndexApplyOrder();
 }
 
+/// The match index (LRU order, claims, bound/winner caches,
+/// display signature) mutates on its read paths: LRU touch on
+/// a non-MRU hit, claims rebuild when the service state
+/// generation bumps. Browse applyFilter now computes on a
+/// background queue for large lists while the main thread
+/// keeps resolving cells through the same index, so every
+/// entry point serializes on this token (@synchronized is
+/// recursive; nested entry calls are fine). Rebuilds are
+/// short and were main-thread work before; the common
+/// background path only reads under the lock.
+static NSObject *LCUpdaterMatchIndexLockToken(void) {
+    static NSObject *token;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        token = [[NSObject alloc] init];
+    });
+    return token;
+}
+
 static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(LCUpdaterSnapshot *snapshot) {
     LCUpdaterMatchIndexEntry *cached =
         LCUpdaterMatchIndexEntryForSnapshot(snapshot);
@@ -7843,7 +7866,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(LCUpdaterSnapshot *sn
     return entry;
 }
 
-LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+static LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifierLocked(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
     NSString *bundle = LCTrimmedBundleIdentifier(bundleIdentifier);
     if (!snapshot || bundle.length == 0) {
         return nil;
@@ -7851,8 +7874,14 @@ LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifier(LCUpdaterSnapshot *snapshot,
     return LCUpdaterMatchIndexEnsure(snapshot)
         .matchByBundle[bundle.lowercaseString];
 }
+LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        return LCUpdaterMatchForBundleIdentifierLocked(snapshot, bundleIdentifier);
+    }
+}
 
-static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+
+static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifierLocked(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
     NSString *bundle = LCTrimmedBundleIdentifier(bundleIdentifier);
     if (!snapshot || bundle.length == 0) {
         return nil;
@@ -7860,6 +7889,12 @@ static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifier(LCUpdaterSnapsho
     return LCUpdaterMatchIndexEnsure(snapshot)
         .installedByBundle[bundle.lowercaseString];
 }
+static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        return LCUpdaterInstalledAppForBundleIdentifierLocked(snapshot, bundleIdentifier);
+    }
+}
+
 
 /// Same source listing? Pointer identity first, then stable
 /// source key + app name + declared bundle (a status-page copy
@@ -8050,7 +8085,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(LCUpdaterSnapshot *snapsh
 /// claim an app bound/aliased to the official source, and a
 /// JSON listing attributes by exact proven asset, never by
 /// its shared source key alone.
-LCAppUpdateMatch *LCUpdaterMatchForSourceApp(
+static LCAppUpdateMatch *LCUpdaterMatchForSourceAppLocked(
     LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
     if (!snapshot || !app) {
         return nil;
@@ -8090,8 +8125,15 @@ LCAppUpdateMatch *LCUpdaterMatchForSourceApp(
     // correct declared bundle alone must not claim it.
     return declared.bound ? nil : declared;
 }
+LCAppUpdateMatch *LCUpdaterMatchForSourceApp(
+    LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        return LCUpdaterMatchForSourceAppLocked(snapshot, app);
+    }
+}
 
-LCInstalledApp *LCUpdaterInstalledAppForSourceApp(
+
+static LCInstalledApp *LCUpdaterInstalledAppForSourceAppLocked(
     LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
     LCAppUpdateMatch *match =
         LCUpdaterMatchForSourceApp(snapshot, app);
@@ -8111,6 +8153,13 @@ LCInstalledApp *LCUpdaterInstalledAppForSourceApp(
     return LCUpdaterInstalledAppForBundleIdentifier(
         snapshot, app.bundleIdentifier);
 }
+LCInstalledApp *LCUpdaterInstalledAppForSourceApp(
+    LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        return LCUpdaterInstalledAppForSourceAppLocked(snapshot, app);
+    }
+}
+
 
 /// Bundle identity to key an install/detail flow by for a
 /// source app: the installed app's bundle when one is matched
@@ -8592,7 +8641,7 @@ static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) 
 /// controllers compute it for every broadcast snapshot, and
 /// hashing a 512-app library twice per tick is pure waste
 /// when the snapshot object is unchanged.
-NSString *LCUpdaterSnapshotDisplaySignatureCached(
+static NSString *LCUpdaterSnapshotDisplaySignatureCachedLocked(
     LCUpdaterSnapshot *snapshot) {
     if (!snapshot) { return nil; }
     LCUpdaterMatchIndexEntry *entry =
@@ -8611,6 +8660,13 @@ NSString *LCUpdaterSnapshotDisplaySignatureCached(
     entry.displaySignature = signature;
     return signature;
 }
+NSString *LCUpdaterSnapshotDisplaySignatureCached(
+    LCUpdaterSnapshot *snapshot) {
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        return LCUpdaterSnapshotDisplaySignatureCachedLocked(snapshot);
+    }
+}
+
 
 static NSString *LCUpdaterMeasuredVisibleHead(NSString *text, UIFont *font, CGFloat width) {
     NSArray<NSString *> *parts =

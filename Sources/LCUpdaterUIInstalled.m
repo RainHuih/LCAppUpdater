@@ -1926,6 +1926,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             }];
         restore.backgroundColor = [UIColor systemGrayColor];
         restore.image = [UIImage systemImageNamed:@"bell"];
+        // Short title for width; VoiceOver gets the full verb.
+        restore.accessibilityLabel = LCLocalized(@"Stop Ignoring");
         [actions addObject:restore];
     }
     UISwipeActionsConfiguration *config =

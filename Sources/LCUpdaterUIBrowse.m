@@ -1806,6 +1806,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     LCUpdaterSnapshot *snapshot = _snapshot;
     LCUpdaterBrowseSort sort = _sort;
     if (totalApps < 1500) {
+        // Invalidate any in-flight background compute: without
+        // the bump its generation still matches and the stale
+        // large-list result would overwrite this synchronous
+        // apply when it lands.
+        __atomic_add_fetch(&_applyFilterGeneration, 1,
+            __ATOMIC_RELAXED);
         NSDictionary *computed = [self computeFilterWithSources:sources
             nameSorted:nameSorted selectedKey:selectedKey query:query
             sort:sort snapshot:snapshot metricsKey:metricsKey];
@@ -1813,14 +1819,21 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             focusedInstallKey:focusedInstallKey];
         return;
     }
-    // Prewarm the snapshot claims index on main: its lazy
-    // build mutates the snapshot, background reads after
-    // that are read-only.
-    LCSourceApp *anyApp = sources.firstObject.apps.firstObject;
-    if (anyApp) {
-        (void)LCUpdaterMatchForSourceApp(snapshot, anyApp);
+    // Prewarm the snapshot claims index on main so the common
+    // background path only reads it. First non-empty source:
+    // sources.firstObject may be an empty/failed source while
+    // a later one carries the 8000 apps. (The index itself is
+    // lock-guarded; a state-generation bump mid-compute
+    // rebuilds under that lock, never concurrently.)
+    for (LCSourceStatus *status in sources) {
+        LCSourceApp *anyApp = status.apps.firstObject;
+        if (anyApp) {
+            (void)LCUpdaterMatchForSourceApp(snapshot, anyApp);
+            break;
+        }
     }
-    NSUInteger generation = ++_applyFilterGeneration;
+    NSUInteger generation = __atomic_add_fetch(
+        &_applyFilterGeneration, 1, __ATOMIC_RELAXED);
     __weak typeof(self) weakSelf = self;
     static dispatch_queue_t filterQueue;
     static dispatch_once_t once;
@@ -1829,6 +1842,16 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             "com.lcappupdater.browse-filter", DISPATCH_QUEUE_SERIAL);
     });
     dispatch_async(filterQueue, ^{
+        // Skip stale queued rounds: progressive publishes /
+        // keystrokes can enqueue faster than a round computes,
+        // and running every superseded round only delays the
+        // latest one behind them on the serial queue.
+        LCUpdaterBrowseViewController *queued = weakSelf;
+        if (!queued ||
+            __atomic_load_n(&queued->_applyFilterGeneration,
+                            __ATOMIC_RELAXED) != generation) {
+            return;
+        }
         NSDictionary *computed = [weakSelf computeFilterWithSources:sources
             nameSorted:nameSorted selectedKey:selectedKey query:query
             sort:sort snapshot:snapshot metricsKey:metricsKey];
@@ -1977,6 +2000,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _entries = computed[@"entries"];
     _mergedGroups = [computed[@"mergedGroups"] count]
         ? computed[@"mergedGroups"] : nil;
+    // Install-time clear, not just dispatch-time: during the
+    // async window the main thread kept configuring cells
+    // against the old entries/groups and refilled both caches
+    // keyed by app pointer; without this the new merged
+    // groups would hit stale single-source resolutions.
+    [_resolutionCache removeAllObjects];
+    [_groupCache removeAllObjects];
     LCSourceStatus *selected = [self selectedSourceStatus];
     BOOL selectedExists = selected != nil;
     BOOL selectedFailed = selected.errorMessage.length > 0;
