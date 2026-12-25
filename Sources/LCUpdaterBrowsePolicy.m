@@ -236,69 +236,85 @@ NSArray *LCUpdaterBrowseSortedItems(NSArray *items,
     if (sort != LCUpdaterBrowseSortRecent && sort != LCUpdaterBrowseSortName) {
         return [items copy] ?: @[];
     }
-    // Decorate-sort-undecorate: extractor blocks run once per item instead
-    // of on every comparison (this runs on each search keystroke, pill
-    // tap, and sort switch over potentially 10k+ entries). The original
-    // index is the final tie-break so fully-tied items keep input order,
-    // matching the stable result of the previous comparator sort.
-    NSMutableArray<NSDictionary *> *decorated = [NSMutableArray arrayWithCapacity:items.count];
+    // Decorate-sort-undecorate with parallel arrays (no
+    // per-item dictionary): extractor blocks run once per
+    // item instead of on every comparison (this runs on
+    // each search keystroke, pill tap, and sort switch
+    // over potentially 10k+ entries). Nil fields are
+    // stored as @"" / NSNull, which compare exactly like
+    // the nil the dictionary version passed through. The
+    // original index is the final tie-break so fully-tied
+    // items keep input order, matching the stable result
+    // of the previous comparator sort.
+    NSUInteger count = items.count;
+    NSMutableArray<NSString *> *names =
+        [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSString *> *sources =
+        [NSMutableArray arrayWithCapacity:count];
+    NSMutableArray<NSString *> *bundles =
+        [NSMutableArray arrayWithCapacity:count];
+    // Dates only participate in Recent; Name skips the
+    // extractor and the array entirely.
+    NSMutableArray *dates = sort == LCUpdaterBrowseSortRecent
+        ? [NSMutableArray arrayWithCapacity:count] : nil;
+    NSMutableArray<NSNumber *> *order =
+        [NSMutableArray arrayWithCapacity:count];
     NSUInteger index = 0;
     for (id item in items) {
-        NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithCapacity:6];
-        entry[@"item"] = item;
-        entry[@"index"] = @(index++);
-        NSString *name = nameOf ? nameOf(item) : nil;
-        if (name) {
-            entry[@"name"] = name;
+        [names addObject:(nameOf ? nameOf(item) : nil) ?: @""];
+        if (dates) {
+            [dates addObject:(dateOf ? dateOf(item) : nil)
+                ?: [NSNull null]];
         }
-        if (sort == LCUpdaterBrowseSortRecent) {
-            NSDate *date = dateOf ? dateOf(item) : nil;
-            if (date) {
-                entry[@"date"] = date;
-            }
-        }
-        NSString *sourceName = sourceNameOf ? sourceNameOf(item) : nil;
-        if (sourceName) {
-            entry[@"source"] = sourceName;
-        }
-        NSString *bundleIdentifier = bundleIdentifierOf ? bundleIdentifierOf(item) : nil;
-        if (bundleIdentifier) {
-            entry[@"bundle"] = bundleIdentifier;
-        }
-        [decorated addObject:entry];
+        [sources addObject:
+            (sourceNameOf ? sourceNameOf(item) : nil) ?: @""];
+        [bundles addObject:
+            (bundleIdentifierOf ? bundleIdentifierOf(item) : nil)
+                ?: @""];
+        [order addObject:@(index++)];
     }
-    [decorated sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        if (sort == LCUpdaterBrowseSortRecent) {
-            NSDate *dateA = a[@"date"];
-            NSDate *dateB = b[@"date"];
-            if (dateA && dateB) {
-                NSComparisonResult byDate = [dateB compare:dateA];
+    [order sortUsingComparator:
+        ^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        NSUInteger ia = a.unsignedIntegerValue;
+        NSUInteger ib = b.unsignedIntegerValue;
+        if (dates) {
+            id dateA = dates[ia];
+            id dateB = dates[ib];
+            BOOL datedA = dateA != [NSNull null];
+            BOOL datedB = dateB != [NSNull null];
+            if (datedA && datedB) {
+                NSComparisonResult byDate =
+                    [(NSDate *)dateB compare:(NSDate *)dateA];
                 if (byDate != NSOrderedSame) {
                     return byDate;
                 }
-            } else if (dateA) {
+            } else if (datedA) {
                 return NSOrderedAscending; // dated before undated
-            } else if (dateB) {
+            } else if (datedB) {
                 return NSOrderedDescending;
             }
         }
-        NSComparisonResult byName = LCUpdaterBrowseCompareStrings(a[@"name"], b[@"name"]);
+        NSComparisonResult byName =
+            LCUpdaterBrowseCompareStrings(names[ia], names[ib]);
         if (byName != NSOrderedSame) {
             return byName;
         }
-        NSComparisonResult bySource = LCUpdaterBrowseCompareStrings(a[@"source"], b[@"source"]);
+        NSComparisonResult bySource =
+            LCUpdaterBrowseCompareStrings(sources[ia], sources[ib]);
         if (bySource != NSOrderedSame) {
             return bySource;
         }
-        NSComparisonResult byBundle = LCUpdaterBrowseCompareStrings(a[@"bundle"], b[@"bundle"]);
+        NSComparisonResult byBundle =
+            LCUpdaterBrowseCompareStrings(bundles[ia], bundles[ib]);
         if (byBundle != NSOrderedSame) {
             return byBundle;
         }
-        return [a[@"index"] compare:b[@"index"]];
+        return ia < ib ? NSOrderedAscending
+            : (ia > ib ? NSOrderedDescending : NSOrderedSame);
     }];
-    NSMutableArray *sorted = [NSMutableArray arrayWithCapacity:decorated.count];
-    for (NSDictionary *entry in decorated) {
-        [sorted addObject:entry[@"item"]];
+    NSMutableArray *sorted = [NSMutableArray arrayWithCapacity:count];
+    for (NSNumber *position in order) {
+        [sorted addObject:items[position.unsignedIntegerValue]];
     }
     return sorted;
 }

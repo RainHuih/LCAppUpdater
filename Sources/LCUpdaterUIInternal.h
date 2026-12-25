@@ -424,6 +424,18 @@ LCInstalledApp * _Nullable LCUpdaterInstalledAppForSourceApp(
 UIView * _Nullable LCUpdaterMakeSelfUpdateBanner(UIViewController * _Nullable host, CGFloat width);
 LCAppUpdateMatch * _Nullable LCUpdaterMatchForSourceApp(
     LCUpdaterSnapshot * _Nullable snapshot, LCSourceApp * _Nullable app);
+/// Combined match + installed lookup for cell rendering:
+/// one claims scan instead of LCUpdaterMatchForSourceApp
+/// followed by LCUpdaterInstalledAppForSourceApp (which
+/// rescanned claims and re-derived the declared match).
+/// Either out parameter may be NULL. Semantics match
+/// match = LCUpdaterMatchForSourceApp(...) with installed
+/// = match.installed ?: LCUpdaterInstalledAppForSourceApp(...).
+void LCUpdaterMatchAndInstalledForSourceApp(
+    LCUpdaterSnapshot * _Nullable snapshot,
+    LCSourceApp * _Nullable app,
+    LCAppUpdateMatch * _Nullable * _Nullable outMatch,
+    LCInstalledApp * _Nullable * _Nullable outInstalled);
 void LCUpdaterPresentAddSource(UIViewController * _Nullable host);
 void LCUpdaterRecordSearchQuery(NSString * _Nullable query);
 @interface LCUpdaterSourceCell : UITableViewCell

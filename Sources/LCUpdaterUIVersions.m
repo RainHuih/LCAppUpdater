@@ -263,6 +263,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// The model applies atomically inside the flush, in the
     /// same turn as the reloadData that publishes it.
     LCUpdaterSnapshot *_pendingSnapshot;
+    /// Generation of the latest off-main match-index warmup
+    /// (snapshotDidRefresh:). Bumped on main, read atomically
+    /// on the warmup queue (same pattern as Browse's
+    /// _applyFilterGeneration) so a superseded snapshot's
+    /// queued warmup aborts instead of building an index
+    /// nobody will query.
+    NSUInteger _matchIndexWarmupGeneration;
     /// An animated row reload is in flight; a coalesced
     /// reloadData must not land inside that animation.
     BOOL _rowAnimationInFlight;
@@ -597,6 +604,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [controller flushCoalescedReload];
     });
 }
+/// Live data-source counts vs the table's cached counts
+/// (what UIKit last published via reloadData). Equal means
+/// touching the header / laying out cannot query a row the
+/// cache does not know about, and vice versa (#38). Same
+/// comparison reloadVersionRow:animated: makes before an
+/// animated row reload.
+- (BOOL)tableCountsMatchCachedCounts {
+    NSInteger liveSections =
+        [self numberOfSectionsInTableView:self.tableView];
+    if (liveSections != [self.tableView numberOfSections]) {
+        return NO;
+    }
+    for (NSInteger i = 0; i < liveSections; i++) {
+        if ([self tableView:self.tableView
+                numberOfRowsInSection:i] !=
+            [self.tableView numberOfRowsInSection:i]) {
+            return NO;
+        }
+    }
+    return YES;
+}
 - (void)flushCoalescedReload {
     if (!self.isViewLoaded ||
         (!_pendingReloadData && !_pendingHeaderRebuild &&
@@ -653,6 +681,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSTimeInterval flushStart = [NSDate timeIntervalSinceReferenceDate];
     BOOL reloadData = _pendingReloadData;
     BOOL header = _pendingHeaderRebuild;
+    // As-dirtied flags for the log: a staged snapshot forces
+    // both below, which must not rewrite what was pending.
+    BOOL pendingReload = reloadData;
+    BOOL pendingHeader = header;
     // Clear before running: the header rebuild re-syncs the
     // description translator, whose auto-translate reload
     // must be able to dirty/schedule the NEXT turn instead
@@ -665,35 +697,87 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // old cached counts).
     LCUpdaterSnapshot *staged = _pendingSnapshot;
     _pendingSnapshot = nil;
+    double applyMs = 0, headerMs = 0;
+    __block double reloadMs = 0;
+    __block NSUInteger reloadCount = 0;
+    // Every reloadData this flush makes goes through here
+    // so the log's reloads/reloadMs count actual calls.
+    void (^timedReloadData)(void) = ^{
+        NSTimeInterval reloadStart =
+            [NSDate timeIntervalSinceReferenceDate];
+        [self.tableView reloadData];
+        reloadMs += ([NSDate timeIntervalSinceReferenceDate] -
+                     reloadStart) * 1000.0;
+        reloadCount++;
+    };
     if (staged) {
+        NSTimeInterval applyStart =
+            [NSDate timeIntervalSinceReferenceDate];
         [self applySnapshotModel:staged];
+        applyMs = ([NSDate timeIntervalSinceReferenceDate] -
+                   applyStart) * 1000.0;
         header = YES;
         reloadData = YES;
     }
-    // Publish new counts before touching the header:
-    // assigning tableHeaderView can synchronously lay out
-    // against cached counts. Header rebuild may itself
-    // change the description row count, so reload again
-    // after it when both are pending (#38).
-    if (reloadData) {
-        [self.tableView reloadData];
+    // The first reloadData only exists to publish changed
+    // counts before the header assignment can synchronously
+    // lay out against UIKit's cached counts (#38). When the
+    // model counts already match the cache (the common
+    // refresh/translation flush: same sections, same row
+    // counts) it publishes nothing the post-header reload
+    // would not, so skip it: one reload total instead of
+    // two full reconfigures. Changed counts keep the
+    // publish-first order.
+    BOOL countsMatchPreHeader =
+        [self tableCountsMatchCachedCounts];
+    BOOL publishedCountsPreHeader = NO;
+    if (header && !countsMatchPreHeader) {
+        timedReloadData();
+        publishedCountsPreHeader = YES;
     }
     if (header) {
+        NSTimeInterval headerStart =
+            [NSDate timeIntervalSinceReferenceDate];
         [self reloadAppHeader];
-        // Unconditional: the header rebuild re-syncs the
-        // description translator, whose toggle row can appear
-        // or vanish (Description section 1 <-> 2 rows) even
-        // when only the header was dirty. Reloading only when
-        // reloadData was also pending left UIKit's cached
-        // counts stale against the new row count (#38).
-        [self.tableView reloadData];
+        headerMs = ([NSDate timeIntervalSinceReferenceDate] -
+                    headerStart) * 1000.0;
+        // Reload after the header when row content is dirty
+        // (the header rebuild re-syncs the description
+        // translator, so this reload is the one publishing
+        // its text), when the header itself moved the counts
+        // (toggle row appearing/vanishing: Description
+        // section 1 <-> 2 rows, #38), or when the pre-header
+        // reload already published rows against the
+        // pre-sync translator state. A header-only flush
+        // with counts unchanged throughout (layout width /
+        // font change) reloads nothing.
+        if (reloadData || publishedCountsPreHeader ||
+            ![self tableCountsMatchCachedCounts]) {
+            timedReloadData();
+        }
+    } else if (reloadData) {
+        timedReloadData();
     }
-    NSTimeInterval flushMs =
+    double flushMs =
         ([NSDate timeIntervalSinceReferenceDate] - flushStart) * 1000.0;
     if (flushMs > 4.0) {
-        LCUpdaterLog(@"DetailTiming coalesced-flush: %.1fms reload=%@ header=%@",
-            flushMs, reloadData ? @"yes" : @"no",
-            header ? @"yes" : @"no");
+        // reloads/reloadMs are the reloadData calls actually
+        // made, not the pending flags: the old reload=yes/no
+        // field hid the second, unconditional reload (a
+        // header-only flush logged reload=no while still
+        // reloading once).
+        LCUpdaterLog(@"DetailTiming coalesced-flush: %.1fms "
+                     @"applyModel=%.1fms header=%.1fms "
+                     @"reloads=%lu reloadMs=%.1fms staged=%@ "
+                     @"versions=%lu countsMatchPreHeader=%@ "
+                     @"pendingReload=%@ pendingHeader=%@",
+            flushMs, applyMs, headerMs,
+            (unsigned long)reloadCount, reloadMs,
+            staged ? @"Y" : @"N",
+            (unsigned long)_versions.count,
+            countsMatchPreHeader ? @"Y" : @"N",
+            pendingReload ? @"Y" : @"N",
+            pendingHeader ? @"Y" : @"N");
     }
 }
 /// Apply any staged snapshot immediately (appearance / source
@@ -755,7 +839,58 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // then the table keeps querying the old, consistent model.
     // A newer arrival simply replaces the staged snapshot.
     _pendingSnapshot = snapshot;
+    // Warm the match index off-main before scheduling the
+    // flush, giving the build a head start on the flush's
+    // applySnapshotModel: match query.
+    [self warmMatchIndexForSnapshot:snapshot];
     [self scheduleCoalescedReloadData:YES header:YES];
+}
+/// Build the snapshot's match index (whole-library scan:
+/// every version's URL policy + claims) on a global queue
+/// so the coalesced flush's applySnapshotModel: does not
+/// first-pay it on the main thread. Only the existing
+/// public match query is used: querying any library app
+/// triggers the same index+claims build applySnapshotModel:
+/// needs (bundle lookup, plus the source-app fallback),
+/// exactly as Browse's background compute prewarms it.
+/// The index is lock-guarded and cached per snapshot, so a
+/// flush that beats the warmup waits on that lock for the
+/// remainder of the build instead of building on main, and
+/// a flush deferred by a transition/modal/drag finds it
+/// already built. Generation + latest-snapshot guards drop
+/// a queued warmup whose snapshot was superseded (or whose
+/// page went away) before it started.
+- (void)warmMatchIndexForSnapshot:(LCUpdaterSnapshot *)snapshot {
+    LCSourceApp *probe = snapshot.library.firstObject;
+    if (!probe) {
+        return;
+    }
+    NSUInteger generation = __atomic_add_fetch(
+        &_matchIndexWarmupGeneration, 1, __ATOMIC_RELAXED);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterVersionsViewController *controller = weakSelf;
+        if (!controller ||
+            __atomic_load_n(
+                &controller->_matchIndexWarmupGeneration,
+                __ATOMIC_RELAXED) != generation ||
+            [LCUpdaterService sharedService].latestSnapshot !=
+                snapshot) {
+            return;
+        }
+        NSTimeInterval warmStart =
+            [NSDate timeIntervalSinceReferenceDate];
+        LCUpdaterMatchForSourceApp(snapshot, probe);
+        double warmMs =
+            ([NSDate timeIntervalSinceReferenceDate] -
+             warmStart) * 1000.0;
+        if (warmMs > 4.0) {
+            LCUpdaterLog(@"DetailTiming match-warmup: %.1fms "
+                         @"library=%lu",
+                warmMs, (unsigned long)snapshot.library.count);
+        }
+    });
 }
 - (void)applySnapshotModel:(LCUpdaterSnapshot *)snapshot {
     _displayMap = LCUpdaterSourceDisplayMap(snapshot);

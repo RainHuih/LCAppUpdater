@@ -192,20 +192,29 @@
     if ((from.length + to.length) > 0 && versionText.length) {
         [meta appendAttributedString:versionText];
     }
-    for (NSString *part in @[secondary ?: @"", source ?: @""]) {
+    // Secondary/source segments share one attributes
+    // dictionary (built lazily, only when a segment
+    // exists) instead of a font+color+dict per segment.
+    NSDictionary<NSAttributedStringKey, id> *segmentAttributes = nil;
+    NSString *segments[2] = {secondary, source};
+    for (NSUInteger i = 0; i < 2; i++) {
+        NSString *part = segments[i];
         if (!part.length) { continue; }
+        if (!segmentAttributes) {
+            segmentAttributes = @{
+                NSFontAttributeName:
+                    LCScaledFont(12, UIFontWeightRegular),
+                NSForegroundColorAttributeName:
+                    [UIColor secondaryLabelColor]
+            };
+        }
         NSString *joined = meta.length
             ? [NSString stringWithFormat:@" · %@", part] : part;
         [meta appendAttributedString:[[NSAttributedString alloc]
             initWithString:joined
-                attributes:@{
-                    NSFontAttributeName:
-                        LCScaledFont(12, UIFontWeightRegular),
-                    NSForegroundColorAttributeName:
-                        [UIColor secondaryLabelColor]
-                }]];
+                attributes:segmentAttributes]];
     }
-    if (meta.length) {
+    if (versionText.length) {
         [meta addAttribute:NSFontAttributeName
                      value:LCScaledMono(12, UIFontWeightMedium)
                      range:NSMakeRange(0, versionText.length)];
@@ -1033,8 +1042,10 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         _metaLabel.attributedText = text;
     } else {
         _metaLabel.text = meta.length ? meta : nil;
-        _metaLabel.textColor =
-            metaColor ?: [UIColor secondaryLabelColor];
+        // Only resolve the default color when no explicit
+        // meta color was supplied.
+        _metaLabel.textColor = metaColor
+            ?: [UIColor secondaryLabelColor];
     }
     _metaLabel.hidden = meta.length == 0;
     _updateDot.hidden = !updateBadge;

@@ -3271,10 +3271,14 @@ NSString *LCUpdaterTruncatedNameList(NSArray<NSString *> *names) {
 }
 
 static UIImage *LCFallbackAppIcon(void) {
-    UIImage *image = [UIImage systemImageNamed:@"app.fill"];
-    if (!image) {
-        image = [UIImage systemImageNamed:@"square.dashed"];
-    }
+    // Static: every icon-less cell configure asked the
+    // system image catalog again.
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        image = [UIImage systemImageNamed:@"app.fill"]
+            ?: [UIImage systemImageNamed:@"square.dashed"];
+    });
     return image;
 }
 
@@ -7728,10 +7732,50 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
 @property (nonatomic, strong)
     NSMutableDictionary<NSString *, NSDictionary *> *winnerCache;
 @property (nonatomic, assign) NSUInteger cacheAliasGeneration;
-@property (nonatomic, copy) NSString *displaySignature;
 @end
 
 @implementation LCUpdaterMatchIndexEntry
+@end
+
+/// One in-flight index/claims build for a snapshot
+/// (single-flight): the first caller builds outside the
+/// global lock, concurrent callers for the same snapshot
+/// and layer wait on the condition, callers for other
+/// snapshots (or the other layer) proceed. Holds the
+/// snapshot strongly so its address — the registry key —
+/// cannot be recycled while the build is registered.
+@interface LCUpdaterMatchBuildState : NSObject
+@property (nonatomic, strong) LCUpdaterSnapshot *snapshot;
+@property (nonatomic, strong) NSThread *builderThread;
+@property (nonatomic, strong) NSCondition *condition;
+@property (nonatomic, assign) BOOL finished;
+- (instancetype)initWithSnapshot:(LCUpdaterSnapshot *)snapshot;
+- (void)waitUntilFinished;
+- (void)finish;
+@end
+
+@implementation LCUpdaterMatchBuildState
+- (instancetype)initWithSnapshot:(LCUpdaterSnapshot *)snapshot {
+    if ((self = [super init])) {
+        _snapshot = snapshot;
+        _builderThread = [NSThread currentThread];
+        _condition = [[NSCondition alloc] init];
+    }
+    return self;
+}
+- (void)waitUntilFinished {
+    [_condition lock];
+    while (!_finished) {
+        [_condition wait];
+    }
+    [_condition unlock];
+}
+- (void)finish {
+    [_condition lock];
+    _finished = YES;
+    [_condition broadcast];
+    [_condition unlock];
+}
 @end
 
 /// Multi-slot LRU: Installed and Sources (and a detail display
@@ -7745,6 +7789,15 @@ static NSMutableArray<LCUpdaterMatchIndexEntry *>
     *LCUpdaterMatchIndexEntries;
 static NSArray<NSNumber *> *LCUpdaterMatchIndexOrder;
 static const NSUInteger kLCUpdaterMatchIndexCapacity = 4;
+
+/// In-flight builds by snapshot address, one registry per
+/// layer so a claims build never blocks index-only queries
+/// (and vice versa). Guarded by the match index lock;
+/// entries exist only while a build runs.
+static NSMutableDictionary<NSNumber *, LCUpdaterMatchBuildState *>
+    *LCUpdaterMatchIndexBuilds;
+static NSMutableDictionary<NSNumber *, LCUpdaterMatchBuildState *>
+    *LCUpdaterClaimsBuilds;
 
 static void LCUpdaterMatchIndexPruneDead(void) {
     NSMutableArray<LCUpdaterMatchIndexEntry *> *alive =
@@ -7822,16 +7875,22 @@ static void LCUpdaterMatchIndexStoreEntry(
     LCUpdaterMatchIndexApplyOrder();
 }
 
-/// The match index (LRU order, claims, bound/winner caches,
-/// display signature) mutates on its read paths: LRU touch on
-/// a non-MRU hit, claims rebuild when the service state
-/// generation bumps. Browse applyFilter now computes on a
-/// background queue for large lists while the main thread
-/// keeps resolving cells through the same index, so every
-/// entry point serializes on this token (@synchronized is
-/// recursive; nested entry calls are fine). Rebuilds are
-/// short and were main-thread work before; the common
-/// background path only reads under the lock.
+/// The match index LRU and the build registries mutate on
+/// read paths (LRU touch, build registration), so those
+/// brief check/publish steps serialize on this token.
+/// Builds run outside the lock, single-flight per snapshot
+/// and layer: holding it across a full candidates/claims
+/// build blocked every cell query — main-thread cells
+/// included — behind an unrelated snapshot's build, and
+/// behind the other layer's build for the same snapshot.
+/// Published index fields are immutable and claims fields
+/// swap only under the lock, so readers capture what they
+/// need under the lock and scan outside it. The bound/
+/// winner caches are touched only by the registered
+/// claims builder, which single-flight makes exclusive.
+/// Build callees (service bindings, alias policy) never
+/// query this index; a same-thread re-entry builds an
+/// uncached copy instead of waiting on itself.
 static NSObject *LCUpdaterMatchIndexLockToken(void) {
     static NSObject *token;
     static dispatch_once_t once;
@@ -7841,12 +7900,12 @@ static NSObject *LCUpdaterMatchIndexLockToken(void) {
     return token;
 }
 
-static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(LCUpdaterSnapshot *snapshot) {
-    LCUpdaterMatchIndexEntry *cached =
-        LCUpdaterMatchIndexEntryForSnapshot(snapshot);
-    if (cached.candidates) {
-        return cached;
-    }
+/// Build a fresh index entry for a snapshot. Pure over the
+/// snapshot's immutable library/matches and touches no
+/// shared state, so it runs outside the lock (and a
+/// same-thread re-entry can build a throwaway copy).
+static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexBuild(
+    LCUpdaterSnapshot *snapshot) {
     NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
     NSMutableArray<LCSourceApp *> *candidateApps = [NSMutableArray array];
     NSMutableDictionary<NSString *, LCSourceApp *> *firstByKey =
@@ -7905,7 +7964,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(LCUpdaterSnapshot *sn
             installedByBundle[bundle] = app;
         }
     }
-    LCUpdaterMatchIndexEntry *entry = cached ?:
+    LCUpdaterMatchIndexEntry *entry =
         [[LCUpdaterMatchIndexEntry alloc] init];
     entry.snapshot = snapshot;
     entry.candidates = candidates;
@@ -7914,45 +7973,89 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(LCUpdaterSnapshot *sn
     entry.matchByBundle = matchByBundle;
     entry.installedByBundle = installedByBundle;
     entry.boundMatches = boundMatches;
-    if (!entry.boundCache) {
-        entry.boundCache = [NSMutableDictionary dictionary];
-    }
-    if (!entry.winnerCache) {
-        entry.winnerCache = [NSMutableDictionary dictionary];
-    }
-    if (!cached) {
-        LCUpdaterMatchIndexStoreEntry(entry);
-    }
+    entry.boundCache = [NSMutableDictionary dictionary];
+    entry.winnerCache = [NSMutableDictionary dictionary];
     return entry;
 }
 
-static LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifierLocked(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
+static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
+    LCUpdaterSnapshot *snapshot) {
+    if (!snapshot) {
+        return nil;
+    }
+    NSNumber *key = @((uintptr_t)snapshot);
+    while (YES) {
+        LCUpdaterMatchBuildState *build = nil;
+        LCUpdaterMatchBuildState *waitFor = nil;
+        @synchronized (LCUpdaterMatchIndexLockToken()) {
+            LCUpdaterMatchIndexEntry *cached =
+                LCUpdaterMatchIndexEntryForSnapshot(snapshot);
+            if (cached.candidates) {
+                return cached;
+            }
+            waitFor = LCUpdaterMatchIndexBuilds[key];
+            if (!waitFor) {
+                build = [[LCUpdaterMatchBuildState alloc]
+                    initWithSnapshot:snapshot];
+                if (!LCUpdaterMatchIndexBuilds) {
+                    LCUpdaterMatchIndexBuilds =
+                        [NSMutableDictionary dictionary];
+                }
+                LCUpdaterMatchIndexBuilds[key] = build;
+            }
+        }
+        if (waitFor) {
+            if (waitFor.builderThread ==
+                    [NSThread currentThread]) {
+                LCUpdaterLog(@"MatchIndex re-entry during build; "
+                             @"building uncached copy");
+                return LCUpdaterMatchIndexBuild(snapshot);
+            }
+            [waitFor waitUntilFinished];
+            // Re-check under the lock: normally built, but
+            // LRU churn may have evicted it already, in
+            // which case one waiter rebuilds.
+            continue;
+        }
+        LCUpdaterMatchIndexEntry *published = nil;
+        @try {
+            LCUpdaterMatchIndexEntry *built =
+                LCUpdaterMatchIndexBuild(snapshot);
+            @synchronized (LCUpdaterMatchIndexLockToken()) {
+                // Single-flight means no complete entry can
+                // have appeared meanwhile; the check keeps
+                // publish idempotent if that ever changes.
+                LCUpdaterMatchIndexEntry *cached =
+                    LCUpdaterMatchIndexEntryForSnapshot(snapshot);
+                if (cached.candidates) {
+                    published = cached;
+                } else {
+                    LCUpdaterMatchIndexStoreEntry(built);
+                    published = built;
+                }
+            }
+        } @finally {
+            @synchronized (LCUpdaterMatchIndexLockToken()) {
+                if (LCUpdaterMatchIndexBuilds[key] == build) {
+                    [LCUpdaterMatchIndexBuilds
+                        removeObjectForKey:key];
+                }
+            }
+            [build finish];
+        }
+        return published;
+    }
+}
+
+LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifier(
+    LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
     NSString *bundle = LCTrimmedBundleIdentifier(bundleIdentifier);
     if (!snapshot || bundle.length == 0) {
         return nil;
     }
+    // matchByBundle is immutable once published.
     return LCUpdaterMatchIndexEnsure(snapshot)
         .matchByBundle[bundle.lowercaseString];
-}
-LCAppUpdateMatch *LCUpdaterMatchForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        return LCUpdaterMatchForBundleIdentifierLocked(snapshot, bundleIdentifier);
-    }
-}
-
-
-static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifierLocked(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
-    NSString *bundle = LCTrimmedBundleIdentifier(bundleIdentifier);
-    if (!snapshot || bundle.length == 0) {
-        return nil;
-    }
-    return LCUpdaterMatchIndexEnsure(snapshot)
-        .installedByBundle[bundle.lowercaseString];
-}
-static LCInstalledApp *LCUpdaterInstalledAppForBundleIdentifier(LCUpdaterSnapshot *snapshot, NSString *bundleIdentifier) {
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        return LCUpdaterInstalledAppForBundleIdentifierLocked(snapshot, bundleIdentifier);
-    }
 }
 
 
@@ -8012,15 +8115,19 @@ static void LCUpdaterClaimsAdd(
     [bucket addObject:claim];
 }
 
-static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(LCUpdaterSnapshot *snapshot) {
-    LCUpdaterMatchIndexEntry *entry =
-        LCUpdaterMatchIndexEnsure(snapshot);
-    NSUInteger generation =
-        [[LCUpdaterService sharedService] stateGeneration];
-    if (entry.claimsGeneration == generation &&
-        entry.claimsBySourceKey) {
-        return entry;
-    }
+/// Build claims for an entry into fresh dictionaries,
+/// outside the lock. The bound/winner caches are the
+/// caller's: the entry's for the registered builder
+/// (single-flight makes that exclusive), copies for a
+/// same-thread re-entry.
+static void LCUpdaterClaimsBuild(
+    LCUpdaterSnapshot *snapshot,
+    LCUpdaterMatchIndexEntry *entry,
+    NSMutableDictionary<NSString *, NSDictionary *> *boundCache,
+    NSMutableDictionary<NSString *, NSDictionary *> *winnerCache,
+    NSUInteger aliasGeneration,
+    NSDictionary<NSString *, NSArray<NSDictionary *> *> **outClaims,
+    NSMapTable<LCSourceApp *, NSDictionary *> **outByListing) {
     // Resolution caches surviving claims rebuilds: the state
     // generation also bumps for changes that cannot move
     // attribution (ignore/follow/unlock), and rescanning the
@@ -8031,15 +8138,14 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(LCUpdaterSnapshot *snapsh
     // Both are snapshot-scoped (listings come from its
     // library) and captured before building, like the claims
     // generation, so a mid-build mutation rebuilds next time.
-    NSMutableDictionary<NSString *, NSDictionary *> *boundCache =
-        entry.boundCache;
-    NSMutableDictionary<NSString *, NSDictionary *> *winnerCache =
-        entry.winnerCache;
-    NSUInteger aliasGeneration =
-        LCUpdaterInstalledReleaseAliasGeneration();
     if (entry.cacheAliasGeneration != aliasGeneration) {
         [winnerCache removeAllObjects];
-        entry.cacheAliasGeneration = aliasGeneration;
+        // Only the registered builder (entry's own cache)
+        // records the clear; a re-entry copy must not claim
+        // the entry's cache was cleared when it was not.
+        if (winnerCache == entry.winnerCache) {
+            entry.cacheAliasGeneration = aliasGeneration;
+        }
     }
     NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
         *claims = [NSMutableDictionary dictionary];
@@ -8133,31 +8239,158 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(LCUpdaterSnapshot *snapsh
             LCUpdaterClaimsAdd(claims, byListing, match, order, winnerApp);
         }
     }
-    entry.claimsGeneration = generation;
-    entry.claimsBySourceKey = claims;
-    entry.claimsByListing = byListing;
-    return entry;
+    *outClaims = claims;
+    *outByListing = byListing;
 }
 
-/// Match for a source app (#32): binding/alias attribution
-/// first, declared bundle-ID last — mirroring Service
-/// matching. A fork declaring the correct bundle must not
-/// claim an app bound/aliased to the official source, and a
-/// JSON listing attributes by exact proven asset, never by
-/// its shared source key alone.
-static LCAppUpdateMatch *LCUpdaterMatchForSourceAppLocked(
-    LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
-    if (!snapshot || !app) {
+static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
+    LCUpdaterSnapshot *snapshot) {
+    if (!snapshot) {
         return nil;
     }
     LCUpdaterMatchIndexEntry *entry =
+        LCUpdaterMatchIndexEnsure(snapshot);
+    NSNumber *key = @((uintptr_t)snapshot);
+    while (YES) {
+        // Captured before checking/building, as before: a
+        // mutation mid-build leaves the stored generation
+        // behind the current one and the next lookup
+        // rebuilds instead of caching mixed state.
+        NSUInteger generation =
+            [[LCUpdaterService sharedService] stateGeneration];
+        LCUpdaterMatchBuildState *build = nil;
+        LCUpdaterMatchBuildState *waitFor = nil;
+        @synchronized (LCUpdaterMatchIndexLockToken()) {
+            // >=, not ==: the generation is monotonic and
+            // captured outside the lock, so the entry may
+            // already hold claims newer than the capture.
+            if (entry.claimsGeneration >= generation &&
+                entry.claimsBySourceKey) {
+                return entry;
+            }
+            waitFor = LCUpdaterClaimsBuilds[key];
+            if (!waitFor) {
+                build = [[LCUpdaterMatchBuildState alloc]
+                    initWithSnapshot:snapshot];
+                if (!LCUpdaterClaimsBuilds) {
+                    LCUpdaterClaimsBuilds =
+                        [NSMutableDictionary dictionary];
+                }
+                LCUpdaterClaimsBuilds[key] = build;
+            }
+        }
+        if (waitFor) {
+            if (waitFor.builderThread ==
+                    [NSThread currentThread]) {
+                // Re-entry from a build callee: resolve from
+                // an uncached copy rather than deadlock.
+                // Caches are copied so the outer build's
+                // memoization is untouched.
+                LCUpdaterLog(@"Claims re-entry during build; "
+                             @"building uncached copy");
+                LCUpdaterMatchIndexEntry *copy =
+                    [[LCUpdaterMatchIndexEntry alloc] init];
+                copy.snapshot = snapshot;
+                copy.candidates = entry.candidates;
+                copy.candidateApps = entry.candidateApps;
+                copy.firstAppBySourceKey =
+                    entry.firstAppBySourceKey;
+                copy.matchByBundle = entry.matchByBundle;
+                copy.installedByBundle = entry.installedByBundle;
+                copy.boundMatches = entry.boundMatches;
+                copy.boundCache = [entry.boundCache mutableCopy];
+                copy.winnerCache = [entry.winnerCache mutableCopy];
+                copy.cacheAliasGeneration =
+                    entry.cacheAliasGeneration;
+                NSDictionary<NSString *,
+                             NSArray<NSDictionary *> *> *claims = nil;
+                NSMapTable<LCSourceApp *, NSDictionary *>
+                    *byListing = nil;
+                LCUpdaterClaimsBuild(
+                    snapshot, copy, copy.boundCache,
+                    copy.winnerCache,
+                    LCUpdaterInstalledReleaseAliasGeneration(),
+                    &claims, &byListing);
+                copy.claimsGeneration = generation;
+                copy.claimsBySourceKey = claims;
+                copy.claimsByListing = byListing;
+                return copy;
+            }
+            [waitFor waitUntilFinished];
+            // Re-check: the builder published for its entry,
+            // which may differ from this caller's if the
+            // LRU evicted and recreated it meanwhile; then
+            // one waiter builds for the live entry. A
+            // generation bump during the wait also lands
+            // here and rebuilds.
+            continue;
+        }
+        @try {
+            NSDictionary<NSString *,
+                         NSArray<NSDictionary *> *> *claims = nil;
+            NSMapTable<LCSourceApp *, NSDictionary *>
+                *byListing = nil;
+            LCUpdaterClaimsBuild(
+                snapshot, entry, entry.boundCache,
+                entry.winnerCache,
+                LCUpdaterInstalledReleaseAliasGeneration(),
+                &claims, &byListing);
+            @synchronized (LCUpdaterMatchIndexLockToken()) {
+                entry.claimsGeneration = generation;
+                entry.claimsBySourceKey = claims;
+                entry.claimsByListing = byListing;
+            }
+        } @finally {
+            @synchronized (LCUpdaterMatchIndexLockToken()) {
+                if (LCUpdaterClaimsBuilds[key] == build) {
+                    [LCUpdaterClaimsBuilds removeObjectForKey:key];
+                }
+            }
+            [build finish];
+        }
+        return entry;
+    }
+}
+
+/// Match + installed for a source app in one pass (#32):
+/// binding/alias attribution first, declared bundle-ID
+/// last — mirroring Service matching. A fork declaring
+/// the correct bundle must not claim an app bound/aliased
+/// to the official source, and a JSON listing attributes
+/// by exact proven asset, never by its shared source key
+/// alone. Installed falls back to the declared bundle
+/// only when that app is not attributed to another
+/// source, or every source declaring the bundle would
+/// claim it on its detail page.
+static void LCUpdaterResolveSourceApp(
+    LCUpdaterSnapshot *snapshot, LCSourceApp *app,
+    LCAppUpdateMatch **outMatch, LCInstalledApp **outInstalled) {
+    if (outMatch) {
+        *outMatch = nil;
+    }
+    if (outInstalled) {
+        *outInstalled = nil;
+    }
+    if (!snapshot || !app) {
+        return;
+    }
+    LCUpdaterMatchIndexEntry *entry =
         LCUpdaterClaimsEnsure(snapshot);
-    NSDictionary *pointerClaim =
-        [entry.claimsByListing objectForKey:app];
     NSString *sourceKey = LCUpdaterTargetSourceKeyForSourceApp(app);
+    NSDictionary *pointerClaim = nil;
+    NSArray<NSDictionary *> *bucket = nil;
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        // Capture under the lock: a generation bump may swap
+        // the claims on another thread. The captured bucket
+        // and claim are immutable and scanned outside it.
+        pointerClaim = [entry.claimsByListing objectForKey:app];
+        if (sourceKey.length) {
+            bucket = entry.claimsBySourceKey[sourceKey];
+        }
+    }
+    LCAppUpdateMatch *match = nil;
     if (sourceKey.length) {
-        for (NSDictionary *claim in
-                 entry.claimsBySourceKey[sourceKey] ?: @[]) {
+        for (NSDictionary *claim in bucket ?: @[]) {
             // Bucket already pins the source key; name/bundle
             // decide, exactly as SameListing did. Bucket order
             // is match order, but an exact-object claim from
@@ -8165,59 +8398,64 @@ static LCAppUpdateMatch *LCUpdaterMatchForSourceAppLocked(
             if (pointerClaim &&
                 [pointerClaim[@"order"] unsignedIntegerValue] <
                     [claim[@"order"] unsignedIntegerValue]) {
-                return pointerClaim[@"match"];
+                match = pointerClaim[@"match"];
+                break;
             }
             if (LCUpdaterListingIdentityMatches(
                     sourceKey, claim[@"name"], claim[@"bundle"],
                     sourceKey, app.name, app.bundleIdentifier)) {
-                return claim[@"match"];
+                match = claim[@"match"];
+                break;
             }
         }
     }
-    if (pointerClaim) {
-        return pointerClaim[@"match"];
+    if (!match) {
+        match = pointerClaim[@"match"];
     }
-    LCAppUpdateMatch *declared =
-        LCUpdaterMatchForBundleIdentifier(snapshot,
-                                          app.bundleIdentifier);
-    // The installed app is attributed to another source
-    // (binding/alias above did not claim this listing): a
-    // correct declared bundle alone must not claim it.
-    return declared.bound ? nil : declared;
+    LCAppUpdateMatch *declared = nil;
+    NSString *bundle = nil;
+    if (!match || (outInstalled && !match.installed)) {
+        bundle = LCTrimmedBundleIdentifier(app.bundleIdentifier);
+        declared = bundle.length
+            ? entry.matchByBundle[bundle.lowercaseString] : nil;
+    }
+    if (!match) {
+        // The installed app is attributed to another source
+        // (binding/alias above did not claim this listing):
+        // a correct declared bundle alone must not claim it.
+        match = declared.bound ? nil : declared;
+    }
+    if (outMatch) {
+        *outMatch = match;
+    }
+    if (outInstalled) {
+        if (match.installed) {
+            *outInstalled = match.installed;
+        } else if (!declared.bound && bundle.length) {
+            *outInstalled =
+                entry.installedByBundle[bundle.lowercaseString];
+        }
+    }
 }
+
 LCAppUpdateMatch *LCUpdaterMatchForSourceApp(
     LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        return LCUpdaterMatchForSourceAppLocked(snapshot, app);
-    }
+    LCAppUpdateMatch *match = nil;
+    LCUpdaterResolveSourceApp(snapshot, app, &match, NULL);
+    return match;
 }
 
-
-static LCInstalledApp *LCUpdaterInstalledAppForSourceAppLocked(
-    LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
-    LCAppUpdateMatch *match =
-        LCUpdaterMatchForSourceApp(snapshot, app);
-    if (match.installed) {
-        return match.installed;
-    }
-    // No match for this listing: fall back to the declared
-    // bundle only when that installed app is not attributed
-    // to another source, or every source declaring the
-    // bundle would claim it on its detail page.
-    LCAppUpdateMatch *declared =
-        LCUpdaterMatchForBundleIdentifier(snapshot,
-                                          app.bundleIdentifier);
-    if (declared.bound) {
-        return nil;
-    }
-    return LCUpdaterInstalledAppForBundleIdentifier(
-        snapshot, app.bundleIdentifier);
-}
 LCInstalledApp *LCUpdaterInstalledAppForSourceApp(
     LCUpdaterSnapshot *snapshot, LCSourceApp *app) {
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        return LCUpdaterInstalledAppForSourceAppLocked(snapshot, app);
-    }
+    LCInstalledApp *installed = nil;
+    LCUpdaterResolveSourceApp(snapshot, app, NULL, &installed);
+    return installed;
+}
+
+void LCUpdaterMatchAndInstalledForSourceApp(
+    LCUpdaterSnapshot *snapshot, LCSourceApp *app,
+    LCAppUpdateMatch **outMatch, LCInstalledApp **outInstalled) {
+    LCUpdaterResolveSourceApp(snapshot, app, outMatch, outInstalled);
 }
 
 
@@ -8716,8 +8954,22 @@ static void LCUpdaterSigSourceApp(LCUpdaterSigState *sig, LCSourceApp *app) {
     for (LCSourceVersion *version in app.versions ?: @[]) {
         LCUpdaterSigVersion(sig, version);
     }
-    LCUpdaterSigRaw(sig, @"<latest>");
-    LCUpdaterSigVersion(sig, app.latestVersion);
+    // latestVersion is normally an element of versions
+    // (firstObject, or the aggregate winner): hashing it
+    // in full again paid a second ~17-field hash per app
+    // for data already covered above. Its index pins
+    // which version is latest; a latest outside versions
+    // (or nil) still hashes in full.
+    NSUInteger latestIndex = app.latestVersion && app.versions
+        ? [app.versions indexOfObjectIdenticalTo:app.latestVersion]
+        : NSNotFound;
+    if (latestIndex != NSNotFound) {
+        LCUpdaterSigRaw(sig, @"<latestIdx>");
+        LCUpdaterSigInteger(sig, (NSInteger)latestIndex);
+    } else {
+        LCUpdaterSigRaw(sig, @"<latest>");
+        LCUpdaterSigVersion(sig, app.latestVersion);
+    }
 }
 static void LCUpdaterSigInstalled(LCUpdaterSigState *sig,
                                   LCInstalledApp *app) {
@@ -8844,17 +9096,68 @@ static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) 
         (unsigned long long)state.hash];
 }
 
+/// Display signatures live in their own small LRU, not in
+/// the match index entry: a signature-only lookup used to
+/// insert a placeholder match entry that could evict a
+/// built candidates/claims entry, and match-entry churn
+/// dropped signatures into a full rehash. Weak snapshot
+/// keys (a recycled address never hits), own lock held
+/// only for LRU access; the hash runs outside, as before.
+@interface LCUpdaterSignatureEntry : NSObject
+@property (nonatomic, weak) LCUpdaterSnapshot *snapshot;
+@property (nonatomic, copy) NSString *signature;
+@end
+
+@implementation LCUpdaterSignatureEntry
+@end
+
+static NSMutableArray<LCUpdaterSignatureEntry *>
+    *LCUpdaterSignatureEntries;
+static const NSUInteger kLCUpdaterSignatureCapacity = 8;
+
+static NSObject *LCUpdaterSignatureLockToken(void) {
+    static NSObject *token;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        token = [[NSObject alloc] init];
+    });
+    return token;
+}
+
+/// Caller holds the signature lock. Prunes dead entries
+/// and returns the live entry for a snapshot, touched to
+/// MRU, or nil.
+static LCUpdaterSignatureEntry *LCUpdaterSignatureEntryForSnapshot(
+    LCUpdaterSnapshot *snapshot) {
+    for (NSInteger i = (NSInteger)LCUpdaterSignatureEntries.count - 1;
+         i >= 0; i--) {
+        if (!LCUpdaterSignatureEntries[i].snapshot) {
+            [LCUpdaterSignatureEntries
+                removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
+    for (LCUpdaterSignatureEntry *entry in
+             LCUpdaterSignatureEntries ?: @[]) {
+        if (entry.snapshot == snapshot) {
+            if (LCUpdaterSignatureEntries.firstObject != entry) {
+                [LCUpdaterSignatureEntries removeObject:entry];
+                [LCUpdaterSignatureEntries insertObject:entry
+                                                 atIndex:0];
+            }
+            return entry;
+        }
+    }
+    return nil;
+}
+
 NSString *LCUpdaterSnapshotDisplaySignatureCached(
     LCUpdaterSnapshot *snapshot) {
     if (!snapshot) { return nil; }
-    // Lock only for entry lookup/store: holding the match
-    // lock across the whole hash blocked cell match queries
-    // (and vice versa) for the full compute.
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        LCUpdaterMatchIndexEntry *entry =
-            LCUpdaterMatchIndexEntryForSnapshot(snapshot);
-        if (entry.displaySignature) {
-            return entry.displaySignature;
+    @synchronized (LCUpdaterSignatureLockToken()) {
+        LCUpdaterSignatureEntry *entry =
+            LCUpdaterSignatureEntryForSnapshot(snapshot);
+        if (entry.signature) {
+            return entry.signature;
         }
     }
     NSTimeInterval sigStart =
@@ -8866,20 +9169,25 @@ NSString *LCUpdaterSnapshotDisplaySignatureCached(
         LCUpdaterLog(@"BrowseTiming signature: %.1fms library=%lu",
             sigMs, (unsigned long)snapshot.library.count);
     }
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        LCUpdaterMatchIndexEntry *entry =
-            LCUpdaterMatchIndexEntryForSnapshot(snapshot);
-        if (!entry) {
-            entry = [[LCUpdaterMatchIndexEntry alloc] init];
-            entry.snapshot = snapshot;
-            entry.boundCache = [NSMutableDictionary dictionary];
-            entry.winnerCache = [NSMutableDictionary dictionary];
-            LCUpdaterMatchIndexStoreEntry(entry);
+    @synchronized (LCUpdaterSignatureLockToken()) {
+        LCUpdaterSignatureEntry *entry =
+            LCUpdaterSignatureEntryForSnapshot(snapshot);
+        if (entry) {
+            // First stored wins, as before.
+            return entry.signature;
         }
-        if (!entry.displaySignature) {
-            entry.displaySignature = signature;
+        entry = [[LCUpdaterSignatureEntry alloc] init];
+        entry.snapshot = snapshot;
+        entry.signature = signature;
+        if (!LCUpdaterSignatureEntries) {
+            LCUpdaterSignatureEntries = [NSMutableArray array];
         }
-        return entry.displaySignature;
+        [LCUpdaterSignatureEntries insertObject:entry atIndex:0];
+        while (LCUpdaterSignatureEntries.count >
+               kLCUpdaterSignatureCapacity) {
+            [LCUpdaterSignatureEntries removeLastObject];
+        }
+        return entry.signature;
     }
 }
 
