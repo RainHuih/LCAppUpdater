@@ -8077,64 +8077,109 @@ static NSString * const kReopenHintShownKey = @"LCAppUpdaterReopenHintShown";
 // the first time the
 // plugin is ever opened, a one-line hint that long-pressing LC's bottom tab
 // bar reopens it (shown once, then the flag is set).
+NSString *LCUpdaterSourceWarningText(
+    LCUpdaterSnapshot *snapshot,
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap) {
+    NSUInteger warningCount = LCUpdaterSourceWarningCount(snapshot);
+    if (warningCount == 0) { return nil; }
+    LCSourceStatus *first = LCUpdaterFirstWarningStatus(snapshot);
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *map =
+        displayMap ?: LCUpdaterSourceDisplayMap(snapshot);
+    NSString *firstName =
+        LCUpdaterDisplayIdentityForStatus(first, map).wideDisplayName;
+    if (warningCount == 1 && firstName.length) {
+        return LCLocalizedFormat(
+            @"%@ failed to load or is using cache; results may be stale",
+            firstName);
+    }
+    if (firstName.length) {
+        return LCLocalizedFormat(
+            @"Sources failed or cached: %lu (%@ and others); results may be stale",
+            (unsigned long)warningCount, firstName);
+    }
+    return LCLocalizedFormat(
+        @"Sources failed or cached: %lu; results may be stale",
+        (unsigned long)warningCount);
+}
+
+static UIView *LCUpdaterCurrentToast;
+
+void LCUpdaterShowToast(UIView *hostView, NSString *text) {
+    if (!hostView || !text.length) { return; }
+    [LCUpdaterCurrentToast removeFromSuperview];
+    UIButton *toast = [UIButton buttonWithType:UIButtonTypeSystem];
+    toast.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration plainButtonConfiguration];
+    config.image = [UIImage systemImageNamed:@"exclamationmark.triangle.fill"];
+    config.imagePadding = 8;
+    config.title = text;
+    config.titleLineBreakMode = NSLineBreakByWordWrapping;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
+    config.baseForegroundColor = [UIColor labelColor];
+    toast.configuration = config;
+    toast.titleLabel.font = LCScaledFont(13, UIFontWeightMedium);
+    toast.titleLabel.numberOfLines = 0;
+    toast.backgroundColor =
+        [[UIColor systemOrangeColor] colorWithAlphaComponent:0.16];
+    toast.layer.cornerRadius = 16;
+    toast.layer.cornerCurve = kCACornerCurveContinuous;
+    toast.layer.shadowColor = [UIColor blackColor].CGColor;
+    toast.layer.shadowOpacity = 0.18;
+    toast.layer.shadowRadius = 12;
+    toast.layer.shadowOffset = CGSizeMake(0, 4);
+    toast.accessibilityLabel = text;
+    toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
+    [toast addAction:[UIAction actionWithHandler:^(__unused UIAction *a) {
+        [UIView animateWithDuration:0.2 animations:^{
+            toast.alpha = 0;
+        } completion:^(__unused BOOL finished) {
+            [toast removeFromSuperview];
+            if (LCUpdaterCurrentToast == toast) {
+                LCUpdaterCurrentToast = nil;
+            }
+        }];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    toast.alpha = 0;
+    [hostView addSubview:toast];
+    LCUpdaterCurrentToast = toast;
+    [NSLayoutConstraint activateConstraints:@[
+        [toast.leadingAnchor
+            constraintGreaterThanOrEqualToAnchor:hostView.leadingAnchor
+                                        constant:16],
+        [toast.trailingAnchor
+            constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
+                                     constant:-16],
+        [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
+        [toast.bottomAnchor
+            constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
+                           constant:-16],
+    ]];
+    [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 1; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(4.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (LCUpdaterCurrentToast != toast) { return; }
+        [UIView animateWithDuration:0.3 animations:^{
+            toast.alpha = 0;
+        } completion:^(__unused BOOL finished) {
+            [toast removeFromSuperview];
+            if (LCUpdaterCurrentToast == toast) {
+                LCUpdaterCurrentToast = nil;
+            }
+        }];
+    });
+}
+
+// First-open reopen hint only; the failed/cached-source
+// warning is a toast now (Hui 2026-12-25: banner ate layout).
 UIView *LCMakeTabHeader(CGFloat width,
                                LCUpdaterSnapshot *snapshot,
-                               NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> * _Nullable displayMap,
+                               NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
                                void (^warningHandler)(LCSourceStatus *status),
                                BOOL showReopenHint) {
+    (void)snapshot; (void)displayMap; (void)warningHandler;
     NSMutableArray<UIView *> *rows = [NSMutableArray array];
-    NSUInteger warningCount = LCUpdaterSourceWarningCount(snapshot);
-    if (warningCount > 0) {
-        LCSourceStatus *first = LCUpdaterFirstWarningStatus(snapshot);
-        NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *map =
-            displayMap ?: LCUpdaterSourceDisplayMap(snapshot);
-        LCUpdaterSourceDisplayIdentity *identity =
-            LCUpdaterDisplayIdentityForStatus(first, map);
-        NSString *firstName = identity.wideDisplayName;
-        NSString *firstAccessible = identity.accessibleLabel ?: firstName;
-        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-        button.translatesAutoresizingMaskIntoConstraints = NO;
-        UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
-        config.image = [UIImage systemImageNamed:@"exclamationmark.triangle.fill"];
-        NSString *title = nil;
-        NSString *accessibleTitle = nil;
-        if (warningCount == 1 && firstName.length) {
-            title = LCLocalizedFormat(@"%@ failed to load or is using cache; results may be stale", firstName);
-            accessibleTitle =
-                LCLocalizedFormat(@"%@ failed to load or is using cache; results may be stale", firstAccessible);
-        } else if (firstName.length) {
-            title = LCLocalizedFormat(@"Sources failed or cached: %lu (%@ and others); results may be stale",
-                                      (unsigned long)warningCount, firstName);
-            accessibleTitle =
-                LCLocalizedFormat(@"Sources failed or cached: %lu (%@ and others); results may be stale",
-                                  (unsigned long)warningCount, firstAccessible);
-        } else {
-            title = LCLocalizedFormat(@"Sources failed or cached: %lu; results may be stale", (unsigned long)warningCount);
-            accessibleTitle = title;
-        }
-        config.title = title;
-        config.titleLineBreakMode = NSLineBreakByWordWrapping;
-        config.imagePadding = 8;
-        config.contentInsets = NSDirectionalEdgeInsetsMake(12, 16, 12, 16);
-        config.baseForegroundColor = [UIColor labelColor];
-        button.configuration = config;
-        button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-        button.titleLabel.font = LCScaledFont(13, UIFontWeightMedium);
-        button.titleLabel.numberOfLines = 0;
-        button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
-        [button setContentCompressionResistancePriority:UILayoutPriorityRequired
-                                                 forAxis:UILayoutConstraintAxisVertical];
-        [button.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
-        button.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
-        button.layer.cornerRadius = 16;
-        button.layer.cornerCurve = kCACornerCurveContinuous;
-        button.accessibilityLabel = accessibleTitle;
-        button.accessibilityHint = LCLocalized(@"Tap to open this source's details");
-        [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
-            if (warningHandler) { warningHandler(LCUpdaterFirstWarningStatus(snapshot)); }
-        }] forControlEvents:UIControlEventTouchUpInside];
-        [rows addObject:button];
-    }
     if (showReopenHint && ![[NSUserDefaults standardUserDefaults] boolForKey:kReopenHintShownKey]) {
         UILabel *hint = [[UILabel alloc] init];
         hint.translatesAutoresizingMaskIntoConstraints = NO;

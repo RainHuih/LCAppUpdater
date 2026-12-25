@@ -605,6 +605,13 @@ UIView * _Nonnull LCMakeTabHeader(CGFloat width,
                                NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> * _Nullable displayMap,
                                void (^ _Nonnull warningHandler)(LCSourceStatus * _Nonnull status),
                                BOOL showReopenHint);
+/// Floating toast (no layout space): auto-dismisses, tap to
+/// close, replaces any toast already showing in the host.
+void LCUpdaterShowToast(UIView * _Nonnull hostView, NSString * _Nonnull text);
+/// Merged failed/cached-source warning text, nil when none.
+NSString * _Nullable LCUpdaterSourceWarningText(
+    LCUpdaterSnapshot * _Nullable snapshot,
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> * _Nullable displayMap);
 BOOL LCTableHeaderNeedsRefresh(UITableView * _Nullable tableView, CGFloat width);
 NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nullable snapshot);
 @interface LCUpdaterBrowseGridCell : UICollectionViewCell

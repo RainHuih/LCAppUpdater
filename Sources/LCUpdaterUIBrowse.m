@@ -280,6 +280,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UISearchBar *_searchBar;
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
+    NSString *_lastWarningToastText;
+    NSUInteger _warningToastGeneration;
     UIButton *_sourceMenuButton;
     /// Menu model rebuilt with each snapshot: dicts with
     /// key ("" = All), title, count.
@@ -810,7 +812,41 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }
 }
 
+/// Failed/cached-source warning as a toast: debounced so
+/// progressive publishes merge into one toast per refresh,
+/// and the same text never re-toasts.
+- (void)scheduleSourceWarningToast {
+    NSString *text = LCUpdaterSourceWarningText(_snapshot, _displayMap);
+    if (!text.length || [text isEqualToString:_lastWarningToastText]) {
+        return;
+    }
+    NSUInteger generation = ++_warningToastGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf ||
+            generation != strongSelf->_warningToastGeneration) {
+            return;
+        }
+        if ([LCUpdaterService sharedService].refreshInFlight) {
+            [strongSelf scheduleSourceWarningToast];
+            return;
+        }
+        NSString *current =
+            LCUpdaterSourceWarningText(strongSelf->_snapshot, strongSelf->_displayMap);
+        if (!current.length ||
+            [current isEqualToString:strongSelf->_lastWarningToastText] ||
+            !strongSelf.view.window) {
+            return;
+        }
+        strongSelf->_lastWarningToastText = [current copy];
+        LCUpdaterShowToast(strongSelf.view, current);
+    });
+}
 - (void)refreshWarningHeader {
+    [self scheduleSourceWarningToast];
     for (UIView *subview in [_headerContainer.subviews copy]) {
         [subview removeFromSuperview];
     }
