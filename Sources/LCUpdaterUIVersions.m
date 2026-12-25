@@ -1606,6 +1606,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             // flush rebuild the header a second time right
             // after the transition (visible top jump).
             _pendingHeaderRebuild = NO;
+            // Settle the header assignment's invalidated
+            // layout before the transition starts and pin
+            // to the top: otherwise the first transition
+            // frame applies the new header height and the
+            // content visibly jumps once mid-push.
+            [self.view layoutIfNeeded];
+            self.tableView.contentOffset = CGPointMake(
+                0, -self.tableView.adjustedContentInset.top);
+            LCUpdaterLog(
+                @"DetailTiming willAppear-settle: "
+                @"headerHeight=%.1f insetTop=%.1f offsetY=%.1f",
+                self.tableView.tableHeaderView.frame.size.height,
+                self.tableView.adjustedContentInset.top,
+                self.tableView.contentOffset.y);
         }
         // Right nav buttons were first refreshed in
         // viewDidAppear, then the off-main menu scan took
