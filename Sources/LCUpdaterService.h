@@ -236,6 +236,12 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     (nullable LCUpdaterSnapshot *)snapshot;
 
 - (nullable NSDictionary *)appBindingForBundleIdentifier:(NSString *)bundleIdentifier;
+/// Every stored binding in one sanitized read, keyed by
+/// lowercase bundle ID. Batch callers (claims build over
+/// every bound match) take this once instead of
+/// appBindingForBundleIdentifier: per match, which
+/// re-sanitizes the whole store on every call.
+- (NSDictionary<NSString *, NSDictionary *> *)appBindingsSnapshot;
 /// Explicit manual Link: strips any auto marker and clears
 /// the unlink tombstone for the linked source only.
 - (void)saveAppBinding:(NSDictionary *)binding forBundleIdentifier:(NSString *)bundleIdentifier;
@@ -266,6 +272,12 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
 /// binding or the bound source is gone.
 - (nullable LCSourceApp *)boundSourceAppForInstalledApp:(LCInstalledApp *)app
                                               inLibrary:(NSArray<LCSourceApp *> *)library;
+/// As above with a binding the caller already holds (from
+/// appBindingsSnapshot), so a batch resolve does not
+/// re-read/re-sanitize the store per app.
+- (nullable LCSourceApp *)boundSourceAppForInstalledApp:(LCInstalledApp *)app
+                                              inLibrary:(NSArray<LCSourceApp *> *)library
+                                            withBinding:(nullable NSDictionary *)binding;
 
 /// Follow binding-equivalence pairs for a snapshot: EVERY
 /// stored binding resolved against the snapshot library (not

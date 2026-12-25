@@ -281,6 +281,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
             [keepGitHub addObject:item];
         }
     }
+    // Display-derived copy: displaySignature deliberately
+    // NOT copied (contents differ from the sealed parent);
+    // it takes the signature LRU fallback.
     LCUpdaterSnapshot *display = [[LCUpdaterSnapshot alloc] init];
     display.installedApps = _snapshot.installedApps;
     display.unmatchedApps = _snapshot.unmatchedApps;
@@ -462,6 +465,8 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     if (!changed) {
         return snapshot;
     }
+    // Display-derived copy: no displaySignature copy (see
+    // removeSourceFromDisplay) — LRU fallback applies.
     LCUpdaterSnapshot *display = [[LCUpdaterSnapshot alloc] init];
     display.installedApps = snapshot.installedApps;
     display.unmatchedApps = snapshot.unmatchedApps;
@@ -568,11 +573,11 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     BOOL countsMatch = hadSnapshot &&
         [self.tableView numberOfSections] == 4 &&
         [self.tableView numberOfRowsInSection:0] == 1 &&
-        [self.tableView numberOfRowsInSection:1] ==
-            (NSInteger)MAX(_snapshot.jsonStatuses.count, 1) &&
         [self.tableView numberOfRowsInSection:2] ==
+            (NSInteger)MAX(_snapshot.jsonStatuses.count, 1) &&
+        [self.tableView numberOfRowsInSection:3] ==
             (NSInteger)MAX(_snapshot.gitHubStatuses.count, 1) &&
-        [self.tableView numberOfRowsInSection:3] == 2;
+        [self.tableView numberOfRowsInSection:1] == 2;
     if (countsMatch && newKeys.count > 0 &&
         [newKeys isEqualToArray:oldKeys] && rows.count) {
         [self.tableView beginUpdates];
@@ -602,16 +607,19 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     }];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    // 0 Status, 1 Batch Import / Export, 2 JSON sources,
+    // 3 GitHub repositories (Hui 2026-12-25: batch actions
+    // above the source lists, not below them).
     return 4;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
         return [[LCUpdaterService sharedService] gitHubToken].length ? 5 : 6;
     }
-    if (section == 3) {
+    if (section == 1) {
         return 2; // Copy Source List, Import from Clipboard
     }
-    if (section == 1) {
+    if (section == 2) {
         NSUInteger count = _snapshot.jsonStatuses.count;
         return count > 0 ? (NSInteger)count : 1;
     }
@@ -622,10 +630,10 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     if (section == 0) {
         return LCLocalized(@"Status");
     }
-    if (section == 1) {
+    if (section == 2) {
         return LCLocalizedFormat(@"JSON sources · %lu", (unsigned long)_snapshot.jsonStatuses.count);
     }
-    if (section == 3) {
+    if (section == 1) {
         return LCLocalized(@"Batch Import / Export");
     }
     return LCLocalizedFormat(@"GitHub repositories · %lu", (unsigned long)_snapshot.gitHubStatuses.count);
@@ -680,7 +688,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         LCUpdaterSetCellIconTile(cell, tile[0], tile[1]);
         return cell;
     }
-    if (indexPath.section == 3) {
+    if (indexPath.section == 1) {
         BOOL isCopy = indexPath.row == 0;
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:isCopy ? @"srccopy" : @"srcimport"];
         if (!cell) {
@@ -692,10 +700,10 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         cell.textLabel.textColor = [UIColor systemBlueColor];
         return cell;
     }
-    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     if (items.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
-        BOOL json = indexPath.section == 1;
+        BOOL json = indexPath.section == 2;
         NSUInteger configured = json
             ? [[LCUpdaterService sharedService] jsonSourceURLs].count
             : [[LCUpdaterService sharedService] gitHubRepos].count;
@@ -743,7 +751,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         ? identity.wideDisplayName : status.name;
     [cell applySourceIconURL:status.iconURL
                         name:cell.titleLabel.text];
-    BOOL github = indexPath.section == 2;
+    BOOL github = indexPath.section == 3;
     [cell setGitHubBadge:github];
     [cell setHealth:LCUpdaterSourceHealthForStatus(status)];
     // Compact single-line subtitle: "145 apps · 2m ago".
@@ -803,21 +811,21 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     // automatic dimension stretched them to ~93pt with the
     // label floating in blank space (Hui screenshot).
     // Source rows keep automatic (icon tile, >=64).
-    if (indexPath.section == 0 || indexPath.section == 3) {
+    if (indexPath.section == 0 || indexPath.section == 1) {
         return LCScaledValue(44);
     }
     return UITableViewAutomaticDimension;
 }
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0 || indexPath.section == 3) {
+    if (indexPath.section == 0 || indexPath.section == 1) {
         return NO;
     }
-    NSArray *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    NSArray *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     return items.count > 0;
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0 || indexPath.section == 3) { return nil; }
-    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    if (indexPath.section == 0 || indexPath.section == 1) { return nil; }
+    NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     if (indexPath.row >= (NSInteger)items.count) { return nil; }
     LCSourceStatus *status = items[indexPath.row];
     __weak typeof(self) weakSelf = self;
@@ -836,7 +844,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     }];
     retry.backgroundColor = [UIColor systemBlueColor];
     retry.image = [UIImage systemImageNamed:@"arrow.clockwise"];
-    LCGitHubRepo *repo = indexPath.section == 2 ? LCUpdaterRepoForStatus(status) : nil;
+    LCGitHubRepo *repo = indexPath.section == 3 ? LCUpdaterRepoForStatus(status) : nil;
     UIContextualAction *deleteAction = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
                                                                                title:LCLocalized(@"Delete")
                                                                              handler:^(__unused UIContextualAction *action, __unused UIView *sourceView, void (^completionHandler)(BOOL)) {
@@ -859,15 +867,15 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
 }
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle != UITableViewCellEditingStyleDelete ||
-        indexPath.section == 0 || indexPath.section == 3) {
+        indexPath.section == 0 || indexPath.section == 1) {
         return;
     }
-    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     if (indexPath.row >= (NSInteger)items.count) {
         return;
     }
     LCSourceStatus *status = items[indexPath.row];
-    LCGitHubRepo *repo = indexPath.section == 2 ? LCUpdaterRepoForStatus(status) : nil;
+    LCGitHubRepo *repo = indexPath.section == 3 ? LCUpdaterRepoForStatus(status) : nil;
     __weak typeof(self) weakSelf = self;
     LCUpdaterConfirmSourceDeletion(self, status, repo, ^{
         [weakSelf removeSourceFromDisplay:status];
@@ -875,15 +883,15 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     });
 }
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point {
-    if (indexPath.section == 0 || indexPath.section == 3) {
+    if (indexPath.section == 0 || indexPath.section == 1) {
         return nil;
     }
-    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     if (indexPath.row >= (NSInteger)items.count) {
         return nil;
     }
     LCSourceStatus *status = items[indexPath.row];
-    BOOL github = indexPath.section == 2;
+    BOOL github = indexPath.section == 3;
     NSString *value = github ? status.gitHubFullName : status.url.absoluteString;
     if (!value.length) {
         return nil;
@@ -921,7 +929,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     if (indexPath.section == 0) {
         return;
     }
-    if (indexPath.section == 3) {
+    if (indexPath.section == 1) {
         if (indexPath.row == 0) {
             LCUpdaterCopySourceListToClipboard(self);
         } else {
@@ -929,12 +937,12 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         }
         return;
     }
-    NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
+    NSArray<LCSourceStatus *> *items = indexPath.section == 2 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
     if (indexPath.row >= (NSInteger)items.count) {
         return;
     }
     LCSourceStatus *status = items[indexPath.row];
-    LCGitHubRepo *repo = indexPath.section == 2 ? LCUpdaterRepoForStatus(status) : nil;
+    LCGitHubRepo *repo = indexPath.section == 3 ? LCUpdaterRepoForStatus(status) : nil;
     LCUpdaterSourceDetailViewController *page = [[LCUpdaterSourceDetailViewController alloc] initWithStatus:status repo:repo];
     [self.navigationController pushViewController:page animated:YES];
 }

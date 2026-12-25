@@ -34,6 +34,7 @@
 #import "LCUpdaterStoragePolicy.h"
 #import "LCUpdaterPreferenceStorage.h"
 #import "LCUpdaterService.h"
+#import "LCUpdaterSnapshotSignature.h"
 #import "LCUpdaterSelfUpdate.h"
 #import "LCUpdaterTargetAdapter.h"
 #import "LCUpdaterTokenStore.h"
@@ -432,6 +433,30 @@ LCAppUpdateMatch * _Nullable LCUpdaterMatchForSourceApp(
 /// match = LCUpdaterMatchForSourceApp(...) with installed
 /// = match.installed ?: LCUpdaterInstalledAppForSourceApp(...).
 void LCUpdaterMatchAndInstalledForSourceApp(
+    LCUpdaterSnapshot * _Nullable snapshot,
+    LCSourceApp * _Nullable app,
+    LCAppUpdateMatch * _Nullable * _Nullable outMatch,
+    LCInstalledApp * _Nullable * _Nullable outInstalled);
+/// Tri-state non-blocking variant for large-list cells:
+/// Ready = outs filled (either may be nil, meaning no
+/// match/installed); Pending = index/claims not built for
+/// the current state generation — a background build is
+/// scheduled (single-flight) and
+/// LCUpdaterMatchIndexDidBecomeReadyNotification posts on
+/// the main queue with the snapshot as object when it
+/// lands; outs are nil and MUST NOT be cached as a nil
+/// result. Unavailable = nil snapshot/app, nothing
+/// scheduled. Never builds or waits on the caller's
+/// thread.
+typedef NS_ENUM(NSInteger, LCUpdaterMatchLookupState) {
+    LCUpdaterMatchLookupStateUnavailable = 0,
+    LCUpdaterMatchLookupStatePending,
+    LCUpdaterMatchLookupStateReady,
+};
+FOUNDATION_EXPORT NSString * const
+    LCUpdaterMatchIndexDidBecomeReadyNotification;
+LCUpdaterMatchLookupState
+LCUpdaterMatchAndInstalledForSourceAppIfReady(
     LCUpdaterSnapshot * _Nullable snapshot,
     LCSourceApp * _Nullable app,
     LCAppUpdateMatch * _Nullable * _Nullable outMatch,

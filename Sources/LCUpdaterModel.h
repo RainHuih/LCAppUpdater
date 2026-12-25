@@ -262,6 +262,15 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 /// or drive a notification wave until the post-restore
 /// refresh publishes a snapshot stamped at or after it.
 @property (nonatomic, assign) NSUInteger stateGeneration;
+/// Display signature sealed by Service on its build queue
+/// after fillMatches, before publish (see
+/// LCUpdaterSnapshotSignature.h): the main thread reads it
+/// instead of hashing an 8000-app library on apply. nil on
+/// display-derived copies (their contents differ from the
+/// sealed snapshot — never copy the seal) and on any
+/// snapshot assembled outside Service; those take the LRU
+/// fallback. Written once before publish, read-only after.
+@property (nonatomic, copy, nullable) NSString *displaySignature;
 @end
 
 NS_ASSUME_NONNULL_END

@@ -7711,6 +7711,13 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
 @property (nonatomic, weak) LCUpdaterSnapshot *snapshot;
 @property (nonatomic, strong) NSArray<NSDictionary *> *candidates;
 @property (nonatomic, strong) NSArray<LCSourceApp *> *candidateApps;
+/// Candidate indexes by normalized (alias-space) source
+/// key: claims evidence for a bound match only needs the
+/// candidates of its JSON alias sources, not the whole
+/// 8000-app candidate list per bound match.
+@property (nonatomic, strong)
+    NSDictionary<NSString *, NSIndexSet *>
+        *candidateIndexesBySourceKey;
 @property (nonatomic, strong)
     NSDictionary<NSString *, LCSourceApp *> *firstAppBySourceKey;
 @property (nonatomic, strong)
@@ -7900,6 +7907,50 @@ static NSObject *LCUpdaterMatchIndexLockToken(void) {
     return token;
 }
 
+/// Per-version candidate assetKey, memoized across
+/// snapshots: policy evaluation + URL canonicalization is
+/// a pure function of (downloadURL, sourceURL, isGitHub)
+/// — no defaults, clock, or network — so progressive
+/// publishes reusing the same listings (and the next
+/// snapshot with the same source) skip re-deriving every
+/// version's key. Tuple key is length-prefixed per field
+/// (-1 = nil), so field boundaries can never alias.
+/// NSCache only: a signed download URL in a key/value
+/// lives in memory, is evicted under pressure, and is
+/// never persisted or logged. countLimit bounds it at
+/// roughly two 8000-app sources' versions; cost is the
+/// key+value length so long signed URLs evict sooner.
+static NSString *LCUpdaterCandidateAssetKey(
+    NSURL *downloadURL, NSURL *sourceURL, BOOL isGitHub) {
+    static NSCache<NSString *, id> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 16384;
+        cache.totalCostLimit = 8 * 1024 * 1024;
+    });
+    NSString *download = downloadURL.absoluteString;
+    NSString *source = sourceURL.absoluteString;
+    NSString *key = [NSString stringWithFormat:
+        @"%ld:%@%ld:%@%d",
+        download ? (long)download.length : -1L, download ?: @"",
+        source ? (long)source.length : -1L, source ?: @"",
+        isGitHub ? 1 : 0];
+    id cached = [cache objectForKey:key];
+    if (cached) {
+        return cached == [NSNull null] ? nil : cached;
+    }
+    LCUpdaterDownloadURLPolicyResult *policy =
+        LCUpdaterEvaluateArchiveDownloadURL(
+            downloadURL, sourceURL, isGitHub);
+    NSString *assetKey = LCUpdaterCanonicalArchiveURLString(
+        policy.resolvedURL ?: downloadURL);
+    [cache setObject:assetKey ?: [NSNull null]
+              forKey:key
+                cost:key.length + assetKey.length];
+    return assetKey;
+}
+
 /// Build a fresh index entry for a snapshot. Pure over the
 /// snapshot's immutable library/matches and touches no
 /// shared state, so it runs outside the lock (and a
@@ -7908,6 +7959,8 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexBuild(
     LCUpdaterSnapshot *snapshot) {
     NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
     NSMutableArray<LCSourceApp *> *candidateApps = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableIndexSet *>
+        *candidateIndexes = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, LCSourceApp *> *firstByKey =
         [NSMutableDictionary dictionary];
     for (LCSourceApp *sourceApp in snapshot.library ?: @[]) {
@@ -7919,14 +7972,28 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexBuild(
         if (sourceApp.isGitHub) continue;
         for (LCSourceVersion *version in sourceApp.versions ?: @[]) {
             if (!version.downloadURL || !version.version.length) continue;
-            LCUpdaterDownloadURLPolicyResult *policy =
-                LCUpdaterEvaluateArchiveDownloadURL(
-                    version.downloadURL,
-                    version.sourceURL ?: sourceApp.sourceURL,
-                    sourceApp.isGitHub);
-            NSString *assetKey = LCUpdaterCanonicalArchiveURLString(
-                policy.resolvedURL ?: version.downloadURL);
+            NSString *assetKey = LCUpdaterCandidateAssetKey(
+                version.downloadURL,
+                version.sourceURL ?: sourceApp.sourceURL,
+                sourceApp.isGitHub);
             if (!assetKey.length) continue;
+            // Index under the normalized alias-space key:
+            // alias source keys live in that space, and the
+            // candidate's own sourceKey already is that
+            // spelling (TargetSourceKey), normalized again
+            // here so the two sides cannot drift.
+            NSString *indexKey =
+                LCUpdaterReleaseAliasNormalizedSourceKey(sourceKey)
+                    ?: sourceKey;
+            if (indexKey.length) {
+                NSMutableIndexSet *indexes =
+                    candidateIndexes[indexKey];
+                if (!indexes) {
+                    indexes = [NSMutableIndexSet indexSet];
+                    candidateIndexes[indexKey] = indexes;
+                }
+                [indexes addIndex:candidates.count];
+            }
             [candidates addObject:@{
                 @"sourceKey": sourceKey,
                 @"declaredVersion": version.version,
@@ -7969,6 +8036,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexBuild(
     entry.snapshot = snapshot;
     entry.candidates = candidates;
     entry.candidateApps = candidateApps;
+    entry.candidateIndexesBySourceKey = candidateIndexes;
     entry.firstAppBySourceKey = firstByKey;
     entry.matchByBundle = matchByBundle;
     entry.installedByBundle = installedByBundle;
@@ -8151,13 +8219,26 @@ static void LCUpdaterClaimsBuild(
         *claims = [NSMutableDictionary dictionary];
     NSMapTable<LCSourceApp *, NSDictionary *> *byListing =
         [NSMapTable weakToStrongObjectsMapTable];
+    // Bindings once for the whole build: per-match
+    // appBindingForBundleIdentifier: re-sanitized the
+    // entire store (and boundSourceApp re-read it again).
+    NSDictionary<NSString *, NSDictionary *> *bindings =
+        [[LCUpdaterService sharedService] appBindingsSnapshot];
+    NSTimeInterval claimsStart =
+        [NSDate timeIntervalSinceReferenceDate];
+    NSUInteger subsetTotal = 0;
     NSUInteger order = 0;
     for (LCAppUpdateMatch *match in entry.boundMatches) {
         order++;
-        NSString *bundleKey = match.installed.bundleIdentifier ?: @"";
-        NSDictionary *binding = [[LCUpdaterService sharedService]
-            appBindingForBundleIdentifier:
-                match.installed.bundleIdentifier];
+        // Cache keys normalized (trim + lowercase, the
+        // bindings-store key space): spelling variants of
+        // one bundle share one bound/winner entry instead
+        // of rescanning per spelling.
+        NSString *bundleKey = LCTrimmedBundleIdentifier(
+            match.installed.bundleIdentifier).lowercaseString
+            ?: @"";
+        NSDictionary *binding = bundleKey.length
+            ? LCSafeDictionary(bindings[bundleKey]) : nil;
         NSDictionary *cachedBound = boundCache[bundleKey];
         LCSourceApp *bound = nil;
         id cachedBinding = cachedBound[@"binding"];
@@ -8169,7 +8250,8 @@ static void LCUpdaterClaimsBuild(
         } else {
             bound = [[LCUpdaterService sharedService]
                 boundSourceAppForInstalledApp:match.installed
-                                    inLibrary:snapshot.library ?: @[]];
+                                    inLibrary:snapshot.library ?: @[]
+                                  withBinding:binding];
             boundCache[bundleKey] = @{
                 @"binding": binding ?: [NSNull null],
                 @"app": bound ?: [NSNull null],
@@ -8206,22 +8288,69 @@ static void LCUpdaterClaimsBuild(
                     winnerAt = 0;
                 }
             }
-            NSDictionary *evidence =
-                LCUpdaterInstalledReleaseAliasExactAssetEvidence(
-                    match.installed.bundleIdentifier,
-                    entry.candidates);
-            if (evidence) {
-                NSTimeInterval at =
-                    [evidence[@"recordedAt"] doubleValue];
-                NSString *sourceKey = evidence[@"sourceKey"];
-                if (!winnerApp || at > winnerAt ||
-                    (at == winnerAt &&
-                     [sourceKey compare:winnerSourceKey] ==
-                         NSOrderedAscending)) {
-                    winnerApp = entry.candidateApps[
-                        [evidence[@"index"] unsignedIntegerValue]];
-                    winnerSourceKey = sourceKey;
-                    winnerAt = at;
+            // Exact-asset evidence only over this bundle's
+            // JSON alias sources: no JSON alias source means
+            // no JSON evidence can exist (the alias key
+            // embeds the source), so the scan is skipped
+            // outright instead of walking all ~8000
+            // candidates per bound match. With alias
+            // sources, union their candidate indexes
+            // (ascending, so evidence ranking/tie-breaks are
+            // identical to the full scan) and scan only
+            // that subset, mapping the winner back through
+            // the global indexes.
+            NSMutableIndexSet *subsetIndexes = nil;
+            for (NSString *aliasSource in
+                 LCUpdaterInstalledReleaseAliasSourceKeys(
+                     match.installed.bundleIdentifier)) {
+                if ([aliasSource hasPrefix:@"gh:"]) {
+                    continue; // GitHub: most-recent path above
+                }
+                NSString *indexKey =
+                    LCUpdaterReleaseAliasNormalizedSourceKey(
+                        aliasSource) ?: aliasSource;
+                NSIndexSet *indexes =
+                    entry.candidateIndexesBySourceKey[indexKey];
+                if (indexes.count) {
+                    if (!subsetIndexes) {
+                        subsetIndexes = [NSMutableIndexSet indexSet];
+                    }
+                    [subsetIndexes addIndexes:indexes];
+                }
+            }
+            if (subsetIndexes.count) {
+                NSMutableArray<NSDictionary *> *subset =
+                    [NSMutableArray arrayWithCapacity:
+                        subsetIndexes.count];
+                NSMutableArray<NSNumber *> *globalIndexes =
+                    [NSMutableArray arrayWithCapacity:
+                        subsetIndexes.count];
+                [subsetIndexes enumerateIndexesUsingBlock:
+                    ^(NSUInteger index, __unused BOOL *stop) {
+                    [subset addObject:entry.candidates[index]];
+                    [globalIndexes addObject:@(index)];
+                }];
+                subsetTotal += subset.count;
+                NSDictionary *evidence =
+                    LCUpdaterInstalledReleaseAliasExactAssetEvidence(
+                        match.installed.bundleIdentifier, subset);
+                if (evidence) {
+                    NSTimeInterval at =
+                        [evidence[@"recordedAt"] doubleValue];
+                    NSString *sourceKey = evidence[@"sourceKey"];
+                    if (!winnerApp || at > winnerAt ||
+                        (at == winnerAt &&
+                         [sourceKey compare:winnerSourceKey] ==
+                             NSOrderedAscending)) {
+                        NSUInteger globalIndex = globalIndexes[
+                            [evidence[@"index"]
+                                unsignedIntegerValue]]
+                            .unsignedIntegerValue;
+                        winnerApp =
+                            entry.candidateApps[globalIndex];
+                        winnerSourceKey = sourceKey;
+                        winnerAt = at;
+                    }
                 }
             }
             winnerCache[bundleKey] = @{
@@ -8239,6 +8368,16 @@ static void LCUpdaterClaimsBuild(
             LCUpdaterClaimsAdd(claims, byListing, match, order, winnerApp);
         }
     }
+    // Device evidence for the deferred cross-snapshot
+    // winner cache: B bound matches, C total candidates,
+    // subset actually evidence-scanned, wall ms. If ms
+    // stays small with subset << B*C, no further cache.
+    LCUpdaterLog(@"ClaimsBuild B=%lu C=%lu subset=%lu %.1fms",
+        (unsigned long)entry.boundMatches.count,
+        (unsigned long)entry.candidates.count,
+        (unsigned long)subsetTotal,
+        ([NSDate timeIntervalSinceReferenceDate] -
+            claimsStart) * 1000.0);
     *outClaims = claims;
     *outByListing = byListing;
 }
@@ -8293,6 +8432,8 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
                 copy.snapshot = snapshot;
                 copy.candidates = entry.candidates;
                 copy.candidateApps = entry.candidateApps;
+                copy.candidateIndexesBySourceKey =
+                    entry.candidateIndexesBySourceKey;
                 copy.firstAppBySourceKey =
                     entry.firstAppBySourceKey;
                 copy.matchByBundle = entry.matchByBundle;
@@ -8362,8 +8503,8 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
 /// only when that app is not attributed to another
 /// source, or every source declaring the bundle would
 /// claim it on its detail page.
-static void LCUpdaterResolveSourceApp(
-    LCUpdaterSnapshot *snapshot, LCSourceApp *app,
+static void LCUpdaterResolveSourceAppWithEntry(
+    LCUpdaterMatchIndexEntry *entry, LCSourceApp *app,
     LCAppUpdateMatch **outMatch, LCInstalledApp **outInstalled) {
     if (outMatch) {
         *outMatch = nil;
@@ -8371,11 +8512,9 @@ static void LCUpdaterResolveSourceApp(
     if (outInstalled) {
         *outInstalled = nil;
     }
-    if (!snapshot || !app) {
+    if (!entry || !app) {
         return;
     }
-    LCUpdaterMatchIndexEntry *entry =
-        LCUpdaterClaimsEnsure(snapshot);
     NSString *sourceKey = LCUpdaterTargetSourceKeyForSourceApp(app);
     NSDictionary *pointerClaim = nil;
     NSArray<NSDictionary *> *bucket = nil;
@@ -8436,6 +8575,91 @@ static void LCUpdaterResolveSourceApp(
                 entry.installedByBundle[bundle.lowercaseString];
         }
     }
+}
+
+static void LCUpdaterResolveSourceApp(
+    LCUpdaterSnapshot *snapshot, LCSourceApp *app,
+    LCAppUpdateMatch **outMatch, LCInstalledApp **outInstalled) {
+    if (!snapshot || !app) {
+        if (outMatch) { *outMatch = nil; }
+        if (outInstalled) { *outInstalled = nil; }
+        return;
+    }
+    LCUpdaterResolveSourceAppWithEntry(
+        LCUpdaterClaimsEnsure(snapshot), app,
+        outMatch, outInstalled);
+}
+
+NSString * const LCUpdaterMatchIndexDidBecomeReadyNotification =
+    @"LCUpdaterMatchIndexDidBecomeReady";
+
+/// Scheduled background builds, keyed snapshot-address:
+/// generation, guarded by the match index lock. The build
+/// block retains the snapshot until the key is removed,
+/// so its address cannot be recycled under a live key.
+static NSMutableSet<NSString *> *LCUpdaterMatchIndexScheduled;
+
+LCUpdaterMatchLookupState
+LCUpdaterMatchAndInstalledForSourceAppIfReady(
+    LCUpdaterSnapshot *snapshot, LCSourceApp *app,
+    LCAppUpdateMatch **outMatch,
+    LCInstalledApp **outInstalled) {
+    if (outMatch) { *outMatch = nil; }
+    if (outInstalled) { *outInstalled = nil; }
+    if (!snapshot || !app) {
+        return LCUpdaterMatchLookupStateUnavailable;
+    }
+    NSUInteger generation =
+        [[LCUpdaterService sharedService] stateGeneration];
+    LCUpdaterMatchIndexEntry *entry = nil;
+    BOOL ready = NO;
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        entry = LCUpdaterMatchIndexEntryForSnapshot(snapshot);
+        ready = entry.candidates && entry.claimsBySourceKey &&
+            entry.claimsGeneration >= generation;
+    }
+    if (ready) {
+        // Claims may swap to a newer generation between
+        // the peek and the resolve; WithEntry captures
+        // the bucket under the lock, so either generation
+        // resolves consistently.
+        LCUpdaterResolveSourceAppWithEntry(
+            entry, app, outMatch, outInstalled);
+        return LCUpdaterMatchLookupStateReady;
+    }
+    NSString *key = [NSString stringWithFormat:@"%p:%lu",
+        (void *)snapshot, (unsigned long)generation];
+    BOOL schedule = NO;
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        if (!LCUpdaterMatchIndexScheduled) {
+            LCUpdaterMatchIndexScheduled = [NSMutableSet set];
+        }
+        if (![LCUpdaterMatchIndexScheduled containsObject:key]) {
+            [LCUpdaterMatchIndexScheduled addObject:key];
+            schedule = YES;
+        }
+    }
+    if (schedule) {
+        dispatch_async(
+            dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+            @try {
+                LCUpdaterClaimsEnsure(snapshot);
+            } @finally {
+                @synchronized (LCUpdaterMatchIndexLockToken()) {
+                    [LCUpdaterMatchIndexScheduled
+                        removeObject:key];
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:
+                        LCUpdaterMatchIndexDidBecomeReadyNotification
+                                  object:snapshot];
+            });
+        });
+    }
+    return LCUpdaterMatchLookupStatePending;
 }
 
 LCAppUpdateMatch *LCUpdaterMatchForSourceApp(
@@ -8824,278 +9048,6 @@ LCUpdaterSourceDisplayMap(LCUpdaterSnapshot *snapshot) {
     return LCUpdaterSourceDisplayMapWithMeasuredSurfaces(snapshot, nil, nil);
 }
 
-/// Display signature for snapshot dedupe: everything the Installed/
-/// Sources pages render or act on, excluding refreshedAt/lastRefresh
-/// (badge polling broadcasts a fresh snapshot every 4s; unchanged
-/// ticks must not rebuild pills or reloadData). Every field is
-/// length-prefixed, so values containing separators/newlines cannot
-/// alias a different field split, and each section (JSON vs GitHub
-/// statuses, library, installed, updates, up-to-date, unmatched)
-/// carries its own marker + count, so an entry moving between
-/// updates and upToDate changes the signature even when the
-/// concatenated match list is identical. URLs are hashed: a signed
-/// download URL must not sit in a retained signature string, but a
-/// changed URL still changes the signature. The installed icon
-/// image itself is excluded (a rescan reloads it; identity would
-/// churn every tick) — bundlePath/folder, which determine it, are in.
-/// Incremental FNV-1a signature state. The old builder
-/// appended every field of every app (statuses + library,
-/// ~16000 records for an 8000-app source) into one giant
-/// NSMutableString with a SHA256 per URL, on the main
-/// thread, for every progressive publish — dedupe paid
-/// more than the reload it saved. Hashing the same fields
-/// in the same order keeps the dedupe semantics (64-bit
-/// collision odds are negligible for a display-change
-/// check) at a fraction of the cost and no big allocation.
-typedef struct {
-    uint64_t hash;
-} LCUpdaterSigState;
-static void LCUpdaterSigBytes(LCUpdaterSigState *sig,
-                              const void *bytes, NSUInteger length) {
-    const unsigned char *p = bytes;
-    uint64_t h = sig->hash;
-    for (NSUInteger i = 0; i < length; i++) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    sig->hash = h;
-}
-static void LCUpdaterSigRaw(LCUpdaterSigState *sig, NSString *value) {
-    const char *utf8 = value.UTF8String;
-    if (utf8) {
-        LCUpdaterSigBytes(sig, utf8, strlen(utf8));
-    }
-}
-static void LCUpdaterSigInteger(LCUpdaterSigState *sig,
-                                NSInteger value) {
-    uint64_t v = (uint64_t)value;
-    LCUpdaterSigBytes(sig, &v, sizeof(v));
-}
-static void LCUpdaterSigField(LCUpdaterSigState *sig, NSString *value) {
-    if (!value) {
-        LCUpdaterSigRaw(sig, @"-1:;");
-        return;
-    }
-    LCUpdaterSigInteger(sig, (NSInteger)value.length);
-    LCUpdaterSigRaw(sig, value);
-    LCUpdaterSigRaw(sig, @";");
-}
-static void LCUpdaterSigURL(LCUpdaterSigState *sig, NSURL *url) {
-    LCUpdaterSigField(sig, url.absoluteString);
-}
-static void LCUpdaterSigNumber(LCUpdaterSigState *sig, NSNumber *value) {
-    if (!value) {
-        LCUpdaterSigField(sig, nil);
-        return;
-    }
-    double d = value.doubleValue;
-    LCUpdaterSigBytes(sig, &d, sizeof(d));
-}
-static void LCUpdaterSigDate(LCUpdaterSigState *sig, NSDate *value) {
-    if (!value) {
-        LCUpdaterSigField(sig, nil);
-        return;
-    }
-    double t = value.timeIntervalSince1970;
-    LCUpdaterSigBytes(sig, &t, sizeof(t));
-}
-static void LCUpdaterSigBool(LCUpdaterSigState *sig, BOOL value) {
-    unsigned char b = value ? 1 : 0;
-    LCUpdaterSigBytes(sig, &b, 1);
-}
-static void LCUpdaterSigCount(LCUpdaterSigState *sig, NSString *section,
-                              NSUInteger count) {
-    LCUpdaterSigRaw(sig, section);
-    LCUpdaterSigInteger(sig, (NSInteger)count);
-}
-static void LCUpdaterSigVersion(LCUpdaterSigState *sig,
-                                LCSourceVersion *version) {
-    if (!version) {
-        LCUpdaterSigRaw(sig, @"<nil>;");
-        return;
-    }
-    LCUpdaterSigField(sig, version.version);
-    LCUpdaterSigField(sig, version.absoluteVersion);
-    LCUpdaterSigField(sig, version.buildVersion);
-    LCUpdaterSigDate(sig, version.releaseDate);
-    LCUpdaterSigField(sig, version.localizedDescription);
-    LCUpdaterSigURL(sig, version.downloadURL);
-    LCUpdaterSigBool(sig, version.downloadRejected);
-    LCUpdaterSigNumber(sig, version.size);
-    LCUpdaterSigNumber(sig, version.displaySize);
-    LCUpdaterSigField(sig, version.assetSHA256);
-    LCUpdaterSigField(sig, version.sourceName);
-    LCUpdaterSigField(sig, version.sourceKey);
-    LCUpdaterSigURL(sig, version.sourceURL);
-    LCUpdaterSigField(sig, version.assetName);
-    LCUpdaterSigBool(sig, version.prerelease);
-    LCUpdaterSigBool(sig, version.isGitHub);
-    LCUpdaterSigField(sig, version.displayVersion);
-}
-static void LCUpdaterSigSourceApp(LCUpdaterSigState *sig, LCSourceApp *app) {
-    if (!app) {
-        LCUpdaterSigRaw(sig, @"<nil>;");
-        return;
-    }
-    LCUpdaterSigField(sig, app.name);
-    LCUpdaterSigField(sig, app.bundleIdentifier);
-    LCUpdaterSigField(sig, app.developerName);
-    LCUpdaterSigField(sig, app.subtitle);
-    LCUpdaterSigField(sig, app.appDescription);
-    LCUpdaterSigURL(sig, app.iconURL);
-    LCUpdaterSigField(sig, app.sourceName);
-    LCUpdaterSigURL(sig, app.sourceURL);
-    LCUpdaterSigBool(sig, app.isGitHub);
-    LCUpdaterSigBool(sig, app.locked);
-    LCUpdaterSigURL(sig, app.unlockURL);
-    LCUpdaterSigURL(sig, app.payURL);
-    LCUpdaterSigField(sig, app.gitHubFullName);
-    LCUpdaterSigCount(sig, @"versions", app.versions.count);
-    for (LCSourceVersion *version in app.versions ?: @[]) {
-        LCUpdaterSigVersion(sig, version);
-    }
-    // latestVersion is normally an element of versions
-    // (firstObject, or the aggregate winner): hashing it
-    // in full again paid a second ~17-field hash per app
-    // for data already covered above. Its index pins
-    // which version is latest; a latest outside versions
-    // (or nil) still hashes in full.
-    NSUInteger latestIndex = app.latestVersion && app.versions
-        ? [app.versions indexOfObjectIdenticalTo:app.latestVersion]
-        : NSNotFound;
-    if (latestIndex != NSNotFound) {
-        LCUpdaterSigRaw(sig, @"<latestIdx>");
-        LCUpdaterSigInteger(sig, (NSInteger)latestIndex);
-    } else {
-        LCUpdaterSigRaw(sig, @"<latest>");
-        LCUpdaterSigVersion(sig, app.latestVersion);
-    }
-}
-static void LCUpdaterSigInstalled(LCUpdaterSigState *sig,
-                                  LCInstalledApp *app) {
-    if (!app) {
-        LCUpdaterSigRaw(sig, @"<nil>;");
-        return;
-    }
-    LCUpdaterSigField(sig, app.displayName);
-    LCUpdaterSigField(sig, app.bundleIdentifier);
-    LCUpdaterSigField(sig, app.version);
-    LCUpdaterSigField(sig, app.buildVersion);
-    LCUpdaterSigField(sig, app.folderName);
-    LCUpdaterSigField(sig, app.bundlePath);
-    LCUpdaterSigField(sig, app.remark);
-    LCUpdaterSigBool(sig, app.isShared);
-    LCUpdaterSigBool(sig, app.isHidden);
-    LCUpdaterSigBool(sig, app.isLocked);
-    LCUpdaterSigField(sig, app.secondaryLabel);
-}
-// Per-app subhash cached by object identity: progressive
-// publishes reuse unchanged sources' app objects, so their
-// ~47-field hash is paid once per object, not once per
-// publish on the main thread. Weak keys: entries die with
-// the app. Own lock, held only for map access.
-static uint64_t LCUpdaterSigSourceAppHash(LCSourceApp *app) {
-    static NSMapTable<LCSourceApp *, NSNumber *> *cache;
-    static NSObject *cacheLock;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cache = [NSMapTable weakToStrongObjectsMapTable];
-        cacheLock = [[NSObject alloc] init];
-    });
-    @synchronized (cacheLock) {
-        NSNumber *hit = [cache objectForKey:app];
-        if (hit) { return hit.unsignedLongLongValue; }
-    }
-    LCUpdaterSigState sub = {14695981039346656037ULL};
-    LCUpdaterSigSourceApp(&sub, app);
-    @synchronized (cacheLock) {
-        [cache setObject:@(sub.hash) forKey:app];
-    }
-    return sub.hash;
-}
-static void LCUpdaterSigSourceAppCached(LCUpdaterSigState *sig,
-                                        LCSourceApp *app) {
-    if (!app) { LCUpdaterSigRaw(sig, @"<nil>;"); return; }
-    uint64_t h = LCUpdaterSigSourceAppHash(app);
-    LCUpdaterSigBytes(sig, &h, sizeof(h));
-}
-static void LCUpdaterSigMatch(LCUpdaterSigState *sig, LCAppUpdateMatch *match) {
-    LCUpdaterSigInstalled(sig, match.installed);
-    LCUpdaterSigSourceAppCached(sig, match.sourceApp);
-    LCUpdaterSigCount(sig, @"allVersions", match.allVersions.count);
-    // Resolution identity/state only: its target/metadata
-    // sources are library apps already hashed above.
-    LCUpdaterTargetResolution *res = match.targetResolution;
-    LCUpdaterSigInteger(sig, res.state);
-    LCUpdaterSigBool(sig, res.hasAllowedDownload);
-    LCUpdaterSigBool(sig, res.hasUpdate);
-    LCUpdaterSigField(sig, res.targetSourceKey);
-    LCUpdaterSigField(sig, res.targetIdentity);
-    LCUpdaterSigRaw(sig, @"<lockedSourceApp>");
-    LCUpdaterSigSourceAppCached(sig, match.lockedSourceApp);
-    LCUpdaterSigBool(sig, match.hasUpdate);
-    LCUpdaterSigBool(sig, match.bound);
-    LCUpdaterSigBool(sig, match.ignored);
-}
-static void LCUpdaterSigStatuses(LCUpdaterSigState *sig, NSString *section,
-                                 NSArray<LCSourceStatus *> *statuses) {
-    LCUpdaterSigCount(sig, section, statuses.count);
-    for (LCSourceStatus *status in statuses ?: @[]) {
-        LCUpdaterSigField(sig, status.name);
-        LCUpdaterSigURL(sig, status.url);
-        LCUpdaterSigInteger(sig, (NSInteger)status.appCount);
-        LCUpdaterSigField(sig, status.errorMessage);
-        LCUpdaterSigBool(sig, status.usedCache);
-        LCUpdaterSigDate(sig, status.lastSuccessAt);
-        LCUpdaterSigDate(sig, status.lastFailureAt);
-        LCUpdaterSigBool(sig, status.isGitHub);
-        LCUpdaterSigBool(sig, status.enabled);
-        LCUpdaterSigURL(sig, status.unlockURL);
-        LCUpdaterSigURL(sig, status.payURL);
-        LCUpdaterSigBool(sig, status.unlockedFetch);
-        LCUpdaterSigField(sig, status.gitHubFullName);
-        LCUpdaterSigField(sig, status.boundBundleIdentifier);
-        // Drives the Source Detail Manage row count
-        // (Import-as-Tweak row): omitting it let a flip
-        // dedupe away as "no display change", or reach the
-        // visible-row reload with a shrunk row count.
-        LCUpdaterSigBool(sig, status.hasTweakReleaseAssets);
-        // Apps themselves are hashed once via library;
-        // hashing them again per status doubled the cost.
-        LCUpdaterSigCount(sig, @"statusApps", status.apps.count);
-    }
-}
-static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) {
-    if (!snapshot) { return nil; }
-    LCUpdaterSigState state = {14695981039346656037ULL};
-    LCUpdaterSigState *sig = &state;
-    LCUpdaterSigStatuses(sig, @"jsonStatuses", snapshot.jsonStatuses);
-    LCUpdaterSigStatuses(sig, @"gitHubStatuses", snapshot.gitHubStatuses);
-    LCUpdaterSigCount(sig, @"library", snapshot.library.count);
-    for (LCSourceApp *app in snapshot.library ?: @[]) {
-        LCUpdaterSigSourceAppCached(sig, app);
-    }
-    LCUpdaterSigCount(sig, @"installedApps", snapshot.installedApps.count);
-    for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
-        LCUpdaterSigInstalled(sig, app);
-    }
-    LCUpdaterSigCount(sig, @"updates", snapshot.updates.count);
-    for (LCAppUpdateMatch *match in snapshot.updates ?: @[]) {
-        LCUpdaterSigMatch(sig, match);
-    }
-    LCUpdaterSigCount(sig, @"upToDate", snapshot.upToDate.count);
-    for (LCAppUpdateMatch *match in snapshot.upToDate ?: @[]) {
-        LCUpdaterSigMatch(sig, match);
-    }
-    LCUpdaterSigCount(sig, @"unmatchedApps", snapshot.unmatchedApps.count);
-    for (LCInstalledApp *app in snapshot.unmatchedApps ?: @[]) {
-        LCUpdaterSigInstalled(sig, app);
-    }
-    LCUpdaterSigCount(sig, @"updateCount", snapshot.updateCount);
-    return [NSString stringWithFormat:@"sig-%016llx",
-        (unsigned long long)state.hash];
-}
-
 /// Display signatures live in their own small LRU, not in
 /// the match index entry: a signature-only lookup used to
 /// insert a placeholder match entry that could evict a
@@ -9153,6 +9105,15 @@ static LCUpdaterSignatureEntry *LCUpdaterSignatureEntryForSnapshot(
 NSString *LCUpdaterSnapshotDisplaySignatureCached(
     LCUpdaterSnapshot *snapshot) {
     if (!snapshot) { return nil; }
+    // Precomputed seal (Service, off-main, before publish)
+    // is the normal path: no hash, no LRU touch on apply.
+    // Only unsealed snapshots — display-derived copies,
+    // whose contents differ from their sealed parent — fall
+    // through to the LRU + compute below.
+    NSString *sealed = snapshot.displaySignature;
+    if (sealed) {
+        return sealed;
+    }
     @synchronized (LCUpdaterSignatureLockToken()) {
         LCUpdaterSignatureEntry *entry =
             LCUpdaterSignatureEntryForSnapshot(snapshot);
@@ -9162,13 +9123,17 @@ NSString *LCUpdaterSnapshotDisplaySignatureCached(
     }
     NSTimeInterval sigStart =
         [NSDate timeIntervalSinceReferenceDate];
-    NSString *signature = LCUpdaterSnapshotDisplaySignature(snapshot);
+    NSString *signature =
+        LCUpdaterComputeSnapshotDisplaySignature(snapshot);
     double sigMs = ([NSDate timeIntervalSinceReferenceDate] -
         sigStart) * 1000.0;
-    if (sigMs > 8.0) {
-        LCUpdaterLog(@"BrowseTiming signature: %.1fms library=%lu",
-            sigMs, (unsigned long)snapshot.library.count);
-    }
+    // Unsealed fallback evidence: once per unsealed
+    // snapshot (the LRU serves repeats), so a device log
+    // shows whether seals are landing. A sealed snapshot
+    // never reaches here.
+    LCUpdaterLog(@"BrowseTiming signature fallback (unsealed): "
+                 @"%.1fms library=%lu",
+        sigMs, (unsigned long)snapshot.library.count);
     @synchronized (LCUpdaterSignatureLockToken()) {
         LCUpdaterSignatureEntry *entry =
             LCUpdaterSignatureEntryForSnapshot(snapshot);

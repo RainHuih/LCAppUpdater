@@ -15,6 +15,7 @@
 #import "LCUpdaterLog.h"
 #import "LCUpdaterReleaseAliasPolicy.h"
 #import "LCUpdaterSelfUpdate.h"
+#import "LCUpdaterSnapshotSignature.h"
 #import "LCUpdaterSourceDecode.h"
 #import "LCUpdaterTargetAdapter.h"
 #import "LCUpdaterTokenStore.h"
@@ -3278,6 +3279,10 @@ static NSString * const kSourceHealthDefaultsKey =
     return LCSafeDictionary(all[key]);
 }
 
+- (NSDictionary<NSString *, NSDictionary *> *)appBindingsSnapshot {
+    return [self sanitizedStoredAppBindings] ?: @{};
+}
+
 - (void)saveAppBinding:(NSDictionary *)binding forBundleIdentifier:(NSString *)bundleIdentifier {
     NSString *key = LCTrimmedBundleIdentifier(LCSafeString(bundleIdentifier)).lowercaseString;
     NSMutableDictionary *manual =
@@ -3474,8 +3479,15 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     if (!app.bundleIdentifier.length) {
         return nil;
     }
-    NSDictionary *binding = [self appBindingForBundleIdentifier:app.bundleIdentifier];
-    if (!binding) {
+    return [self boundSourceAppForInstalledApp:app
+                                     inLibrary:library
+                                   withBinding:[self appBindingForBundleIdentifier:app.bundleIdentifier]];
+}
+
+- (nullable LCSourceApp *)boundSourceAppForInstalledApp:(LCInstalledApp *)app
+                                              inLibrary:(NSArray<LCSourceApp *> *)library
+                                            withBinding:(NSDictionary *)binding {
+    if (!app.bundleIdentifier.length || !binding) {
         return nil;
     }
     NSString *boundAppName = [binding[@"appName"]
@@ -4041,6 +4053,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     snapshot.refreshedAt = latest;
     snapshot.stateGeneration = generation;
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
+    // Seal off-main (disk-cache build queue) before publish.
+    LCUpdaterSealSnapshotDisplaySignature(snapshot);
     return snapshot;
 }
 
@@ -6143,6 +6157,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     snapshot.refreshedAt = latestCache;
     snapshot.stateGeneration = generation;
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
+    // Seal on the build queue (cache-only), before publish.
+    LCUpdaterSealSnapshotDisplaySignature(snapshot);
     return snapshot;
 }
 
@@ -6619,6 +6635,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         partial.stateGeneration = generation;
         [self fillMatchesForSnapshot:partial
                            installed:installed library:lib];
+        // Seal each progressive partial before handing it
+        // to progress (which publishes): the main thread
+        // dedupes by the seal instead of rehashing.
+        LCUpdaterSealSnapshotDisplaySignature(partial);
         progress(partial);
     };
 
@@ -7040,6 +7060,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             gitHubStatuses]];
     snapshot.stateGeneration = generation;
     [self fillMatchesForSnapshot:snapshot installed:installed library:library];
+    // Seal the full-build final on the build queue.
+    LCUpdaterSealSnapshotDisplaySignature(snapshot);
     return snapshot;
 }
 
@@ -7341,6 +7363,9 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // a pre-restore base cannot pose as post-restore.
         snapshot.stateGeneration = base.stateGeneration;
         [self fillMatchesForSnapshot:snapshot installed:installed library:library];
+        // Seal on this background queue, before the main-
+        // queue publish below — never on main.
+        LCUpdaterSealSnapshotDisplaySignature(snapshot);
         // Final check + assign must be atomic against a
         // config restore (and every other generation bump).
         // Checking here on this background queue and assigning

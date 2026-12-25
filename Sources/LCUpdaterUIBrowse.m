@@ -5,6 +5,13 @@
 
 #pragma mark - Browse tab
 
+@interface LCUpdaterBrowseViewController ()
+- (void)configureListCell:(LCUpdaterAppCell *)cell
+              atIndexPath:(NSIndexPath *)indexPath;
+- (void)configureGridCell:(LCUpdaterBrowseGridCell *)cell
+              atIndexPath:(NSIndexPath *)indexPath;
+@end
+
 static void LCUpdaterFlushBrowseCellTiming(void);
 static void LCUpdaterRecordBrowseCellTiming(double ms, NSUInteger entries,
                                             BOOL isGrid);
@@ -33,46 +40,76 @@ static BOOL LCUpdaterDeveloperRepeatsName(NSString *developer,
          [nameKey containsString:devKey]);
 }
 
+/// Lazy per-entry cell view model (8000-app lists): every
+/// string/identity/resolution a Browse cell renders,
+/// computed once on first display or prefetch and reused
+/// on every dequeue, instead of recomputing per cell and
+/// caching match/installed/resolution in three separate
+/// pointer dictionaries. Browse keeps VMs in an
+/// index-aligned array (NSNull = not built yet) sized to
+/// the current entries — no 8000-entry precompute; only
+/// visited/prefetched rows ever build one, and the array
+/// is dropped wholesale by clearBrowseCellCaches (snapshot
+/// apply, filter dispatch/install, language or state-
+/// generation change on viewWillAppear, display-map or
+/// source-selection change). A built-count cap bounds
+/// retention on a full 8000-row scroll: past the cap the
+/// array resets and visible rows rebuild lazily.
+/// Grid-only fields build on first grid use, so list-only
+/// browsing never pays for them (and vice versa the list
+/// fields are the shared core both surfaces need).
+@interface LCUpdaterBrowseCellVM : NSObject
+@property (nonatomic, strong) LCSourceApp *app;
+@property (nonatomic, strong) LCAppUpdateMatch *match;
+@property (nonatomic, strong) LCInstalledApp *installed;
+@property (nonatomic, strong) LCUpdaterTargetResolution *resolution;
+@property (nonatomic, strong) NSArray<LCSourceApp *> *group;
+@property (nonatomic, strong)
+    LCUpdaterSourceDisplayIdentity *identity;
+@property (nonatomic, assign) BOOL showSourceName;
+@property (nonatomic, strong) LCSourceVersion *target;
+@property (nonatomic, copy) NSString *versionTo;
+@property (nonatomic, copy) NSString *listVersion;
+@property (nonatomic, copy) NSString *secondary;
+@property (nonatomic, copy) NSString *sourceLabel;
+@property (nonatomic, copy) NSString *actionTitle;
+@property (nonatomic, assign) LCPillStyle actionStyle;
+@property (nonatomic, assign) BOOL needsUnlock;
+@property (nonatomic, strong) LCSourceApp *unlockApp;
+@property (nonatomic, assign) BOOL beta;
+@property (nonatomic, copy) NSString *actionAccessibilityLabel;
+@property (nonatomic, copy) NSString *accessibilityLabel;
+@property (nonatomic, copy) NSString *effectiveBundle;
+// Grid fields, built lazily by LCUpdaterBrowseCellVMGrid.
+@property (nonatomic, assign) BOOL gridBuilt;
+@property (nonatomic, copy) NSString *gridMeta;
+@property (nonatomic, assign) NSInteger gridMetaColorKind;
+@property (nonatomic, assign) BOOL gridUpdate;
+@property (nonatomic, copy) NSString *gridAccessibilityLabel;
+@end
+
+@implementation LCUpdaterBrowseCellVM
+@end
+
 /// hasCachedMatchInstalled distinguishes "Browse already
 /// resolved match/installed for this cell (either may be
 /// nil)" from "not provided, look them up here" (the
-/// Sources page wrapper below).
-static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
-    LCUpdaterAppCell *cell, LCSourceApp *app, LCUpdaterSnapshot *snapshot,
+/// Sources page wrapper below). Group is Browse's merged
+/// group for the entry (nil in single-source/Sources).
+static LCUpdaterBrowseCellVM *LCUpdaterBuildBrowseCellVM(
+    LCSourceApp *app, LCUpdaterSnapshot *snapshot,
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
-    UIViewController *controller, BOOL showSourceName,
+    BOOL showSourceName,
     LCUpdaterTargetResolution *cachedResolution,
     NSString * _Nullable sourceLabelOverride,
     LCAppUpdateMatch * _Nullable cachedMatch,
     LCInstalledApp * _Nullable cachedInstalled,
-    BOOL hasCachedMatchInstalled);
-void LCUpdaterConfigureSourceAppCell(LCUpdaterAppCell *cell,
-                                            LCSourceApp *app,
-                                            LCUpdaterSnapshot *snapshot,
-                                            NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
-                                            UIViewController *controller,
-                                            BOOL showSourceName,
-                                            LCUpdaterTargetResolution *cachedResolution) {
-    LCUpdaterConfigureSourceAppCellWithSourceLabel(cell, app, snapshot,
-        displayMap, controller, showSourceName, cachedResolution, nil,
-        nil, nil, NO);
-}
-static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
-                                            LCUpdaterAppCell *cell,
-                                            LCSourceApp *app,
-                                            LCUpdaterSnapshot *snapshot,
-                                            NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
-                                            UIViewController *controller,
-                                            BOOL showSourceName,
-                                            LCUpdaterTargetResolution *cachedResolution,
-                                            NSString * _Nullable sourceLabelOverride,
-                                            LCAppUpdateMatch * _Nullable cachedMatch,
-                                            LCInstalledApp * _Nullable cachedInstalled,
-                                            BOOL hasCachedMatchInstalled) {
-    // Each lookup once per cell: match/installed come from
-    // Browse's per-entry caches when provided, and the
-    // uncached-resolution fallback resolves from the same
-    // installed app instead of LCUpdaterResolutionForSourceApp
+    BOOL hasCachedMatchInstalled,
+    NSArray<LCSourceApp *> * _Nullable group) {
+    // Each lookup once per VM: match/installed come from
+    // the caller when provided, and the uncached-
+    // resolution fallback resolves from the same installed
+    // app instead of LCUpdaterResolutionForSourceApp
     // re-running match/installed internally (identical
     // inputs: target source from app + installed bundle/
     // version/build).
@@ -89,7 +126,8 @@ static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
             installed.buildVersion);
     // Identity is needed even with showSourceName=NO: the
     // install accessibility label and the download flow
-    // carry it. Computed once, reused below.
+    // carry it. Computed once per VM (per generation:
+    // Browse drops VMs when the display map changes).
     LCUpdaterSourceDisplayIdentity *identity =
         LCUpdaterDisplayIdentityForSourceApp(app, displayMap);
     LCSourceVersion *target = LCUpdaterTargetVersionForResolution(resolution);
@@ -138,76 +176,211 @@ static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
     }
     NSString *sizeText = LCFormatSize(target.size ?: target.displaySize);
     if (sizeText.length) { [metaParts addObject:sizeText]; }
-    NSString *secondary = metaParts.count
+
+    LCUpdaterBrowseCellVM *vm = [[LCUpdaterBrowseCellVM alloc] init];
+    vm.app = app;
+    vm.match = match;
+    vm.installed = installed;
+    vm.resolution = resolution;
+    vm.group = group;
+    vm.identity = identity;
+    vm.showSourceName = showSourceName;
+    vm.target = target;
+    vm.versionTo = versionTo;
+    vm.listVersion = listVersion;
+    vm.secondary = metaParts.count
         ? [metaParts componentsJoinedByString:@" · "] : nil;
-    if (installed.icon) {
-        [cell applyIcon:installed.icon];
+    vm.sourceLabel = showSourceName
+        ? (sourceLabelOverride.length
+            ? sourceLabelOverride : identity.wideDisplayName)
+        : nil;
+    vm.actionTitle = actionTitle;
+    // Shared pill semantics: Update solid blue,
+    // Install light blue, Reinstall light orange;
+    // Unlock stays solid blue.
+    vm.actionStyle = needsUnlock ? LCPillStylePrimary
+        : LCUpdaterResolutionActionStyle(resolution);
+    vm.needsUnlock = needsUnlock;
+    vm.unlockApp = unlockApp;
+    vm.beta = target.prerelease || app.latestVersion.prerelease;
+    vm.actionAccessibilityLabel = needsUnlock
+        ? LCLocalizedFormat(@"Unlock %@", app.name)
+        : LCUpdaterInstallAccessibilityLabel(resolution, app.name, versionTo, identity);
+    vm.accessibilityLabel = LCUpdaterDetailsAccessibilityLabel(
+        app.name, versionTo, resolution, installed, nil,
+        showSourceName ? identity : nil);
+    vm.effectiveBundle =
+        LCUpdaterEffectiveBundleForSourceApp(app, installed);
+    return vm;
+}
+
+/// Grid-only fields, computed on first grid display/
+/// prefetch and cached in the VM. Meta color is a kind,
+/// not a UIColor, so a stored VM never freezes an
+/// appearance-resolved color.
+static void LCUpdaterBrowseCellVMEnsureGrid(
+    LCUpdaterBrowseCellVM *vm) {
+    if (vm.gridBuilt) {
+        return;
+    }
+    vm.gridBuilt = YES;
+    LCSourceApp *app = vm.app;
+    LCUpdaterTargetResolution *resolution = vm.resolution;
+    LCInstalledApp *installed = vm.installed;
+    NSString *version = vm.versionTo;
+    // One meta line: status wins when it matters, else
+    // "vX · size". Update gets blue meta + icon dot.
+    // Plain version and size are computed inside the
+    // branches that render them (Unlock/error metas use
+    // neither; size only appears on Install).
+    BOOL gridUnlock = !resolution.hasAllowedDownload &&
+        (LCUpdaterAppNeedsUnlock(app) ||
+         (vm.showSourceName &&
+          LCUpdaterAppNeedsUnlock(vm.match.lockedSourceApp)));
+    NSString *gridMeta;
+    NSInteger colorKind = 0; // 0 default, 1 orange, 2 blue
+    BOOL gridUpdate = NO;
+    if (gridUnlock) {
+        gridMeta = LCLocalized(@"Unlock");
+        colorKind = 1;
+    } else if (resolution.state == LCUpdaterTargetStateUpdate) {
+        NSString *plain =
+            LCUpdaterGridPlainVersion(resolution, installed, version);
+        gridMeta = [NSString stringWithFormat:@"→ %@", plain];
+        colorKind = 2;
+        gridUpdate = YES;
+    } else if (resolution.state == LCUpdaterTargetStateCurrent) {
+        NSString *plain =
+            LCUpdaterGridPlainVersion(resolution, installed, version);
+        gridMeta = [plain hasPrefix:@"v"] ? plain
+            : [NSString stringWithFormat:@"v%@", plain];
+    } else if (resolution.state == LCUpdaterTargetStateInstall) {
+        NSString *plain =
+            LCUpdaterGridPlainVersion(resolution, installed, version);
+        LCSourceVersion *gridTarget =
+            LCUpdaterTargetVersionForResolution(resolution);
+        NSString *gridSize =
+            LCFormatSize(gridTarget.size ?: gridTarget.displaySize);
+        gridMeta = gridSize.length
+            ? [NSString stringWithFormat:@"v%@ · %@", plain, gridSize]
+            : [NSString stringWithFormat:@"v%@", plain];
+    } else {
+        gridMeta = LCUpdaterResolutionGridStatus(resolution, installed);
+    }
+    vm.gridMeta = gridMeta;
+    vm.gridMetaColorKind = colorKind;
+    vm.gridUpdate = gridUpdate;
+    vm.gridAccessibilityLabel =
+        LCUpdaterDetailsAccessibilityLabel(
+            app.name, version, resolution, installed, nil,
+            vm.showSourceName ? vm.identity : nil);
+}
+
+static void LCUpdaterApplyBrowseCellVM(
+    LCUpdaterAppCell *cell, LCUpdaterBrowseCellVM *vm,
+    UIViewController *controller) {
+    LCSourceApp *app = vm.app;
+    if (vm.installed.icon) {
+        [cell applyIcon:vm.installed.icon];
     } else {
         [cell applyIconURL:app.iconURL];
     }
     [cell configureTitle:app.name
-             versionFrom:resolution.state == LCUpdaterTargetStateUpdate
-                ? (installed.version ?: @"?") : nil
-               versionTo:listVersion
-           emphasizeNew:resolution.state == LCUpdaterTargetStateUpdate
-              secondary:secondary
-                 source:showSourceName
-                    ? (sourceLabelOverride.length
-                        ? sourceLabelOverride : identity.wideDisplayName)
-                    : nil
-            actionTitle:actionTitle
-            // Shared pill semantics: Update solid blue,
-            // Install light blue, Reinstall light orange;
-            // Unlock stays solid blue.
-            actionStyle:needsUnlock ? LCPillStylePrimary
-                : LCUpdaterResolutionActionStyle(resolution)];
-    [cell setBetaBadgeVisible:target.prerelease ||
-                              app.latestVersion.prerelease];
-    [cell setActionAccessibilityLabel:needsUnlock
-        ? LCLocalizedFormat(@"Unlock %@", app.name)
-        : LCUpdaterInstallAccessibilityLabel(resolution, app.name, versionTo, identity)];
-    NSString *capturedName = app.name ?: @"";
-    NSString *capturedBundle =
-        LCUpdaterEffectiveBundleForSourceApp(app, installed);
-    LCUpdaterTargetResolution *capturedResolution = resolution;
-    LCSourceVersion *capturedTarget = target;
-    LCUpdaterSourceDisplayIdentity *capturedIdentity = identity;
-    NSURL *capturedIconURL = app.iconURL;
-    UIImage *capturedIcon = installed.icon;
+             versionFrom:vm.resolution.state ==
+                             LCUpdaterTargetStateUpdate
+                ? (vm.installed.version ?: @"?") : nil
+               versionTo:vm.listVersion
+           emphasizeNew:vm.resolution.state ==
+                             LCUpdaterTargetStateUpdate
+              secondary:vm.secondary
+                 source:vm.sourceLabel
+            actionTitle:vm.actionTitle
+            actionStyle:vm.actionStyle];
+    [cell setBetaBadgeVisible:vm.beta];
+    [cell setActionAccessibilityLabel:vm.actionAccessibilityLabel];
     __weak UIViewController *weakController = controller;
-    LCSourceApp *capturedApp = unlockApp ?: app;
-    NSString *capturedInstalledVersion = installed.version;
     // Download branch only runs when !needsUnlock, where
     // actionTitle is exactly the resolution action title.
-    NSString *capturedActionTitle = actionTitle;
-    cell.actionHandler = needsUnlock
+    cell.actionHandler = vm.needsUnlock
         ? ^{
             UIViewController *host = weakController;
             if (!host) { return; }
-            LCUpdaterPresentUnlock(host, capturedApp,
-                capturedInstalledVersion, capturedBundle,
-                capturedIconURL, capturedIcon, capturedTarget);
+            LCUpdaterPresentUnlock(host, vm.unlockApp ?: app,
+                vm.installed.version, vm.effectiveBundle,
+                app.iconURL, vm.installed.icon, vm.target);
         }
-        : (capturedResolution.hasAllowedDownload
+        : (vm.resolution.hasAllowedDownload
         ? ^{
             UIViewController *host = weakController;
-            if (!host || !capturedTarget) { return; }
+            if (!host || !vm.target) { return; }
             LCUpdaterDownloadThenInstallWithSourceIdentity(
                 host,
-                capturedName,
-                capturedInstalledVersion,
-                LCUpdaterResolutionVersionString(capturedResolution, nil),
-                capturedTarget,
-                capturedBundle,
-                capturedActionTitle,
-                capturedIdentity, capturedIconURL, capturedIcon);
+                app.name ?: @"",
+                vm.installed.version,
+                LCUpdaterResolutionVersionString(vm.resolution, nil),
+                vm.target,
+                vm.effectiveBundle,
+                vm.actionTitle,
+                vm.identity, app.iconURL, vm.installed.icon);
         } : nil);
-    cell.accessibilityLabel = LCUpdaterDetailsAccessibilityLabel(
-        app.name, versionTo, resolution, installed, nil,
-        showSourceName ? identity : nil);
+    cell.accessibilityLabel = vm.accessibilityLabel;
     cell.accessibilityHint = LCLocalized(@"Shows version history and app details");
 }
 
+/// Pending placeholder (match index/claims still building
+/// off-main for a large list): name + declared version +
+/// icon only. No action pill (nil title hides/disables
+/// it), handler nil, no source/status claim the lookup
+/// has not verified yet. The ready notification
+/// reconfigures visible cells in place.
+static void LCUpdaterConfigurePendingListCell(
+    LCUpdaterAppCell *cell, LCSourceApp *app) {
+    [cell applyIconURL:app.iconURL];
+    [cell configureTitle:app.name
+             versionFrom:nil
+               versionTo:app.latestVersion.displayVersion ?:
+                   LCLocalized(@"No Version Available")
+           emphasizeNew:NO
+              secondary:nil
+                 source:nil
+            actionTitle:nil
+            actionStyle:LCPillStyleNeutral];
+    [cell setBetaBadgeVisible:app.latestVersion.prerelease];
+    [cell setActionAccessibilityLabel:nil];
+    cell.actionHandler = nil;
+    cell.accessibilityLabel = app.name;
+    cell.accessibilityHint = nil;
+}
+
+static void LCUpdaterConfigurePendingGridCell(
+    LCUpdaterBrowseGridCell *cell, LCSourceApp *app) {
+    [cell configureName:app.name
+                   meta:app.latestVersion.displayVersion ?:
+                       LCLocalized(@"No Version Available")
+              metaColor:nil
+            updateBadge:NO
+           currentBadge:NO
+                iconURL:app.iconURL
+                   icon:nil];
+    [cell setDetailsAccessibilityLabel:app.name];
+    cell.detailsHandler = nil;
+}
+
+void LCUpdaterConfigureSourceAppCell(LCUpdaterAppCell *cell,
+                                            LCSourceApp *app,
+                                            LCUpdaterSnapshot *snapshot,
+                                            NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
+                                            UIViewController *controller,
+                                            BOOL showSourceName,
+                                            LCUpdaterTargetResolution *cachedResolution) {
+    // Sources page: transient VM, same builder/apply as
+    // Browse's cached VMs so the two surfaces cannot drift.
+    LCUpdaterApplyBrowseCellVM(cell,
+        LCUpdaterBuildBrowseCellVM(app, snapshot,
+            displayMap ?: @{}, showSourceName, cachedResolution,
+            nil, nil, nil, NO, nil),
+        controller);
+}
 NSString *LCUpdaterSourceKeyForStatus(LCSourceStatus *status) {
     if (status.isGitHub) {
         return LCUpdaterGitHubSourceKey(status.gitHubFullName) ?: @"";
@@ -349,19 +522,20 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSString *_displayMapSignature;
     NSString *_lastDisplaySignature;
     NSUInteger _snapshotGeneration;
-    // Pointer-keyed: building a string key per cell was a
-    // measurable scroll cost at ~8000 entries (2026-12-25).
-    // Cleared with every applyFilter/snapshot, while the
-    // entry objects are retained by _entries/_snapshot.
-    NSMutableDictionary<NSValue *, LCUpdaterTargetResolution *> *_resolutionCache;
-    NSMutableDictionary<NSValue *, id> *_groupCache;
-    // Same pointer-keyed lifetime as _resolutionCache:
-    // match/installed resolved once per entry (prefetch or
-    // first cell) and shared by resolution + cell config,
-    // instead of each re-running the match index lookup.
-    // NSNull caches a nil result.
-    NSMutableDictionary<NSValue *, id> *_matchCache;
-    NSMutableDictionary<NSValue *, id> *_installedCache;
+    // Lazy cell VMs, index-aligned with _entries (NSNull =
+    // not built). Replaces the match/installed/resolution
+    // pointer dictionaries: one VM per visited entry holds
+    // all three plus the rendered strings. Generation
+    // stamp fields validate the VMs against display map /
+    // selection / language / state generation.
+    NSMutableArray *_cellVMs;
+    NSUInteger _cellVMBuiltCount;
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
+        *_cellVMDisplayMap;
+    BOOL _cellVMShowSource;
+    NSString *_cellVMLanguage;
+    NSUInteger _cellVMStateGeneration;
+    BOOL _cellVMGenerationValid;
     NSString *_lastSourceMenuSignature;
     /// Hidden surface skipped its reloadData in
     /// applyComputed; reload it when it becomes visible
@@ -455,10 +629,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _entries = @[];
     _sourceMenuItems = @[];
     _displayMap = @{};
-    _resolutionCache = [NSMutableDictionary dictionary];
-    _groupCache = [NSMutableDictionary dictionary];
-    _matchCache = [NSMutableDictionary dictionary];
-    _installedCache = [NSMutableDictionary dictionary];
+    _cellVMs = [NSMutableArray array];
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
@@ -680,6 +851,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     [_topCollapser registerScrollView:_collectionView];
     [self ensureContentLoaded];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(matchIndexDidBecomeReady:) name:LCUpdaterMatchIndexDidBecomeReadyNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(contentSizeCategoryDidChange:)
                                                  name:UIContentSizeCategoryDidChangeNotification
@@ -719,6 +891,21 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             // the incoming surface up to the current entries
             // before it can be laid out.
             [self flushPendingSurfaceReloadForLayout:layout];
+        }
+    }
+    // Language / state-generation check: VMs bake in
+    // localized strings and binding/alias attribution, so
+    // a language switch or a binding/alias/ignore change
+    // made while this page was covered drops them all;
+    // visible cells reconfigure in place (no reload).
+    if (_cellVMGenerationValid &&
+        ![self browseCellVMGenerationIsCurrent]) {
+        [self clearBrowseCellCaches];
+        if (_entries.count > 0) {
+            [self matchIndexDidBecomeReady:
+                [NSNotification notificationWithName:
+                    LCUpdaterMatchIndexDidBecomeReadyNotification
+                                              object:_snapshot]];
         }
     }
     [self ensureContentLoaded];
@@ -1616,58 +1803,188 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }];
 }
 
-/// All per-entry cell lookups share one lifetime: cleared
-/// on snapshot apply, on applyFilter dispatch, and again
-/// when a computed filter installs (cells configuring
-/// against the old entries during the async window refill
-/// them). Entry objects are retained by _entries/_snapshot
-/// for as long as a cache can hold their pointer.
-- (void)clearBrowseCellCaches {
-    [_resolutionCache removeAllObjects];
-    [_groupCache removeAllObjects];
-    [_matchCache removeAllObjects];
-    [_installedCache removeAllObjects];
+/// All per-entry cell state shares one lifetime: the lazy
+/// VM array is cleared on snapshot apply, on applyFilter
+/// dispatch, and again when a computed filter installs
+/// (cells configuring against the old entries during the
+/// async window refill it). Index-aligned with _entries
+/// (NSNull = not built); no pointer-keyed dictionaries,
+/// no per-cell string keys. The generation stamp
+/// (display map identity, source selection, UI language,
+/// service state generation) is captured at clear time
+/// and revalidated on VM misses and viewWillAppear: a
+/// change drops every VM, because identity strings,
+/// localized text, and binding/alias attribution baked
+/// into a VM must not outlive the state they came from.
+- (NSString *)browseCellVMLanguageToken {
+    return [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
 }
-- (LCAppUpdateMatch *)matchForApp:(LCSourceApp *)app {
-    if (!app) {
+- (void)stampBrowseCellVMGeneration {
+    _cellVMDisplayMap = _displayMap;
+    _cellVMShowSource = _selectedSourceKey == nil;
+    _cellVMLanguage = [self browseCellVMLanguageToken];
+    _cellVMStateGeneration =
+        [[LCUpdaterService sharedService] stateGeneration];
+    _cellVMGenerationValid = YES;
+}
+- (void)clearBrowseCellCaches {
+    [_cellVMs removeAllObjects];
+    _cellVMBuiltCount = 0;
+    [self stampBrowseCellVMGeneration];
+}
+- (BOOL)browseCellVMGenerationIsCurrent {
+    return _cellVMGenerationValid &&
+        _cellVMDisplayMap == _displayMap &&
+        _cellVMShowSource == (_selectedSourceKey == nil) &&
+        [_cellVMLanguage isEqualToString:
+            [self browseCellVMLanguageToken]] &&
+        _cellVMStateGeneration ==
+            [[LCUpdaterService sharedService] stateGeneration];
+}
+/// VM for an entry index, built lazily on first use
+/// (cell or prefetch). Pending (large list, match index/
+/// claims still building off-main): returns nil with
+/// *outPending YES and caches nothing — the slot stays
+/// NSNull, never a cached nil match — so the ready
+/// notification's visible-cell reconfigure builds it.
+/// Small lists (<1500 library apps, the same threshold
+/// applyFilter computes synchronously under) resolve
+/// synchronously here: the index build is bounded by
+/// that threshold, and placeholder flicker on every
+/// small source would be worse than the bounded cost.
+/// The synchronous scope is exactly this VM build
+/// (match/installed/resolution/strings for one entry);
+/// snapshot apply, filter compute, and signature are
+/// already off-main or sealed at any size.
+- (LCUpdaterBrowseCellVM *)browseCellVMAtIndex:(NSUInteger)index
+                                      pending:(BOOL *)outPending {
+    if (outPending) { *outPending = NO; }
+    if (index >= _entries.count) {
         return nil;
     }
-    NSValue *pointer = [NSValue valueWithPointer:(__bridge void *)app];
-    id cached = _matchCache[pointer];
-    if (cached) {
-        return cached == [NSNull null] ? nil : cached;
+    if (_cellVMs.count != _entries.count) {
+        _cellVMs = [NSMutableArray arrayWithCapacity:_entries.count];
+        for (NSUInteger i = 0; i < _entries.count; i++) {
+            [_cellVMs addObject:[NSNull null]];
+        }
+        _cellVMBuiltCount = 0;
+        [self stampBrowseCellVMGeneration];
     }
-    // Combined lookup fills both caches in one claims
-    // scan; installedForApp: then never re-derives.
+    id slot = _cellVMs[index];
+    if ([slot isKindOfClass:[LCUpdaterBrowseCellVM class]]) {
+        // Cheap hit-path validation (pointer/bool only):
+        // a display-map rebuild (rotation, layout switch)
+        // or selection change must not serve VMs whose
+        // identity/source label came from the old map.
+        // Language/state-generation validate on misses and
+        // viewWillAppear (defaults + lock reads stay off
+        // the per-cell hit path).
+        if (_cellVMDisplayMap == _displayMap &&
+            _cellVMShowSource == (_selectedSourceKey == nil)) {
+            return slot;
+        }
+        [self clearBrowseCellCaches];
+        return [self browseCellVMAtIndex:index pending:outPending];
+    }
+    if (![self browseCellVMGenerationIsCurrent]) {
+        [self clearBrowseCellCaches];
+        return [self browseCellVMAtIndex:index pending:outPending];
+    }
+    LCSourceApp *app = _entries[index];
+    BOOL showSource = _selectedSourceKey == nil;
+    NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
     LCAppUpdateMatch *match = nil;
     LCInstalledApp *installed = nil;
-    LCUpdaterMatchAndInstalledForSourceApp(
-        _snapshot, app, &match, &installed);
-    _matchCache[pointer] = match ?: [NSNull null];
-    _installedCache[pointer] = installed ?: [NSNull null];
-    return match;
+    if (_snapshot.library.count >= 1500) {
+        LCUpdaterMatchLookupState state =
+            LCUpdaterMatchAndInstalledForSourceAppIfReady(
+                _snapshot, app, &match, &installed);
+        if (state == LCUpdaterMatchLookupStatePending) {
+            if (outPending) { *outPending = YES; }
+            return nil;
+        }
+        // Unavailable (no snapshot) falls through with nil
+        // match/installed: the VM still renders the listing.
+    } else {
+        LCUpdaterMatchAndInstalledForSourceApp(
+            _snapshot, app, &match, &installed);
+    }
+    LCUpdaterTargetResolution *resolution;
+    if (group) {
+        NSMutableArray<LCUpdaterTargetSource *> *sources = [NSMutableArray array];
+        for (LCSourceApp *member in group) {
+            [sources addObject:LCUpdaterTargetSourceFromSourceApp(member)];
+        }
+        resolution = LCUpdaterResolveAggregateTargetForInstalledBundle(
+            sources, installed.bundleIdentifier,
+            installed.version, installed.buildVersion);
+    } else {
+        resolution = LCUpdaterResolveSourceTargetForInstalledBundle(
+            LCUpdaterTargetSourceFromSourceApp(app),
+            installed.bundleIdentifier, installed.version,
+            installed.buildVersion);
+    }
+    LCUpdaterBrowseCellVM *vm = LCUpdaterBuildBrowseCellVM(
+        app, _snapshot, _displayMap ?: @{}, showSource,
+        resolution,
+        group ? LCLocalizedFormat(@"%lu sources",
+                                 (unsigned long)group.count)
+              : nil,
+        match, installed, YES, group);
+    // Retention cap: scrolling all 8000 rows would retain
+    // 8000 VMs (strings + resolutions) until the next
+    // snapshot. Past 2000 built, reset the array; visible
+    // rows keep their rendered content and rebuild lazily
+    // on next dequeue, so the cap costs a few rebuilds
+    // per 2000 rows instead of unbounded retention.
+    if (_cellVMBuiltCount >= 2000) {
+        [_cellVMs removeAllObjects];
+        for (NSUInteger i = 0; i < _entries.count; i++) {
+            [_cellVMs addObject:[NSNull null]];
+        }
+        _cellVMBuiltCount = 0;
+    }
+    _cellVMs[index] = vm;
+    _cellVMBuiltCount++;
+    return vm;
 }
-- (LCInstalledApp *)installedForApp:(LCSourceApp *)app
-                              match:(LCAppUpdateMatch *)match {
-    if (!app) {
-        return nil;
+/// Match index/claims finished building off-main:
+/// reconfigure the visible cells in place (no reloadData,
+/// no row reload — offsets and heights stay put). Cells
+/// whose VM was already built re-apply from cache.
+- (void)matchIndexDidBecomeReady:(NSNotification *)note {
+    if (note.object != _snapshot || !self.isViewLoaded) {
+        return;
     }
-    if (match.installed) {
-        return match.installed;
+    if (!_tableView.hidden) {
+        for (NSIndexPath *indexPath in
+             _tableView.indexPathsForVisibleRows ?: @[]) {
+            UITableViewCell *cell =
+                [_tableView cellForRowAtIndexPath:indexPath];
+            if ([cell isKindOfClass:[LCUpdaterAppCell class]] &&
+                indexPath.row < (NSInteger)_entries.count) {
+                [self configureListCell:(LCUpdaterAppCell *)cell
+                            atIndexPath:indexPath];
+            }
+        }
     }
-    NSValue *pointer = [NSValue valueWithPointer:(__bridge void *)app];
-    id cached = _installedCache[pointer];
-    if (cached) {
-        return cached == [NSNull null] ? nil : cached;
+    if (!_collectionView.hidden) {
+        for (NSIndexPath *indexPath in
+             _collectionView.indexPathsForVisibleItems ?: @[]) {
+            UICollectionViewCell *cell =
+                [_collectionView cellForItemAtIndexPath:indexPath];
+            if ([cell isKindOfClass:
+                    [LCUpdaterBrowseGridCell class]] &&
+                indexPath.item < (NSInteger)_entries.count) {
+                [self configureGridCell:
+                    (LCUpdaterBrowseGridCell *)cell
+                            atIndexPath:indexPath];
+            }
+        }
     }
-    // No matched installed app: the fallback re-checks the
-    // declared bundle inside LCUpdaterInstalledAppForSourceApp
-    // (its internal match re-lookup is the one repeat left;
-    // the result is cached here so it runs once per entry).
-    LCInstalledApp *installed =
-        LCUpdaterInstalledAppForSourceApp(_snapshot, app);
-    _installedCache[pointer] = installed ?: [NSNull null];
-    return installed;
 }
 /// Switch fallback for a surface whose reloadData was
 /// skipped while hidden: reload the surface that is about
@@ -1691,54 +2008,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     if (_selectedSourceKey || !app) {
         return nil;
     }
-    NSValue *pointer = [NSValue valueWithPointer:(__bridge void *)app];
-    id cached = _groupCache[pointer];
-    if (cached) {
-        return cached == [NSNull null] ? nil : cached;
-    }
+    // Direct dictionary lookup, no cache: the VM holds the
+    // group for cell use; this stays for detail-page open.
     NSString *bundle =
         LCTrimmedBundleIdentifier(app.bundleIdentifier).lowercaseString;
     NSArray<LCSourceApp *> *group = bundle.length
         ? _mergedGroups[bundle] : nil;
-    group = group.count > 1 ? group : nil;
-    _groupCache[pointer] = group ?: [NSNull null];
-    return group;
-}
-- (LCUpdaterTargetResolution *)resolutionForApp:(LCSourceApp *)app {
-    NSValue *pointer = [NSValue valueWithPointer:(__bridge void *)app];
-    LCUpdaterTargetResolution *cached = _resolutionCache[pointer];
-    if (cached) {
-        return cached;
-    }
-    NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
-    // Shared with cell config via the caches above: one
-    // match/installed resolution per entry, whichever of
-    // prefetch / resolution / cell runs first.
-    LCAppUpdateMatch *match = [self matchForApp:app];
-    LCInstalledApp *installed = [self installedForApp:app match:match];
-    LCUpdaterTargetResolution *resolution;
-    if (group) {
-        NSMutableArray<LCUpdaterTargetSource *> *sources = [NSMutableArray array];
-        for (LCSourceApp *member in group) {
-            [sources addObject:LCUpdaterTargetSourceFromSourceApp(member)];
-        }
-        resolution = LCUpdaterResolveAggregateTargetForInstalledBundle(
-            sources, installed.bundleIdentifier,
-            installed.version, installed.buildVersion);
-    } else {
-        // Same inputs LCUpdaterResolutionForSourceApp uses
-        // (target source from app + installed bundle/
-        // version/build), without its internal match/
-        // installed re-lookup.
-        resolution = LCUpdaterResolveSourceTargetForInstalledBundle(
-            LCUpdaterTargetSourceFromSourceApp(app),
-            installed.bundleIdentifier, installed.version,
-            installed.buildVersion);
-    }
-    if (resolution) {
-        _resolutionCache[pointer] = resolution;
-    }
-    return resolution;
+    return group.count > 1 ? group : nil;
 }
 
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)
@@ -2922,8 +3198,62 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     return _entries.count > 0 ? [self browseRowHeight]
                               : UITableViewAutomaticDimension;
 }
-/// Warm the resolution cache and icon loader for rows about
-/// to appear, so cellForRow does neither synchronously.
+/// Configure one list cell from its VM (or the pending
+/// placeholder). Shared by cellForRow and the match-ready
+/// visible-cell reconfigure, so both render identically.
+- (void)configureListCell:(LCUpdaterAppCell *)cell
+              atIndexPath:(NSIndexPath *)indexPath {
+    LCSourceApp *app = _entries[(NSUInteger)indexPath.row];
+    BOOL pending = NO;
+    LCUpdaterBrowseCellVM *vm =
+        [self browseCellVMAtIndex:(NSUInteger)indexPath.row
+                          pending:&pending];
+    if (pending || !vm) {
+        LCUpdaterConfigurePendingListCell(cell, app);
+    } else {
+        LCUpdaterApplyBrowseCellVM(cell, vm, self);
+    }
+    // Chevron only without an action pill; pill + chevron is
+    // redundant chrome. Pending has no pill and no chevron
+    // promise either: selection is a no-op until ready.
+    cell.accessoryType = !pending && cell.actionButton.hidden
+        ? UITableViewCellAccessoryDisclosureIndicator
+        : UITableViewCellAccessoryNone;
+}
+- (void)configureGridCell:(LCUpdaterBrowseGridCell *)cell
+              atIndexPath:(NSIndexPath *)indexPath {
+    LCSourceApp *app = _entries[(NSUInteger)indexPath.item];
+    BOOL pending = NO;
+    LCUpdaterBrowseCellVM *vm =
+        [self browseCellVMAtIndex:(NSUInteger)indexPath.item
+                          pending:&pending];
+    if (pending || !vm) {
+        LCUpdaterConfigurePendingGridCell(cell, app);
+        return;
+    }
+    LCUpdaterBrowseCellVMEnsureGrid(vm);
+    [cell configureName:app.name
+                   meta:vm.gridMeta
+              metaColor:vm.gridMetaColorKind == 1
+                  ? [UIColor systemOrangeColor]
+                  : (vm.gridMetaColorKind == 2
+                      ? [UIColor systemBlueColor] : nil)
+            updateBadge:vm.gridUpdate
+           currentBadge:vm.resolution.state ==
+                             LCUpdaterTargetStateCurrent
+                iconURL:app.iconURL
+                   icon:vm.installed.icon];
+    [cell setDetailsAccessibilityLabel:vm.gridAccessibilityLabel];
+    __weak typeof(self) weakSelf = self;
+    cell.detailsHandler = ^{
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (controller) {
+            [controller openVersionsForApp:app];
+        }
+    };
+}
+/// Warm the lazy VM and icon loader for rows about to
+/// appear, so cellForRow does neither synchronously.
 - (void)prefetchEntriesAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
     // Cap the batch: fast flings hand us hundreds of rows;
     // resolving/icon-loading all of them starves scrolling.
@@ -2940,15 +3270,21 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             continue;
         }
         LCSourceApp *app = _entries[(NSUInteger)row];
-        // Warms match/installed/resolution caches together;
-        // the cell then reuses all three.
-        LCAppUpdateMatch *match = [self matchForApp:app];
-        LCInstalledApp *installed =
-            [self installedForApp:app match:match];
-        [self resolutionForApp:app];
+        // Prebuild the lazy VM (match/installed/resolution/
+        // strings; grid fields in grid layout) so the cell
+        // only applies it. Pending builds nothing and
+        // caches nothing; the background index build is
+        // already scheduled by the IfReady lookup.
+        BOOL pending = NO;
+        LCUpdaterBrowseCellVM *vm =
+            [self browseCellVMAtIndex:(NSUInteger)row
+                              pending:&pending];
+        if (vm && _layout == LCUpdaterBrowseLayoutGrid) {
+            LCUpdaterBrowseCellVMEnsureGrid(vm);
+        }
         // Installed icon wins in both cell types: a remote
         // prefetch for such an entry is never displayed.
-        if (!installed.icon && app.iconURL &&
+        if (!vm.installed.icon && app.iconURL &&
             ![[LCUpdaterIconLoader sharedLoader]
                 cachedIconForURL:app.iconURL]) {
             [[LCUpdaterIconLoader sharedLoader]
@@ -3081,20 +3417,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         cell.actionButton.hidden = YES;
         return cell;
     }
-    LCSourceApp *app = _entries[indexPath.row];
-    NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
-    LCAppUpdateMatch *match = [self matchForApp:app];
-    LCUpdaterConfigureSourceAppCellWithSourceLabel(cell, app, _snapshot,
-        _displayMap ?: @{}, self, _selectedSourceKey == nil,
-        [self resolutionForApp:app],
-        group ? LCLocalizedFormat(@"%lu sources", (unsigned long)group.count)
-              : nil,
-        match, [self installedForApp:app match:match], YES);
-    // Chevron only without an action pill; pill + chevron is
-    // redundant chrome.
-    cell.accessoryType = cell.actionButton.hidden
-        ? UITableViewCellAccessoryDisclosureIndicator
-        : UITableViewCellAccessoryNone;
+    [self configureListCell:cell atIndexPath:indexPath];
     // Scroll-cost evidence for the 8000-app source: aggregate
     // cell-config time split by layout, logged per 200 cells
     // so a device log export shows avg/max without per-cell
@@ -3108,6 +3431,17 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row >= (NSInteger)_entries.count) {
+        return;
+    }
+    // Pending placeholder selection is a no-op (chosen
+    // over a detail page in a pending state): the detail
+    // page needs match/installed attribution the lookup
+    // has not verified yet, and the ready notification
+    // reconfigures the row within the build's duration.
+    BOOL pending = NO;
+    [self browseCellVMAtIndex:(NSUInteger)indexPath.row
+                      pending:&pending];
+    if (pending) {
         return;
     }
     [self openVersionsForApp:_entries[indexPath.row]];
@@ -3130,80 +3464,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     }
     NSTimeInterval gridCellStart =
         [NSDate timeIntervalSinceReferenceDate];
-    LCSourceApp *app = _entries[indexPath.item];
-    BOOL showSource = _selectedSourceKey == nil;
-    // Once per cell, shared with resolution/prefetch via
-    // the per-entry caches.
-    LCAppUpdateMatch *match = [self matchForApp:app];
-    LCInstalledApp *installed = [self installedForApp:app match:match];
-    LCUpdaterTargetResolution *resolution = [self resolutionForApp:app];
-    // Identity only feeds the details accessibility label
-    // in the All view; a single-source grid never shows it.
-    LCUpdaterSourceDisplayIdentity *identity = showSource
-        ? LCUpdaterDisplayIdentityForSourceApp(app, _displayMap)
-        : nil;
-    NSString *latestDisplayVersion =
-        app.latestVersion.displayVersion ?:
-            LCLocalized(@"No Version Available");
-    NSString *version = LCUpdaterResolutionVersionString(
-        resolution, latestDisplayVersion);
-    __weak typeof(self) weakSelf = self;
     LCUpdaterBrowseGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
                                                                               forIndexPath:indexPath];
-    // One meta line: status wins when it matters, else
-    // "vX · size". Update gets blue meta + icon dot.
-    // Plain version and size are computed inside the
-    // branches that render them (Unlock/error metas use
-    // neither; size only appears on Install).
-    BOOL gridUnlock = !resolution.hasAllowedDownload &&
-        (LCUpdaterAppNeedsUnlock(app) ||
-         (showSource && LCUpdaterAppNeedsUnlock(match.lockedSourceApp)));
-    NSString *gridMeta;
-    UIColor *gridMetaColor = nil;
-    BOOL gridUpdate = NO;
-    if (gridUnlock) {
-        gridMeta = LCLocalized(@"Unlock");
-        gridMetaColor = [UIColor systemOrangeColor];
-    } else if (resolution.state == LCUpdaterTargetStateUpdate) {
-        NSString *plain =
-            LCUpdaterGridPlainVersion(resolution, installed, version);
-        gridMeta = [NSString stringWithFormat:@"→ %@", plain];
-        gridMetaColor = [UIColor systemBlueColor];
-        gridUpdate = YES;
-    } else if (resolution.state == LCUpdaterTargetStateCurrent) {
-        NSString *plain =
-            LCUpdaterGridPlainVersion(resolution, installed, version);
-        gridMeta = [plain hasPrefix:@"v"] ? plain
-            : [NSString stringWithFormat:@"v%@", plain];
-    } else if (resolution.state == LCUpdaterTargetStateInstall) {
-        NSString *plain =
-            LCUpdaterGridPlainVersion(resolution, installed, version);
-        LCSourceVersion *gridTarget =
-            LCUpdaterTargetVersionForResolution(resolution);
-        NSString *gridSize =
-            LCFormatSize(gridTarget.size ?: gridTarget.displaySize);
-        gridMeta = gridSize.length
-            ? [NSString stringWithFormat:@"v%@ · %@", plain, gridSize]
-            : [NSString stringWithFormat:@"v%@", plain];
-    } else {
-        gridMeta = LCUpdaterResolutionGridStatus(resolution, installed);
-    }
-    [cell configureName:app.name
-                   meta:gridMeta
-              metaColor:gridMetaColor
-            updateBadge:gridUpdate
-           currentBadge:resolution.state == LCUpdaterTargetStateCurrent
-                iconURL:app.iconURL
-                   icon:installed.icon];
-    [cell setDetailsAccessibilityLabel:LCUpdaterDetailsAccessibilityLabel(
-        app.name, version, resolution, installed, nil,
-        showSource ? identity : nil)];
-    cell.detailsHandler = ^{
-        LCUpdaterBrowseViewController *controller = weakSelf;
-        if (controller) {
-            [controller openVersionsForApp:app];
-        }
-    };
+    [self configureGridCell:cell atIndexPath:indexPath];
     LCUpdaterRecordBrowseCellTiming(
         ([NSDate timeIntervalSinceReferenceDate] - gridCellStart) * 1000.0,
         _entries.count, YES);
@@ -3213,6 +3476,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
     [collectionView deselectItemAtIndexPath:indexPath animated:YES];
     if (indexPath.item >= (NSInteger)_entries.count) {
+        return;
+    }
+    // Pending placeholder: no-op, as in the list.
+    BOOL pending = NO;
+    [self browseCellVMAtIndex:(NSUInteger)indexPath.item
+                      pending:&pending];
+    if (pending) {
         return;
     }
     [self openVersionsForApp:_entries[indexPath.item]];
