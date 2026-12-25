@@ -1706,21 +1706,30 @@ didCompleteWithError:(NSError *_Nullable)error {
     return entries;
 }
 
-/// The layer set for the operation in flight: pinned when the
-/// operation started (runPinnedOperation:), so a layer toggle
-/// landing mid-operation cannot change the rules between
-/// collect, apply, saveMeta and baseline capture — collect
-/// excluding a layer that apply then treats as included (cloud
-/// value overwriting exclusion-period edits), or a just-disabled
-/// layer still being pushed by the in-flight round. Outside an
+/// The layer set for the operation in flight. The pin taken
+/// when the operation started (runPinnedOperation:) is a
+/// ceiling, not a freeze: a layer enabled mid-operation stays
+/// out until the next operation (collect/apply/saveMeta rules
+/// cannot diverge), but a layer DISABLED mid-operation drops
+/// out immediately — intersecting with the live flags — so an
+/// edit made after the toggle-off (e.g. rotating the API key
+/// the user just excluded from sync) is never collected,
+/// applied over, or pushed by the in-flight round. saveMeta
+/// sees the layer as excluded and latches the edit against
+/// the toggle-off snapshot baseline as usual. Outside an
 /// operation, the current flag state.
 - (NSSet<NSString *> *)includedKinds {
+    NSSet *pinned = nil;
     @synchronized (_stateLock) {
-        if (_pinnedIncludedKinds) {
-            return _pinnedIncludedKinds;
-        }
+        pinned = _pinnedIncludedKinds;
     }
-    return [self currentIncludedKinds];
+    NSSet *current = [self currentIncludedKinds];
+    if (!pinned) {
+        return current;
+    }
+    NSMutableSet *included = [pinned mutableCopy];
+    [included intersectSet:current];
+    return included;
 }
 
 - (NSSet<NSString *> *)currentIncludedKinds {
