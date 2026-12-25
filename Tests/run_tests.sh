@@ -33,9 +33,31 @@ run_test() {
     "-lz") set -- -framework Foundation -lz "$@" ;;
     *) echo "unknown test flags: $flags" >&2; exit 1 ;;
   esac
-  xcrun clang -Wall -Wextra -Werror -fobjc-arc -I "$ROOT/Sources" "$@" -o "$out"
+  # Capture output so a CI failure annotation carries the actual
+  # compiler error / FAIL line, not only the test name (job logs
+  # are not always reachable when triaging a red run).
+  log="$TMP/$CURRENT.log"
+  if ! xcrun clang -Wall -Wextra -Werror -fobjc-arc -I "$ROOT/Sources" "$@" -o "$out" >"$log" 2>&1; then
+    cat "$log"
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      grep -m 3 -E "error:|warning:" "$log" | while IFS= read -r line; do
+        echo "::error::$CURRENT compile: $line"
+      done
+    fi
+    return 1
+  fi
+  cat "$log"
   CURRENT="$CURRENT run"
-  "$out"
+  if ! "$out" >"$log" 2>&1; then
+    cat "$log"
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      grep -m 3 -E "^FAIL:" "$log" | while IFS= read -r line; do
+        echo "::error::$CURRENT: $line"
+      done
+    fi
+    return 1
+  fi
+  cat "$log"
 }
 
 # D11: policy tests must stay Foundation-only (no UIKit imports).
