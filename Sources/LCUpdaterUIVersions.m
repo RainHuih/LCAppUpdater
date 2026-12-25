@@ -1251,9 +1251,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         };
     } else if (target && (_directSource ||
                    _resolution.state == LCUpdaterTargetStateUpdate)) {
-        NSString *action = LCUpdaterResolutionActionTitle(
-            LCUpdaterResolutionForSingleVersion(target, _installed));
-        primaryTitle = LCLocalizedFormat(@"%@ %@", action, target.displayVersion);
+        LCUpdaterTargetResolution *singleResolution =
+            LCUpdaterResolutionForSingleVersion(target, _installed);
+        NSString *action = LCUpdaterResolutionActionTitle(singleResolution);
+        // Reinstall drops the version (header Installed/Latest
+        // lines already name it); Update/Install keep naming
+        // the version that would be installed.
+        primaryTitle =
+            singleResolution.state == LCUpdaterTargetStateCurrent
+                ? action
+                : LCLocalizedFormat(@"%@ %@", action, target.displayVersion);
         __weak typeof(self) weakSelf2 = self;
         LCSourceVersion *picked = target;
         LCUpdaterSourceDisplayIdentity *identity =

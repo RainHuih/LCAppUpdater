@@ -3959,17 +3959,21 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     buttons.spacing = 10;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(44)].active = YES;
+    // Equal, not >=: the stack is pinned to both safe-area
+    // edges, and Fill distribution would dump any surplus
+    // sheet height into the loosest row, stretching buttons.
+    [buttons.heightAnchor constraintEqualToConstant:LCScaledValue(44)].active = YES;
     // App downloads only (not plugin self-update): send the
     // download to the background; progress stays in Downloads
-    // and completion posts a notification.
+    // and completion posts a notification. Plain centered text
+    // button (Hui 2026-12-25): the full-width gray bar read as
+    // a third primary action next to Pause/Cancel.
     UIButton *background = [UIButton buttonWithType:UIButtonTypeSystem];
     background.hidden = !self.download;
     background.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *backgroundConfig =
-        [UIButtonConfiguration grayButtonConfiguration];
-    backgroundConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    backgroundConfig.background.cornerRadius = 12;
+        [UIButtonConfiguration plainButtonConfiguration];
+    backgroundConfig.baseForegroundColor = [UIColor systemBlueColor];
     backgroundConfig.title = LCLocalized(@"Download in Background");
     backgroundConfig.image =
         [UIImage systemImageNamed:@"arrow.down.circle"];
@@ -3980,12 +3984,37 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         LCLocalized(@"Download in Background");
     [background addTarget:self action:@selector(backgroundTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    [background.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(44)].active = YES;
+    // Container carries the stack's full width so the button
+    // itself can hug its title and sit centered.
+    UIView *backgroundRow = [[UIView alloc] init];
+    backgroundRow.translatesAutoresizingMaskIntoConstraints = NO;
+    backgroundRow.hidden = background.hidden;
+    [backgroundRow addSubview:background];
+    [NSLayoutConstraint activateConstraints:@[
+        [background.centerXAnchor constraintEqualToAnchor:backgroundRow.centerXAnchor],
+        [background.topAnchor constraintEqualToAnchor:backgroundRow.topAnchor],
+        [background.bottomAnchor constraintEqualToAnchor:backgroundRow.bottomAnchor],
+        [background.leadingAnchor constraintGreaterThanOrEqualToAnchor:backgroundRow.leadingAnchor],
+        [background.trailingAnchor constraintLessThanOrEqualToAnchor:backgroundRow.trailingAnchor],
+        [backgroundRow.heightAnchor constraintEqualToConstant:LCScaledValue(36)],
+    ]];
+    // Flexible spacer absorbs surplus sheet height so neither
+    // the header nor the button rows stretch.
+    UIView *spacer = [[UIView alloc] init];
+    spacer.translatesAutoresizingMaskIntoConstraints = NO;
+    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow - 1
+                              forAxis:UILayoutConstraintAxisVertical];
+    [spacer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow - 1
+                                            forAxis:UILayoutConstraintAxisVertical];
+    [spacer.heightAnchor constraintGreaterThanOrEqualToConstant:0].active = YES;
 
     UIStackView *stack = [[UIStackView alloc]
-        initWithArrangedSubviews:@[header, buttons, background]];
+        initWithArrangedSubviews:@[header, spacer, buttons, backgroundRow]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 18;
+    // Spacer at zero height must not add its own spacing gap
+    // to the fitted sheet height.
+    [stack setCustomSpacing:0 afterView:header];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -8389,9 +8418,10 @@ NSString *LCUpdaterResolutionHeaderStatus(LCUpdaterTargetResolution *resolution,
         case LCUpdaterTargetStateUpdate:
             return LCLocalizedFormat(@"Update available: %@", version);
         case LCUpdaterTargetStateCurrent:
-            return LCLocalizedFormat(@"Up to date: %@",
-                LCUpdaterResolutionCurrentVersionString(resolution,
-                                                        installed));
+            // No version here: the header's Installed line (and
+            // the Latest line on direct detail) already names
+            // it; repeating it read as noise (Hui 2026-12-25).
+            return LCLocalized(@"Up to date");
         case LCUpdaterTargetStateInstall:
         default:
             if (installed.version.length) {
@@ -8701,18 +8731,26 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     sources.accessibilityLabel = accessibleSourceLines.count
         ? [accessibleSourceLines componentsJoinedByString:@"\n"] : nil;
     sources.hidden = sources.text.length == 0;
-    // Manage entry as a pill at the header's top right, parallel
-    // with the title (like Settings' Check Updates pill); the
-    // full-width blue bar below the info was too heavy (Hui).
+    // Header actions (Hui 2026-12-25, plan A): one row at the
+    // top right — primary pill plus a circular Manage gear —
+    // instead of two stacked same-width pills. Primary is
+    // filled blue only when it installs something new
+    // (Update/Install); Reinstall (Current) is the light
+    // secondary style, like the list-row pills.
     UIButton *primaryButton = nil;
     if (primaryHandler && primaryTitle.length) {
         primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
         primaryButton.translatesAutoresizingMaskIntoConstraints = NO;
+        BOOL secondaryPrimary =
+            resolution.state == LCUpdaterTargetStateCurrent;
         UIButtonConfiguration *primaryConfig =
             [UIButtonConfiguration filledButtonConfiguration];
-        primaryConfig.background.backgroundColor = [UIColor systemBlueColor];
+        primaryConfig.background.backgroundColor = secondaryPrimary
+            ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.14]
+            : [UIColor systemBlueColor];
         primaryConfig.background.cornerRadius = 16;
-        primaryConfig.baseForegroundColor = [UIColor whiteColor];
+        primaryConfig.baseForegroundColor = secondaryPrimary
+            ? [UIColor systemBlueColor] : [UIColor whiteColor];
         primaryConfig.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
         primaryConfig.title = primaryTitle;
         primaryConfig.titleTextAttributesTransformer =
@@ -8727,7 +8765,15 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         primaryButton.configuration = primaryConfig;
         primaryButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         primaryButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-        primaryButton.accessibilityLabel = primaryTitle;
+        // Visible title drops the version for Reinstall; the
+        // accessibility label keeps app + version + source.
+        primaryButton.accessibilityLabel =
+            LCUpdaterInstallAccessibilityLabel(
+                resolution,
+                name.length ? name
+                    : (installed.displayName ?: LCLocalized(@"App")),
+                LCUpdaterResolutionVersionString(resolution, nil),
+                targetIdentity) ?: primaryTitle;
         primaryButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();
         [primaryButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
             primaryHandler();
@@ -8737,44 +8783,32 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     if (manageHandler) {
         manageButton = [UIButton buttonWithType:UIButtonTypeCustom];
         manageButton.translatesAutoresizingMaskIntoConstraints = NO;
-        // imageEdgeInsets/titleEdgeInsets are deprecated in iOS 15; the
-        // 6+6pt image/title gap is configuration imagePadding 12.
+        // Icon-only 32x32 circle (plan A); the "Manage" name
+        // lives in the accessibility label.
         UIButtonConfiguration *manageConfig =
             [UIButtonConfiguration plainButtonConfiguration];
         manageConfig.background.backgroundColor =
             [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
         manageConfig.background.cornerRadius = 16;
         manageConfig.baseForegroundColor = [UIColor systemBlueColor];
-        manageConfig.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
-        manageConfig.imagePadding = 6;
-        manageConfig.title = LCLocalized(@"Manage");
+        manageConfig.contentInsets = NSDirectionalEdgeInsetsZero;
         UIImageSymbolConfiguration *gearConfig =
             [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
         manageConfig.image =
             [UIImage systemImageNamed:@"gearshape" withConfiguration:gearConfig];
-        manageConfig.titleTextAttributesTransformer =
-            ^NSDictionary<NSAttributedStringKey, id> *
-            (NSDictionary<NSAttributedStringKey, id> *attributes) {
-                NSMutableDictionary<NSAttributedStringKey, id> *updated =
-                    [attributes mutableCopy];
-                updated[NSFontAttributeName] =
-                    LCScaledFont(13, UIFontWeightSemibold);
-                return updated;
-            };
         manageButton.configuration = manageConfig;
-        manageButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        manageButton.titleLabel.adjustsFontForContentSizeCategory = YES;
         manageButton.accessibilityLabel = LCLocalized(@"Manage");
         manageButton.accessibilityHint = LCLocalized(@"Open source linking, archives, and app options");
         [manageButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
             manageHandler();
         }] forControlEvents:UIControlEventTouchUpInside];
     }
-    // Layout (Hui): right column of same-width trailing pills
-    // (primary Update/Reinstall filled on top, Manage light
-    // below; unmatched shows only Manage at top right), title
-    // beside the icon truncating before the pills, meta lines
-    // full width below the icon row. No full-width bars.
+    // Layout (Hui 2026-12-25, plan A): single action row at
+    // the top right, [primary pill][Manage circle] with the
+    // gear outermost; either button alone sits at the top
+    // right by itself. Title beside the icon truncates before
+    // the row, meta lines full width below the icon row. No
+    // full-width bars.
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, tagline]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 4;
@@ -8816,40 +8850,43 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         [meta.topAnchor constraintEqualToAnchor:icon.bottomAnchor constant:8];
     metaPull.priority = UILayoutPriorityDefaultHigh;
     [constraints addObject:metaPull];
-    NSMutableArray<UIButton *> *pills = [NSMutableArray array];
-    if (primaryButton) [pills addObject:primaryButton];
-    if (manageButton) [pills addObject:manageButton];
-    if (pills.count) {
-        UIView *above = nil;
-        for (UIButton *pill in pills) {
-            // Hugging must yield to the equal-width constraint
-            // below (the narrower pill stretches to match), and
-            // compression must yield to the 180pt cap (a long
-            // "Update <version>" title truncates instead of
-            // breaking constraints); 999 still beats the title
-            // stack's compression, so the name wraps first.
-            [pill setContentHuggingPriority:UILayoutPriorityDefaultHigh
-                                    forAxis:UILayoutConstraintAxisHorizontal];
-            [pill setContentCompressionResistancePriority:UILayoutPriorityRequired - 1
-                                                 forAxis:UILayoutConstraintAxisHorizontal];
+    if (primaryButton || manageButton) {
+        // Row anchored at the card's top right; Manage is
+        // outermost, primary sits 8pt to its left when both
+        // exist. Compression yields to the 180pt pill cap (a
+        // long "Update <version>" title truncates instead of
+        // breaking constraints); 999 still beats the title
+        // stack's compression, so the name wraps first.
+        UIView *rowLeading = nil;
+        if (manageButton) {
             [constraints addObjectsFromArray:@[
-                [pill.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
-                [pill.heightAnchor constraintEqualToConstant:32],
-                [pill.widthAnchor constraintLessThanOrEqualToConstant:180],
-                above
-                    ? [pill.topAnchor constraintEqualToAnchor:above.bottomAnchor constant:8]
-                    : [pill.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY]
+                [manageButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
+                [manageButton.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+                [manageButton.widthAnchor constraintEqualToConstant:32],
+                [manageButton.heightAnchor constraintEqualToConstant:32]
             ]];
-            above = pill;
+            rowLeading = manageButton;
         }
-        if (pills.count == 2) {
-            [constraints addObject:
-                [pills[0].widthAnchor constraintEqualToAnchor:pills[1].widthAnchor]];
+        if (primaryButton) {
+            [primaryButton setContentHuggingPriority:UILayoutPriorityDefaultHigh
+                                            forAxis:UILayoutConstraintAxisHorizontal];
+            [primaryButton setContentCompressionResistancePriority:UILayoutPriorityRequired - 1
+                                                          forAxis:UILayoutConstraintAxisHorizontal];
+            [constraints addObjectsFromArray:@[
+                [primaryButton.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+                [primaryButton.heightAnchor constraintEqualToConstant:32],
+                [primaryButton.widthAnchor constraintLessThanOrEqualToConstant:180],
+                manageButton
+                    ? [primaryButton.trailingAnchor constraintEqualToAnchor:manageButton.leadingAnchor constant:-8]
+                    : [primaryButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin]
+            ]];
+            rowLeading = primaryButton;
         }
+        UIView *rowBottom = primaryButton ?: manageButton;
         [constraints addObject:
-            [meta.topAnchor constraintGreaterThanOrEqualToAnchor:above.bottomAnchor constant:8]];
+            [meta.topAnchor constraintGreaterThanOrEqualToAnchor:rowBottom.bottomAnchor constant:8]];
         [constraints addObject:
-            [text.trailingAnchor constraintEqualToAnchor:pills[0].leadingAnchor constant:-kTextButtonGap]];
+            [text.trailingAnchor constraintEqualToAnchor:rowLeading.leadingAnchor constant:-kTextButtonGap]];
     } else {
         [constraints addObject:
             [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin]];
