@@ -8408,6 +8408,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     hostView = attachView;
     UIButton *toast = [UIButton buttonWithType:UIButtonTypeSystem];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
+    UIColor *tint = style == LCUpdaterToastStyleSuccess
+        ? [UIColor systemGreenColor]
+        : style == LCUpdaterToastStyleInfo
+            ? [UIColor systemBlueColor]
+            : [UIColor systemOrangeColor];
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
     config.image = [UIImage systemImageNamed:
@@ -8419,29 +8424,32 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     config.imagePadding = 8;
     config.title = text;
     config.titleLineBreakMode = NSLineBreakByWordWrapping;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
-    config.baseForegroundColor = [UIColor labelColor];
+    config.contentInsets = NSDirectionalEdgeInsetsMake(12, 16, 12, 16);
+    // Opaque dark capsule, white text, style shown by the
+    // icon tint + border only. The old translucent tinted
+    // wash let underlying text bleed through (Hui
+    // 2026-12-25 screenshot) and read as near-invisible.
+    config.baseForegroundColor = [UIColor whiteColor];
+    config.imageColorTransformer =
+        ^UIColor *(__unused UIColor *color) { return tint; };
     toast.configuration = config;
-    toast.titleLabel.font = LCScaledFont(13, UIFontWeightMedium);
+    toast.titleLabel.font = LCScaledFont(14, UIFontWeightSemibold);
     toast.titleLabel.numberOfLines = 0;
-    UIColor *tint = style == LCUpdaterToastStyleSuccess
-        ? [UIColor systemGreenColor]
-        : style == LCUpdaterToastStyleInfo
-            ? [UIColor systemBlueColor]
-            : [UIColor systemOrangeColor];
-    // Stronger fill + tinted border: the old 0.16 alpha
-    // wash was near-invisible over grouped backgrounds.
-    toast.backgroundColor =
-        [tint colorWithAlphaComponent:0.22];
+    toast.backgroundColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:0.22 alpha:1]
+                : [UIColor colorWithWhite:0.12 alpha:1];
+        }];
     toast.layer.cornerRadius = 16;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     toast.layer.borderWidth = 1;
     toast.layer.borderColor =
-        [tint colorWithAlphaComponent:0.4].CGColor;
+        [tint colorWithAlphaComponent:0.9].CGColor;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
-    toast.layer.shadowOpacity = 0.18;
-    toast.layer.shadowRadius = 12;
-    toast.layer.shadowOffset = CGSizeMake(0, 4);
+    toast.layer.shadowOpacity = 0.35;
+    toast.layer.shadowRadius = 16;
+    toast.layer.shadowOffset = CGSizeMake(0, 6);
     toast.accessibilityLabel = text;
     toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
     __block BOOL finished = NO;
@@ -8473,9 +8481,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
                                      constant:-16],
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
+        // Clear the floating tab bar pill (~64pt + margin)
+        // instead of sitting on top of it.
         [toast.bottomAnchor
             constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
-                           constant:-16],
+                           constant:-88],
         [toast.topAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],
