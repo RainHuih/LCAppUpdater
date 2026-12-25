@@ -180,6 +180,7 @@ static void LCUpdaterStorageDeleteItems(
     NSDictionary<NSNumber *, LCUpdaterStorageSummary *> *_summaries;
     NSDictionary<NSNumber *, NSArray<NSString *> *> *_roots;
     BOOL _loaded;
+    BOOL _loading;
     BOOL _cleaning;
     NSUInteger _generation;
     NSDate *_lastReload;
@@ -188,18 +189,111 @@ static void LCUpdaterStorageDeleteItems(
     /// trailing once unblocked instead of dropping it.
     BOOL _storageDirty;
     BOOL _trailingReloadScheduled;
+    /// Categories ticked for the bottom Clean Selected bar.
+    /// Only categories with eligible items can enter the set;
+    /// Downloaded/Duplicate IPAs are mutually exclusive (the
+    /// duplicates are a subset of the downloads).
+    NSMutableSet<NSNumber *> *_selected;
+    /// Collapsed group indexes; groups start expanded.
+    NSMutableSet<NSNumber *> *_collapsedGroups;
+    UIButton *_cleanButton;
+    UIBarButtonItem *_refreshItem;
+}
+
+/// Container view so the Clean Selected bar can stay pinned to
+/// the bottom while the table scrolls under it (a subview of
+/// the table itself would scroll with the content).
+- (void)loadView {
+    UIView *container = [[UIView alloc] init];
+    container.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    UITableView *table = [[UITableView alloc]
+        initWithFrame:CGRectZero
+                style:UITableViewStyleInsetGrouped];
+    table.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:table];
+    [NSLayoutConstraint activateConstraints:@[
+        [table.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [table.leadingAnchor
+            constraintEqualToAnchor:container.leadingAnchor],
+        [table.trailingAnchor
+            constraintEqualToAnchor:container.trailingAnchor],
+        [table.bottomAnchor
+            constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    self.view = container;
+    self.tableView = table;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Storage");
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    self.tableView.estimatedRowHeight = 52;
+    // Room for the pinned Clean Selected bar.
+    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 88, 0);
+    self.tableView.verticalScrollIndicatorInsets =
+        UIEdgeInsetsMake(0, 0, 88, 0);
+    _selected = [NSMutableSet set];
+    _collapsedGroups = [NSMutableSet set];
+    _refreshItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"arrow.clockwise"]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(refreshTapped)];
+    _refreshItem.accessibilityLabel = LCLocalized(@"Refresh");
+    self.navigationItem.rightBarButtonItem = _refreshItem;
+    [self installCleanBar];
     [[NSNotificationCenter defaultCenter]
         addObserver:self
            selector:@selector(downloadsDidChange:)
                name:LCUpdaterAppDownloadsDidChangeNotification
              object:nil];
+}
+
+- (void)installCleanBar {
+    UIVisualEffectView *bar = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+                           effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:bar];
+    _cleanButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    _cleanButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _cleanButton.layer.cornerRadius = 16;
+    _cleanButton.layer.cornerCurve = kCACornerCurveContinuous;
+    _cleanButton.titleLabel.font =
+        LCScaledFont(16, UIFontWeightSemibold);
+    _cleanButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [_cleanButton addTarget:self
+                     action:@selector(confirmCleanSelected)
+           forControlEvents:UIControlEventTouchUpInside];
+    [bar.contentView addSubview:_cleanButton];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [bar.trailingAnchor
+            constraintEqualToAnchor:self.view.trailingAnchor],
+        [bar.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_cleanButton.topAnchor
+            constraintEqualToAnchor:bar.contentView.topAnchor
+                           constant:10],
+        [_cleanButton.leadingAnchor
+            constraintEqualToAnchor:bar.contentView.leadingAnchor
+                           constant:16],
+        [_cleanButton.trailingAnchor
+            constraintEqualToAnchor:bar.contentView.trailingAnchor
+                           constant:-16],
+        [_cleanButton.heightAnchor constraintEqualToConstant:52],
+        [_cleanButton.bottomAnchor
+            constraintEqualToAnchor:safe.bottomAnchor constant:-10],
+    ]];
+    [self updateCleanButton];
+}
+
+- (void)refreshTapped {
+    if (_loading || _cleaning) {
+        return;
+    }
+    [self reloadSnapshot];
 }
 
 - (void)dealloc {
@@ -271,16 +365,64 @@ static void LCUpdaterStorageDeleteItems(
     [self reloadSnapshot];
 }
 
-- (NSArray<NSNumber *> *)categoryOrder {
+#pragma mark - Groups
+
+/// Display groups over the existing categories. Group totals
+/// sum to the grand total: Duplicate IPAs (a subset of
+/// Downloaded IPAs) never add bytes of their own.
+- (NSArray<NSArray<NSNumber *> *> *)groups {
     return @[
-        @(LCUpdaterStorageCategoryDownloadedIPAs),
-        @(LCUpdaterStorageCategoryDuplicateIPAs),
-        @(LCUpdaterStorageCategoryTweakBackups),
-        @(LCUpdaterStorageCategorySourceCache),
-        @(LCUpdaterStorageCategoryIconCache),
-        @(LCUpdaterStorageCategoryTranslationCache),
-        @(LCUpdaterStorageCategoryOtherCaches),
+        @[@(LCUpdaterStorageCategoryDownloadedIPAs),
+          @(LCUpdaterStorageCategoryDuplicateIPAs)],
+        @[@(LCUpdaterStorageCategorySourceCache),
+          @(LCUpdaterStorageCategoryIconCache),
+          @(LCUpdaterStorageCategoryTranslationCache)],
+        @[@(LCUpdaterStorageCategoryTweakBackups),
+          @(LCUpdaterStorageCategoryOtherCaches)],
     ];
+}
+
+- (NSString *)titleForGroup:(NSInteger)group {
+    switch (group) {
+        case 0: return LCLocalized(@"Downloads");
+        case 1: return LCLocalized(@"Caches");
+        default: return LCLocalized(@"Backups & Other");
+    }
+}
+
+- (NSString *)symbolForGroup:(NSInteger)group {
+    switch (group) {
+        case 0: return @"arrow.down.circle";
+        case 1: return @"archivebox";
+        default: return @"clock.arrow.circlepath";
+    }
+}
+
+- (UIColor *)colorForGroup:(NSInteger)group {
+    switch (group) {
+        case 0: return [UIColor systemBlueColor];
+        case 1: return [UIColor systemOrangeColor];
+        default: return [UIColor systemPurpleColor];
+    }
+}
+
+- (int64_t)totalBytesForGroup:(NSInteger)group {
+    int64_t total = 0;
+    for (NSNumber *key in [self groups][(NSUInteger)group]) {
+        if (key.integerValue == LCUpdaterStorageCategoryDuplicateIPAs) {
+            continue;
+        }
+        total += _summaries[key].totalBytes;
+    }
+    return total;
+}
+
+- (NSArray<NSNumber *> *)categoryOrder {
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    for (NSArray<NSNumber *> *group in [self groups]) {
+        [order addObjectsFromArray:group];
+    }
+    return order;
 }
 
 - (NSString *)titleForCategory:(LCUpdaterStorageCategory)category {
@@ -303,24 +445,9 @@ static void LCUpdaterStorageDeleteItems(
     return LCLocalized(@"Storage");
 }
 
-- (NSString *)symbolForCategory:(LCUpdaterStorageCategory)category {
-    switch (category) {
-        case LCUpdaterStorageCategoryDownloadedIPAs:
-            return @"arrow.down.circle";
-        case LCUpdaterStorageCategoryDuplicateIPAs:
-            return @"doc.on.doc";
-        case LCUpdaterStorageCategoryTweakBackups:
-            return @"clock.arrow.circlepath";
-        case LCUpdaterStorageCategorySourceCache:
-            return @"tray.full";
-        case LCUpdaterStorageCategoryIconCache:
-            return @"photo";
-        case LCUpdaterStorageCategoryTranslationCache:
-            return @"character.bubble";
-        case LCUpdaterStorageCategoryOtherCaches:
-            return @"archivebox";
-    }
-    return @"internaldrive";
+- (BOOL)categoryCleanable:(LCUpdaterStorageCategory)category {
+    return _loaded && !_cleaning &&
+           _summaries[@(category)].eligibleCount > 0;
 }
 
 /// Snapshot every category off the main thread: archives and
@@ -333,6 +460,8 @@ static void LCUpdaterStorageDeleteItems(
 - (void)reloadSnapshot {
     NSUInteger generation = ++_generation;
     _lastReload = [NSDate date];
+    _loading = YES;
+    _refreshItem.enabled = NO;
     __weak typeof(self) weakSelf = self;
     LCUpdaterAppDownloadManager *manager =
         [LCUpdaterAppDownloadManager sharedManager];
@@ -424,7 +553,20 @@ static void LCUpdaterStorageDeleteItems(
                     controller->_summaries = summaries;
                     controller->_roots = roots;
                     controller->_loaded = YES;
+                    controller->_loading = NO;
+                    controller->_refreshItem.enabled =
+                        !controller->_cleaning;
+                    // Drop selections that are no longer cleanable.
+                    for (NSNumber *key in
+                         [controller->_selected copy]) {
+                        if (![controller categoryCleanable:
+                                (LCUpdaterStorageCategory)
+                                    key.integerValue]) {
+                            [controller->_selected removeObject:key];
+                        }
+                    }
                     [controller.tableView reloadData];
+                    [controller updateCleanButton];
                 });
             });
         }];
@@ -448,112 +590,485 @@ static void LCUpdaterStorageDeleteItems(
     return LCUpdaterStorageGrandTotalBytes(summaries);
 }
 
+#pragma mark - Selection / clean bar
+
+- (int64_t)selectedEligibleBytes {
+    int64_t total = 0;
+    for (NSNumber *key in _selected) {
+        total += _summaries[key].eligibleBytes;
+    }
+    return total;
+}
+
+- (void)updateCleanButton {
+    BOOL enabled = _selected.count > 0 && !_cleaning && _loaded;
+    _cleanButton.enabled = enabled;
+    _cleanButton.backgroundColor = enabled
+        ? [UIColor systemRedColor]
+        : [UIColor tertiarySystemFillColor];
+    [_cleanButton setTitleColor:enabled ? [UIColor whiteColor]
+                                         : [UIColor secondaryLabelColor]
+                       forState:UIControlStateNormal];
+    NSString *title;
+    if (_cleaning) {
+        title = LCLocalized(@"Working…");
+    } else if (_selected.count > 0) {
+        title = LCLocalizedFormat(
+            @"Clean Selected (%@)",
+            LCFormatSize(@([self selectedEligibleBytes])) ?: @"0");
+    } else {
+        title = LCLocalized(@"Clean Selected");
+    }
+    [_cleanButton setTitle:title forState:UIControlStateNormal];
+}
+
+#pragma mark - Table
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 1 + (NSInteger)[self groups].count;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : (NSInteger)[self categoryOrder].count;
+    if (section == 0) {
+        return 1;
+    }
+    NSInteger group = section - 1;
+    if ([_collapsedGroups containsObject:@(group)]) {
+        return 1;
+    }
+    return 1 + (NSInteger)[self groups][(NSUInteger)group].count;
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tableView
-         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) {
-        UITableViewCell *cell =
-            [tableView dequeueReusableCellWithIdentifier:@"total"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc]
-                initWithStyle:UITableViewCellStyleValue1
-              reuseIdentifier:@"total"];
-        }
-        LCUpdaterStyleSettingsCell(cell);
-        LCUpdaterSetCellIconTile(cell, @"internaldrive", [UIColor systemBlueColor]);
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = LCLocalized(@"Total");
-        cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        cell.detailTextLabel.text = _loaded
-            ? LCFormatSize(@([self grandTotalBytes])) : @"…";
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        return cell;
+static UILabel *LCStorageLabel(UITableViewCell *cell, NSInteger tag,
+                               CGFloat size, UIFontWeight weight,
+                               UIColor *color) {
+    UILabel *label = [cell.contentView viewWithTag:tag];
+    if (!label) {
+        label = [[UILabel alloc] init];
+        label.tag = tag;
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        label.adjustsFontForContentSizeCategory = YES;
+        [cell.contentView addSubview:label];
     }
-    LCUpdaterStorageCategory category =
-        (LCUpdaterStorageCategory)[self categoryOrder]
-            [(NSUInteger)indexPath.row].integerValue;
-    LCUpdaterStorageSummary *summary = _summaries[@(category)];
+    label.font = LCScaledFont(size, weight);
+    label.textColor = color;
+    if (tag == 103) {
+        [label setContentCompressionResistancePriority:
+                   UILayoutPriorityRequired
+                                              forAxis:
+                   UILayoutConstraintAxisHorizontal];
+    }
+    return label;
+}
+
+static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
+    UIImageView *icon = [cell.contentView viewWithTag:tag];
+    if (!icon) {
+        icon = [[UIImageView alloc] init];
+        icon.tag = tag;
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        [cell.contentView addSubview:icon];
+    }
+    return icon;
+}
+
+- (UITableViewCell *)headerCellForTableView:(UITableView *)tableView {
     UITableViewCell *cell =
-        [tableView dequeueReusableCellWithIdentifier:@"category"];
+        [tableView dequeueReusableCellWithIdentifier:@"storageheader"];
     if (!cell) {
         cell = [[UITableViewCell alloc]
-            initWithStyle:UITableViewCellStyleSubtitle
-          reuseIdentifier:@"category"];
+            initWithStyle:UITableViewCellStyleDefault
+          reuseIdentifier:@"storageheader"];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UILabel *title = LCStorageLabel(cell, 101, 13,
+                                        UIFontWeightSemibold,
+                                        [UIColor secondaryLabelColor]);
+        UILabel *size = LCStorageLabel(cell, 102, 30, UIFontWeightBold,
+                                       [UIColor labelColor]);
+        UILabel *subtitle = LCStorageLabel(cell, 103, 13,
+                                           UIFontWeightRegular,
+                                           [UIColor secondaryLabelColor]);
+        UIView *bar = [[UIView alloc] init];
+        bar.tag = 104;
+        bar.translatesAutoresizingMaskIntoConstraints = NO;
+        bar.backgroundColor = [UIColor tertiarySystemFillColor];
+        bar.layer.cornerRadius = 4;
+        bar.clipsToBounds = YES;
+        [cell.contentView addSubview:bar];
+        UIStackView *legend = [[UIStackView alloc] init];
+        legend.tag = 105;
+        legend.translatesAutoresizingMaskIntoConstraints = NO;
+        legend.axis = UILayoutConstraintAxisHorizontal;
+        legend.distribution = UIStackViewDistributionFillEqually;
+        for (NSInteger i = 0; i < 3; i++) {
+            UILabel *label = [[UILabel alloc] init];
+            label.tag = 110 + i;
+            label.font = LCScaledFont(11, UIFontWeightMedium);
+            label.adjustsFontForContentSizeCategory = YES;
+            label.textAlignment = i == 0 ? NSTextAlignmentLeft
+                : (i == 1 ? NSTextAlignmentCenter
+                          : NSTextAlignmentRight);
+            [legend addArrangedSubview:label];
+        }
+        [cell.contentView addSubview:legend];
+        UIView *content = cell.contentView;
+        [NSLayoutConstraint activateConstraints:@[
+            [title.topAnchor constraintEqualToAnchor:content.topAnchor
+                                            constant:14],
+            [title.leadingAnchor
+                constraintEqualToAnchor:content.leadingAnchor
+                               constant:16],
+            [size.topAnchor constraintEqualToAnchor:title.bottomAnchor
+                                           constant:2],
+            [size.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+            [subtitle.topAnchor constraintEqualToAnchor:size.bottomAnchor
+                                               constant:2],
+            [subtitle.leadingAnchor
+                constraintEqualToAnchor:title.leadingAnchor],
+            [subtitle.trailingAnchor
+                constraintLessThanOrEqualToAnchor:content.trailingAnchor
+                                         constant:-16],
+            [bar.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor
+                                          constant:12],
+            [bar.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+            [bar.trailingAnchor
+                constraintEqualToAnchor:content.trailingAnchor
+                               constant:-16],
+            [bar.heightAnchor constraintEqualToConstant:8],
+            [legend.topAnchor constraintEqualToAnchor:bar.bottomAnchor
+                                             constant:6],
+            [legend.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+            [legend.trailingAnchor
+                constraintEqualToAnchor:bar.trailingAnchor],
+            [legend.bottomAnchor
+                constraintEqualToAnchor:content.bottomAnchor
+                               constant:-14],
+        ]];
     }
-    BOOL cleanable = _loaded && !_cleaning && summary.eligibleCount > 0;
-    LCUpdaterStyleSettingsCell(cell);
-    LCUpdaterSetCellIconTile(cell, [self symbolForCategory:category],
-        cleanable ? [UIColor systemBlueColor] : [UIColor systemGrayColor]);
-    cell.selectionStyle = cleanable
-        ? UITableViewCellSelectionStyleDefault
-        : UITableViewCellSelectionStyleNone;
-    cell.textLabel.text = [self titleForCategory:category];
-    cell.textLabel.textColor = cleanable
-        ? [UIColor labelColor] : [UIColor secondaryLabelColor];
-    if (!_loaded || !summary) {
-        cell.detailTextLabel.text = @"…";
+    UILabel *title = [cell.contentView viewWithTag:101];
+    UILabel *size = [cell.contentView viewWithTag:102];
+    UILabel *subtitle = [cell.contentView viewWithTag:103];
+    UIView *bar = [cell.contentView viewWithTag:104];
+    title.text = LCLocalized(@"Total");
+    size.text = _loaded ? LCFormatSize(@([self grandTotalBytes]))
+                        : @"…";
+    subtitle.text = LCLocalized(@"By group · select categories to clean");
+    int64_t total = [self grandTotalBytes];
+    for (UIView *segment in [bar.subviews copy]) {
+        [segment removeFromSuperview];
+    }
+    UIView *previous = nil;
+    for (NSInteger group = 0; group < 3; group++) {
+        UILabel *legend = [cell.contentView viewWithTag:110 + group];
+        legend.text = [NSString stringWithFormat:@"● %@",
+                           [self titleForGroup:group]];
+        legend.textColor = [self colorForGroup:group];
+        int64_t bytes = [self totalBytesForGroup:group];
+        if (!_loaded || total <= 0 || bytes <= 0) {
+            continue;
+        }
+        UIView *segment = [[UIView alloc] init];
+        segment.translatesAutoresizingMaskIntoConstraints = NO;
+        segment.backgroundColor = [self colorForGroup:group];
+        [bar addSubview:segment];
+        [NSLayoutConstraint activateConstraints:@[
+            [segment.topAnchor constraintEqualToAnchor:bar.topAnchor],
+            [segment.bottomAnchor
+                constraintEqualToAnchor:bar.bottomAnchor],
+            [segment.leadingAnchor
+                constraintEqualToAnchor:previous
+                    ? previous.trailingAnchor : bar.leadingAnchor],
+            [segment.widthAnchor
+                constraintEqualToAnchor:bar.widthAnchor
+                             multiplier:(CGFloat)bytes / (CGFloat)total],
+        ]];
+        previous = segment;
+    }
+    cell.separatorInset = UIEdgeInsetsMake(0, 16, 0, 0);
+    return cell;
+}
+
+- (UITableViewCell *)groupCellForTableView:(UITableView *)tableView
+                                     group:(NSInteger)group {
+    UITableViewCell *cell =
+        [tableView dequeueReusableCellWithIdentifier:@"storagegroup"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault
+          reuseIdentifier:@"storagegroup"];
+        UIImageView *icon = LCStorageIcon(cell, 104);
+        UILabel *title = LCStorageLabel(cell, 101, 16,
+                                        UIFontWeightSemibold,
+                                        [UIColor labelColor]);
+        UILabel *size = LCStorageLabel(cell, 103, 15,
+                                       UIFontWeightRegular,
+                                       [UIColor secondaryLabelColor]);
+        UIImageView *chevron = LCStorageIcon(cell, 105);
+        UIView *content = cell.contentView;
+        [NSLayoutConstraint activateConstraints:@[
+            [icon.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
+                                               constant:16],
+            [icon.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [icon.widthAnchor constraintEqualToConstant:22],
+            [icon.heightAnchor constraintEqualToConstant:22],
+            [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
+                                                constant:10],
+            [title.centerYAnchor
+                constraintEqualToAnchor:content.centerYAnchor],
+            [title.topAnchor
+                constraintGreaterThanOrEqualToAnchor:content.topAnchor
+                                            constant:14],
+            [title.bottomAnchor
+                constraintLessThanOrEqualToAnchor:content.bottomAnchor
+                                         constant:-14],
+            [chevron.trailingAnchor
+                constraintEqualToAnchor:content.trailingAnchor
+                               constant:-16],
+            [chevron.centerYAnchor
+                constraintEqualToAnchor:content.centerYAnchor],
+            [chevron.widthAnchor constraintEqualToConstant:14],
+            [chevron.heightAnchor constraintEqualToConstant:14],
+            [size.trailingAnchor
+                constraintEqualToAnchor:chevron.leadingAnchor
+                               constant:-8],
+            [size.centerYAnchor
+                constraintEqualToAnchor:content.centerYAnchor],
+            [size.leadingAnchor
+                constraintGreaterThanOrEqualToAnchor:title.trailingAnchor
+                                            constant:8],
+        ]];
+    }
+    UIImageView *icon = [cell.contentView viewWithTag:104];
+    UILabel *title = [cell.contentView viewWithTag:101];
+    UILabel *size = [cell.contentView viewWithTag:103];
+    UIImageView *chevron = [cell.contentView viewWithTag:105];
+    icon.image = [UIImage systemImageNamed:[self symbolForGroup:group]];
+    icon.tintColor = [self colorForGroup:group];
+    title.text = [self titleForGroup:group];
+    size.text = _loaded
+        ? LCFormatSize(@([self totalBytesForGroup:group])) : @"…";
+    chevron.image = [UIImage systemImageNamed:@"chevron.down"];
+    chevron.tintColor = [UIColor tertiaryLabelColor];
+    BOOL collapsed = [_collapsedGroups containsObject:@(group)];
+    chevron.transform = collapsed
+        ? CGAffineTransformMakeRotation(-M_PI_2)
+        : CGAffineTransformIdentity;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.separatorInset = UIEdgeInsetsMake(0, 48, 0, 0);
+    cell.accessibilityTraits = UIAccessibilityTraitButton;
+    cell.accessibilityValue = collapsed ? LCLocalized(@"Collapsed")
+                                        : LCLocalized(@"Expanded");
+    return cell;
+}
+
+- (UITableViewCell *)categoryCellForTableView:(UITableView *)tableView
+                                     category:
+    (LCUpdaterStorageCategory)category {
+    UITableViewCell *cell =
+        [tableView dequeueReusableCellWithIdentifier:@"storagecategory"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault
+          reuseIdentifier:@"storagecategory"];
+        UIImageView *icon = LCStorageIcon(cell, 104);
+        UILabel *title = LCStorageLabel(cell, 101, 16,
+                                        UIFontWeightRegular,
+                                        [UIColor labelColor]);
+        UILabel *subtitle = LCStorageLabel(cell, 102, 13,
+                                           UIFontWeightRegular,
+                                           [UIColor secondaryLabelColor]);
+        UILabel *size = LCStorageLabel(cell, 103, 15,
+                                       UIFontWeightRegular,
+                                       [UIColor secondaryLabelColor]);
+        UIView *content = cell.contentView;
+        [NSLayoutConstraint activateConstraints:@[
+            [icon.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
+                                               constant:32],
+            [icon.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [icon.widthAnchor constraintEqualToConstant:22],
+            [icon.heightAnchor constraintEqualToConstant:22],
+            [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
+                                                constant:10],
+            [title.topAnchor constraintEqualToAnchor:content.topAnchor
+                                            constant:10],
+            [subtitle.leadingAnchor
+                constraintEqualToAnchor:title.leadingAnchor],
+            [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor
+                                               constant:2],
+            [subtitle.bottomAnchor
+                constraintEqualToAnchor:content.bottomAnchor
+                               constant:-10],
+            [size.trailingAnchor
+                constraintEqualToAnchor:content.trailingAnchor
+                               constant:-16],
+            [size.centerYAnchor
+                constraintEqualToAnchor:content.centerYAnchor],
+            [size.leadingAnchor
+                constraintGreaterThanOrEqualToAnchor:title.trailingAnchor
+                                            constant:8],
+            [subtitle.trailingAnchor
+                constraintLessThanOrEqualToAnchor:size.leadingAnchor
+                                         constant:-8],
+        ]];
+    }
+    UIImageView *icon = [cell.contentView viewWithTag:104];
+    UILabel *title = [cell.contentView viewWithTag:101];
+    UILabel *subtitle = [cell.contentView viewWithTag:102];
+    UILabel *size = [cell.contentView viewWithTag:103];
+    LCUpdaterStorageSummary *summary = _summaries[@(category)];
+    BOOL cleanable = [self categoryCleanable:category];
+    BOOL selected = [_selected containsObject:@(category)];
+    title.text = [self titleForCategory:category];
+    title.textColor = cleanable ? [UIColor labelColor]
+                                : [UIColor secondaryLabelColor];
+    if (cleanable) {
+        icon.image = [UIImage systemImageNamed:selected
+            ? @"checkmark.circle.fill" : @"circle"];
+        icon.tintColor = selected ? [UIColor systemBlueColor]
+                                  : [UIColor tertiaryLabelColor];
     } else {
-        NSString *detail = LCLocalizedFormat(
-            @"%lu items · %@", (unsigned long)summary.totalCount,
-            LCFormatSize(@(summary.totalBytes)) ?: @"0");
-        if (summary.protectedCount > 0) {
-            detail = [detail stringByAppendingFormat:@" · %@",
+        icon.image = [UIImage systemImageNamed:@"lock.fill"];
+        icon.tintColor = [UIColor tertiaryLabelColor];
+    }
+    if (!_loaded || !summary) {
+        subtitle.text = @"…";
+        size.text = @"…";
+    } else {
+        size.text = LCFormatSize(@(summary.totalBytes)) ?: @"0";
+        NSMutableString *detail = [NSMutableString stringWithFormat:@"%@",
+            LCLocalizedFormat(@"%lu items",
+                              (unsigned long)summary.totalCount)];
+        if (!cleanable && summary.totalCount > 0) {
+            [detail appendFormat:@" · %@", LCLocalized(@"Protected")];
+        } else if (summary.totalCount == 0) {
+            [detail appendFormat:@" · %@", LCLocalized(@"Empty")];
+        }
+        if (summary.protectedCount > 0 && cleanable) {
+            [detail appendFormat:@" · %@",
                 LCLocalizedFormat(
                     @"Protected: %lu · %@",
                     (unsigned long)summary.protectedCount,
                     LCFormatSize(@(summary.protectedBytes)) ?: @"0")];
         }
-        cell.detailTextLabel.text = detail;
+        subtitle.text = detail;
     }
-    cell.accessoryType = cleanable
-        ? UITableViewCellAccessoryDisclosureIndicator
-        : UITableViewCellAccessoryNone;
+    cell.selectionStyle = cleanable
+        ? UITableViewCellSelectionStyleDefault
+        : UITableViewCellSelectionStyleNone;
+    cell.separatorInset = UIEdgeInsetsMake(0, 64, 0, 0);
+    cell.accessibilityTraits = cleanable
+        ? (UIAccessibilityTraitButton |
+           (selected ? UIAccessibilityTraitSelected : 0))
+        : UIAccessibilityTraitStaticText;
     return cell;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        return [self headerCellForTableView:tableView];
+    }
+    NSInteger group = indexPath.section - 1;
+    if (indexPath.row == 0) {
+        return [self groupCellForTableView:tableView group:group];
+    }
+    NSNumber *key = [self groups][(NSUInteger)group]
+        [(NSUInteger)indexPath.row - 1];
+    return [self categoryCellForTableView:tableView
+                                 category:(LCUpdaterStorageCategory)
+                                              key.integerValue];
 }
 
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 1 || !_loaded || _cleaning) {
+    if (indexPath.section == 0) {
         return;
     }
+    NSInteger group = indexPath.section - 1;
+    if (indexPath.row == 0) {
+        NSNumber *key = @(group);
+        if ([_collapsedGroups containsObject:key]) {
+            [_collapsedGroups removeObject:key];
+        } else {
+            [_collapsedGroups addObject:key];
+        }
+        [tableView reloadSections:
+            [NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section]
+                 withRowAnimation:UITableViewRowAnimationAutomatic];
+        return;
+    }
+    NSNumber *key = [self groups][(NSUInteger)group]
+        [(NSUInteger)indexPath.row - 1];
     LCUpdaterStorageCategory category =
-        (LCUpdaterStorageCategory)[self categoryOrder]
-            [(NSUInteger)indexPath.row].integerValue;
-    [self confirmCleanCategory:category];
+        (LCUpdaterStorageCategory)key.integerValue;
+    if (![self categoryCleanable:category]) {
+        return;
+    }
+    if ([_selected containsObject:key]) {
+        [_selected removeObject:key];
+    } else {
+        [_selected addObject:key];
+        // Duplicates are a subset of downloads: ticking one
+        // unticks the other so sizes never double-count.
+        if (category == LCUpdaterStorageCategoryDownloadedIPAs) {
+            [_selected removeObject:
+                @(LCUpdaterStorageCategoryDuplicateIPAs)];
+        } else if (category == LCUpdaterStorageCategoryDuplicateIPAs) {
+            [_selected removeObject:
+                @(LCUpdaterStorageCategoryDownloadedIPAs)];
+        }
+    }
+    [tableView reloadSections:
+        [NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section]
+             withRowAnimation:UITableViewRowAnimationNone];
+    [self updateCleanButton];
 }
+
+#pragma mark - Clean
 
 /// Confirm card with the exact count + size a clean would delete
 /// and what stays protected; the deletion itself re-validates, so
 /// these numbers are an upper bound, never a promise to delete a
 /// file that has since become protected.
-- (void)confirmCleanCategory:(LCUpdaterStorageCategory)category {
-    LCUpdaterStorageSummary *summary = _summaries[@(category)];
-    if (!summary || summary.eligibleCount == 0) {
+- (void)confirmCleanSelected {
+    if (!_selected.count || _cleaning || !_loaded) {
         return;
     }
-    NSMutableString *message = [NSMutableString stringWithFormat:@"%@",
+    NSArray<NSNumber *> *categories = [[self categoryOrder]
+        filteredArrayUsingPredicate:
+            [NSPredicate predicateWithBlock:
+                ^BOOL(id key, NSDictionary *bindings) {
+                    return [self->_selected containsObject:key];
+                }]];
+    NSUInteger count = 0;
+    NSUInteger protectedCount = 0;
+    int64_t protectedBytes = 0;
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSNumber *key in categories) {
+        LCUpdaterStorageSummary *summary = _summaries[key];
+        count += summary.eligibleCount;
+        protectedCount += summary.protectedCount;
+        protectedBytes += summary.protectedBytes;
+        [names addObject:[self titleForCategory:
+            (LCUpdaterStorageCategory)key.integerValue]];
+    }
+    NSMutableString *message = [NSMutableString stringWithFormat:
+        @"%@\n%@", [names componentsJoinedByString:@"\n"],
         LCLocalizedFormat(@"Delete %lu items (%@)?",
-                          (unsigned long)summary.eligibleCount,
-                          LCFormatSize(@(summary.eligibleBytes)) ?: @"0")];
-    if (summary.protectedCount > 0) {
+                          (unsigned long)count,
+                          LCFormatSize(@([self selectedEligibleBytes]))
+                              ?: @"0")];
+    if (protectedCount > 0) {
         [message appendFormat:@"\n%@",
             LCLocalizedFormat(@"%lu protected items (%@) will be kept.",
-                              (unsigned long)summary.protectedCount,
-                              LCFormatSize(@(summary.protectedBytes))
-                                  ?: @"0")];
+                              (unsigned long)protectedCount,
+                              LCFormatSize(@(protectedBytes)) ?: @"0")];
     }
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:LCLocalizedFormat(
-            @"Clean %@?", [self titleForCategory:category])
+        alertControllerWithTitle:LCLocalized(@"Clean Selected?")
                          message:message
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction
@@ -565,59 +1080,98 @@ static void LCUpdaterStorageDeleteItems(
         actionWithTitle:LCLocalized(@"Clean")
                   style:UIAlertActionStyleDestructive
                 handler:^(__unused UIAlertAction *action) {
-                    [weakSelf cleanCategory:category];
+                    [weakSelf cleanCategories:categories];
                 }]];
     LCUpdaterPresentFromHost(self, alert);
 }
 
-- (void)cleanCategory:(LCUpdaterStorageCategory)category {
-    NSArray<LCUpdaterStorageItem *> *eligible =
-        LCUpdaterStorageEligibleItems(_items[@(category)]);
-    if (!eligible.count || _cleaning) {
+/// Clean the ticked categories one at a time through the exact
+/// per-category paths, then report the aggregate once.
+- (void)cleanCategories:(NSArray<NSNumber *> *)categories {
+    if (!categories.count || _cleaning) {
         return;
     }
     _cleaning = YES;
+    _refreshItem.enabled = NO;
     [self.tableView reloadData];
+    [self updateCleanButton];
+    [self cleanNextInCategories:categories index:0 freed:0 kept:0
+                         failed:0];
+}
+
+- (void)cleanNextInCategories:(NSArray<NSNumber *> *)categories
+                        index:(NSUInteger)index
+                        freed:(int64_t)totalFreed
+                         kept:(NSUInteger)totalKept
+                       failed:(NSUInteger)totalFailed {
+    if (index >= categories.count) {
+        _cleaning = NO;
+        [_selected removeAllObjects];
+        NSMutableString *message = [NSMutableString stringWithFormat:
+            @"%@", LCLocalizedFormat(
+                @"Freed %@.", LCFormatSize(@(totalFreed)) ?: @"0")];
+        if (totalKept > 0) {
+            [message appendFormat:@"\n%@",
+                LCLocalizedFormat(@"%lu protected items were kept.",
+                                  (unsigned long)totalKept)];
+        }
+        if (totalFailed > 0) {
+            [message appendFormat:@"\n%@",
+                LCLocalizedFormat(
+                    @"%lu items could not be deleted.",
+                    (unsigned long)totalFailed)];
+        }
+        UIAlertController *done = [UIAlertController
+            alertControllerWithTitle:LCLocalized(@"Storage")
+                             message:message
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"OK")
+                      style:UIAlertActionStyleDefault
+                    handler:nil]];
+        LCUpdaterPresentFromHost(self, done);
+        [self reloadSnapshot];
+        [self updateCleanButton];
+        return;
+    }
+    LCUpdaterStorageCategory category =
+        (LCUpdaterStorageCategory)categories[index].integerValue;
+    __weak typeof(self) weakSelf = self;
+    [self cleanCategory:category
+             completion:^(int64_t freed, NSUInteger kept,
+                          NSUInteger failed) {
+        [weakSelf cleanNextInCategories:categories
+                                  index:index + 1
+                                  freed:totalFreed + freed
+                                   kept:totalKept + kept
+                                 failed:totalFailed + failed];
+    }];
+}
+
+- (void)cleanCategory:(LCUpdaterStorageCategory)category
+           completion:(void (^)(int64_t freed, NSUInteger keptProtected,
+                                NSUInteger failed))completion {
+    NSArray<LCUpdaterStorageItem *> *eligible =
+        LCUpdaterStorageEligibleItems(_items[@(category)]);
+    if (!eligible.count) {
+        completion(0, 0, 0);
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     void (^finish)(int64_t, NSUInteger, NSUInteger) =
         ^(int64_t freed, NSUInteger keptProtected, NSUInteger failed) {
             LCUpdaterStorageViewController *controller = weakSelf;
-            if (!controller) {
-                return;
+            if (controller) {
+                if (category == LCUpdaterStorageCategoryIconCache) {
+                    // Disk icons are gone; drop the in-memory copies
+                    // too so the freed space matches what is shown.
+                    [[LCUpdaterIconLoader sharedLoader] clearMemoryCache];
+                }
+                LCUpdaterLog(@"Storage clean (%@): %lld bytes freed",
+                             [controller titleForCategory:category],
+                             (long long)freed);
             }
-            controller->_cleaning = NO;
-            if (category == LCUpdaterStorageCategoryIconCache) {
-                // Disk icons are gone; drop the in-memory copies
-                // too so the freed space matches what is shown.
-                [[LCUpdaterIconLoader sharedLoader] clearMemoryCache];
-            }
-            LCUpdaterLog(@"Storage clean (%@): %lld bytes freed",
-                         [controller titleForCategory:category],
-                         (long long)freed);
-            NSMutableString *message = [NSMutableString stringWithFormat:
-                @"%@", LCLocalizedFormat(
-                    @"Freed %@.", LCFormatSize(@(freed)) ?: @"0")];
-            if (keptProtected > 0) {
-                [message appendFormat:@"\n%@",
-                    LCLocalizedFormat(@"%lu protected items were kept.",
-                                      (unsigned long)keptProtected)];
-            }
-            if (failed > 0) {
-                [message appendFormat:@"\n%@",
-                    LCLocalizedFormat(
-                        @"%lu items could not be deleted.",
-                        (unsigned long)failed)];
-            }
-            UIAlertController *done = [UIAlertController
-                alertControllerWithTitle:LCLocalized(@"Storage")
-                                 message:message
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [done addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"OK")
-                          style:UIAlertActionStyleDefault
-                        handler:nil]];
-            LCUpdaterPresentFromHost(controller, done);
-            [controller reloadSnapshot];
+            completion(freed, keptProtected, failed);
         };
     if (category == LCUpdaterStorageCategoryDownloadedIPAs ||
         category == LCUpdaterStorageCategoryDuplicateIPAs) {

@@ -507,6 +507,15 @@ void LCUpdaterInstallArchivedIPA(
     BOOL _trailingReloadScheduled;
     NSDictionary<NSString *, NSString *> *_installedVersionsByBundle;
     NSDictionary<NSString *, NSString *> *_installedBuildsByBundle;
+    NSDictionary<NSString *, UIImage *> *_installedIconsByBundle;
+    /// Library lookup for archived rows: archives carry no
+    /// icon URL of their own, so the row icon/source name
+    /// resolve through the snapshot library (bundle ID
+    /// first, then name+version).
+    NSDictionary<NSString *, LCSourceApp *> *_libraryByBundle;
+    NSDictionary<NSString *, LCSourceApp *> *_libraryByNameVersion;
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
+        *_sourceDisplayMap;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -651,9 +660,11 @@ void LCUpdaterInstallArchivedIPA(
         [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSString *> *installedBuilds =
         [NSMutableDictionary dictionary];
-    for (LCInstalledApp *app in
-         [LCUpdaterService sharedService].latestSnapshot.installedApps
-             ?: @[]) {
+    NSMutableDictionary<NSString *, UIImage *> *installedIcons =
+        [NSMutableDictionary dictionary];
+    LCUpdaterSnapshot *snapshot =
+        [LCUpdaterService sharedService].latestSnapshot;
+    for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
         if (app.bundleIdentifier.length && app.version.length) {
             installed[app.bundleIdentifier.lowercaseString] = app.version;
             if (app.buildVersion.length) {
@@ -661,10 +672,128 @@ void LCUpdaterInstallArchivedIPA(
                     app.buildVersion;
             }
         }
+        if (app.bundleIdentifier.length && app.icon) {
+            installedIcons[app.bundleIdentifier.lowercaseString] =
+                app.icon;
+        }
     }
     _installedVersionsByBundle = installed;
     _installedBuildsByBundle = installedBuilds;
+    _installedIconsByBundle = installedIcons;
+    // Index the library once per reload (not per row):
+    // bundle ID -> app, and "name|version" -> app for
+    // archives whose declared/actual bundle matches no
+    // library entry. Prefer candidates carrying an icon.
+    NSMutableDictionary<NSString *, LCSourceApp *> *byBundle =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, LCSourceApp *> *byNameVersion =
+        [NSMutableDictionary dictionary];
+    for (LCSourceApp *app in snapshot.library ?: @[]) {
+        if (app.bundleIdentifier.length) {
+            NSString *key = app.bundleIdentifier.lowercaseString;
+            LCSourceApp *existing = byBundle[key];
+            if (!existing ||
+                (!existing.iconURL && app.iconURL)) {
+                byBundle[key] = app;
+            }
+        }
+        if (!app.name.length) {
+            continue;
+        }
+        NSString *nameKey = app.name.lowercaseString;
+        for (LCSourceVersion *version in app.versions ?: @[]) {
+            for (NSString *text in @[version.version ?: @"",
+                                     version.absoluteVersion ?: @"",
+                                     version.displayVersion ?: @""]) {
+                if (!text.length) {
+                    continue;
+                }
+                NSString *key = [NSString stringWithFormat:
+                    @"%@|%@", nameKey, text.lowercaseString];
+                LCSourceApp *existing = byNameVersion[key];
+                if (!existing ||
+                    (!existing.iconURL && app.iconURL)) {
+                    byNameVersion[key] = app;
+                }
+            }
+        }
+    }
+    _libraryByBundle = byBundle;
+    _libraryByNameVersion = byNameVersion;
+    _sourceDisplayMap = LCUpdaterSourceDisplayMap(snapshot);
     [self.tableView reloadData];
+}
+/// Library app behind an archived IPA, when the snapshot
+/// still carries it: bundle ID (actual, then declared)
+/// first, then exact name+version. nil when the source was
+/// removed or never matched — the row then falls back to
+/// the installed icon / placeholder glyph.
+- (LCSourceApp *)libraryAppForArchivedIPA:(LCUpdaterArchivedIPA *)archived {
+    for (NSString *bundle in @[archived.actualBundleIdentifier ?: @"",
+                               archived.bundleIdentifier ?: @""]) {
+        if (!bundle.length) {
+            continue;
+        }
+        LCSourceApp *app = _libraryByBundle[bundle.lowercaseString];
+        if (app) {
+            return app;
+        }
+    }
+    if (!archived.appName.length) {
+        return nil;
+    }
+    NSString *cleanVersion = nil;
+    LCUpdaterSplitArchiveVersion(archived.version, &cleanVersion, NULL);
+    for (NSString *version in @[archived.actualVersion ?: @"",
+                                archived.version ?: @"",
+                                cleanVersion ?: @""]) {
+        if (!version.length) {
+            continue;
+        }
+        NSString *key = [NSString stringWithFormat:@"%@|%@",
+            archived.appName.lowercaseString,
+            version.lowercaseString];
+        LCSourceApp *app = _libraryByNameVersion[key];
+        if (app) {
+            return app;
+        }
+    }
+    return nil;
+}
+/// Human source name for the meta line: the matched
+/// library source's display name when available; the
+/// archive's own label only when it is not a bare host
+/// ("raw.githubusercontent.com" says nothing — omit it).
+/// An "owner/repo" label is kept as-is.
+- (NSString *)sourceDisplayLabelForArchivedIPA:(LCUpdaterArchivedIPA *)archived
+                                   libraryApp:(LCSourceApp *)libraryApp {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (libraryApp) {
+        LCUpdaterSourceDisplayIdentity *identity =
+            LCUpdaterDisplayIdentityForSourceApp(libraryApp,
+                                                 _sourceDisplayMap);
+        if (identity.wideDisplayName.length) {
+            [candidates addObject:identity.wideDisplayName];
+        }
+        if (libraryApp.sourceName.length) {
+            [candidates addObject:libraryApp.sourceName];
+        }
+        if (libraryApp.gitHubFullName.length) {
+            [candidates addObject:libraryApp.gitHubFullName];
+        }
+    }
+    if (archived.sourceLabel.length) {
+        [candidates addObject:archived.sourceLabel];
+    }
+    for (NSString *label in candidates) {
+        BOOL bareHost = [label containsString:@"."] &&
+            ![label containsString:@"/"] &&
+            ![label containsString:@" "];
+        if (!bareHost) {
+            return label;
+        }
+    }
+    return nil;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     // 0: in progress, 1: archived, 2: clear all (only when archives exist).
@@ -739,6 +868,26 @@ void LCUpdaterInstallArchivedIPA(
                installedBuild:installedBuild];
         NSString *displayVersion = archived.actualVersion.length
             ? archived.actualVersion : archived.version;
+        // Archives store no icon URL: resolve through the
+        // library match, then the installed app, else the
+        // placeholder glyph. This row used to configure no
+        // icon at all, leaving the blank gray tile (Browse/
+        // Installed/detail all apply one explicitly).
+        LCSourceApp *libraryApp =
+            [self libraryAppForArchivedIPA:archived];
+        UIImage *installedIcon = effectiveBundle.length
+            ? _installedIconsByBundle[
+                  effectiveBundle.lowercaseString] : nil;
+        if (libraryApp.iconURL) {
+            [cell applyIconURL:libraryApp.iconURL];
+        } else if (installedIcon) {
+            [cell applyIcon:installedIcon];
+        } else {
+            [cell applyIcon:nil];
+        }
+        NSString *sourceLabel =
+            [self sourceDisplayLabelForArchivedIPA:archived
+                                        libraryApp:libraryApp];
         [cell configureTitle:archived.appName
                  versionFrom:nil
                    versionTo:displayVersion
@@ -760,23 +909,23 @@ void LCUpdaterInstallArchivedIPA(
         if (date.length) {
             [meta addObject:date];
         }
-        if (archived.sourceLabel.length) {
-            [meta addObject:archived.sourceLabel];
+        if (sourceLabel.length) {
+            [meta addObject:sourceLabel];
         }
         [cell setMetaText:[meta componentsJoinedByString:@" · "]];
         // Same app/version can be archived from several sources;
         // the install button must say which source this copy is from.
         [cell setActionAccessibilityLabel:rollback
-            ? (archived.sourceLabel.length
+            ? (sourceLabel.length
                 ? LCLocalizedFormat(@"Roll back %@ to %@ from %@",
                                    archived.appName, displayVersion,
-                                   archived.sourceLabel)
+                                   sourceLabel)
                 : LCLocalizedFormat(@"Roll back %@ to %@",
                                    archived.appName, displayVersion))
-            : (archived.sourceLabel.length
+            : (sourceLabel.length
                 ? LCLocalizedFormat(@"Install %@ %@ from %@",
                                    archived.appName, displayVersion,
-                                   archived.sourceLabel)
+                                   sourceLabel)
                 : LCLocalizedFormat(@"Install %@ %@", archived.appName,
                                     archived.version))];
         NSMutableArray<NSString *> *accessible =

@@ -931,7 +931,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
     if (ringCard) {
         CGFloat width = CGRectGetWidth(presenter.view.bounds);
         if (width > 0) {
-            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(220));
+            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(240));
             [alert.view layoutIfNeeded];
         }
     }
@@ -946,8 +946,9 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                         if (ringCard) {
                             CGFloat height =
                                 weakAlert.preferredContentSize.height;
-                            return MIN(height > 0 ? height : LCScaledValue(220),
-                                       context.maximumDetentValue);
+                            return MIN(height > 0 ? height : LCScaledValue(240),
+                                       MIN(LCScaledValue(320),
+                                           context.maximumDetentValue));
                         }
                         return MIN(LCScaledValue(240), context.maximumDetentValue);
                     }]];
@@ -3791,7 +3792,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     [spinner startAnimating];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(16, UIFontWeightSemibold);
+    title.font = LCScaledFont(20, UIFontWeightBold);
     title.textColor = [UIColor labelColor];
     title.textAlignment = NSTextAlignmentCenter;
     title.numberOfLines = 2;
@@ -3956,7 +3957,9 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     CGRect _ringLayoutBounds;
     UILabel *_percentLabel;
     UILabel *_titleLabel;
+    UILabel *_versionLabel;
     UILabel *_detailLabel;
+    UIStackView *_stack;
     NSTimer *_timer;
     BOOL _userDismissed;
     BOOL _backgrounded;
@@ -3993,7 +3996,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringTrackLayer.fillColor = [UIColor clearColor].CGColor;
     _ringTrackLayer.strokeColor =
         [[UIColor systemBlueColor] colorWithAlphaComponent:0.15].CGColor;
-    _ringTrackLayer.lineWidth = 6;
+    _ringTrackLayer.lineWidth = 5;
     // Butt cap on the progress arc: a round cap extends half
     // the line width before the path start, so the arc tail
     // poked counterclockwise past 12 o'clock and the ring
@@ -4009,7 +4012,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringLayer = [CAShapeLayer layer];
     _ringLayer.fillColor = [UIColor clearColor].CGColor;
     _ringLayer.strokeColor = [UIColor systemBlueColor].CGColor;
-    _ringLayer.lineWidth = 6;
+    _ringLayer.lineWidth = 5;
     _ringLayer.lineCap = kCALineCapButt;
     // CAShapeLayer defaults strokeEnd to 1: setting 0 bare would
     // implicitly animate a full ring shrinking to nothing on
@@ -4031,7 +4034,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     [ring.layer addSublayer:_ringSpinLayer];
     _percentLabel = [[UILabel alloc] init];
     _percentLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _percentLabel.font = LCScaledFont(17, UIFontWeightSemibold);
+    _percentLabel.font = LCScaledFont(15, UIFontWeightSemibold);
     _percentLabel.textColor = [UIColor labelColor];
     _percentLabel.textAlignment = NSTextAlignmentCenter;
     _percentLabel.adjustsFontSizeToFitWidth = YES;
@@ -4042,39 +4045,54 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [_percentLabel.centerYAnchor constraintEqualToAnchor:ring.centerYAnchor],
         [_percentLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:ring.leadingAnchor constant:8],
         [_percentLabel.trailingAnchor constraintLessThanOrEqualToAnchor:ring.trailingAnchor constant:-8],
-        [ring.widthAnchor constraintEqualToConstant:88],
-        [ring.heightAnchor constraintEqualToConstant:88],
+        [ring.widthAnchor constraintEqualToConstant:72],
+        [ring.heightAnchor constraintEqualToConstant:72],
     ]];
 
     _titleLabel = [[UILabel alloc] init];
     _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+    _titleLabel.font = LCScaledFont(17, UIFontWeightSemibold);
     _titleLabel.textColor = [UIColor labelColor];
-    _titleLabel.numberOfLines = 2;
-    _titleLabel.textAlignment = NSTextAlignmentCenter;
+    _titleLabel.numberOfLines = 1;
+    _titleLabel.textAlignment = NSTextAlignmentNatural;
     _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _titleLabel.adjustsFontForContentSizeCategory = YES;
     _titleLabel.text = self.manualTitle.length ? self.manualTitle
         : (self.download.appName.length
             ? self.download.appName : LCLocalized(@"Download App"));
+    _versionLabel = [[UILabel alloc] init];
+    _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _versionLabel.font = LCScaledMono(12, UIFontWeightRegular);
+    _versionLabel.textColor = [UIColor secondaryLabelColor];
+    _versionLabel.numberOfLines = 1;
+    _versionLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    _versionLabel.adjustsFontForContentSizeCategory = YES;
+    _versionLabel.text = self.download.version.length
+        ? self.download.version : self.manualVersion;
+    _versionLabel.hidden = !_versionLabel.text.length;
     _detailLabel = [[UILabel alloc] init];
     _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
     _detailLabel.textColor = [UIColor secondaryLabelColor];
     _detailLabel.numberOfLines = 2;
-    _detailLabel.textAlignment = NSTextAlignmentCenter;
+    _detailLabel.textAlignment = NSTextAlignmentNatural;
     _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _detailLabel.adjustsFontForContentSizeCategory = YES;
     UIStackView *textStack = [[UIStackView alloc]
-        initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
+        initWithArrangedSubviews:@[_titleLabel, _versionLabel,
+                                   _detailLabel]];
     textStack.axis = UILayoutConstraintAxisVertical;
-    textStack.spacing = 4;
-    textStack.alignment = UIStackViewAlignmentCenter;
+    textStack.spacing = 2;
+    textStack.alignment = UIStackViewAlignmentFill;
     textStack.translatesAutoresizingMaskIntoConstraints = NO;
+    // Compact row: 72pt ring left, name/version/status right.
+    // The old centered column (88pt ring over centered text in
+    // a sheet that sized far past its content) read as a huge
+    // mostly-empty card (Hui 2026-12-25).
     UIStackView *header = [[UIStackView alloc]
         initWithArrangedSubviews:@[ring, textStack]];
-    header.axis = UILayoutConstraintAxisVertical;
-    header.spacing = 12;
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.spacing = 14;
     header.alignment = UIStackViewAlignmentCenter;
     header.translatesAutoresizingMaskIntoConstraints = NO;
 
@@ -4083,7 +4101,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     pause.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *pauseConfig = [UIButtonConfiguration grayButtonConfiguration];
     pauseConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    pauseConfig.background.cornerRadius = 12;
+    pauseConfig.background.cornerRadius = 14;
     pauseConfig.title = LCLocalized(@"Pause");
     pauseConfig.image = [UIImage systemImageNamed:@"pause.fill"];
     pauseConfig.imagePadding = 6;
@@ -4096,7 +4114,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *cancelConfig = [UIButtonConfiguration grayButtonConfiguration];
     cancelConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    cancelConfig.background.cornerRadius = 12;
+    cancelConfig.background.cornerRadius = 14;
     cancelConfig.title = LCLocalized(self.cancelDismissesCardOnly ? @"Close" : @"Cancel");
     if (!self.cancelDismissesCardOnly) {
         cancelConfig.baseForegroundColor = [UIColor systemRedColor];
@@ -4115,18 +4133,20 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     // Equal, not >=: the stack is pinned to both safe-area
     // edges, and Fill distribution would dump any surplus
     // sheet height into the loosest row, stretching buttons.
-    [buttons.heightAnchor constraintEqualToConstant:LCScaledValue(44)].active = YES;
+    [buttons.heightAnchor constraintEqualToConstant:LCScaledValue(48)].active = YES;
     // App downloads only (not plugin self-update): send the
     // download to the background; progress stays in Downloads
-    // and completion posts a notification. Plain centered text
-    // button (Hui 2026-12-25): the full-width gray bar read as
-    // a third primary action next to Pause/Cancel.
+    // and completion posts a notification. Primary filled
+    // action above the gray Pause/Cancel row.
     UIButton *background = [UIButton buttonWithType:UIButtonTypeSystem];
     background.hidden = !self.download;
     background.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *backgroundConfig =
-        [UIButtonConfiguration plainButtonConfiguration];
-    backgroundConfig.baseForegroundColor = [UIColor systemBlueColor];
+        [UIButtonConfiguration filledButtonConfiguration];
+    backgroundConfig.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    backgroundConfig.background.cornerRadius = 14;
+    backgroundConfig.baseBackgroundColor = [UIColor systemBlueColor];
+    backgroundConfig.baseForegroundColor = [UIColor whiteColor];
     backgroundConfig.title = LCLocalized(@"Download in Background");
     backgroundConfig.image =
         [UIImage systemImageNamed:@"arrow.down.circle"];
@@ -4137,37 +4157,26 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         LCLocalized(@"Download in Background");
     [background addTarget:self action:@selector(backgroundTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    // Container carries the stack's full width so the button
-    // itself can hug its title and sit centered.
     UIView *backgroundRow = [[UIView alloc] init];
     backgroundRow.translatesAutoresizingMaskIntoConstraints = NO;
     backgroundRow.hidden = background.hidden;
     [backgroundRow addSubview:background];
     [NSLayoutConstraint activateConstraints:@[
-        [background.centerXAnchor constraintEqualToAnchor:backgroundRow.centerXAnchor],
+        [background.leadingAnchor constraintEqualToAnchor:backgroundRow.leadingAnchor],
+        [background.trailingAnchor constraintEqualToAnchor:backgroundRow.trailingAnchor],
         [background.topAnchor constraintEqualToAnchor:backgroundRow.topAnchor],
         [background.bottomAnchor constraintEqualToAnchor:backgroundRow.bottomAnchor],
-        [background.leadingAnchor constraintGreaterThanOrEqualToAnchor:backgroundRow.leadingAnchor],
-        [background.trailingAnchor constraintLessThanOrEqualToAnchor:backgroundRow.trailingAnchor],
-        [backgroundRow.heightAnchor constraintEqualToConstant:LCScaledValue(36)],
+        [backgroundRow.heightAnchor constraintEqualToConstant:LCScaledValue(48)],
     ]];
-    // Flexible spacer absorbs surplus sheet height so neither
-    // the header nor the button rows stretch.
-    UIView *spacer = [[UIView alloc] init];
-    spacer.translatesAutoresizingMaskIntoConstraints = NO;
-    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow - 1
-                              forAxis:UILayoutConstraintAxisVertical];
-    [spacer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow - 1
-                                            forAxis:UILayoutConstraintAxisVertical];
-    [spacer.heightAnchor constraintGreaterThanOrEqualToConstant:0].active = YES;
-
+    // No flexible spacer and no equal bottom pin: the sheet
+    // height is the stack's fitted height (see layout pass),
+    // so surplus height can never inflate the card or stretch
+    // a row. Bottom is a ceiling only.
     UIStackView *stack = [[UIStackView alloc]
-        initWithArrangedSubviews:@[header, spacer, buttons, backgroundRow]];
+        initWithArrangedSubviews:@[header, backgroundRow, buttons]];
+    _stack = stack;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 18;
-    // Spacer at zero height must not add its own spacing gap
-    // to the fitted sheet height.
-    [stack setCustomSpacing:0 afterView:header];
+    stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -4175,7 +4184,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
-        [stack.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
     ]];
     [self refreshProgress];
     __weak typeof(self) weakSelf = self;
@@ -4234,12 +4243,18 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [CATransaction commit];
     }
     CGFloat width = CGRectGetWidth(self.view.bounds);
-    if (width > 0) {
-        CGSize fitting = [self.view systemLayoutSizeFittingSize:
-            CGSizeMake(width, UILayoutFittingCompressedSize.height)
+    if (width > 0 && _stack) {
+        // Measure the content stack directly: fitting the whole
+        // view let the sheet detent grow far past the content
+        // (huge empty card, Hui 2026-12-25). 20 top + stack +
+        // 16 bottom; hard cap keeps it a compact card even at
+        // large Dynamic Type.
+        CGSize fitting = [_stack systemLayoutSizeFittingSize:
+            CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        CGFloat total = ceil(fitting.height) + 12;
+        CGFloat total = MIN(20 + ceil(fitting.height) + 16,
+                            LCScaledValue(320));
         if (fabs(self.preferredContentSize.height - total) > 1) {
             self.preferredContentSize = CGSizeMake(width, total);
             if (@available(iOS 16.0, *)) {
@@ -4295,25 +4310,21 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         progress = download.progress;
         received = LCFormatSize(@(download.receivedBytes));
         expected = LCFormatSize(@(download.expectedBytes));
-        if (download.version.length) {
-            [parts addObject:download.version];
-        }
+        [parts addObject:LCLocalized(@"Downloading…")];
     } else {
         progress = _manualExpected > 0
             ? MIN(1.0, (double)_manualReceived / (double)_manualExpected) : -1;
         received = LCFormatSize(@(_manualReceived));
         expected = LCFormatSize(@(_manualExpected));
-        if (self.manualVersion.length) {
-            [parts addObject:self.manualVersion];
-        }
-        if (_manualStatus.length) {
-            [parts addObject:_manualStatus];
-        }
+        [parts addObject:_manualStatus.length
+            ? _manualStatus : LCLocalized(@"Downloading…")];
     }
     int64_t receivedBytes = download ? download.receivedBytes
                                      : _manualReceived;
     if (progress >= 0 && received.length && expected.length) {
         [parts addObject:[NSString stringWithFormat:@"%@ / %@", received, expected]];
+        [parts addObject:[NSString stringWithFormat:@"%ld%%",
+            (long)lround(progress * 100)]];
     } else if (received.length && receivedBytes > 0) {
         // Indeterminate with nothing received yet (tweak
         // downloads have no byte counts): "0 bytes" is noise
@@ -4366,7 +4377,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             (long)lround(progress * 100)];
         _percentLabel.superview.accessibilityValue = _percentLabel.text;
     } else {
-        _percentLabel.text = @"…";
+        _percentLabel.text = @"\u2193";
         _percentLabel.superview.accessibilityValue = received;
         if (!_indeterminate) {
             _indeterminate = YES;
@@ -4513,7 +4524,7 @@ void LCUpdaterPresentDownloadProgressAttempt(UIViewController *host,
     card.modalPresentationStyle = UIModalPresentationPageSheet;
     CGFloat width = CGRectGetWidth(presenter.view.bounds);
     if (width > 0) {
-        card.view.frame = CGRectMake(0, 0, width, LCScaledValue(220));
+        card.view.frame = CGRectMake(0, 0, width, LCScaledValue(240));
         [card.view layoutIfNeeded];
     }
     if (card.sheetPresentationController) {
@@ -4525,9 +4536,10 @@ void LCUpdaterPresentDownloadProgressAttempt(UIViewController *host,
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
                         CGFloat height = weakCard.preferredContentSize.height;
                         if (height <= 0) {
-                            return LCScaledValue(200);
+                            return LCScaledValue(240);
                         }
-                        return MIN(height, context.maximumDetentValue);
+                        return MIN(height, MIN(LCScaledValue(320),
+                                               context.maximumDetentValue));
                     }];
             card.sheetPresentationController.detents = @[detent];
         } else {
@@ -8787,7 +8799,10 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     bundle.lineBreakMode = NSLineBreakByWordWrapping;
     [bundle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     if (installed) {
-        bundle.text = installed.secondaryLabel.length ? installed.secondaryLabel : LCLocalized(@"App information unavailable");
+        // Bundle ID lives in the Bundle ID & Links section;
+        // header meta stays compact (no duplicate line).
+        bundle.text = nil;
+        bundle.hidden = YES;
     } else if (bundleIdentifier.length) {
         bundle.text = LCLocalizedFormat(@"%@ · Not installed", bundleIdentifier);
     } else {
@@ -8976,7 +8991,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     text.translatesAutoresizingMaskIntoConstraints = NO;
     UIStackView *meta = [[UIStackView alloc] initWithArrangedSubviews:@[bundle, version, status, latest, fileSize, sources]];
     meta.axis = UILayoutConstraintAxisVertical;
-    meta.spacing = 4;
+    meta.spacing = 2;
     meta.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:icon];
     [card addSubview:text];

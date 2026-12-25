@@ -51,9 +51,9 @@ int main(void) {
     // Stored-value parsing and round-trips.
     failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(nil) == LCUpdaterBrowseLayoutList,
                         @"missing layout defaults to list");
-    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"grid3") == LCUpdaterBrowseLayoutGrid3,
+    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"grid3") == LCUpdaterBrowseLayoutGrid,
                         @"grid3 layout is accepted");
-    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"grid4") == LCUpdaterBrowseLayoutGrid4,
+    failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"grid4") == LCUpdaterBrowseLayoutGrid,
                         @"grid4 layout is accepted");
     failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@"cards") == LCUpdaterBrowseLayoutList,
                         @"legacy cards layout migrates to list");
@@ -70,8 +70,8 @@ int main(void) {
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"unknown") == LCUpdaterBrowseSortDefault,
                         @"unknown sort falls back to default order");
 
-    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList), @(LCUpdaterBrowseLayoutGrid3),
-                                     @(LCUpdaterBrowseLayoutGrid4)];
+    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
+                                     @(LCUpdaterBrowseLayoutGrid)];
     BOOL layoutRoundTrip = YES;
     for (NSNumber *value in layouts) {
         LCUpdaterBrowseLayout layout = (LCUpdaterBrowseLayout)value.integerValue;
@@ -100,9 +100,9 @@ int main(void) {
 
     // Persistence round-trip through injected storage (never host defaults).
     LCBrowseMemoryStorage *storage = [[LCBrowseMemoryStorage alloc] init];
-    LCUpdaterSaveBrowseLayout(storage, LCUpdaterBrowseLayoutGrid4);
+    LCUpdaterSaveBrowseLayout(storage, LCUpdaterBrowseLayoutGrid);
     LCUpdaterSaveBrowseSort(storage, LCUpdaterBrowseSortRecent);
-    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutGrid4,
+    failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutGrid,
                         @"layout persists through injected storage");
     failures += LCCheck(LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
                         @"sort persists through injected storage");
@@ -155,8 +155,7 @@ int main(void) {
 
     // Column counts.
     failures += LCCheck(LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutList) == 1 &&
-                        LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid3) == 3 &&
-                        LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid4) == 4,
+                        LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid) == 4,
                         @"column counts per layout");
 
     // Pill selection resolution.

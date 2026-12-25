@@ -56,12 +56,24 @@ static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
     BOOL needsUnlock = !resolution.hasAllowedDownload && unlockApp != nil;
     NSString *actionTitle = needsUnlock ? LCLocalized(@"Unlock")
         : LCUpdaterResolutionActionTitle(resolution);
-    NSString *secondary = nil;
+    // Meta line parts after the version: status (when it
+    // matters), developer, size. Source name is appended by
+    // the cell when showSourceName.
+    NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
     if (!actionTitle.length) {
-        secondary = LCUpdaterResolutionHeaderStatus(resolution, installed);
+        NSString *status =
+            LCUpdaterResolutionHeaderStatus(resolution, installed);
+        if (status.length) { [metaParts addObject:status]; }
     } else if (needsUnlock) {
-        secondary = LCLocalized(@"Locked");
+        [metaParts addObject:LCLocalized(@"Locked")];
     }
+    NSString *developer = resolution.metadataDeveloperName.length
+        ? resolution.metadataDeveloperName : app.developerName;
+    if (developer.length) { [metaParts addObject:developer]; }
+    NSString *sizeText = LCFormatSize(target.size ?: target.displaySize);
+    if (sizeText.length) { [metaParts addObject:sizeText]; }
+    NSString *secondary = metaParts.count
+        ? [metaParts componentsJoinedByString:@" · "] : nil;
     if (installed.icon) {
         [cell applyIcon:installed.icon];
     } else {
@@ -78,7 +90,13 @@ static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
                         ? sourceLabelOverride : identity.wideDisplayName)
                     : nil
             actionTitle:actionTitle
-            actionStyle:LCUpdaterResolutionActionStyle(resolution)];
+            // Reference rows: gray GET pill; blue reserved for
+            // an actual update (and Unlock).
+            actionStyle:(needsUnlock ||
+                         resolution.state == LCUpdaterTargetStateUpdate)
+                ? LCPillStylePrimary : LCPillStyleNeutral];
+    [cell setBetaBadgeVisible:target.prerelease ||
+                              app.latestVersion.prerelease];
     [cell setActionAccessibilityLabel:needsUnlock
         ? LCLocalizedFormat(@"Unlock %@", app.name)
         : LCUpdaterInstallAccessibilityLabel(resolution, app.name, versionTo, identity)];
@@ -416,7 +434,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     _tableView.delegate = self;
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
-    _tableView.estimatedRowHeight = 88;
+    _tableView.estimatedRowHeight = 72;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];
@@ -551,8 +569,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 
 - (NSString *)layoutTitle:(LCUpdaterBrowseLayout)layout {
     switch (layout) {
-        case LCUpdaterBrowseLayoutGrid3: return LCLocalized(@"3-Column Grid");
-        case LCUpdaterBrowseLayoutGrid4: return LCLocalized(@"4-Column Grid");
+        case LCUpdaterBrowseLayoutGrid: return LCLocalized(@"Grid");
         case LCUpdaterBrowseLayoutList:
         default: return LCLocalized(@"List");
     }
@@ -570,9 +587,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 - (void)refreshControlMenus {
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *layoutActions = [NSMutableArray array];
-    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList), @(LCUpdaterBrowseLayoutGrid3),
-                                     @(LCUpdaterBrowseLayoutGrid4)];
-    NSArray<NSString *> *layoutSymbols = @[@"list.bullet", @"square.grid.3x3.fill",
+    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
+                                     @(LCUpdaterBrowseLayoutGrid)];
+    NSArray<NSString *> *layoutSymbols = @[@"list.bullet",
                                            @"square.grid.4x3.fill"];
     for (NSUInteger i = 0; i < layouts.count; i++) {
         LCUpdaterBrowseLayout layout = (LCUpdaterBrowseLayout)layouts[i].integerValue;
@@ -1072,8 +1089,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             LCUpdaterMeasuredSourceHeads(_snapshot,
                                          LCScaledFont(12, UIFontWeightRegular),
                                          textWidth)];
-    } else if (_layout == LCUpdaterBrowseLayoutGrid3 ||
-               _layout == LCUpdaterBrowseLayoutGrid4) {
+    } else if (_layout == LCUpdaterBrowseLayoutGrid) {
         CGFloat available = MAX(safeViewport - 32.0, 1.0);
         NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
         CGFloat spacing = 12.0 * (CGFloat)(columns - 1);
@@ -1089,8 +1105,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 
 - (NSDictionary<NSString *, NSNumber *> *)gridMarkerBudgetsForCurrentViewport:(CGFloat)viewport {
     NSMutableDictionary<NSString *, NSNumber *> *budgets = [NSMutableDictionary dictionary];
-    if (!_snapshot || (_layout != LCUpdaterBrowseLayoutGrid3 &&
-                       _layout != LCUpdaterBrowseLayoutGrid4)) {
+    if (!_snapshot || _layout != LCUpdaterBrowseLayoutGrid) {
         return budgets;
     }
     CGFloat safeViewport = MAX(viewport, 1.0);
@@ -1990,13 +2005,17 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     LCSourceApp *app = _entries[indexPath.row];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
     LCUpdaterConfigureSourceAppCellWithSourceLabel(cell, app, _snapshot,
         _displayMap ?: @{}, self, _selectedSourceKey == nil,
         [self resolutionForApp:app],
         group ? LCLocalizedFormat(@"%lu sources", (unsigned long)group.count)
               : nil);
+    // Chevron only without an action pill; pill + chevron is
+    // redundant chrome.
+    cell.accessoryType = cell.actionButton.hidden
+        ? UITableViewCellAccessoryDisclosureIndicator
+        : UITableViewCellAccessoryNone;
     return cell;
 }
 
@@ -2029,14 +2048,41 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     __weak typeof(self) weakSelf = self;
     LCUpdaterBrowseGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
                                                                               forIndexPath:indexPath];
+    // One meta line: status wins when it matters, else
+    // "vX · size". Update gets blue meta + icon dot.
+    NSString *plain = LCUpdaterGridPlainVersion(resolution, installed, version);
+    LCSourceVersion *gridTarget =
+        LCUpdaterTargetVersionForResolution(resolution);
+    NSString *gridSize =
+        LCFormatSize(gridTarget.size ?: gridTarget.displaySize);
+    BOOL gridUnlock = !resolution.hasAllowedDownload &&
+        (LCUpdaterAppNeedsUnlock(app) ||
+         (showSource && LCUpdaterAppNeedsUnlock(match.lockedSourceApp)));
+    NSString *gridMeta;
+    UIColor *gridMetaColor = nil;
+    BOOL gridUpdate = NO;
+    if (gridUnlock) {
+        gridMeta = LCLocalized(@"Unlock");
+        gridMetaColor = [UIColor systemOrangeColor];
+    } else if (resolution.state == LCUpdaterTargetStateUpdate) {
+        gridMeta = [NSString stringWithFormat:@"→ %@", plain];
+        gridMetaColor = [UIColor systemBlueColor];
+        gridUpdate = YES;
+    } else if (resolution.state == LCUpdaterTargetStateCurrent) {
+        gridMeta = [NSString stringWithFormat:@"%@ · %@",
+            plain, LCLocalized(@"Up to date")];
+        gridMetaColor = [UIColor systemGreenColor];
+    } else if (resolution.state == LCUpdaterTargetStateInstall) {
+        gridMeta = gridSize.length
+            ? [NSString stringWithFormat:@"v%@ · %@", plain, gridSize]
+            : [NSString stringWithFormat:@"v%@", plain];
+    } else {
+        gridMeta = LCUpdaterResolutionGridStatus(resolution, installed);
+    }
     [cell configureName:app.name
-                version:LCUpdaterGridPlainVersion(resolution, installed, version)
-                 status:(!resolution.hasAllowedDownload &&
-                         (LCUpdaterAppNeedsUnlock(app) ||
-                          (showSource &&
-                           LCUpdaterAppNeedsUnlock(match.lockedSourceApp))))
-                     ? LCLocalized(@"Unlock")
-                     : LCUpdaterResolutionGridStatus(resolution, installed)
+                   meta:gridMeta
+              metaColor:gridMetaColor
+            updateBadge:gridUpdate
                 iconURL:app.iconURL
                    icon:installed.icon];
     [cell setDetailsAccessibilityLabel:LCUpdaterDetailsAccessibilityLabel(
@@ -2066,7 +2112,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
     CGFloat spacing = 12 * (CGFloat)(columns - 1);
     CGFloat width = floor((available - spacing) / (CGFloat)columns);
-    return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight());
+    return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));
 }
 
 @end

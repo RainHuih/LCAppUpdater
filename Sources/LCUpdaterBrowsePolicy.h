@@ -11,8 +11,7 @@ FOUNDATION_EXPORT NSString * const LCUpdaterBrowseSortDefaultsKey;
 
 typedef NS_ENUM(NSInteger, LCUpdaterBrowseLayout) {
     LCUpdaterBrowseLayoutList = 0,
-    LCUpdaterBrowseLayoutGrid3,
-    LCUpdaterBrowseLayoutGrid4
+    LCUpdaterBrowseLayoutGrid
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterBrowseSort) {

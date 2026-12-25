@@ -22,6 +22,8 @@
                      onSelect:(void (^)(NSInteger index))onSelect;
 @end
 
+@interface LCUpdaterAboutTokensViewController : UITableViewController
+@end
 
 /// Action-style choice list (link source / choose asset / restore):
 /// pushes LCUpdaterChoiceViewController with nothing pre-selected,
@@ -301,6 +303,89 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_onSelect) {
         _onSelect(indexPath.row);
     }
+}
+
+@end
+
+#pragma mark - About Tokens
+
+@implementation LCUpdaterAboutTokensViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = LCLocalized(@"About Tokens");
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeNever;
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 56;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return 5;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell =
+        [tableView dequeueReusableCellWithIdentifier:@"abouttoken"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleSubtitle
+          reuseIdentifier:@"abouttoken"];
+    }
+    LCUpdaterStyleSettingsCell(cell);
+    cell.detailTextLabel.numberOfLines = 0;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
+    switch (indexPath.row) {
+        case 0:
+            LCUpdaterSetCellIconTile(cell, @"person.crop.circle",
+                                     [UIColor systemBlueColor]);
+            cell.textLabel.text = LCLocalized(@"Account Optional");
+            cell.detailTextLabel.text =
+                LCLocalized(@"Only checks that the token belongs to "
+                             @"the expected user.");
+            break;
+        case 1:
+            LCUpdaterSetCellIconTile(cell, @"gauge",
+                                     [UIColor systemOrangeColor]);
+            cell.textLabel.text = LCLocalized(@"Rate Limit");
+            cell.detailTextLabel.text =
+                LCLocalized(@"Without a token, the GitHub API is "
+                             @"limited to 60 requests/hour.");
+            break;
+        case 2:
+            LCUpdaterSetCellIconTile(cell, @"lock.shield",
+                                     [UIColor systemPurpleColor]);
+            cell.textLabel.text = LCLocalized(@"Private Repos");
+            cell.detailTextLabel.text =
+                LCLocalized(@"Private repos return 404 without a "
+                             @"token with Contents: Read. Use a "
+                             @"fine-grained token with minimal "
+                             @"permissions.");
+            break;
+        case 3:
+            LCUpdaterSetCellIconTile(cell, @"key.fill",
+                                     [UIColor systemGreenColor]);
+            cell.textLabel.text = LCLocalized(@"Stored in Keychain");
+            cell.detailTextLabel.text =
+                LCLocalized(@"The token is stored in the Keychain.");
+            break;
+        default:
+            LCUpdaterSetCellIconTile(cell,
+                                     @"exclamationmark.triangle",
+                                     [UIColor systemRedColor]);
+            cell.textLabel.text = LCLocalized(@"Plaintext Fallback");
+            cell.detailTextLabel.text =
+                LCLocalized(@"If the Keychain is unavailable, saving "
+                             @"to LiveContainer UserDefaults in "
+                             @"plaintext happens only after you "
+                             @"confirm it.");
+            break;
+    }
+    return cell;
 }
 
 @end
@@ -1716,8 +1801,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // this detail page; the footer stays one short line.
         // 1.5.9: + the account sentence — the account is optional and only
         // used to check that the token belongs to the expected user.
-        LCUpdaterPresentFullNotes(self, LCLocalized(@"About Tokens"),
-            LCLocalized(@"Account optional (only checks token owner). No token: GitHub API limited to 60 requests/hour. Private repos return 404 without a token with Contents: Read; use a fine-grained token with minimal permissions. Stored in the Keychain. If the Keychain is unavailable, saving to LiveContainer UserDefaults in plaintext happens only after you confirm it."), NO);
+        LCUpdaterAboutTokensViewController *page =
+            [[LCUpdaterAboutTokensViewController alloc]
+                initWithStyle:UITableViewStyleInsetGrouped];
+        [self.navigationController pushViewController:page animated:YES];
         return;
     }
     if (indexPath.section == 9) {

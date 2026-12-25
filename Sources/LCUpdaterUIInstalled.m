@@ -214,7 +214,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     _tableView.delegate = self;
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
-    _tableView.estimatedRowHeight = 72;
+    _tableView.estimatedRowHeight = 78;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];
@@ -987,8 +987,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
 }
 - (NSString *)layoutTitle:(LCUpdaterBrowseLayout)layout {
     switch (layout) {
-        case LCUpdaterBrowseLayoutGrid3: return LCLocalized(@"3-Column Grid");
-        case LCUpdaterBrowseLayoutGrid4: return LCLocalized(@"4-Column Grid");
+        case LCUpdaterBrowseLayoutGrid: return LCLocalized(@"Grid");
         case LCUpdaterBrowseLayoutList:
         default: return LCLocalized(@"List");
     }
@@ -1020,9 +1019,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     [_sortLayoutControl setSortSymbol:@"arrow.up.arrow.down"
                                 value:sortTitles[_sortByName ? 1 : 0]];
 
-    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList), @(LCUpdaterBrowseLayoutGrid3),
-                                     @(LCUpdaterBrowseLayoutGrid4)];
-    NSArray<NSString *> *layoutSymbols = @[@"list.bullet", @"square.grid.3x3.fill",
+    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
+                                     @(LCUpdaterBrowseLayoutGrid)];
+    NSArray<NSString *> *layoutSymbols = @[@"list.bullet",
                                            @"square.grid.4x3.fill"];
     NSMutableArray<UIMenuElement *> *layoutActions = [NSMutableArray array];
     for (NSUInteger i = 0; i < layouts.count; i++) {
@@ -1375,7 +1374,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    // App Store purchased-apps style: no chevron, pill is the
+    // affordance (Update blue filled, otherwise gray Manage).
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    [cell applyInstalledListStyle:YES];
     if (installed.icon) {
         [cell applyIcon:installed.icon];
     } else {
@@ -1385,6 +1387,21 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     BOOL isUpdate = [self statusOfItem:item] == LCUpdaterInstalledFilterUpdates;
     LCUpdaterSourceDisplayIdentity *identity = resolution
         ? LCUpdaterDisplayIdentityForResolutionSource(resolution.targetSource, _displayMap) : nil;
+    // Meta: version (transition when updating) · source · size.
+    LCSourceVersion *targetVersion =
+        LCUpdaterTargetVersionForResolution(resolution);
+    NSString *sizeText = LCFormatSize(targetVersion.size
+                                          ?: targetVersion.displaySize);
+    NSMutableArray<NSString *> *sourceParts = [NSMutableArray array];
+    if (identity.wideDisplayName.length) {
+        [sourceParts addObject:identity.wideDisplayName];
+    }
+    if (sizeText.length) { [sourceParts addObject:sizeText]; }
+    // No real launch/open action exists for LC-hosted apps, so
+    // the gray pill is Manage (opens detail, gear there), never
+    // a fake Open. Update pill only when actually downloadable.
+    BOOL canUpdate = isUpdate && match && !match.ignored &&
+        resolution.hasAllowedDownload && targetVersion;
     [cell configureTitle:installed.displayName
              versionFrom:isUpdate ? (installed.version ?: @"?") : nil
                versionTo:match ? (LCUpdaterResolutionListVersionString(
@@ -1393,10 +1410,33 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                                : (installed.version ?: @"?")
            emphasizeNew:isUpdate && !match.ignored
               secondary:match.ignored ? LCLocalized(@"Ignored") : nil
-                 source:identity.wideDisplayName
-            actionTitle:nil
-            actionStyle:LCPillStyleNeutral];
-    cell.actionHandler = nil;
+                 source:[sourceParts componentsJoinedByString:@" · "]
+            actionTitle:canUpdate ? LCLocalized(@"Update")
+                                  : LCLocalized(@"Manage")
+            actionStyle:canUpdate ? LCPillStylePrimary
+                                  : LCPillStyleNeutral];
+    [cell setBetaBadgeVisible:match.sourceApp.latestVersion.prerelease];
+    __weak typeof(self) weakSelf = self;
+    if (canUpdate) {
+        cell.actionHandler = ^{ [weakSelf startUpdateForMatch:match]; };
+        [cell setActionAccessibilityLabel:[NSString stringWithFormat:
+            @"%@ %@", LCLocalized(@"Update"),
+            installed.displayName ?: @""]];
+    } else {
+        // Gray pill, blue text (App Store Open pill colors).
+        cell.actionButton.backgroundColor =
+            [UIColor tertiarySystemFillColor];
+        [cell.actionButton setTitleColor:[UIColor systemBlueColor]
+                                forState:UIControlStateNormal];
+        [cell.actionButton setTitleColor:[UIColor systemBlueColor]
+                                forState:UIControlStateHighlighted];
+        cell.actionButton.accessibilityHint =
+            LCLocalized(@"Shows version history and app details");
+        cell.actionHandler = ^{ [weakSelf openVersionsForItem:item]; };
+        [cell setActionAccessibilityLabel:[NSString stringWithFormat:
+            @"%@ %@", LCLocalized(@"Manage"),
+            installed.displayName ?: @""]];
+    }
     // One VoiceOver element per row: name, installed -> target
     // version/status, and source. Without this the row read as
     // disconnected label fragments (Sources rows already do this).
@@ -1448,18 +1488,34 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
     NSString *status = [self statusTextOfItem:item];
     __weak typeof(self) weakSelf = self;
-    NSString *gridStatus = status;
     LCUpdaterTargetResolution *gridResolution = match
         ? LCUpdaterResolutionForMatch(match) : nil;
-    if ([self statusOfItem:item] == LCUpdaterInstalledFilterUpdates && match && !match.ignored) {
-        gridStatus = [NSString stringWithFormat:@"→ %@",
+    BOOL gridUpdate =
+        [self statusOfItem:item] == LCUpdaterInstalledFilterUpdates &&
+        match && !match.ignored;
+    NSString *gridMeta;
+    UIColor *gridMetaColor = nil;
+    if (gridUpdate) {
+        gridMeta = [NSString stringWithFormat:@"→ %@",
             LCUpdaterGridPlainVersion(gridResolution,
                                       installed, installed.version)];
+        gridMetaColor = [UIColor systemBlueColor];
+    } else if (match && match.ignored) {
+        gridMeta = [NSString stringWithFormat:@"%@ · %@",
+            installed.version ?: @"?", LCLocalized(@"Ignored")];
+    } else if ([self statusOfItem:item] ==
+                   LCUpdaterInstalledFilterLatest && match) {
+        gridMeta = [NSString stringWithFormat:@"%@ · %@",
+            installed.version ?: @"?", status];
+        gridMetaColor = [UIColor systemGreenColor];
+    } else {
+        gridMeta = status;
     }
     LCUpdaterBrowseGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"grid" forIndexPath:indexPath];
     [cell configureName:installed.displayName
-                version:installed.version ?: @"?"
-                 status:gridStatus
+                   meta:gridMeta
+              metaColor:gridMetaColor
+            updateBadge:gridUpdate
                 iconURL:installed.icon ? nil : match.sourceApp.iconURL
                    icon:installed.icon];
     NSString *gridVersion =
@@ -1491,7 +1547,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
     CGFloat spacing = 12 * (CGFloat)(columns - 1);
     CGFloat width = floor((available - spacing) / (CGFloat)columns);
-    return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight());
+    return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));
 }
 @end
 

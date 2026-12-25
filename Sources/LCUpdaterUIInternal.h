@@ -361,12 +361,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
 @property (nonatomic, copy, nullable) void (^actionHandler)(void);
 @property (nonatomic, copy, nullable) NSString *iconToken;
 @property (nonatomic, strong) UILabel *metaLabel; // size · date · notes first line
+@property (nonatomic, strong) UILabel *betaBadgeLabel;
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToAction;
 @property (nonatomic, strong) NSLayoutConstraint *textTrailingToEdge;
 - (void)applyIcon:(nullable UIImage *)icon;
 - (void)applyIconURL:(nullable NSURL *)iconURL;
 - (void)setActionTitle:(nullable NSString *)title style:(LCPillStyle)style;
 - (void)setMetaText:(nullable NSString *)text;
+- (void)setBetaBadgeVisible:(BOOL)visible;
+/// App Store purchased-apps row variant (Installed list):
+/// 60pt icon, 17pt regular title, separator at text column.
+/// Reset in prepareForReuse so other lists keep 54/semibold.
+- (void)applyInstalledListStyle:(BOOL)installed;
 - (void)setActionAccessibilityLabel:(nullable NSString *)label;
 - (void)configureTitle:(NSString *)title
            versionFrom:(nullable NSString *)from
@@ -591,8 +597,9 @@ NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nulla
 @property (nonatomic, copy, nullable) NSString *iconToken;
 @property (nonatomic, copy, nullable) void (^detailsHandler)(void);
 - (void)configureName:(NSString * _Nonnull)name
-              version:(NSString * _Nonnull)version
-               status:(NSString * _Nullable)status
+                 meta:(NSString * _Nullable)meta
+            metaColor:(UIColor * _Nullable)metaColor
+          updateBadge:(BOOL)updateBadge
               iconURL:(NSURL * _Nullable)iconURL
                  icon:(UIImage * _Nullable)icon;
 - (void)setDetailsAccessibilityLabel:(nullable NSString *)label;
@@ -706,7 +713,7 @@ NSArray<NSString *> *LCUpdaterFollowEquivalentKeysForBundle(
     NSString * _Nullable bundleIdentifier, LCUpdaterSnapshot * _Nullable snapshot);
 NSString * _Nullable LCUpdaterFollowedKeyForBundle(
     NSString * _Nullable bundleIdentifier, LCUpdaterSnapshot * _Nullable snapshot);
-CGFloat LCUpdaterGridCellHeight(void);
+CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth);
 NSString * _Nonnull LCUpdaterGridPlainVersion(LCUpdaterTargetResolution * _Nonnull resolution,
                                            LCInstalledApp * _Nullable installed,
                                            NSString * _Nullable fallback);

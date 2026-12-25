@@ -8,22 +8,26 @@
 #pragma mark - App row cell
 
 
-@implementation LCUpdaterAppCell
+@implementation LCUpdaterAppCell {
+    NSLayoutConstraint *_iconWidth;
+    NSLayoutConstraint *_iconHeight;
+}
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.accessoryType = UITableViewCellAccessoryNone;
         self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
         _iconView = LCMakeAppIconView();
+        _iconView.layer.cornerRadius = 12.5; // 54pt icon
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(17, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _versionLabel = [[UILabel alloc] init];
-        _versionLabel.font = LCScaledMono(13, UIFontWeightMedium);
+        _versionLabel.font = LCScaledFont(13, UIFontWeightRegular);
         _versionLabel.textColor = [UIColor secondaryLabelColor];
         _versionLabel.numberOfLines = 1;
         _versionLabel.adjustsFontForContentSizeCategory = YES;
@@ -31,7 +35,7 @@
         _subtitleLabel = [[UILabel alloc] init];
         _subtitleLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _subtitleLabel.textColor = [UIColor secondaryLabelColor];
-        _subtitleLabel.numberOfLines = 2;
+        _subtitleLabel.numberOfLines = 1;
         _subtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _subtitleLabel.adjustsFontForContentSizeCategory = YES;
         _subtitleLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -50,14 +54,40 @@
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _metaLabel.textColor = [UIColor secondaryLabelColor];
-        _metaLabel.numberOfLines = 2;
+        _metaLabel.numberOfLines = 1;
         _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _metaLabel.adjustsFontForContentSizeCategory = YES;
         _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel.hidden = YES;
-        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _versionLabel, _subtitleLabel, _sourceLabel, _metaLabel]];
+        _betaBadgeLabel = [[UILabel alloc] init];
+        _betaBadgeLabel.text = @"Beta";
+        _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
+        _betaBadgeLabel.textColor = [UIColor systemOrangeColor];
+        _betaBadgeLabel.backgroundColor =
+            [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
+        _betaBadgeLabel.textAlignment = NSTextAlignmentCenter;
+        _betaBadgeLabel.layer.cornerRadius = 8;
+        _betaBadgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
+        _betaBadgeLabel.clipsToBounds = YES;
+        _betaBadgeLabel.hidden = YES;
+        _betaBadgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [_betaBadgeLabel setContentHuggingPriority:UILayoutPriorityRequired
+                                           forAxis:UILayoutConstraintAxisHorizontal];
+        [_betaBadgeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                         forAxis:UILayoutConstraintAxisHorizontal];
+        [_betaBadgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
+        [_betaBadgeLabel.heightAnchor constraintEqualToConstant:16].active = YES;
+        [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                     forAxis:UILayoutConstraintAxisHorizontal];
+        UIStackView *titleRow = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_titleLabel, _betaBadgeLabel]];
+        titleRow.axis = UILayoutConstraintAxisHorizontal;
+        titleRow.alignment = UIStackViewAlignmentCenter;
+        titleRow.spacing = 6.0;
+        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[titleRow, _versionLabel, _subtitleLabel, _sourceLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
-        text.spacing = 3.0; // 1.5.0: was 5.0
+        text.alignment = UIStackViewAlignmentLeading;
+        text.spacing = 4.0;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         [text setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
@@ -67,19 +97,22 @@
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:kAppIconSize],
-            [_iconView.heightAnchor constraintEqualToConstant:kAppIconSize],
-            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:kAppCellPaddingY],
-            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-kAppCellPaddingY],
+            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:54],
+            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:54],
+            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:9],
+            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-9],
             [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
-            [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kAppCellPaddingY],
-            [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kAppCellPaddingY],
+            [text.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:9],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-9],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]
         ]];
         _textTrailingToAction = [text.trailingAnchor constraintEqualToAnchor:_actionButton.leadingAnchor constant:-kTextButtonGap];
         _textTrailingToEdge = [text.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin];
         _textTrailingToAction.active = YES;
+        // Separator aligned with the text column (16 + 54 + 12).
+        self.separatorInset = UIEdgeInsetsMake(0, 82, 0, 0);
     }
     return self;
 }
@@ -96,6 +129,9 @@
 - (void)setMetaText:(NSString *)text {
     self.metaLabel.text = text.length ? text : nil;
     self.metaLabel.hidden = text.length == 0;
+}
+- (void)setBetaBadgeVisible:(BOOL)visible {
+    self.betaBadgeLabel.hidden = !visible;
 }
 - (void)setActionAccessibilityLabel:(NSString *)label {
     // e.g. "更新 WeChat 到 3.8.0" — distinct from the row, which opens history.
@@ -134,12 +170,35 @@
           actionTitle:(NSString *)actionTitle
           actionStyle:(LCPillStyle)style {
     self.titleLabel.text = title;
-    self.versionLabel.attributedText = LCVersionTransitionText(from, to, emphasizeNew);
-    self.versionLabel.hidden = (from.length + to.length) == 0;
-    self.subtitleLabel.text = secondary.length ? secondary : nil;
-    self.subtitleLabel.hidden = secondary.length == 0;
-    self.sourceLabel.text = source.length ? source : nil;
-    self.sourceLabel.hidden = source.length == 0;
+    [self setBetaBadgeVisible:NO];
+    // One meta line: version (transition when updating) ·
+    // status/developer · source. Separate subtitle/source
+    // rows made rows tall and ragged.
+    NSMutableAttributedString *meta = [[NSMutableAttributedString alloc] init];
+    NSAttributedString *versionText =
+        LCVersionTransitionText(from, to, emphasizeNew);
+    if ((from.length + to.length) > 0 && versionText.length) {
+        [meta appendAttributedString:versionText];
+    }
+    for (NSString *part in @[secondary ?: @"", source ?: @""]) {
+        if (!part.length) { continue; }
+        NSString *joined = meta.length
+            ? [NSString stringWithFormat:@" · %@", part] : part;
+        [meta appendAttributedString:[[NSAttributedString alloc]
+            initWithString:joined
+                attributes:@{
+                    NSFontAttributeName:
+                        LCScaledFont(13, UIFontWeightRegular),
+                    NSForegroundColorAttributeName:
+                        [UIColor secondaryLabelColor]
+                }]];
+    }
+    self.versionLabel.attributedText = meta.length ? meta : nil;
+    self.versionLabel.hidden = meta.length == 0;
+    self.subtitleLabel.text = nil;
+    self.subtitleLabel.hidden = YES;
+    self.sourceLabel.text = nil;
+    self.sourceLabel.hidden = YES;
     BOOL hasAction = actionTitle.length > 0;
     if (hasAction) {
         [self setActionTitle:actionTitle style:style];
@@ -158,6 +217,17 @@
         ? LCLocalized(@"Downloads first, then confirms before handing off to LiveContainer") : nil;
     self.actionButton.accessibilityElementsHidden = !hasAction;
 }
+- (void)applyInstalledListStyle:(BOOL)installed {
+    CGFloat icon = installed ? 60 : 54;
+    _iconWidth.constant = icon;
+    _iconHeight.constant = icon;
+    _iconView.layer.cornerRadius = installed ? 13.5 : 12.5;
+    _titleLabel.font = LCScaledFont(17, installed
+        ? UIFontWeightRegular : UIFontWeightSemibold);
+    // Separator aligned with text column (16 + icon + 12).
+    self.separatorInset =
+        UIEdgeInsetsMake(0, kCellMargin + icon + kIconTextGap, 0, 0);
+}
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.actionHandler = nil;
@@ -174,7 +244,11 @@
     self.accessibilityLabel = nil;
     self.accessibilityHint = nil;
     [self setMetaText:nil];
+    [self setBetaBadgeVisible:NO];
+    self.titleLabel.text = nil;
+    self.versionLabel.attributedText = nil;
     self.accessoryType = UITableViewCellAccessoryNone;
+    [self applyInstalledListStyle:NO];
 }
 @end
 
@@ -708,79 +782,90 @@
 }
 @end
 
-/// Fixed grid cell height (Hui 2026-12-17): every cell reserves name
-/// 2 lines + version/status 1 line each (no source line — it made
-/// cells look stretched), so rows align instead of varying with text
-/// length. Scales with Dynamic Type fonts.
-CGFloat LCUpdaterGridCellHeight(void) {
-    CGFloat height = 8 + 48 + 4 + 8;
-    height += ceil(LCScaledFont(13, UIFontWeightSemibold).lineHeight);
-    height += 2 + ceil(LCScaledMono(12, UIFontWeightMedium).lineHeight);
-    height += 2 + ceil(LCScaledFont(11, UIFontWeightSemibold).lineHeight);
+/// Home-screen-like grid: transparent cell, icon sized from the
+/// cell width (3-col ~64pt, 4-col ~56pt), name reserved 2 lines,
+/// one meta line. Height derives from the same icon size so rows
+/// align across a layout.
+static CGFloat LCUpdaterGridIconSize(CGFloat cellWidth) {
+    return MIN(64.0, MAX(52.0, floor(cellWidth * 0.7)));
+}
+CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
+    CGFloat height = 6 + LCUpdaterGridIconSize(cellWidth) + 6 + 6;
+    height += ceil(2 * LCScaledFont(12, UIFontWeightMedium).lineHeight);
+    height += 2 + ceil(LCScaledFont(11, UIFontWeightRegular).lineHeight);
     return height;
 }
 
-/// Grid cell for the browse page: icon, name, version, status. No
-/// source line and no install pill — 68x30 does not fit a grid cell;
-/// tapping opens the version-history page like a list row does.
-
 @implementation LCUpdaterBrowseGridCell {
     UIImageView *_iconView;
+    UIView *_updateDot;
     UILabel *_nameLabel;
-    UILabel *_versionLabel;
-    UILabel *_statusLabel;
+    UILabel *_metaLabel;
+    NSLayoutConstraint *_iconWidth;
+    NSLayoutConstraint *_iconHeight;
+    NSLayoutConstraint *_nameHeight;
     LCUpdaterDetailsControl *_detailsControl;
     void (^_detailsHandler)(void);
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-        self.layer.cornerRadius = 12;
-        self.layer.cornerCurve = kCACornerCurveContinuous;
-        self.clipsToBounds = YES;
+        self.backgroundColor = [UIColor clearColor];
+        self.contentView.backgroundColor = [UIColor clearColor];
         _iconView = LCMakeAppIconView();
+        _updateDot = [[UIView alloc] init];
+        _updateDot.backgroundColor = [UIColor systemBlueColor];
+        _updateDot.layer.cornerRadius = 5;
+        _updateDot.layer.borderWidth = 1.5;
+        _updateDot.layer.borderColor =
+            [UIColor systemGroupedBackgroundColor].CGColor;
+        _updateDot.hidden = YES;
+        _updateDot.translatesAutoresizingMaskIntoConstraints = NO;
         _nameLabel = [[UILabel alloc] init];
-        _nameLabel.font = LCScaledFont(13, UIFontWeightSemibold);
+        _nameLabel.font = LCScaledFont(12, UIFontWeightMedium);
         _nameLabel.textColor = [UIColor labelColor];
         _nameLabel.textAlignment = NSTextAlignmentCenter;
-        _nameLabel.numberOfLines = 1;
-        _nameLabel.adjustsFontSizeToFitWidth = YES;
-        _nameLabel.minimumScaleFactor = 0.72;
+        _nameLabel.numberOfLines = 2;
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _nameLabel.adjustsFontForContentSizeCategory = YES;
         _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _versionLabel = [[UILabel alloc] init];
-        _versionLabel.font = LCScaledMono(12, UIFontWeightMedium);
-        _versionLabel.textColor = [UIColor secondaryLabelColor];
-        _versionLabel.textAlignment = NSTextAlignmentCenter;
-        _versionLabel.numberOfLines = 1;
-        _versionLabel.adjustsFontForContentSizeCategory = YES;
-        _versionLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _statusLabel = [[UILabel alloc] init];
-        _statusLabel.font = LCScaledFont(11, UIFontWeightSemibold);
-        _statusLabel.textColor = [UIColor secondaryLabelColor];
-        _statusLabel.textAlignment = NSTextAlignmentCenter;
-        _statusLabel.numberOfLines = 1;
-        _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        _statusLabel.adjustsFontForContentSizeCategory = YES;
-        _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_nameLabel, _versionLabel, _statusLabel]];
+        _metaLabel = [[UILabel alloc] init];
+        _metaLabel.font = LCScaledFont(11, UIFontWeightRegular);
+        _metaLabel.textColor = [UIColor secondaryLabelColor];
+        _metaLabel.textAlignment = NSTextAlignmentCenter;
+        _metaLabel.numberOfLines = 1;
+        _metaLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _metaLabel.adjustsFontForContentSizeCategory = YES;
+        _metaLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        UIStackView *text = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_nameLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
         text.spacing = 2;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         UIView *content = [[UIView alloc] init];
+        content.backgroundColor = [UIColor clearColor];
         [content addSubview:_iconView];
+        [content addSubview:_updateDot];
         [content addSubview:text];
+        _iconWidth = [_iconView.widthAnchor
+            constraintEqualToConstant:56];
+        _iconHeight = [_iconView.heightAnchor
+            constraintEqualToConstant:56];
+        _nameHeight = [_nameLabel.heightAnchor
+            constraintEqualToConstant:
+                ceil(2 * _nameLabel.font.lineHeight)];
         [NSLayoutConstraint activateConstraints:@[
-            [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:8],
+            [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:6],
             [_iconView.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:48],
-            [_iconView.heightAnchor constraintEqualToConstant:48],
-            [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:4],
-            [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
-            [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-4],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-8]
+            _iconWidth, _iconHeight, _nameHeight,
+            [_updateDot.widthAnchor constraintEqualToConstant:10],
+            [_updateDot.heightAnchor constraintEqualToConstant:10],
+            [_updateDot.topAnchor constraintEqualToAnchor:_iconView.topAnchor constant:-2],
+            [_updateDot.trailingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:2],
+            [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:6],
+            [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:2],
+            [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-2],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-6]
         ]];
         _detailsControl = [[LCUpdaterDetailsControl alloc] initWithFrame:CGRectZero];
         [_detailsControl installContentView:content];
@@ -796,20 +881,34 @@ CGFloat LCUpdaterGridCellHeight(void) {
     }
     return self;
 }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat size = LCUpdaterGridIconSize(self.bounds.size.width);
+    if (fabs(_iconWidth.constant - size) > 0.5) {
+        _iconWidth.constant = size;
+        _iconHeight.constant = size;
+        _iconView.layer.cornerRadius = size * 0.225;
+    }
+}
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     LCApplyIconBorder(_iconView);
+    _updateDot.layer.borderColor =
+        [UIColor systemGroupedBackgroundColor].CGColor;
+    _nameHeight.constant =
+        ceil(2 * LCScaledFont(12, UIFontWeightMedium).lineHeight);
 }
 - (void)configureName:(NSString *)name
-              version:(NSString *)version
-               status:(NSString *)status
+                 meta:(NSString *)meta
+            metaColor:(UIColor *)metaColor
+          updateBadge:(BOOL)updateBadge
               iconURL:(NSURL *)iconURL
                  icon:(UIImage *)icon {
     _nameLabel.text = name;
-    _versionLabel.text = version;
-    _versionLabel.hidden = version.length == 0;
-    _statusLabel.text = status.length ? status : nil;
-    _statusLabel.hidden = status.length == 0;
+    _metaLabel.text = meta.length ? meta : nil;
+    _metaLabel.textColor = metaColor ?: [UIColor secondaryLabelColor];
+    _metaLabel.hidden = meta.length == 0;
+    _updateDot.hidden = !updateBadge;
     if (icon) {
         self.iconToken = nil;
         LCApplyIcon(_iconView, icon);
@@ -849,9 +948,10 @@ CGFloat LCUpdaterGridCellHeight(void) {
     self.detailsHandler = nil;
     _iconView.image = nil;
     _iconView.tintColor = nil;
+    _updateDot.hidden = YES;
     _nameLabel.text = nil;
-    _versionLabel.text = nil;
-    _statusLabel.text = nil;
+    _metaLabel.text = nil;
+    _metaLabel.textColor = [UIColor secondaryLabelColor];
     [_detailsControl prepareForReuse];
 }
 @end

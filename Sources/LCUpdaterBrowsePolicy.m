@@ -7,8 +7,10 @@ NSString * const LCUpdaterBrowseLayoutDefaultsKey = @"LCAppUpdaterBrowseLayout";
 NSString * const LCUpdaterBrowseSortDefaultsKey = @"LCAppUpdaterBrowseSort";
 
 static NSString * const kLCUpdaterBrowseLayoutList = @"list";
-static NSString * const kLCUpdaterBrowseLayoutGrid3 = @"grid3";
-static NSString * const kLCUpdaterBrowseLayoutGrid4 = @"grid4";
+// Stored as "grid4" for compatibility with older versions and
+// synced prefs; legacy "grid3" migrates to Grid on read.
+static NSString * const kLCUpdaterBrowseLayoutGrid3Legacy = @"grid3";
+static NSString * const kLCUpdaterBrowseLayoutGrid = @"grid4";
 static NSString * const kLCUpdaterBrowseSortDefault = @"default";
 static NSString * const kLCUpdaterBrowseSortRecent = @"recent";
 static NSString * const kLCUpdaterBrowseSortName = @"name";
@@ -41,11 +43,9 @@ LCUpdaterBrowseLayout LCUpdaterBrowseLayoutFromStoredValue(id stored) {
         return LCUpdaterBrowseLayoutList;
     }
     NSString *value = (NSString *)stored;
-    if ([value isEqualToString:kLCUpdaterBrowseLayoutGrid3]) {
-        return LCUpdaterBrowseLayoutGrid3;
-    }
-    if ([value isEqualToString:kLCUpdaterBrowseLayoutGrid4]) {
-        return LCUpdaterBrowseLayoutGrid4;
+    if ([value isEqualToString:kLCUpdaterBrowseLayoutGrid] ||
+        [value isEqualToString:kLCUpdaterBrowseLayoutGrid3Legacy]) {
+        return LCUpdaterBrowseLayoutGrid;
     }
     return LCUpdaterBrowseLayoutList;
 }
@@ -66,10 +66,8 @@ LCUpdaterBrowseSort LCUpdaterBrowseSortFromStoredValue(id stored) {
 
 NSString *LCUpdaterBrowseLayoutStoredValue(LCUpdaterBrowseLayout layout) {
     switch (layout) {
-        case LCUpdaterBrowseLayoutGrid3:
-            return kLCUpdaterBrowseLayoutGrid3;
-        case LCUpdaterBrowseLayoutGrid4:
-            return kLCUpdaterBrowseLayoutGrid4;
+        case LCUpdaterBrowseLayoutGrid:
+            return kLCUpdaterBrowseLayoutGrid;
         case LCUpdaterBrowseLayoutList:
         default:
             return kLCUpdaterBrowseLayoutList;
@@ -90,9 +88,7 @@ NSString *LCUpdaterBrowseSortStoredValue(LCUpdaterBrowseSort sort) {
 
 NSUInteger LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayout layout) {
     switch (layout) {
-        case LCUpdaterBrowseLayoutGrid3:
-            return 3;
-        case LCUpdaterBrowseLayoutGrid4:
+        case LCUpdaterBrowseLayoutGrid:
             return 4;
         case LCUpdaterBrowseLayoutList:
         default:

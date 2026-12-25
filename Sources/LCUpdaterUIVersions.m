@@ -259,6 +259,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// An animated row reload is in flight; a coalesced
     /// reloadData must not land inside that animation.
     BOOL _rowAnimationInFlight;
+    UIView *_stickyBar;
+    UIButton *_stickyButton;
+    NSString *_stickyTitle;
+    void (^_stickyHandler)(void);
+    BOOL _stickySecondary;
+    CGFloat _stickyInset;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -1038,6 +1044,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    [self updateStickyBar];
     // Config may have moved while covered without a
     // viewWillAppear reload path running first (staged
     // flush): sync again before auto-translate starts.
@@ -1066,6 +1073,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     _viewAppeared = NO;
+    [self removeStickyBar];
     // Leaving for good (pop/dismiss, not covered by a push):
     // abandon auto-translation instead of letting completions
     // reload a page that is going away.
@@ -1217,6 +1225,95 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [controller scheduleCoalescedReloadData:YES header:YES];
     }];
 }
+
+- (void)removeStickyBar {
+    [_stickyBar removeFromSuperview];
+    _stickyBar = nil;
+    _stickyButton = nil;
+    if (_stickyInset > 0) {
+        UIEdgeInsets inset = self.tableView.contentInset;
+        inset.bottom = MAX(0, inset.bottom - _stickyInset);
+        self.tableView.contentInset = inset;
+        self.tableView.verticalScrollIndicatorInsets = inset;
+        _stickyInset = 0;
+    }
+}
+- (void)updateStickyBar {
+    if (!_stickyTitle.length || !_stickyHandler ||
+        !self.isViewLoaded || !_viewAppeared) {
+        if (!_stickyTitle.length || !_stickyHandler) {
+            [self removeStickyBar];
+        }
+        return;
+    }
+    UIView *host = ((UIViewController *)LCUpdaterPluginContainer(self)).view
+        ?: self.navigationController.view;
+    if (!host) { return; }
+    if (!_stickyBar) {
+        UIVisualEffectView *bar = [[UIVisualEffectView alloc]
+            initWithEffect:[UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemMaterial]];
+        bar.translatesAutoresizingMaskIntoConstraints = NO;
+        _stickyButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        _stickyButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [_stickyButton addTarget:self
+                          action:@selector(stickyTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+        [bar.contentView addSubview:_stickyButton];
+        [host addSubview:bar];
+        _stickyBar = bar;
+        UITabBar *tabBar = [LCUpdaterPluginContainer(self)
+            isKindOfClass:[UITabBarController class]]
+            ? ((UITabBarController *)LCUpdaterPluginContainer(self)).tabBar
+            : nil;
+        NSLayoutYAxisAnchor *bottom =
+            (tabBar && !tabBar.hidden) ? tabBar.topAnchor
+                                       : host.safeAreaLayoutGuide.bottomAnchor;
+        [NSLayoutConstraint activateConstraints:@[
+            [bar.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+            [bar.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+            [bar.bottomAnchor constraintEqualToAnchor:bottom],
+            [_stickyButton.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:16],
+            [_stickyButton.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-16],
+            [_stickyButton.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:10],
+            [_stickyButton.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-10],
+            [_stickyButton.heightAnchor constraintEqualToConstant:52]
+        ]];
+    }
+    UIButtonConfiguration *cfg =
+        [UIButtonConfiguration filledButtonConfiguration];
+    cfg.background.backgroundColor = _stickySecondary
+        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.14]
+        : [UIColor systemBlueColor];
+    cfg.background.cornerRadius = 16;
+    cfg.baseForegroundColor = _stickySecondary
+        ? [UIColor systemBlueColor] : [UIColor whiteColor];
+    cfg.title = _stickyTitle;
+    cfg.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *
+        (NSDictionary<NSAttributedStringKey, id> *attrs) {
+            NSMutableDictionary *updated = [attrs mutableCopy];
+            updated[NSFontAttributeName] =
+                LCScaledFont(16, UIFontWeightSemibold);
+            return updated;
+        };
+    _stickyButton.configuration = cfg;
+    _stickyButton.accessibilityLabel = _stickyTitle;
+    _stickyButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();
+    [_stickyBar.superview bringSubviewToFront:_stickyBar];
+    CGFloat needed = 72;
+    if (fabs(_stickyInset - needed) > 0.5) {
+        UIEdgeInsets inset = self.tableView.contentInset;
+        inset.bottom += needed - _stickyInset;
+        self.tableView.contentInset = inset;
+        self.tableView.verticalScrollIndicatorInsets = inset;
+        _stickyInset = needed;
+    }
+}
+- (void)stickyTapped {
+    LCUpdaterLightHaptic();
+    if (_stickyHandler) { _stickyHandler(); }
+}
 - (void)reloadAppHeader {
     [self syncDescriptionTranslation];
     __weak typeof(self) weakSelf = self;
@@ -1303,6 +1400,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCSourceVersion *sizeVersion = target ?: _versions.firstObject;
     NSString *fileSizeLine = LCUpdaterFileSizeLine(
         [self displaySizeForVersion:sizeVersion]);
+    // Primary action lives in the sticky bottom bar now;
+    // header keeps only the Manage gear.
+    _stickyTitle = primaryTitle;
+    _stickyHandler = primaryHandler;
+    _stickySecondary = (primaryResolution ?: _resolution).state ==
+        LCUpdaterTargetStateCurrent;
+    [self updateStickyBar];
     LCSizeTableHeader(self.tableView,
                       LCMakeAppSummaryHeader(self.tableView.bounds.size.width,
                                              _pageTitle,
@@ -1316,9 +1420,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                              _descriptionTranslator.displaySubtitle,
                                              _displayMap,
                                              manageHandler,
-                                             primaryTitle,
-                                             primaryResolution,
-                                             primaryHandler,
+                                             nil,
+                                             nil,
+                                             nil,
                                              latestLine,
                                              fileSizeLine));
 }
