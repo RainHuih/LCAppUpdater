@@ -1375,6 +1375,29 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
+    if (cell.style == UITableViewCellStyleValue1) {
+        // Right-side value (1 hour / 0) sat below the title:
+        // 12pt detail baseline-aligns low. Larger value font
+        // plus an explicit centerY pin centers it.
+        cell.detailTextLabel.font =
+            LCScaledFont(15, UIFontWeightRegular);
+        cell.detailTextLabel.numberOfLines = 1;
+        BOOL pinned = NO;
+        for (NSLayoutConstraint *c in
+             cell.contentView.constraints) {
+            if ([c.identifier isEqualToString:@"lcDetailCenterY"])
+                pinned = YES;
+        }
+        if (!pinned && cell.detailTextLabel) {
+            NSLayoutConstraint *center =
+                [cell.detailTextLabel.centerYAnchor
+                    constraintEqualToAnchor:
+                        cell.contentView.centerYAnchor];
+            center.identifier = @"lcDetailCenterY";
+            center.priority = UILayoutPriorityRequired - 1;
+            center.active = YES;
+        }
+    }
     cell.imageView.image = nil; // callers that want an icon set it below
     LCUpdaterHideCellIconTile(cell);
     // Separator aligns with the text column (margin + 29pt
