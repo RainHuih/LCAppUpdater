@@ -266,12 +266,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// An animated row reload is in flight; a coalesced
     /// reloadData must not land inside that animation.
     BOOL _rowAnimationInFlight;
-    UIView *_stickyBar;
-    UIButton *_stickyButton;
-    NSString *_stickyTitle;
-    void (^_stickyHandler)(void);
-    BOOL _stickySecondary;
-    CGFloat _stickyInset;
+    /// Per-version single-resolution cache, keyed by version
+    /// object identity and validated against the exact
+    /// _versions array + installed version/build it was built
+    /// for. First paint previously re-resolved every version
+    /// beyond the collapsed head (pin scan) plus every visible
+    /// row, each allocating source/candidate and re-evaluating
+    /// the download URL policy on the main thread inside the
+    /// push transition.
+    NSMutableDictionary<NSValue *, LCUpdaterTargetResolution *>
+        *_rowResolutionCache;
+    NSArray<LCSourceVersion *> *_rowResolutionCacheVersions;
+    NSString *_rowResolutionCacheInstalledKey;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -1059,7 +1065,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
     _hasAppearedOnce = YES;
-    [self updateStickyBar];
     // Config may have moved while covered without a
     // viewWillAppear reload path running first (staged
     // flush): sync again before auto-translate starts.
@@ -1125,7 +1130,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     _viewAppeared = NO;
-    [self removeStickyBar];
     // Leaving for good (pop/dismiss, not covered by a push):
     // abandon auto-translation instead of letting completions
     // reload a page that is going away.
@@ -1318,114 +1322,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }];
 }
 
-- (void)removeStickyBar {
-    [_stickyBar removeFromSuperview];
-    _stickyBar = nil;
-    _stickyButton = nil;
-    if (_stickyInset > 0) {
-        UIEdgeInsets inset = self.tableView.contentInset;
-        inset.bottom = MAX(0, inset.bottom - _stickyInset);
-        self.tableView.contentInset = inset;
-        self.tableView.verticalScrollIndicatorInsets = inset;
-        _stickyInset = 0;
-    }
-}
-- (void)updateStickyBar {
-    if (!_stickyTitle.length || !_stickyHandler ||
-        !self.isViewLoaded || !_viewAppeared) {
-        if (!_stickyTitle.length || !_stickyHandler) {
-            [self removeStickyBar];
-        }
-        return;
-    }
-    UIView *host = ((UIViewController *)LCUpdaterPluginContainer(self)).view
-        ?: self.navigationController.view;
-    if (!host) { return; }
-    if (!_stickyBar) {
-        UIVisualEffectView *bar = [[UIVisualEffectView alloc]
-            initWithEffect:[UIBlurEffect effectWithStyle:
-                UIBlurEffectStyleSystemMaterial]];
-        bar.translatesAutoresizingMaskIntoConstraints = NO;
-        _stickyButton = [UIButton buttonWithType:UIButtonTypeCustom];
-        _stickyButton.translatesAutoresizingMaskIntoConstraints = NO;
-        [_stickyButton addTarget:self
-                          action:@selector(stickyTapped)
-                forControlEvents:UIControlEventTouchUpInside];
-        [bar.contentView addSubview:_stickyButton];
-        [host addSubview:bar];
-        _stickyBar = bar;
-        UITabBar *tabBar = [LCUpdaterPluginContainer(self)
-            isKindOfClass:[UITabBarController class]]
-            ? ((UITabBarController *)LCUpdaterPluginContainer(self)).tabBar
-            : nil;
-        NSLayoutYAxisAnchor *bottom =
-            (tabBar && !tabBar.hidden) ? tabBar.topAnchor
-                                       : host.safeAreaLayoutGuide.bottomAnchor;
-        // Primary CTA capped at 340pt and centered, not
-        // edge-to-edge on wide screens; on narrow screens it
-        // keeps >=16pt side margins, i.e. its width is
-        // min(340, container - 32). The container-width
-        // equality sits below required priority so the 340
-        // cap and the margin inequalities win where they bind.
-        NSLayoutConstraint *stickyWidth =
-            [_stickyButton.widthAnchor
-                constraintEqualToAnchor:bar.contentView.widthAnchor
-                               constant:-32];
-        stickyWidth.priority = UILayoutPriorityDefaultHigh;
-        [NSLayoutConstraint activateConstraints:@[
-            [bar.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
-            [bar.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
-            [bar.bottomAnchor constraintEqualToAnchor:bottom],
-            [_stickyButton.centerXAnchor
-                constraintEqualToAnchor:bar.contentView.centerXAnchor],
-            [_stickyButton.widthAnchor
-                constraintLessThanOrEqualToConstant:340],
-            [_stickyButton.leadingAnchor
-                constraintGreaterThanOrEqualToAnchor:
-                    bar.contentView.leadingAnchor constant:16],
-            [_stickyButton.trailingAnchor
-                constraintLessThanOrEqualToAnchor:
-                    bar.contentView.trailingAnchor constant:-16],
-            stickyWidth,
-            [_stickyButton.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:8],
-            [_stickyButton.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-8],
-            [_stickyButton.heightAnchor constraintEqualToConstant:44]
-        ]];
-    }
-    UIButtonConfiguration *cfg =
-        [UIButtonConfiguration filledButtonConfiguration];
-    cfg.background.backgroundColor = _stickySecondary
-        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.14]
-        : [UIColor systemBlueColor];
-    cfg.background.cornerRadius = 14;
-    cfg.baseForegroundColor = _stickySecondary
-        ? [UIColor systemBlueColor] : [UIColor whiteColor];
-    cfg.title = _stickyTitle;
-    cfg.titleTextAttributesTransformer =
-        ^NSDictionary<NSAttributedStringKey, id> *
-        (NSDictionary<NSAttributedStringKey, id> *attrs) {
-            NSMutableDictionary *updated = [attrs mutableCopy];
-            updated[NSFontAttributeName] =
-                LCScaledFont(16, UIFontWeightSemibold);
-            return updated;
-        };
-    _stickyButton.configuration = cfg;
-    _stickyButton.accessibilityLabel = _stickyTitle;
-    _stickyButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();
-    [_stickyBar.superview bringSubviewToFront:_stickyBar];
-    CGFloat needed = 60; // 44 button + 8+8 bar padding
-    if (fabs(_stickyInset - needed) > 0.5) {
-        UIEdgeInsets inset = self.tableView.contentInset;
-        inset.bottom += needed - _stickyInset;
-        self.tableView.contentInset = inset;
-        self.tableView.verticalScrollIndicatorInsets = inset;
-        _stickyInset = needed;
-    }
-}
-- (void)stickyTapped {
-    LCUpdaterLightHaptic();
-    if (_stickyHandler) { _stickyHandler(); }
-}
 - (void)reloadAppHeader {
     [self syncDescriptionTranslation];
     __weak typeof(self) weakSelf = self;
@@ -1462,12 +1358,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     } else if (target && (_directSource ||
                    _resolution.state == LCUpdaterTargetStateUpdate ||
                    _resolution.state == LCUpdaterTargetStateCurrent)) {
-        // Up-to-date aggregate detail included: bottom bar
-        // shows secondary Reinstall (single-resolution state
-        // Current -> _stickySecondary below), same handler
-        // as the version row. Previously only direct-source
-        // or Update pages got a primary, so up-to-date had
-        // no sticky bar at all.
+        // Up-to-date aggregate detail included: header pill
+        // shows Reinstall (single-resolution state Current),
+        // same handler as the version row.
         LCUpdaterTargetResolution *singleResolution =
             LCUpdaterResolutionForSingleVersion(target, _installed);
         primaryResolution = singleResolution;
@@ -1519,13 +1412,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCSourceVersion *sizeVersion = target ?: _versions.firstObject;
     NSString *fileSizeLine = LCUpdaterFileSizeLine(
         [self displaySizeForVersion:sizeVersion]);
-    // Primary action lives in the sticky bottom bar now;
-    // header keeps only the Manage gear.
-    _stickyTitle = primaryTitle;
-    _stickyHandler = primaryHandler;
-    _stickySecondary = (primaryResolution ?: _resolution).state ==
-        LCUpdaterTargetStateCurrent;
-    [self updateStickyBar];
+    // Primary action is the header pill (color-coded);
+    // no sticky bottom CTA (Hui 2026-12-25: it distracts).
     LCSizeTableHeader(self.tableView,
                       LCMakeAppSummaryHeader(self.tableView.bounds.size.width,
                                              _pageTitle,
@@ -1539,15 +1427,40 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                              _descriptionTranslator.displaySubtitle,
                                              _displayMap,
                                              manageHandler,
-                                             nil,
-                                             nil,
-                                             nil,
+                                             primaryTitle,
+                                             primaryResolution,
+                                             primaryHandler,
                                              latestLine,
                                              fileSizeLine));
 }
 // 1.5.20 section layout: versions first, then the optional introduction,
 // then copy actions (bundle ID / latest IPA link). Kinds are computed from
 // what is actually available so empty sections never appear.
+- (LCUpdaterTargetResolution *)rowResolutionForVersion:
+    (LCSourceVersion *)version {
+    if (!version) {
+        return nil;
+    }
+    NSString *installedKey = [NSString stringWithFormat:@"%@\n%@",
+        _installed.version ?: @"", _installed.buildVersion ?: @""];
+    if (_rowResolutionCacheVersions != _versions ||
+        ![_rowResolutionCacheInstalledKey
+            isEqualToString:installedKey]) {
+        _rowResolutionCache = [NSMutableDictionary dictionary];
+        _rowResolutionCacheVersions = _versions;
+        _rowResolutionCacheInstalledKey = installedKey;
+    }
+    NSValue *key = [NSValue valueWithNonretainedObject:version];
+    LCUpdaterTargetResolution *cached = _rowResolutionCache[key];
+    if (!cached) {
+        cached = LCUpdaterResolutionForSingleVersion(version,
+                                                     _installed);
+        if (cached) {
+            _rowResolutionCache[key] = cached;
+        }
+    }
+    return cached;
+}
 - (LCSourceVersion *)latestDownloadableVersion {
     return _resolution.hasAllowedDownload
         ? LCUpdaterTargetVersionForResolution(_resolution) : nil;
@@ -1585,7 +1498,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         BOOL pinned = version == target;
         if (!pinned && (_installed || _resolution.targetIdentity.length)) {
             LCUpdaterTargetResolution *rowResolution =
-                LCUpdaterResolutionForSingleVersion(version, _installed);
+                [self rowResolutionForVersion:version];
             pinned = rowResolution.state == LCUpdaterTargetStateCurrent ||
                 (_resolution.targetIdentity.length &&
                  [rowResolution.targetIdentity isEqualToString:_resolution.targetIdentity]);
@@ -1877,7 +1790,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     LCSourceVersion *version = _versions[(NSUInteger)versionIndex];
     LCUpdaterTargetResolution *rowResolution =
-        LCUpdaterResolutionForSingleVersion(version, _installed);
+        [self rowResolutionForVersion:version];
     BOOL current = rowResolution.state == LCUpdaterTargetStateCurrent;
     BOOL targetNotFirst = _resolution.hasAllowedDownload &&
         _resolution.targetIdentity.length &&
@@ -2434,7 +2347,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCSourceVersion *version =
         _versions[(NSUInteger)contextVersionIndex];
     LCUpdaterTargetResolution *rowResolution =
-        LCUpdaterResolutionForSingleVersion(version, _installed);
+        [self rowResolutionForVersion:version];
     if (!rowResolution.hasAllowedDownload && !_bundleIdentifier.length) {
         return nil;
     }
