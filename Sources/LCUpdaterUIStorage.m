@@ -1041,6 +1041,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         filteredArrayUsingPredicate:
             [NSPredicate predicateWithBlock:
                 ^BOOL(id key, NSDictionary *bindings) {
+                    (void)bindings;
                     return [self->_selected containsObject:key];
                 }]];
     NSUInteger count = 0;
