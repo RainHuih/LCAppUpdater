@@ -198,6 +198,24 @@ static void LCUpdaterStorageDeleteItems(
     NSMutableSet<NSNumber *> *_collapsedGroups;
     UIButton *_cleanButton;
     UIBarButtonItem *_refreshItem;
+    UITableView *_storageTableView;
+}
+
+/// UITableViewController's setTableView: also assigns the
+/// table to `view` (and setView: removes it from its
+/// superview). With the container loadView below that left
+/// the zero-frame, constraint-pinned table as the root view
+/// and orphaned the container: the page pushed in
+/// transparent/blank with Settings showing through. Keep
+/// our own storage so `view` stays the container.
+- (UITableView *)tableView {
+    return _storageTableView;
+}
+
+- (void)setTableView:(UITableView *)tableView {
+    _storageTableView = tableView;
+    tableView.dataSource = self;
+    tableView.delegate = self;
 }
 
 /// Container view so the Clean Selected bar can stay pinned to
@@ -207,15 +225,14 @@ static void LCUpdaterStorageDeleteItems(
     UIView *container = [[UIView alloc]
         initWithFrame:UIScreen.mainScreen.bounds];
     container.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    container.opaque = YES;
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
                 style:UITableViewStyleInsetGrouped];
-    // Replacing UITableViewController's table in loadView does
-    // not wire the new table to this controller: without these
-    // two lines the page renders as an empty gray view (the
-    // scan still runs and reloadData has no data source to ask).
-    table.dataSource = self;
-    table.delegate = self;
+    table.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    table.opaque = YES;
+    // Wired in setTableView: above (our own accessor, so the
+    // container stays the root view).
     table.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:table];
     [NSLayoutConstraint activateConstraints:@[
@@ -252,8 +269,11 @@ static void LCUpdaterStorageDeleteItems(
     [self installCleanBar];
     // Show the header + groups immediately (sizes read "…"/0
     // until the scan lands) instead of a blank page while the
-    // off-main scan runs.
+    // off-main scan runs. Force layout now so the placeholder
+    // cells are on screen for the push transition's first
+    // frame, not after it.
     [self.tableView reloadData];
+    [self.view layoutIfNeeded];
     [[NSNotificationCenter defaultCenter]
         addObserver:self
            selector:@selector(downloadsDidChange:)
