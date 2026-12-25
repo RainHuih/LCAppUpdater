@@ -7,15 +7,39 @@
 #import "LCUpdaterReleaseAliasPolicy.h"
 
 NSString *LCUpdaterTargetSourceKeyForSourceApp(LCSourceApp *sourceApp) {
-    if (sourceApp.isGitHub) {
-        return LCUpdaterGitHubSourceKey(sourceApp.gitHubFullName) ?: @"";
+    // Canonicalizing the source URL (parse + segment joins +
+    // alias normalization) ran 3-4x per cell configure for
+    // a result that only depends on the source spelling.
+    // Cache by spelling; NSCache is thread-safe (background
+    // filter compute calls this too).
+    static NSCache<NSString *, NSString *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 512;
+    });
+    NSString *cacheKey = sourceApp.isGitHub
+        ? [@"gh:" stringByAppendingString:
+            sourceApp.gitHubFullName ?: @""]
+        : [@"url:" stringByAppendingString:
+            sourceApp.sourceURL.absoluteString ?: @""];
+    NSString *cached = [cache objectForKey:cacheKey];
+    if (cached) {
+        return cached;
     }
-    // Alias-normalized space: http/https, www, proxy and
-    // raw-mirror spellings of one JSON source are one source
-    // for attribution and grouping.
-    return LCUpdaterReleaseAliasNormalizedSourceKey(
-        LCUpdaterCanonicalArchiveURLString(sourceApp.sourceURL))
-        ?: @"";
+    NSString *key;
+    if (sourceApp.isGitHub) {
+        key = LCUpdaterGitHubSourceKey(sourceApp.gitHubFullName) ?: @"";
+    } else {
+        // Alias-normalized space: http/https, www, proxy and
+        // raw-mirror spellings of one JSON source are one source
+        // for attribution and grouping.
+        key = LCUpdaterReleaseAliasNormalizedSourceKey(
+            LCUpdaterCanonicalArchiveURLString(sourceApp.sourceURL))
+            ?: @"";
+    }
+    [cache setObject:key forKey:cacheKey];
+    return key;
 }
 
 LCUpdaterTargetSource *LCUpdaterTargetSourceFromSourceApp(LCSourceApp *sourceApp) {

@@ -2505,14 +2505,45 @@ static LCUpdaterSourceDisplayIdentity *
 LCUpdaterDisplayIdentityForVersionWithCurrentSources(LCSourceVersion *version);
 NSString *LCUpdaterWideSourceLabel(LCUpdaterSourceDisplayIdentity *identity);
 
+// Scaled fonts are rebuilt per cell configure (5-6 per
+// row); the result only depends on size/weight/mono and
+// the current content-size category. Cache by those.
+static UIFont *LCScaledFontCached(CGFloat size, UIFontWeight weight,
+                                  BOOL mono) {
+    static NSMutableDictionary<NSString *, UIFont *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    NSString *key = [NSString stringWithFormat:@"%.1f|%.2f|%d|%@",
+        size, weight, mono, category];
+    @synchronized (cache) {
+        UIFont *cached = cache[key];
+        if (cached) {
+            return cached;
+        }
+        if (cache.count > 64) {
+            [cache removeAllObjects];
+        }
+        UIFont *font = mono
+            ? [UIFont monospacedDigitSystemFontOfSize:size
+                                               weight:weight]
+            : [UIFont systemFontOfSize:size weight:weight];
+        UIFont *scaled = [[UIFontMetrics
+            metricsForTextStyle:UIFontTextStyleBody]
+            scaledFontForFont:font];
+        cache[key] = scaled;
+        return scaled;
+    }
+}
 UIFont *LCScaledFont(CGFloat size, UIFontWeight weight) {
-    UIFont *font = [UIFont systemFontOfSize:size weight:weight];
-    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:font];
+    return LCScaledFontCached(size, weight, NO);
 }
 
 UIFont *LCScaledMono(CGFloat size, UIFontWeight weight) {
-    UIFont *font = [UIFont monospacedDigitSystemFontOfSize:size weight:weight];
-    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody] scaledFontForFont:font];
+    return LCScaledFontCached(size, weight, YES);
 }
 
 CGFloat LCScaledValue(CGFloat value) {
@@ -3307,6 +3338,7 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     NSMutableDictionary<NSNumber *, NSMutableData *> *_taskBuffers;
     NSMutableDictionary<NSNumber *, NSString *> *_taskKeys;
     NSString *_diskDirectory;
+    NSUInteger _writesSincePrune;
 }
 
 // Icon bounds. The URL and the bytes are source-controlled:
@@ -3519,7 +3551,15 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
                 [thumbnailData
                     writeToFile:[self diskPathForKey:key]
                      atomically:YES];
-                [self pruneDiskCache];
+                // Prune enumerates+stats up to 512 files on
+                // this serial queue; doing it per icon write
+                // stalled admission/delivery during an
+                // 8000-icon fling. Every 32 writes bounds the
+                // cap overshoot to 32 files.
+                if (++self->_writesSincePrune >= 32) {
+                    self->_writesSincePrune = 0;
+                    [self pruneDiskCache];
+                }
             }
             NSArray *blocks = [self->_pending[key] copy];
             [self->_pending removeObjectForKey:key];
@@ -8377,43 +8417,80 @@ LCUpdaterSourceDisplayMap(LCUpdaterSnapshot *snapshot) {
 /// changed URL still changes the signature. The installed icon
 /// image itself is excluded (a rescan reloads it; identity would
 /// churn every tick) — bundlePath/folder, which determine it, are in.
-static void LCUpdaterSigField(NSMutableString *sig, NSString *value) {
+/// Incremental FNV-1a signature state. The old builder
+/// appended every field of every app (statuses + library,
+/// ~16000 records for an 8000-app source) into one giant
+/// NSMutableString with a SHA256 per URL, on the main
+/// thread, for every progressive publish — dedupe paid
+/// more than the reload it saved. Hashing the same fields
+/// in the same order keeps the dedupe semantics (64-bit
+/// collision odds are negligible for a display-change
+/// check) at a fraction of the cost and no big allocation.
+typedef struct {
+    uint64_t hash;
+} LCUpdaterSigState;
+static void LCUpdaterSigBytes(LCUpdaterSigState *sig,
+                              const void *bytes, NSUInteger length) {
+    const unsigned char *p = bytes;
+    uint64_t h = sig->hash;
+    for (NSUInteger i = 0; i < length; i++) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+    sig->hash = h;
+}
+static void LCUpdaterSigRaw(LCUpdaterSigState *sig, NSString *value) {
+    const char *utf8 = value.UTF8String;
+    if (utf8) {
+        LCUpdaterSigBytes(sig, utf8, strlen(utf8));
+    }
+}
+static void LCUpdaterSigInteger(LCUpdaterSigState *sig,
+                                NSInteger value) {
+    uint64_t v = (uint64_t)value;
+    LCUpdaterSigBytes(sig, &v, sizeof(v));
+}
+static void LCUpdaterSigField(LCUpdaterSigState *sig, NSString *value) {
     if (!value) {
-        [sig appendString:@"-1:;"];
+        LCUpdaterSigRaw(sig, @"-1:;");
         return;
     }
-    if (value.length > 256) {
-        // Release notes/descriptions repeat across library, matches
-        // and target sources; hash keeps the signature bounded.
-        [sig appendFormat:@"%lu#%@;", (unsigned long)value.length,
-            LCSHA256Hex(value)];
+    LCUpdaterSigInteger(sig, (NSInteger)value.length);
+    LCUpdaterSigRaw(sig, value);
+    LCUpdaterSigRaw(sig, @";");
+}
+static void LCUpdaterSigURL(LCUpdaterSigState *sig, NSURL *url) {
+    LCUpdaterSigField(sig, url.absoluteString);
+}
+static void LCUpdaterSigNumber(LCUpdaterSigState *sig, NSNumber *value) {
+    if (!value) {
+        LCUpdaterSigField(sig, nil);
         return;
     }
-    [sig appendFormat:@"%lu:%@;", (unsigned long)value.length, value];
+    double d = value.doubleValue;
+    LCUpdaterSigBytes(sig, &d, sizeof(d));
 }
-static void LCUpdaterSigURL(NSMutableString *sig, NSURL *url) {
-    LCUpdaterSigField(sig, url.absoluteString.length
-        ? LCSHA256Hex(url.absoluteString) : nil);
+static void LCUpdaterSigDate(LCUpdaterSigState *sig, NSDate *value) {
+    if (!value) {
+        LCUpdaterSigField(sig, nil);
+        return;
+    }
+    double t = value.timeIntervalSince1970;
+    LCUpdaterSigBytes(sig, &t, sizeof(t));
 }
-static void LCUpdaterSigNumber(NSMutableString *sig, NSNumber *value) {
-    LCUpdaterSigField(sig, value ? value.stringValue : nil);
+static void LCUpdaterSigBool(LCUpdaterSigState *sig, BOOL value) {
+    unsigned char b = value ? 1 : 0;
+    LCUpdaterSigBytes(sig, &b, 1);
 }
-static void LCUpdaterSigDate(NSMutableString *sig, NSDate *value) {
-    LCUpdaterSigField(sig, value
-        ? [NSString stringWithFormat:@"%.3f", value.timeIntervalSince1970]
-        : nil);
-}
-static void LCUpdaterSigBool(NSMutableString *sig, BOOL value) {
-    [sig appendString:value ? @"1;" : @"0;"];
-}
-static void LCUpdaterSigCount(NSMutableString *sig, NSString *section,
+static void LCUpdaterSigCount(LCUpdaterSigState *sig, NSString *section,
                               NSUInteger count) {
-    [sig appendFormat:@"\n[%@ %lu]\n", section, (unsigned long)count];
+    LCUpdaterSigRaw(sig, section);
+    LCUpdaterSigInteger(sig, (NSInteger)count);
 }
-static void LCUpdaterSigVersion(NSMutableString *sig,
+static void LCUpdaterSigVersion(LCUpdaterSigState *sig,
                                 LCSourceVersion *version) {
     if (!version) {
-        [sig appendString:@"<nil>;"];
+        LCUpdaterSigRaw(sig, @"<nil>;");
         return;
     }
     LCUpdaterSigField(sig, version.version);
@@ -8434,9 +8511,9 @@ static void LCUpdaterSigVersion(NSMutableString *sig,
     LCUpdaterSigBool(sig, version.isGitHub);
     LCUpdaterSigField(sig, version.displayVersion);
 }
-static void LCUpdaterSigSourceApp(NSMutableString *sig, LCSourceApp *app) {
+static void LCUpdaterSigSourceApp(LCUpdaterSigState *sig, LCSourceApp *app) {
     if (!app) {
-        [sig appendString:@"<nil>;"];
+        LCUpdaterSigRaw(sig, @"<nil>;");
         return;
     }
     LCUpdaterSigField(sig, app.name);
@@ -8456,13 +8533,13 @@ static void LCUpdaterSigSourceApp(NSMutableString *sig, LCSourceApp *app) {
     for (LCSourceVersion *version in app.versions ?: @[]) {
         LCUpdaterSigVersion(sig, version);
     }
-    [sig appendString:@"<latest>"];
+    LCUpdaterSigRaw(sig, @"<latest>");
     LCUpdaterSigVersion(sig, app.latestVersion);
 }
-static void LCUpdaterSigInstalled(NSMutableString *sig,
+static void LCUpdaterSigInstalled(LCUpdaterSigState *sig,
                                   LCInstalledApp *app) {
     if (!app) {
-        [sig appendString:@"<nil>;"];
+        LCUpdaterSigRaw(sig, @"<nil>;");
         return;
     }
     LCUpdaterSigField(sig, app.displayName);
@@ -8477,10 +8554,10 @@ static void LCUpdaterSigInstalled(NSMutableString *sig,
     LCUpdaterSigBool(sig, app.isLocked);
     LCUpdaterSigField(sig, app.secondaryLabel);
 }
-static void LCUpdaterSigTargetSource(NSMutableString *sig,
+static void LCUpdaterSigTargetSource(LCUpdaterSigState *sig,
                                      LCUpdaterTargetSource *source) {
     if (!source) {
-        [sig appendString:@"<nil>;"];
+        LCUpdaterSigRaw(sig, @"<nil>;");
         return;
     }
     LCUpdaterSigField(sig, source.sourceKey);
@@ -8502,7 +8579,7 @@ static void LCUpdaterSigTargetSource(NSMutableString *sig,
         LCUpdaterSigURL(sig, candidate.downloadURL);
         LCUpdaterSigBool(sig, candidate.downloadRejected);
         LCUpdaterSigBool(sig, candidate.downloadPolicy.allowed);
-        [sig appendFormat:@"%ld;", (long)candidate.downloadPolicy.decision];
+        LCUpdaterSigInteger(sig, candidate.downloadPolicy.decision);
         LCUpdaterSigURL(sig, candidate.downloadPolicy.resolvedURL);
         LCUpdaterSigField(sig, candidate.downloadPolicy.reason);
         // The version object the UI hands to download/install.
@@ -8520,13 +8597,13 @@ static void LCUpdaterSigTargetSource(NSMutableString *sig,
             ? NSStringFromClass([source.originalSource class]) : nil);
     }
 }
-static void LCUpdaterSigResolution(NSMutableString *sig,
+static void LCUpdaterSigResolution(LCUpdaterSigState *sig,
                                    LCUpdaterTargetResolution *resolution) {
     if (!resolution) {
-        [sig appendString:@"<nil>;"];
+        LCUpdaterSigRaw(sig, @"<nil>;");
         return;
     }
-    [sig appendFormat:@"%ld;", (long)resolution.state];
+    LCUpdaterSigInteger(sig, resolution.state);
     LCUpdaterSigBool(sig, resolution.hasAllowedDownload);
     LCUpdaterSigBool(sig, resolution.hasUpdate);
     LCUpdaterSigField(sig, resolution.targetSourceKey);
@@ -8542,7 +8619,7 @@ static void LCUpdaterSigResolution(NSMutableString *sig,
     LCUpdaterSigURL(sig, resolution.metadataSourceURL);
     LCUpdaterSigBool(sig, resolution.metadataIsGitHub);
     LCUpdaterSigField(sig, resolution.metadataGitHubFullName);
-    [sig appendString:@"<targetCandidate>"];
+    LCUpdaterSigRaw(sig, @"<targetCandidate>");
     LCUpdaterTargetCandidate *target = resolution.targetCandidate;
     if (target) {
         LCUpdaterSigField(sig, target.version);
@@ -8551,20 +8628,20 @@ static void LCUpdaterSigResolution(NSMutableString *sig,
         LCUpdaterSigURL(sig, target.downloadURL);
         LCUpdaterSigBool(sig, target.downloadRejected);
         LCUpdaterSigBool(sig, target.downloadPolicy.allowed);
-        [sig appendFormat:@"%ld;", (long)target.downloadPolicy.decision];
+        LCUpdaterSigInteger(sig, target.downloadPolicy.decision);
         LCUpdaterSigURL(sig, target.downloadPolicy.resolvedURL);
         if ([target.originalVersion isKindOfClass:[LCSourceVersion class]]) {
             LCUpdaterSigVersion(sig, target.originalVersion);
         }
     } else {
-        [sig appendString:@"<nil>;"];
+        LCUpdaterSigRaw(sig, @"<nil>;");
     }
-    [sig appendString:@"<targetSource>"];
+    LCUpdaterSigRaw(sig, @"<targetSource>");
     LCUpdaterSigTargetSource(sig, resolution.targetSource);
-    [sig appendString:@"<metadataSource>"];
+    LCUpdaterSigRaw(sig, @"<metadataSource>");
     LCUpdaterSigTargetSource(sig, resolution.metadataSource);
 }
-static void LCUpdaterSigMatch(NSMutableString *sig, LCAppUpdateMatch *match) {
+static void LCUpdaterSigMatch(LCUpdaterSigState *sig, LCAppUpdateMatch *match) {
     LCUpdaterSigInstalled(sig, match.installed);
     LCUpdaterSigSourceApp(sig, match.sourceApp);
     LCUpdaterSigCount(sig, @"allVersions", match.allVersions.count);
@@ -8572,19 +8649,19 @@ static void LCUpdaterSigMatch(NSMutableString *sig, LCAppUpdateMatch *match) {
         LCUpdaterSigVersion(sig, version);
     }
     LCUpdaterSigResolution(sig, match.targetResolution);
-    [sig appendString:@"<lockedSourceApp>"];
+    LCUpdaterSigRaw(sig, @"<lockedSourceApp>");
     LCUpdaterSigSourceApp(sig, match.lockedSourceApp);
     LCUpdaterSigBool(sig, match.hasUpdate);
     LCUpdaterSigBool(sig, match.bound);
     LCUpdaterSigBool(sig, match.ignored);
 }
-static void LCUpdaterSigStatuses(NSMutableString *sig, NSString *section,
+static void LCUpdaterSigStatuses(LCUpdaterSigState *sig, NSString *section,
                                  NSArray<LCSourceStatus *> *statuses) {
     LCUpdaterSigCount(sig, section, statuses.count);
     for (LCSourceStatus *status in statuses ?: @[]) {
         LCUpdaterSigField(sig, status.name);
         LCUpdaterSigURL(sig, status.url);
-        [sig appendFormat:@"%lu;", (unsigned long)status.appCount];
+        LCUpdaterSigInteger(sig, (NSInteger)status.appCount);
         LCUpdaterSigField(sig, status.errorMessage);
         LCUpdaterSigBool(sig, status.usedCache);
         LCUpdaterSigDate(sig, status.lastSuccessAt);
@@ -8609,7 +8686,7 @@ static void LCUpdaterSigStatuses(NSMutableString *sig, NSString *section,
 }
 static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) {
     if (!snapshot) { return nil; }
-    NSMutableString *sig = [NSMutableString string];
+    LCUpdaterSigState *sig = [NSMutableString string];
     LCUpdaterSigStatuses(sig, @"jsonStatuses", snapshot.jsonStatuses);
     LCUpdaterSigStatuses(sig, @"gitHubStatuses", snapshot.gitHubStatuses);
     LCUpdaterSigCount(sig, @"library", snapshot.library.count);
@@ -8632,9 +8709,9 @@ static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) 
     for (LCInstalledApp *app in snapshot.unmatchedApps ?: @[]) {
         LCUpdaterSigInstalled(sig, app);
     }
-    [sig appendFormat:@"\n[updateCount %lu]\n",
-        (unsigned long)snapshot.updateCount];
-    return sig;
+    LCUpdaterSigCount(sig, @"updateCount", snapshot.updateCount);
+    return [NSString stringWithFormat:@"sig-%016llx",
+        (unsigned long long)state.hash];
 }
 
 /// Signature cached on the snapshot's LRU entry: both tab

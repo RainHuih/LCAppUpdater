@@ -1164,12 +1164,32 @@ static NSObject *LCUpdaterAliasStoreLock(void) {
     dispatch_once(&once, ^{ lock = [[NSObject alloc] init]; });
     return lock;
 }
+static NSUInteger LCUpdaterAliasGenerationCounter;
 static NSDictionary *LCUpdaterStoredAliasDictionary(NSString *key) {
+    // Resolution checks read both stores per candidate per
+    // cell; NSUserDefaults whole-dictionary reads added up
+    // during fast scrolling. Cache keyed by the alias
+    // generation, which bumps on every recorded change.
+    static NSMutableDictionary<NSString *, NSDictionary *> *cache;
+    static NSUInteger cacheGeneration = NSUIntegerMax;
     @synchronized (LCUpdaterAliasStoreLock()) {
+        NSUInteger generation = __atomic_load_n(
+            &LCUpdaterAliasGenerationCounter, __ATOMIC_RELAXED);
+        if (!cache || cacheGeneration != generation) {
+            cache = [NSMutableDictionary dictionary];
+            cacheGeneration = generation;
+        }
+        NSDictionary *cached = cache[key];
+        if (cached) {
+            return cached == (id)[NSNull null] ? nil : cached;
+        }
         id stored = [[NSUserDefaults standardUserDefaults]
             objectForKey:key];
-        return [stored isKindOfClass:[NSDictionary class]]
-            ? stored : nil;
+        NSDictionary *result =
+            [stored isKindOfClass:[NSDictionary class]]
+                ? stored : nil;
+        cache[key] = result ?: (id)[NSNull null];
+        return result;
     }
 }
 /// Both stores as one consistent snapshot (a tombstone write
@@ -1188,7 +1208,6 @@ static void LCUpdaterStoredAliasDictionaries(
         }
     }
 }
-static NSUInteger LCUpdaterAliasGenerationCounter;
 NSUInteger LCUpdaterInstalledReleaseAliasGeneration(void) {
     return __atomic_load_n(&LCUpdaterAliasGenerationCounter,
                            __ATOMIC_RELAXED);

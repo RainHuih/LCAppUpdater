@@ -1075,7 +1075,16 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // rows mid-rebound. Stash latest only; the settled final
     // snapshot applies once (manual completion clears the
     // in-flight flag first).
-    if (!_manualRefreshInFlight &&
+    // Scrolling counts as busy too: a progressive publish
+    // landing mid-fling paid signature + name sort + menu
+    // rebuild + reload on the main thread every ~700ms
+    // (8000-app source still stuttered after applyFilter
+    // moved off-main). Stash latest; flush settles it.
+    BOOL scrolling = _tableView.isDragging ||
+        _tableView.isDecelerating ||
+        _collectionView.isDragging ||
+        _collectionView.isDecelerating;
+    if (!_manualRefreshInFlight && !scrolling &&
         [self snapshotApplyCanRun] && since >= 0.4) {
         _lastSnapshotApplyAt = [NSDate date];
         return NO;
@@ -1819,19 +1828,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             focusedInstallKey:focusedInstallKey];
         return;
     }
-    // Prewarm the snapshot claims index on main so the common
-    // background path only reads it. First non-empty source:
-    // sources.firstObject may be an empty/failed source while
-    // a later one carries the 8000 apps. (The index itself is
-    // lock-guarded; a state-generation bump mid-compute
-    // rebuilds under that lock, never concurrently.)
-    for (LCSourceStatus *status in sources) {
-        LCSourceApp *anyApp = status.apps.firstObject;
-        if (anyApp) {
-            (void)LCUpdaterMatchForSourceApp(snapshot, anyApp);
-            break;
-        }
-    }
+    // No main-thread claims prewarm: building the match index
+    // walks the whole library (8000 apps x versions, URL
+    // policy per candidate) and guaranteed a main-thread
+    // hitch on every progressive publish. The index is
+    // lock-guarded, so the background compute builds/reads
+    // it safely; a main-thread cell lookup during that build
+    // waits on the lock instead of paying the whole build.
     NSUInteger generation = __atomic_add_fetch(
         &_applyFilterGeneration, 1, __ATOMIC_RELAXED);
     __weak typeof(self) weakSelf = self;
@@ -2092,29 +2095,42 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // the list under the spinner (offset jump).
     BOOL restoreTable = !scrollToTop;
     BOOL restoreCollection = !scrollToTop;
+    // Only the visible surface reloads: reloading+laying out
+    // the hidden one configured ~35 grid cells (or the list)
+    // nobody sees on every progressive publish. Layout
+    // switches re-run applyFilter with cleared keys, which
+    // full-reloads the newly visible surface then.
+    BOOL showTable = !_tableView.hidden;
     [UIView performWithoutAnimation:^{
         if (sameIdentity) {
-            NSArray<NSIndexPath *> *rows =
-                _tableView.indexPathsForVisibleRows;
-            if (rows.count) {
-                [_tableView beginUpdates];
-                [_tableView reloadRowsAtIndexPaths:rows
-                                  withRowAnimation:
-                                      UITableViewRowAnimationNone];
-                [_tableView endUpdates];
+            if (showTable) {
+                NSArray<NSIndexPath *> *rows =
+                    _tableView.indexPathsForVisibleRows;
+                if (rows.count) {
+                    [_tableView beginUpdates];
+                    [_tableView reloadRowsAtIndexPaths:rows
+                                      withRowAnimation:
+                                          UITableViewRowAnimationNone];
+                    [_tableView endUpdates];
+                }
+            } else {
+                NSArray<NSIndexPath *> *items =
+                    _collectionView.indexPathsForVisibleItems;
+                if (items.count) {
+                    [_collectionView reloadItemsAtIndexPaths:items];
+                }
             }
-            NSArray<NSIndexPath *> *items =
-                _collectionView.indexPathsForVisibleItems;
-            if (items.count) {
-                [_collectionView reloadItemsAtIndexPaths:items];
-            }
+        } else if (showTable) {
+            [_tableView reloadData];
         } else {
             [_collectionView.collectionViewLayout invalidateLayout];
-            [_tableView reloadData];
             [_collectionView reloadData];
         }
-        [_tableView layoutIfNeeded];
-        [_collectionView layoutIfNeeded];
+        if (showTable) {
+            [_tableView layoutIfNeeded];
+        } else {
+            [_collectionView layoutIfNeeded];
+        }
         if (scrollToTop) {
             _tableView.contentOffset = CGPointMake(
                 0, -_tableView.adjustedContentInset.top);
@@ -2432,7 +2448,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (void)prefetchEntriesAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
     // Cap the batch: fast flings hand us hundreds of rows;
     // resolving/icon-loading all of them starves scrolling.
-    NSUInteger budget = 24;
+    NSUInteger budget = 8;
     for (NSIndexPath *indexPath in indexPaths) {
         if (budget-- == 0) { break; }
         NSInteger row = indexPath.row;
@@ -2564,6 +2580,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
         return empty;
     }
+    NSTimeInterval cellStart =
+        [NSDate timeIntervalSinceReferenceDate];
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     LCSourceApp *app = _entries[indexPath.row];
     NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
@@ -2577,6 +2595,26 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     cell.accessoryType = cell.actionButton.hidden
         ? UITableViewCellAccessoryDisclosureIndicator
         : UITableViewCellAccessoryNone;
+    // Scroll-cost evidence for the 8000-app source: aggregate
+    // cell-config time, logged per 120 cells so a device log
+    // export shows avg/max without per-cell log spam.
+    static NSUInteger cellCount;
+    static double cellTotalMs;
+    static double cellMaxMs;
+    double cellMs = ([NSDate timeIntervalSinceReferenceDate] -
+        cellStart) * 1000.0;
+    cellCount++;
+    cellTotalMs += cellMs;
+    cellMaxMs = MAX(cellMaxMs, cellMs);
+    if (cellCount >= 120) {
+        LCUpdaterLog(@"BrowseTiming cell-config: n=%lu avg=%.2fms "
+            @"max=%.2fms entries=%lu",
+            (unsigned long)cellCount, cellTotalMs / cellCount,
+            cellMaxMs, (unsigned long)_entries.count);
+        cellCount = 0;
+        cellTotalMs = 0;
+        cellMaxMs = 0;
+    }
     return cell;
 }
 

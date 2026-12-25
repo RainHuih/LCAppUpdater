@@ -209,4 +209,27 @@ FOUNDATION_EXPORT int64_t LCUpdaterFreeDiskBytesAtPath(
 FOUNDATION_EXPORT int64_t LCUpdaterStorageGrandTotalBytes(
     NSArray<LCUpdaterStorageSummary *> * _Nullable summaries);
 
+/// Selection toggle for the Clean Selected bar: returns the
+/// new selection set (category NSNumber keys). A selected
+/// category always deselects; an unselected one joins only
+/// when cleanable, evicting its Downloaded/Duplicate
+/// counterpart (duplicates are a subset of downloads).
+/// Pure: the selection changes only through this function,
+/// never as a side effect of a snapshot refresh.
+FOUNDATION_EXPORT NSSet<NSNumber *> *
+LCUpdaterStorageToggleSelection(NSSet<NSNumber *> * _Nullable selected,
+                                LCUpdaterStorageCategory category,
+                                BOOL cleanable);
+
+/// Clean Selected total: full recompute from the current
+/// selection set against the current summaries (single
+/// source of truth; no incremental accumulation). The
+/// Duplicate bytes are skipped when Downloaded is also
+/// selected (subset), negative eligible bytes clamp to 0,
+/// and the sum saturates at INT64_MAX.
+FOUNDATION_EXPORT int64_t LCUpdaterStorageSelectedEligibleBytes(
+    NSSet<NSNumber *> * _Nullable selected,
+    NSDictionary<NSNumber *, LCUpdaterStorageSummary *> * _Nullable
+        summaries);
+
 NS_ASSUME_NONNULL_END

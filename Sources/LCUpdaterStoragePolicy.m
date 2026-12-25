@@ -306,6 +306,53 @@ int64_t LCUpdaterStorageGrandTotalBytes(
     return total;
 }
 
+NSSet<NSNumber *> *LCUpdaterStorageToggleSelection(
+    NSSet<NSNumber *> *selected,
+    LCUpdaterStorageCategory category,
+    BOOL cleanable) {
+    NSMutableSet<NSNumber *> *next =
+        [NSMutableSet setWithSet:selected ?: [NSSet set]];
+    NSNumber *key = @(category);
+    if ([next containsObject:key]) {
+        [next removeObject:key];
+        return [next copy];
+    }
+    if (!cleanable) {
+        return [next copy];
+    }
+    if (category == LCUpdaterStorageCategoryDownloadedIPAs) {
+        [next removeObject:@(LCUpdaterStorageCategoryDuplicateIPAs)];
+    } else if (category == LCUpdaterStorageCategoryDuplicateIPAs) {
+        [next removeObject:@(LCUpdaterStorageCategoryDownloadedIPAs)];
+    }
+    [next addObject:key];
+    return [next copy];
+}
+
+int64_t LCUpdaterStorageSelectedEligibleBytes(
+    NSSet<NSNumber *> *selected,
+    NSDictionary<NSNumber *, LCUpdaterStorageSummary *> *summaries) {
+    BOOL downloadedSelected = [selected containsObject:
+        @(LCUpdaterStorageCategoryDownloadedIPAs)];
+    int64_t total = 0;
+    for (NSNumber *key in selected ?: [NSSet set]) {
+        if (downloadedSelected &&
+            key.integerValue ==
+                LCUpdaterStorageCategoryDuplicateIPAs) {
+            continue;
+        }
+        LCUpdaterStorageSummary *summary = summaries[key];
+        if (![summary isKindOfClass:
+                [LCUpdaterStorageSummary class]] ||
+            summary.eligibleBytes <= 0) {
+            continue;
+        }
+        total = summary.eligibleBytes > INT64_MAX - total
+            ? INT64_MAX : total + summary.eligibleBytes;
+    }
+    return total;
+}
+
 BOOL LCUpdaterFreeSpaceAllowsBytes(int64_t freeBytes, BOOL freeKnown,
                                    int64_t neededBytes) {
     if (!freeKnown || neededBytes <= 0) {

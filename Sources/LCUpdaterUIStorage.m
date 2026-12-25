@@ -190,6 +190,15 @@ static void LCUpdaterStorageDeleteItems(
     BOOL _storageDirty;
     BOOL _trailingReloadScheduled;
     BOOL _pendingScrollReload;
+    /// Snapshot computed while scrolling: applied whole
+    /// (items+summaries+roots+button) on scroll end so the
+    /// button total and the rows never describe different
+    /// snapshots (Hui 16:13 total/selection mismatch).
+    NSDictionary<NSNumber *, NSArray<LCUpdaterStorageItem *> *>
+        *_pendingItems;
+    NSDictionary<NSNumber *, LCUpdaterStorageSummary *>
+        *_pendingSummaries;
+    NSDictionary<NSNumber *, NSArray<NSString *> *> *_pendingRoots;
     /// Categories ticked for the bottom Clean Selected bar.
     /// Only categories with eligible items can enter the set;
     /// Downloaded/Duplicate IPAs are mutually exclusive (the
@@ -598,37 +607,44 @@ static void LCUpdaterStorageDeleteItems(
                         generation != controller->_generation) {
                         return;
                     }
-                    controller->_items = items;
-                    controller->_summaries = summaries;
-                    controller->_roots = roots;
-                    controller->_loaded = YES;
                     controller->_loading = NO;
                     controller->_refreshItem.enabled =
                         !controller->_cleaning;
-                    // Drop selections that are no longer cleanable.
-                    for (NSNumber *key in
-                         [controller->_selected copy]) {
-                        if (![controller categoryCleanable:
-                                (LCUpdaterStorageCategory)
-                                    key.integerValue]) {
-                            [controller->_selected removeObject:key];
-                        }
-                    }
+                    // The selection set is only ever changed
+                    // by user taps (LCUpdaterStorageToggle-
+                    // Selection). A refresh must not silently
+                    // prune it: transient protection can zero
+                    // a category's eligible count for one
+                    // snapshot, and pruning then made the
+                    // Clean Selected total drift away from
+                    // the visible checkmarks (Hui 16:13).
                     // Reloading mid-scroll repositions every
                     // cell under the finger and ghosts the
                     // section cards (Hui video); publish on
-                    // scroll end instead. Tracking alone (finger
+                    // scroll end instead — the whole snapshot,
+                    // so rows and button total stay on the
+                    // same snapshot. Tracking alone (finger
                     // down, no drag) must not defer: lifting
                     // without dragging fires no scroll-end
                     // callback and the pending reload would hang.
                     if (controller.tableView.isDragging ||
                         controller.tableView.isDecelerating) {
+                        controller->_pendingItems = items;
+                        controller->_pendingSummaries = summaries;
+                        controller->_pendingRoots = roots;
                         controller->_pendingScrollReload = YES;
                     } else {
                         controller->_pendingScrollReload = NO;
+                        controller->_pendingItems = nil;
+                        controller->_pendingSummaries = nil;
+                        controller->_pendingRoots = nil;
+                        controller->_items = items;
+                        controller->_summaries = summaries;
+                        controller->_roots = roots;
+                        controller->_loaded = YES;
                         [controller.tableView reloadData];
+                        [controller updateCleanButton];
                     }
-                    [controller updateCleanButton];
                 });
             });
         }];
@@ -655,11 +671,10 @@ static void LCUpdaterStorageDeleteItems(
 #pragma mark - Selection / clean bar
 
 - (int64_t)selectedEligibleBytes {
-    int64_t total = 0;
-    for (NSNumber *key in _selected) {
-        total += _summaries[key].eligibleBytes;
-    }
-    return total;
+    // Single source of truth: full recompute from the
+    // current selection set against the current summaries.
+    return LCUpdaterStorageSelectedEligibleBytes(_selected,
+                                                 _summaries);
 }
 
 - (void)updateCleanButton {
@@ -698,7 +713,17 @@ static void LCUpdaterStorageDeleteItems(
         return;
     }
     _pendingScrollReload = NO;
+    if (_pendingSummaries) {
+        _items = _pendingItems;
+        _summaries = _pendingSummaries;
+        _roots = _pendingRoots;
+        _pendingItems = nil;
+        _pendingSummaries = nil;
+        _pendingRoots = nil;
+        _loaded = YES;
+    }
     [self.tableView reloadData];
+    [self updateCleanButton];
 }
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
                   willDecelerate:(BOOL)decelerate {
@@ -1123,23 +1148,13 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         [(NSUInteger)indexPath.row - 1];
     LCUpdaterStorageCategory category =
         (LCUpdaterStorageCategory)key.integerValue;
-    if (![self categoryCleanable:category]) {
-        return;
-    }
-    if ([_selected containsObject:key]) {
-        [_selected removeObject:key];
-    } else {
-        [_selected addObject:key];
-        // Duplicates are a subset of downloads: ticking one
-        // unticks the other so sizes never double-count.
-        if (category == LCUpdaterStorageCategoryDownloadedIPAs) {
-            [_selected removeObject:
-                @(LCUpdaterStorageCategoryDuplicateIPAs)];
-        } else if (category == LCUpdaterStorageCategoryDuplicateIPAs) {
-            [_selected removeObject:
-                @(LCUpdaterStorageCategoryDownloadedIPAs)];
-        }
-    }
+    // Deselect always works, even if the category is
+    // momentarily uncleanable; select requires cleanable.
+    // The pure toggle owns Downloaded/Duplicate exclusion
+    // (duplicates are a subset of downloads).
+    _selected = [LCUpdaterStorageToggleSelection(
+        _selected, category,
+        [self categoryCleanable:category]) mutableCopy];
     [tableView reloadSections:
         [NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section]
              withRowAnimation:UITableViewRowAnimationNone];

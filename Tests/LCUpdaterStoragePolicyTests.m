@@ -429,6 +429,134 @@ int main(void) {
               LCUpdaterFreeDiskBytesAtPath(@"/") >= 0,
               "A05 free-space precheck decision");
 
+        // --- Clean Selected toggle + total (Hui video:
+        // 101 -> 82.9 -> 62.5 -> 82.9, never back to 101).
+        // The total is a full recompute from the selection
+        // set; repeated toggles must round-trip exactly.
+        {
+            LCUpdaterStorageSummary *source =
+                [[LCUpdaterStorageSummary alloc] init];
+            source.eligibleCount = 3;
+            source.eligibleBytes = 18100000;
+            LCUpdaterStorageSummary *icon =
+                [[LCUpdaterStorageSummary alloc] init];
+            icon.eligibleCount = 5;
+            icon.eligibleBytes = 19500000;
+            LCUpdaterStorageSummary *rest =
+                [[LCUpdaterStorageSummary alloc] init];
+            rest.eligibleCount = 9;
+            rest.eligibleBytes = 63400000;
+            NSDictionary *summaries = @{
+                @(LCUpdaterStorageCategorySourceCache): source,
+                @(LCUpdaterStorageCategoryIconCache): icon,
+                @(LCUpdaterStorageCategoryOtherCaches): rest,
+            };
+            NSSet *sel = [NSSet setWithObjects:
+                @(LCUpdaterStorageCategorySourceCache),
+                @(LCUpdaterStorageCategoryIconCache),
+                @(LCUpdaterStorageCategoryOtherCaches), nil];
+            int64_t full = LCUpdaterStorageSelectedEligibleBytes(
+                sel, summaries);
+            CHECK(full == 101000000,
+                  "selected total sums eligible bytes");
+            sel = LCUpdaterStorageToggleSelection(
+                sel, LCUpdaterStorageCategorySourceCache, YES);
+            CHECK(LCUpdaterStorageSelectedEligibleBytes(
+                      sel, summaries) == 82900000,
+                  "deselect source subtracts exactly its bytes");
+            // A tap on the unselected row re-selects it;
+            // the total returns to the original value.
+            sel = LCUpdaterStorageToggleSelection(
+                sel, LCUpdaterStorageCategorySourceCache, YES);
+            CHECK(LCUpdaterStorageSelectedEligibleBytes(
+                      sel, summaries) == full,
+                  "toggle round-trip returns to original total");
+            // Deselect works even when the category is
+            // momentarily uncleanable (transient protection):
+            // the tap is never swallowed.
+            sel = LCUpdaterStorageToggleSelection(
+                sel, LCUpdaterStorageCategorySourceCache, NO);
+            CHECK(![sel containsObject:
+                      @(LCUpdaterStorageCategorySourceCache)] &&
+                  LCUpdaterStorageSelectedEligibleBytes(
+                      sel, summaries) == 82900000,
+                  "deselect ignores transient uncleanable");
+            // Selecting an uncleanable category is a no-op.
+            NSSet *before = sel;
+            sel = LCUpdaterStorageToggleSelection(
+                sel, LCUpdaterStorageCategorySourceCache, NO);
+            CHECK([sel isEqualToSet:before],
+                  "uncleanable category cannot join selection");
+            // A refresh that zeroes eligible bytes must not
+            // mutate the selection set; the total just
+            // reflects the current summaries.
+            source.eligibleBytes = 0;
+            sel = LCUpdaterStorageToggleSelection(
+                sel, LCUpdaterStorageCategorySourceCache, YES);
+            CHECK([sel containsObject:
+                      @(LCUpdaterStorageCategorySourceCache)] &&
+                  LCUpdaterStorageSelectedEligibleBytes(
+                      sel, summaries) == 82900000,
+                  "transient zero eligible keeps selection");
+            source.eligibleBytes = 18100000;
+            CHECK(LCUpdaterStorageSelectedEligibleBytes(
+                      sel, summaries) == full,
+                  "eligible restored, total back to full");
+
+            // Downloaded/Duplicate mutual exclusion, both
+            // directions, and no double-count if a stale
+            // set somehow holds both.
+            LCUpdaterStorageSummary *downloaded =
+                [[LCUpdaterStorageSummary alloc] init];
+            downloaded.eligibleBytes = 50000000;
+            LCUpdaterStorageSummary *duplicate =
+                [[LCUpdaterStorageSummary alloc] init];
+            duplicate.eligibleBytes = 20000000;
+            NSDictionary *archiveSummaries = @{
+                @(LCUpdaterStorageCategoryDownloadedIPAs):
+                    downloaded,
+                @(LCUpdaterStorageCategoryDuplicateIPAs):
+                    duplicate,
+            };
+            NSSet *archiveSel = LCUpdaterStorageToggleSelection(
+                [NSSet set],
+                LCUpdaterStorageCategoryDuplicateIPAs, YES);
+            archiveSel = LCUpdaterStorageToggleSelection(
+                archiveSel,
+                LCUpdaterStorageCategoryDownloadedIPAs, YES);
+            CHECK(archiveSel.count == 1 &&
+                  [archiveSel containsObject:
+                      @(LCUpdaterStorageCategoryDownloadedIPAs)],
+                  "selecting downloaded evicts duplicate");
+            archiveSel = LCUpdaterStorageToggleSelection(
+                archiveSel,
+                LCUpdaterStorageCategoryDuplicateIPAs, YES);
+            CHECK(archiveSel.count == 1 &&
+                  [archiveSel containsObject:
+                      @(LCUpdaterStorageCategoryDuplicateIPAs)],
+                  "selecting duplicate evicts downloaded");
+            NSSet *both = [NSSet setWithObjects:
+                @(LCUpdaterStorageCategoryDownloadedIPAs),
+                @(LCUpdaterStorageCategoryDuplicateIPAs), nil];
+            CHECK(LCUpdaterStorageSelectedEligibleBytes(
+                      both, archiveSummaries) == 50000000,
+                  "both selected never double-counts subset");
+            // Saturation.
+            downloaded.eligibleBytes = INT64_MAX - 10;
+            icon.eligibleBytes = INT64_MAX - 10;
+            NSDictionary *hugeSummaries = @{
+                @(LCUpdaterStorageCategoryDownloadedIPAs):
+                    downloaded,
+                @(LCUpdaterStorageCategoryIconCache): icon,
+            };
+            NSSet *hugeSel = [NSSet setWithObjects:
+                @(LCUpdaterStorageCategoryDownloadedIPAs),
+                @(LCUpdaterStorageCategoryIconCache), nil];
+            CHECK(LCUpdaterStorageSelectedEligibleBytes(
+                      hugeSel, hugeSummaries) == INT64_MAX,
+                  "selected total saturates at INT64_MAX");
+        }
+
         if (failures) {
             fprintf(stderr, "%d storage policy test(s) failed\n", failures);
             return 1;
