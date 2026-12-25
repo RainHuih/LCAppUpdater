@@ -210,16 +210,16 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     }
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
-    config.titleLineBreakMode = NSLineBreakByWordWrapping;
+    config.titleLineBreakMode = NSLineBreakByClipping;
     config.title = action.title;
     button.configuration = config;
     button.titleLabel.font = [UIFont systemFontOfSize:16
                                                weight:UIFontWeightSemibold];
-    button.titleLabel.numberOfLines = 0;
-    button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    button.titleLabel.numberOfLines = 1;
+    button.titleLabel.lineBreakMode = NSLineBreakByClipping;
     button.titleLabel.textAlignment = NSTextAlignmentCenter;
     button.titleLabel.adjustsFontSizeToFitWidth = YES;
-    button.titleLabel.minimumScaleFactor = 0.8;
+    button.titleLabel.minimumScaleFactor = 0.7;
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     button.enabled = action.enabled;
     button.accessibilityLabel = action.title;
@@ -3876,12 +3876,14 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
-    config.titleLineBreakMode = NSLineBreakByWordWrapping;
+    config.titleLineBreakMode = NSLineBreakByClipping;
     config.title = LCLocalized(@"Cancel");
     cancel.configuration = config;
     cancel.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
-    cancel.titleLabel.numberOfLines = 0;
-    cancel.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    cancel.titleLabel.numberOfLines = 1;
+    cancel.titleLabel.lineBreakMode = NSLineBreakByClipping;
+    cancel.titleLabel.adjustsFontSizeToFitWidth = YES;
+    cancel.titleLabel.minimumScaleFactor = 0.7;
     cancel.titleLabel.textAlignment = NSTextAlignmentCenter;
     // Low hugging so the 750-priority row width below wins and
     // the single button fills the row instead of shrink-wrapping
@@ -4277,7 +4279,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     [buttons removeArrangedSubview:cancel];
     [pause removeFromSuperview];
     [cancel removeFromSuperview];
-    buttons.distribution = UIStackViewDistributionFill;
+    buttons.distribution = UIStackViewDistributionFillEqually;
     [buttons addArrangedSubview:background];
     [buttons addArrangedSubview:pause];
     [buttons addArrangedSubview:cancel];
@@ -4301,11 +4303,18 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     [background setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                 forAxis:UILayoutConstraintAxisHorizontal];
     for (UIButton *button in @[background, pause, cancel]) {
-        button.titleLabel.numberOfLines = 0;
-        button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        // Single line, shrink to fit: "Background" must not
+        // hyphen-wrap in its third of the row (Hui 2026-12-25).
+        button.titleLabel.numberOfLines = 1;
+        button.titleLabel.lineBreakMode = NSLineBreakByClipping;
         button.titleLabel.textAlignment = NSTextAlignmentCenter;
         button.titleLabel.adjustsFontSizeToFitWidth = YES;
-        button.titleLabel.minimumScaleFactor = 0.8;
+        button.titleLabel.minimumScaleFactor = 0.7;
+        UIButtonConfiguration *cfg = button.configuration;
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 8, 0, 8);
+        cfg.imagePadding = 4;
+        cfg.titleLineBreakMode = NSLineBreakByClipping;
+        button.configuration = cfg;
     }
     // No flexible spacer and no equal bottom pin: the sheet
     // height is the stack's fitted height (see layout pass),
