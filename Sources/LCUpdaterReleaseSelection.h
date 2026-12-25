@@ -65,8 +65,8 @@ LCUpdaterPageAction LCUpdaterReleasePageAction(NSInteger status,
 /// Whether a cached update offer may be shown/installed: only when it
 /// was fetched under the current channel and the last check succeeded.
 BOOL LCUpdaterOfferIsActionable(BOOL hasOffer,
-                                BOOL offerBetaChannel,
-                                BOOL currentBetaChannel,
+                                NSInteger offerChannel,
+                                NSInteger currentChannel,
                                 BOOL lastCheckSucceeded);
 
 NS_ASSUME_NONNULL_END

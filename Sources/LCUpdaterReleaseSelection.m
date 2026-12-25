@@ -286,9 +286,9 @@ LCUpdaterPageAction LCUpdaterReleasePageAction(NSInteger status,
 }
 
 BOOL LCUpdaterOfferIsActionable(BOOL hasOffer,
-                                BOOL offerBetaChannel,
-                                BOOL currentBetaChannel,
+                                NSInteger offerChannel,
+                                NSInteger currentChannel,
                                 BOOL lastCheckSucceeded) {
     return hasOffer && lastCheckSucceeded &&
-        offerBetaChannel == currentBetaChannel;
+        offerChannel == currentChannel;
 }

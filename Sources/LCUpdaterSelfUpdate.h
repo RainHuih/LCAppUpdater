@@ -10,11 +10,15 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString * const LCUpdaterSelfUpdateDefaultRepo;     // RainHuih/LCAppUpdater
 FOUNDATION_EXPORT NSString * const LCUpdaterSelfUpdateDidChangeNotification;
 FOUNDATION_EXPORT NSString * const LCUpdaterBetaChannelDefaultsKey; // LCAppUpdaterBetaChannel
+FOUNDATION_EXPORT NSString * const LCUpdaterDevChannelDefaultsKey; // LCAppUpdaterDevChannel
 
 /// Opt-in beta channel (Settings): self-update checks also consider
 /// prerelease builds (vX.Y.Z-beta.N). Default off; formal releases
 /// always win over their betas by version order.
 BOOL LCUpdaterBetaChannelEnabled(void);
+BOOL LCUpdaterDevChannelEnabled(void);
+/// 0 stable, 1 beta, 2 dev (private repo, token required).
+NSInteger LCUpdaterSelfUpdateChannel(void);
 
 @interface LCUpdaterSelfUpdateInfo : NSObject
 @property (nonatomic, copy) NSString *version;

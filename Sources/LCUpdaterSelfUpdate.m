@@ -26,10 +26,23 @@
 NSString * const LCUpdaterSelfUpdateDefaultRepo = @"RainHuih/LCAppUpdater";
 NSString * const LCUpdaterSelfUpdateDidChangeNotification = @"LCUpdaterSelfUpdateDidChange";
 NSString * const LCUpdaterBetaChannelDefaultsKey = @"LCAppUpdaterBetaChannel";
+NSString * const LCUpdaterDevChannelDefaultsKey = @"LCAppUpdaterDevChannel";
+static NSString * const LCUpdaterDevRepo = @"RainHuih/LCAppUpdater-dev";
 
 BOOL LCUpdaterBetaChannelEnabled(void) {
     return [[NSUserDefaults standardUserDefaults]
         boolForKey:LCUpdaterBetaChannelDefaultsKey];
+}
+
+BOOL LCUpdaterDevChannelEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults]
+        boolForKey:LCUpdaterDevChannelDefaultsKey];
+}
+
+NSInteger LCUpdaterSelfUpdateChannel(void) {
+    if (LCUpdaterDevChannelEnabled()) return 2;
+    if (LCUpdaterBetaChannelEnabled()) return 1;
+    return 0;
 }
 
 typedef id (*LCIdImp)(id, SEL);
@@ -341,9 +354,9 @@ static NSString *LCNormalizeRepo(NSString *input) {
     BOOL _checking;
     // Channel the cached _latestInfo was fetched under. An offer from
     // the other channel must never be shown or installed.
-    BOOL _latestInfoBetaChannel;
+    NSInteger _latestInfoChannel;
     BOOL _lastCheckSucceeded;
-    BOOL _lastCheckBetaChannel;
+    NSInteger _lastCheckChannel;
     // Explicit: the custom latestInfo getter stops ivar synthesis.
     LCUpdaterSelfUpdateInfo *_latestInfo;
     // 1.5.7: the download session for an in-flight self-update install,
@@ -427,8 +440,9 @@ static NSString *LCNormalizeRepo(NSString *input) {
         return;
     }
     _lastCheckSucceeded = YES;
-    _lastCheckBetaChannel =
-        LCSafeBool(stored[@"betaChannel"], LCUpdaterBetaChannelEnabled());
+    _lastCheckChannel = [stored[@"channel"] isKindOfClass:[NSNumber class]]
+        ? [stored[@"channel"] integerValue]
+        : (LCSafeBool(stored[@"betaChannel"], LCUpdaterBetaChannelEnabled()) ? 1 : 0);
     NSString *version = [stored[@"version"] isKindOfClass:[NSString class]]
         ? stored[@"version"] : nil;
     if (!version.length) {
@@ -483,15 +497,15 @@ static NSString *LCNormalizeRepo(NSString *input) {
     info.isNewer = LCUpdaterSelfUpdateVersionIsNewer(self.installedVersion,
                                               version);
     _latestInfo = info;
-    _latestInfoBetaChannel = _lastCheckBetaChannel;
+    _latestInfoChannel = _lastCheckChannel;
 }
 
 - (void)persistCheckResultWithInfo:(LCUpdaterSelfUpdateInfo *)info
                          succeeded:(BOOL)succeeded
-                      betaChannel:(BOOL)betaChannel {
+                      channel:(NSInteger)channel {
     NSMutableDictionary *stored = [NSMutableDictionary dictionary];
     stored[@"succeeded"] = @(succeeded);
-    stored[@"betaChannel"] = @(betaChannel);
+    stored[@"channel"] = @(channel);
     if (succeeded && info.version.length) {
         stored[@"version"] = info.version;
         if (info.tagName.length) { stored[@"tagName"] = info.tagName; }
@@ -543,7 +557,7 @@ static NSString *LCNormalizeRepo(NSString *input) {
 - (BOOL)lastUpdateCheckSucceeded {
     [_stateLock lock];
     BOOL ok = _lastCheckSucceeded &&
-        _lastCheckBetaChannel == LCUpdaterBetaChannelEnabled();
+        _lastCheckChannel == LCUpdaterSelfUpdateChannel();
     [_stateLock unlock];
     return ok;
 }
@@ -551,8 +565,8 @@ static NSString *LCNormalizeRepo(NSString *input) {
 - (LCUpdaterSelfUpdateInfo *)latestInfo {
     [_stateLock lock];
     LCUpdaterSelfUpdateInfo *info = _latestInfo;
-    BOOL actionable = LCUpdaterOfferIsActionable(info != nil, _latestInfoBetaChannel,
-                                     LCUpdaterBetaChannelEnabled(),
+    BOOL actionable = LCUpdaterOfferIsActionable(info != nil, _latestInfoChannel,
+                                     LCUpdaterSelfUpdateChannel(),
                                      _lastCheckSucceeded);
     [_stateLock unlock];
     return actionable ? info : nil;
@@ -861,9 +875,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         self->_lastCheckAttemptTime =
             [NSDate timeIntervalSinceReferenceDate];
         LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLegSelfUpdate);
-        NSString *repo = self.repositoryFullName;
-        BOOL channelAtStart = LCUpdaterBetaChannelEnabled();
-        if (channelAtStart) {
+        NSString *repo = channelAtStart == 2 ? LCUpdaterDevRepo : self.repositoryFullName;
+        NSInteger channelAtStart = LCUpdaterSelfUpdateChannel();
+        if (channelAtStart != 0) {
             // Beta channel: newest by version across stable +
             // prerelease. /releases/latest never returns prereleases.
             // Paginate (100/page, max 5) so a newer beta beyond the
@@ -977,13 +991,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 /// under a different channel so it cannot stay installable.
 - (void)finishCheckWithInfo:(LCUpdaterSelfUpdateInfo *)info
                       error:(NSError *)err
-            channelAtStart:(BOOL)channelAtStart {
+            channelAtStart:(NSInteger)channelAtStart {
     dispatch_async(_queue, ^{
         [self->_stateLock lock];
         self->_checking = NO;
-        if (channelAtStart != LCUpdaterBetaChannelEnabled()) {
+        if (channelAtStart != LCUpdaterSelfUpdateChannel()) {
             if (self->_latestInfo &&
-                self->_latestInfoBetaChannel != LCUpdaterBetaChannelEnabled()) {
+                self->_latestInfoChannel != LCUpdaterSelfUpdateChannel()) {
                 self->_latestInfo = nil;
             }
             // The cached offer may just have been cleared; notify
@@ -1000,19 +1014,19 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         }
         if (info) {
             self->_latestInfo = info;
-            self->_latestInfoBetaChannel = channelAtStart;
+            self->_latestInfoChannel = channelAtStart;
             self->_lastCheckSucceeded = YES;
-            self->_lastCheckBetaChannel = channelAtStart;
+            self->_lastCheckChannel = channelAtStart;
             [self persistCheckResultWithInfo:info succeeded:YES
-                                 betaChannel:channelAtStart];
+                                 channel:channelAtStart];
         } else {
             // Any failed refresh invalidates the cached offer, even
             // on the same channel: it was not revalidated.
             self->_latestInfo = nil;
             self->_lastCheckSucceeded = NO;
-            self->_lastCheckBetaChannel = channelAtStart;
+            self->_lastCheckChannel = channelAtStart;
             [self persistCheckResultWithInfo:nil succeeded:NO
-                                 betaChannel:channelAtStart];
+                                 channel:channelAtStart];
             // The leg was stamped at attempt time; backdate it so a
             // transient failure (offline at launch) retries after a
             // short delay instead of suppressing automatic checks

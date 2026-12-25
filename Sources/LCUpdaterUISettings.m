@@ -1056,12 +1056,18 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     return [NSIndexPath indexPathForRow:row inSection:section];
 }
+- (BOOL)devChannelRowVisible {
+    if (LCUpdaterDevChannelEnabled()) return YES;
+    LCUpdaterService *service = [LCUpdaterService sharedService];
+    return [service.gitHubAccount.lowercaseString isEqualToString:@"rainhuih"] &&
+        service.gitHubToken.length > 0;
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 7; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: {
             LCUpdaterSelfUpdateInfo *info = [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-            return 4 + ((info.isNewer && info.notes.length) ? 1 : 0) + 1;
+            return 4 + ((info.isNewer && info.notes.length) ? 1 : 0) + 1 + ([self devChannelRowVisible] ? 1 : 0);
         }
         case 1: return 5;
         case 2: return 3;
@@ -1218,6 +1224,23 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             toggle.on = LCUpdaterBetaChannelEnabled();
             toggle.accessibilityLabel = LCLocalized(@"Beta");
             [toggle addTarget:self action:@selector(betaChannelToggled:)
+             forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            return cell;
+        }
+        if (indexPath.row == betaRow + 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"devchannel"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"devchannel"];
+            }
+            [self styleSettingsCell:cell];
+            [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:[UIColor systemPurpleColor]];
+            cell.textLabel.text = LCLocalized(@"Dev");
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = LCUpdaterDevChannelEnabled();
+            toggle.accessibilityLabel = LCLocalized(@"Dev");
+            [toggle addTarget:self action:@selector(devChannelToggled:)
              forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -2002,6 +2025,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     // Mid-check: the updater discards the old-channel result and
     // re-runs itself; this completion then carries the new result.
+}
+- (void)devChannelToggled:(UISwitch *)toggle {
+    [[NSUserDefaults standardUserDefaults] setBool:toggle.on
+                                            forKey:LCUpdaterDevChannelDefaultsKey];
+    LCUpdaterLightHaptic();
+    if (!_checkingUpdate) {
+        [self checkPluginUpdate];
+    }
 }
 - (void)checkPluginUpdate {
     _checkingUpdate = YES;
