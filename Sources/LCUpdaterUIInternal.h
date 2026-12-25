@@ -433,6 +433,12 @@ void LCUpdaterRecordSearchQuery(NSString * _Nullable query);
 @property (nonatomic, strong) UILabel *detailLabel;
 - (void)setGitHubBadge:(BOOL)github;
 - (void)setHealth:(LCUpdaterSourceHealth)health;
+/// 44pt icon tile like Browse List rows: source iconURL via
+/// the shared icon cache, letter tile (name initial on a
+/// deterministic color) while loading / when none / on
+/// failure. Call after titleLabel is set.
+- (void)applySourceIconURL:(NSURL * _Nullable)iconURL
+                      name:(NSString * _Nullable)name;
 @end
 
 NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *

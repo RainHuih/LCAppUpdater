@@ -152,6 +152,7 @@ BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
     LCSourceStatus *copy = [[LCSourceStatus alloc] init];
     copy.url = self.url;
     copy.name = self.name;
+    copy.iconURL = self.iconURL;
     copy.appCount = self.appCount;
     copy.apps = self.apps;
     copy.errorMessage = self.errorMessage;

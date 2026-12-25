@@ -274,15 +274,54 @@
 
 
 
-@implementation LCUpdaterSourceCell
+/// Deterministic letter-tile color from the source name, so
+/// a source keeps its color across launches/reuse.
+static UIColor *LCSourceLetterTileColor(NSString *name) {
+    static NSArray<UIColor *> *palette;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        palette = @[
+            [UIColor systemBlueColor], [UIColor systemIndigoColor],
+            [UIColor systemPurpleColor], [UIColor systemPinkColor],
+            [UIColor systemRedColor], [UIColor systemOrangeColor],
+            [UIColor systemGreenColor], [UIColor systemTealColor],
+        ];
+    });
+    NSUInteger hash = 5381;
+    for (NSUInteger i = 0; i < name.length; i++) {
+        hash = hash * 33 + [name characterAtIndex:i];
+    }
+    return palette[hash % palette.count];
+}
+@implementation LCUpdaterSourceCell {
+    UIImageView *_iconView;
+    UILabel *_letterLabel;
+    NSString *_iconToken;
+}
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        // Icon tile like Browse List rows (44pt, radius 10):
+        // dot + two lines alone read as empty (Hui
+        // 2026-12-25, twice). Letter label sits under the
+        // image view: shown while loading / no icon / load failed.
+        _iconView = LCMakeAppIconView();
+        _iconView.layer.cornerRadius = 10; // 44pt tile
+        _letterLabel = [[UILabel alloc] init];
+        _letterLabel.font = LCScaledFont(20, UIFontWeightSemibold);
+        _letterLabel.textColor = [UIColor whiteColor];
+        _letterLabel.textAlignment = NSTextAlignmentCenter;
+        _letterLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _statusDot = [[UIView alloc] init];
         _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
-        _statusDot.layer.cornerRadius = 4.0;
+        _statusDot.layer.cornerRadius = 5.0;
+        // Ring in the row background color so the dot reads
+        // as a badge on the tile corner, not part of the icon.
+        _statusDot.layer.borderWidth = 1.5;
+        _statusDot.layer.borderColor =
+            [UIColor secondarySystemGroupedBackgroundColor].CGColor;
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
@@ -303,33 +342,103 @@
         _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [_titleLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-        self.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 16, 0, 0);
+        // Separator aligned with the text column, as Browse.
+        self.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 44 + kIconTextGap, 0, 0);
+        UIStackView *text = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
+        text.axis = UILayoutConstraintAxisVertical;
+        text.alignment = UIStackViewAlignmentLeading;
+        text.spacing = 1.0;
+        text.translatesAutoresizingMaskIntoConstraints = NO;
+        [text setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        [self.contentView addSubview:_iconView];
+        [self.contentView addSubview:_letterLabel];
+        [self.contentView addSubview:text];
         [self.contentView addSubview:_statusDot];
-        [self.contentView addSubview:_titleLabel];
-        [self.contentView addSubview:_detailLabel];
         [NSLayoutConstraint activateConstraints:@[
-            [_statusDot.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
-            // Centered on the full row content (title + detail),
-            // not the title's first line, which sat visibly high.
-            [_statusDot.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [_statusDot.widthAnchor constraintEqualToConstant:8],
-            [_statusDot.heightAnchor constraintEqualToConstant:8],
-            [_titleLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:8],
-            // Compact like Browse List text (title 16 +
-            // meta 12): 6pt vertical padding, 1pt gap,
-            // ~50pt row. The old 8/2/8 + 56 floor read as
-            // empty next to Browse's icon-filled 64pt rows
-            // (Hui 2026-12-25 screenshot).
-            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:6],
-            [_titleLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
-            [_detailLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
-            [_detailLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
-            [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:1],
-            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-6],
-            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:50]
+            [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_iconView.widthAnchor constraintEqualToConstant:44],
+            [_iconView.heightAnchor constraintEqualToConstant:44],
+            // Browse List row: 44 tile + 10 top/bottom = 64.
+            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
+            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            [_letterLabel.centerXAnchor constraintEqualToAnchor:_iconView.centerXAnchor],
+            [_letterLabel.centerYAnchor constraintEqualToAnchor:_iconView.centerYAnchor],
+            // Health dot on the tile's bottom-right corner.
+            [_statusDot.trailingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:2],
+            [_statusDot.bottomAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:2],
+            [_statusDot.widthAnchor constraintEqualToConstant:10],
+            [_statusDot.heightAnchor constraintEqualToConstant:10],
+            [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
+            [text.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+            [text.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
+            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:64]
         ]];
     }
     return self;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    LCApplyIconBorder(_iconView);
+    _statusDot.layer.borderColor =
+        [UIColor secondarySystemGroupedBackgroundColor].CGColor;
+}
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    _iconToken = nil;
+    _iconView.image = nil;
+    _letterLabel.text = nil;
+    self.titleLabel.text = nil;
+    self.detailLabel.text = nil;
+    self.accessibilityLabel = nil;
+}
+- (void)showLetterTileForName:(NSString *)name {
+    NSString *initial = @"?";
+    if (name.length) {
+        NSRange first = [name rangeOfComposedCharacterSequenceAtIndex:0];
+        initial = [[name substringWithRange:first] uppercaseString];
+    }
+    _letterLabel.text = initial;
+    _letterLabel.hidden = NO;
+    _iconView.image = nil;
+    _iconView.tintColor = nil;
+    _iconView.backgroundColor = LCSourceLetterTileColor(name ?: @"");
+    LCApplyIconBorder(_iconView);
+}
+- (void)applySourceIconURL:(NSURL *)iconURL name:(NSString *)name {
+    NSString *token = iconURL.absoluteString;
+    // Same source reconfigured with its icon already up:
+    // keep it, no letter-tile flash.
+    if (token.length && [token isEqualToString:_iconToken] &&
+        _iconView.image && _letterLabel.hidden) {
+        return;
+    }
+    _iconToken = token;
+    UIImage *cached = [[LCUpdaterIconLoader sharedLoader]
+        cachedIconForURL:iconURL];
+    if (cached) {
+        _letterLabel.hidden = YES;
+        LCApplyIcon(_iconView, cached);
+        return;
+    }
+    [self showLetterTileForName:name];
+    if (token.length == 0) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterIconLoader sharedLoader] loadIconURL:iconURL
+        completion:^(UIImage *image) {
+        LCUpdaterSourceCell *cell = weakSelf;
+        if (!cell || ![cell->_iconToken isEqualToString:token] || !image) {
+            return; // stale reuse, or failure keeps letter tile
+        }
+        cell->_letterLabel.hidden = YES;
+        LCApplyIcon(cell->_iconView, image);
+    }];
 }
 - (void)setGitHubBadge:(BOOL)github {
     (void)github; // badge removed; section header carries the type

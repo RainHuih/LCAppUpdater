@@ -4355,6 +4355,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         name = baseURL.host.length ? baseURL.host : LCLocalized(@"Unnamed Source");
     }
     status.name = name;
+    // Source-level icon for the Manage row tile (AltStore
+    // top-level iconURL; some sources spell it sourceIcon).
+    status.iconURL = LCSafeURL(json[@"iconURL"], baseURL)
+        ?: LCSafeURL(json[@"sourceIcon"], baseURL)
+        ?: LCSafeURL(json[@"sourceicon"], baseURL);
     // A relative unlockURL/payURL resolves against the https
     // variant of the source URL: resolved against an
     // http-configured source it would inherit http and the
@@ -5032,6 +5037,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     status.name = repo.displayName.length ? repo.displayName : repo.fullName;
     status.isGitHub = YES;
     status.gitHubFullName = repo.fullName;
+    // Owner avatar as the Manage row tile icon.
+    NSString *owner = [repo.owner
+        stringByAddingPercentEncodingWithAllowedCharacters:
+            [NSCharacterSet URLPathAllowedCharacterSet]];
+    status.iconURL = owner.length
+        ? [NSURL URLWithString:[NSString stringWithFormat:
+              @"https://github.com/%@.png?size=96", owner]]
+        : nil;
     status.boundBundleIdentifier = repo.bundleIdentifier;
     // Seed from the persisted marker: a disabled source is never
     // fetched, and a failed fetch must not erase a known marker.

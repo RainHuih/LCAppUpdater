@@ -163,7 +163,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 50;
+    self.tableView.estimatedRowHeight = 64;
     [self refreshSelfUpdateBanner];
 }
 - (void)viewDidLayoutSubviews {
@@ -741,6 +741,8 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         LCUpdaterDisplayIdentityForStatus(status, _displayMap);
     cell.titleLabel.text = identity.wideDisplayName.length
         ? identity.wideDisplayName : status.name;
+    [cell applySourceIconURL:status.iconURL
+                        name:cell.titleLabel.text];
     BOOL github = indexPath.section == 2;
     [cell setGitHubBadge:github];
     [cell setHealth:LCUpdaterSourceHealthForStatus(status)];
@@ -800,7 +802,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     // Status / batch rows are single-line tile rows:
     // automatic dimension stretched them to ~93pt with the
     // label floating in blank space (Hui screenshot).
-    // Source rows keep automatic (two-line, >=50).
+    // Source rows keep automatic (icon tile, >=64).
     if (indexPath.section == 0 || indexPath.section == 3) {
         return LCScaledValue(44);
     }

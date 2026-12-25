@@ -159,6 +159,11 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @interface LCSourceStatus : NSObject
 @property (nonatomic, strong) NSURL *url;
 @property (nonatomic, copy) NSString *name;
+/// Source-level icon (AltStore top-level `iconURL`; GitHub:
+/// owner avatar), for the Manage row tile. nil when the
+/// source declares none — the row falls back to a letter
+/// tile. Display only.
+@property (nonatomic, strong, nullable) NSURL *iconURL;
 @property (nonatomic, assign) NSUInteger appCount;
 @property (nonatomic, copy) NSArray<LCSourceApp *> *apps;
 @property (nonatomic, copy, nullable) NSString *errorMessage;
