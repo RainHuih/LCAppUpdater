@@ -5198,8 +5198,6 @@ token:token
         BOOL clockClamped = parsed.clockClamped || merged.clockClamped;
         NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
             local, merged.entries, genuineKeys);
-        NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
-            local, merged.entries, genuineKeys);
         NSString *warning = nil;
         if (![strongSelf
                 rotateToNewGistWithEntries:merged.entries
@@ -5372,6 +5370,8 @@ token:token
                        message:droppedFailure];
             return;
         }
+        NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+            local, merged.entries, genuineKeys);
         NSString *warning = nil;
         if (![strongSelf
                 rotateToNewGistWithEntries:merged.entries
