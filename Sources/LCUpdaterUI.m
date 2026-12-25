@@ -1317,6 +1317,42 @@ void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
     }
 }
 
+void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
+    // Compact rows (~44pt, iOS Settings): 4pt vertical
+    // margins keep Dynamic Type growth while tightening
+    // the list; the 29pt icon tile sets the floor.
+    cell.preservesSuperviewLayoutMargins = NO;
+    cell.contentView.preservesSuperviewLayoutMargins = NO;
+    UIEdgeInsets margins = cell.contentView.layoutMargins;
+    margins.top = 4;
+    margins.bottom = 4;
+    // Left/right must be explicit: with preservesSuperview-
+    // LayoutMargins off, inherited margins are the plain-view
+    // default (~8pt), so row icons sat ~8pt from the card's
+    // left edge and chevron-less detail text (Account/Token)
+    // ~8pt from the right, while the header icon sits at
+    // 16pt (Hui device screenshots, beta.37). kCellMargin on
+    // the content view aligns both columns symmetrically;
+    // the cell's own right margin stays inherited so switches
+    // and chevrons keep their current trailing inset.
+    margins.left = kCellMargin;
+    margins.right = kCellMargin;
+    cell.contentView.layoutMargins = margins;
+    margins.right = cell.layoutMargins.right;
+    cell.layoutMargins = margins;
+    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
+    cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
+    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.numberOfLines = 2;
+    cell.imageView.image = nil; // callers that want an icon set it below
+    LCUpdaterHideCellIconTile(cell);
+    // Separator aligns with the text column (margin + 29pt
+    // icon tile + 12pt gap), iOS Settings style.
+    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 29 + 12, 0, 0);
+}
+
 void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView) {
     // Dynamic lookup keeps the iOS 15 deployment target building
     // against older SDKs; the selector guard turns a future

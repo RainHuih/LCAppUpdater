@@ -746,6 +746,10 @@ void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView);
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint);
 void LCUpdaterHideCellIconTile(UITableViewCell *cell);
+/// Shared iOS-Settings row styling: compact margins, 16pt
+/// title / 13pt detail, no stock image, tile hidden, separator
+/// aligned to the text column. Call before LCUpdaterSetCellIconTile.
+void LCUpdaterStyleSettingsCell(UITableViewCell *cell);
 UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
                                           UIStackView * _Nullable * _Nullable outStack,
                                           NSLayoutConstraint * _Nullable * _Nullable outHeight);

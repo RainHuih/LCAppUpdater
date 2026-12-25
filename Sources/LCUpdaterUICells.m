@@ -199,21 +199,22 @@
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        // No type badge: the section header already says JSON
+        // vs GitHub, and the pill ate subtitle width.
         _badgeLabel = [[UILabel alloc] init];
-        LCStyleTypeBadge(_badgeLabel, NO);
-        LCActivateFixedSize(_badgeLabel, kTypeBadgeWidth, kTypeBadgeHeight);
+        _badgeLabel.hidden = YES;
         _detailLabel = [[UILabel alloc] init];
-        _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
+        _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
         _detailLabel.textColor = [UIColor secondaryLabelColor];
-        _detailLabel.numberOfLines = 2; // 1.5.0: was 3 (URL line dropped)
+        _detailLabel.numberOfLines = 1;
         _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _detailLabel.adjustsFontForContentSizeCategory = YES;
         _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [_titleLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        self.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 16, 0, 0);
         [self.contentView addSubview:_statusDot];
         [self.contentView addSubview:_titleLabel];
-        [self.contentView addSubview:_badgeLabel];
         [self.contentView addSubview:_detailLabel];
         [NSLayoutConstraint activateConstraints:@[
             [_statusDot.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
@@ -222,24 +223,19 @@
             [_statusDot.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
             [_statusDot.widthAnchor constraintEqualToConstant:8],
             [_statusDot.heightAnchor constraintEqualToConstant:8],
-            [_titleLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:10],
-            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kAppCellPaddingY],
-            [_titleLabel.trailingAnchor constraintEqualToAnchor:_badgeLabel.leadingAnchor constant:-8],
-            [_badgeLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
-            [_badgeLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+            [_titleLabel.leadingAnchor constraintEqualToAnchor:_statusDot.trailingAnchor constant:8],
+            [_titleLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:8],
+            [_titleLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
             [_detailLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
-            // Trailing stops at the badge's leading edge: the badge
-            // is centered on the full row now, so detail text
-            // extending under it would overprint the badge.
-            [_detailLabel.trailingAnchor constraintEqualToAnchor:_badgeLabel.leadingAnchor constant:-8],
-            [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:5],
-            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kAppCellPaddingY]
+            [_detailLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
+            [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
+            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8]
         ]];
     }
     return self;
 }
 - (void)setGitHubBadge:(BOOL)github {
-    LCStyleTypeBadge(self.badgeLabel, github);
+    (void)github; // badge removed; section header carries the type
 }
 - (void)setHealth:(LCUpdaterSourceHealth)health {
     UIColor *color = [UIColor systemGreenColor];

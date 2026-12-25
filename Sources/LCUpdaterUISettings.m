@@ -255,6 +255,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:reuseID];
     }
+    LCUpdaterStyleSettingsCell(cell);
+    // No icon tile on choice rows: text sits at the plain
+    // 16pt margin, so the separator follows it.
+    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin, 0, 0);
     cell.textLabel.text = _options[(NSUInteger)indexPath.row];
     cell.textLabel.numberOfLines = 0;
     cell.textLabel.lineBreakMode = NSLineBreakByWordWrapping;
@@ -312,7 +316,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.title = LCLocalized(@"Translation");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 52;
+    self.tableView.estimatedRowHeight = 44;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -345,11 +349,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
                                       reuseIdentifier:@"tr"];
     }
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.textLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    // Shared style also hides any tile left by reuse (all rows
+    // share the @"tr" identifier); each branch sets its tile.
+    LCUpdaterStyleSettingsCell(cell);
     cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.accessoryView = nil;
@@ -359,6 +361,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Master switch, default off: while off there is no
         // auto-translation and no Translate entry anywhere;
         // provider/key/model below stay editable and retained.
+        LCUpdaterSetCellIconTile(cell, @"character.bubble",
+                                 [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"Enable Translation");
         cell.detailTextLabel.text = nil;
         UISwitch *toggle = [[UISwitch alloc] init];
@@ -371,15 +375,21 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else if (indexPath.section == 1) {
+        LCUpdaterSetCellIconTile(cell, @"trash",
+                                 [UIColor systemRedColor]);
         cell.textLabel.text = LCLocalized(@"Clear Translation Cache");
         cell.textLabel.textColor = [UIColor systemRedColor];
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
     } else if (indexPath.row == 1) {
+        LCUpdaterSetCellIconTile(cell, @"building.2",
+                                 [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"Provider");
         cell.detailTextLabel.text =
             [self providerDisplayName:LCUpdaterTranslationProvider()];
     } else if (indexPath.row == 2) {
+        LCUpdaterSetCellIconTile(cell, @"key.fill",
+                                 [UIColor systemOrangeColor]);
         cell.textLabel.text = @"API Key";
         // A stored-but-unusable key (bound to another origin,
         // or plaintext) must be visible, not "Not configured":
@@ -413,10 +423,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 break;
         }
     } else if (indexPath.row == 3) {
+        LCUpdaterSetCellIconTile(cell, @"link",
+                                 [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"API Base URL");
         cell.detailTextLabel.text = LCUpdaterTranslationBaseURL()
             ?: LCLocalized(@"Not configured");
     } else {
+        LCUpdaterSetCellIconTile(cell, @"cpu",
+                                 [UIColor systemPurpleColor]);
         cell.textLabel.text = LCLocalized(@"Model");
         cell.detailTextLabel.text = _fetchingModels
             ? LCLocalized(@"Loading Models…")
@@ -950,6 +964,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                 forAxis:UILayoutConstraintAxisHorizontal];
     }
+    version.lineBreakMode = NSLineBreakByTruncatingMiddle;
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[name, version, state]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 2.0;
@@ -984,11 +999,36 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Check / Update lives on the header card's right side; no
     // separate Check row in the LCAppUpdater section below.
     BOOL canUpdate = info.isNewer && !_checkingUpdate;
-    UIButton *action = LCMakeAdaptivePillButton(
-        _checkingUpdate ? LCLocalized(@"Checking…")
-            : (canUpdate ? LCLocalized(@"Update")
-                         : LCLocalized(@"Check Updates")),
-        canUpdate ? LCPillStylePrimary : LCPillStyleSecondary);
+    // Compact header action: circular refresh button normally,
+    // primary Update pill only when an update exists. A wide
+    // "Check Updates" pill squeezed the version label.
+    UIButton *action;
+    if (canUpdate) {
+        action = LCMakeAdaptivePillButton(LCLocalized(@"Update"),
+                                          LCPillStylePrimary);
+    } else {
+        action = [UIButton buttonWithType:UIButtonTypeCustom];
+        UIButtonConfiguration *cfg =
+            [UIButtonConfiguration plainButtonConfiguration];
+        cfg.image = [UIImage systemImageNamed:@"arrow.clockwise"
+                            withConfiguration:
+                                [UIImageSymbolConfiguration
+                                    configurationWithPointSize:15
+                                                        weight:
+                                                            UIImageSymbolWeightSemibold]];
+        cfg.background.backgroundColor =
+            [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
+        cfg.background.cornerRadius = 18;
+        cfg.baseForegroundColor = [UIColor systemBlueColor];
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
+        if (_checkingUpdate) { cfg.showsActivityIndicator = YES; }
+        action.configuration = cfg;
+        action.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [action.widthAnchor constraintEqualToConstant:36],
+            [action.heightAnchor constraintEqualToConstant:36]
+        ]];
+    }
     action.enabled = !_checkingUpdate;
     [action addTarget:self
                action:canUpdate ? @selector(installPluginUpdate)
@@ -1103,39 +1143,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
 }
 - (void)styleSettingsCell:(UITableViewCell *)cell {
-    // Compact rows (~44pt, iOS Settings): 4pt vertical
-    // margins keep Dynamic Type growth while tightening
-    // the list; the 29pt icon tile sets the floor.
-    cell.preservesSuperviewLayoutMargins = NO;
-    cell.contentView.preservesSuperviewLayoutMargins = NO;
-    UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.top = 4;
-    margins.bottom = 4;
-    // Left/right must be explicit: with preservesSuperview-
-    // LayoutMargins off, inherited margins are the plain-view
-    // default (~8pt), so row icons sat ~8pt from the card's
-    // left edge and chevron-less detail text (Account/Token)
-    // ~8pt from the right, while the header icon sits at
-    // 16pt (Hui device screenshots, beta.37). kCellMargin on
-    // the content view aligns both columns symmetrically;
-    // the cell's own right margin stays inherited so switches
-    // and chevrons keep their current trailing inset.
-    margins.left = kCellMargin;
-    margins.right = kCellMargin;
-    cell.contentView.layoutMargins = margins;
-    margins.right = cell.layoutMargins.right;
-    cell.layoutMargins = margins;
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.textLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 2;
-    cell.imageView.image = nil; // callers that want an icon set it below
-    LCUpdaterHideCellIconTile(cell);
-    // Separator aligns with the text column (margin + 29pt
-    // icon tile + 12pt gap), iOS Settings style.
-    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 29 + 12, 0, 0);
+    LCUpdaterStyleSettingsCell(cell);
 }
 /// Leading icon tile for a Settings row. Call after
 /// styleSettingsCell:.
@@ -1842,13 +1850,15 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     for (NSUInteger value = 0; value <= 3; value++) {
         [labels addObject:value == 0
-            ? LCLocalized(@"0 (delete all, installed or not)")
-            : [NSString stringWithFormat:@"%lu", (unsigned long)value]];
+            ? LCLocalized(@"None")
+            : (value == 1 ? LCLocalized(@"1 IPA")
+                          : LCLocalizedFormat(@"%lu IPAs",
+                                              (unsigned long)value))];
     }
     __weak typeof(self) weakSelf = self;
     LCUpdaterChoiceViewController *choice = [[LCUpdaterChoiceViewController alloc]
         initWithTitle:LCLocalized(@"Keep IPAs")
-               footer:nil
+               footer:LCLocalized(@"None deletes every downloaded IPA after install, installed or not.")
               options:labels
         selectedIndex:(NSInteger)MIN(current, 3)
              onSelect:^(NSInteger index) {

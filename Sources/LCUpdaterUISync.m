@@ -7,28 +7,13 @@
 
 #pragma mark - Shared helpers
 
-/// Replicates the private styleSettingsCell: in
-/// LCUpdaterUISettings.m (16pt side margins, 5pt vertical).
+/// Shared Settings row style (margins, fonts, separator inset,
+/// icon-tile reset); Sync rows additionally reset accessory and
+/// selection state, which callers opt back into per row.
 static void LCSyncStyleCell(UITableViewCell *cell) {
-    cell.preservesSuperviewLayoutMargins = NO;
-    cell.contentView.preservesSuperviewLayoutMargins = NO;
-    UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.top = 5;
-    margins.bottom = 5;
-    margins.left = kCellMargin;
-    margins.right = kCellMargin;
-    cell.contentView.layoutMargins = margins;
-    margins.right = cell.layoutMargins.right;
-    cell.layoutMargins = margins;
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    LCUpdaterStyleSettingsCell(cell);
     cell.textLabel.textColor = [UIColor labelColor];
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 2;
-    cell.imageView.image = nil;
-    LCUpdaterHideCellIconTile(cell);
+    cell.textLabel.textAlignment = NSTextAlignmentNatural;
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -55,10 +40,23 @@ static NSString *LCSyncDeviceLabel(void) {
         [name isEqualToString:@"iPad"]) {
         NSString *suffix = [LCUpdaterGistSync sharedSync].shortDeviceId;
         if (suffix.length) {
-            return [NSString stringWithFormat:@"%@ (%@)", name, suffix];
+            return [NSString stringWithFormat:@"%@ %@", name, suffix];
         }
     }
     return name;
+}
+
+/// Compact "Dec 25, 10:32 AM" for the Last Sync row: the
+/// medium-style LCFormatDateTime wrapped to two lines once the
+/// device label was appended.
+static NSString *LCSyncShortDateTime(NSDate *date) {
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.locale = LCUpdaterUILocale();
+    fmt.dateFormat = [NSDateFormatter
+        dateFormatFromTemplate:@"MMM d j:mm"
+                       options:0
+                        locale:fmt.locale];
+    return [fmt stringFromDate:date];
 }
 
 static void LCSyncSetIcon(UITableViewCell *cell, NSString *symbol,
@@ -228,6 +226,7 @@ static NSString *LCSyncTokenMessage(void) {
 static const NSInteger kLCSyncFieldTag = 3501;
 static const NSInteger kLCSyncStrengthTag = 3502;
 static const NSInteger kLCSyncWarningTag = 3503;
+static const NSInteger kLCSyncActionButtonTag = 3504;
 
 /// Secure field filling the cell at the Settings margins.
 /// The field is created once per cell (tag) and reconfigured on
@@ -353,6 +352,42 @@ static void LCSyncConfigureWarningCell(UITableViewCell *cell,
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
 }
 
+/// Centered 200x40 pill for the password form's action row.
+/// The full-width centered text row read as a giant button
+/// (Hui, beta.9); the cell keeps its inset-grouped card look
+/// and the pill sits inside it. Created once per cell (tag)
+/// and reconfigured on reuse by the view controller.
+static UIButton *LCSyncActionButtonInCell(UITableViewCell *cell) {
+    UIButton *button = (UIButton *)
+        [cell.contentView viewWithTag:kLCSyncActionButtonTag];
+    if (!button) {
+        button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.tag = kLCSyncActionButtonTag;
+        button.translatesAutoresizingMaskIntoConstraints = NO;
+        button.titleLabel.font =
+            LCScaledFont(16, UIFontWeightSemibold);
+        button.titleLabel.adjustsFontForContentSizeCategory = YES;
+        button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [cell.contentView addSubview:button];
+        [NSLayoutConstraint activateConstraints:@[
+            [button.centerXAnchor
+                constraintEqualToAnchor:cell.contentView.centerXAnchor],
+            [button.widthAnchor constraintEqualToConstant:200],
+            [button.heightAnchor constraintEqualToConstant:40],
+            [button.topAnchor
+                constraintEqualToAnchor:cell.contentView.topAnchor
+                               constant:8],
+            [button.bottomAnchor
+                constraintEqualToAnchor:cell.contentView.bottomAnchor
+                               constant:-8],
+        ]];
+    }
+    cell.textLabel.text = nil;
+    cell.detailTextLabel.text = nil;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return button;
+}
+
 #pragma mark - Change / reset password form
 
 typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
@@ -475,27 +510,12 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
               reuseIdentifier:@"syncpwaction"];
         }
         LCSyncStyleCell(cell);
-        cell.textLabel.text = _busy
-            ? LCLocalized(@"Working…")
-            : (_mode == LCSyncPasswordModeChange
-                   ? LCLocalized(@"Change Password")
-                   : (_mode == LCSyncPasswordModeReset
-                          ? LCLocalized(@"Reset Password")
-                          : LCLocalized(@"Enable Cloud Sync")));
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        BOOL valid = [self formValid];
-        cell.textLabel.textColor = valid ? [UIColor systemBlueColor]
-                                         : [UIColor tertiaryLabelColor];
-        cell.selectionStyle = valid
-            ? UITableViewCellSelectionStyleDefault
-            : UITableViewCellSelectionStyleNone;
-        if (_busy) {
-            UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
-                initWithActivityIndicatorStyle:
-                    UIActivityIndicatorViewStyleMedium];
-            [spinner startAnimating];
-            cell.accessoryView = spinner;
-        }
+        UIButton *button = LCSyncActionButtonInCell(cell);
+        [button removeTarget:self action:NULL
+            forControlEvents:UIControlEventTouchUpInside];
+        [button addTarget:self action:@selector(actionButtonTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [self configureActionButton:button];
         _actionCell = cell;
         return cell;
     }
@@ -601,16 +621,54 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     [self refreshActionCell];
 }
 
+- (void)actionButtonTapped:(UIButton *)button {
+    [self submit];
+}
+
+/// Title/state for the action pill, shared by cell creation
+/// and live refresh while typing. Busy keeps the blue fill
+/// with a spinner; invalid is gray and disabled.
+- (void)configureActionButton:(UIButton *)button {
+    BOOL valid = [self formValid];
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration filledButtonConfiguration];
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    config.background.cornerRadius = 20;
+    config.title = _busy
+        ? LCLocalized(@"Working…")
+        : (_mode == LCSyncPasswordModeChange
+               ? LCLocalized(@"Change Password")
+               : (_mode == LCSyncPasswordModeReset
+                      ? LCLocalized(@"Reset Password")
+                      : LCLocalized(@"Enable Cloud Sync")));
+    if (valid || _busy) {
+        config.baseBackgroundColor = [UIColor systemBlueColor];
+        config.baseForegroundColor = [UIColor whiteColor];
+    } else {
+        config.baseBackgroundColor =
+            [UIColor tertiarySystemFillColor];
+        config.baseForegroundColor = [UIColor secondaryLabelColor];
+    }
+    config.showsActivityIndicator = _busy;
+    button.configuration = config;
+    // After configuration: assigning it resets the title font.
+    button.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    button.enabled = valid && !_busy;
+    button.accessibilityLabel = config.title;
+}
+
 - (void)refreshActionCell {
     UITableViewCell *cell = _actionCell;
     if (!cell) {
         return;
     }
-    BOOL valid = [self formValid];
-    cell.textLabel.textColor = valid ? [UIColor systemBlueColor]
-                                     : [UIColor tertiaryLabelColor];
-    cell.selectionStyle = valid ? UITableViewCellSelectionStyleDefault
-                                : UITableViewCellSelectionStyleNone;
+    UIButton *button = (UIButton *)
+        [cell.contentView viewWithTag:kLCSyncActionButtonTag];
+    if (button) {
+        [self configureActionButton:button];
+    }
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
@@ -1050,9 +1108,12 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             cell.textLabel.text = LCLocalized(@"Last Sync");
             cell.detailTextLabel.text = sync.lastSyncDate
                 ? [NSString stringWithFormat:@"%@ · %@",
-                                             LCFormatDateTime(sync.lastSyncDate),
+                                             LCSyncShortDateTime(sync.lastSyncDate),
                                              LCSyncDeviceLabel()]
                 : LCLocalized(@"Never");
+            cell.detailTextLabel.numberOfLines = 1;
+            cell.detailTextLabel.lineBreakMode =
+                NSLineBreakByTruncatingTail;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }

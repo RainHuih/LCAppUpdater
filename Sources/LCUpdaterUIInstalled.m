@@ -3290,7 +3290,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [self.tableView registerClass:[LCUpdaterEmptyCell class]
            forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 60;
+    self.tableView.estimatedRowHeight = 44;
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(reloadEntries)
             name:LCUpdaterSnapshotDidRefreshNotification object:nil];
@@ -3360,15 +3360,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"ignored"];
     }
+    LCUpdaterStyleSettingsCell(cell);
+    LCUpdaterSetCellIconTile(cell, @"bell.slash", [UIColor systemOrangeColor]);
     NSString *bundleID = _bundleIdentifiers[indexPath.row];
     NSDictionary *entry = _entries[bundleID];
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.text = entry[@"appName"] ?: bundleID;
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 2;
     cell.detailTextLabel.text = bundleID;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return cell;
@@ -3410,7 +3406,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [self.tableView registerClass:[LCUpdaterEmptyCell class]
            forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 60;
+    self.tableView.estimatedRowHeight = 44;
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(reloadEntries)
             name:LCUpdaterSnapshotDidRefreshNotification object:nil];
@@ -3479,15 +3475,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"followed"];
     }
+    LCUpdaterStyleSettingsCell(cell);
+    LCUpdaterSetCellIconTile(cell, @"star.fill", [UIColor systemYellowColor]);
     NSString *bundleID = _bundleIdentifiers[indexPath.row];
     NSDictionary *entry = _entries[bundleID];
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.text = entry[@"appName"] ?: bundleID;
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 2;
     cell.detailTextLabel.text = bundleID;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return cell;

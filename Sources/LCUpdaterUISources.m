@@ -16,6 +16,23 @@ static LCUpdaterSourceHealth LCUpdaterSourceHealthForStatus(LCSourceStatus *stat
     return LCUpdaterSourceHealthHealthy;
 }
 
+/// Compact relative time for source rows/footer: 2m / 3h / 5d,
+/// no seconds precision.
+static NSString *LCShortRelativeAgo(NSDate *date) {
+    if (!date) { return nil; }
+    NSTimeInterval elapsed = MAX(0, [[NSDate date] timeIntervalSinceDate:date]);
+    if (elapsed < 3600) {
+        return LCLocalizedFormat(@"%lum ago",
+                                 (unsigned long)MAX(1, elapsed / 60));
+    }
+    if (elapsed < 86400) {
+        return LCLocalizedFormat(@"%luh ago",
+                                 (unsigned long)(elapsed / 3600));
+    }
+    return LCLocalizedFormat(@"%lud ago",
+                             (unsigned long)(elapsed / 86400));
+}
+
 LCGitHubRepo *LCUpdaterRepoForStatus(LCSourceStatus *status) {
     if (!status.isGitHub || status.gitHubFullName.length == 0) {
         return nil;
@@ -146,7 +163,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sourcesChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 76;
+    self.tableView.estimatedRowHeight = 56;
     [self refreshSelfUpdateBanner];
 }
 - (void)viewDidLayoutSubviews {
@@ -616,7 +633,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         NSString *token = [[LCUpdaterService sharedService] gitHubToken];
-        NSString *refresh = _snapshot.refreshedAt ? LCLocalizedFormat(@"Last refresh: %@", LCFormatRefreshText(_snapshot.refreshedAt)) : LCLocalized(@"Not refreshed yet");
+        NSString *refresh = _snapshot.refreshedAt ? LCLocalizedFormat(@"Last refresh: %@", LCShortRelativeAgo(_snapshot.refreshedAt)) : LCLocalized(@"Not refreshed yet");
         return LCLocalizedFormat(@"%@\nGitHub Token: %@", refresh, token.length ? LCLocalized(@"Configured") : LCLocalized(@"Not configured (60 requests/hour)"));
     }
     return nil;
@@ -628,6 +645,8 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"st"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell, @"tray.full", [UIColor systemBlueColor]);
         NSUInteger json = _snapshot.jsonStatuses.count;
         NSUInteger gh = _snapshot.gitHubStatuses.count;
         cell.textLabel.text = LCLocalizedFormat(@"JSON sources: %lu · GitHub repos: %lu", (unsigned long)json, (unsigned long)gh);
@@ -641,13 +660,10 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:isCopy ? @"srccopy" : @"srcimport"];
         }
-        cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell, isCopy ? @"doc.on.clipboard" : @"clipboard", [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(isCopy ? @"Copy Sources" : @"Import Sources");
         cell.textLabel.textColor = [UIColor systemBlueColor];
-        UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
-        cell.imageView.image = [UIImage systemImageNamed:isCopy ? @"doc.on.clipboard" : @"clipboard" withConfiguration:config];
-        cell.imageView.tintColor = [UIColor systemBlueColor];
         return cell;
     }
     NSArray<LCSourceStatus *> *items = indexPath.section == 1 ? _snapshot.jsonStatuses : _snapshot.gitHubStatuses;
@@ -702,11 +718,13 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     BOOL github = indexPath.section == 2;
     [cell setGitHubBadge:github];
     [cell setHealth:LCUpdaterSourceHealthForStatus(status)];
-    NSMutableArray *lines = [NSMutableArray array];
-    // Row subtitle: health status · app count · last success
-    // (relative). Full times live on the source detail page.
+    // Compact single-line subtitle: "145 apps · 2m ago".
+    // Abnormal states lead the line; Normal is dropped (the
+    // green dot already says it). Full detail stays in the
+    // accessibility label and on the source detail page.
     NSMutableArray *meta = [NSMutableArray array];
-    NSString *healthState = LCLocalized(@"Normal");
+    NSMutableArray *spoken = [NSMutableArray array];
+    NSString *healthState = nil;
     if (!status.enabled) {
         healthState = LCLocalized(@"Disabled");
     } else if (status.usedCache) {
@@ -714,29 +732,37 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     } else if (status.errorMessage.length) {
         healthState = LCLocalized(@"Failed to Load");
     }
-    [meta addObject:healthState];
-    [meta addObject:LCLocalizedFormat(@"Apps: %lu", (unsigned long)status.appCount)];
+    if (healthState) {
+        [meta addObject:healthState];
+        [spoken addObject:healthState];
+    }
+    [meta addObject:LCLocalizedFormat(@"%lu apps",
+                                      (unsigned long)status.appCount)];
+    [spoken addObject:LCLocalizedFormat(@"Apps: %lu",
+                                        (unsigned long)status.appCount)];
     // lastRefresh is the last attempt (set even when serving cache
     // after a failure); only lastSuccessAt is a success time.
     NSDate *lastSuccess = status.lastSuccessAt;
     if (lastSuccess) {
-        [meta addObject:LCLocalizedFormat(@"Last success: %@",
-                                          LCFormatRelativeAgo(lastSuccess))];
+        [meta addObject:LCShortRelativeAgo(lastSuccess)];
+        [spoken addObject:LCLocalizedFormat(@"Last success: %@",
+                                            LCFormatRelativeAgo(lastSuccess))];
     } else {
-        [meta addObject:LCLocalized(@"Last success: never")];
+        [spoken addObject:LCLocalized(@"Last success: never")];
     }
     if (status.boundBundleIdentifier.length) {
-        [meta addObject:LCLocalizedFormat(@"Linked to %@", status.boundBundleIdentifier)];
-    }
-    if (meta.count) {
-        [lines addObject:[meta componentsJoinedByString:@" · "]];
+        [spoken addObject:LCLocalizedFormat(@"Linked to %@",
+                                            status.boundBundleIdentifier)];
     }
     if (status.errorMessage.length) {
-        [lines addObject:status.errorMessage];
+        [spoken addObject:status.errorMessage];
     }
-    cell.detailLabel.text = [lines componentsJoinedByString:@"\n"];
-    cell.detailLabel.textColor = (status.errorMessage.length || status.usedCache) ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
-    NSString *spokenDetail = [lines componentsJoinedByString:@", "];
+    cell.detailLabel.text = [meta componentsJoinedByString:@" · "];
+    cell.detailLabel.textColor = (status.errorMessage.length || status.usedCache)
+        ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+    cell.titleLabel.textColor = status.enabled
+        ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+    NSString *spokenDetail = [spoken componentsJoinedByString:@", "];
     cell.accessibilityLabel = spokenDetail.length
         ? [NSString stringWithFormat:@"%@, %@", identity.accessibleLabel, spokenDetail]
         : identity.accessibleLabel;
@@ -954,7 +980,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 76;
+    self.tableView.estimatedRowHeight = 44;
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _refresh = [[UIRefreshControl alloc] init];
@@ -1381,10 +1407,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"info"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
-        cell.textLabel.font = LCScaledFont(15, UIFontWeightMedium);
-        cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.detailTextLabel.numberOfLines = 2;
+        LCUpdaterStyleSettingsCell(cell);
+        NSString *infoSymbol = @[@"link", @"checkmark.circle", @"clock",
+            @"exclamationmark.triangle", @"xmark.circle"][(NSUInteger)MIN(indexPath.row, 4)];
+        LCUpdaterSetCellIconTile(cell, infoSymbol,
+            indexPath.row == 4 && _status.errorMessage.length
+                ? [UIColor systemOrangeColor] : [UIColor systemBlueColor]);
         if (indexPath.row == 0) {
             LCUpdaterSourceDisplayIdentity *identity =
                 LCUpdaterDisplayIdentityForStatus(_status, _displayMap);
@@ -1427,17 +1455,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"manage"];
-            cell.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
-            cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
         }
         cell.textLabel.textColor = [UIColor labelColor];
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.accessoryView = nil;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSourceManageRow rowKind =
             (LCUpdaterSourceManageRow)[self manageRowKinds][(NSUInteger)indexPath.row].integerValue;
         if (rowKind == LCUpdaterSourceManageRowEnabled) {
+            LCUpdaterSetCellIconTile(cell, @"power", [UIColor systemGreenColor]);
             cell.textLabel.text = LCLocalized(@"Enabled");
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             UISwitch *toggle = [[UISwitch alloc] init];
@@ -1447,19 +1475,23 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             toggle.accessibilityLabel = LCLocalized(@"Enabled");
             cell.accessoryView = toggle;
         } else if (rowKind == LCUpdaterSourceManageRowImportTweak) {
+            LCUpdaterSetCellIconTile(cell, @"shippingbox", [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Import as Tweak");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (rowKind == LCUpdaterSourceManageRowBind) {
+            LCUpdaterSetCellIconTile(cell, @"link", [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Link Installed App");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.detailTextLabel.text = _repo.bundleIdentifier.length ? _repo.bundleIdentifier : LCLocalized(@"Not Linked");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (rowKind == LCUpdaterSourceManageRowRetry) {
+            LCUpdaterSetCellIconTile(cell, @"arrow.clockwise", [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Retry This Source");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.detailTextLabel.text = LCLocalized(@"Reloads only this source, not the others");
         } else {
+            LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);
             cell.textLabel.text = _status.isGitHub ? LCLocalized(@"Delete Repository") : LCLocalized(@"Delete Source");
             cell.textLabel.textColor = [UIColor systemRedColor];
         }

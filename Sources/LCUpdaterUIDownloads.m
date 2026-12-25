@@ -800,10 +800,12 @@ void LCUpdaterInstallArchivedIPA(
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"clear"];
     }
+    LCUpdaterStyleSettingsCell(cell);
+    LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);
     cell.textLabel.text = LCLocalized(@"Clear All Downloads");
     cell.textLabel.textColor = [UIColor systemRedColor];
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
     return cell;
 }
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {

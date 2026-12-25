@@ -193,6 +193,8 @@ static void LCUpdaterStorageDeleteItems(
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Storage");
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 44;
     [[NSNotificationCenter defaultCenter]
         addObserver:self
            selector:@selector(downloadsDidChange:)
@@ -465,23 +467,14 @@ static void LCUpdaterStorageDeleteItems(
                 initWithStyle:UITableViewCellStyleValue1
               reuseIdentifier:@"total"];
         }
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell, @"internaldrive", [UIColor systemBlueColor]);
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.text = LCLocalized(@"Total");
         cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        cell.textLabel.adjustsFontForContentSizeCategory = YES;
         cell.detailTextLabel.text = _loaded
             ? LCFormatSize(@([self grandTotalBytes])) : @"…";
-        cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-        cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
         cell.accessoryType = UITableViewCellAccessoryNone;
-        UIImageSymbolConfiguration *config =
-            [UIImageSymbolConfiguration
-                configurationWithPointSize:17
-                                    weight:UIImageSymbolWeightMedium];
-        cell.imageView.image = [UIImage systemImageNamed:@"internaldrive"
-                                       withConfiguration:config];
-        cell.imageView.contentMode = UIViewContentModeCenter;
-        cell.imageView.tintColor = [UIColor systemBlueColor];
         return cell;
     }
     LCUpdaterStorageCategory category =
@@ -496,18 +489,15 @@ static void LCUpdaterStorageDeleteItems(
           reuseIdentifier:@"category"];
     }
     BOOL cleanable = _loaded && !_cleaning && summary.eligibleCount > 0;
+    LCUpdaterStyleSettingsCell(cell);
+    LCUpdaterSetCellIconTile(cell, [self symbolForCategory:category],
+        cleanable ? [UIColor systemBlueColor] : [UIColor systemGrayColor]);
     cell.selectionStyle = cleanable
         ? UITableViewCellSelectionStyleDefault
         : UITableViewCellSelectionStyleNone;
     cell.textLabel.text = [self titleForCategory:category];
-    cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
-    cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.textColor = cleanable
         ? [UIColor labelColor] : [UIColor secondaryLabelColor];
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
-    cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 2;
     if (!_loaded || !summary) {
         cell.detailTextLabel.text = @"…";
     } else {
@@ -526,16 +516,6 @@ static void LCUpdaterStorageDeleteItems(
     cell.accessoryType = cleanable
         ? UITableViewCellAccessoryDisclosureIndicator
         : UITableViewCellAccessoryNone;
-    UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration
-            configurationWithPointSize:17
-                                weight:UIImageSymbolWeightMedium];
-    cell.imageView.image =
-        [UIImage systemImageNamed:[self symbolForCategory:category]
-                withConfiguration:config];
-    cell.imageView.contentMode = UIViewContentModeCenter;
-    cell.imageView.tintColor = cleanable
-        ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
     return cell;
 }
 
