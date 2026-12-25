@@ -162,8 +162,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     NSArray<NSNumber *> *_sectionKinds;
     UIView *_summaryRow;
     UILabel *_summaryLabel;
-    UIButton *_updateAllButton;
-    BOOL _startingUpdateAll;
     NSUInteger _counts[4];
     UIView *_headerContainer;
     UIScrollView *_pillScrollView;
@@ -256,9 +254,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
     UIView *pillRow = LCUpdaterPillRowWithControl(_pillScrollView, _sortLayoutControl);
-    // Summary line + Update All, above the pill row. The
-    // button lives here (not only in the table's Updates
-    // Available header) so the flat grid keeps it too.
+    // Summary line above the pill row.
     // Hidden until the first snapshot: "0 updates" before
     // anything is read would be a false claim.
     _summaryRow = [[UIView alloc] init];
@@ -272,18 +268,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _summaryLabel.numberOfLines = 1;
     _summaryLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [_summaryRow addSubview:_summaryLabel];
-    _updateAllButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
-    _updateAllButton.translatesAutoresizingMaskIntoConstraints = NO;
-    _updateAllButton.titleLabel.font =
-        LCScaledFont(13, UIFontWeightSemibold);
-    _updateAllButton.titleLabel.adjustsFontForContentSizeCategory = YES;
-    [_updateAllButton setTitle:LCLocalized(@"Update All")
-                      forState:UIControlStateNormal];
-    _updateAllButton.hidden = YES;
-    [_updateAllButton addTarget:self
-                         action:@selector(updateAllTapped)
-               forControlEvents:UIControlEventTouchUpInside];
-    [_summaryRow addSubview:_updateAllButton];
     [NSLayoutConstraint activateConstraints:@[
         [_summaryRow.heightAnchor constraintGreaterThanOrEqualToConstant:28],
         [_summaryLabel.leadingAnchor
@@ -291,15 +275,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         [_summaryLabel.centerYAnchor
             constraintEqualToAnchor:_summaryRow.centerYAnchor],
         [_summaryLabel.trailingAnchor
-            constraintLessThanOrEqualToAnchor:_updateAllButton.leadingAnchor
-                                     constant:-12],
-        [_updateAllButton.trailingAnchor
-            constraintEqualToAnchor:_summaryRow.trailingAnchor constant:-16],
-        [_updateAllButton.centerYAnchor
-            constraintEqualToAnchor:_summaryRow.centerYAnchor],
-        [_updateAllButton.leadingAnchor
-            constraintGreaterThanOrEqualToAnchor:_summaryRow.leadingAnchor
-                                        constant:16],
+            constraintLessThanOrEqualToAnchor:_summaryRow.trailingAnchor
+                                     constant:-16],
     ]];
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
     if (nativeEmbedded) {
@@ -934,69 +911,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         @"%lu updates · %lu installed",
         (unsigned long)updateCount, (unsigned long)installedCount);
     _summaryRow.hidden = NO;
-    // Update All only when at least one update can actually
-    // start; updates with no allowed download keep the
-    // count honest but must not offer a dead button.
-    _updateAllButton.hidden = [self actionableUpdateMatches].count == 0;
-    _updateAllButton.enabled = !_startingUpdateAll;
-}
-
-/// Update-available matches that startUpdateForMatch:
-/// would accept (same gate as the row Update pill),
-/// deduped by bundle ID so one app listed twice in the
-/// snapshot cannot start twice from one tap.
-- (NSArray<LCAppUpdateMatch *> *)actionableUpdateMatches {
-    NSMutableArray<LCAppUpdateMatch *> *result = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    for (LCAppUpdateMatch *match in _snapshot.updates ?: @[]) {
-        if (!match.hasUpdate || match.ignored) {
-            continue;
-        }
-        NSString *key = match.installed.bundleIdentifier.lowercaseString
-            ?: match.installed.bundlePath ?: @"";
-        if ([seen containsObject:key]) {
-            continue;
-        }
-        LCUpdaterTargetResolution *resolution =
-            LCUpdaterResolutionForMatch(match);
-        if (!resolution.hasAllowedDownload ||
-            !LCUpdaterTargetVersionForResolution(resolution)) {
-            continue;
-        }
-        [seen addObject:key];
-        [result addObject:match];
-    }
-    return result;
-}
-
-/// No batch mechanism exists to call: sequentially start
-/// each actionable match through the existing per-app
-/// handler. Each start keeps its own confirmation/
-/// progress flow (startUpdateForMatch: requires
-/// confirmation), and the download layer's in-flight
-/// registry dedupes a repeat start of the same
-/// bundle+version, so a second tap cannot duplicate a
-/// flow already running. _startingUpdateAll only guards
-/// re-entry during this synchronous loop; it is not held
-/// across the async flows, whose completion this file
-/// cannot observe.
-- (void)updateAllTapped {
-    if (_startingUpdateAll) {
-        return;
-    }
-    NSArray<LCAppUpdateMatch *> *matches =
-        [self actionableUpdateMatches];
-    if (matches.count == 0) {
-        [self refreshSummary];
-        return;
-    }
-    _startingUpdateAll = YES;
-    _updateAllButton.enabled = NO;
-    for (LCAppUpdateMatch *match in matches) {
-        [self startUpdateForMatch:match];
-    }
-    _startingUpdateAll = NO;
-    [self refreshSummary];
 }
 
 /// Table row -> item through the section model; nil for

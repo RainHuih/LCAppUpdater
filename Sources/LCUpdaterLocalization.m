@@ -291,7 +291,6 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Unable to Add": @"无法添加",
             @"Unnamed Source": @"未命名软件源",
             @"Up to date": @"已是最新",
-            @"Update All": @"全部更新",
             @"Updates": @"可更新",
             @"Using Cache": @"已使用缓存",
             @"Will link: %lu": @"将关联：%lu",
