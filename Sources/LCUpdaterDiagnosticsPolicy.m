@@ -112,18 +112,12 @@ static NSString *LCDiagnosticsCredentialNamePattern(void) {
     // "monkey:" still cannot match, as no separator precedes
     // its "key". Over-scrubbing a "key:"/"pin:" value is
     // accepted; leaking one is not.
-    return @"(?:[A-Za-z0-9]+[._-])*(?:"
-           @"(?:access|refresh|auth|id|session|bearer|csrf|xsrf)?token|"
-           @"(?:client|app|shared|2fa|mfa|totp)?secret|"
-           @"password|passwd|passcode|passphrase|pwd|otp|pin|"
-           @"sid|sessid|api[_-]?key|apikey|"
-           @"(?:license|encryption|master|consumer|ssh|activation|"
-           @"product|access|private|signing|secret)key|key|"
-           @"auth|session|sessionid|signature|sig|credential|"
-           @"bearer|cookie|csrf|xsrf|phpsessid|jsessionid|2fa|"
-           @"(?:unlock|verification|activation|redemption|device|"
-           @"login|sms|one[_-]?time)[_-]?code|udid)"
-           @"(?:[._-][A-Za-z0-9]+)*";
+    return @"(?:[A-Za-z0-9]+[._-])*(?:(?:access|refresh|auth|id|session|bearer|csrf|xsrf)?token|"
+           @"(?:client|app|shared|2fa|mfa|totp)?secret|password|passwd|passcode|passphrase|pwd|otp|pin|"
+           @"sid|sessid|api[_-]?key|apikey|(?:license|encryption|master|consumer|ssh|activation|"
+           @"product|access|private|signing|secret)key|key|auth|session|sessionid|signature|sig|credential|"
+           @"bearer|cookie|csrf|xsrf|phpsessid|jsessionid|2fa|(?:unlock|verification|activation|redemption|device|"
+           @"login|sms|one[_-]?time)[_-]?code|udid)(?:[._-][A-Za-z0-9]+)*";
 }
 
 /// Host part of a URL-looking token, or nil when the token is not
@@ -232,14 +226,11 @@ static NSString *LCDiagnosticsRedactURLsInText(NSString *text) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *host =
-            @"(?:\\[[0-9A-Fa-f:]+\\]|"
-            @"(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}|"
+            @"(?:\\[[0-9A-Fa-f:]+\\]|(?:[A-Za-z0-9-]+\\.)+[A-Za-z]{2,}|"
             @"(?:\\d{1,3}\\.){3}\\d{1,3}|localhost)";
         NSString *pattern = [NSString stringWithFormat:
-            @"(?:[A-Za-z][A-Za-z0-9+.-]*://[^\\s<>\"']+"
-            @"|//%@(?::\\d+)?(?:/[^\\s<>\"']*|\\?[^\\s<>\"']+|#[^\\s<>\"']+)?"
-            @"|(?:[^\\s/@:<>\"']+(?::[^\\s/@<>\"']*)?@)?%@(?::\\d+)?"
-            @"(?:/[^\\s<>\"']*|\\?[^\\s<>\"']+|#[^\\s<>\"']+)"
+            @"(?:[A-Za-z][A-Za-z0-9+.-]*://[^\\s<>\"']+|//%@(?::\\d+)?(?:/[^\\s<>\"']*|\\?[^\\s<>\"']+|#[^\\s<>\"']+)?"
+            @"|(?:[^\\s/@:<>\"']+(?::[^\\s/@<>\"']*)?@)?%@(?::\\d+)?(?:/[^\\s<>\"']*|\\?[^\\s<>\"']+|#[^\\s<>\"']+)"
             @"|[A-Za-z][A-Za-z0-9+.-]*:[^\\s<>\"'/]+[?&#][^\\s<>\"']+)",
             host, host];
         regex = [NSRegularExpression
@@ -388,8 +379,7 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(
             // codes ("ABCD-1234"), known token shapes, JWTs,
             // UDIDs. Pure-digit groups (dates) stay, as literal.
             @"\\bbearer\\s+[A-Za-z0-9._~+/=-]{8,}",
-            @"\\b(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])"
-            @"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){1,}\\b",
+            @"\\b(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){1,}\\b",
             @"\\bgh[pousr]_[A-Za-z0-9]{20,}\\b",
             @"\\bgithub_pat_[A-Za-z0-9_]{20,}\\b",
             @"\\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\\b",
@@ -402,8 +392,7 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(
             @"\\bnpm_[A-Za-z0-9]{12,}\\b",
             @"\\bxai-[A-Za-z0-9]{12,}\\b",
             @"\\b\\d{8,10}:[A-Za-z0-9_-]{30,}\\b",
-            @"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\."
-            @"[A-Za-z0-9_-]{8,}\\b",
+            @"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
             @"\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}\\b",
             @"\\b[0-9A-Fa-f]{24,25}\\b",
             @"\\b[0-9A-Fa-f]{40}\\b",
@@ -438,10 +427,8 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(
     dispatch_once(&basicOnce, ^{
         basicRegex = [NSRegularExpression
             regularExpressionWithPattern:
-                @"\\b(?i:basic)\\s+"
-                @"(?=[A-Za-z0-9+/=]*[0-9+/=]|"
-                @"[A-Za-z0-9+/=]*[A-Z][A-Za-z0-9+/=]*[A-Z])"
-                @"[A-Za-z0-9+/]{4,}={0,2}(?![A-Za-z0-9+/=])"
+                @"\\b(?i:basic)\\s+(?=[A-Za-z0-9+/=]*[0-9+/=]|"
+                @"[A-Za-z0-9+/=]*[A-Z][A-Za-z0-9+/=]*[A-Z])[A-Za-z0-9+/]{4,}={0,2}(?![A-Za-z0-9+/=])"
                                  options:0
                                    error:nil];
     });
@@ -664,8 +651,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // unterminated block scrubs to end of text: a truncated
     // private key is still private key material.
     result = LCDiagnosticsReplaceWithOptions(result,
-        @"-----BEGIN [^-\\r\\n]*PRIVATE KEY[^-\\r\\n]*-----"
-        @".*?-----END [^-\\r\\n]*PRIVATE KEY[^-\\r\\n]*-----",
+        @"-----BEGIN [^-\\r\\n]*PRIVATE KEY[^-\\r\\n]*-----.*?-----END [^-\\r\\n]*PRIVATE KEY[^-\\r\\n]*-----",
         @"***",
         NSRegularExpressionCaseInsensitive |
             NSRegularExpressionDotMatchesLineSeparators);
@@ -676,8 +662,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
             NSRegularExpressionDotMatchesLineSeparators);
     // Container / home paths carry per-install UUIDs and usernames.
     result = LCDiagnosticsReplace(result,
-        @"(/private)?/var/(mobile/)?[Cc]ontainers/[^/\\s]+/[^/\\s]+"
-        @"(?:/[0-9A-Fa-f-]{36})?",
+        @"(/private)?/var/(mobile/)?[Cc]ontainers/[^/\\s]+/[^/\\s]+(?:/[0-9A-Fa-f-]{36})?",
         @"~");
     result = LCDiagnosticsReplace(result, @"/Users/[^/\\s]+", @"~");
     // Credential-bearing URLs anywhere in the text.
@@ -692,10 +677,8 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"\\b((?:proxy-)?authorization\\s*[:=]\\s*)[^\\r\\n]+",
         @"$1***");
     result = LCDiagnosticsReplace(result,
-        @"\\b((?:proxy-)?authorization\\s+)"
-        @"(?:[A-Za-z][A-Za-z0-9_-]*\\s+)?"
-        @"(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])"
-        @"[A-Za-z0-9._~+/=-]{8,}",
+        @"\\b((?:proxy-)?authorization\\s+)(?:[A-Za-z][A-Za-z0-9_-]*\\s+)?"
+        @"(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,}",
         @"$1***");
     result = LCDiagnosticsReplace(result,
         @"\\bbearer\\s+[A-Za-z0-9._~+/=-]{8,}", @"Bearer ***");
@@ -704,8 +687,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // (digit, '+'/'/'/'=', or at least two capitals) so prose
     // like "Basic authentication is enabled" stays readable.
     result = LCDiagnosticsReplaceCaseSensitive(result,
-        @"\\b[Bb]asic\\s+(?=[A-Za-z0-9+/=]*[0-9+/=]|"
-        @"[A-Za-z0-9+/=]*[A-Z][A-Za-z0-9+/=]*[A-Z])"
+        @"\\b[Bb]asic\\s+(?=[A-Za-z0-9+/=]*[0-9+/=]|[A-Za-z0-9+/=]*[A-Z][A-Za-z0-9+/=]*[A-Z])"
         @"[A-Za-z0-9+/]{4,}={0,2}(?![A-Za-z0-9+/=])",
         @"Basic ***");
     // Cookie headers carry session credentials to end of line,
@@ -720,28 +702,22 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2***");
     // API-key headers without a colon.
     result = LCDiagnosticsReplace(result,
-        @"\\b(x-api-key|api-key|apikey)(\\s+)"
-        @"(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+)",
+        @"\\b(x-api-key|api-key|apikey)(\\s+)(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+)",
         @"$1$2***");
     // Chinese credential labels, with 是/为/colon or bare value,
     // including grouped codes ("解锁码 ABCD-1234-EFGH").
     result = LCDiagnosticsReplace(result,
-        @"(解锁码|兑换码|激活码|设备码|验证码|校验码|密码|密钥|令牌)"
-        @"(\\s*(?:是|为)?\\s*[:：=]?\\s*)"
-        @"[A-Za-z0-9][A-Za-z0-9._-]{2,}"
-        @"(?:[- ][A-Za-z0-9]{2,})*",
+        @"(解锁码|兑换码|激活码|设备码|验证码|校验码|密码|密钥|令牌)(\\s*(?:是|为)?\\s*[:：=]?\\s*)"
+        @"[A-Za-z0-9][A-Za-z0-9._-]{2,}(?:[- ][A-Za-z0-9]{2,})*",
         @"$1$2***");
     // "unlock code is X" / "verification code ABCD-1234" and the
     // bare space-separated UDID form.
     result = LCDiagnosticsReplace(result,
-        @"\\b(udid|(?:unlock|verification|activation|redemption|"
-        @"device)[_\\- ]?code)(\\s+(?:is\\s+)?|\\s*[:=]\\s*)"
-        @"[A-Za-z0-9][A-Za-z0-9._-]{2,}"
-        @"(?:[- ][A-Za-z0-9]{2,})*",
+        @"\\b(udid|(?:unlock|verification|activation|redemption|device)[_\\- ]?code)(\\s+(?:is\\s+)?|\\s*[:=]\\s*)"
+        @"[A-Za-z0-9][A-Za-z0-9._-]{2,}(?:[- ][A-Za-z0-9]{2,})*",
         @"$1$2***");
     result = LCDiagnosticsReplace(result,
-        @"\\b(code)(\\s*[:=]?\\s+)"
-        @"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){2,}\\b",
+        @"\\b(code)(\\s*[:=]?\\s+)[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){2,}\\b",
         @"$1$2***");
     // Quoted credential fields, either quote style for the name
     // and the value: "access_token": 'value with spaces'.
@@ -777,12 +753,9 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // usual [_-] (connect.sid, _csrf) plus the named camelCase
     // forms, quoted or bare, either separator.
     NSString *explicitName =
-        @"(?:refreshToken|authToken|secretKey|tokenValue|"
-        @"passwordHash|sessionId|cookieValue|accessKeyId|"
-        @"accountKey|sharedAccessSignature|phpsessid|jsessionid|"
-        @"connect\\.sid|session\\.id|_csrf|passphrase|passcode|"
-        @"passCode|otp|pin|sid|sessid|xsrf|loginCode|smsCode|"
-        @"oneTimeCode|licenseKey|encryptionKey|masterKey|"
+        @"(?:refreshToken|authToken|secretKey|tokenValue|passwordHash|sessionId|cookieValue|accessKeyId|"
+        @"accountKey|sharedAccessSignature|phpsessid|jsessionid|connect\\.sid|session\\.id|_csrf|passphrase|passcode|"
+        @"passCode|otp|pin|sid|sessid|xsrf|loginCode|smsCode|oneTimeCode|licenseKey|encryptionKey|masterKey|"
         @"consumerKey|sshKey|activationKey|productKey)";
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
@@ -801,18 +774,12 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // boundary: "author:", "authenticate:", "tokenize:" and
     // "secretary:" have no capital after the core and stay.
     NSString *camelName =
-        @"(?:[A-Za-z0-9][A-Za-z0-9]*?)?"
-        @"(?:Token|Secret|Password|Passwd|Passcode|PassCode|"
-        @"Session|Cookie|Signature|Credential|Bearer|Auth|"
-        @"ApiKey|APIKey|AccessKey|PrivateKey|SigningKey|"
-        @"ClientSecret|AccountKey|Passphrase|LoginCode|"
-        @"SmsCode|SMSCode|OneTimeCode|OTP|Otp|PIN|Pin|SID|Sid|"
-        @"XSRF|Xsrf|CSRF|Csrf|Key|"
-        @"token|secret|password|passwd|passCode|session|cookie|"
-        @"signature|credential|bearer|auth|apiKey|accessKey|"
-        @"privateKey|signingKey|clientSecret|accountKey|"
-        @"passphrase|loginCode|smsCode|oneTimeCode|otp|pin|sid|"
-        @"sessid|xsrf|csrf)"
+        @"(?:[A-Za-z0-9][A-Za-z0-9]*?)?(?:Token|Secret|Password|Passwd|Passcode|PassCode|"
+        @"Session|Cookie|Signature|Credential|Bearer|Auth|ApiKey|APIKey|AccessKey|PrivateKey|SigningKey|"
+        @"ClientSecret|AccountKey|Passphrase|LoginCode|SmsCode|SMSCode|OneTimeCode|OTP|Otp|PIN|Pin|SID|Sid|"
+        @"XSRF|Xsrf|CSRF|Csrf|Key|token|secret|password|passwd|passCode|session|cookie|"
+        @"signature|credential|bearer|auth|apiKey|accessKey|privateKey|signingKey|clientSecret|accountKey|"
+        @"passphrase|loginCode|smsCode|oneTimeCode|otp|pin|sid|sessid|xsrf|csrf)"
         @"(?:[A-Z][A-Za-z0-9]*)*[0-9]*";
     result = LCDiagnosticsReplaceCaseSensitive(result,
         [NSString stringWithFormat:
@@ -840,13 +807,11 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // is left alone so the pass stays idempotent.
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
-            @"\\b([\"']?[_-]*%@[\"']?\\s*[:=]\\s*)([\"'])"
-            @"(?!\\*\\*\\*\\2)[^\\r\\n]*", name],
+            @"\\b([\"']?[_-]*%@[\"']?\\s*[:=]\\s*)([\"'])(?!\\*\\*\\*\\2)[^\\r\\n]*", name],
         @"$1$2***");
     result = LCDiagnosticsReplaceCaseSensitive(result,
         [NSString stringWithFormat:
-            @"\\b([\"']?[_-]*%@[\"']?\\s*[:=]\\s*)([\"'])"
-            @"(?!\\*\\*\\*\\2)[^\\r\\n]*", camelName],
+            @"\\b([\"']?[_-]*%@[\"']?\\s*[:=]\\s*)([\"'])(?!\\*\\*\\*\\2)[^\\r\\n]*", camelName],
         @"$1$2***");
     // Multi-word unquoted password/passphrase/passcode, with
     // ':', '=', 'is', or a bare space: everything to end of
@@ -855,8 +820,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // for this pass). A quoted "***" value is already safe
     // and does not take the rest of the line with it.
     result = LCDiagnosticsReplace(result,
-        @"\\b([_-]*(?:password|passphrase|passcode)[\"']?\\s*"
-        @"(?:[:=]\\s*|\\s+is\\s+|\\s+was\\s+|\\s+))"
+        @"\\b([_-]*(?:password|passphrase|passcode)[\"']?\\s*(?:[:=]\\s*|\\s+is\\s+|\\s+was\\s+|\\s+))"
         @"(?:\\*\\*\\*[ \\t]+[^\\r\\n]+|(?![\"'])(?!\\*\\*\\*[\"'])\\S[^\\r\\n]*)",
         @"$1***");
     // Space/prose form for every other credential name:
@@ -866,17 +830,13 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // or "session ended" stays readable.
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
-            @"\\b([\"']?[_-]*%@[\"']?\\s+(?:is\\s+|was\\s+)?)"
-            @"(?:([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2|"
-            @"(?=[^\\s,;]*[0-9])[^\\s,;]+|"
-            @"[A-Za-z0-9._~+/=-]{8,})", name],
+            @"\\b([\"']?[_-]*%@[\"']?\\s+(?:is\\s+|was\\s+)?)(?:([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2|"
+            @"(?=[^\\s,;]*[0-9])[^\\s,;]+|[A-Za-z0-9._~+/=-]{8,})", name],
         @"$1***");
     result = LCDiagnosticsReplaceCaseSensitive(result,
         [NSString stringWithFormat:
-            @"\\b([\"']?[_-]*%@[\"']?\\s+(?:is\\s+|was\\s+)?)"
-            @"(?:([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2|"
-            @"(?=[^\\s,;]*[0-9])[^\\s,;]+|"
-            @"[A-Za-z0-9._~+/=-]{8,})", camelName],
+            @"\\b([\"']?[_-]*%@[\"']?\\s+(?:is\\s+|was\\s+)?)(?:([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2|"
+            @"(?=[^\\s,;]*[0-9])[^\\s,;]+|[A-Za-z0-9._~+/=-]{8,})", camelName],
         @"$1***");
     // Known token shapes (GitHub, OpenAI-style, Slack, AWS,
     // Google, Groq, Hugging Face, GitLab, npm, xAI, Telegram).
@@ -906,16 +866,14 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"\\b\\d{8,10}:[A-Za-z0-9_-]{30,}\\b", @"***");
     // JWTs.
     result = LCDiagnosticsReplace(result,
-        @"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\."
-        @"[A-Za-z0-9_-]{8,}\\b",
+        @"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
         @"***");
     // Grouped unlock-style codes (letter+digit groups), even
     // without a label — two groups already ("ABCD-1234"), the
     // shape a bare unlock code takes in a log line. Pure-digit
     // groups (dates) and version strings stay.
     result = LCDiagnosticsReplace(result,
-        @"\\b(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])"
-        @"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){1,}\\b",
+        @"\\b(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){1,}\\b",
         @"***");
     // UDIDs: modern grouped form, undashed 24/25-hex, then legacy
     // 40-hex (a SHA-1 in a log line is redacted too —
@@ -929,8 +887,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"\\b[0-9A-Fa-f]{40}\\b", @"***");
     // UUIDs (container / install identifiers).
     result = LCDiagnosticsReplace(result,
-        @"\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
-        @"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b",
+        @"\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\\b",
         @"<uuid>");
     // E-mail addresses.
     result = LCDiagnosticsReplace(result,
@@ -1276,8 +1233,7 @@ NSString *LCUpdaterDiagnosticsBundleText(NSDictionary<NSString *, id> *info) {
                         LCUpdaterDiagnosticsLogLineLimit)];
     }
     [bundle appendFormat:
-        @"\nRecent log (last %lu of %lu lines, scrubbed)\n"
-        @"--------------------------------------------\n",
+        @"\nRecent log (last %lu of %lu lines, scrubbed)\n--------------------------------------------\n",
         (unsigned long)lines.count, (unsigned long)totalLines];
     [bundle appendString:lines.count
         ? [lines componentsJoinedByString:@"\n"]
