@@ -284,7 +284,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
     NSString *_lastWarningToastText;
+    NSDate *_lastWarningToastAt;
     NSUInteger _warningToastGeneration;
+    NSString *_applyTrigger;
     UIButton *_sourceMenuButton;
     /// Menu model rebuilt with each snapshot: dicts with
     /// key ("" = All), title, count.
@@ -340,6 +342,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL _applyingPendingSnapshot;
     NSDate *_lastSnapshotApplyAt;
     NSDictionary *_pendingComputedFilter;
+    NSUInteger _pendingComputedGeneration;
     NSString *_pendingComputedQuery;
     NSString *_pendingComputedFocusedKey;
     BOOL _pendingComputedScheduled;
@@ -838,6 +841,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 
 - (void)snapshotArrived:(NSNotification *)note {
     if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
+        _applyTrigger = @"notification";
         [self applySnapshot:note.object];
     }
 }
@@ -847,6 +851,14 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 /// and the same text never re-toasts.
 - (void)scheduleSourceWarningToast {
     NSString *text = LCUpdaterSourceWarningText(_snapshot, _displayMap);
+    // Cooldown: progressive publishes can alternate the
+    // warning text (count/names flip as sources land), and
+    // text-equality alone re-toasted on every flip
+    // (2026-12-25 video). One warning toast per 30 s.
+    if (_lastWarningToastAt &&
+        -[_lastWarningToastAt timeIntervalSinceNow] < 30) {
+        return;
+    }
     if (!text.length || [text isEqualToString:_lastWarningToastText]) {
         return;
     }
@@ -872,6 +884,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             return;
         }
         strongSelf->_lastWarningToastText = [current copy];
+        strongSelf->_lastWarningToastAt = [NSDate date];
         LCUpdaterShowToast(strongSelf.view, current);
     });
 }
@@ -1069,6 +1082,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _pendingSnapshotApply = nil;
     _lastSnapshotApplyAt = [NSDate date];
     _applyingPendingSnapshot = YES;
+    _applyTrigger = @"pending-flush";
     [self applySnapshot:pending provisional:provisional];
     _applyingPendingSnapshot = NO;
 }
@@ -1167,6 +1181,25 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // This apply substitutes the latest published snapshot,
     // so any stashed progressive is superseded.
     _pendingSnapshotApply = nil;
+    NSString *trigger = _applyTrigger ?: @"direct";
+    _applyTrigger = nil;
+    // Same published object re-applied via the second path
+    // (publish broadcast + completion): never rebuild.
+    if (!_retrying && !provisional && !_provisionalSnapshot &&
+        snapshot && snapshot == _snapshot) {
+        LCUpdaterLog(@"Browse apply dedupe identity trigger=%@ "
+                     @"library=%lu entries=%lu",
+                     trigger,
+                     (unsigned long)snapshot.library.count,
+                     (unsigned long)_entries.count);
+        [self endRefreshingUnlessManualRefreshInFlight];
+        if (_entries.count == 0 && !_contentLoadInFlight &&
+            !_manualRefreshInFlight) {
+            [self applyFilter];
+        }
+        [self clampOverscrollIfSettled];
+        return;
+    }
     BOOL wasProvisional = _provisionalSnapshot;
     _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
@@ -1177,6 +1210,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     if (!_retrying && LCUpdaterSnapshotApplyShouldDedupe(
             wasProvisional, provisional, signature,
             _lastDisplaySignature)) {
+        LCUpdaterLog(@"Browse apply dedupe signature trigger=%@ "
+                     @"sig=%@ library=%lu entries=%lu",
+                     trigger, signature,
+                     (unsigned long)snapshot.library.count,
+                     (unsigned long)_entries.count);
         [self endRefreshingUnlessManualRefreshInFlight];
         // Empty-state unstick: ensureContentLoaded /
         // manualRefresh set the Loading empty state via
@@ -1253,9 +1291,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     [self rebuildSourceMenu];
     [self applyFilter];
     LCUpdaterLog(@"Browse snapshot applied: %lu entries, "
-                 @"manualRefresh=%d",
+                 @"manualRefresh=%d trigger=%@ sig=%@ library=%lu",
                  (unsigned long)_entries.count,
-                 _manualRefreshInFlight);
+                 _manualRefreshInFlight, trigger, signature,
+                 (unsigned long)snapshot.library.count);
     // End the spinner AFTER the reload: ending it first
     // started the contentOffset bounce-back, and the reload
     // + exact offset restore in applyFilter fought the
@@ -2038,6 +2077,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (scrollingNow && !_scrollToTopOnNextReload &&
         _entries.count > 0) {
         _pendingComputedFilter = computed;
+        _pendingComputedGeneration = _applyFilterGeneration;
         _pendingComputedQuery = query;
         _pendingComputedFocusedKey = focusedInstallKey;
         if (!_pendingComputedScheduled) {
@@ -2054,6 +2094,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
         return;
     }
+    // A direct (newer) apply supersedes any stashed older
+    // computed: without this the flush timer landed the
+    // stale stash after the newer data and the list flipped
+    // back until the next publish (2026-12-25 video).
+    _pendingComputedFilter = nil;
+    _pendingComputedQuery = nil;
+    _pendingComputedFocusedKey = nil;
     NSTimeInterval applyStart =
         [NSDate timeIntervalSinceReferenceDate];
     _entries = computed[@"entries"];
@@ -2302,9 +2349,17 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSDictionary *computed = _pendingComputedFilter;
     NSString *query = _pendingComputedQuery;
     NSString *focused = _pendingComputedFocusedKey;
+    NSUInteger pendingGeneration = _pendingComputedGeneration;
     _pendingComputedFilter = nil;
     _pendingComputedQuery = nil;
     _pendingComputedFocusedKey = nil;
+    if (pendingGeneration != _applyFilterGeneration) {
+        LCUpdaterLog(@"Browse pending computed dropped stale "
+                     @"gen=%lu current=%lu",
+                     (unsigned long)pendingGeneration,
+                     (unsigned long)_applyFilterGeneration);
+        return;
+    }
     [self applyComputedFilter:computed query:query
         focusedInstallKey:focused];
 }
