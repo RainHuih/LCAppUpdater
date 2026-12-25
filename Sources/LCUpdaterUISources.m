@@ -572,7 +572,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     // cached counts against the new data source counts.
     BOOL countsMatch = hadSnapshot &&
         [self.tableView numberOfSections] == 4 &&
-        [self.tableView numberOfRowsInSection:0] == 1 &&
+        [self.tableView numberOfRowsInSection:0] ==
+            [self tableView:self.tableView
+                numberOfRowsInSection:0] &&
         [self.tableView numberOfRowsInSection:2] ==
             (NSInteger)MAX(_snapshot.jsonStatuses.count, 1) &&
         [self.tableView numberOfRowsInSection:3] ==

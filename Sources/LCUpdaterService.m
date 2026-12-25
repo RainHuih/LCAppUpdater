@@ -3486,7 +3486,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 
 - (nullable LCSourceApp *)boundSourceAppForInstalledApp:(LCInstalledApp *)app
                                               inLibrary:(NSArray<LCSourceApp *> *)library
-                                            withBinding:(NSDictionary *)binding {
+                                            withBinding:(nullable NSDictionary *)binding {
     if (!app.bundleIdentifier.length || !binding) {
         return nil;
     }
