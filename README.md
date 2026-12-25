@@ -111,7 +111,7 @@ GitHub reports for the release asset (missing digest = no install);
 there is no separate publisher signature, so trust rests on TLS plus
 this repository. Each release ships `LCAppUpdater.dylib.sha256` for
 manual verification (`shasum -a 256 -c`). Sources are third-party JSON
-fetched over HTTP(S) (plain HTTP warns but is allowed) without
+fetched over HTTP(S) (plain HTTP is allowed; tweak sources warn) without
 content signatures — treat them as untrusted
 input: structure, size, and download integrity are validated, but a
 compromised source can still list wrong metadata. The bundled XOR
