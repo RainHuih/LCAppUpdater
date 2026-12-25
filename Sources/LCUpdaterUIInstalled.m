@@ -1346,6 +1346,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                                                                                             match:match
                                                                                  bundleIdentifier:installed.bundleIdentifier
                                                                                           iconURL:match ? match.sourceApp.iconURL : nil];
+    page.sourceDisplayMap = _displayMap;
     page.appDescription = match.sourceApp.appDescription;
     page.appSubtitle = match.sourceApp.subtitle;
     [self.navigationController pushViewController:page animated:YES];
@@ -1353,6 +1354,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
 - (void)showManagePageForApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
     LCUpdaterInstalledManageViewController *page =
         [[LCUpdaterInstalledManageViewController alloc] initWithApp:app match:match];
+    page.sourceDisplayMap = _displayMap;
     [self.navigationController pushViewController:page animated:YES];
 }
 - (void)startUpdateForMatch:(LCAppUpdateMatch *)match {
@@ -1540,8 +1542,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     }
     if (sizeText.length) { [sourceParts addObject:sizeText]; }
     // No real launch/open action exists for LC-hosted apps, so
-    // the gray pill is Manage (opens detail, gear there), never
-    // a fake Open. Update pill only when actually downloadable.
+    // the gray pill is Manage and opens the Manage page (same
+    // destination as swipe/long-press Manage), never a fake
+    // Open. Update pill only when actually downloadable. Row
+    // tap still opens the detail/version page.
     BOOL canUpdate = isUpdate && match && !match.ignored &&
         resolution.hasAllowedDownload && targetVersion;
     [cell configureTitle:installed.displayName
@@ -1573,8 +1577,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         [cell.actionButton setTitleColor:[UIColor systemBlueColor]
                                 forState:UIControlStateHighlighted];
         cell.actionButton.accessibilityHint =
-            LCLocalized(@"Shows version history and app details");
-        cell.actionHandler = ^{ [weakSelf openVersionsForItem:item]; };
+            LCLocalized(@"Open source linking, archives, and app options");
+        cell.actionHandler = ^{
+            [weakSelf showManagePageForApp:installed match:match];
+        };
         [cell setActionAccessibilityLabel:[NSString stringWithFormat:
             @"%@ %@", LCLocalized(@"Manage"),
             installed.displayName ?: @""]];
@@ -1919,7 +1925,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         _app = app;
         _match = match;
         _snapshot = [LCUpdaterService sharedService].latestSnapshot;
-        _displayMap = LCUpdaterSourceDisplayMap(_snapshot);
+        // _displayMap resolved in viewDidLoad: callers pass the
+        // list/detail map via sourceDisplayMap, rebuilding it
+        // here scanned the whole library on the push path.
         _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:app.bundleIdentifier];
         _sections = [NSMutableArray array];
         _descriptionTranslator = [[LCUpdaterDescriptionTranslator alloc] init];
@@ -1947,6 +1955,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                              selector:@selector(downloadsChanged:)
                                                  name:LCUpdaterAppDownloadsDidChangeNotification
                                                object:nil];
+    _displayMap = self.sourceDisplayMap ?:
+        LCUpdaterSourceDisplayMap(_snapshot);
     [self applySnapshot:_snapshot];
 }
 
@@ -2263,8 +2273,14 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         snapshot = latest;
     }
     if (snapshot) {
+        // Reuse the presenting page's map for the snapshot it
+        // was built from; only a genuinely new snapshot needs
+        // the library-wide rebuild.
+        BOOL sameSnapshot = snapshot == _snapshot;
         _snapshot = snapshot;
-        _displayMap = LCUpdaterSourceDisplayMap(snapshot);
+        if (!sameSnapshot || !_displayMap) {
+            _displayMap = LCUpdaterSourceDisplayMap(snapshot);
+        }
         for (LCInstalledApp *app in snapshot.installedApps) {
             if (LCUpdaterSameInstalledApp(app, _app)) {
                 _app = app;

@@ -8753,7 +8753,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
                                       BOOL directSource,
                                       NSString *bundleIdentifier,
                                       NSURL *iconURL,
-                                      __unused NSArray<LCSourceVersion *> *versions,
+                                      NSArray<LCSourceVersion *> *versions,
                                       NSString *subtitle,
                                       NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
                                       void (^manageHandler)(void),
@@ -8780,7 +8780,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(16, UIFontWeightSemibold);
+    title.font = LCScaledFont(19, UIFontWeightSemibold);
     title.textColor = [UIColor labelColor];
     title.numberOfLines = 0;
     [title setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
@@ -8796,116 +8796,87 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     [tagline setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     tagline.text = subtitle.length ? subtitle : nil;
     tagline.hidden = subtitle.length == 0;
-    UILabel *bundle = [[UILabel alloc] init];
-    bundle.translatesAutoresizingMaskIntoConstraints = NO;
-    bundle.font = LCScaledFont(12, UIFontWeightRegular);
-    bundle.textColor = [UIColor secondaryLabelColor];
-    bundle.numberOfLines = 0;
-    bundle.adjustsFontForContentSizeCategory = YES;
-    bundle.lineBreakMode = NSLineBreakByWordWrapping;
-    [bundle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    if (installed) {
-        // Bundle ID lives in the Bundle ID & Links section;
-        // header meta stays compact (no duplicate line).
-        bundle.text = nil;
-        bundle.hidden = YES;
-    } else if (bundleIdentifier.length) {
-        bundle.text = LCLocalizedFormat(@"%@ · Not installed", bundleIdentifier);
-    } else {
-        bundle.text = LCLocalized(@"No bundle ID · browse/install only, update matching unavailable");
-        bundle.textColor = [UIColor systemOrangeColor];
-    }
-    UILabel *version = [[UILabel alloc] init];
-    version.translatesAutoresizingMaskIntoConstraints = NO;
-    version.font = LCScaledFont(14, UIFontWeightSemibold);
-    version.textColor = [UIColor labelColor];
-    version.adjustsFontForContentSizeCategory = YES;
-    version.numberOfLines = 0;
-    [version setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    version.text = installed.version.length ? LCLocalizedFormat(@"Installed %@", installed.version) : LCLocalized(@"This app is not installed");
-    UILabel *status = [[UILabel alloc] init];
-    status.translatesAutoresizingMaskIntoConstraints = NO;
-    status.font = LCScaledFont(13, UIFontWeightSemibold);
-    status.adjustsFontForContentSizeCategory = YES;
-    status.numberOfLines = 0;
-    [status setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    status.text = LCUpdaterResolutionHeaderStatus(resolution, installed);
-    if (resolution.state == LCUpdaterTargetStateUpdate || resolution.state == LCUpdaterTargetStateInstall) {
-        status.textColor = [UIColor systemBlueColor];
-    } else if (resolution.state == LCUpdaterTargetStateCurrent) {
-        status.textColor = [UIColor systemGreenColor];
-    } else if (resolution.state == LCUpdaterTargetStateNoMatchedSource ||
-               resolution.state == LCUpdaterTargetStateDownloadUnavailable) {
-        status.textColor = [UIColor systemOrangeColor];
-    } else {
-        status.textColor = [UIColor secondaryLabelColor];
-    }
-    UILabel *latest = [[UILabel alloc] init];
-    latest.translatesAutoresizingMaskIntoConstraints = NO;
-    latest.font = LCScaledFont(13, UIFontWeightSemibold);
-    latest.textColor = [UIColor labelColor];
-    latest.numberOfLines = 0;
-    latest.adjustsFontForContentSizeCategory = YES;
-    [latest setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    latest.text = latestLine;
-    latest.hidden = latestLine.length == 0;
-    UILabel *fileSize = [[UILabel alloc] init];
-    fileSize.translatesAutoresizingMaskIntoConstraints = NO;
-    fileSize.font = LCScaledFont(13, UIFontWeightRegular);
-    fileSize.textColor = [UIColor secondaryLabelColor];
-    fileSize.numberOfLines = 0;
-    fileSize.adjustsFontForContentSizeCategory = YES;
-    [fileSize setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    fileSize.text = fileSizeLine;
-    fileSize.hidden = fileSizeLine.length == 0;
+    // Compact meta (Hui 2026-12-25): name + tagline + ONE
+    // meta line "v1.0.3 \u00b7 858 KB \u00b7 SideStore Team Picks".
+    // Bundle ID / not-installed / installed-version / latest /
+    // file-size / source lines duplicated each other and the
+    // sections below. Status line only when an update exists;
+    // other states are named by the CTA and version rows.
+    (void)bundleIdentifier;
+    (void)directSource;
+    (void)latestLine;
     LCUpdaterSourceDisplayIdentity *metadataIdentity =
         LCUpdaterDisplayIdentityForResolutionSource(resolution.metadataSource, displayMap);
     LCUpdaterSourceDisplayIdentity *targetIdentity =
         LCUpdaterDisplayIdentityForResolutionSource(resolution.targetSource, displayMap);
-    NSMutableArray<NSString *> *sourceLines = [NSMutableArray array];
-    NSMutableArray<NSString *> *accessibleSourceLines = [NSMutableArray array];
-    if (directSource) {
-        LCUpdaterSourceDisplayIdentity *identity = targetIdentity ?: metadataIdentity;
-        if (identity) {
-            [sourceLines addObject:LCLocalizedFormat(@"Source: %@",
-                                                     LCUpdaterWideSourceLabel(identity))];
-            [accessibleSourceLines addObject:LCLocalizedFormat(@"Source: %@",
-                                                               identity.accessibleLabel)];
-        }
-    } else {
-        BOOL sameSource = resolution.metadataSourceKey.length && resolution.targetSourceKey.length &&
-            [resolution.metadataSourceKey isEqualToString:resolution.targetSourceKey];
-        if (metadataIdentity) {
-            NSString *key = sameSource && resolution.hasAllowedDownload
-                ? @"Source: %@" : @"Metadata source: %@";
-            [sourceLines addObject:LCLocalizedFormat(key,
-                                                     LCUpdaterWideSourceLabel(metadataIdentity))];
-            [accessibleSourceLines addObject:LCLocalizedFormat(key,
-                                                               metadataIdentity.accessibleLabel)];
-        }
-        if (resolution.hasAllowedDownload && targetIdentity && !sameSource) {
-            NSString *key = resolution.state == LCUpdaterTargetStateUpdate
-                ? @"Update source: %@"
-                : (resolution.state == LCUpdaterTargetStateCurrent
-                    ? @"Reinstall source: %@" : @"Install source: %@");
-            [sourceLines addObject:LCLocalizedFormat(key,
-                                                     LCUpdaterWideSourceLabel(targetIdentity))];
-            [accessibleSourceLines addObject:LCLocalizedFormat(key,
-                                                               targetIdentity.accessibleLabel)];
-        }
+    NSMutableArray<NSString *> *metaParts = [NSMutableArray array];
+    LCSourceVersion *metaVersion =
+        LCUpdaterTargetVersionForResolution(resolution) ?:
+        versions.firstObject;
+    NSString *metaVersionText = metaVersion.displayVersion.length
+        ? metaVersion.displayVersion : installed.version;
+    if (metaVersionText.length) {
+        [metaParts addObject:[metaVersionText hasPrefix:@"v"]
+            ? metaVersionText
+            : [@"v" stringByAppendingString:metaVersionText]];
     }
-    UILabel *sources = [[UILabel alloc] init];
-    sources.translatesAutoresizingMaskIntoConstraints = NO;
-    sources.font = LCScaledFont(12, UIFontWeightRegular);
-    sources.textColor = [UIColor secondaryLabelColor];
-    sources.adjustsFontForContentSizeCategory = YES;
-    sources.numberOfLines = 0;
-    sources.lineBreakMode = NSLineBreakByWordWrapping;
-    [sources setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    sources.text = [sourceLines componentsJoinedByString:@"\n"];
-    sources.accessibilityLabel = accessibleSourceLines.count
-        ? [accessibleSourceLines componentsJoinedByString:@"\n"] : nil;
-    sources.hidden = sources.text.length == 0;
+    // fileSizeLine arrives labeled ("File Size: 858 KB");
+    // the meta line keeps only the size itself.
+    NSString *sizeText = fileSizeLine;
+    NSRange colon = [sizeText rangeOfString:@": "];
+    if (colon.location == NSNotFound) {
+        colon = [sizeText rangeOfString:@"\uff1a"];
+    }
+    if (colon.location != NSNotFound) {
+        sizeText = [sizeText substringFromIndex:
+            colon.location + colon.length];
+    }
+    sizeText = [sizeText stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    if (sizeText.length) {
+        [metaParts addObject:sizeText];
+    }
+    LCUpdaterSourceDisplayIdentity *metaIdentity =
+        targetIdentity ?: metadataIdentity;
+    NSString *sourceText = LCUpdaterWideSourceLabel(metaIdentity);
+    if (sourceText.length) {
+        [metaParts addObject:sourceText];
+    }
+    UILabel *metaLine = [[UILabel alloc] init];
+    metaLine.translatesAutoresizingMaskIntoConstraints = NO;
+    metaLine.font = LCScaledFont(12.5, UIFontWeightRegular);
+    metaLine.textColor = [UIColor secondaryLabelColor];
+    metaLine.numberOfLines = 1;
+    metaLine.lineBreakMode = NSLineBreakByTruncatingTail;
+    metaLine.adjustsFontForContentSizeCategory = YES;
+    [metaLine setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    metaLine.text = [metaParts componentsJoinedByString:@" \u00b7 "];
+    metaLine.hidden = metaLine.text.length == 0;
+    if (metaIdentity.accessibleLabel.length &&
+        ![metaIdentity.accessibleLabel isEqualToString:sourceText]) {
+        NSMutableArray<NSString *> *accessibleParts =
+            [metaParts mutableCopy];
+        if (sourceText.length) {
+            [accessibleParts removeObject:sourceText];
+            [accessibleParts addObject:metaIdentity.accessibleLabel];
+        }
+        metaLine.accessibilityLabel =
+            [accessibleParts componentsJoinedByString:@", "];
+    }
+    UILabel *status = [[UILabel alloc] init];
+    status.translatesAutoresizingMaskIntoConstraints = NO;
+    status.font = LCScaledFont(13, UIFontWeightSemibold);
+    status.textColor = [UIColor systemBlueColor];
+    status.adjustsFontForContentSizeCategory = YES;
+    status.numberOfLines = 1;
+    status.lineBreakMode = NSLineBreakByTruncatingTail;
+    [status setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
+    BOOL showStatus =
+        resolution.state == LCUpdaterTargetStateUpdate;
+    status.text = showStatus
+        ? LCUpdaterResolutionHeaderStatus(resolution, installed)
+        : nil;
+    status.hidden = !showStatus || status.text.length == 0;
     // Header actions (Hui 2026-12-25, plan A): one row at the
     // top right — primary pill plus a circular Manage gear —
     // instead of two stacked same-width pills. Primary is
@@ -8991,17 +8962,12 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     // right by itself. Title beside the icon truncates before
     // the row, meta lines full width below the icon row. No
     // full-width bars.
-    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, tagline]];
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, tagline, metaLine, status]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 4;
+    text.spacing = 3;
     text.translatesAutoresizingMaskIntoConstraints = NO;
-    UIStackView *meta = [[UIStackView alloc] initWithArrangedSubviews:@[bundle, version, status, latest, fileSize, sources]];
-    meta.axis = UILayoutConstraintAxisVertical;
-    meta.spacing = 2;
-    meta.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:icon];
     [card addSubview:text];
-    [card addSubview:meta];
     if (primaryButton) {
         [card addSubview:primaryButton];
     }
@@ -9016,22 +8982,22 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         [icon.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-        [meta.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
-        [meta.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
-        [meta.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
-        [meta.topAnchor constraintGreaterThanOrEqualToAnchor:icon.bottomAnchor constant:8],
-        [meta.topAnchor constraintGreaterThanOrEqualToAnchor:text.bottomAnchor constant:8],
+        [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
+        [icon.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
         [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
     ]];
-    // Meta hugs the icon row unless title/pills run taller
-    // (the >= constraints above then win over this 750 pull).
-    NSLayoutConstraint *metaPull =
-        [meta.topAnchor constraintEqualToAnchor:icon.bottomAnchor constant:8];
-    metaPull.priority = UILayoutPriorityDefaultHigh;
-    [constraints addObject:metaPull];
+    // Card height hugs the taller of icon / text stack.
+    NSLayoutConstraint *textPull =
+        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY];
+    textPull.priority = UILayoutPriorityDefaultHigh;
+    [constraints addObject:textPull];
+    NSLayoutConstraint *iconPull =
+        [icon.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY];
+    iconPull.priority = UILayoutPriorityDefaultHigh;
+    [constraints addObject:iconPull];
     if (primaryButton || manageButton) {
         // Row anchored at the card's top right; Manage is
         // outermost, primary sits 8pt to its left when both
@@ -9064,9 +9030,6 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
             ]];
             rowLeading = primaryButton;
         }
-        UIView *rowBottom = primaryButton ?: manageButton;
-        [constraints addObject:
-            [meta.topAnchor constraintGreaterThanOrEqualToAnchor:rowBottom.bottomAnchor constant:8]];
         [constraints addObject:
             [text.trailingAnchor constraintEqualToAnchor:rowLeading.leadingAnchor constant:-kTextButtonGap]];
     } else {

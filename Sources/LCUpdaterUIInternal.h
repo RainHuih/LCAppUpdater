@@ -823,6 +823,8 @@ void LCUpdaterToggleFollowApp(UIViewController * _Nullable host,
 
 @interface LCUpdaterInstalledManageViewController : UITableViewController
 - (instancetype)initWithApp:(LCInstalledApp * _Nonnull)app match:(LCAppUpdateMatch * _Nullable)match;
+/// Source identities captured by the presenting page; nil rebuilds.
+@property (nonatomic, copy, nullable) NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *sourceDisplayMap;
 @end
 
 @interface LCUpdaterIgnoredAppsViewController : UITableViewController

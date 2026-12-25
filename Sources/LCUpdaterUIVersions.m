@@ -234,6 +234,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// snapshot refresh and on return to the page.
     NSArray<LCUpdaterArchivedIPA *> *_archivedIPAsCache;
     BOOL _archivedIPAsLoaded;
+    BOOL _archivedScanInFlight;
+    NSUInteger _archivedScanGeneration;
+    /// First appearance already painted from viewDidLoad;
+    /// viewWillAppear must not schedule a full header+table
+    /// rebuild for it (that flush landed right after the push
+    /// transition: reloadData -> header -> reloadData).
+    BOOL _hasAppearedOnce;
     /// Coalesced-reload state (#38): translation-driven
     /// reloads (description/notes landing, snapshot refresh,
     /// header rebuilds) never touch the table synchronously.
@@ -368,8 +375,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self clearTranslatedNotes];
     [_translationHidden removeAllObjects];
     [_descriptionTranslator clearCachedTranslation];
-    _archivedIPAsCache = nil;
-    _archivedIPAsLoaded = NO;
+    [self invalidateArchivedIPAs];
     [self scheduleCoalescedReloadData:YES header:YES];
 }
 /// Translated notes for a row, LRU-touched, or nil.
@@ -855,8 +861,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // the user never asked to expand.
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
-    _archivedIPAsCache = nil;
-    _archivedIPAsLoaded = NO;
+    [self invalidateArchivedIPAs];
     [self refreshDetailNavigationButtons];
     // Caller (the coalesced flush, or an appearance path that
     // reloads in full) rebuilds the header + reloadData in
@@ -996,6 +1001,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // displayed state before any reload below reconfigures
     // rows, so they re-auto under the new config.
     [self syncTranslationConfigIfChanged];
+    if (!_hasAppearedOnce) {
+        // First push: viewDidLoad just built header + model.
+        // Invalidating caches and scheduling the full
+        // header+table rebuild here made that flush land
+        // immediately after the transition (reloadData ->
+        // header -> reloadData + archived rescan): the push
+        // stutter/garble. A snapshot staged before first
+        // appearance still flushes from viewDidAppear.
+        return;
+    }
     // Resolution / archived-size / alias state may have moved
     // while covered; the collapsed index cache keys off the
     // old list state and must not survive the return.
@@ -1005,8 +1020,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // changed the UI language: re-sync and auto-translate now.
     // A download may also have archived an IPA meanwhile, which
     // can newly provide an actual-size fallback: rescan lazily.
-    _archivedIPAsCache = nil;
-    _archivedIPAsLoaded = NO;
+    [self invalidateArchivedIPAs];
     // A release alias may have been recorded while this page
     // was off-screen (install confirmed in LiveContainer):
     // recompute the direct resolution so it stops showing
@@ -1044,6 +1058,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    _hasAppearedOnce = YES;
     [self updateStickyBar];
     // Config may have moved while covered without a
     // viewWillAppear reload path running first (staged
@@ -1060,14 +1075,51 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (_pendingReloadData || _pendingHeaderRebuild ||
         _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
-    } else if (configChanged ||
-               (LCUpdaterTranslationEnabled() &&
-                LCUpdaterTranslationAPIKeyRead())) {
-        // configChanged: rows must reconfigure to drop the
-        // old config's displayed translations and re-auto,
-        // even when the new config has no key / is disabled
-        // (originals must show again).
+    } else if (configChanged) {
+        // Rows must reconfigure to drop the old config's
+        // displayed translations and re-auto, even when the
+        // new config has no key / is disabled (originals must
+        // show again).
         [self scheduleCoalescedReloadData:YES header:NO];
+    } else if (LCUpdaterTranslationEnabled() &&
+               LCUpdaterTranslationAPIKeyRead()) {
+        // Auto-translate arming only needs the visible version
+        // rows reconfigured (their first configuration ran
+        // before _viewAppeared). A full reloadData here
+        // re-measured every section right after the push
+        // transition. Deferred past the transition tail and
+        // re-gated, so a quick pop/cover drops it.
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            LCUpdaterVersionsViewController *controller = weakSelf;
+            if (!controller || !controller->_viewAppeared ||
+                !controller.view.window ||
+                LCUpdaterHostTransitionCoordinator(controller) ||
+                !LCUpdaterHostIsVisibleTop(controller) ||
+                controller.tableView.isDragging ||
+                controller.tableView.isDecelerating) {
+                return;
+            }
+            NSInteger section = [controller versionsSectionIndex];
+            NSMutableArray<NSIndexPath *> *rows =
+                [NSMutableArray array];
+            for (NSIndexPath *path in
+                 controller.tableView.indexPathsForVisibleRows) {
+                if (path.section == section) {
+                    [rows addObject:path];
+                }
+            }
+            if (rows.count) {
+                [UIView performWithoutAnimation:^{
+                    [controller.tableView
+                        reloadRowsAtIndexPaths:rows
+                              withRowAnimation:
+                                  UITableViewRowAnimationNone];
+                }];
+            }
+        });
     }
 }
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1083,6 +1135,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _pendingSnapshot = nil;
     }
 }
+- (void)invalidateArchivedIPAs {
+    _archivedIPAsCache = nil;
+    _archivedIPAsLoaded = NO;
+    _archivedScanGeneration++;
+}
 /// Declared size if valid, else the archived IPA's actual size
 /// for this page's bundle (scanned once, then cached for the
 /// header and every version row).
@@ -1096,9 +1153,43 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         return declared;
     }
     if (!_archivedIPAsLoaded) {
-        _archivedIPAsLoaded = YES;
-        _archivedIPAsCache = [[LCUpdaterAppDownloadManager sharedManager]
-            archivedIPAs];
+        // archivedIPAs is a dispatch_sync filesystem scan (IPA
+        // index + package reads). Calling it here blocked the
+        // main thread inside viewDidLoad's header build and
+        // again in cell configuration. Scan off-main once;
+        // size lines appear via the coalesced reload when it
+        // lands. Declared sizes never reach this path.
+        if (!_archivedScanInFlight) {
+            _archivedScanInFlight = YES;
+            NSUInteger generation = _archivedScanGeneration;
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_global_queue(
+                               QOS_CLASS_USER_INITIATED, 0), ^{
+                NSArray<LCUpdaterArchivedIPA *> *archives =
+                    [[LCUpdaterAppDownloadManager sharedManager]
+                        archivedIPAs];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LCUpdaterVersionsViewController *controller =
+                        weakSelf;
+                    if (!controller) {
+                        return;
+                    }
+                    controller->_archivedScanInFlight = NO;
+                    if (controller->_archivedScanGeneration !=
+                        generation) {
+                        // Invalidated mid-scan: rescan lazily on
+                        // next size lookup instead of publishing
+                        // stale archives.
+                        return;
+                    }
+                    controller->_archivedIPAsCache = archives;
+                    controller->_archivedIPAsLoaded = YES;
+                    [controller scheduleCoalescedReloadData:YES
+                                                     header:YES];
+                });
+            });
+        }
+        return nil;
     }
     NSString *bundle = _bundleIdentifier.length
         ? _bundleIdentifier
@@ -1112,6 +1203,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (!_installed) return;
     LCUpdaterInstalledManageViewController *page =
         [[LCUpdaterInstalledManageViewController alloc] initWithApp:_installed match:_match];
+    page.sourceDisplayMap = _displayMap;
     [self.navigationController pushViewController:page animated:YES];
 }
 - (BOOL)hasSourcePicker {
@@ -1273,11 +1365,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             [bar.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
             [bar.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
             [bar.bottomAnchor constraintEqualToAnchor:bottom],
-            [_stickyButton.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:16],
-            [_stickyButton.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-16],
-            [_stickyButton.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:10],
-            [_stickyButton.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-10],
-            [_stickyButton.heightAnchor constraintEqualToConstant:52]
+            [_stickyButton.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:20],
+            [_stickyButton.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-20],
+            [_stickyButton.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:8],
+            [_stickyButton.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-8],
+            [_stickyButton.heightAnchor constraintEqualToConstant:44]
         ]];
     }
     UIButtonConfiguration *cfg =
@@ -1285,7 +1377,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     cfg.background.backgroundColor = _stickySecondary
         ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.14]
         : [UIColor systemBlueColor];
-    cfg.background.cornerRadius = 16;
+    cfg.background.cornerRadius = 14;
     cfg.baseForegroundColor = _stickySecondary
         ? [UIColor systemBlueColor] : [UIColor whiteColor];
     cfg.title = _stickyTitle;
@@ -1301,7 +1393,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     _stickyButton.accessibilityLabel = _stickyTitle;
     _stickyButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();
     [_stickyBar.superview bringSubviewToFront:_stickyBar];
-    CGFloat needed = 72;
+    CGFloat needed = 60; // 44 button + 8+8 bar padding
     if (fabs(_stickyInset - needed) > 0.5) {
         UIEdgeInsets inset = self.tableView.contentInset;
         inset.bottom += needed - _stickyInset;
