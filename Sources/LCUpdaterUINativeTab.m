@@ -129,6 +129,236 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 @end
 
+#pragma mark - Fast nav transition
+
+/// Device evidence (2026-12-25): the system push reports
+/// transitionDuration=350ms yet completes at ~554ms with
+/// 28 display-link frames and maxGap ~28ms — no single
+/// stall, every frame a step slow, i.e. UIKit's nav
+/// animator stepping under this container's render load
+/// (glass tab bar + large-title bar + two live tables).
+/// A time-based property animator is not frame-stepped:
+/// it lands on its duration even when frames drop. Only
+/// the plugin's own tab navs get this delegate; the LC
+/// host's nav controllers are untouched.
+static BOOL LCUpdaterNavTransitionInFlight = NO;
+
+@interface LCUpdaterFastNavAnimator : NSObject
+    <UIViewControllerAnimatedTransitioning>
+@property (nonatomic, assign) BOOL isPush;
+@end
+
+@implementation LCUpdaterFastNavAnimator
+- (NSTimeInterval)transitionDuration:
+    (id<UIViewControllerContextTransitioning>)context {
+    (void)context;
+    return self.isPush ? 0.32 : 0.30;
+}
+- (void)animateTransition:
+    (id<UIViewControllerContextTransitioning>)context {
+    [[self interruptibleAnimatorForTransition:context]
+        startAnimation];
+}
+- (id<UIViewImplicitlyAnimating>)interruptibleAnimatorForTransition:
+    (id<UIViewControllerContextTransitioning>)context {
+    UIView *container = context.containerView;
+    UIViewController *fromVC = [context
+        viewControllerForKey:UITransitionContextFromViewControllerKey];
+    UIViewController *toVC = [context
+        viewControllerForKey:UITransitionContextToViewControllerKey];
+    UIView *fromView = fromVC.view;
+    UIView *toView = toVC.view;
+    CGRect bounds = container.bounds;
+    CGFloat width = CGRectGetWidth(bounds);
+    BOOL rtl = container.effectiveUserInterfaceLayoutDirection ==
+        UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat dir = rtl ? -1.0 : 1.0;
+    UIView *dim = [[UIView alloc] initWithFrame:bounds];
+    dim.backgroundColor = [UIColor blackColor];
+    dim.userInteractionEnabled = NO;
+    if (self.isPush) {
+        toView.frame = CGRectOffset(bounds, dir * width, 0);
+        [container addSubview:fromView];
+        [container addSubview:dim];
+        dim.alpha = 0;
+        [container addSubview:toView];
+    } else {
+        toView.frame = CGRectOffset(bounds, -dir * width * 0.3, 0);
+        [container addSubview:toView];
+        [container addSubview:dim];
+        dim.alpha = 0.08;
+        [container addSubview:fromView];
+    }
+    toView.layer.shadowColor = [UIColor blackColor].CGColor;
+    toView.layer.shadowOpacity = self.isPush ? 0.18 : 0;
+    toView.layer.shadowRadius = 12;
+    toView.layer.shadowOffset = CGSizeMake(-dir * 4, 0);
+    // Explicit path: a full-screen shadow without one is
+    // re-rendered from alpha every animation frame.
+    toView.layer.shadowPath =
+        [UIBezierPath bezierPathWithRect:bounds].CGPath;
+    fromView.layer.shadowColor = [UIColor blackColor].CGColor;
+    fromView.layer.shadowOpacity = self.isPush ? 0 : 0.18;
+    fromView.layer.shadowRadius = 12;
+    fromView.layer.shadowOffset = CGSizeMake(-dir * 4, 0);
+    fromView.layer.shadowPath =
+        [UIBezierPath bezierPathWithRect:bounds].CGPath;
+    // System-like ease-out: fast start, soft landing.
+    UICubicTimingParameters *timing =
+        [[UICubicTimingParameters alloc]
+            initWithControlPoint1:CGPointMake(0.25, 1.0)
+                    controlPoint2:CGPointMake(0.35, 1.0)];
+    UIViewPropertyAnimator *animator = [[UIViewPropertyAnimator alloc]
+        initWithDuration:[self transitionDuration:context]
+        timingParameters:timing];
+    BOOL isPush = self.isPush;
+    [animator addAnimations:^{
+        if (isPush) {
+            toView.frame = bounds;
+            fromView.frame =
+                CGRectOffset(bounds, -dir * width * 0.3, 0);
+            dim.alpha = 0.08;
+        } else {
+            fromView.frame = CGRectOffset(bounds, dir * width, 0);
+            toView.frame = bounds;
+            dim.alpha = 0;
+        }
+    }];
+    [animator addCompletion:^(
+        UIViewAnimatingPosition finalPosition) {
+        (void)finalPosition;
+        BOOL cancelled = context.transitionWasCancelled;
+        [dim removeFromSuperview];
+        fromView.layer.shadowOpacity = 0;
+        fromView.layer.shadowPath = NULL;
+        toView.layer.shadowOpacity = 0;
+        toView.layer.shadowPath = NULL;
+        if (cancelled) {
+            [toView removeFromSuperview];
+            fromView.frame = bounds;
+        } else {
+            [fromView removeFromSuperview];
+            toView.frame = bounds;
+        }
+        [context completeTransition:!cancelled];
+    }];
+    return animator;
+}
+@end
+
+/// Delegate + interactive pop for one plugin nav. The
+/// system interactivePopGestureRecognizer only drives the
+/// system animator, so it is disabled and replaced with an
+/// own left-edge pan feeding a percent-driven transition;
+/// same edge, same feel, animator above does the motion.
+@interface LCUpdaterFastNavDelegate : NSObject
+    <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
+@property (nonatomic, weak, nullable) UINavigationController *nav;
+@property (nonatomic, strong, nullable)
+    UIPercentDrivenInteractiveTransition *interaction;
+- (void)installOnNav:(UINavigationController *)nav;
+@end
+
+@implementation LCUpdaterFastNavDelegate
+- (void)installOnNav:(UINavigationController *)nav {
+    self.nav = nav;
+    nav.delegate = self;
+    nav.interactivePopGestureRecognizer.enabled = NO;
+    UIScreenEdgePanGestureRecognizer *edge =
+        [[UIScreenEdgePanGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(edgePan:)];
+    edge.edges = UIRectEdgeLeft;
+    edge.delegate = self;
+    [nav.view addGestureRecognizer:edge];
+}
+- (BOOL)gestureRecognizerShouldBegin:
+    (UIGestureRecognizer *)gestureRecognizer {
+    (void)gestureRecognizer;
+    return self.nav.viewControllers.count > 1 &&
+        !LCUpdaterNavTransitionInFlight;
+}
+- (void)edgePan:(UIScreenEdgePanGestureRecognizer *)gesture {
+    UINavigationController *nav = self.nav;
+    if (!nav) { return; }
+    CGFloat width = MAX(CGRectGetWidth(nav.view.bounds), 1.0);
+    CGFloat percent = [gesture translationInView:nav.view].x / width;
+    percent = MIN(MAX(percent, 0.0), 1.0);
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan:
+            self.interaction =
+                [[UIPercentDrivenInteractiveTransition alloc] init];
+            self.interaction.completionCurve =
+                UIViewAnimationCurveEaseOut;
+            [nav popViewControllerAnimated:YES];
+            break;
+        case UIGestureRecognizerStateChanged:
+            [self.interaction updateInteractiveTransition:percent];
+            break;
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled: {
+            CGFloat velocity =
+                [gesture velocityInView:nav.view].x;
+            if (gesture.state == UIGestureRecognizerStateEnded &&
+                (percent > 0.35 || velocity > 300.0)) {
+                [self.interaction finishInteractiveTransition];
+            } else {
+                [self.interaction cancelInteractiveTransition];
+            }
+            self.interaction = nil;
+            break;
+        }
+        default:
+            break;
+    }
+}
+- (id<UIViewControllerAnimatedTransitioning>)navigationController:
+        (UINavigationController *)navigationController
+    animationControllerForOperation:
+        (UINavigationControllerOperation)operation
+                 fromViewController:(UIViewController *)fromVC
+                   toViewController:(UIViewController *)toVC {
+    (void)navigationController; (void)fromVC; (void)toVC;
+    if (operation == UINavigationControllerOperationNone) {
+        return nil;
+    }
+    LCUpdaterFastNavAnimator *animator =
+        [[LCUpdaterFastNavAnimator alloc] init];
+    animator.isPush =
+        operation == UINavigationControllerOperationPush;
+    return animator;
+}
+- (id<UIViewControllerInteractiveTransitioning>)navigationController:
+        (UINavigationController *)navigationController
+    interactionControllerForAnimationController:
+        (id<UIViewControllerAnimatedTransitioning>)animationController {
+    (void)navigationController; (void)animationController;
+    return self.interaction;
+}
+- (void)navigationController:(UINavigationController *)nav
+      willShowViewController:(UIViewController *)viewController
+                    animated:(BOOL)animated {
+    (void)nav; (void)viewController;
+    if (animated) { LCUpdaterNavTransitionInFlight = YES; }
+}
+- (void)navigationController:(UINavigationController *)nav
+       didShowViewController:(UIViewController *)viewController
+                    animated:(BOOL)animated {
+    (void)nav; (void)viewController; (void)animated;
+    LCUpdaterNavTransitionInFlight = NO;
+}
+@end
+
+static char kLCUpdaterFastNavDelegateKey;
+static void LCUpdaterInstallFastNav(UINavigationController *nav) {
+    LCUpdaterFastNavDelegate *delegate =
+        [[LCUpdaterFastNavDelegate alloc] init];
+    objc_setAssociatedObject(nav, &kLCUpdaterFastNavDelegateKey,
+                             delegate,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [delegate installOnNav:nav];
+}
+
 @interface LCUpdaterNativeTabViewController : UIViewController
 @property (nonatomic, strong, nullable) LCUpdaterPageContainerViewController *pluginTabs;
 @property (nonatomic, strong, nullable) UISegmentedControl *pageSwitcher;
@@ -3407,6 +3637,13 @@ static void *LCUpdaterPluginTabsKVOContext =
 }
 
 - (void)updateOverlayVisibility {
+    // Never run host-tree sync inside a plugin nav
+    // transition: the 0.15s tick / 1Hz full sync landing
+    // mid-push is main-thread work competing with the
+    // animation frames. The next tick after didShow
+    // catches up; overlay state cannot change meaningfully
+    // during a 0.3s push.
+    if (LCUpdaterNavTransitionInFlight) { return; }
     // Polling backoff: steady state (overlay attached, no
     // embedded overlay, dock hidden) needs only 1Hz full
     // sync; modal/rebuild changes are picked up within 1s.
@@ -3732,6 +3969,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         nav.navigationBar.standardAppearance = appearance;
         nav.navigationBar.scrollEdgeAppearance = appearance;
         nav.navigationBar.compactAppearance = appearance;
+        LCUpdaterInstallFastNav(nav);
     }
     if (_badgeCount > 0) {
         installed.tabBarItem.badgeValue = [NSString stringWithFormat:@"%lu", (unsigned long)_badgeCount];
