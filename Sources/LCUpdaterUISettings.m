@@ -1163,9 +1163,10 @@ static UIImage *LCSettingsIconTile(NSString *symbol, UIColor *tint) {
             traitCollectionWithUserInterfaceStyle:
                 (UIUserInterfaceStyle)styleNumber.integerValue];
         UIColor *fill = [tint resolvedColorWithTraitCollection:traits];
+        // Fill is pre-resolved for the trait above, so the
+        // renderer format needs no trait of its own.
         UIGraphicsImageRendererFormat *format =
-            [UIGraphicsImageRendererFormat
-                defaultFormatForTraitCollection:traits];
+            [UIGraphicsImageRendererFormat preferredFormat];
         UIGraphicsImageRenderer *renderer =
             [[UIGraphicsImageRenderer alloc]
                 initWithSize:CGSizeMake(29, 29) format:format];
