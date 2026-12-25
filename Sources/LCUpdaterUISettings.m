@@ -2145,6 +2145,19 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [self refreshHeaderCard];
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
+    // Checking toast only when the check actually takes a
+    // moment: a fast check goes straight to the result toast
+    // instead of queueing "Checking…" ahead of it.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (controller && controller->_checkingUpdate) {
+            LCUpdaterShowToastOnController(controller,
+                LCLocalized(@"Checking for Updates…"),
+                LCUpdaterToastStyleInfo);
+        }
+    });
     [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:YES completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
         LCUpdaterTokenViewController *controller = weakSelf;
         if (!controller) {
@@ -2180,6 +2193,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         controller->_statusMessage = LCLocalizedFormat(@"Version %@ is up to date.", LCUpdaterVersion);
         [controller refreshHeaderCard];
         [controller.tableView reloadData];
+        LCUpdaterShowToastOnController(controller,
+            controller->_statusMessage,
+            LCUpdaterToastStyleSuccess);
     }];
 }
 /// Diagnostics bundle: preview what is included first (card sheet,
