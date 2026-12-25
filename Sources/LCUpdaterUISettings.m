@@ -1156,21 +1156,21 @@ static UIImage *LCSettingsIconTile(NSString *symbol, UIColor *tint) {
              renderingMode:UIImageRenderingModeAlwaysOriginal];
     if (!glyph) return nil;
     UIImageAsset *asset = [[UIImageAsset alloc] init];
-    for (UIUserInterfaceStyle style in
+    for (NSNumber *styleNumber in
          @[ @(UIUserInterfaceStyleLight),
             @(UIUserInterfaceStyleDark) ]) {
         UITraitCollection *traits = [UITraitCollection
             traitCollectionWithUserInterfaceStyle:
-                (UIUserInterfaceStyle)style.integerValue];
+                (UIUserInterfaceStyle)styleNumber.integerValue];
         UIColor *fill = [tint resolvedColorWithTraitCollection:traits];
         UIGraphicsImageRendererFormat *format =
-            [UIGraphicsImageRendererFormat preferredFormat];
-        format.traitCollection = traits;
+            [UIGraphicsImageRendererFormat
+                defaultFormatForTraitCollection:traits];
         UIGraphicsImageRenderer *renderer =
             [[UIGraphicsImageRenderer alloc]
                 initWithSize:CGSizeMake(29, 29) format:format];
         UIImage *tile = [renderer
-            imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
                 UIBezierPath *path = [UIBezierPath
                     bezierPathWithRoundedRect:CGRectMake(0, 0, 29, 29)
                                  cornerRadius:7];
