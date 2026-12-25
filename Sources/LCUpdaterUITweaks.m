@@ -330,8 +330,8 @@ LCUpdaterRecommendedTweaks(void) {
           @"description": @"Anime theme for LiveContainer"},
         @{@"repo": @"Uraniumm/PrisonFLEX",
           @"description": @"FLEX loader"},
-        @{@"repo": @"githubdulong/LCUpdateChecker",
-          @"description": @"Update checker for LiveContainer"},
+        @{@"repo": @"dompling/LC-SS-widget-export",
+          @"description": @"Widget export for LiveContainer"},
     ];
 }
 
