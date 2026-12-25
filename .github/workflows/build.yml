@@ -122,9 +122,9 @@ jobs:
             --repo RainHuih/LCAppUpdater-dev \
             --title "v$DEV" --notes "Private dev build $GITHUB_SHA" --prerelease
           gh release list --repo RainHuih/LCAppUpdater-dev --limit 20 --json tagName,createdAt \
-            --jq 'sort_by(.createdAt) | reverse | .[5:][] | .tagName' |
+            --jq 'sort_by(.createdAt) | reverse | .[10:][] | .tagName' |
           while read -r tag; do
-            if [ -n "$tag" ]; then
+            if [ -n "$tag" ] && [ "$tag" != "v$DEV" ]; then
               gh release delete "$tag" --repo RainHuih/LCAppUpdater-dev --yes --cleanup-tag
             fi
           done
