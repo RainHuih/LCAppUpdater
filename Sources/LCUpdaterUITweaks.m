@@ -919,7 +919,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         LCStylePillButton(cell.actionButton,
                           LCLocalized(installed ? @"Installed" : @"Install"),
                           installed ? LCPillStyleNeutral
-                                    : LCPillStylePrimary);
+                                    : LCPillStyleSecondary);
         if (installed) {
             // Neutral pill at full strength still reads as a
             // button; gray the title to match its disabled

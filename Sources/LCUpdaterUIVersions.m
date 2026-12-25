@@ -2025,7 +2025,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (hasAction) {
         NSString *actionTitle = needsUnlock ? LCLocalized(@"Unlock")
             : LCUpdaterResolutionActionTitle(rowResolution);
-        LCStylePillButton(cell.actionButton, actionTitle, LCUpdaterResolutionActionStyle(rowResolution));
+        LCStylePillButton(cell.actionButton, actionTitle,
+            needsUnlock ? LCPillStylePrimary
+                        : LCUpdaterResolutionActionStyle(rowResolution));
         cell.actionButton.accessibilityLabel = LCLocalizedFormat(@"%@, %@ from %@",
             actionTitle, version.displayVersion, sourceIdentity.accessibleLabel ?: @"");
         cell.actionButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();

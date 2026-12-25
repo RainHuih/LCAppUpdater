@@ -1874,19 +1874,29 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
 - (CGFloat)offsetOf:(UIScrollView *)scrollView {
     return scrollView.contentOffset.y + scrollView.adjustedContentInset.top;
 }
-- (void)handleScrollView:(UIScrollView *)scrollView {
-    // Never collapse the search row away while typing.
-    NSMutableArray<UIView *> *queue = _stack
-        ? [NSMutableArray arrayWithObject:_stack]
-        : [NSMutableArray array];
-    for (NSUInteger head = 0; head < queue.count; head++) {
-        UIView *view = queue[head];
-        if (view.isFirstResponder) {
-            _lastOffset = [self offsetOf:scrollView];
-            [self expandAnimated:YES];
-            return;
+static BOOL LCUpdaterViewTreeHasFirstResponder(UIView *view) {
+    if (view.isFirstResponder) {
+        return YES;
+    }
+    for (UIView *subview in view.subviews) {
+        if (LCUpdaterViewTreeHasFirstResponder(subview)) {
+            return YES;
         }
-        [queue addObjectsFromArray:view.subviews];
+    }
+    return NO;
+}
+
+- (void)handleScrollView:(UIScrollView *)scrollView {
+    // Never collapse the search row away while typing. This
+    // runs on every scroll event: the old version BFS-walked
+    // the whole header stack with a fresh NSMutableArray per
+    // event. The search field is the only text input in the
+    // header, so walk just its row, allocation-free.
+    if (_searchRow &&
+        LCUpdaterViewTreeHasFirstResponder(_searchRow)) {
+        _lastOffset = [self offsetOf:scrollView];
+        [self expandAnimated:YES];
+        return;
     }
     if (scrollView.hidden) {
         // The off-layout scroll view (table vs collection) still
@@ -2999,6 +3009,35 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
 }
 @end
 
+/// Single source for action-pill colors. Alpha tints over the
+/// cell background hold up in dark mode (systemBlue/systemOrange
+/// are dynamic); text is the full-strength system color.
+static void LCUpdaterPillColors(LCPillStyle style,
+                                UIColor **background,
+                                UIColor **foreground) {
+    switch (style) {
+        case LCPillStylePrimary: // Update
+            *background = [UIColor systemBlueColor];
+            *foreground = [UIColor whiteColor];
+            break;
+        case LCPillStyleSecondary: // Install
+            *background = [[UIColor systemBlueColor]
+                colorWithAlphaComponent:0.12];
+            *foreground = [UIColor systemBlueColor];
+            break;
+        case LCPillStyleReinstall:
+            *background = [[UIColor systemOrangeColor]
+                colorWithAlphaComponent:0.14];
+            *foreground = [UIColor systemOrangeColor];
+            break;
+        case LCPillStyleNeutral: // Manage / other
+        default:
+            *background = [UIColor tertiarySystemFillColor];
+            *foreground = [UIColor labelColor];
+            break;
+    }
+}
+
 void LCStylePillButton(UIButton *button, NSString *title, LCPillStyle style) {
     [button setTitle:title forState:UIControlStateNormal];
     [button setTitle:title forState:UIControlStateHighlighted];
@@ -3012,19 +3051,12 @@ void LCStylePillButton(UIButton *button, NSString *title, LCPillStyle style) {
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     button.layer.cornerRadius = kActionPillRadius;
     button.clipsToBounds = YES;
-    if (style == LCPillStylePrimary) {
-        button.backgroundColor = [UIColor systemBlueColor];
-        [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-        [button setTitleColor:[UIColor whiteColor] forState:UIControlStateHighlighted];
-    } else if (style == LCPillStyleSecondary) {
-        button.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
-        [button setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
-        [button setTitleColor:[UIColor systemBlueColor] forState:UIControlStateHighlighted];
-    } else {
-        button.backgroundColor = [UIColor tertiarySystemFillColor];
-        [button setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-        [button setTitleColor:[UIColor labelColor] forState:UIControlStateHighlighted];
-    }
+    UIColor *background = nil;
+    UIColor *foreground = nil;
+    LCUpdaterPillColors(style, &background, &foreground);
+    button.backgroundColor = background;
+    [button setTitleColor:foreground forState:UIControlStateNormal];
+    [button setTitleColor:foreground forState:UIControlStateHighlighted];
 }
 
 void LCActivateFixedSize(UIView *view, CGFloat width, CGFloat height) {
@@ -3072,18 +3104,11 @@ UIButton *LCMakeAdaptivePillButton(NSString *title, LCPillStyle style) {
                 LCScaledFont(13, UIFontWeightSemibold);
             return updated;
         };
-    if (style == LCPillStylePrimary) {
-        config.background.backgroundColor = [UIColor systemBlueColor];
-        config.baseForegroundColor = [UIColor whiteColor];
-    } else if (style == LCPillStyleSecondary) {
-        config.background.backgroundColor =
-            [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
-        config.baseForegroundColor = [UIColor systemBlueColor];
-    } else {
-        config.background.backgroundColor =
-            [UIColor tertiarySystemFillColor];
-        config.baseForegroundColor = [UIColor labelColor];
-    }
+    UIColor *background = nil;
+    UIColor *foreground = nil;
+    LCUpdaterPillColors(style, &background, &foreground);
+    config.background.backgroundColor = background;
+    config.baseForegroundColor = foreground;
     button.configuration = config;
     button.titleLabel.numberOfLines = 1;
     button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -3513,7 +3538,14 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
 }
 
 /// Start now if a slot is free and nobody is ahead in
-/// line, else enqueue FIFO. _queue only.
+/// line, else enqueue. _queue only. Waiting keys are LIFO
+/// (newest first) and capped: fast-scrolling a 516-row list
+/// used to enqueue hundreds of FIFO downloads for rows
+/// already scrolled past, and the visible rows' icons
+/// waited behind all of them. Newest-first serves the rows
+/// on screen; the cap drops the oldest waiters (resolved
+/// with nil, placeholder stays) instead of growing forever.
+static const NSUInteger kIconMaxWaitingKeys = 128;
 - (void)queueOrStartIconDownloadForKey:(NSString *)key
                                    url:(NSURL *)url {
     if (_inFlightCount < kIconMaxInFlight &&
@@ -3522,8 +3554,16 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
         return;
     }
     if (!_waitingURLs[key]) {
-        [_waitingKeys addObject:key];
+        [_waitingKeys insertObject:key atIndex:0];
         _waitingURLs[key] = url;
+        while (_waitingKeys.count > kIconMaxWaitingKeys) {
+            NSString *dropped = _waitingKeys.lastObject;
+            [_waitingKeys removeLastObject];
+            [_waitingURLs removeObjectForKey:dropped];
+            NSArray *blocks = [self->_pending[dropped] copy];
+            [self->_pending removeObjectForKey:dropped];
+            [self deliverImage:nil toBlocks:blocks ?: @[]];
+        }
     }
     [self pumpWaitingIcons];
 }
@@ -8784,8 +8824,15 @@ NSString *LCUpdaterResolutionActionTitle(LCUpdaterTargetResolution *resolution) 
 }
 
 LCPillStyle LCUpdaterResolutionActionStyle(LCUpdaterTargetResolution *resolution) {
-    return resolution.state == LCUpdaterTargetStateCurrent
-        ? LCPillStyleSecondary : LCPillStylePrimary;
+    switch (resolution.state) {
+        case LCUpdaterTargetStateUpdate:
+            return LCPillStylePrimary;
+        case LCUpdaterTargetStateCurrent:
+            return LCPillStyleReinstall;
+        case LCUpdaterTargetStateInstall:
+        default:
+            return LCPillStyleSecondary;
+    }
 }
 
 NSString *LCUpdaterInstallAccessibilityHint(void) {
@@ -8993,10 +9040,9 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     status.hidden = !showStatus || status.text.length == 0;
     // Header actions (Hui 2026-12-25, plan A): one row at the
     // top right — primary pill plus a circular Manage gear —
-    // instead of two stacked same-width pills. Primary is
-    // filled blue only when it installs something new
-    // (Update/Install); Reinstall (Current) is the light
-    // secondary style, like the list-row pills.
+    // instead of two stacked same-width pills. Colors follow
+    // the shared pill semantics: Update solid blue, Install
+    // light blue, Reinstall light orange.
     UIButton *primaryButton = nil;
     if (primaryHandler && primaryTitle.length) {
         primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -9008,16 +9054,16 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         // falls back to the aggregate.
         LCUpdaterTargetResolution *actionResolution =
             primaryResolution ?: resolution;
-        BOOL secondaryPrimary =
-            actionResolution.state == LCUpdaterTargetStateCurrent;
+        UIColor *primaryBackground = nil;
+        UIColor *primaryForeground = nil;
+        LCUpdaterPillColors(
+            LCUpdaterResolutionActionStyle(actionResolution),
+            &primaryBackground, &primaryForeground);
         UIButtonConfiguration *primaryConfig =
             [UIButtonConfiguration filledButtonConfiguration];
-        primaryConfig.background.backgroundColor = secondaryPrimary
-            ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.14]
-            : [UIColor systemBlueColor];
+        primaryConfig.background.backgroundColor = primaryBackground;
         primaryConfig.background.cornerRadius = 16;
-        primaryConfig.baseForegroundColor = secondaryPrimary
-            ? [UIColor systemBlueColor] : [UIColor whiteColor];
+        primaryConfig.baseForegroundColor = primaryForeground;
         primaryConfig.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
         primaryConfig.title = primaryTitle;
         primaryConfig.titleTextAttributesTransformer =
@@ -9054,10 +9100,13 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         // lives in the accessibility label.
         UIButtonConfiguration *manageConfig =
             [UIButtonConfiguration plainButtonConfiguration];
-        manageConfig.background.backgroundColor =
-            [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
+        UIColor *manageBackground = nil;
+        UIColor *manageForeground = nil;
+        LCUpdaterPillColors(LCPillStyleNeutral,
+                            &manageBackground, &manageForeground);
+        manageConfig.background.backgroundColor = manageBackground;
         manageConfig.background.cornerRadius = 16;
-        manageConfig.baseForegroundColor = [UIColor systemBlueColor];
+        manageConfig.baseForegroundColor = manageForeground;
         manageConfig.contentInsets = NSDirectionalEdgeInsetsZero;
         UIImageSymbolConfiguration *gearConfig =
             [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];

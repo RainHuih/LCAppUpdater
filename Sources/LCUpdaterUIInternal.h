@@ -52,10 +52,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Action-pill color semantics (Hui 2026-12-25): Primary =
+/// Update (solid blue), Secondary = Install (light blue),
+/// Reinstall = light orange, Neutral = Manage/other (gray).
+/// Colors live in one helper in LCUpdaterUI.m; call sites pick
+/// a style, never hand-write the colors.
 typedef NS_ENUM(NSInteger, LCPillStyle) {
     LCPillStylePrimary = 0,
     LCPillStyleSecondary,
-    LCPillStyleNeutral
+    LCPillStyleNeutral,
+    LCPillStyleReinstall
 };
 extern const CGFloat kCellMargin;
 extern const CGFloat kCellPaddingY;
@@ -534,7 +540,9 @@ LCGitHubRepo * _Nullable LCUpdaterRepoForStatus(LCSourceStatus * _Nullable statu
 
 @interface LCUpdaterBrowseViewController : UIViewController <UISearchResultsUpdating, UISearchBarDelegate, UISearchControllerDelegate,
     UITableViewDataSource, UITableViewDelegate,
-    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+    UITableViewDataSourcePrefetching,
+    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
+    UICollectionViewDataSourcePrefetching>
 @end
 
 @interface LCUpdaterDockButton : UIButton

@@ -116,11 +116,11 @@ static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
                         ? sourceLabelOverride : identity.wideDisplayName)
                     : nil
             actionTitle:actionTitle
-            // Reference rows: gray GET pill; blue reserved for
-            // an actual update (and Unlock).
-            actionStyle:(needsUnlock ||
-                         resolution.state == LCUpdaterTargetStateUpdate)
-                ? LCPillStylePrimary : LCPillStyleNeutral];
+            // Shared pill semantics: Update solid blue,
+            // Install light blue, Reinstall light orange;
+            // Unlock stays solid blue.
+            actionStyle:needsUnlock ? LCPillStylePrimary
+                : LCUpdaterResolutionActionStyle(resolution)];
     [cell setBetaBadgeVisible:target.prerelease ||
                               app.latestVersion.prerelease];
     [cell setActionAccessibilityLabel:needsUnlock
@@ -334,6 +334,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL _snapshotApplyScheduled;
     BOOL _applyingPendingSnapshot;
     NSDate *_lastSnapshotApplyAt;
+    CGFloat _cachedRowHeight;
+    NSString *_cachedRowHeightCategory;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -545,6 +547,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _tableView.translatesAutoresizingMaskIntoConstraints = NO;
     _tableView.dataSource = self;
     _tableView.delegate = self;
+    _tableView.prefetchDataSource = self;
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
     _tableView.estimatedRowHeight = 64;
@@ -570,6 +573,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     _collectionView.dataSource = self;
     _collectionView.delegate = self;
+    _collectionView.prefetchDataSource = self;
     _collectionView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _collectionView.alwaysBounceVertical = YES;
     [_collectionView registerClass:[LCUpdaterBrowseGridCell class] forCellWithReuseIdentifier:@"grid"];
@@ -2140,8 +2144,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (scrollView != _tableView && scrollView != _collectionView) {
         return;
     }
+    // Cheap check only: this runs per scroll event, and
+    // normalizing the query allocated a trimmed/lowercased
+    // string every time. A whitespace-only query keeps the
+    // row expanded, which is harmless.
     if (_search.isActive || _embeddedSearchBar.isFirstResponder ||
-        LCUpdaterNormalizeBrowseQuery(_searchBar.text).length > 0) {
+        _searchBar.text.length > 0) {
         [_topCollapser expandAnimated:YES];
         return;
     }
@@ -2361,6 +2369,59 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     viewForFooterInSection:(NSInteger)section {
     (void)tableView; (void)section;
     return nil;
+}
+
+/// App rows are a fixed height (44pt icon + 10/10 padding,
+/// two single-line labels): self-sizing measurement of every
+/// row during a fast scroll was main-thread layout churn.
+/// Height follows Dynamic Type via the scaled label fonts;
+/// the empty-state row keeps automatic sizing.
+- (CGFloat)browseRowHeight {
+    NSString *category =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (_cachedRowHeight > 0 &&
+        [category isEqualToString:_cachedRowHeightCategory]) {
+        return _cachedRowHeight;
+    }
+    CGFloat text = LCScaledFont(16, UIFontWeightSemibold).lineHeight +
+        2 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    _cachedRowHeight = ceil(MAX(64, text + 20));
+    _cachedRowHeightCategory = [category copy];
+    return _cachedRowHeight;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    return _entries.count > 0 ? [self browseRowHeight]
+                              : UITableViewAutomaticDimension;
+}
+/// Warm the resolution cache and icon loader for rows about
+/// to appear, so cellForRow does neither synchronously.
+- (void)prefetchEntriesAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    for (NSIndexPath *indexPath in indexPaths) {
+        NSInteger row = indexPath.row;
+        if (row < 0 || row >= (NSInteger)_entries.count) {
+            continue;
+        }
+        LCSourceApp *app = _entries[(NSUInteger)row];
+        [self resolutionForApp:app];
+        if (app.iconURL &&
+            ![[LCUpdaterIconLoader sharedLoader]
+                cachedIconForURL:app.iconURL]) {
+            [[LCUpdaterIconLoader sharedLoader]
+                loadIconURL:app.iconURL completion:nil];
+        }
+    }
+}
+- (void)tableView:(UITableView *)tableView
+    prefetchRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    (void)tableView;
+    [self prefetchEntriesAtIndexPaths:indexPaths];
+}
+- (void)collectionView:(UICollectionView *)collectionView
+    prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    (void)collectionView;
+    [self prefetchEntriesAtIndexPaths:indexPaths];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {

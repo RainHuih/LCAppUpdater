@@ -1957,13 +1957,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             @"%@ %@", LCLocalized(@"Update"),
             installed.displayName ?: @""]];
     } else {
-        // Gray pill, blue text (App Store Open pill colors).
-        cell.actionButton.backgroundColor =
-            [UIColor tertiarySystemFillColor];
-        [cell.actionButton setTitleColor:[UIColor systemBlueColor]
-                                forState:UIControlStateNormal];
-        [cell.actionButton setTitleColor:[UIColor systemBlueColor]
-                                forState:UIControlStateHighlighted];
+        // Manage pill: Neutral gray/label via the shared
+        // style above, no per-site color override.
         cell.actionButton.accessibilityHint =
             LCLocalized(@"Open source linking, archives, and app options");
         cell.actionHandler = ^{
