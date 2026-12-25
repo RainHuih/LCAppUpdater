@@ -11,7 +11,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterDownloadURLDecision) {
     LCUpdaterDownloadURLDecisionRelative,
     LCUpdaterDownloadURLDecisionUnsupportedScheme,
     LCUpdaterDownloadURLDecisionInvalidHost,
-    LCUpdaterDownloadURLDecisionLocalFileNotAllowed
+    LCUpdaterDownloadURLDecisionLocalFileNotAllowed,
+    LCUpdaterDownloadURLDecisionPrivateHostNotAllowed
 };
 
 @interface LCUpdaterDownloadURLPolicyResult : NSObject
@@ -24,6 +25,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterDownloadURLDecision) {
 /// Classify an archive download URL after relative resolution.
 /// HTTP and HTTPS remain supported; file is supported only when the selected
 /// source is an absolute local JSON file URL, never for remote or GitHub sources.
+/// The download URL is source-controlled, not user-configured, so a
+/// non-public download host (private / loopback / link-local / intranet
+/// name, judged by the icon policy's host rules) is allowed only when it
+/// is the source's own host and effective port — a LAN source may serve
+/// its own downloads, but a public (or GitHub, or missing) source must
+/// not point the device at the LAN (SSRF).
 FOUNDATION_EXPORT LCUpdaterDownloadURLPolicyResult *
 LCUpdaterEvaluateArchiveDownloadURL(NSURL * _Nullable downloadURL,
                                     NSURL * _Nullable sourceURL,
@@ -108,5 +115,14 @@ FOUNDATION_EXPORT BOOL LCUpdaterIconURLAllowed(
 FOUNDATION_EXPORT BOOL LCUpdaterHTTPRedirectAllowed(
     NSURL * _Nullable fromURL,
     NSURL * _Nullable redirectURL);
+
+/// YES when a GitHub release asset URL from an API payload may be
+/// fetched: https on github.com / api.github.com /
+/// *.githubusercontent.com, default port only. Asset URLs are
+/// payload-controlled, so anything else (cleartext, private host,
+/// lookalike) is refused even though the payload came from GitHub.
+FOUNDATION_EXPORT BOOL LCUpdaterGitHubAssetURLAllowed(
+    NSURL * _Nullable url);
+
 
 NS_ASSUME_NONNULL_END

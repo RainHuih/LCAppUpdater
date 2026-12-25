@@ -1058,6 +1058,85 @@ static void TestDroppedDecisionAndPendingCleanup(void) {
           "no marker does not warn");
     CHECK(!LCUpdaterSyncPendingCleanupShouldWarn(@""),
           "empty marker does not warn");
+
+    // Marker set: a later rotation appends instead of
+    // overwriting a stranded earlier marker, so the stranded
+    // old-password copy keeps its tracking and warning.
+    NSArray *markers = LCUpdaterSyncPendingCleanupIdsByAddingId(
+        @[ @"stranded1" ], @"new2");
+    NSArray *expectedPair = @[ @"stranded1", @"new2" ];
+    CHECK([markers isEqualToArray:expectedPair],
+          "rotation appends marker, stranded id survives");
+    CHECK([LCUpdaterSyncPendingCleanupIdsByAddingId(markers, @"new2")
+              isEqualToArray:expectedPair],
+          "re-adding a recorded marker is a no-op");
+    CHECK([LCUpdaterSyncPendingCleanupIdsByAddingId(markers, nil)
+              isEqualToArray:expectedPair],
+          "adding no marker keeps the set");
+    // Cleanup success removes only the proven id; the stranded
+    // id stays recorded and keeps warning.
+    NSArray *remaining = LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+        markers, [NSSet setWithObject:@"new2"]);
+    CHECK([remaining isEqualToArray:@[ @"stranded1" ]],
+          "cleanup removes only the proven marker id");
+    CHECK(LCUpdaterSyncPendingCleanupShouldWarnIds(remaining),
+          "stranded marker still warns after proven cleanup");
+    CHECK(LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+              markers, [NSSet setWithArray:expectedPair])
+                  .count == 0,
+          "all proven markers clear the set");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldWarnIds(@[]),
+          "empty marker set does not warn");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldWarnIds(nil),
+          "no marker set does not warn");
+    // Disable+delete in the current account proves only the
+    // copies actually deleted there (candidate list / probe);
+    // a marker stranded in the old account is not cleared.
+    NSArray *afterDisableDelete =
+        LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+            @[ @"oldAccount1", @"current1" ],
+            [NSSet setWithObjects:@"current1", @"dup1", nil]);
+    CHECK([afterDisableDelete isEqualToArray:@[ @"oldAccount1" ]],
+          "disable-delete keeps unproven stranded marker");
+    // Legacy single-NSString storage migrates to a one-id set;
+    // stored arrays dedupe and drop junk.
+    CHECK([LCUpdaterSyncPendingCleanupIdsFromStoredValue(@"legacy1")
+              isEqualToArray:@[ @"legacy1" ]],
+          "legacy single marker migrates to set");
+    NSArray *expectedDeduped = @[ @"a1", @"b1" ];
+    CHECK([LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+               @[ @"a1", @"", @"a1", @42, @"b1" ])
+              isEqualToArray:expectedDeduped],
+          "stored marker array dedupes and drops junk");
+    CHECK(LCUpdaterSyncPendingCleanupIdsFromStoredValue(nil).count == 0,
+          "missing marker value is empty set");
+    CHECK(LCUpdaterSyncPendingCleanupIdsFromStoredValue(@42).count == 0,
+          "junk marker value is empty set");
+    CHECK(LCUpdaterSyncPendingCleanupIdsFromStoredValue(@"").count == 0,
+          "empty legacy marker is empty set");
+    // Set state: actionable only for the stored copy in the
+    // set; stranded-only sets warn but never delete.
+    CHECK(LCUpdaterSyncPendingCleanupStateForIds(
+              markers, @"new2", NO) ==
+              LCUpdaterSyncPendingCleanupRetry,
+          "stored copy in marker set retries cleanup");
+    CHECK(LCUpdaterSyncPendingCleanupStateForIds(
+              markers, @"new2", YES) ==
+              LCUpdaterSyncPendingCleanupVerifyBlocked,
+          "verify failure blocks set cleanup");
+    CHECK(LCUpdaterSyncPendingCleanupStateForIds(
+              remaining, @"new2", NO) ==
+              LCUpdaterSyncPendingCleanupStranded,
+          "stranded-only marker set does not act");
+    CHECK(LCUpdaterSyncPendingCleanupStateForIds(@[], @"new2", NO) ==
+              LCUpdaterSyncPendingCleanupNone,
+          "empty marker set is no cleanup");
+    CHECK(LCUpdaterSyncPendingCleanupShouldRetryIds(
+              markers, @"stranded1", NO),
+          "re-adopting a stranded copy makes cleanup actionable");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldRetryIds(
+              remaining, nil, NO),
+          "stranded set without stored copy does not act");
 }
 
 int main(void) {

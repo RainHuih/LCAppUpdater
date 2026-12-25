@@ -519,12 +519,39 @@ int main(void) {
             @"unlock%20code%20SECRET99 redeemed");
         CHECK(!LCContains(encodedUnlock, @"SECRET99"),
               "percent-encoded unlock label scrubbed");
+        // B3-1: decoded bare shapes — Basic base64, a bare
+        // grouped unlock code, a known token shape — and a
+        // partially encoded exact secret, whose decoded form
+        // is the saved value itself.
+        CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"auth Basic%20dXNlcjpwYXNz end"),
+                  @"dXNlcjpwYXNz"),
+              "percent-encoded Basic base64 scrubbed");
+        CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"redeemed %41%42%43%44%2D%31%32%33%34 ok"),
+                  @"%41%42%43%44"),
+              "percent-encoded bare grouped code scrubbed");
+        CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"key ghp%5F1234567890abcdefghij1234567890abcd end"),
+                  @"ghp%5F"),
+              "percent-encoded known token shape scrubbed");
+        NSString *partialSecret =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value hunt%65r2hunter2 end",
+                @[@"hunter2hunter2"]);
+        CHECK(!LCContains(partialSecret, @"hunt%65r2") &&
+              LCContains(partialSecret, @"***"),
+              "partially percent-encoded exact secret scrubbed");
         // Encoded prose and ordinary text survive.
         NSString *encodedProse = LCUpdaterDiagnosticsScrubbedText(
-            @"hello%20world name%3DJohn coverage 100%25 done");
+            @"hello%20world name%3DJohn coverage 100%25 done "
+            @"Basic%20authentication%20enabled on 2026%2D12%2D25");
         CHECK(LCContains(encodedProse, @"hello%20world") &&
               LCContains(encodedProse, @"name%3DJohn") &&
-              LCContains(encodedProse, @"100%25"),
+              LCContains(encodedProse, @"100%25") &&
+              LCContains(encodedProse,
+                         @"Basic%20authentication%20enabled") &&
+              LCContains(encodedProse, @"2026%2D12%2D25"),
               "percent-encoded prose preserved");
         CHECK(LCContains(LCUpdaterDiagnosticsScrubbedText(
                   @"see https://example.com/docs/page for help"),

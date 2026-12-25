@@ -45,6 +45,12 @@ static NSString *LCUpdaterDownloadPolicyString(id value) {
     return nil;
 }
 
+// Defined with the icon/redirect policy below; the archive
+// policy judges download hosts by the same non-public rules.
+static BOOL LCUpdaterIconHostAllowed(NSString *rawHost);
+static NSString *LCUpdaterRedirectNormalizedHost(NSURL *url);
+static NSInteger LCUpdaterRedirectEffectivePort(NSURL *url);
+
 LCUpdaterDownloadURLPolicyResult *
 LCUpdaterEvaluateArchiveDownloadURL(NSURL *downloadURL,
                                     NSURL *sourceURL,
@@ -63,11 +69,40 @@ LCUpdaterEvaluateArchiveDownloadURL(NSURL *downloadURL,
             return LCUpdaterDownloadPolicyResult(LCUpdaterDownloadURLDecisionInvalidHost,
                                                  absolute, @"invalid-host");
         }
-        // D03: upgrade plaintext archive downloads to https
-        // (loopback exempt for local testing).
-        if ([scheme isEqualToString:@"http"] &&
-            ![absolute.host.lowercaseString isEqualToString:@"localhost"] &&
-            ![absolute.host isEqualToString:@"127.0.0.1"]) {
+        // The download URL comes from source JSON / a GitHub
+        // payload, not from the user: a non-public host is
+        // only the source's own host+port (a LAN source
+        // serving its own downloads). A public source naming
+        // 192.168.1.1 / 127.0.0.1:8080, a GitHub source, or
+        // no source context at all must not turn an update
+        // tap into a blind GET at the LAN. Port must match
+        // too: another port on that host is another local
+        // service (same rule as redirect hops).
+        BOOL publicHost = LCUpdaterIconHostAllowed(absolute.host);
+        if (!publicHost) {
+            NSString *sourceScheme =
+                [sourceURL isKindOfClass:[NSURL class]]
+                    ? sourceURL.scheme.lowercaseString : nil;
+            BOOL sameOrigin = !sourceIsGitHub &&
+                ([sourceScheme isEqualToString:@"http"] ||
+                 [sourceScheme isEqualToString:@"https"]) &&
+                [LCUpdaterRedirectNormalizedHost(sourceURL)
+                    isEqualToString:
+                        LCUpdaterRedirectNormalizedHost(absolute)] &&
+                LCUpdaterRedirectEffectivePort(sourceURL) ==
+                    LCUpdaterRedirectEffectivePort(absolute);
+            if (!sameOrigin) {
+                return LCUpdaterDownloadPolicyResult(
+                    LCUpdaterDownloadURLDecisionPrivateHostNotAllowed,
+                    absolute, @"private-host-not-allowed");
+            }
+        }
+        // D03: upgrade plaintext archive downloads to https.
+        // Non-public hosts are exempt: they only reach here
+        // as the source's own LAN/loopback origin, which
+        // typically serves plain http only — upgrading would
+        // break the LAN source this policy just allowed.
+        if ([scheme isEqualToString:@"http"] && publicHost) {
             NSURLComponents *c = [NSURLComponents componentsWithURL:absolute resolvingAgainstBaseURL:NO];
             c.scheme = @"https";
             if (c.URL) { absolute = c.URL; }
@@ -487,6 +522,22 @@ static NSInteger LCUpdaterRedirectEffectivePort(NSURL *url) {
     }
     return [url.scheme.lowercaseString isEqualToString:@"https"]
         ? 443 : 80;
+}
+
+BOOL LCUpdaterGitHubAssetURLAllowed(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSURL *absolute = url.absoluteURL;
+    NSString *host = LCUpdaterRedirectNormalizedHost(absolute);
+    BOOL githubHost = [host isEqualToString:@"github.com"] ||
+        [host isEqualToString:@"api.github.com"] ||
+        [host hasSuffix:@".githubusercontent.com"];
+    return [absolute.scheme.lowercaseString
+               isEqualToString:@"https"] &&
+        githubHost &&
+        (!absolute.port ||
+         absolute.port.integerValue == 443);
 }
 
 BOOL LCUpdaterHTTPRedirectAllowed(NSURL *fromURL,

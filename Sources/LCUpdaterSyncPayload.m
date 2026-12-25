@@ -995,17 +995,83 @@ LCUpdaterSyncDroppedDecision LCUpdaterSyncDroppedDecisionForCounts(
     return LCUpdaterSyncDroppedQuarantineLocal;
 }
 
-LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateFor(
-    NSString *pendingCleanupGistId, NSString *storedGistId,
+NSArray<NSString *> *LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+    id storedValue) {
+    NSMutableArray<NSString *> *ids = [NSMutableArray array];
+    NSArray *raw = nil;
+    if ([storedValue isKindOfClass:[NSString class]]) {
+        // Legacy single-slot marker written by older builds.
+        raw = @[ storedValue ];
+    } else if ([storedValue isKindOfClass:[NSArray class]]) {
+        raw = storedValue;
+    }
+    for (id item in raw ?: @[]) {
+        if ([item isKindOfClass:[NSString class]] &&
+            [item length] > 0 && ![ids containsObject:item]) {
+            [ids addObject:item];
+        }
+    }
+    return [ids copy];
+}
+
+NSArray<NSString *> *LCUpdaterSyncPendingCleanupIdsByAddingId(
+    NSArray<NSString *> *pendingIds, NSString *gistId) {
+    NSArray<NSString *> *ids =
+        LCUpdaterSyncPendingCleanupIdsFromStoredValue(pendingIds);
+    if (!gistId.length || [ids containsObject:gistId]) {
+        return ids;
+    }
+    return [ids arrayByAddingObject:gistId];
+}
+
+NSArray<NSString *> *LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+    NSArray<NSString *> *pendingIds, NSSet<NSString *> *provenIds) {
+    NSMutableArray<NSString *> *remaining = [NSMutableArray array];
+    for (NSString *gistId in
+         LCUpdaterSyncPendingCleanupIdsFromStoredValue(pendingIds)) {
+        if (![provenIds containsObject:gistId]) {
+            [remaining addObject:gistId];
+        }
+    }
+    return [remaining copy];
+}
+
+LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateForIds(
+    NSArray<NSString *> *pendingIds, NSString *storedGistId,
     BOOL verifyFailed) {
-    if (!pendingCleanupGistId.length) {
+    NSArray<NSString *> *ids =
+        LCUpdaterSyncPendingCleanupIdsFromStoredValue(pendingIds);
+    if (!ids.count) {
         return LCUpdaterSyncPendingCleanupNone;
     }
-    if (![pendingCleanupGistId isEqualToString:storedGistId ?: @""]) {
+    if (!storedGistId.length || ![ids containsObject:storedGistId]) {
         return LCUpdaterSyncPendingCleanupStranded;
     }
     return verifyFailed ? LCUpdaterSyncPendingCleanupVerifyBlocked
                         : LCUpdaterSyncPendingCleanupRetry;
+}
+
+BOOL LCUpdaterSyncPendingCleanupShouldWarnIds(
+    NSArray<NSString *> *pendingIds) {
+    return LCUpdaterSyncPendingCleanupIdsFromStoredValue(pendingIds)
+               .count > 0;
+}
+
+BOOL LCUpdaterSyncPendingCleanupShouldRetryIds(
+    NSArray<NSString *> *pendingIds, NSString *storedGistId,
+    BOOL verifyFailed) {
+    return LCUpdaterSyncPendingCleanupStateForIds(
+               pendingIds, storedGistId, verifyFailed) ==
+           LCUpdaterSyncPendingCleanupRetry;
+}
+
+LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateFor(
+    NSString *pendingCleanupGistId, NSString *storedGistId,
+    BOOL verifyFailed) {
+    return LCUpdaterSyncPendingCleanupStateForIds(
+        LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+            pendingCleanupGistId),
+        storedGistId, verifyFailed);
 }
 
 BOOL LCUpdaterSyncPendingCleanupShouldWarn(

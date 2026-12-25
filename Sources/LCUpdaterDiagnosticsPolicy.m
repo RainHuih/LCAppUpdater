@@ -353,12 +353,23 @@ static NSString *LCDiagnosticsPercentDecoded(NSString *token) {
 
 /// YES when percent-decoded text carries a credential: a URL
 /// (any path/query may hold one), a credential assignment or
-/// query parameter, or a labelled unlock/verification code.
+/// query parameter, a labelled unlock/verification code, a
+/// bare Basic/grouped-code/known-token shape, or an exact
+/// known secret (partial percent-encoding of a saved value,
+/// "hunt%65r2hunter2", decodes to the secret itself).
 /// Plain encoded prose ("hello%20world", "name%3DJohn") is not.
-static BOOL LCDiagnosticsDecodedLooksSensitive(NSString *decoded) {
+static BOOL LCDiagnosticsDecodedLooksSensitive(
+        NSString *decoded, NSArray<NSString *> *secrets) {
     if ([decoded containsString:@"://"] ||
         [decoded hasPrefix:@"//"]) {
         return YES;
+    }
+    for (id secret in secrets ?: @[]) {
+        if ([secret isKindOfClass:[NSString class]] &&
+            [secret length] >= 4 &&
+            [decoded containsString:secret]) {
+            return YES;
+        }
     }
     static NSArray<NSRegularExpression *> *regexes;
     static dispatch_once_t once;
@@ -372,6 +383,30 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(NSString *decoded) {
             @"\\b(?:unlock|verification|activation|redemption|device)[_\\- ]?code\\b",
             @"(解锁码|兑换码|激活码|设备码|验证码|校验码|密码|密钥|令牌)",
             @"\\bcode\\s*=",
+            // Bare shapes the literal passes scrub, judged
+            // decoded too: Bearer values, grouped unlock-style
+            // codes ("ABCD-1234"), known token shapes, JWTs,
+            // UDIDs. Pure-digit groups (dates) stay, as literal.
+            @"\\bbearer\\s+[A-Za-z0-9._~+/=-]{8,}",
+            @"\\b(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])"
+            @"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){1,}\\b",
+            @"\\bgh[pousr]_[A-Za-z0-9]{20,}\\b",
+            @"\\bgithub_pat_[A-Za-z0-9_]{20,}\\b",
+            @"\\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\\b",
+            @"\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b",
+            @"\\b(?:AKIA|ASIA)[0-9A-Z]{12,}\\b",
+            @"\\bAIza[0-9A-Za-z_-]{20,}\\b",
+            @"\\bgsk_[A-Za-z0-9]{12,}\\b",
+            @"\\bhf_[A-Za-z0-9]{12,}\\b",
+            @"\\bglpat-[A-Za-z0-9_-]{12,}\\b",
+            @"\\bnpm_[A-Za-z0-9]{12,}\\b",
+            @"\\bxai-[A-Za-z0-9]{12,}\\b",
+            @"\\b\\d{8,10}:[A-Za-z0-9_-]{30,}\\b",
+            @"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\."
+            @"[A-Za-z0-9_-]{8,}\\b",
+            @"\\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}\\b",
+            @"\\b[0-9A-Fa-f]{24,25}\\b",
+            @"\\b[0-9A-Fa-f]{40}\\b",
         ];
         NSMutableArray<NSRegularExpression *> *compiled =
             [NSMutableArray array];
@@ -394,7 +429,26 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(NSString *decoded) {
             return YES;
         }
     }
-    return NO;
+    // Bare Basic base64 ("Basic dXNlcjpwYXNz"), mirroring the
+    // literal pass. Case-sensitive on purpose: under the
+    // case-insensitive list above, the [A-Z] lookahead would
+    // match lowercase prose ("Basic authentication").
+    static NSRegularExpression *basicRegex;
+    static dispatch_once_t basicOnce;
+    dispatch_once(&basicOnce, ^{
+        basicRegex = [NSRegularExpression
+            regularExpressionWithPattern:
+                @"\\b(?i:basic)\\s+"
+                @"(?=[A-Za-z0-9+/=]*[0-9+/=]|"
+                @"[A-Za-z0-9+/=]*[A-Z][A-Za-z0-9+/=]*[A-Z])"
+                @"[A-Za-z0-9+/]{4,}={0,2}(?![A-Za-z0-9+/=])"
+                                 options:0
+                                   error:nil];
+    });
+    return basicRegex &&
+        [basicRegex firstMatchInString:decoded
+                               options:0
+                                 range:NSMakeRange(0, decoded.length)] != nil;
 }
 
 /// Whole percent-encoded forms slip past every literal pattern
@@ -405,7 +459,7 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(NSString *decoded) {
 /// like a literal one, any other credential-bearing decoded
 /// form is removed whole, and encoded prose is left untouched.
 static NSString *LCDiagnosticsRedactPercentEncodedInText(
-        NSString *text) {
+        NSString *text, NSArray<NSString *> *secrets) {
     if (![text containsString:@"%"]) {
         return text;
     }
@@ -441,7 +495,7 @@ static NSString *LCDiagnosticsRedactPercentEncodedInText(
             NSMakeRange(range.location, end - range.location)];
         NSString *decoded = LCDiagnosticsPercentDecoded(token);
         if ([decoded isEqualToString:token] ||
-            !LCDiagnosticsDecodedLooksSensitive(decoded)) {
+            !LCDiagnosticsDecodedLooksSensitive(decoded, secrets)) {
             continue;
         }
         NSString *replacement = @"***";
@@ -630,7 +684,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     result = LCDiagnosticsRedactURLsInText(result);
     // Whole percent-encoded URLs/assignments have no literal
     // separators for the passes above; judge them decoded.
-    result = LCDiagnosticsRedactPercentEncodedInText(result);
+    result = LCDiagnosticsRedactPercentEncodedInText(result, secrets);
     NSString *name = LCDiagnosticsCredentialNamePattern();
     // Authorization headers, any scheme (Bearer/Basic/Digest/
     // Token/custom), with or without the colon.

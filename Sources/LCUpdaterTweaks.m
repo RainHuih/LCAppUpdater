@@ -2260,6 +2260,14 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         done(NO, LCLocalized(@"Unable to fetch GitHub Releases."));
         return;
     }
+    // The asset URL is payload-controlled: same boundary the
+    // self-update installer applies — https GitHub hosts only,
+    // so a tampered/misparsed release payload cannot point
+    // this download at a private or cleartext URL.
+    if (!LCUpdaterGitHubAssetURLAllowed(assetURL)) {
+        done(NO, LCLocalized(@"Unable to fetch GitHub Releases."));
+        return;
+    }
     NSString *accept = info.releaseInfo.apiAssetURL ? @"application/octet-stream" : @"*/*";
     // A GitHub source naming a .deb asset (unified import,
     // Issue #30) downloads the .deb, not a bare .dylib: verify

@@ -307,4 +307,40 @@ BOOL LCUpdaterSyncPendingCleanupShouldRetry(
     NSString *_Nullable pendingCleanupGistId,
     NSString *_Nullable storedGistId, BOOL verifyFailed);
 
+/// The marker is a SET of rotated-to copy ids, not a single
+/// slot: a second rotation (or a failed rotation's orphan)
+/// must not overwrite a stranded marker from an earlier one,
+/// or that old-password copy loses its tracking and its
+/// warning. Each id leaves the set only when its cleanup is
+/// proven: the duplicate deletion for that copy completed, or
+/// the copy itself was actually deleted (candidate-list delete
+/// or a 404-proven probe). A marker stranded in another
+/// account is never proven by deleting this account's copies.
+/// Normalize the stored value: the legacy single NSString
+/// migrates to a one-element set; arrays keep order, drop
+/// non-strings/empties and dedupe. Anything else is empty.
+NSArray<NSString *> *LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+    id _Nullable storedValue);
+/// Append one id (no-op when already recorded or empty);
+/// never drops existing stranded ids.
+NSArray<NSString *> *LCUpdaterSyncPendingCleanupIdsByAddingId(
+    NSArray<NSString *> *_Nullable pendingIds,
+    NSString *_Nullable gistId);
+/// Remove exactly the proven ids; unproven (stranded) ids
+/// stay recorded and keep warning.
+NSArray<NSString *> *LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+    NSArray<NSString *> *_Nullable pendingIds,
+    NSSet<NSString *> *_Nullable provenIds);
+/// Set state: Retry/VerifyBlocked when the stored copy is in
+/// the set, Stranded when only other copies are recorded,
+/// None when the set is empty.
+LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateForIds(
+    NSArray<NSString *> *_Nullable pendingIds,
+    NSString *_Nullable storedGistId, BOOL verifyFailed);
+BOOL LCUpdaterSyncPendingCleanupShouldWarnIds(
+    NSArray<NSString *> *_Nullable pendingIds);
+BOOL LCUpdaterSyncPendingCleanupShouldRetryIds(
+    NSArray<NSString *> *_Nullable pendingIds,
+    NSString *_Nullable storedGistId, BOOL verifyFailed);
+
 NS_ASSUME_NONNULL_END

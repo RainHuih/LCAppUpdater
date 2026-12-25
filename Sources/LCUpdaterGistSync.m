@@ -92,17 +92,22 @@ static NSString *const kSyncGistConflictWarnedKey =
     @"LCAppUpdaterSyncConflictWarnedAt";
 static NSString *const kSyncGistPendingWarningKey =
     @"LCAppUpdaterSyncPendingWarning";
-/// Gist id of the rotated-to copy whose predecessor copies have
-/// not yet been confirmed deleted. Written before the new id is
-/// persisted and cleared only when duplicate cleanup succeeds,
+/// Gist ids of rotated-to copies whose predecessor copies have
+/// not yet been confirmed deleted, stored as an array (the
+/// legacy single NSString migrates on read). A set, not a
+/// slot: a later rotation appends its id instead of
+/// overwriting a stranded earlier marker, and an id leaves
+/// only when its cleanup is proven (its duplicate deletion
+/// completed, or the copy itself was actually deleted).
+/// Written before the new id is persisted,
 /// so a crash, a readback verify failure, or a failed deletion
 /// during password rotation cannot silently leave an old copy
 /// decryptable with the old password: the next successful sync
 /// retries the cleanup and the old-copy warning stays pinned
-/// until it lands. Only acted on while it matches the stored
-/// Gist id (a rotation that died before persisting its id must
-/// not delete the still-current copy); a mismatched marker is
-/// stranded, not dropped — the warning stays pinned (see
+/// until it lands. Only acted on for the id matching the
+/// stored Gist id (a rotation that died before persisting its
+/// id must not delete the still-current copy); a mismatched
+/// marker is stranded, not dropped — the warning stays pinned (see
 /// lastErrorText / resolveWarning) until this device re-adopts
 /// the marker copy and the cleanup lands, or every copy is
 /// deleted. Account switches and crash windows must not
@@ -416,7 +421,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                  includeExcludedLayers:(BOOL)includeExcludedLayers;
 - (NSMutableDictionary<NSString *, NSDictionary *> *)loadMeta;
 - (void)captureExcludedLayerBaseline;
-- (NSString *_Nullable)pendingCleanupGistId;
+- (NSArray<NSString *> *)pendingCleanupGistIds;
 @end
 
 @implementation LCUpdaterGistSync
@@ -560,8 +565,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     // old-password copy is the fact that must not be washed
     // away. The transient failure still reaches the user via
     // the operation's completion message.
-    if (LCUpdaterSyncPendingCleanupShouldWarn(
-            [self pendingCleanupGistId])) {
+    if (LCUpdaterSyncPendingCleanupShouldWarnIds(
+            [self pendingCleanupGistIds])) {
         return kSyncGistMsgOldCopyRemains;
     }
     NSString *stored = [[self defaults] stringForKey:kSyncGistLastErrorKey];
@@ -3135,7 +3140,13 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// by then, so the caller surfaces this as a warning, not a
 /// failure that invites retrying the whole password change).
 - (NSString *_Nullable)deleteDuplicateGistsExcept:(NSString *)keepGistId
-                                            token:(NSString *)token {
+                                            token:(NSString *)token
+                                       deletedIds:
+                                           (NSSet<NSString *> *_Nullable *_Nullable)
+                                               deletedIds {
+    if (deletedIds) {
+        *deletedIds = nil;
+    }
     NSArray<NSDictionary *> *candidates = nil;
     BOOL truncated = NO;
     NSString *failure = nil;
@@ -3149,16 +3160,24 @@ didCompleteWithError:(NSError *_Nullable)error {
         return kSyncGistMsgOldCopyRemains;
     }
     BOOL complete = !truncated;
+    NSMutableSet<NSString *> *deleted = [NSMutableSet set];
     for (NSString *candidateId in
          LCUpdaterSyncGistIdsToDeleteAfterRotation(candidates,
                                                    keepGistId)) {
-        if (![self deleteGistDirect:candidateId
+        if ([self deleteGistDirect:candidateId
                               token:token
                             message:&failure]) {
+            // 204, or 404 for an id from this account's own
+            // listing: that copy is proven gone.
+            [deleted addObject:candidateId];
+        } else {
             complete = NO;
             LCUpdaterLog(@"Cloud Sync duplicate Gist delete failed: %@",
                          failure ?: kSyncGistMsgGeneric);
         }
+    }
+    if (deletedIds) {
+        *deletedIds = [deleted copy];
     }
     if (complete) {
         _duplicateGistsFound = NO;
@@ -3695,16 +3714,45 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// to warn about). Throttles are consumed for a candidate only
 /// when it is shown or queued. A duplicate-Gist warning hidden
 /// by the memory-only warning stays latched for the next round.
-/// The rotated-to Gist id whose old copies still need deleting,
-/// or nil. See kSyncGistPendingCleanupKey.
-- (NSString *_Nullable)pendingCleanupGistId {
-    NSString *stored =
-        [[self defaults] stringForKey:kSyncGistPendingCleanupKey];
-    return LCIsValidGistId(stored) ? stored : nil;
+/// Rotated-to Gist ids whose old copies still need deleting.
+/// See kSyncGistPendingCleanupKey. The legacy single-NSString
+/// value migrates to a one-element set on read and is rewritten
+/// as an array on the next mutation.
+- (NSArray<NSString *> *)pendingCleanupGistIds {
+    NSArray<NSString *> *ids =
+        LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+            [[self defaults] objectForKey:kSyncGistPendingCleanupKey]);
+    NSMutableArray<NSString *> *valid = [NSMutableArray array];
+    for (NSString *gistId in ids) {
+        if (LCIsValidGistId(gistId)) {
+            [valid addObject:gistId];
+        }
+    }
+    return [valid copy];
 }
 
-- (void)setPendingCleanupGistId:(NSString *_Nullable)gistId {
-    [self setDefaultsObject:gistId forKey:kSyncGistPendingCleanupKey];
+- (void)storePendingCleanupGistIds:(NSArray<NSString *> *)gistIds {
+    [self setDefaultsObject:gistIds.count ? gistIds : nil
+                     forKey:kSyncGistPendingCleanupKey];
+}
+
+/// Record a rotation owing cleanup. Appends: a stranded marker
+/// from an earlier rotation/account must survive this one.
+- (void)addPendingCleanupGistId:(NSString *)gistId {
+    [self storePendingCleanupGistIds:
+              LCUpdaterSyncPendingCleanupIdsByAddingId(
+                  [self pendingCleanupGistIds], gistId)];
+}
+
+/// Drop exactly the ids whose cleanup is proven; stranded ids
+/// stay recorded and keep warning.
+- (void)removePendingCleanupGistIds:(NSSet<NSString *> *)provenIds {
+    if (!provenIds.count) {
+        return;
+    }
+    [self storePendingCleanupGistIds:
+              LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+                  [self pendingCleanupGistIds], provenIds)];
 }
 
 /// Retry deleting pre-rotation copies when a pending cleanup
@@ -3713,9 +3761,11 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// and parsed, or 304 against its persisted ETag): after a
 /// readback verify failure the old copy is the only verified
 /// one and must not be deleted on unverified evidence.
-/// Returns nil when no cleanup is owed or it completed (marker
-/// cleared), else the old-copy-remains warning. Serial queue
-/// only.
+/// Returns nil when no cleanup is owed for the current copy or
+/// it completed (that id leaves the marker set; stranded ids
+/// from other rotations/accounts remain and resolveWarning
+/// re-derives the warning for them), else the old-copy-remains
+/// warning. Serial queue only.
 - (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token
                                       verifyFailed:(BOOL)verifyFailed {
     return [self retryPendingCleanupWithToken:token
@@ -3732,17 +3782,32 @@ didCompleteWithError:(NSError *_Nullable)error {
                                       verifyFailed:(BOOL)verifyFailed
                                      currentGistId:
                                          (NSString *_Nullable)currentGistId {
-    NSString *pending = [self pendingCleanupGistId];
-    // Pure decision (host-tested): marker must name the current
-    // copy, and a verify-failed round never deletes the old one.
-    if (!LCUpdaterSyncPendingCleanupShouldRetry(pending, currentGistId,
-                                                verifyFailed)) {
+    NSArray<NSString *> *pendingIds = [self pendingCleanupGistIds];
+    // Pure decision (host-tested): the current copy must be in
+    // the marker set, and a verify-failed round never deletes
+    // the old one.
+    if (!LCUpdaterSyncPendingCleanupShouldRetryIds(
+            pendingIds, currentGistId, verifyFailed)) {
         return nil;
     }
+    NSSet<NSString *> *deletedIds = nil;
     NSString *warning =
-        [self deleteDuplicateGistsExcept:pending token:token];
+        [self deleteDuplicateGistsExcept:currentGistId
+                                   token:token
+                              deletedIds:&deletedIds];
+    // Copies actually deleted are proven gone even when the
+    // cleanup as a whole is incomplete; the current copy's id
+    // leaves the set only when its duplicate deletion
+    // completed. Stranded ids in another account are in
+    // neither set and stay recorded.
+    NSMutableSet<NSString *> *provenIds = deletedIds
+        ? [NSMutableSet setWithSet:deletedIds]
+        : [NSMutableSet set];
     if (!warning) {
-        [self setPendingCleanupGistId:nil];
+        [provenIds addObject:currentGistId];
+    }
+    [self removePendingCleanupGistIds:provenIds];
+    if (!warning) {
         return nil;
     }
     // The old-copy warning carries the duplicate state; do not
@@ -3765,12 +3830,13 @@ didCompleteWithError:(NSError *_Nullable)error {
     // A pending rotation cleanup re-derives its warning on
     // every round until the old copies are actually deleted,
     // so a later clean sync cannot wash it away.
-    NSString *pendingCleanup = [self pendingCleanupGistId];
+    NSArray<NSString *> *pendingCleanupIds =
+        [self pendingCleanupGistIds];
     // Any recorded marker pins the warning, actionable or
     // stranded (account switch / crash window / orphan): the
     // old copy is still out there either way, and a clean
     // round in another account must not wash the warning away.
-    if (LCUpdaterSyncPendingCleanupShouldWarn(pendingCleanup) &&
+    if (LCUpdaterSyncPendingCleanupShouldWarnIds(pendingCleanupIds) &&
         ![candidates containsObject:kSyncGistMsgOldCopyRemains]) {
         [candidates addObject:kSyncGistMsgOldCopyRemains];
     }
@@ -5130,9 +5196,11 @@ token:token
         // accumulating. Cached key and stored Gist id are left
         // as they were; the marker names a copy this device
         // does not point at, so nothing deletes on it here.
+        // Appended to the marker set: an earlier stranded
+        // marker must not be overwritten by this orphan.
         if (outGistId.length &&
             ![outGistId isEqualToString:self.gistId ?: @""]) {
-            [self setPendingCleanupGistId:outGistId];
+            [self addPendingCleanupGistId:outGistId];
             LCUpdaterLog(@"Cloud Sync rotation failed after "
                          @"creating a new copy; tracked as "
                          @"pending cleanup");
@@ -5147,10 +5215,12 @@ token:token
     // and persist the new id before deleting anything: a crash
     // from here on must leave this device pointing at the new
     // copy, never at a deleted old one, and must not lose track
-    // of the old copies still to delete. The marker is only
-    // acted on once it matches the stored id, so a crash
-    // between the two writes cannot delete the current copy.
-    [self setPendingCleanupGistId:outGistId];
+    // of the old copies still to delete. The new id is
+    // appended to the marker set (an earlier stranded marker
+    // survives this rotation) and only acted on once it
+    // matches the stored id, so a crash between the two
+    // writes cannot delete the current copy.
+    [self addPendingCleanupGistId:outGistId];
     [self persistEnabled:YES
                   gistId:outGistId
                     etag:outETag
@@ -5168,11 +5238,22 @@ token:token
                      @"old copy left in place");
         cleanupWarning = kSyncGistMsgOldCopyRemains;
     } else {
+        NSSet<NSString *> *deletedIds = nil;
         cleanupWarning =
-            [self deleteDuplicateGistsExcept:outGistId token:token];
+            [self deleteDuplicateGistsExcept:outGistId
+                                       token:token
+                                  deletedIds:&deletedIds];
+        // Only proven ids leave the marker set: copies actually
+        // deleted, plus this rotation's id when its duplicate
+        // deletion completed. A stranded marker from another
+        // account survives and resolveWarning keeps warning.
+        NSMutableSet<NSString *> *provenIds = deletedIds
+            ? [NSMutableSet setWithSet:deletedIds]
+            : [NSMutableSet set];
         if (!cleanupWarning) {
-            [self setPendingCleanupGistId:nil];
+            [provenIds addObject:outGistId];
         }
+        [self removePendingCleanupGistIds:provenIds];
     }
     if (cleanupWarning) {
         // The old-copy warning carries the duplicate state;
@@ -5522,6 +5603,12 @@ token:token
         BOOL success = YES;
         NSString *message = nil;
         BOOL deleted = NO;
+        // Copies proven gone by this delete: candidate-list
+        // deletes that landed (204/404) and a probe-proven
+        // stored id. Only these may leave the pending-cleanup
+        // marker set; a marker stranded in another account is
+        // not proven by cleaning this one.
+        NSMutableSet<NSString *> *provenDeletedIds = [NSMutableSet set];
         if (deleteRemote) {
             // Delete every sync copy in the account, duplicates
             // and public copies included: deleting only the
@@ -5557,16 +5644,20 @@ token:token
                 // "not deletable from this account". Run it
                 // before deleting the listed copies, whose
                 // presence is what makes a 404 probe ambiguous.
-                if (![strongSelf deleteGist:gistId
-                                      token:token
-                                    message:&failure]) {
+                if ([strongSelf deleteGist:gistId
+                                     token:token
+                                   message:&failure]) {
+                    [provenDeletedIds addObject:gistId];
+                } else {
                     complete = NO;
                 }
             }
             for (NSDictionary *candidate in candidates ?: @[]) {
-                if (![strongSelf deleteGistDirect:candidate[@"id"]
-                                            token:token
-                                          message:&failure]) {
+                if ([strongSelf deleteGistDirect:candidate[@"id"]
+                                           token:token
+                                         message:&failure]) {
+                    [provenDeletedIds addObject:candidate[@"id"]];
+                } else {
                     complete = NO;
                 }
             }
@@ -5594,16 +5685,20 @@ token:token
             [[strongSelf defaults] removeObjectForKey:kSyncGistMetaKey];
             [[strongSelf defaults]
                 removeObjectForKey:kSyncGistExcludedSnapshotKey];
-            // Every copy is gone, so no rotation cleanup is owed.
-            [[strongSelf defaults]
-                removeObjectForKey:kSyncGistPendingCleanupKey];
+            // Every copy in THIS account is gone. Only marker
+            // ids proven deleted here leave the set; a marker
+            // stranded in another account stays recorded and
+            // keeps warning below instead of being falsely
+            // cleared by this account's cleanup.
+            [strongSelf removePendingCleanupGistIds:provenDeletedIds];
         }
-        if (!message && !deleted &&
-            LCUpdaterSyncPendingCleanupShouldWarn(
-                [strongSelf pendingCleanupGistId])) {
-            // Disabling without deleting must not wash away a
-            // pending rotation cleanup: the old copy is still
-            // in the account.
+        if (!message &&
+            LCUpdaterSyncPendingCleanupShouldWarnIds(
+                [strongSelf pendingCleanupGistIds])) {
+            // Disabling (with or without deleting this account's
+            // copies) must not wash away a pending rotation
+            // cleanup that was not proven done: an old copy is
+            // still out there.
             message = kSyncGistMsgOldCopyRemains;
         }
         if (message) {

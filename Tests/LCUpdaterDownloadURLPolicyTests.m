@@ -158,6 +158,86 @@ int main(void) {
     failures += LCCheck(sourceUnchanged.allowed,
                         @"policy classifies downloads without excluding HTTP from custom source metadata");
 
+    // Initial download URL is source-controlled: a public
+    // source must not point it at the LAN (SSRF), a LAN
+    // source may serve its own downloads.
+    failures += LCCheck(LCEvaluate(@"http://192.168.1.1/app.ipa",
+                                   @"https://source.example/apps.json",
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"public source cannot point download at private host");
+    failures += LCCheck(LCEvaluate(@"http://127.0.0.1:8080/app.ipa",
+                                   @"https://source.example/apps.json",
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"public source cannot point download at loopback");
+    failures += LCCheck(LCEvaluate(@"http://[fe80::1]/app.ipa",
+                                   @"https://source.example/apps.json",
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"public source cannot point download at link-local");
+    failures += LCCheck(LCEvaluate(@"http://nas.local/app.ipa",
+                                   @"https://source.example/apps.json",
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"public source cannot point download at intranet name");
+    failures += LCCheck(LCEvaluate(@"http://192.168.1.10:8080/app.ipa",
+                                   @"https://github.com/owner/repo",
+                                   YES, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"GitHub source cannot point download at private host");
+    failures += LCCheck(LCEvaluate(@"http://192.168.1.10/app.ipa",
+                                   nil,
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"private download without source context is rejected");
+    failures += LCCheck(LCEvaluate(@"http://192.168.1.10:8080/app.ipa",
+                                   @"http://192.168.1.10:8080/apps.json",
+                                   NO, YES, LCUpdaterDownloadURLDecisionAllowed,
+                                   @"http://192.168.1.10:8080/app.ipa"),
+                        @"LAN source may serve its own download over plain http");
+    failures += LCCheck(LCEvaluate(@"http://192.168.1.10:2375/app.ipa",
+                                   @"http://192.168.1.10:8080/apps.json",
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"LAN source cannot point download at another port on its host");
+    failures += LCCheck(LCEvaluate(@"http://192.168.1.1/app.ipa",
+                                   @"http://192.168.1.10/apps.json",
+                                   NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+                        @"LAN source cannot point download at a different LAN host");
+    failures += LCCheck(LCEvaluate(@"http://nas.local/app.ipa",
+                                   @"http://nas.local/apps.json",
+                                   NO, YES, LCUpdaterDownloadURLDecisionAllowed,
+                                   @"http://nas.local/app.ipa"),
+                        @"intranet-named source may serve its own download");
+    LCUpdaterDownloadURLPolicyResult *lanRelative =
+        LCUpdaterEvaluateRawArchiveDownloadURL(
+            @"app.ipa",
+            [NSURL URLWithString:@"http://192.168.1.10:8080/apps.json"],
+            NO);
+    failures += LCCheck(lanRelative.allowed &&
+                        [lanRelative.resolvedURL.absoluteString isEqualToString:
+                            @"http://192.168.1.10:8080/app.ipa"],
+                        @"relative download from a LAN source stays allowed");
+    LCUpdaterDownloadURLPolicyResult *publicToPrivate =
+        LCUpdaterEvaluateRawArchiveDownloadURL(
+            @"http://10.0.0.1/app.ipa", remoteBase, NO);
+    failures += LCCheck(!publicToPrivate.allowed &&
+                        publicToPrivate.decision ==
+                            LCUpdaterDownloadURLDecisionPrivateHostNotAllowed,
+                        @"raw private download from a public source is rejected");
+
+    // GitHub asset URLs from API payloads: https GitHub
+    // hosts only.
+    failures += LCCheck(LCUpdaterGitHubAssetURLAllowed(
+                            [NSURL URLWithString:@"https://api.github.com/repos/o/r/releases/assets/1"]) &&
+                        LCUpdaterGitHubAssetURLAllowed(
+                            [NSURL URLWithString:@"https://github.com/o/r/releases/download/v1/app.dylib"]) &&
+                        LCUpdaterGitHubAssetURLAllowed(
+                            [NSURL URLWithString:@"https://objects.githubusercontent.com/x/app.dylib"]),
+                        @"GitHub asset hosts are allowed");
+    failures += LCCheck(!LCUpdaterGitHubAssetURLAllowed(
+                            [NSURL URLWithString:@"http://192.168.1.1/app.dylib"]) &&
+                        !LCUpdaterGitHubAssetURLAllowed(
+                            [NSURL URLWithString:@"https://evil.example/app.dylib"]) &&
+                        !LCUpdaterGitHubAssetURLAllowed(
+                            [NSURL URLWithString:@"http://github.com/o/r/app.dylib"]) &&
+                        !LCUpdaterGitHubAssetURLAllowed(nil),
+                        @"non-GitHub or cleartext asset URLs are rejected");
+
     NSString *sanitizedOrigin = LCUpdaterDiagnosticSourceOrigin(
         [NSURL URLWithString:@"https://user:pass@alpha.example/apps.json?signature=signed-secret#fragment"]);
     failures += LCCheck([sanitizedOrigin isEqualToString:@"https://alpha.example/apps.json"] &&
