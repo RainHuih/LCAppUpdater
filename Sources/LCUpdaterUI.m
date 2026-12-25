@@ -7561,8 +7561,13 @@ void LCSizeTableHeader(UITableView *tableView, UIView *header) {
     objc_setAssociatedObject(tableView, &kLCUpdaterTableHeaderSignatureAssociation,
                              LCTableHeaderMetricsSignature(tableView),
                              OBJC_ASSOCIATION_COPY_NONATOMIC);
+    // Compensate only a genuinely scrolled page: at (or
+    // within a point of) the top rest position the header
+    // growth must push content down naturally, not shift
+    // the offset by the delta (one-frame jump after push).
     if (previousHeight > 1.0 && fabs(height - previousHeight) > 0.5 &&
-        tableView.contentOffset.y > -tableView.adjustedContentInset.top) {
+        tableView.contentOffset.y >
+            -tableView.adjustedContentInset.top + 1.0) {
         CGFloat minimumY = -tableView.adjustedContentInset.top;
         CGFloat maximumY = MAX(minimumY,
             tableView.contentSize.height - tableView.bounds.size.height +

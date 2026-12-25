@@ -441,6 +441,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // snapshot) are deferred to viewDidAppear: they are not
     // needed for the first frame and must not delay the push.
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    // Own the insets (collapser rule): automatic adjustment
+    // steps adjustedContentInset.top when the root unhides
+    // the nav bar mid-push, and the offset pinned to it
+    // jumps a frame into the transition (visible jitter).
+    // Final insets are set in viewWillAppear,
+    // before the animation, and only re-synced from the
+    // safe area outside transitions.
+    self.tableView.contentInsetAdjustmentBehavior =
+        UIScrollViewContentInsetAdjustmentNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 128;
     LCApplyCardSectionInset(self.tableView);
@@ -694,8 +703,47 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [controller scheduleAutoTranslateRetryWakeup];
     });
 }
+/// Set the table insets to their final values. Before the
+/// first transition the nav bar is still hidden (the root
+/// unhides it in its own willDisappear), so the safe area
+/// is short by the bar height: predict it. Outside
+/// transitions the live safe area is authoritative
+/// (rotation, container bottom inset). A page resting at
+/// the top stays pinned to the top across a correction.
+- (void)applyDetailInsetsPredictingNavBar:(BOOL)predict {
+    CGFloat top = self.view.safeAreaInsets.top;
+    UINavigationBar *bar = self.navigationController.navigationBar;
+    if (predict && bar && self.navigationController.navigationBarHidden) {
+        top += bar.bounds.size.height;
+    }
+    CGFloat bottom = self.view.safeAreaInsets.bottom;
+    UIEdgeInsets inset = self.tableView.contentInset;
+    if (fabs(inset.top - top) < 0.5 &&
+        fabs(inset.bottom - bottom) < 0.5) {
+        return;
+    }
+    BOOL pinnedTop =
+        self.tableView.contentOffset.y <= -inset.top + 0.5;
+    inset.top = top;
+    inset.bottom = bottom;
+    self.tableView.contentInset = inset;
+    self.tableView.verticalScrollIndicatorInsets = inset;
+    if (pinnedTop) {
+        self.tableView.contentOffset =
+            CGPointMake(self.tableView.contentOffset.x, -top);
+    }
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // Inset corrections land only outside transitions:
+    // mid-push the safe area is still animating with the
+    // nav bar, and following it frame by frame (or in one
+    // step) is the jitter. willAppear already set the
+    // predicted final values.
+    if (_hasAppearedOnce && !self.transitionCoordinator &&
+        !LCUpdaterHostTransitionCoordinator(self)) {
+        [self applyDetailInsetsPredictingNavBar:NO];
+    }
     if (_transitionDisplayLink) {
         _transitionLayouts++;
     }
@@ -942,11 +990,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         reloadData = YES;
     }
     BOOL countsMatchPreHeader = NO;
+    // A flush landing right after the transition must not
+    // move a page resting at the top: reloadData re-measures
+    // automatic row heights against the estimates and UIKit
+    // corrects the offset by the delta (one-frame jump).
+    BOOL pinnedTop = self.tableView.contentOffset.y <=
+        -self.tableView.contentInset.top + 0.5;
     [self performHeaderRebuild:header
                     reloadData:reloadData
                    reloadBlock:timedReloadData
          countsMatchPreHeader:&countsMatchPreHeader
                      headerMs:&headerMs];
+    if (pinnedTop) {
+        self.tableView.contentOffset = CGPointMake(
+            self.tableView.contentOffset.x,
+            -self.tableView.contentInset.top);
+    }
     double flushMs =
         ([NSDate timeIntervalSinceReferenceDate] - flushStart) * 1000.0;
     if (flushMs > 4.0) {
@@ -1587,19 +1646,31 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // top header then visibly rebuilds ~550ms late.
         // Force layout now (willAppear precedes the
         // animation) and rebuild synchronously if the
-        // metrics signature moved.
+        // metrics signature moved. Insets first, at their
+        // predicted final values, so the layout below and
+        // the transition share one geometry.
+        [self applyDetailInsetsPredictingNavBar:YES];
         [self.view layoutIfNeeded];
         BOOL headerNeedsRefresh = LCTableHeaderNeedsRefresh(
             self.tableView,
             self.tableView.bounds.size.width);
         LCUpdaterLog(
             @"DetailTiming willAppear-header: width=%.1f "
-            @"needsRefresh=%@ headerHeight=%.1f",
+            @"needsRefresh=%@ headerHeight=%.1f "
+            @"insetTop=%.1f safeTop=%.1f offsetY=%.1f",
             self.tableView.bounds.size.width,
             headerNeedsRefresh ? @"Y" : @"N",
-            self.tableView.tableHeaderView.frame.size.height);
+            self.tableView.tableHeaderView.frame.size.height,
+            self.tableView.contentInset.top,
+            self.view.safeAreaInsets.top,
+            self.tableView.contentOffset.y);
         if (headerNeedsRefresh) {
             [self reloadAppHeader];
+            // Assigning tableHeaderView invalidates layout;
+            // settle it now, before the animation, instead
+            // of letting the first transition frame apply
+            // the new header height/contentSize as a jump.
+            [self.view layoutIfNeeded];
             // The layout pass above scheduled a coalesced
             // header rebuild; this synchronous rebuild
             // satisfies it. Leaving the flag set made the
@@ -1607,6 +1678,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             // after the transition (visible top jump).
             _pendingHeaderRebuild = NO;
         }
+        // Rest at the very top from the first frame: with
+        // owned insets the default offset 0 sits one inset
+        // down the content, and UIKit's first correction
+        // lands mid-transition as a jump.
+        self.tableView.contentOffset = CGPointMake(
+            self.tableView.contentOffset.x,
+            -self.tableView.contentInset.top);
         // Right nav buttons were first refreshed in
         // viewDidAppear, then the off-main menu scan took
         // ~238ms more: gear/menu landed ~790ms after tap,
