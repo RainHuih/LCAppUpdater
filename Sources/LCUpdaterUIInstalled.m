@@ -226,7 +226,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // Search bar and inline title stay fixed: the native large-title/
     // search collapse (hidesSearchBarWhenScrolling + content scroll
     // view) reappeared over content on pull-down refresh, ghosting
-    // a double header. Only the pill-row overlay collapses.
+    // a double header. Only the search row collapses;
+    // summary/pills stay (LCUpdaterTopBarCollapser).
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.definesPresentationContext = YES;
@@ -291,7 +292,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     topStack.spacing = 3;
     topStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:topStack];
-    _topCollapser = [[LCUpdaterTopBarCollapser alloc] initWithStack:topStack hostView:self.view];
+    _topCollapser = [[LCUpdaterTopBarCollapser alloc] initWithStack:topStack hostView:self.view
+        collapsibleSearchRow:(nativeEmbedded ? _searchBar : nil)];
 
     _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     _tableView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -937,7 +939,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     if (scrollView != _tableView && scrollView != _collectionView) {
         return;
     }
-    if (_search.isActive || _embeddedSearchBar.isFirstResponder) {
+    if (_search.isActive || _embeddedSearchBar.isFirstResponder ||
+        LCUpdaterNormalizeBrowseQuery(_searchBar.text).length > 0) {
         [_topCollapser expandAnimated:YES];
         return;
     }

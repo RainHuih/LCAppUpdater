@@ -804,7 +804,8 @@ void LCUpdaterToggleFollowApp(UIViewController * _Nullable host,
                                      NSArray<NSString *> * _Nullable equivalentKeys,
                                      void (^ _Nullable refresh)(void));
 @interface LCUpdaterTopBarCollapser : NSObject
-- (instancetype)initWithStack:(UIView *)stack hostView:(UIView *)hostView;
+- (instancetype)initWithStack:(UIView *)stack hostView:(UIView *)hostView
+        collapsibleSearchRow:(UIView * _Nullable)searchRow;
 /// Content scroll views (table + collection): both get the top
 /// content inset so content rests below the expanded header and
 /// scrolls under it when collapsed, and a bottom inset clearing

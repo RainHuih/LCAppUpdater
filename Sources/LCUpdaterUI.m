@@ -1496,41 +1496,46 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
 }
 
 
-/// Scroll-linked collapsing top stack, overlay design (Hui
-/// 2026-12-17, replacing the height-constraint design whose
-/// contentOffset compensation ghosted on pull-down). The stack
-/// floats above the content: content scroll views extend under it
-/// with contentInset.top = expanded header height + padding, and
-/// collapse is purely a transform translation + alpha tied to the
-/// scroll delta. Scroll handling NEVER modifies contentOffset and
-/// NEVER changes layout height, so pull-to-refresh, rubber-banding
-/// and deceleration cannot fight it. Scrolling up slides the stack
-/// up 1:1; scrolling down anywhere slides it back; on release it
-/// snaps to the nearest state with a spring. The search bar and
-/// inline title stay fixed (native large-title/search collapse
-/// ghosted a double header on pull-down refresh).
+/// Collapsing search row, overlay design. The header stack
+/// floats above the content: content scroll views extend under
+/// it with contentInset.top = expanded header height + padding,
+/// and that inset never changes while scrolling, so
+/// pull-to-refresh and rubber-banding cannot fight the header.
+/// Only the search row collapses (height 52 -> 0, alpha -> 0,
+/// 0.25s) once the content scrolls down past 80pt; the summary
+/// and pill rows stay put and slide up into its place. Scrolling
+/// back to the top, or pulling down past the top, restores it.
+/// Never collapses while search is active/focused or the query
+/// is non-empty (the owning view controllers expand instead).
+/// Modal mode has no search row in the stack (search controller
+/// in the nav bar), so nothing collapses there.
 
 @implementation LCUpdaterTopBarCollapser {
     __weak UIView *_stack;
     __weak UIView *_hostView;
+    __weak UIView *_searchRow;
+    NSLayoutConstraint *_searchHeightConstraint;
+    CGFloat _searchExpandedHeight; // measured, 52 fallback
+    BOOL _searchCollapsed;
+    BOOL _searchAnimating;
+    NSUInteger _searchAnimationGeneration;
     UIView *_backdrop;
     NSLayoutConstraint *_backdropBottom;
     NSHashTable<UIScrollView *> *_scrollViews;
     __weak UIScrollView *_trackedScrollView;
     CGFloat _lastOffset;
-    CGFloat _expandedHeight;
-    CGFloat _amount; // 0 = expanded, _expandedHeight = fully hidden
-    BOOL _snapping;
-    BOOL _snapTargetExpanded;
-    NSUInteger _snapGeneration;
-    BOOL _restoreOnRelease;
+    CGFloat _expandedHeight; // full header incl. search row
     CGRect _keyboardFrame; // window coordinates, valid when _keyboardUp
     BOOL _keyboardUp;
 }
-- (instancetype)initWithStack:(UIView *)stack hostView:(UIView *)hostView {
+- (instancetype)initWithStack:(UIView *)stack hostView:(UIView *)hostView
+        collapsibleSearchRow:(UIView *)searchRow {
     self = [super init];
     if (self) {
         _stack = stack;
+        _searchRow = searchRow;
+        _searchExpandedHeight = 52;
+        _searchRow.clipsToBounds = YES;
         _hostView = hostView;
         _scrollViews = [NSHashTable weakObjectsHashTable];
         stack.backgroundColor = [UIColor clearColor];
@@ -1585,9 +1590,6 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
     } else {
         [self applyInsets];
     }
-}
-- (CGFloat)progress {
-    return LCUpdaterCollapseProgress(_amount, _expandedHeight);
 }
 - (void)registerScrollView:(UIScrollView *)scrollView {
     // We own contentInset.top; automatic adjustment adds the safe
@@ -1715,6 +1717,18 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
     // keep backdrop + stack above them.
     [_hostView bringSubviewToFront:_backdrop];
     [_hostView bringSubviewToFront:_stack];
+    if (_searchAnimating) {
+        // Mid-animation layout passes land here every frame;
+        // the expanded height (and with it the content inset)
+        // must not chase the shrinking stack.
+        [self applyInsets];
+        return;
+    }
+    if (_searchRow && !_searchCollapsed &&
+        !_searchHeightConstraint.active &&
+        CGRectGetHeight(_searchRow.bounds) > 1) {
+        _searchExpandedHeight = CGRectGetHeight(_searchRow.bounds);
+    }
     CGFloat height = _stack.bounds.size.height;
     if (height < 1) {
         // Pre-layout (registration in viewDidLoad): fit at host width
@@ -1730,121 +1744,131 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
             return;
         }
     }
-    if (fabs(height - _expandedHeight) > 0.5) {
-        // Scale by the old progress, not clamp: a header that grows
-        // (warning row appears) while fully collapsed must stay
-        // fully collapsed (amount pinned to the new height), and a
-        // half-collapsed header keeps its proportion. Clamping left
-        // the grown portion peeking over the content.
-        _amount = LCUpdaterCollapseRescaledAmount(_amount,
-                                                  _expandedHeight, height);
-        _expandedHeight = height;
-        [self applyAmount];
+    // Full expanded height even while the search row is
+    // collapsed: the content inset reserves the search row's
+    // space permanently, so collapsing only reveals content
+    // underneath instead of shifting it.
+    if (_searchCollapsed) {
+        height += _searchExpandedHeight;
     }
+    _expandedHeight = height;
+    _stack.transform = CGAffineTransformIdentity;
+    _stack.alpha = 1;
+    _stack.hidden = NO;
+    _backdropBottom.constant = 4;
     [self applyInsets];
 }
-/// Applies the current collapse amount as transform + alpha only.
-- (void)applyAmount {
-    CGFloat progress = [self progress];
-    _stack.transform = CGAffineTransformMakeTranslation(0, -_amount);
-    _stack.alpha = 1 - progress;
-    // Shrink from the bottom instead of translating: a
-    // translated backdrop would blur over the segmented
-    // switcher above the page.
-    _backdropBottom.constant = 4 - _amount;
-    _backdrop.alpha = _stack.alpha;
-    _backdrop.hidden = progress >= 0.999;
-    _stack.hidden = progress >= 0.999;
-    _stack.userInteractionEnabled = progress < 0.5;
-    _stack.accessibilityElementsHidden = progress > 0.5;
+/// Current on-screen search-row height, presentation layer
+/// first so reversing a mid-flight animation starts where the
+/// row actually is, not where it was headed.
+- (CGFloat)shownSearchHeight {
+    CALayer *presentation = _searchRow.layer.presentationLayer;
+    CGFloat shown = presentation
+        ? CGRectGetHeight(presentation.bounds)
+        : CGRectGetHeight(_searchRow.bounds);
+    return shown > 0.5 ? shown : _searchExpandedHeight;
 }
-- (void)setAmount:(CGFloat)amount {
-    amount = LCUpdaterCollapseClampedAmount(amount, _expandedHeight);
-    if (fabs(amount - _amount) < 0.01) {
+- (void)collapseSearchAnimated {
+    if (!_searchRow || _searchCollapsed) {
         return;
     }
-    _amount = amount;
-    [self applyAmount];
-}
-- (void)snapToAmount:(CGFloat)target {
-    if (_expandedHeight <= 0 || fabs(_amount - target) < 0.01) {
-        return;
+    CGFloat shown = [self shownSearchHeight];
+    if (!_searchAnimating && shown > 1) {
+        _searchExpandedHeight = shown;
     }
-    if (_snapping && _snapTargetExpanded == (target <= 0.01)) {
-        return;
+    _searchCollapsed = YES;
+    _searchRow.userInteractionEnabled = NO;
+    _searchRow.accessibilityElementsHidden = YES;
+    if (!_searchHeightConstraint) {
+        _searchHeightConstraint =
+            [_searchRow.heightAnchor constraintEqualToConstant:shown];
     }
-    _snapping = YES;
-    _snapTargetExpanded = target <= 0.01;
-    NSUInteger generation = ++_snapGeneration;
-    _amount = target;
-    _stack.hidden = NO;
-    void (^animations)(void) = ^{
-        // Transform/alpha only: hidden is not animatable and would
-        // apply instantly, killing the collapse animation. The
-        // completion applies the final state incl. hidden.
-        self->_stack.transform =
-            CGAffineTransformMakeTranslation(0, -target);
-        self->_stack.alpha = 1 - [self progress];
-        self->_backdropBottom.constant = 4 - target;
-        self->_backdrop.alpha = self->_stack.alpha;
-        self->_backdrop.hidden = NO;
-        [self->_hostView layoutIfNeeded];
-        self->_stack.userInteractionEnabled = [self progress] < 0.5;
-        self->_stack.accessibilityElementsHidden = [self progress] > 0.5;
-    };
-    void (^completion)(BOOL) = ^(__unused BOOL finished) {
-        // Generation-gated: an interrupted snap (finished=NO,
-        // e.g. animations removed on disappear) must still
-        // clear _snapping or handleScrollView: ignores every
-        // non-dragging scroll forever after. A stale snap
-        // superseded by a newer one must not clear its flag.
-        if (generation == self->_snapGeneration) {
-            self->_snapping = NO;
-        }
-        [self applyAmount];
-        if (self->_trackedScrollView) {
-            self->_lastOffset = [self offsetOf:self->_trackedScrollView];
-        }
-    };
-    if (@available(iOS 15.0, *)) {
-        [UIView animateWithDuration:0.35 delay:0
-            usingSpringWithDamping:0.9 initialSpringVelocity:0
-            options:UIViewAnimationOptionCurveEaseOut |
-                    UIViewAnimationOptionBeginFromCurrentState
-            animations:animations completion:completion];
-    } else {
-        [UIView animateWithDuration:0.35 delay:0
-            options:UIViewAnimationOptionCurveEaseOut |
-                    UIViewAnimationOptionBeginFromCurrentState
-            animations:animations completion:completion];
-    }
+    _searchHeightConstraint.constant = shown;
+    _searchHeightConstraint.active = YES;
+    [_hostView layoutIfNeeded];
+    NSUInteger generation = ++_searchAnimationGeneration;
+    _searchAnimating = YES;
+    [UIView animateWithDuration:0.25 delay:0
+        options:UIViewAnimationOptionCurveEaseInOut |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+            self->_searchHeightConstraint.constant = 0;
+            self->_searchRow.alpha = 0;
+            [self->_hostView layoutIfNeeded];
+        } completion:^(__unused BOOL finished) {
+            if (generation == self->_searchAnimationGeneration) {
+                self->_searchAnimating = NO;
+            }
+        }];
 }
 - (void)expandAnimated:(BOOL)animated {
-    // A programmatic expand supersedes an armed pull-down restore;
-    // leaving it armed would force-expand on the next release even
-    // after the user scrolled the header away again.
-    _restoreOnRelease = NO;
     if (_trackedScrollView) {
         _lastOffset = [self offsetOf:_trackedScrollView];
     }
-    if (animated) {
-        [self snapToAmount:0];
-    } else {
-        [_stack.layer removeAllAnimations];
-        _snapping = NO;
-        _snapGeneration++;
-        [self setAmount:0];
-        [self applyAmount];
+    if (!_searchRow || (!_searchCollapsed && !_searchAnimating)) {
+        return;
     }
+    BOOL wasCollapsed = _searchCollapsed;
+    _searchCollapsed = NO;
+    _searchRow.userInteractionEnabled = YES;
+    _searchRow.accessibilityElementsHidden = NO;
+    if (!animated) {
+        _searchAnimationGeneration++;
+        _searchAnimating = NO;
+        // Layout animations live on every header subview's
+        // layer, not just the search row's.
+        NSMutableArray<UIView *> *queue =
+            [NSMutableArray arrayWithObject:_stack];
+        for (NSUInteger head = 0; head < queue.count; head++) {
+            UIView *view = queue[head];
+            [view.layer removeAllAnimations];
+            [queue addObjectsFromArray:view.subviews];
+        }
+        _searchHeightConstraint.active = NO;
+        _searchRow.alpha = 1;
+        _backdrop.alpha = 1;
+        [_hostView layoutIfNeeded];
+        return;
+    }
+    if (!wasCollapsed) {
+        return;
+    }
+    CGFloat shown = [self shownSearchHeight];
+    if (!_searchHeightConstraint) {
+        _searchHeightConstraint =
+            [_searchRow.heightAnchor constraintEqualToConstant:shown];
+    }
+    _searchHeightConstraint.constant = shown;
+    _searchHeightConstraint.active = YES;
+    [_hostView layoutIfNeeded];
+    NSUInteger generation = ++_searchAnimationGeneration;
+    _searchAnimating = YES;
+    [UIView animateWithDuration:0.25 delay:0
+        options:UIViewAnimationOptionCurveEaseInOut |
+                UIViewAnimationOptionBeginFromCurrentState
+        animations:^{
+            self->_searchHeightConstraint.constant =
+                self->_searchExpandedHeight;
+            self->_searchRow.alpha = 1;
+            [self->_hostView layoutIfNeeded];
+        } completion:^(__unused BOOL finished) {
+            if (generation != self->_searchAnimationGeneration) {
+                return;
+            }
+            self->_searchAnimating = NO;
+            if (!self->_searchCollapsed) {
+                // Back to natural height so Dynamic Type can
+                // resize the row again.
+                self->_searchHeightConstraint.active = NO;
+                [self->_hostView layoutIfNeeded];
+            }
+        }];
 }
-/// Scroll offset relative to the resting top (0 at top, negative
-/// while pulling down). Invariant under contentInset changes.
 - (CGFloat)offsetOf:(UIScrollView *)scrollView {
     return scrollView.contentOffset.y + scrollView.adjustedContentInset.top;
 }
 - (void)handleScrollView:(UIScrollView *)scrollView {
-    // Search now lives in the header stack (native mode);
-    // never collapse it away while typing.
+    // Never collapse the search row away while typing.
     NSMutableArray<UIView *> *queue = _stack
         ? [NSMutableArray arrayWithObject:_stack]
         : [NSMutableArray array];
@@ -1852,6 +1876,7 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
         UIView *view = queue[head];
         if (view.isFirstResponder) {
             _lastOffset = [self offsetOf:scrollView];
+            [self expandAnimated:YES];
             return;
         }
         [queue addObjectsFromArray:view.subviews];
@@ -1867,126 +1892,41 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
         return;
     }
     CGFloat offset = [self offsetOf:scrollView];
+    _lastOffset = offset;
     // Pull-to-refresh spinner sits in the scroll view under the
     // opaque backdrop; fade the backdrop out while overscrolled
     // past the top so the spinner is visible, restore at rest.
     if (offset < -8) {
         _backdrop.alpha = MAX(0, 1 + offset / 60.0);
-    } else if (!_snapping) {
-        _backdrop.alpha = _stack.alpha;
-    }
-    if (_snapping) {
-        if (scrollView.isDragging) {
-            // User grabbed mid-snap: cancel and resume from the
-            // on-screen (presentation) position.
-            CALayer *presentation = _stack.layer.presentationLayer;
-            CGFloat shown = presentation
-                ? -presentation.affineTransform.ty : _amount;
-            [_stack.layer removeAllAnimations];
-            _snapping = NO;
-            _snapGeneration++;
-            // Grabbing the header mid-snap takes manual control; an
-            // armed restore must not override where this drag ends.
-            _restoreOnRelease = NO;
-            _amount = LCUpdaterCollapseClampedAmount(shown, _expandedHeight);
-            [self applyAmount];
-        } else {
-            _lastOffset = offset;
-            return;
-        }
+    } else {
+        _backdrop.alpha = 1;
     }
     if (scrollView != _trackedScrollView) {
-        // Layout switch (table <-> collection): resync baseline so
-        // the other scroll view's offset is not read as a delta.
+        // Layout switch (table <-> collection): evaluate the new
+        // scroll view's resting position instead of reading its
+        // offset as a delta from the other one.
         _trackedScrollView = scrollView;
-        _lastOffset = offset;
-        if (LCUpdaterCollapseShouldExpandOnLayoutSwitch(offset)) {
-            _restoreOnRelease = NO;
-            [self snapToAmount:0];
-        }
+    }
+    [self evaluateOffset:offset];
+}
+/// Threshold verdict shared by scroll and scroll-end: past
+/// 80pt the search row collapses; back at the top (or a
+/// deliberate pull-down past it) restores it. Between the two
+/// the current state sticks, so the row does not flap.
+- (void)evaluateOffset:(CGFloat)offset {
+    if (!_searchRow) {
         return;
     }
-    if (_expandedHeight <= 0) {
-        _lastOffset = offset;
-        return;
-    }
-    // Relative max offset must include the top inset (the header
-    // height): contentSize + both insets - bounds. The old formula
-    // omitted the top inset, and the maxOffset<=8 guard below it
-    // force-expanded on every scroll event whenever content was
-    // shorter than the viewport (e.g. Installed with 11 apps) —
-    // the pill row could never collapse there. The native
-    // search/large-title collapse masked this until it was removed
-    // for ghosting. Short content still collapses via overscroll
-    // delta; bounce-back must not reverse it (see below).
-    CGFloat maxOffset = LCUpdaterCollapseMaxOffset(
-        scrollView.contentSize.height, scrollView.adjustedContentInset.top,
-        scrollView.adjustedContentInset.bottom, scrollView.bounds.size.height);
-    // Only the portion of travel above the resting top counts, so
-    // pull-to-refresh overscroll and its bounce-back never move
-    // the header.
-    CGFloat delta = LCUpdaterCollapseDelta(offset, _lastOffset);
-    _lastOffset = offset;
-    if (scrollView.isDragging &&
-        offset >= LCUpdaterCollapsePullDownRestoreOffset) {
-        // Dragged back from the pull-down that armed restore: the
-        // gesture was taken back, so release must settle by the
-        // normal progress/velocity rules, not force-expand.
-        _restoreOnRelease = NO;
-    }
-    switch (LCUpdaterCollapseScrollActionForOffset(
-                offset, delta, maxOffset, scrollView.isDragging)) {
-        case LCUpdaterCollapseScrollActionArmRestore:
-            // Deliberate pull-down past the top restores the header
-            // (the way back when short content left it collapsed).
-            // While the finger is down, do not start (and on every
-            // scroll event restart) the snap animation — it fights
-            // the drag and the header crawls. Arm restore-on-release
-            // once; snapScrollView: settles it when the drag ends.
-            _restoreOnRelease = YES;
-            return;
-        case LCUpdaterCollapseScrollActionRestoreNow:
-            _restoreOnRelease = NO;
-            [self snapToAmount:0];
-            return;
-        case LCUpdaterCollapseScrollActionIgnoreRebound:
-            // Bounce-back from bottom overscroll on short content:
-            // not a user scroll-down, do not re-expand.
-            return;
-        case LCUpdaterCollapseScrollActionApplyDelta:
-            [self setAmount:_amount + delta];
-            return;
-        case LCUpdaterCollapseScrollActionNone:
-            return;
+    if (offset <= LCUpdaterCollapseNearTopOffset ||
+        offset < LCUpdaterCollapsePullDownRestoreOffset) {
+        [self expandAnimated:YES];
+    } else if (offset > 80) {
+        [self collapseSearchAnimated];
     }
 }
-- (void)snapScrollView:(UIScrollView *)scrollView velocity:(CGPoint)velocity {
-    CGFloat offset = [self offsetOf:scrollView];
-    CGFloat maxOffset = LCUpdaterCollapseMaxOffset(
-        scrollView.contentSize.height, scrollView.adjustedContentInset.top,
-        scrollView.adjustedContentInset.bottom, scrollView.bounds.size.height);
-    // Resting at the top settles expanded, unless short content
-    // was flicked mostly-collapsed (stays collapsed; pull-down
-    // past the restore offset brings it back) — the full
-    // precedence lives in LCUpdaterCollapsePolicy.
-    switch (LCUpdaterCollapseSnapDecisionForState(
-                _expandedHeight, [self progress], offset, maxOffset,
-                velocity.y, _restoreOnRelease)) {
-        case LCUpdaterCollapseSnapDecisionRestoreExpand:
-            _restoreOnRelease = NO;
-            [self snapToAmount:0];
-            return;
-        case LCUpdaterCollapseSnapDecisionExpand:
-            _restoreOnRelease = NO;
-            [self snapToAmount:0];
-            return;
-        case LCUpdaterCollapseSnapDecisionCollapse:
-            _restoreOnRelease = NO;
-            [self snapToAmount:_expandedHeight];
-            return;
-        case LCUpdaterCollapseSnapDecisionNone:
-            return;
-    }
+- (void)snapScrollView:(UIScrollView *)scrollView
+              velocity:(__unused CGPoint)velocity {
+    [self evaluateOffset:[self offsetOf:scrollView]];
 }
 - (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
                     willDecelerate:(BOOL)decelerate
