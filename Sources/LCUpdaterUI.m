@@ -4159,7 +4159,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     backgroundConfig.background.cornerRadius = 14;
     backgroundConfig.baseBackgroundColor = [UIColor systemBlueColor];
     backgroundConfig.baseForegroundColor = [UIColor whiteColor];
-    backgroundConfig.title = LCLocalized(@"Download in Background");
+    backgroundConfig.title = LCLocalized(@"Background");
     backgroundConfig.image =
         [UIImage systemImageNamed:@"arrow.down.circle"];
     backgroundConfig.imagePadding = 6;
@@ -4169,23 +4169,30 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         LCLocalized(@"Download in Background");
     [background addTarget:self action:@selector(backgroundTapped)
         forControlEvents:UIControlEventTouchUpInside];
-    UIView *backgroundRow = [[UIView alloc] init];
-    backgroundRow.translatesAutoresizingMaskIntoConstraints = NO;
-    backgroundRow.hidden = background.hidden;
-    [backgroundRow addSubview:background];
-    [NSLayoutConstraint activateConstraints:@[
-        [background.leadingAnchor constraintEqualToAnchor:backgroundRow.leadingAnchor],
-        [background.trailingAnchor constraintEqualToAnchor:backgroundRow.trailingAnchor],
-        [background.topAnchor constraintEqualToAnchor:backgroundRow.topAnchor],
-        [background.bottomAnchor constraintEqualToAnchor:backgroundRow.bottomAnchor],
-        [backgroundRow.heightAnchor constraintEqualToConstant:LCScaledValue(44)],
-    ]];
+    // One compact button row like self-update (Hui 2026-12-25:
+    // app download as concise as plugin download): Background
+    // primary + Pause + Cancel in a single 44pt row, no extra
+    // full-width blue row making the sheet taller.
+    [buttons removeArrangedSubview:pause];
+    [buttons removeArrangedSubview:cancel];
+    [pause removeFromSuperview];
+    [cancel removeFromSuperview];
+    buttons.distribution = UIStackViewDistributionFill;
+    [buttons addArrangedSubview:background];
+    [buttons addArrangedSubview:pause];
+    [buttons addArrangedSubview:cancel];
+    [background setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                  forAxis:UILayoutConstraintAxisHorizontal];
+    [pause setContentHuggingPriority:UILayoutPriorityRequired
+                             forAxis:UILayoutConstraintAxisHorizontal];
+    [cancel setContentHuggingPriority:UILayoutPriorityRequired
+                              forAxis:UILayoutConstraintAxisHorizontal];
     // No flexible spacer and no equal bottom pin: the sheet
     // height is the stack's fitted height (see layout pass),
     // so surplus height can never inflate the card or stretch
     // a row. Bottom is a ceiling only.
     UIStackView *stack = [[UIStackView alloc]
-        initWithArrangedSubviews:@[header, backgroundRow, buttons]];
+        initWithArrangedSubviews:@[header, buttons]];
     _stack = stack;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;

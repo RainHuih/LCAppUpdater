@@ -974,6 +974,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Deletes all deletable downloaded IPAs. Install- and backup-protected files are kept, with an explanation.": @"删除所有可删的已下载 IPA；安装保护和备份保护中的保留并说明。",
             @"Download App": @"下载应用",
             @"Download in Background": @"后台下载",
+            @"Background": @"后台",
             @"%@ Downloaded": @"%@ 下载完成",
             @"%@ Download Failed": @"%@ 下载失败",
             @"Version %@ is ready to install.": @"版本 %@ 已可安装。",
