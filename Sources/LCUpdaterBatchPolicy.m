@@ -44,6 +44,16 @@ LCUpdaterRecommendedSources(void) {
                 LCUpdaterRecommendedSourceURLKey:
                     @"https://wuxu1.github.io/wuxu-complete-plus.json",
             },
+            @{
+                LCUpdaterRecommendedSourceNameKey: @"OneDuo",
+                LCUpdaterRecommendedSourceURLKey:
+                    @"https://dl.oneduo.app/source.json",
+            },
+            @{
+                LCUpdaterRecommendedSourceNameKey: @"AltSource",
+                LCUpdaterRecommendedSourceURLKey:
+                    @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json",
+            },
         ];
     });
     return sources;

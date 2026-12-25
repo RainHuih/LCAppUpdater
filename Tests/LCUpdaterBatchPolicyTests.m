@@ -210,6 +210,9 @@ int main(void) {
         @[@"Quantum Source++",
           @"https://quarksources.github.io/quantumsource++.json"],
         @[@"WuXu", @"https://wuxu1.github.io/wuxu-complete-plus.json"],
+        @[@"OneDuo", @"https://dl.oneduo.app/source.json"],
+        @[@"AltSource",
+          @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json"],
     ];
     BOOL recommendedMatches = recommended.count == expectedRecommended.count;
     NSMutableArray<NSDictionary *> *recommendedEntries = [NSMutableArray array];
@@ -231,11 +234,11 @@ int main(void) {
     }
     failures += LCCheck(recommendedMatches,
                         @"recommended sources are the exact built-in list");
-    // Add All dedupe: none configured -> all five are new; one
-    // already configured (host-case variant) -> four new, one dup.
+    // Add All dedupe: none configured -> all seven are new; one
+    // already configured (host-case variant) -> six new, one dup.
     LCUpdaterSourceListClassification *addAll =
         LCUpdaterClassifySourceEntries(recommendedEntries, [NSSet set]);
-    failures += LCCheck(addAll.addedEntries.count == 5 &&
+    failures += LCCheck(addAll.addedEntries.count == 7 &&
                         addAll.duplicateCount == 0,
                         @"add all adds every recommended source once");
     NSString *cypwnKey = LCUpdaterSourceEntryKey(
@@ -243,7 +246,7 @@ int main(void) {
     LCUpdaterSourceListClassification *addAllPartial =
         LCUpdaterClassifySourceEntries(recommendedEntries,
                                        [NSSet setWithObject:cypwnKey]);
-    failures += LCCheck(addAllPartial.addedEntries.count == 4 &&
+    failures += LCCheck(addAllPartial.addedEntries.count == 6 &&
                         addAllPartial.duplicateCount == 1,
                         @"already-added recommended source dedupes");
     // Percent-encoded variants of a recommended URL (the Quantum
