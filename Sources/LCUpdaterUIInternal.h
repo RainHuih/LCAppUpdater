@@ -736,6 +736,10 @@ UIView *LCUpdaterPillRowWithControl(UIScrollView * _Nullable pillScrollView,
 /// Sources/Installed (36pt row, 14pt side insets, 8pt spacing).
 /// outHeight receives the activated 36pt height constraint for
 /// callers that collapse the row by priority/constant.
+/// iOS 26 scroll edge effects: progressive-blur bands taller
+/// than small embedded scroll views overlap and blur the whole
+/// content. Hide all four edges on such views.
+void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView);
 UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
                                           UIStackView * _Nullable * _Nullable outStack,
                                           NSLayoutConstraint * _Nullable * _Nullable outHeight);

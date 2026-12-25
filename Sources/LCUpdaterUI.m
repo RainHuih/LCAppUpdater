@@ -283,6 +283,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     _contentStack = stack;
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    LCUpdaterHideScrollEdgeEffects(scroll);
     [scroll addSubview:stack];
     [self.view addSubview:scroll];
 
@@ -1218,6 +1219,23 @@ UIView *LCUpdaterPillRowWithControl(UIScrollView *pillScrollView,
     return row;
 }
 
+void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView) {
+    // Dynamic lookup keeps the iOS 15 deployment target building
+    // against older SDKs; the selector guard turns a future
+    // rename into a silent no-op instead of a crash.
+    if (@available(iOS 26.0, *)) {
+        for (NSString *edge in @[@"topEdgeEffect", @"bottomEdgeEffect",
+                                 @"leftEdgeEffect", @"rightEdgeEffect"]) {
+            SEL getter = NSSelectorFromString(edge);
+            if (![scrollView respondsToSelector:getter]) {
+                continue;
+            }
+            id effect = [scrollView valueForKey:edge];
+            [effect setValue:@YES forKey:@"hidden"];
+        }
+    }
+}
+
 UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
                                           UIStackView **outStack,
                                           NSLayoutConstraint **outHeight) {
@@ -1226,19 +1244,7 @@ UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
     scrollView.showsHorizontalScrollIndicator = showsHorizontalIndicator;
     scrollView.alwaysBounceHorizontal = NO;
     scrollView.directionalLockEnabled = YES;
-    // iOS 26 scroll edge effects: the progressive-blur bands are
-    // taller than this 36pt row, so top+bottom overlap and the
-    // whole pill row reads blurred once content sits under an
-    // edge (device screenshot 2026-12-25). Hide all four edges;
-    // dynamic lookup keeps the iOS 15 deployment target building
-    // against older SDKs.
-    if (@available(iOS 26.0, *)) {
-        for (NSString *edge in @[@"topEdgeEffect", @"bottomEdgeEffect",
-                                 @"leftEdgeEffect", @"rightEdgeEffect"]) {
-            id effect = [scrollView valueForKey:edge];
-            [effect setValue:@YES forKey:@"hidden"];
-        }
-    }
+    LCUpdaterHideScrollEdgeEffects(scrollView);
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisHorizontal;
     stack.spacing = 8;

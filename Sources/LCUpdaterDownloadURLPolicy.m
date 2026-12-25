@@ -532,6 +532,7 @@ BOOL LCUpdaterGitHubAssetURLAllowed(NSURL *url) {
     NSString *host = LCUpdaterRedirectNormalizedHost(absolute);
     BOOL githubHost = [host isEqualToString:@"github.com"] ||
         [host isEqualToString:@"api.github.com"] ||
+        [host isEqualToString:@"codeload.github.com"] ||
         [host hasSuffix:@".githubusercontent.com"];
     return [absolute.scheme.lowercaseString
                isEqualToString:@"https"] &&

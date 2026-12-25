@@ -158,6 +158,7 @@
     _stack.translatesAutoresizingMaskIntoConstraints = NO;
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    LCUpdaterHideScrollEdgeEffects(scroll);
     scroll.alwaysBounceVertical = YES;
     scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     [self.view addSubview:scroll];

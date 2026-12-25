@@ -444,6 +444,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UITextView *notes = nil;
     if (self.notesText.length) {
         notes = [[UITextView alloc] init];
+        LCUpdaterHideScrollEdgeEffects(notes);
         notes.translatesAutoresizingMaskIntoConstraints = NO;
         notes.editable = NO;
         notes.selectable = YES;

@@ -2248,6 +2248,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
          forControlEvents:UIControlEventValueChanged];
 
     _textView = [[UITextView alloc] init];
+    LCUpdaterHideScrollEdgeEffects(_textView);
     _textView.font = LCScaledFont(15, UIFontWeightRegular);
     _textView.adjustsFontForContentSizeCategory = YES;
     _textView.autocapitalizationType = UITextAutocapitalizationTypeNone;
@@ -2273,6 +2274,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     ]];
 
     _previewView = [[UITextView alloc] init];
+    LCUpdaterHideScrollEdgeEffects(_previewView);
     _previewView.font = LCScaledFont(13, UIFontWeightRegular);
     _previewView.textColor = [UIColor secondaryLabelColor];
     _previewView.adjustsFontForContentSizeCategory = YES;
