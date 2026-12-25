@@ -1256,30 +1256,37 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             LCUpdaterResolutionForSingleVersion(target, _installed);
         primaryResolution = singleResolution;
         NSString *action = LCUpdaterResolutionActionTitle(singleResolution);
-        // Reinstall drops the version (header Installed/Latest
-        // lines already name it); Update/Install keep naming
-        // the version that would be installed.
-        primaryTitle =
-            singleResolution.state == LCUpdaterTargetStateCurrent
-                ? action
-                : LCLocalizedFormat(@"%@ %@", action, target.displayVersion);
-        __weak typeof(self) weakSelf2 = self;
-        LCSourceVersion *picked = target;
-        LCUpdaterSourceDisplayIdentity *identity =
-            LCUpdaterDisplayIdentityForVersion(target, _displayMap);
-        primaryHandler = ^{
-            LCUpdaterVersionsViewController *controller = weakSelf2;
-            if (!controller) return;
-            LCUpdaterDownloadThenInstallWithSourceIdentity(
-                controller,
-                controller->_installed.displayName.length
-                    ? controller->_installed.displayName : controller->_pageTitle,
-                controller->_installed.version,
-                picked.displayVersion, picked,
-                controller->_bundleIdentifier, action,
-                identity, controller->_iconURL,
-                controller->_installed.icon);
-        };
+        if (!action.length) {
+            // Single-version re-evaluation can rank below the
+            // aggregate (e.g. no source URL on this version);
+            // no action title means no header primary.
+            primaryResolution = nil;
+        } else {
+            // Reinstall drops the version (header Installed/Latest
+            // lines already name it); Update/Install keep naming
+            // the version that would be installed.
+            primaryTitle =
+                singleResolution.state == LCUpdaterTargetStateCurrent
+                    ? action
+                    : LCLocalizedFormat(@"%@ %@", action, target.displayVersion);
+            __weak typeof(self) weakSelf2 = self;
+            LCSourceVersion *picked = target;
+            LCUpdaterSourceDisplayIdentity *identity =
+                LCUpdaterDisplayIdentityForVersion(target, _displayMap);
+            primaryHandler = ^{
+                LCUpdaterVersionsViewController *controller = weakSelf2;
+                if (!controller) return;
+                LCUpdaterDownloadThenInstallWithSourceIdentity(
+                    controller,
+                    controller->_installed.displayName.length
+                        ? controller->_installed.displayName : controller->_pageTitle,
+                    controller->_installed.version,
+                    picked.displayVersion, picked,
+                    controller->_bundleIdentifier, action,
+                    identity, controller->_iconURL,
+                    controller->_installed.icon);
+            };
+        }
     }
     if (_directSource && _versions.count) {
         LCSourceVersion *latestVersion = _versions.firstObject;
