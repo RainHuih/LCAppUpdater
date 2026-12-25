@@ -500,10 +500,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             constraintEqualToAnchor:summaryRow.leadingAnchor constant:16],
         [_summaryLabel.trailingAnchor
             constraintEqualToAnchor:summaryRow.trailingAnchor constant:-16],
-        [_summaryLabel.topAnchor
-            constraintEqualToAnchor:summaryRow.topAnchor],
-        [_summaryLabel.bottomAnchor
-            constraintEqualToAnchor:summaryRow.bottomAnchor]
+        [summaryRow.heightAnchor constraintGreaterThanOrEqualToConstant:28],
+        [_summaryLabel.centerYAnchor
+            constraintEqualToAnchor:summaryRow.centerYAnchor]
     ]];
     [self refreshSummaryLabel];
 
@@ -546,6 +545,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
     _tableView.estimatedRowHeight = 64;
+    _tableView.sectionHeaderHeight = 12;
+    _tableView.sectionFooterHeight = 12;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];

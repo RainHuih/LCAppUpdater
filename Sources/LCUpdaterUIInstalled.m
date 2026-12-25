@@ -300,6 +300,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
     _tableView.estimatedRowHeight = 68;
+    _tableView.sectionFooterHeight = 12;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];
@@ -308,7 +309,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [self.view addSubview:_tableView];
 
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
-    flow.sectionInset = UIEdgeInsetsMake(16, 16, 16, 16);
+    flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
     flow.minimumLineSpacing = 12;
     flow.minimumInteritemSpacing = 12;
     _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
