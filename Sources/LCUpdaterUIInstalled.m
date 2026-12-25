@@ -258,8 +258,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
 
     [_filterMenuButton.heightAnchor constraintEqualToConstant:32].active = YES;
-    [_filterMenuButton.widthAnchor
-        constraintLessThanOrEqualToConstant:110].active = YES;
+    [_filterMenuButton.widthAnchor constraintEqualToConstant:36].active = YES;
     [self refreshFilterMenu];
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
     UIStackView *searchRow = nil;
@@ -267,8 +266,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         // No navigation bar in native mode (blank title row);
         // search + filter/sort controls share the header row.
         searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[_searchBar, _filterMenuButton,
-                                       _sortLayoutControl]];
+            initWithArrangedSubviews:@[_searchBar,
+                LCUpdaterGroupedIconCapsule(@[_filterMenuButton,
+                    _sortLayoutControl])]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 4;
@@ -284,8 +284,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     } else {
         UIStackView *controlsRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[LCUpdaterFlexibleSpacer(),
-                                       _filterMenuButton,
-                                       _sortLayoutControl]];
+                LCUpdaterGroupedIconCapsule(@[_filterMenuButton,
+                    _sortLayoutControl])]];
         controlsRow.axis = UILayoutConstraintAxisHorizontal;
         controlsRow.alignment = UIStackViewAlignmentCenter;
         controlsRow.spacing = 4;
@@ -1245,20 +1245,22 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
     _filterMenuButton.menu =
         [UIMenu menuWithTitle:LCLocalized(@"Filter") children:actions];
+    // Funnel icon only; blue tint when filtering (方案A).
+    BOOL filtering = _filter != LCUpdaterInstalledFilterAll;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
-    config.background.backgroundColor = [UIColor clearColor];
-    config.baseForegroundColor = [UIColor labelColor];
-    config.title = [self titleForFilter:_filter];
-    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    config.image = [UIImage systemImageNamed:@"chevron.down"
+    config.background.backgroundColor = filtering
+        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.16]
+        : [UIColor clearColor];
+    config.background.cornerRadius = 12;
+    config.baseForegroundColor = filtering
+        ? [UIColor systemBlueColor] : [UIColor labelColor];
+    config.image = [UIImage systemImageNamed:
+        @"line.3.horizontal.decrease"
         withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:11
+            configurationWithPointSize:14
                                 weight:UIImageSymbolWeightSemibold]];
-    config.imagePlacement = NSDirectionalRectEdgeTrailing;
-    config.imagePadding = 4;
     config.contentInsets = NSDirectionalEdgeInsetsMake(4, 6, 4, 6);
-    LCApplyBrowseButtonFont(config);
     _filterMenuButton.configuration = config;
     _filterMenuButton.accessibilityValue = [self titleForFilter:_filter];
 }
@@ -1566,10 +1568,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         action.state = _sortByName == byName ? UIMenuElementStateOn : UIMenuElementStateOff;
         [sortActions addObject:action];
     }
-    _sortLayoutControl.sortButton.menu =
-        [UIMenu menuWithTitle:LCLocalized(@"Sort") children:sortActions];
-    [_sortLayoutControl setSortSymbol:@"arrow.up.arrow.down"
-                                value:sortTitles[_sortByName ? 1 : 0]];
 
     NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
                                      @(LCUpdaterBrowseLayoutGrid)];
@@ -1605,10 +1603,18 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         action.state = layout == _layout ? UIMenuElementStateOn : UIMenuElementStateOff;
         [layoutActions addObject:action];
     }
-    _sortLayoutControl.layoutButton.menu =
-        [UIMenu menuWithTitle:LCLocalized(@"Layout") children:layoutActions];
-    [_sortLayoutControl setLayoutSymbol:layoutSymbols[(NSUInteger)_layout]
-                                  value:[self layoutTitle:_layout]];
+    UIMenu *sortMenu = [UIMenu menuWithTitle:LCLocalized(@"Sort")
+                                       image:nil identifier:nil
+                                     options:UIMenuOptionsDisplayInline
+                                    children:sortActions];
+    UIMenu *layoutMenu = [UIMenu menuWithTitle:LCLocalized(@"Layout")
+                                         image:nil identifier:nil
+                                       options:UIMenuOptionsDisplayInline
+                                      children:layoutActions];
+    [_sortLayoutControl setMenu:[UIMenu menuWithTitle:@""
+                                             children:@[sortMenu, layoutMenu]]
+                      sortValue:sortTitles[_sortByName ? 1 : 0]
+                    layoutValue:[self layoutTitle:_layout]];
 }
 - (void)searchBar:(UISearchBar *)searchBar
     textDidChange:(NSString *)searchText {

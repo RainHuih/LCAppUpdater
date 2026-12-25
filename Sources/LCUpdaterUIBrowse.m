@@ -488,8 +488,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
 
     [_sourceMenuButton.heightAnchor constraintEqualToConstant:32].active = YES;
-    [_sourceMenuButton.widthAnchor
-        constraintLessThanOrEqualToConstant:110].active = YES;
+    [_sourceMenuButton.widthAnchor constraintEqualToConstant:36].active = YES;
     [self refreshSourceMenu];
 
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
@@ -497,12 +496,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     if (nativeEmbedded) {
         // Search + Add in the header area; navigation bar is
         // hidden in native mode, so "+" must live here.
-        UIButton *addButton = LCUpdaterMakePlusButton(LCLocalized(@"Add"));
+        UIButton *addButton = LCUpdaterMakeGroupedPlusButton(LCLocalized(@"Add"));
         [addButton addTarget:self action:@selector(addSource)
             forControlEvents:UIControlEventTouchUpInside];
         searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[_searchBar, _sourceMenuButton,
-                                  _sortLayoutControl, addButton]];
+            initWithArrangedSubviews:@[_searchBar,
+                LCUpdaterGroupedIconCapsule(@[_sourceMenuButton,
+                    _sortLayoutControl, addButton])]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 8;
@@ -520,8 +520,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     } else {
         UIStackView *controlsRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[LCUpdaterFlexibleSpacer(),
-                                       _sourceMenuButton,
-                                       _sortLayoutControl]];
+                LCUpdaterGroupedIconCapsule(@[_sourceMenuButton,
+                    _sortLayoutControl])]];
         controlsRow.axis = UILayoutConstraintAxisHorizontal;
         controlsRow.alignment = UIStackViewAlignmentCenter;
         controlsRow.spacing = 4;
@@ -730,10 +730,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         action.state = layout == _layout ? UIMenuElementStateOn : UIMenuElementStateOff;
         [layoutActions addObject:action];
     }
-    _sortLayoutControl.layoutButton.menu =
-        [UIMenu menuWithTitle:LCLocalized(@"Layout") children:layoutActions];
-    [_sortLayoutControl setLayoutSymbol:layoutSymbols[(NSUInteger)_layout]
-                                  value:[self layoutTitle:_layout]];
 
     NSMutableArray<UIMenuElement *> *sortActions = [NSMutableArray array];
     NSArray<NSNumber *> *sorts = @[@(LCUpdaterBrowseSortDefault), @(LCUpdaterBrowseSortRecent),
@@ -750,10 +746,18 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         action.state = sort == _sort ? UIMenuElementStateOn : UIMenuElementStateOff;
         [sortActions addObject:action];
     }
-    _sortLayoutControl.sortButton.menu =
-        [UIMenu menuWithTitle:LCLocalized(@"Sort") children:sortActions];
-    [_sortLayoutControl setSortSymbol:@"arrow.up.arrow.down"
-                                value:[self sortTitle:_sort]];
+    UIMenu *sortMenu = [UIMenu menuWithTitle:LCLocalized(@"Sort")
+                                       image:nil identifier:nil
+                                     options:UIMenuOptionsDisplayInline
+                                    children:sortActions];
+    UIMenu *layoutMenu = [UIMenu menuWithTitle:LCLocalized(@"Layout")
+                                         image:nil identifier:nil
+                                       options:UIMenuOptionsDisplayInline
+                                      children:layoutActions];
+    [_sortLayoutControl setMenu:[UIMenu menuWithTitle:@""
+                                             children:@[sortMenu, layoutMenu]]
+                      sortValue:[self sortTitle:_sort]
+                    layoutValue:[self layoutTitle:_layout]];
 }
 
 - (void)selectLayout:(LCUpdaterBrowseLayout)layout {
@@ -1649,20 +1653,25 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     }
     _sourceMenuButton.menu =
         [UIMenu menuWithTitle:LCLocalized(@"Sources") children:actions];
+    // Funnel icon only (Hui 2026-12-25方案A): blue tint when
+    // a source filter is active so it is not forgotten.
+    BOOL filtering = selectedKey.length > 0;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
-    config.background.backgroundColor = [UIColor clearColor];
-    config.baseForegroundColor = [UIColor labelColor];
-    config.title = currentTitle;
-    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    config.image = [UIImage systemImageNamed:@"chevron.down"
+    // Inside the grouped capsule: clear when inactive, blue
+    // block when filtering so the state stays visible.
+    config.background.backgroundColor = filtering
+        ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.16]
+        : [UIColor clearColor];
+    config.background.cornerRadius = 12;
+    config.baseForegroundColor = filtering
+        ? [UIColor systemBlueColor] : [UIColor labelColor];
+    config.image = [UIImage systemImageNamed:
+        @"line.3.horizontal.decrease"
         withConfiguration:[UIImageSymbolConfiguration
-            configurationWithPointSize:11
+            configurationWithPointSize:14
                                 weight:UIImageSymbolWeightSemibold]];
-    config.imagePlacement = NSDirectionalRectEdgeTrailing;
-    config.imagePadding = 4;
     config.contentInsets = NSDirectionalEdgeInsetsMake(4, 6, 4, 6);
-    LCApplyBrowseButtonFont(config);
     _sourceMenuButton.configuration = config;
     _sourceMenuButton.accessibilityValue = currentTitle;
 }
@@ -2049,8 +2058,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             UIAccessibilityIsVoiceOverRunning()) {
             UIView *detailsTarget = [self visibleDetailsTargetForEntryKey:focusedInstallKey];
             UIView *target = detailsTarget ?:
-                ([_sortLayoutControl.sortButton isDescendantOfView:self.view]
-                    ? _sortLayoutControl.sortButton : nil);
+                ([_sortLayoutControl.menuButton isDescendantOfView:self.view]
+                    ? _sortLayoutControl.menuButton : nil);
             if (target) {
                 UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, target);
             }

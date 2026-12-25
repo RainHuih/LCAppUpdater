@@ -263,6 +263,8 @@ BOOL LCUpdaterIsNativeEmbedded(UIViewController * _Nullable controller);
 void LCUpdaterSyncRootNavigationBar(UIViewController * _Nullable controller, BOOL appearing, BOOL animated);
 void LCUpdaterForceRedrawView(UIView * _Nullable view);
 UIButton *LCUpdaterMakePlusButton(NSString *label);
+/// Plus button sized/styled to sit inside LCUpdaterGroupedIconCapsule.
+UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label);
 UIView *LCUpdaterFlexibleSpacer(void);
 NSString *LCUpdaterJoinSentences(NSString * _Nullable first, NSString * _Nullable second);
 void LCUpdaterLightHaptic(void);
@@ -752,14 +754,20 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
     NSArray<LCSourceApp *> * _Nullable extraSourceApps,
     LCUpdaterSnapshot * _Nullable snapshot,
     NSString * _Nullable bundleIdentifier);
+/// Single icon button; menu carries Sort + Layout groups
+/// (Hui 2026-12-25: search row space).
 @interface LCUpdaterSortLayoutControl : UIView
-@property (nonatomic, strong, readonly) UIButton *sortButton;
-@property (nonatomic, strong, readonly) UIButton *layoutButton;
-- (void)setSortSymbol:(nullable NSString *)symbol value:(nullable NSString *)value;
-- (void)setLayoutSymbol:(nullable NSString *)symbol value:(nullable NSString *)value;
+@property (nonatomic, strong, readonly) UIButton *menuButton;
+- (void)setMenu:(nullable UIMenu *)menu
+      sortValue:(nullable NSString *)sortValue
+    layoutValue:(nullable NSString *)layoutValue;
 @end
 UIView *LCUpdaterPillRowWithControl(UIScrollView * _Nullable pillScrollView,
                                            LCUpdaterSortLayoutControl * _Nullable control);
+/// One gray capsule holding several icon buttons with hairline
+/// separators (Hui 2026-12-25: 几个 Icon 合到一块). Buttons keep
+/// their own 36x32 size; group height 32, corner 16.
+UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons);
 /// C-06: shared pill scroll view + stack construction for
 /// Sources/Installed (36pt row, 14pt side insets, 8pt spacing).
 /// outHeight receives the activated 36pt height constraint for

@@ -240,6 +240,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Not refreshed yet": @"尚未刷新",
             @"Only exact bundle ID matches are linked. Ambiguous apps are skipped.": @"仅关联 Bundle ID 精确匹配的应用；有歧义的应用会跳过。",
             @"Tap to dismiss": @"点按关闭",
+            @"Sort and Layout": @"排序与布局",
+            @"Opens sort and layout options": @"打开排序与布局选项",
             @"Opens filter options": @"打开筛选选项",
             @"Opens layout options": @"打开布局选项",
             @"Opens sort options": @"打开排序选项",

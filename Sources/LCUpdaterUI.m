@@ -1171,27 +1171,7 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
 /// control; accessibility still announces the current values.
 
 @implementation LCUpdaterSortLayoutControl {
-    UIButton *_sortButton;
-    UIButton *_layoutButton;
-}
-- (UIButton *)segmentButton {
-    UIButton *button = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.showsMenuAsPrimaryAction = YES;
-    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
-    config.background.backgroundColor = [UIColor clearColor];
-    config.baseForegroundColor = [UIColor labelColor];
-    config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-    config.preferredSymbolConfigurationForImage =
-        [UIImageSymbolConfiguration configurationWithPointSize:14
-                                                         weight:UIImageSymbolWeightSemibold];
-    button.configuration = config;
-    button.accessibilityTraits = UIAccessibilityTraitButton;
-    [NSLayoutConstraint activateConstraints:@[
-        [button.widthAnchor constraintEqualToConstant:36],
-        [button.heightAnchor constraintEqualToConstant:32]
-    ]];
-    return button;
+    UIButton *_menuButton;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1200,54 +1180,83 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
         self.backgroundColor = [UIColor tertiarySystemFillColor];
         self.layer.cornerRadius = 16;
         self.layer.cornerCurve = kCACornerCurveContinuous;
-        _sortButton = [self segmentButton];
-        _layoutButton = [self segmentButton];
-        UIView *divider = [[UIView alloc] init];
-        divider.translatesAutoresizingMaskIntoConstraints = NO;
-        divider.backgroundColor = [UIColor separatorColor];
-        divider.userInteractionEnabled = NO;
-        [self addSubview:_sortButton];
-        [self addSubview:divider];
-        [self addSubview:_layoutButton];
+        _menuButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+        _menuButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _menuButton.showsMenuAsPrimaryAction = YES;
+        UIButtonConfiguration *config =
+            [UIButtonConfiguration plainButtonConfiguration];
+        config.background.backgroundColor = [UIColor clearColor];
+        config.baseForegroundColor = [UIColor labelColor];
+        config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
+        config.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
+        config.preferredSymbolConfigurationForImage =
+            [UIImageSymbolConfiguration configurationWithPointSize:14
+                                                             weight:UIImageSymbolWeightSemibold];
+        _menuButton.configuration = config;
+        _menuButton.accessibilityLabel = LCLocalized(@"Sort and Layout");
+        _menuButton.accessibilityHint =
+            LCLocalized(@"Opens sort and layout options");
+        [self addSubview:_menuButton];
         [NSLayoutConstraint activateConstraints:@[
-            [_sortButton.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [_sortButton.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [_sortButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            [divider.leadingAnchor constraintEqualToAnchor:_sortButton.trailingAnchor],
-            [divider.widthAnchor constraintEqualToConstant:0.5],
-            [divider.topAnchor constraintEqualToAnchor:self.topAnchor constant:7],
-            [divider.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-7],
-            [_layoutButton.leadingAnchor constraintEqualToAnchor:divider.trailingAnchor],
-            [_layoutButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-            [_layoutButton.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [_layoutButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [_menuButton.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [_menuButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [_menuButton.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [_menuButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [self.widthAnchor constraintEqualToConstant:36],
             [self.heightAnchor constraintEqualToConstant:32]
         ]];
     }
     return self;
 }
-- (void)applySymbol:(NSString *)symbol
-              value:(NSString *)value
-           toButton:(UIButton *)button
-              label:(NSString *)label
-               hint:(NSString *)hint {
-    UIButtonConfiguration *config = button.configuration;
-    config.title = nil;
-    config.image = [UIImage systemImageNamed:symbol];
-    button.configuration = config;
-    button.accessibilityLabel = label;
-    button.accessibilityValue = LCLocalizedFormat(@"Current: %@", value ?: @"");
-    button.accessibilityHint = hint;
-}
-- (void)setSortSymbol:(NSString *)symbol value:(NSString *)value {
-    [self applySymbol:symbol value:value toButton:_sortButton
-                label:LCLocalized(@"Sort") hint:LCLocalized(@"Opens sort options")];
-}
-- (void)setLayoutSymbol:(NSString *)symbol value:(NSString *)value {
-    [self applySymbol:symbol value:value toButton:_layoutButton
-                label:LCLocalized(@"Layout") hint:LCLocalized(@"Opens layout options")];
+- (void)setMenu:(UIMenu *)menu
+      sortValue:(NSString *)sortValue
+    layoutValue:(NSString *)layoutValue {
+    _menuButton.menu = menu;
+    _menuButton.accessibilityValue = LCLocalizedFormat(
+        @"%@, %@", sortValue ?: @"", layoutValue ?: @"");
 }
 @end
+
+
+UIView *LCUpdaterGroupedIconCapsule(NSArray<UIView *> *buttons) {
+    UIView *capsule = [[UIView alloc] init];
+    capsule.translatesAutoresizingMaskIntoConstraints = NO;
+    capsule.backgroundColor = [UIColor tertiarySystemFillColor];
+    capsule.layer.cornerRadius = 16;
+    capsule.layer.cornerCurve = kCACornerCurveContinuous;
+    NSMutableArray<UIView *> *arranged = [NSMutableArray array];
+    for (UIView *button in buttons) {
+        if (arranged.count) {
+            UIView *separator = [[UIView alloc] init];
+            separator.translatesAutoresizingMaskIntoConstraints = NO;
+            separator.backgroundColor = [UIColor separatorColor];
+            [separator.widthAnchor constraintEqualToConstant:0.5].active = YES;
+            [separator.heightAnchor constraintEqualToConstant:18].active = YES;
+            [arranged addObject:separator];
+        }
+        // Group provides the gray fill; a sort control's own
+        // capsule fill would double up inside.
+        if ([button isKindOfClass:[LCUpdaterSortLayoutControl class]]) {
+            button.backgroundColor = [UIColor clearColor];
+        }
+        [arranged addObject:button];
+    }
+    UIStackView *stack =
+        [[UIStackView alloc] initWithArrangedSubviews:arranged];
+    stack.axis = UILayoutConstraintAxisHorizontal;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [capsule addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [capsule.heightAnchor constraintEqualToConstant:32],
+        [stack.leadingAnchor constraintEqualToAnchor:capsule.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:capsule.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:capsule.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:capsule.bottomAnchor]
+    ]];
+    return capsule;
+}
 
 /// Pill row with the sort/layout control pinned at the trailing end
 /// (fixed, outside the scrolling pills) — replaces the separate
@@ -2124,6 +2133,26 @@ UIButton *LCUpdaterMakePlusButton(NSString *label) {
     button.accessibilityLabel = label;
     [button.widthAnchor constraintEqualToConstant:36].active = YES;
     [button.heightAnchor constraintEqualToConstant:36].active = YES;
+    return button;
+}
+
+UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label) {
+    UIButton *button =
+        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration plainButtonConfiguration];
+    config.background.backgroundColor = [UIColor clearColor];
+    config.baseForegroundColor = [UIColor labelColor];
+    config.image = [UIImage systemImageNamed:@"plus"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:14
+                                weight:UIImageSymbolWeightSemibold]];
+    config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
+    button.configuration = config;
+    button.accessibilityLabel = label;
+    [button.widthAnchor constraintEqualToConstant:36].active = YES;
+    [button.heightAnchor constraintEqualToConstant:32].active = YES;
     return button;
 }
 
