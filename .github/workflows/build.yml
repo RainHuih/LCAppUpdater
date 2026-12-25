@@ -26,6 +26,17 @@ jobs:
           set -euo pipefail
           sh Tests/run_tests.sh
 
+      - name: Inject dev version
+        if: github.ref == 'refs/heads/feat-beta-channel'
+        run: |
+          set -euo pipefail
+          BASE=$(grep -o 'LCUpdaterVersion = @"[^"]*"' Sources/LCUpdaterModel.m | sed 's/.*@"//;s/"//')
+          DEV="${BASE}-dev.$(date -u +%Y%m%d%H%M).${GITHUB_SHA::7}"
+          mkdir -p dist
+          echo "$DEV" > dist/version.txt
+          sed -i '' "s/LCUpdaterVersion = @\"[^\"]*\"/LCUpdaterVersion = @\"$DEV\"/" Sources/LCUpdaterModel.m
+          grep -m1 LCUpdaterVersion Sources/LCUpdaterModel.m
+
       - name: Build dylib
         run: |
           set -euo pipefail
@@ -49,7 +60,8 @@ jobs:
           path: |
            dist/LCAppUpdater.dylib
            dist/LCAppUpdater.dylib.sha256
-          if-no-files-found: error
+           dist/version.txt
+          if-no-files-found: warn
           retention-days: 14
 
   release:
@@ -88,3 +100,31 @@ jobs:
               --title "LCAppUpdater ${TAG}" \
               --notes "$NOTES"
           fi
+
+  dev-release:
+    name: Publish private dev build
+    needs: build
+    if: github.ref == 'refs/heads/feat-beta-channel'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: LCAppUpdater-dylib
+          path: dist
+      - name: Publish to private dev repo
+        env:
+          GH_TOKEN: ${{ secrets.DEV_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          DEV=$(cat dist/version.txt)
+          gh release create "v$DEV" dist/LCAppUpdater.dylib dist/LCAppUpdater.dylib.sha256 \
+            --repo RainHuih/LCAppUpdater-dev \
+            --title "v$DEV" --notes "Private dev build $GITHUB_SHA" --prerelease
+          gh release list --repo RainHuih/LCAppUpdater-dev --limit 20 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[5:][] | .tagName' |
+          while read -r tag; do
+            if [ -n "$tag" ]; then
+              gh release delete "$tag" --repo RainHuih/LCAppUpdater-dev --yes --cleanup-tag
+            fi
+          done
