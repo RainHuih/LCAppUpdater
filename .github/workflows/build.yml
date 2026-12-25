@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     name: Compile iOS arm64 dylib
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -37,11 +37,40 @@ jobs:
           sed -i '' "s/LCUpdaterVersion = @\"[^\"]*\"/LCUpdaterVersion = @\"$DEV\"/" Sources/LCUpdaterModel.m
           grep -m1 LCUpdaterVersion Sources/LCUpdaterModel.m
 
-      - name: Build dylib
+      - name: Install ccache
         run: |
           set -euo pipefail
+          START=$(date +%s)
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+          ccache --version | head -1
+          echo "ccache setup: $(( $(date +%s) - START ))s on $(uname -m), $(sysctl -n hw.ncpu) cores"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          # Runner arch in the key: Intel and arm64 caches never mix.
+          # build.sh hash covers compiler flags; ccache itself hashes
+          # preprocessed source, so stale entries cannot pollute .o.
+          key: ccache-macos15-intel-arm64-${{ hashFiles('Build/build.sh') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-macos15-intel-arm64-${{ hashFiles('Build/build.sh') }}-
+            ccache-macos15-intel-arm64-
+
+      - name: Build dylib
+        env:
+          CCACHE_DIR: ~/.ccache
+          CCACHE_MAXSIZE: 500M
+        run: |
+          set -euo pipefail
+          ccache --zero-stats >/dev/null || true
           chmod +x Build/build.sh
+          START=$(date +%s)
           Build/build.sh dist/LCAppUpdater.dylib
+          echo "Build step total: $(( $(date +%s) - START ))s"
+          ccache --show-stats || true
 
       - name: Verify binary
         run: |
