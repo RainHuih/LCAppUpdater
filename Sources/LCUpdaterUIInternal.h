@@ -556,7 +556,9 @@ BOOL LCUpdaterHostTitleIsTweaks(NSString * _Nullable title);
 BOOL LCUpdaterHostTitleMatches(NSString * _Nullable title, NSString * _Nullable key, NSString * _Nullable fallback);
 @interface LCUpdaterInstalledViewController : UIViewController <UISearchResultsUpdating, UISearchBarDelegate, UISearchControllerDelegate,
     UITableViewDataSource, UITableViewDelegate,
-    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
+    UITableViewDataSourcePrefetching,
+    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
+    UICollectionViewDataSourcePrefetching>
 /// Entry: land on the Updates filter when updates exist.
 - (void)showUpdatesFilter;
 @end

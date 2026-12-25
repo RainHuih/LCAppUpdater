@@ -677,8 +677,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             LCUpdaterInstalledRecommendedRepos(allTweaks);
     }
     [self applySearchFilter];
-    [_refresh endRefreshing];
+    // Reload before ending the spinner: endRefreshing
+    // first started the bounce-back that reloadData then
+    // fought (same root cause as Browse/Installed).
     [self.tableView reloadData];
+    [_refresh endRefreshing];
     [self refreshSelectActionAvailability];
     // A reload while selecting (async check/import finishing,
     // viewWillAppear) drops the table's selection; the batch bar

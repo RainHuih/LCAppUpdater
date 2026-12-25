@@ -176,6 +176,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     CGFloat _lastLayoutWidth;
     LCUpdaterTopBarCollapser *_topCollapser;
     BOOL _autoLinkInFlight;
+    CGFloat _cachedRowHeight;
+    NSString *_cachedRowHeightCategory;
+    NSSet *_updateMatchSet;
+    LCUpdaterSnapshot *_updateMatchSetSnapshot;
     NSArray<NSString *> *_lastReloadedItemKeys; // C08
     NSArray<NSString *> *_lastReloadedItemContentKeys;
     NSArray<NSNumber *> *_lastReloadedSectionKinds;
@@ -299,6 +303,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _tableView.translatesAutoresizingMaskIntoConstraints = NO;
     _tableView.dataSource = self;
     _tableView.delegate = self;
+    _tableView.prefetchDataSource = self;
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
     _tableView.estimatedRowHeight = 68;
@@ -324,6 +329,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     _collectionView.dataSource = self;
     _collectionView.delegate = self;
+    _collectionView.prefetchDataSource = self;
     _collectionView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _collectionView.alwaysBounceVertical = YES;
     [_collectionView registerClass:[LCUpdaterBrowseGridCell class] forCellWithReuseIdentifier:@"grid"];
@@ -662,6 +668,17 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 }
 - (void)flushPendingSnapshotApply {
     if (!_pendingSnapshotApply) { return; }
+    // Same gate as Browse (Hui 2026-12-25: Browse fixed,
+    // Installed still ghosted — this page kept the old
+    // path): no apply while a manual refresh owns the
+    // spinner or the list is dragging/decelerating, or the
+    // rebuild+reload lands mid-rebound.
+    if (_manualRefreshInFlight ||
+        _tableView.isDragging || _tableView.isDecelerating ||
+        _collectionView.isDragging || _collectionView.isDecelerating) {
+        [self scheduleSnapshotApplyFlushAfter:0.3];
+        return;
+    }
     if (![self snapshotApplyCanRun]) {
         // Covered by a settled detail/modal: no appearance
         // hook fires for this page until it is uncovered;
@@ -700,19 +717,22 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
     NSTimeInterval since = _lastSnapshotApplyAt
         ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
-    if ([self snapshotApplyCanRun] && since >= 0.4) {
+    // Progressive publishes during a manual pull-refresh
+    // stash latest-only (see Browse); the settled final
+    // snapshot applies once after the in-flight flag clears.
+    if (!_manualRefreshInFlight &&
+        [self snapshotApplyCanRun] && since >= 0.4) {
         _lastSnapshotApplyAt = [NSDate date];
         return NO;
     }
     _pendingSnapshotApply = snapshot;
     _pendingSnapshotProvisional = provisional;
-    [self endRefreshingUnlessManualRefreshInFlight];
-    // Visible page, apply only coalesced: close any
-    // refresh-end overscroll gap now instead of leaving
-    // it until the flush. Covered / transitioning /
-    // off-window keeps the flag for the flush's reload.
-    if ([self snapshotApplyCanRun]) {
-        [self clampOverscrollOffsets];
+    // Visible page: spinner ends in the deferred apply,
+    // after its reload — ending it here started the
+    // bounce-back that the deferred reload then fought.
+    // Covered/off-window ends now so it cannot stick.
+    if (![self snapshotApplyCanRun]) {
+        [self endRefreshingUnlessManualRefreshInFlight];
     }
     id<UIViewControllerTransitionCoordinator> coordinator =
         LCUpdaterHostTransitionCoordinator(self);
@@ -751,19 +771,21 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     if (!provisional &&
         !LCUpdaterSnapshotIsPublished(snapshot, latest)) {
         if (!latest) {
-            [self endRefreshingUnlessManualRefreshInFlight];
+            _pendingSnapshotApply = nil;
             [_topCollapser refreshMetrics];
             [self rebuildItems];
             [self refreshWarningHeader];
             [self reloadContent];
+            [self endRefreshingUnlessManualRefreshInFlight];
+            [self clampOverscrollOffsets];
             return;
         }
         snapshot = latest;
     }
+    _pendingSnapshotApply = nil;
     BOOL wasProvisional = _provisionalSnapshot;
     _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
-    [self endRefreshingUnlessManualRefreshInFlight];
     [_topCollapser refreshMetrics];
     // Published replaces provisional even with an
     // identical signature (see Browse): statusOfItem:
@@ -777,6 +799,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         // statusOfItem: identity-checks against _snapshot.updates.
         // No reload follows, so close a refresh-end
         // overscroll gap here.
+        [self endRefreshingUnlessManualRefreshInFlight];
         [self clampOverscrollOffsets];
         return;
     }
@@ -786,12 +809,28 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [self rebuildItems];
     [self refreshWarningHeader];
     [self reloadContent];
+    LCUpdaterLog(@"Installed snapshot applied: %lu items, "
+                 @"manualRefresh=%d",
+                 (unsigned long)_items.count,
+                 _manualRefreshInFlight);
+    // Spinner ends after the reload, not before it (see
+    // Browse): endRefreshing first started the bounce-back
+    // animation that reloadContent's offset restore fought.
+    [self endRefreshingUnlessManualRefreshInFlight];
+    [self clampOverscrollOffsets];
 }
 - (LCUpdaterInstalledFilter)statusOfItem:(id)item {
     if (![item isKindOfClass:[LCAppUpdateMatch class]]) {
         return LCUpdaterInstalledFilterUnmatched;
     }
-    return [_snapshot.updates containsObject:item]
+    // Set lookup, not containsObject: this runs per cell
+    // (table + grid) and the linear scan made fast
+    // scrolling O(rows x updates).
+    if (_updateMatchSetSnapshot != _snapshot) {
+        _updateMatchSetSnapshot = _snapshot;
+        _updateMatchSet = [NSSet setWithArray:_snapshot.updates ?: @[]];
+    }
+    return [_updateMatchSet containsObject:item]
         ? LCUpdaterInstalledFilterUpdates : LCUpdaterInstalledFilterLatest;
 }
 - (NSString *)nameOfItem:(id)item {
@@ -940,7 +979,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         return;
     }
     if (_search.isActive || _embeddedSearchBar.isFirstResponder ||
-        LCUpdaterNormalizeBrowseQuery(_searchBar.text).length > 0) {
+        _searchBar.text.length > 0) {
         [_topCollapser expandAnimated:YES];
         return;
     }
@@ -962,6 +1001,57 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
     [_topCollapser scrollViewDidEndDecelerating:scrollView];
 }
+/// Fixed row height like Browse (48pt icon + 10/10
+/// padding, two single-line labels, Dynamic Type via
+/// scaled fonts); empty-state row stays automatic.
+/// Self-sizing measurement per row was scroll churn.
+- (CGFloat)installedRowHeight {
+    NSString *category =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (_cachedRowHeight > 0 &&
+        [category isEqualToString:_cachedRowHeightCategory]) {
+        return _cachedRowHeight;
+    }
+    CGFloat text = LCScaledFont(16, UIFontWeightRegular).lineHeight +
+        2 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    _cachedRowHeight = ceil(MAX(68, text + 20));
+    _cachedRowHeightCategory = [category copy];
+    return _cachedRowHeight;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView; (void)indexPath;
+    return _items.count > 0 ? [self installedRowHeight]
+                            : UITableViewAutomaticDimension;
+}
+- (void)prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths
+                          isTable:(BOOL)isTable {
+    for (NSIndexPath *indexPath in indexPaths) {
+        id item = isTable ? [self itemAtTableIndexPath:indexPath]
+            : (indexPath.item >= 0 &&
+               indexPath.item < (NSInteger)_items.count
+                   ? _items[(NSUInteger)indexPath.item] : nil);
+        NSURL *iconURL = [item isKindOfClass:[LCAppUpdateMatch class]]
+            ? ((LCAppUpdateMatch *)item).sourceApp.iconURL : nil;
+        if (iconURL &&
+            ![[LCUpdaterIconLoader sharedLoader]
+                cachedIconForURL:iconURL]) {
+            [[LCUpdaterIconLoader sharedLoader]
+                loadIconURL:iconURL completion:nil];
+        }
+    }
+}
+- (void)tableView:(UITableView *)tableView
+    prefetchRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    (void)tableView;
+    [self prefetchItemsAtIndexPaths:indexPaths isTable:YES];
+}
+- (void)collectionView:(UICollectionView *)collectionView
+    prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    (void)collectionView;
+    [self prefetchItemsAtIndexPaths:indexPaths isTable:NO];
+}
+
 - (void)reloadContent {
     if (_items.count == 0) {
         [_topCollapser expandAnimated:NO];
@@ -1250,9 +1340,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         controller->_autoLinkInFlight = NO;
         if (controller->_manualRefreshGeneration == generation) {
             controller->_manualRefreshInFlight = NO;
-            // Arms the animated overscroll clamp the
-            // applySnapshot below consumes in its reload.
-            [controller endRefreshControls];
+            // Spinner ends inside applySnapshot, after its
+            // reload — ending it here started the bounce
+            // the reload then fought.
         }
         // Plan only from the latest published snapshot: the
         // raw completion can be an early-released or
@@ -1602,6 +1692,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             return;
         }
         controller->_manualRefreshInFlight = NO;
+        if (controller->_pendingSnapshotApply) {
+            [controller flushPendingSnapshotApply];
+            return;
+        }
         [controller endRefreshControls];
         [controller reloadContent];
     });
