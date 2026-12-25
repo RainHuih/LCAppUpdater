@@ -1879,14 +1879,22 @@ static void LCPerformCappedRequest(
         void (^completion)(NSData * _Nullable,
                            NSURLResponse * _Nullable,
                            NSError * _Nullable)) {
+    // Token is written by `begin` (caller's queue, or the
+    // config-batch queue when deferred) and read/cleared by
+    // the delegate completion on the session queue: guard
+    // the swap, unregister outside the lock.
+    NSLock *tokenLock = [[NSLock alloc] init];
     __block id token = nil;
     LCCappedRequestDelegate *delegate =
         [[LCCappedRequestDelegate alloc] initWithCompletion:
             ^(NSData *data, NSURLResponse *response,
               NSError *error) {
-            if (token) {
-                LCUnregisterActiveRequest(token);
-                token = nil;
+            [tokenLock lock];
+            id registered = token;
+            token = nil;
+            [tokenLock unlock];
+            if (registered) {
+                LCUnregisterActiveRequest(registered);
             }
             completion(data, response, error);
         }];
@@ -1911,9 +1919,12 @@ static void LCPerformCappedRequest(
     // (an invalidated request cancels without sending).
     void (^begin)(void) = ^{
         if (valid) {
-        token = LCRegisterActiveRequest(valid, ^{
-            [delegate cancel];
-        });
+            id registered = LCRegisterActiveRequest(valid, ^{
+                [delegate cancel];
+            });
+            [tokenLock lock];
+            token = registered;
+            [tokenLock unlock];
         }
         [delegate start];
     };
@@ -3351,6 +3362,182 @@ static NSDictionary *LCBodyWithChunk(NSDictionary *template,
     return body;
 }
 
+/// Sequential chunk stepper (#38 crash root cause). The
+/// previous __block stepper (index/parts/finished + a
+/// self-referential `next` block) had no synchronization,
+/// yet chunk completions arrive on different sessions'
+/// delegate queues: one queue could run the step block
+/// while another nilled `next` to break the cycle, freeing
+/// the block mid-invoke — its captures then read as nil
+/// (EXC_BAD_ACCESS at finishAll in beta.5). This object
+/// owns the state under a lock, copies the block/data to
+/// invoke while locked, and runs launch/finish outside the
+/// lock. It retains itself from start until the finish
+/// decision; every entry point also holds a strong local,
+/// so clearing the self-reference at finish can never free
+/// an executing method. Finish is exactly-once: the
+/// finished flag flips under the lock before any callback.
+/// The part validator runs under the lock and must be a
+/// pure bound check (no re-entry into the stepper).
+@interface LCSequentialTranslationStepper : NSObject
+- (instancetype)initWithItems:(NSArray<NSString *> *)items
+    partValidator:(NSString * _Nullable (^ _Nullable)(
+        NSString *part, NSUInteger totalCharacters))partValidator
+    launch:(void (^)(NSString *item,
+        void (^done)(NSString * _Nullable part,
+                     NSString * _Nullable error)))launch
+    finish:(void (^)(NSString * _Nullable joined,
+                     NSString * _Nullable error))finish;
+- (void)start;
+@end
+
+@implementation LCSequentialTranslationStepper {
+    NSLock *_lock;
+    NSArray<NSString *> *_items;
+    NSMutableArray<NSString *> *_parts;
+    NSUInteger _index;
+    NSUInteger _totalCharacters;
+    BOOL _started;
+    BOOL _finished;
+    NSString * (^_partValidator)(NSString *, NSUInteger);
+    void (^_launch)(NSString *,
+        void (^)(NSString *, NSString *));
+    void (^_finish)(NSString *, NSString *);
+    LCSequentialTranslationStepper *_selfRef;
+}
+
+- (instancetype)initWithItems:(NSArray<NSString *> *)items
+    partValidator:(NSString * _Nullable (^ _Nullable)(
+        NSString *part, NSUInteger totalCharacters))partValidator
+    launch:(void (^)(NSString *item,
+        void (^done)(NSString * _Nullable part,
+                     NSString * _Nullable error)))launch
+    finish:(void (^)(NSString * _Nullable joined,
+                     NSString * _Nullable error))finish {
+    self = [super init];
+    if (self) {
+        _lock = [[NSLock alloc] init];
+        _items = [items copy] ?: @[];
+        _parts = [NSMutableArray array];
+        _partValidator = [partValidator copy];
+        _launch = [launch copy];
+        _finish = [finish copy];
+    }
+    return self;
+}
+
+/// Locked: claim the next item, or finish with the joined
+/// parts. Returns YES when the caller must act outside the
+/// lock (launch *outItem, or invoke *outFinish with
+/// *outJoined/*outError).
+- (BOOL)claimNextLocked:(NSString **)outItem
+                 finish:(void (^ *)(NSString *, NSString *))outFinish
+                 joined:(NSString **)outJoined
+                  error:(NSString **)outError {
+    if (_index < _items.count) {
+        *outItem = _items[_index++];
+        return YES;
+    }
+    _finished = YES;
+    *outJoined = [_parts componentsJoinedByString:@"\n\n"];
+    *outFinish = _finish;
+    [self clearLocked];
+    return YES;
+}
+
+/// Locked: drop the self-reference and callbacks at the
+/// finish decision. Executing methods hold a strong local,
+/// so this never frees live code.
+- (void)clearLocked {
+    _selfRef = nil;
+    _launch = nil;
+    _partValidator = nil;
+    _finish = nil;
+}
+
+- (void)start {
+    LCSequentialTranslationStepper *strongSelf = self;
+    NSString *item = nil;
+    NSString *joined = nil;
+    NSString *error = nil;
+    void (^finish)(NSString *, NSString *) = nil;
+    void (^launch)(NSString *,
+        void (^)(NSString *, NSString *)) = nil;
+    [_lock lock];
+    if (_started || _finished) {
+        [_lock unlock];
+        return;
+    }
+    _started = YES;
+    _selfRef = self;
+    launch = _launch;
+    [self claimNextLocked:&item finish:&finish
+                   joined:&joined error:&error];
+    [_lock unlock];
+    if (item) {
+        launch(item, ^(NSString *part, NSString *partError) {
+            [strongSelf completeWithPart:part error:partError];
+        });
+    } else if (finish) {
+        finish(joined, error);
+    }
+}
+
+- (void)completeWithPart:(NSString *)part
+                   error:(NSString *)error {
+    LCSequentialTranslationStepper *strongSelf = self;
+    NSString *item = nil;
+    NSString *joined = nil;
+    NSString *finishError = nil;
+    void (^finish)(NSString *, NSString *) = nil;
+    void (^launch)(NSString *,
+        void (^)(NSString *, NSString *)) = nil;
+    [_lock lock];
+    if (_finished) {
+        [_lock unlock];
+        return;
+    }
+    if (!part) {
+        _finished = YES;
+        finishError = error;
+        finish = _finish;
+        [self clearLocked];
+        [_lock unlock];
+        if (finish) {
+            finish(nil, finishError);
+        }
+        return;
+    }
+    NSString *validationError = _partValidator
+        ? _partValidator(part, _totalCharacters) : nil;
+    if (validationError) {
+        _finished = YES;
+        finish = _finish;
+        [self clearLocked];
+        [_lock unlock];
+        if (finish) {
+            finish(nil, validationError);
+        }
+        return;
+    }
+    _totalCharacters += part.length + 2;
+    [_parts addObject:part];
+    launch = _launch;
+    [self claimNextLocked:&item finish:&finish
+                   joined:&joined error:&finishError];
+    [_lock unlock];
+    if (item) {
+        launch(item, ^(NSString *nextPart, NSString *nextError) {
+            [strongSelf completeWithPart:nextPart
+                                   error:nextError];
+        });
+    } else if (finish) {
+        finish(joined, finishError);
+    }
+}
+
+@end
+
 /// One chat-completions request for a single chunk. A truncated
 /// (finish_reason=length) chunk is split in half and retried, so
 /// a long changelog is translated completely instead of failing
@@ -3512,10 +3699,19 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         // release explicit on every path below, including
         // the split-retry path (which releases before its
         // halves queue for fresh slots).
+        // Locked check-then-set: releaseOnce is reached
+        // only from this completion today, but the gate
+        // slot accounting must never depend on that staying
+        // single-queue (a double release frees another
+        // chunk's slot).
+        NSLock *slotReleasedLock = [[NSLock alloc] init];
         __block BOOL slotReleased = NO;
         void (^releaseOnce)(void) = ^{
-            if (!slotReleased) {
-                slotReleased = YES;
+            [slotReleasedLock lock];
+            BOOL shouldRelease = !slotReleased;
+            slotReleased = YES;
+            [slotReleasedLock unlock];
+            if (shouldRelease) {
                 LCReleaseTranslationSlot();
             }
         };
@@ -3662,56 +3858,42 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                 if (halves.count > 1 &&
                     LCUpdaterTranslationConsumeSplitBudget(
                         splitBudget, halves.count)) {
-                    NSMutableArray<NSString *> *parts =
-                        [NSMutableArray array];
-                    __block NSUInteger index = 0;
-                    __block BOOL splitFinished = NO;
-                    __block void (^next)(void);
-                    void (^step)(void) = ^{
-                        if (splitFinished) {
-                            return;
-                        }
-                        if (index >= halves.count) {
-                            splitFinished = YES;
-                            next = nil;
-                            NSString *joined =
-                                [parts componentsJoinedByString:@"\n\n"];
-                            if (!LCUpdaterTranslationOutputWithinLimit(
-                                    0, joined.length,
-                                    kMaxTranslatedCharactersTotal)) {
-                                completion(nil, LCLocalized(
-                                    @"Invalid response"));
-                                return;
+                    LCSequentialTranslationStepper *stepper =
+                        [[LCSequentialTranslationStepper alloc]
+                            initWithItems:halves
+                            partValidator:nil
+                            launch:^(NSString *half,
+                                void (^done)(NSString *,
+                                             NSString *)) {
+                                LCTranslateChunk(half, endpoint,
+                                    apiKey, model,
+                                    configFingerprint, configEpoch,
+                                    targetLanguage, body,
+                                    downgradesRemaining,
+                                    splitsRemaining - 1,
+                                    splitBudget,
+                                    pendingDowngradeShape, done);
                             }
-                            completion(joined, nil);
-                            return;
-                        }
-                        LCTranslateChunk(halves[index++], endpoint, apiKey,
-                                         model, configFingerprint,
-                                         configEpoch, targetLanguage,
-                                         body, downgradesRemaining,
-                                         splitsRemaining - 1, splitBudget,
-                                         pendingDowngradeShape,
-                            ^(NSString *part, NSString *error) {
-                            if (splitFinished) {
-                                return;
-                            }
-                            if (!part) {
-                                splitFinished = YES;
-                                next = nil;
-                                completion(nil, error);
-                                return;
-                            }
-                            [parts addObject:part];
-                            next();
-                        });
-                    };
-                    next = step;
+                            finish:^(NSString *joined,
+                                     NSString *error) {
+                                if (!joined) {
+                                    completion(nil, error);
+                                    return;
+                                }
+                                if (!LCUpdaterTranslationOutputWithinLimit(
+                                        0, joined.length,
+                                        kMaxTranslatedCharactersTotal)) {
+                                    completion(nil, LCLocalized(
+                                        @"Invalid response"));
+                                    return;
+                                }
+                                completion(joined, nil);
+                            }];
                     // Halves queue for fresh slots; this
                     // chunk's slot must be free first, and
                     // the joined completion runs after it.
                     releaseOnce();
-                    step();
+                    [stepper start];
                     return;
                 }
             }
@@ -3943,11 +4125,20 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
     LCInFlightTranslations[inFlightKey] =
         [NSMutableArray arrayWithObject:[finish copy]];
     [LCInFlightTranslationsLock() unlock];
+    // Exactly-once under a lock: finishAll can be reached
+    // from different sessions' delegate queues, and the
+    // old unsynchronized check-then-set could fan out twice.
+    NSLock *finishedAllLock = [[NSLock alloc] init];
     __block BOOL finishedAll = NO;
     void (^finishAll)(NSString *, NSString *) =
         ^(NSString *translated, NSString *error) {
-        if (finishedAll) { return; }
+        [finishedAllLock lock];
+        if (finishedAll) {
+            [finishedAllLock unlock];
+            return;
+        }
         finishedAll = YES;
+        [finishedAllLock unlock];
         [LCInFlightTranslationsLock() lock];
         NSMutableArray<void (^)(NSString *, NSString *)> *all =
             LCInFlightTranslations[inFlightKey];
@@ -3961,68 +4152,53 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
     // order, so consumption (and the joined result) stays ordered.
     NSMutableArray<NSNumber *> *splitBudget =
         LCUpdaterTranslationSplitBudget(kSplitExtraRequestBudget);
-    NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    __block NSUInteger index = 0;
-    __block NSUInteger totalCharacters = 0;
-    __block BOOL aggregateFinished = NO;
-    __block void (^next)(void);
-    void (^step)(void) = ^{
-        if (aggregateFinished) {
-            return;
-        }
-        if (index >= chunks.count) {
-            aggregateFinished = YES;
-            next = nil;
-            NSString *translated =
-                [parts componentsJoinedByString:@"\n\n"];
-            if (!translated.length) {
-                finishAll(nil, LCLocalized(@"Empty translation"));
-                return;
+    LCSequentialTranslationStepper *stepper =
+        [[LCSequentialTranslationStepper alloc]
+            initWithItems:chunks
+            partValidator:^NSString *(NSString *part,
+                                      NSUInteger totalCharacters) {
+                // Aggregate bound checked per part, so
+                // retained parts never grow past the cap
+                // plus one part.
+                return LCUpdaterTranslationOutputWithinLimit(
+                        totalCharacters, part.length + 2,
+                        kMaxTranslatedCharactersTotal)
+                    ? nil : LCLocalized(@"Invalid response");
             }
-            // Store before fan-out: a waiter re-entering from
-            // its completion hits the cache instead of paying
-            // for the same translation again. The store itself
-            // re-checks both epochs, so a config change or
-            // cache clear racing this completion cannot write
-            // back under either config / into a cleared cache.
-            LCStoreTranslation(text, targetLanguage, provider,
-                               origin, model, translated, cacheEpoch,
-                               configEpoch, configFingerprint);
-            finishAll(translated, nil);
-            return;
-        }
-        LCTranslateChunk(chunks[index++], endpoint, apiKey, model,
-                         configFingerprint, configEpoch,
-                         targetLanguage,
-                         LCUpdaterTranslationRequestBody(
-                             provider, model, targetLanguage, @""),
-                         LCUpdaterTranslationDowngradeBudget(),
-                         2, splitBudget, nil,
-            ^(NSString *part, NSString *error) {
-            if (aggregateFinished) {
-                return;
+            launch:^(NSString *chunk,
+                     void (^done)(NSString *, NSString *)) {
+                LCTranslateChunk(chunk, endpoint, apiKey, model,
+                                 configFingerprint, configEpoch,
+                                 targetLanguage,
+                                 LCUpdaterTranslationRequestBody(
+                                     provider, model,
+                                     targetLanguage, @""),
+                                 LCUpdaterTranslationDowngradeBudget(),
+                                 2, splitBudget, nil, done);
             }
-            if (!part) {
-                aggregateFinished = YES;
-                next = nil;
-                finishAll(nil, error);
-                return;
-            }
-            // Aggregate bound checked per part, so retained
-            // parts never grow past the cap plus one part.
-            if (!LCUpdaterTranslationOutputWithinLimit(
-                    totalCharacters, part.length + 2,
-                    kMaxTranslatedCharactersTotal)) {
-                aggregateFinished = YES;
-                next = nil;
-                finishAll(nil, LCLocalized(@"Invalid response"));
-                return;
-            }
-            totalCharacters += part.length + 2;
-            [parts addObject:part];
-            next();
-        });
-    };
-    next = step;
-    step();
+            finish:^(NSString *translated, NSString *error) {
+                if (!translated) {
+                    finishAll(nil, error);
+                    return;
+                }
+                if (!translated.length) {
+                    finishAll(nil,
+                        LCLocalized(@"Empty translation"));
+                    return;
+                }
+                // Store before fan-out: a waiter re-entering
+                // from its completion hits the cache instead
+                // of paying for the same translation again.
+                // The store itself re-checks both epochs, so
+                // a config change or cache clear racing this
+                // completion cannot write back under either
+                // config / into a cleared cache.
+                LCStoreTranslation(text, targetLanguage,
+                                   provider, origin, model,
+                                   translated, cacheEpoch,
+                                   configEpoch,
+                                   configFingerprint);
+                finishAll(translated, nil);
+            }];
+    [stepper start];
 }
