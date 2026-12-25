@@ -279,6 +279,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSArray<LCSourceVersion *> *_rowResolutionCacheVersions;
     NSString *_rowResolutionCacheInstalledKey;
     NSTimeInterval _detailTimingStart;
+    NSUInteger _navButtonsToken;
+    NSString *_hasDescriptionCacheFor;
+    BOOL _hasDescriptionCached;
+    NSArray<LCSourceApp *> *_sourcePickerCountsFor;
+    NSDictionary<NSString *, NSNumber *> *_sourcePickerCounts;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -645,6 +650,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         }
         return;
     }
+    NSTimeInterval flushStart = [NSDate timeIntervalSinceReferenceDate];
     BOOL reloadData = _pendingReloadData;
     BOOL header = _pendingHeaderRebuild;
     // Clear before running: the header rebuild re-syncs the
@@ -681,6 +687,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // reloadData was also pending left UIKit's cached
         // counts stale against the new row count (#38).
         [self.tableView reloadData];
+    }
+    NSTimeInterval flushMs =
+        ([NSDate timeIntervalSinceReferenceDate] - flushStart) * 1000.0;
+    if (flushMs > 4.0) {
+        LCUpdaterLog(@"DetailTiming coalesced-flush: %.1fms reload=%@ header=%@",
+            flushMs, reloadData ? @"yes" : @"no",
+            header ? @"yes" : @"no");
     }
 }
 /// Apply any staged snapshot immediately (appearance / source
@@ -919,97 +932,143 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     return sourceApp.name.length ? sourceApp.name : _pageTitle;
 }
 - (void)refreshDetailNavigationButtons {
-    NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray array];
-    if (_installed) {
-        [items addObject:LCSymbolBarItem(@"gearshape",
-            LCLocalized(@"Manage"), self, @selector(openManage))];
+    // The Follow/Ignore menu state scans the whole snapshot
+    // library (self-plugin + binding equivalents: thousands
+    // of apps with the Link source added). That ran
+    // synchronously in viewDidAppear, freezing the page
+    // right as the push transition landed. Gear shows
+    // immediately; menu state computes off-main from
+    // captured inputs and applies on main (token-guarded
+    // so a source switch / follow toggle supersedes).
+    NSUInteger token = ++_navButtonsToken;
+    if (!self.navigationItem.rightBarButtonItems.count && _installed) {
+        self.navigationItem.rightBarButtonItems = @[
+            LCSymbolBarItem(@"gearshape", LCLocalized(@"Manage"),
+                            self, @selector(openManage))];
     }
+    LCAppUpdateMatch *match = _match;
+    LCInstalledApp *installed = _installed;
+    NSString *bundleIdentifier = _bundleIdentifier;
+    LCSourceApp *selected = self.selectedSourceApp;
+    NSArray<LCSourceApp *> *sourceApps = _sourceApps;
+    LCUpdaterSnapshot *snapshot =
+        [LCUpdaterService sharedService].latestSnapshot;
     __weak typeof(self) weakSelf = self;
-    NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
-    NSString *followBundle = [self followBundleIdentifier];
-    if (followBundle.length) {
-        // Binding equivalents: following installed X shows
-        // Unfollow on source bundle Y's page, and vice versa.
-        BOOL followed = LCUpdaterFollowedKeyForBundle(
-            followBundle,
-            [LCUpdaterService sharedService].latestSnapshot) != nil;
-        [actions addObject:[UIAction
-            actionWithTitle:followed ? LCLocalized(@"Unfollow")
-                                     : LCLocalized(@"Follow")
-                      image:[UIImage systemImageNamed:
-                          followed ? @"star.fill" : @"star"]
-                 identifier:nil
-                    handler:^(__unused UIAction *action) {
-                        LCUpdaterVersionsViewController *controller =
-                            weakSelf;
-                        if (!controller) {
-                            return;
-                        }
-                        NSString *bundle =
-                            [controller followBundleIdentifier];
-                        // Equivalents travel with the toggle:
-                        // unfollow removes every identity of
-                        // the app, never just the followed one,
-                        // and follow never records a second
-                        // identity beside an existing one.
-                        LCUpdaterToggleFollowApp(controller,
-                            [controller followAppName],
-                            bundle,
-                            LCUpdaterFollowEquivalentKeysForBundle(
-                                bundle,
-                                [LCUpdaterService sharedService]
-                                    .latestSnapshot), ^{
-                            [controller
-                                refreshDetailNavigationButtons];
-                        });
-                    }]];
-    }
-    if (_installed.bundleIdentifier.length) {
-        NSDictionary *ignoredEntry = [[LCUpdaterService sharedService]
-            ignoredEntryForBundleIdentifier:_bundleIdentifier];
-        if (!ignoredEntry) {
-            [actions addObject:[UIAction
-                actionWithTitle:LCLocalized(@"Ignore This App")
-                          image:[UIImage systemImageNamed:@"bell.slash"]
-                     identifier:nil
-                        handler:^(__unused UIAction *action) {
-                            LCUpdaterVersionsViewController *controller = weakSelf;
-                            if (controller && LCUpdaterIgnoreApp(controller->_installed.displayName, controller->_installed.bundleIdentifier)) {
-                                controller->_match.ignored = YES;
-                                [controller refreshDetailNavigationButtons];
-                                [controller scheduleCoalescedReloadData:YES
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTimeInterval navStart =
+            [NSDate timeIntervalSinceReferenceDate];
+        LCSourceApp *sourceApp = selected
+            ?: sourceApps.firstObject ?: match.sourceApp;
+        NSString *bundle = installed.bundleIdentifier.length
+            ? installed.bundleIdentifier
+            : (sourceApp.bundleIdentifier.length
+                ? sourceApp.bundleIdentifier : bundleIdentifier);
+        NSMutableArray<LCSourceApp *> *pageSources =
+            [NSMutableArray array];
+        if (selected) {
+            [pageSources addObject:selected];
+        }
+        [pageSources addObjectsFromArray:sourceApps ?: @[]];
+        BOOL selfPlugin = LCUpdaterMatchOrSourcesAreSelfPlugin(
+            match, pageSources, snapshot, bundle);
+        NSString *followBundle =
+            LCUpdaterFollowEntryVisible(bundle, selfPlugin)
+                ? bundle : nil;
+        BOOL followed = followBundle.length &&
+            LCUpdaterFollowedKeyForBundle(followBundle, snapshot) != nil;
+        NSDictionary *ignoredEntry = installed.bundleIdentifier.length
+            ? [[LCUpdaterService sharedService]
+                  ignoredEntryForBundleIdentifier:bundleIdentifier]
+            : nil;
+        LCUpdaterLog(@"DetailTiming nav-menu-scan: %.1fms",
+            ([NSDate timeIntervalSinceReferenceDate] - navStart) * 1000.0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterVersionsViewController *controller = weakSelf;
+            if (!controller || controller->_navButtonsToken != token) {
+                return;
+            }
+            NSMutableArray<UIBarButtonItem *> *items =
+                [NSMutableArray array];
+            if (controller->_installed) {
+                [items addObject:LCSymbolBarItem(@"gearshape",
+                    LCLocalized(@"Manage"), controller,
+                    @selector(openManage))];
+            }
+            NSMutableArray<UIMenuElement *> *actions =
+                [NSMutableArray array];
+            if (followBundle.length) {
+                [actions addObject:[UIAction
+                    actionWithTitle:followed ? LCLocalized(@"Unfollow")
+                                             : LCLocalized(@"Follow")
+                              image:[UIImage systemImageNamed:
+                                  followed ? @"star.fill" : @"star"]
+                         identifier:nil
+                            handler:^(__unused UIAction *action) {
+                                LCUpdaterVersionsViewController *c =
+                                    weakSelf;
+                                if (!c) {
+                                    return;
+                                }
+                                NSString *b =
+                                    [c followBundleIdentifier];
+                                LCUpdaterToggleFollowApp(c,
+                                    [c followAppName], b,
+                                    LCUpdaterFollowEquivalentKeysForBundle(
+                                        b,
+                                        [LCUpdaterService sharedService]
+                                            .latestSnapshot), ^{
+                                    [c refreshDetailNavigationButtons];
+                                });
+                            }]];
+            }
+            if (controller->_installed.bundleIdentifier.length) {
+                if (!ignoredEntry) {
+                    [actions addObject:[UIAction
+                        actionWithTitle:LCLocalized(@"Ignore This App")
+                                  image:[UIImage systemImageNamed:@"bell.slash"]
+                             identifier:nil
+                                handler:^(__unused UIAction *action) {
+                                    LCUpdaterVersionsViewController *c =
+                                        weakSelf;
+                                    if (c && LCUpdaterIgnoreApp(c->_installed.displayName, c->_installed.bundleIdentifier)) {
+                                        c->_match.ignored = YES;
+                                        [c refreshDetailNavigationButtons];
+                                        [c scheduleCoalescedReloadData:YES
                                                                  header:NO];
-                            }
-                        }]];
-        }
-        if (ignoredEntry) {
-            [actions addObject:[UIAction
-                actionWithTitle:LCLocalized(@"Stop Ignoring")
-                          image:[UIImage systemImageNamed:@"bell"]
-                     identifier:nil
-                        handler:^(__unused UIAction *action) {
-                            LCUpdaterVersionsViewController *controller = weakSelf;
-                            if (!controller) {
-                                return;
-                            }
-                            LCUpdaterRestoreIgnoredBundle(controller->_bundleIdentifier);
-                            controller->_match.ignored = NO;
-                            [controller refreshDetailNavigationButtons];
-                            [controller scheduleCoalescedReloadData:YES
+                                    }
+                                }]];
+                } else {
+                    [actions addObject:[UIAction
+                        actionWithTitle:LCLocalized(@"Stop Ignoring")
+                                  image:[UIImage systemImageNamed:@"bell"]
+                             identifier:nil
+                                handler:^(__unused UIAction *action) {
+                                    LCUpdaterVersionsViewController *c =
+                                        weakSelf;
+                                    if (!c) {
+                                        return;
+                                    }
+                                    LCUpdaterRestoreIgnoredBundle(c->_bundleIdentifier);
+                                    c->_match.ignored = NO;
+                                    [c refreshDetailNavigationButtons];
+                                    [c scheduleCoalescedReloadData:YES
                                                              header:NO];
-                        }]];
-        }
-    }
-    if (actions.count) {
-        UIBarButtonItem *menu = [[UIBarButtonItem alloc]
-            initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
-                    style:UIBarButtonItemStylePlain
-                   target:nil action:nil];
-        menu.menu = [UIMenu menuWithTitle:@"" children:actions];
-        menu.accessibilityLabel = LCLocalized(@"More Actions");
-        [items addObject:menu];
-    }
-    self.navigationItem.rightBarButtonItems = items;
+                                }]];
+                }
+            }
+            if (actions.count) {
+                UIBarButtonItem *menu = [[UIBarButtonItem alloc]
+                    initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
+                            style:UIBarButtonItemStylePlain
+                           target:nil action:nil];
+                menu.menu = [UIMenu menuWithTitle:@"" children:actions];
+                menu.accessibilityLabel = LCLocalized(@"More Actions");
+                [items addObject:menu];
+            }
+            controller.navigationItem.rightBarButtonItems = items;
+        });
+    });
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1083,9 +1142,41 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self refreshDetailNavigationButtons];
     if (firstAppear) {
         // Publish pinned collapsed rows deferred during the
-        // push (see collapsedVersionIndexes).
-        _collapsedVersionIndexes = nil;
-        [self scheduleCoalescedReloadData:YES header:NO];
+        // push (see collapsedVersionIndexes) — but only
+        // reload when a pin actually changes the visible
+        // set. The unconditional reloadData right after the
+        // transition reconfigured/re-measured every visible
+        // row on every push (the half-beat stall), even
+        // though most apps pin nothing beyond the head.
+        // Deferred one turn so the pin scan itself also
+        // stays out of viewDidAppear.
+        __weak typeof(self) weakSelfPin = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterVersionsViewController *controller = weakSelfPin;
+            if (!controller || !controller->_viewAppeared) {
+                return;
+            }
+            NSTimeInterval pinStart =
+                [NSDate timeIntervalSinceReferenceDate];
+            controller->_collapsedVersionIndexes = nil;
+            NSArray<NSNumber *> *indexes =
+                [controller collapsedVersionIndexes];
+            NSUInteger head = MIN(kLCUpdaterCollapsedVersionCount,
+                                  controller->_versions.count);
+            BOOL pinsBeyondHead = NO;
+            for (NSNumber *index in indexes) {
+                if (index.unsignedIntegerValue >= head) {
+                    pinsBeyondHead = YES;
+                    break;
+                }
+            }
+            LCUpdaterLog(@"DetailTiming pin-check: %.1fms pins=%@",
+                ([NSDate timeIntervalSinceReferenceDate] - pinStart) * 1000.0,
+                pinsBeyondHead ? @"yes" : @"no");
+            if (pinsBeyondHead && !controller->_showAllVersions) {
+                [controller scheduleCoalescedReloadData:YES header:NO];
+            }
+        });
     }
     // Config may have moved while covered without a
     // viewWillAppear reload path running first (staged
@@ -1492,8 +1583,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (BOOL)hasAppDescription {
     // Whitespace-only metadata must not produce a blank 简介 section.
-    return [self.appDescription stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+    // Cached by string identity: sectionKindAtIndex: asks
+    // this for every data-source query, and trimming a
+    // long description each time ran through first layout.
+    NSString *description = self.appDescription;
+    if (_hasDescriptionCacheFor != description) {
+        _hasDescriptionCacheFor = description;
+        _hasDescriptionCached =
+            [description stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+    }
+    return _hasDescriptionCached;
 }
 /// Indexes into _versions shown while collapsed: the latest
 /// kLCUpdaterCollapsedVersionCount rows, plus any current/target row
@@ -1695,32 +1795,49 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // Same-source duplicate listings share the source title:
         // distinguish them by listing name, or by ordinal when the
         // name is also the same, so no picker row is a mystery twin.
-        NSString *sourceKey = LCUpdaterTargetSourceKeyForSourceApp(app);
-        NSUInteger sameSource = 0;
-        NSUInteger sameSourceOrdinal = 0;
-        for (LCSourceApp *member in _sourceApps) {
-            if (sourceKey.length &&
-                [sourceKey isEqualToString:
-                    LCUpdaterTargetSourceKeyForSourceApp(member)]) {
-                sameSource++;
-                if (member == app) {
-                    sameSourceOrdinal = sameSource;
-                }
-            }
-        }
-        if (sameSource > 1 && app.name.length) {
-            detail = LCLocalizedFormat(@"%@ · %@", detail, app.name);
-            NSUInteger sameName = 0;
+        // Same-source counts precomputed once per source
+        // list (identity-keyed): the per-cell double scan
+        // recomputed every member's target source key for
+        // every picker row on the first layout.
+        if (_sourcePickerCountsFor != _sourceApps) {
+            _sourcePickerCountsFor = _sourceApps;
+            NSMutableDictionary<NSString *, NSNumber *> *counts =
+                [NSMutableDictionary dictionary];
             for (LCSourceApp *member in _sourceApps) {
-                if ([member.name isEqualToString:app.name] &&
-                    [sourceKey isEqualToString:
-                        LCUpdaterTargetSourceKeyForSourceApp(member)]) {
-                    sameName++;
+                NSString *key =
+                    LCUpdaterTargetSourceKeyForSourceApp(member);
+                if (!key.length) {
+                    continue;
                 }
+                counts[key] = @(counts[key].unsignedIntegerValue + 1);
+                NSString *nameKey = [NSString stringWithFormat:
+                    @"%@\n%@", key, member.name ?: @""];
+                counts[nameKey] =
+                    @(counts[nameKey].unsignedIntegerValue + 1);
             }
-            if (sameName > 1) {
-                detail = LCLocalizedFormat(@"%@ (%lu)", detail,
-                                            (unsigned long)sameSourceOrdinal);
+            _sourcePickerCounts = [counts copy];
+        }
+        NSString *sourceKey = LCUpdaterTargetSourceKeyForSourceApp(app);
+        NSUInteger sameSource = sourceKey.length
+            ? _sourcePickerCounts[sourceKey].unsignedIntegerValue : 0;
+        if (sameSource > 1 && app.name.length) {
+            detail = LCLocalizedFormat(@"%@ \u00b7 %@", detail, app.name);
+            NSString *nameKey = [NSString stringWithFormat:
+                @"%@\n%@", sourceKey, app.name];
+            if (_sourcePickerCounts[nameKey].unsignedIntegerValue > 1) {
+                NSUInteger ordinal = 0;
+                for (LCSourceApp *member in _sourceApps) {
+                    if ([sourceKey isEqualToString:
+                            LCUpdaterTargetSourceKeyForSourceApp(member)]) {
+                        ordinal++;
+                        if (member == app) {
+                            break;
+                        }
+                    }
+                }
+                detail = LCLocalizedFormat(@"%@ (%lu)",
+                                            detail,
+                                            (unsigned long)ordinal);
             }
         }
         cell.detailTextLabel.text = detail;
@@ -1881,7 +1998,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // Expanded rows render the full text.
     BOOL previewTruncated = NO;
     NSString *renderedText = expanded ? notesText
-        : LCUpdaterBoundedTextPrefix(notesText, 700, 560, @"…",
+        : LCUpdaterBoundedTextPrefix(notesText, 420, 340, @"…",
                                      &previewTruncated);
     NSAttributedString *notes = LCNotesAttributedString(renderedText);
     cell.notesLabel.attributedText = notes;

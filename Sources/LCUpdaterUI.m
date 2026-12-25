@@ -2160,17 +2160,42 @@ UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label) {
 
 const void *kLCVersionAssocKey = &kLCVersionAssocKey;
 
+/// Formatter cached per locale identifier: NSDateFormatter
+/// alloc is notoriously slow and LCFormatDate runs per
+/// version row on detail first layout. Keying by locale id
+/// keeps the language-picker behavior (a locale change
+/// misses the cache and rebuilds). Main-thread only, like
+/// every caller.
+static NSDateFormatter *LCDateFormatterForStyle(
+    NSDateFormatterStyle dateStyle, NSDateFormatterStyle timeStyle) {
+    static NSMutableDictionary<NSString *, NSDateFormatter *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSLocale *locale = LCUpdaterUILocale();
+    NSString *key = [NSString stringWithFormat:@"%@|%ld|%ld",
+        locale.localeIdentifier, (long)dateStyle, (long)timeStyle];
+    NSDateFormatter *fmt = cache[key];
+    if (!fmt) {
+        if (cache.count > 8) {
+            [cache removeAllObjects];
+        }
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = locale;
+        fmt.dateStyle = dateStyle;
+        fmt.timeStyle = timeStyle;
+        cache[key] = fmt;
+    }
+    return fmt;
+}
 NSString *LCFormatDate(NSDate *date) {
     if (!date) {
         return nil;
     }
-    // Per-call formatter: a cached one would keep the locale from
-    // before a language-picker change and mix languages.
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.locale = LCUpdaterUILocale();
-    fmt.dateStyle = NSDateFormatterMediumStyle;
-    fmt.timeStyle = NSDateFormatterNoStyle;
-    return [fmt stringFromDate:date];
+    return [LCDateFormatterForStyle(NSDateFormatterMediumStyle,
+                                     NSDateFormatterNoStyle)
+        stringFromDate:date];
 }
 
 NSString *LCFormatSize(NSNumber *size) {
@@ -2305,11 +2330,9 @@ NSString *LCUpdaterSpeedETAText(double bps, double eta) {
 }
 NSString *LCFormatDateTime(NSDate *date) {
     if (!date) { return nil; }
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.locale = LCUpdaterUILocale();
-    fmt.dateStyle = NSDateFormatterMediumStyle;
-    fmt.timeStyle = NSDateFormatterShortStyle;
-    return [fmt stringFromDate:date];
+    return [LCDateFormatterForStyle(NSDateFormatterMediumStyle,
+                                     NSDateFormatterShortStyle)
+        stringFromDate:date];
 }
 
 /// 1.5.1: exact refresh time with seconds — "11月30日 11:02:33" /
