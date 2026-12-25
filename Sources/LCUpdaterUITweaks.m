@@ -572,27 +572,33 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                                                    forAxis:UILayoutConstraintAxisHorizontal];
         [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
                                       forAxis:UILayoutConstraintAxisHorizontal];
+        // Same anchor as Browse/Installed: overlay row pinned
+        // to safeArea top + 2, height 52. The old
+        // tableHeaderView placement rode the table's
+        // adjustedContentInset, so its Y never matched the
+        // other tabs (Hui video 2026-12-25).
         UIView *header = [[UIView alloc] init];
         header.backgroundColor = [UIColor systemGroupedBackgroundColor];
+        header.opaque = YES;
+        header.translatesAutoresizingMaskIntoConstraints = NO;
         [header addSubview:searchRow];
+        [self.view addSubview:header];
+        UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
         [NSLayoutConstraint activateConstraints:@[
-            // Match Browse/Installed: search row 2pt below the
-            // top edge, same margins (Hui 2026-12-25 unify).
-            [searchRow.topAnchor constraintEqualToAnchor:header.topAnchor
-                                                constant:2],
+            [header.topAnchor constraintEqualToAnchor:safe.topAnchor
+                                             constant:2],
+            [header.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [header.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [header.heightAnchor constraintEqualToConstant:52],
+            [searchRow.topAnchor constraintEqualToAnchor:header.topAnchor],
             [searchRow.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
             [searchRow.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
-            [searchRow.bottomAnchor constraintEqualToAnchor:header.bottomAnchor
-                                                   constant:-2],
-            [header.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(56)],
+            [searchRow.bottomAnchor constraintEqualToAnchor:header.bottomAnchor],
         ]];
-        // tableHeaderView sizes from frame, not constraints:
-        // a zero frame let the first section header ("Global
-        // Tweaks") slide up over the search row (beta.18).
-        header.frame = CGRectMake(0, 0,
-            MAX(self.tableView.bounds.size.width, 320),
-            LCScaledValue(56));
-        self.tableView.tableHeaderView = header;
+        UIEdgeInsets inset = self.tableView.contentInset;
+        inset.top = 54;
+        self.tableView.contentInset = inset;
+        self.tableView.verticalScrollIndicatorInsets = inset;
     }
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
@@ -1318,15 +1324,6 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    // Native-root search header tracks table width (rotation).
-    UIView *header = self.tableView.tableHeaderView;
-    CGFloat width = self.tableView.bounds.size.width;
-    if (header && _searchBar && width > 0 &&
-        (fabs(header.frame.size.width - width) > 0.5 ||
-         fabs(header.frame.size.height - LCScaledValue(56)) > 0.5)) {
-        header.frame = CGRectMake(0, 0, width, LCScaledValue(56));
-        self.tableView.tableHeaderView = header;
-    }
     // Rotation / Dynamic Type while selecting: bar height changes.
     if (_batchBar) {
         [self updateBatchBarInset];
