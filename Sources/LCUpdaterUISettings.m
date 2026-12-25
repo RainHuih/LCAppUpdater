@@ -1016,19 +1016,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     name.text = @"LCAppUpdater";
     UILabel *version = [[UILabel alloc] init];
     version.translatesAutoresizingMaskIntoConstraints = NO;
-    version.font = LCScaledMono(13, UIFontWeightMedium);
+    version.font = LCScaledMono(11, UIFontWeightMedium);
+    version.adjustsFontSizeToFitWidth = YES;
+    version.minimumScaleFactor = 0.8;
     version.textColor = [UIColor secondaryLabelColor];
     version.adjustsFontForContentSizeCategory = YES;
-    // Dev builds carry a long timestamp+sha suffix
-    // (2.1-beta.9-dev.202612250257.c18ea57) that truncates
-    // ugly in the card; show base + channel, full string in
-    // accessibility.
     NSString *fullVersion = LCUpdaterVersion;
-    NSRange devRange = [fullVersion rangeOfString:@"-dev."];
-    version.text = devRange.location != NSNotFound
-        ? [NSString stringWithFormat:@"%@ · Dev",
-              [fullVersion substringToIndex:devRange.location]]
-        : fullVersion;
+    version.text = fullVersion;
     version.accessibilityLabel = fullVersion;
     UILabel *state = [[UILabel alloc] init];
     state.translatesAutoresizingMaskIntoConstraints = NO;
