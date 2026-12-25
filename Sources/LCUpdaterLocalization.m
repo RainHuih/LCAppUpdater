@@ -647,6 +647,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"1 hour": @"1 小时",
             @"12 hours": @"12 小时",
             @"15 minutes": @"15 分钟",
+            @"30 minutes": @"30 分钟",
             @"24 hours": @"24 小时",
             @"3 hours": @"3 小时",
             @"6 hours": @"6 小时",

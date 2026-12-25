@@ -2660,8 +2660,14 @@ static UIImage *LCSettingsIconTile(NSString *symbol, UIColor *tint) {
 /// 1.5.16 (item 9): label for the current source-cache TTL.
 - (NSString *)refreshIntervalLabel {
     NSTimeInterval ttl = LCUpdaterSourceCacheTTL();
+    if (ttl == 1800) {
+        return LCLocalized(@"30 minutes");
+    }
     if (ttl == 3600) {
         return LCLocalized(@"1 hour");
+    }
+    if (ttl == 10800) {
+        return LCLocalized(@"3 hours");
     }
     if (ttl == 28800) {
         return LCLocalized(@"8 hours");
@@ -2677,12 +2683,14 @@ static UIImage *LCSettingsIconTile(NSString *symbol, UIColor *tint) {
     if (self.navigationController.topViewController != self ||
         self.presentedViewController) return;
     NSTimeInterval current = LCUpdaterSourceCacheTTL();
-    NSArray<NSNumber *> *values = @[@(900), @(3600), @(28800), @(0)];
+    NSArray<NSNumber *> *values = @[@(900), @(1800), @(3600), @(10800), @(28800), @(0)];
     NSMutableArray<NSString *> *labels = [NSMutableArray array];
     NSInteger selected = 0;
     for (NSUInteger i = 0; i < values.count; i++) {
         NSTimeInterval value = values[i].doubleValue;
-        [labels addObject:value == 3600 ? LCLocalized(@"1 hour")
+        [labels addObject:value == 1800 ? LCLocalized(@"30 minutes")
+            : value == 3600 ? LCLocalized(@"1 hour")
+            : value == 10800 ? LCLocalized(@"3 hours")
             : value == 28800 ? LCLocalized(@"8 hours")
             : value == 0 ? LCLocalized(@"Always refresh")
             : LCLocalized(@"15 minutes")];
@@ -3429,7 +3437,8 @@ static UIImage *LCSettingsIconTile(NSString *symbol, UIColor *tint) {
                 value = @(LCUpdaterNormalizeAppArchiveKeepCount(value));
             } else if ([key isEqualToString:LCUpdaterSourceRefreshIntervalDefaultsKey]) {
                 double interval = [(NSNumber *)value doubleValue];
-                if (interval != 0 && interval != 900 && interval != 3600 && interval != 28800) {
+                if (interval != 0 && interval != 900 && interval != 1800 &&
+                    interval != 3600 && interval != 10800 && interval != 28800) {
                     continue;
                 }
                 value = @(interval);

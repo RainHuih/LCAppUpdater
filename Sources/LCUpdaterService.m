@@ -137,7 +137,8 @@ NSTimeInterval LCUpdaterSourceCacheTTL(void) {
             objectForKey:LCUpdaterSourceRefreshIntervalDefaultsKey]);
     if (stored) {
         NSTimeInterval value = [stored doubleValue];
-        if (value == 0 || value == 900 || value == 3600 || value == 28800) {
+        if (value == 0 || value == 900 || value == 1800 || value == 3600 ||
+            value == 10800 || value == 28800) {
             return value;
         }
     }
