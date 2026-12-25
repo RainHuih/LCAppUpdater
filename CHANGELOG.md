@@ -6,6 +6,38 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## 2.1-beta.6
+
+- EN: Translation crash root cause fixed (#38): chunk
+  completions arriving on different session queues could race
+  the sequential stepper and deallocate it mid-flight; the
+  stepper is now lock-guarded with exactly-once finish.
+  Cloud Sync: disabling a layer mid-round takes effect
+  immediately, absent layers keep a baseline, enable/confirm
+  warn about conflict losses, and pending-cleanup markers
+  form a set (appended, removed only when deletion is proven,
+  stranded warnings stay pinned). UI: app detail header
+  (light Reinstall pill, circular Manage), Settings regrouped
+  into seven sections with Sync & Backup and Diagnostics,
+  download sheet background button demoted, iOS 26 scroll
+  edge-effect blur hidden on small embedded scroll views.
+  Security: redirect SSRF guard, private-host downloads only
+  from the same source host and port, GitHub asset host
+  allowlist, encoded-credential diagnostics redaction.
+  README rewritten concisely with acknowledgements.
+- 中文：翻译闪退根因修复（#38）：分片完成回调在不同
+  session 队列并发到达时可与顺序 stepper 竞态、使其在
+  执行中被释放；stepper 现加锁且 finish 恰好一次。
+  云同步：轮次中关闭层立即生效，缺失层保留基线，
+  enable/confirm 提示冲突丢失，pending-cleanup 标记
+  改为集合（追加不覆盖、只移除已证明删除的、stranded
+  警告钉住）。界面：应用详情 header（浅色 Reinstall
+  pill、圆形 Manage）、Settings 重组为七段（同步与备份、
+  诊断）、下载 sheet 后台按钮降级、iOS 26 小滚动区
+  edge-effect 模糊隐藏。安全：重定向 SSRF 守卫、私网
+  下载仅同源同端口、GitHub asset host 白名单、编码
+  凭据诊断脱敏。README 精简重写并加致谢。
+
 ## 2.1-beta.5
 
 - EN: Review round: Cloud Sync converge/reset re-reads now
