@@ -788,7 +788,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.tableView.estimatedRowHeight = 44;
     if (@available(iOS 15.0, *)) {
         // Compact grouping: inset-grouped defaults leave
-        // large gaps between the six sections.
+        // large gaps between the seven sections.
         self.tableView.sectionHeaderTopPadding = 2;
     }
     LCApplyCardSectionInset(self.tableView);
@@ -899,12 +899,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = [[UIImageView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
     icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down.circle"];
-    icon.tintColor = [UIColor systemBlueColor];
-    icon.contentMode = UIViewContentModeScaleAspectFit;
-    icon.backgroundColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.12];
-    icon.layer.cornerRadius = 14;
+    // Solid tile + white glyph, same language as the row
+    // icon tiles below.
+    icon.tintColor = [UIColor whiteColor];
+    icon.contentMode = UIViewContentModeCenter;
+    icon.backgroundColor = [UIColor systemBlueColor];
+    icon.layer.cornerRadius = 11;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     UILabel *name = [[UILabel alloc] init];
@@ -959,14 +961,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
         [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
         // Top floor with centerY: card can never shrink below
-        // icon + 2x10 and clip the text stack (Manage header
+        // icon + 2x8 and clip the text stack (Manage header
         // squeeze pattern); no change at current heights.
-        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:10],
-        [icon.widthAnchor constraintEqualToConstant:50],
-        [icon.heightAnchor constraintEqualToConstant:50],
+        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:8],
+        [icon.widthAnchor constraintEqualToConstant:44],
+        [icon.heightAnchor constraintEqualToConstant:44],
         [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
-        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:10],
-        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10],
+        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:8],
+        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-8],
         [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
         [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:4],
@@ -1007,14 +1009,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)close {
     [[LCUpdaterUI sharedUI] closeManagerFromController:self];
 }
-/// Display sections (beta.21 regroup, six compact groups):
+/// Display sections (2026-12-25 regroup, seven groups):
 /// 0 Update Checks (interval / alerts / followed / ignored /
 /// plugin Beta channel + release notes — plugin update
 /// settings live with update checks, no separate
-/// LCAppUpdater group), 1 Sources, 2 Downloads,
-/// 3 Interface, 4 GitHub, 5 Data.
+/// LCAppUpdater group), 1 Sources, 2 Downloads
+/// (manager / multi-thread / keep), 3 Interface,
+/// 4 Sync & Backup (Cloud Sync first, then backup/restore),
+/// 5 GitHub, 6 Diagnostics (log / export / storage).
 /// Row rendering/selection key off original logical section
-/// numbers via settingsLogicalIndexPath:.
+/// numbers via settingsLogicalIndexPath: — regrouping only
+/// changes this mapping, never the handlers.
 - (NSIndexPath *)settingsLogicalIndexPath:(NSIndexPath *)display {
     NSInteger section = display.section, row = display.row;
     switch (section) {
@@ -1029,20 +1034,29 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             }
             break;
         case 1: section = 0; break;
-        case 2: section = 3; break;
+        case 2:
+            // Downloads display order manager / multi-thread /
+            // keep; logical rows are manager / keep / multi.
+            section = 3;
+            if (row == 1) row = 2;
+            else if (row == 2) row = 1;
+            break;
         case 3: { NSInteger logical[] = {13, 10, 11}; section = logical[MIN(row, 2)]; row = 0; break; }
-        case 4: section = 2; break;
+        case 4:
+            // Sync & Backup: Cloud Sync (14) first, then
+            // backup/restore (5).
+            if (row == 0) { section = 14; }
+            else { section = 5; row -= 1; }
+            break;
+        case 5: section = 2; break;
         default:
-            // Data: backup/restore (5), Cloud Sync (14, row 2),
-            // then log/diagnostics/storage (6).
-            if (row < 2) { section = 5; }
-            else if (row == 2) { section = 14; row = 0; }
-            else { section = 6; row -= 3; }
+            // Diagnostics: log / export / storage (6).
+            section = 6;
             break;
     }
     return [NSIndexPath indexPathForRow:row inSection:section];
 }
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 6; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 7; }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: {
@@ -1052,10 +1066,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         case 1: return 5;
         case 2: return 3;
         case 3: return 3;
-        case 4: return 6;
-        // Data: config backup/import + Cloud Sync +
-        // log/diagnostics/storage.
-        default: return 6;
+        case 4: return 3;
+        case 5: return 6;
+        // Diagnostics: log / export / storage.
+        default: return 3;
     }
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -1064,12 +1078,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         case 1: return LCLocalized(@"Sources");
         case 2: return LCLocalized(@"Downloads");
         case 3: return LCLocalized(@"Interface");
-        case 4: return @"GitHub";
-        default: return LCLocalized(@"Data");
+        case 4: return LCLocalized(@"Sync & Backup");
+        case 5: return @"GitHub";
+        default: return LCLocalized(@"Diagnostics");
     }
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 4 && _rateLimitText.length) return _rateLimitText;
+    if (section == 5 && _rateLimitText.length) return _rateLimitText;
     return nil;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
@@ -1082,14 +1097,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
 }
 - (void)styleSettingsCell:(UITableViewCell *)cell {
-    // Compact rows: default cell margins made every row
-    // ~56pt; 5pt vertical margins keep Dynamic Type
-    // growth while tightening the list.
+    // Compact rows (~44pt, iOS Settings): 4pt vertical
+    // margins keep Dynamic Type growth while tightening
+    // the list; the 29pt icon tile sets the floor.
     cell.preservesSuperviewLayoutMargins = NO;
     cell.contentView.preservesSuperviewLayoutMargins = NO;
     UIEdgeInsets margins = cell.contentView.layoutMargins;
-    margins.top = 5;
-    margins.bottom = 5;
+    margins.top = 4;
+    margins.bottom = 4;
     // Left/right must be explicit: with preservesSuperview-
     // LayoutMargins off, inherited margins are the plain-view
     // default (~8pt), so row icons sat ~8pt from the card's
@@ -1111,14 +1126,83 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
     cell.imageView.image = nil; // callers that want an icon set it below
+    // Separator aligns with the text column (margin + 29pt
+    // icon tile + 12pt gap), iOS Settings style.
+    cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 29 + 12, 0, 0);
 }
-/// Leading SF Symbol for a Settings row (1.5.0), same 16pt pattern as
-/// the tab cells. Call after styleSettingsCell:.
+/// Icon tile image for a Settings row: 29x29 rounded square
+/// (cornerRadius 7 continuous) in the row's system color with
+/// a white glyph, rendered into the image itself so the
+/// stock cell layout and reuse pool need no extra views or
+/// constraints. Light/dark variants ride in one image asset
+/// so the tile color follows the trait collection.
+static UIImage *LCSettingsIconTile(NSString *symbol, UIColor *tint) {
+    static NSMutableDictionary<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+                     symbol, tint];
+    UIImage *cached = cache[key];
+    if (cached) return cached;
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:15
+                                weight:UIImageSymbolWeightSemibold];
+    UIImage *glyph = [[UIImage systemImageNamed:symbol
+                              withConfiguration:config]
+        imageWithTintColor:[UIColor whiteColor]
+             renderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (!glyph) return nil;
+    UIImageAsset *asset = [[UIImageAsset alloc] init];
+    for (UIUserInterfaceStyle style in
+         @[ @(UIUserInterfaceStyleLight),
+            @(UIUserInterfaceStyleDark) ]) {
+        UITraitCollection *traits = [UITraitCollection
+            traitCollectionWithUserInterfaceStyle:
+                (UIUserInterfaceStyle)style.integerValue];
+        UIColor *fill = [tint resolvedColorWithTraitCollection:traits];
+        UIGraphicsImageRendererFormat *format =
+            [UIGraphicsImageRendererFormat preferredFormat];
+        format.traitCollection = traits;
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(29, 29) format:format];
+        UIImage *tile = [renderer
+            imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+                UIBezierPath *path = [UIBezierPath
+                    bezierPathWithRoundedRect:CGRectMake(0, 0, 29, 29)
+                                 cornerRadius:7];
+                [fill setFill];
+                [path fill];
+                // Glyph fitted into a 19pt box, centered;
+                // wide symbols shrink instead of clipping.
+                CGSize size = glyph.size;
+                CGFloat scale = MIN(19.0 / MAX(size.width, 1),
+                                    19.0 / MAX(size.height, 1));
+                scale = MIN(scale, 1.0);
+                CGSize fitted = CGSizeMake(size.width * scale,
+                                           size.height * scale);
+                [glyph drawInRect:CGRectMake(
+                    (29 - fitted.width) / 2,
+                    (29 - fitted.height) / 2,
+                    fitted.width, fitted.height)];
+            }];
+        [asset registerImage:tile withTraitCollection:traits];
+    }
+    UIImage *image = [asset imageWithTraitCollection:
+        [UITraitCollection currentTraitCollection]];
+    cache[key] = image;
+    return image;
+}
+/// Leading icon tile for a Settings row. Call after
+/// styleSettingsCell:.
 - (void)setSettingsRowIcon:(UITableViewCell *)cell symbol:(NSString *)symbol tint:(UIColor *)tint {
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
-    cell.imageView.image = [UIImage systemImageNamed:symbol withConfiguration:config];
+    cell.imageView.image =
+        LCSettingsIconTile(symbol, tint ?: [UIColor systemBlueColor]);
     cell.imageView.contentMode = UIViewContentModeCenter;
-    cell.imageView.tintColor = tint ?: [UIColor systemBlueColor];
+    cell.imageView.tintColor = nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)displayIndexPath {
     NSIndexPath *indexPath = [self settingsLogicalIndexPath:displayIndexPath];
@@ -1178,7 +1262,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"tray.full" tint:[UIColor systemBlueColor]];
-        cell.textLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         cell.textLabel.text = LCLocalized(@"Manage");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         NSUInteger jsonCount = [[LCUpdaterService sharedService] jsonSourceURLs].count;
@@ -2136,8 +2219,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     UIActivityViewController *share = [[UIActivityViewController alloc]
         initWithActivityItems:@[[NSURL fileURLWithPath:path]]
         applicationActivities:nil];
-    // iPad popover anchor: the Export Diagnostics row (Data, row 4).
-    NSIndexPath *rowPath = [NSIndexPath indexPathForRow:4 inSection:5];
+    // iPad popover anchor: the Export Diagnostics row
+    // (Diagnostics section, row 1).
+    NSIndexPath *rowPath = [NSIndexPath indexPathForRow:1 inSection:6];
     share.popoverPresentationController.sourceView = self.tableView;
     share.popoverPresentationController.sourceRect =
         [self.tableView rectForRowAtIndexPath:rowPath];

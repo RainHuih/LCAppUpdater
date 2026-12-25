@@ -799,6 +799,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Downloads": @"下载",
             @"Interface": @"界面",
             @"Data": @"数据",
+            @"Sync & Backup": @"同步与备份",
+            @"Diagnostics": @"诊断",
             // 1.5.16 (item 9): configurable refresh interval.
             @"The account can be left empty. Leaving the token empty keeps the saved token.": @"账号可以留空。Token 留空会保留已保存的 Token。",
             @"The backup file has been saved.": @"备份文件已保存。",
