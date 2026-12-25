@@ -130,6 +130,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     LCUpdaterTopBarCollapser *_topCollapser;
     BOOL _autoLinkInFlight;
     NSArray<NSString *> *_lastReloadedItemKeys; // C08
+    BOOL _scrollToTopOnNextReload;
     // Manual-refresh spinner ownership, mirroring Browse:
     // only the owning refresh's completion (or watchdog)
     // may end the spinner.
@@ -718,9 +719,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     // progressive applies during pull-refresh ghosted rows.
     CGPoint tableOffset = _tableView.contentOffset;
     CGPoint collectionOffset = _collectionView.contentOffset;
-    BOOL restoreTable = !_tableRefresh.isRefreshing &&
+    BOOL scrollToTop = _scrollToTopOnNextReload;
+    _scrollToTopOnNextReload = NO;
+    BOOL restoreTable = !scrollToTop && !_tableRefresh.isRefreshing &&
         tableOffset.y >= -_tableView.adjustedContentInset.top;
-    BOOL restoreCollection = !_collectionRefresh.isRefreshing &&
+    BOOL restoreCollection = !scrollToTop &&
+        !_collectionRefresh.isRefreshing &&
         collectionOffset.y >=
             -_collectionView.adjustedContentInset.top;
     [UIView performWithoutAnimation:^{
@@ -748,6 +752,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         }
         [_tableView layoutIfNeeded];
         [_collectionView layoutIfNeeded];
+        if (scrollToTop) {
+            _tableView.contentOffset = CGPointMake(
+                0, -_tableView.adjustedContentInset.top);
+            _collectionView.contentOffset = CGPointMake(
+                0, -_collectionView.adjustedContentInset.top);
+        }
         if (restoreTable) {
             CGFloat maxY = MAX(
                 -_tableView.adjustedContentInset.top,
@@ -856,12 +866,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     if (next == _filter) {
         return;
     }
-    [_topCollapser expandAnimated:YES];
-    [UIView transitionWithView:_tableView.hidden ? _collectionView : _tableView
-                      duration:0.2
-                       options:UIViewAnimationOptionTransitionCrossDissolve
-                    animations:^{ [self selectFilter:(LCUpdaterInstalledFilter)next]; }
-                    completion:nil];
+    [_topCollapser expandAnimated:NO];
+    [self selectFilter:(LCUpdaterInstalledFilter)next];
 }
 - (void)refreshNavigationButtons {
     NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray array];
@@ -1120,15 +1126,18 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     _filter = filter;
     [self refreshNavigationButtons];
     LCUpdaterLightHaptic();
-    [self rebuildItems];
-    [self reloadContent];
+    _scrollToTopOnNextReload = YES;
+    [UIView performWithoutAnimation:^{
+        [self rebuildItems];
+        [self reloadContent];
+    }];
     UIButton *button = _pillButtons[filter];
     [_pillScrollView layoutIfNeeded];
     CGRect frame = [button convertRect:button.bounds toView:_pillScrollView];
     CGFloat offset = LCUpdaterPillScrollOffset(frame.origin.x, frame.size.width,
                                                _pillScrollView.bounds.size.width,
                                                _pillScrollView.contentSize.width, 14.0);
-    [_pillScrollView setContentOffset:CGPointMake(offset, 0) animated:YES];
+    [_pillScrollView setContentOffset:CGPointMake(offset, 0) animated:NO];
 }
 - (NSString *)layoutTitle:(LCUpdaterBrowseLayout)layout {
     switch (layout) {
@@ -1151,9 +1160,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
             if (controller && controller->_sortByName != byName) {
                 controller->_sortByName = byName;
                 LCUpdaterLightHaptic();
-                [controller refreshControlMenus];
-                [controller rebuildItems];
-                [controller reloadContent];
+                controller->_scrollToTopOnNextReload = YES;
+                [UIView performWithoutAnimation:^{
+                    [controller refreshControlMenus];
+                    [controller rebuildItems];
+                    [controller reloadContent];
+                }];
             }
         }];
         action.state = _sortByName == byName ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -1180,14 +1192,17 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                 controller->_layout = layout;
                 LCUpdaterSaveBrowseLayout(controller->_preferenceStorage, layout);
                 LCUpdaterLightHaptic();
-                [controller->_topCollapser expandAnimated:YES];
-                [controller refreshControlMenus];
-                [controller->_collectionView.collectionViewLayout
-                    invalidateLayout];
-                controller->_lastReloadedItemKeys = nil;
-                [controller reloadContent];
-                [controller->_collectionView layoutIfNeeded];
-                [controller->_tableView layoutIfNeeded];
+                controller->_scrollToTopOnNextReload = YES;
+                [UIView performWithoutAnimation:^{
+                    [controller->_topCollapser expandAnimated:NO];
+                    [controller refreshControlMenus];
+                    [controller->_collectionView.collectionViewLayout
+                        invalidateLayout];
+                    controller->_lastReloadedItemKeys = nil;
+                    [controller reloadContent];
+                    [controller->_collectionView layoutIfNeeded];
+                    [controller->_tableView layoutIfNeeded];
+                }];
             }
         }];
         action.state = layout == _layout ? UIMenuElementStateOn : UIMenuElementStateOff;

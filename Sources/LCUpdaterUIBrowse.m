@@ -5,6 +5,30 @@
 
 #pragma mark - Browse tab
 
+
+/// Developer segment is noise when it just repeats the app
+/// name ("AddRepo x CyPwn" under AddRepo) or is a filename
+/// leaked into metadata. Compare alphanumeric-only lowercase.
+static BOOL LCUpdaterDeveloperRepeatsName(NSString *developer,
+                                          NSString *name) {
+    if (!developer.length) { return YES; }
+    NSString *lower = developer.lowercaseString;
+    if ([lower hasSuffix:@".ipa"] || [lower containsString:@"_"]) {
+        return YES;
+    }
+    NSCharacterSet *keep =
+        [NSCharacterSet alphanumericCharacterSet];
+    NSString *devKey = [[lower componentsSeparatedByCharactersInSet:
+        keep.invertedSet] componentsJoinedByString:@""];
+    NSString *nameKey = [[name.lowercaseString
+        componentsSeparatedByCharactersInSet:keep.invertedSet]
+        componentsJoinedByString:@""];
+    if (!devKey.length) { return YES; }
+    return nameKey.length &&
+        ([devKey containsString:nameKey] ||
+         [nameKey containsString:devKey]);
+}
+
 static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
     LCUpdaterAppCell *cell, LCSourceApp *app, LCUpdaterSnapshot *snapshot,
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
@@ -69,7 +93,9 @@ static void LCUpdaterConfigureSourceAppCellWithSourceLabel(
     }
     NSString *developer = resolution.metadataDeveloperName.length
         ? resolution.metadataDeveloperName : app.developerName;
-    if (developer.length) { [metaParts addObject:developer]; }
+    if (!LCUpdaterDeveloperRepeatsName(developer, app.name)) {
+        [metaParts addObject:developer];
+    }
     NSString *sizeText = LCFormatSize(target.size ?: target.displaySize);
     if (sizeText.length) { [metaParts addObject:sizeText]; }
     NSString *secondary = metaParts.count
@@ -246,6 +272,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     NSString *_retrySourceKey;
     NSUInteger _retryGeneration;
     NSArray<NSString *> *_lastReloadedEntryKeys; // C08
+    BOOL _scrollToTopOnNextReload;
     BOOL _contentLoadInFlight;
     /// Showing an unpublished disk-cache paint (cold race:
     /// refresh already in flight, so loadCachedSnapshot
@@ -649,17 +676,23 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     _layout = layout;
     LCUpdaterSaveBrowseLayout(_preferenceStorage, layout);
     LCUpdaterLightHaptic();
-    [_topCollapser expandAnimated:YES];
-    [self refreshControlMenus];
-    [self rebuildPills];
-    // Invalidate + full reload BEFORE the swap is visible:
-    // identical-keys fast path only reloads visible items and
-    // would keep stale layout attributes for the first frame.
-    [_collectionView.collectionViewLayout invalidateLayout];
-    _lastReloadedEntryKeys = nil;
-    [self applyFilter];
-    [_collectionView layoutIfNeeded];
-    [_tableView layoutIfNeeded];
+    // Instant swap: menu glass morph + animated reload
+    // crossfaded old/new cells (ghosting). No animation,
+    // scroll to top.
+    _scrollToTopOnNextReload = YES;
+    [UIView performWithoutAnimation:^{
+        [_topCollapser expandAnimated:NO];
+        [self refreshControlMenus];
+        [self rebuildPills];
+        // Invalidate + full reload BEFORE the swap is visible:
+        // identical-keys fast path only reloads visible items and
+        // would keep stale layout attributes for the first frame.
+        [_collectionView.collectionViewLayout invalidateLayout];
+        _lastReloadedEntryKeys = nil;
+        [self applyFilter];
+        [_collectionView layoutIfNeeded];
+        [_tableView layoutIfNeeded];
+    }];
 }
 
 - (void)selectSort:(LCUpdaterBrowseSort)sort {
@@ -669,8 +702,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     _sort = sort;
     LCUpdaterSaveBrowseSort(_preferenceStorage, sort);
     LCUpdaterLightHaptic();
-    [self refreshControlMenus];
-    [self applyFilter];
+    _scrollToTopOnNextReload = YES;
+    [UIView performWithoutAnimation:^{
+        [self refreshControlMenus];
+        [self applyFilter];
+    }];
 }
 
 - (void)close {
@@ -1471,11 +1507,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     }
     _selectedSourceKey = [key copy];
     LCUpdaterLightHaptic();
-    [self applyFilter];
+    _scrollToTopOnNextReload = YES;
+    [UIView performWithoutAnimation:^{
+        [self applyFilter];
+    }];
     if (!button) {
         button = _selectedSourceKey.length ? _pillButtons[_selectedSourceKey] : _allPillButton;
     }
-    [self scrollPillButtonIntoView:button animated:YES];
+    [self scrollPillButtonIntoView:button animated:NO];
 }
 
 - (void)scrollSelectedPillIntoViewAnimated:(BOOL)animated {
@@ -1501,12 +1540,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         return;
     }
     NSString *key = next == 0 ? nil : sourceKeys[next - 1];
-    [_topCollapser expandAnimated:YES];
-    [UIView transitionWithView:_tableView.hidden ? _collectionView : _tableView
-                      duration:0.2
-                       options:UIViewAnimationOptionTransitionCrossDissolve
-                    animations:^{ [self selectSourceKey:key scrollToButton:nil]; }
-                    completion:nil];
+    [_topCollapser expandAnimated:NO];
+    [self selectSourceKey:key scrollToButton:nil];
 }
 
 - (void)scrollPillButtonIntoView:(UIButton *)button animated:(BOOL)animated {
@@ -1791,9 +1826,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // left to the refresh control.
     CGPoint tableOffset = _tableView.contentOffset;
     CGPoint collectionOffset = _collectionView.contentOffset;
-    BOOL restoreTable = !_tableRefresh.isRefreshing &&
+    BOOL scrollToTop = _scrollToTopOnNextReload;
+    _scrollToTopOnNextReload = NO;
+    BOOL restoreTable = !scrollToTop && !_tableRefresh.isRefreshing &&
         tableOffset.y >= -_tableView.adjustedContentInset.top;
-    BOOL restoreCollection = !_collectionRefresh.isRefreshing &&
+    BOOL restoreCollection = !scrollToTop &&
+        !_collectionRefresh.isRefreshing &&
         collectionOffset.y >=
             -_collectionView.adjustedContentInset.top;
     [UIView performWithoutAnimation:^{
@@ -1821,6 +1859,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
         [_tableView layoutIfNeeded];
         [_collectionView layoutIfNeeded];
+        if (scrollToTop) {
+            _tableView.contentOffset = CGPointMake(
+                0, -_tableView.adjustedContentInset.top);
+            _collectionView.contentOffset = CGPointMake(
+                0, -_collectionView.adjustedContentInset.top);
+        }
         if (restoreTable) {
             CGFloat maxY = MAX(
                 -_tableView.adjustedContentInset.top,
