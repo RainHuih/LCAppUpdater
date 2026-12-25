@@ -798,10 +798,10 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// its start. Every queue entry point funnels through here
 /// (enqueueOperation: and the auto-sync dispatch), so collect /
 /// apply / saveMeta / capture inside one operation all see the
-/// same includedKinds even if the user toggles a layer while
-/// the network round-trip runs; the toggle takes effect from
-/// the next operation, whose baseline capture then records the
-/// exclusion. Depth-counted so a pinned operation that
+/// same includedKinds ceiling even if the user toggles a layer
+/// while the network round-trip runs: enabling waits for the
+/// next operation, disabling drops the layer immediately (see
+/// includedKinds), and the baseline capture records either. Depth-counted so a pinned operation that
 /// synchronously runs another pinned section keeps the outer
 /// pin. Serial queue only.
 - (void)runPinnedOperation:(void (^)(void))operation {
@@ -1272,10 +1272,10 @@ didCompleteWithError:(NSError *_Nullable)error {
             @{@"json" : jsonOrder, @"repos" : repoOrder});
     }
 
-    // Layer membership goes through includedKinds (pinned for
-    // the running operation), not the live flags: a toggle
-    // landing mid-operation must not change what this round
-    // collects relative to what apply/saveMeta treat as included.
+    // Layer membership goes through includedKinds (pinned
+    // ceiling intersected with the live flags), so collect,
+    // apply and saveMeta always agree: a mid-operation enable
+    // waits for the next round, a disable excludes at once.
     NSSet *collectIncluded = [self includedKinds];
     if ([collectIncluded containsObject:LCUpdaterSyncKindTranslation] ||
         includeExcludedLayers) {
