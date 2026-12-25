@@ -321,7 +321,7 @@
             [_detailLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
             [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
             [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8],
-            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:64]
+            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:56]
         ]];
     }
     return self;

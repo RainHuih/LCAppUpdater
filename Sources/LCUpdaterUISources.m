@@ -606,7 +606,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        return 1;
+        return [[LCUpdaterService sharedService] gitHubToken].length ? 5 : 6;
     }
     if (section == 3) {
         return 2; // Copy Source List, Import from Clipboard
@@ -631,27 +631,38 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     return LCLocalizedFormat(@"GitHub repositories · %lu", (unsigned long)_snapshot.gitHubStatuses.count);
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        NSString *token = [[LCUpdaterService sharedService] gitHubToken];
-        NSString *refresh = _snapshot.refreshedAt ? LCLocalizedFormat(@"Last refresh: %@", LCShortRelativeAgo(_snapshot.refreshedAt)) : LCLocalized(@"Not refreshed yet");
-        return LCLocalizedFormat(@"%@\nGitHub Token: %@", refresh, token.length ? LCLocalized(@"Configured") : LCLocalized(@"Not configured (60 requests/hour)"));
-    }
-    return nil;
+    return nil; // Status facts are list rows now, no prose footer
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"st"];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"st"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"st"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
         LCUpdaterStyleSettingsCell(cell);
-        LCUpdaterSetCellIconTile(cell, @"tray.full", [UIColor systemBlueColor]);
-        NSUInteger json = _snapshot.jsonStatuses.count;
-        NSUInteger gh = _snapshot.gitHubStatuses.count;
-        cell.textLabel.text = LCLocalizedFormat(@"JSON sources: %lu · GitHub repos: %lu", (unsigned long)json, (unsigned long)gh);
-        cell.detailTextLabel.text = LCLocalizedFormat(@"Source apps: %lu · Updates: %lu",
-                                                      (unsigned long)_snapshot.library.count, (unsigned long)_snapshot.updateCount);
+        NSString *token = [[LCUpdaterService sharedService] gitHubToken];
+        NSArray<NSArray<NSString *> *> *rows = @[
+            @[LCLocalized(@"JSON sources"),
+              [NSString stringWithFormat:@"%lu", (unsigned long)_snapshot.jsonStatuses.count]],
+            @[LCLocalized(@"GitHub repositories"),
+              [NSString stringWithFormat:@"%lu", (unsigned long)_snapshot.gitHubStatuses.count]],
+            @[LCLocalized(@"Source apps"),
+              [NSString stringWithFormat:@"%lu", (unsigned long)_snapshot.library.count]],
+            @[LCLocalized(@"Updates"),
+              [NSString stringWithFormat:@"%lu", (unsigned long)_snapshot.updateCount]],
+            @[LCLocalized(@"Last refresh"),
+              _snapshot.refreshedAt ? LCShortRelativeAgo(_snapshot.refreshedAt)
+                                    : LCLocalized(@"Not refreshed yet")],
+        ];
+        if (!token.length) {
+            rows = [rows arrayByAddingObject:
+                @[LCLocalized(@"GitHub Token"),
+                  LCLocalized(@"Not configured (60 requests/hour)")]];
+        }
+        NSArray<NSString *> *row = rows[MIN((NSUInteger)indexPath.row, rows.count - 1)];
+        cell.textLabel.text = row[0];
+        cell.detailTextLabel.text = row[1];
         return cell;
     }
     if (indexPath.section == 3) {
