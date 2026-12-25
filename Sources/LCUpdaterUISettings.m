@@ -1135,6 +1135,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)setSettingsRowIcon:(UITableViewCell *)cell symbol:(NSString *)symbol tint:(UIColor *)tint {
     LCUpdaterSetCellIconTile(cell, symbol, tint);
 }
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)displayIndexPath {
     NSIndexPath *indexPath = [self settingsLogicalIndexPath:displayIndexPath];
     if (indexPath.section == 0 && indexPath.row == 1) {
         // 1.5.16 (item 9): how long a source's cache counts as fresh
