@@ -146,6 +146,10 @@ static BOOL LCUpdaterNavTransitionInFlight = NO;
 @interface LCUpdaterFastNavAnimator : NSObject
     <UIViewControllerAnimatedTransitioning>
 @property (nonatomic, assign) BOOL isPush;
+@property (nonatomic, weak, nullable)
+    id<UIViewControllerContextTransitioning> activeContext;
+@property (nonatomic, strong, nullable)
+    UIViewPropertyAnimator *activeAnimator;
 @end
 
 @implementation LCUpdaterFastNavAnimator
@@ -161,6 +165,13 @@ static BOOL LCUpdaterNavTransitionInFlight = NO;
 }
 - (id<UIViewImplicitlyAnimating>)interruptibleAnimatorForTransition:
     (id<UIViewControllerContextTransitioning>)context {
+    // UIKit may ask more than once for the same transition;
+    // rebuilding the scene each time stacked dim views and
+    // re-seated the pages mid-flight (ghosting, Hui video
+    // 2026-12-25). One scene per context.
+    if (self.activeAnimator && self.activeContext == context) {
+        return self.activeAnimator;
+    }
     UIView *container = context.containerView;
     UIViewController *fromVC = [context
         viewControllerForKey:UITransitionContextFromViewControllerKey];
@@ -173,36 +184,56 @@ static BOOL LCUpdaterNavTransitionInFlight = NO;
     BOOL rtl = container.effectiveUserInterfaceLayoutDirection ==
         UIUserInterfaceLayoutDirectionRightToLeft;
     CGFloat dir = rtl ? -1.0 : 1.0;
-    UIView *dim = [[UIView alloc] initWithFrame:bounds];
-    dim.backgroundColor = [UIColor blackColor];
-    dim.userInteractionEnabled = NO;
+    // No dim, no shadow: the black slab on pop and the
+    // translucent overlap on push both came from those
+    // layers over pages whose frames are constraint-driven.
+    // Motion is transform-only (frames fight AutoLayout and
+    // layout passes mid-transition snap pages back), over
+    // an opaque grouped backdrop so uncovered container
+    // area never shows black.
+    UIView *backdrop = [[UIView alloc] initWithFrame:bounds];
+    backdrop.backgroundColor =
+        [UIColor systemGroupedBackgroundColor];
+    backdrop.opaque = YES;
+    backdrop.userInteractionEnabled = NO;
+    backdrop.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    [container addSubview:backdrop];
+    fromView.frame = bounds;
+    toView.frame = bounds;
+    fromView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    toView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    if (!fromView.backgroundColor) {
+        fromView.backgroundColor =
+            [UIColor systemGroupedBackgroundColor];
+    }
+    if (!toView.backgroundColor) {
+        toView.backgroundColor =
+            [UIColor systemGroupedBackgroundColor];
+    }
+    fromView.opaque = YES;
+    toView.opaque = YES;
+    fromView.alpha = 1;
+    toView.alpha = 1;
     if (self.isPush) {
-        toView.frame = CGRectOffset(bounds, dir * width, 0);
+        toView.transform =
+            CGAffineTransformMakeTranslation(dir * width, 0);
+        fromView.transform = CGAffineTransformIdentity;
         [container addSubview:fromView];
-        [container addSubview:dim];
-        dim.alpha = 0;
         [container addSubview:toView];
     } else {
-        toView.frame = CGRectOffset(bounds, -dir * width * 0.3, 0);
+        toView.transform = CGAffineTransformMakeTranslation(
+            -dir * width * 0.3, 0);
+        fromView.transform = CGAffineTransformIdentity;
         [container addSubview:toView];
-        [container addSubview:dim];
-        dim.alpha = 0.08;
         [container addSubview:fromView];
     }
-    toView.layer.shadowColor = [UIColor blackColor].CGColor;
-    toView.layer.shadowOpacity = self.isPush ? 0.18 : 0;
-    toView.layer.shadowRadius = 12;
-    toView.layer.shadowOffset = CGSizeMake(-dir * 4, 0);
-    // Explicit path: a full-screen shadow without one is
-    // re-rendered from alpha every animation frame.
-    toView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRect:bounds].CGPath;
-    fromView.layer.shadowColor = [UIColor blackColor].CGColor;
-    fromView.layer.shadowOpacity = self.isPush ? 0 : 0.18;
-    fromView.layer.shadowRadius = 12;
-    fromView.layer.shadowOffset = CGSizeMake(-dir * 4, 0);
-    fromView.layer.shadowPath =
-        [UIBezierPath bezierPathWithRect:bounds].CGPath;
+    [container layoutIfNeeded];
     // System-like ease-out: fast start, soft landing.
     UICubicTimingParameters *timing =
         [[UICubicTimingParameters alloc]
@@ -214,25 +245,23 @@ static BOOL LCUpdaterNavTransitionInFlight = NO;
     BOOL isPush = self.isPush;
     [animator addAnimations:^{
         if (isPush) {
-            toView.frame = bounds;
-            fromView.frame =
-                CGRectOffset(bounds, -dir * width * 0.3, 0);
-            dim.alpha = 0.08;
+            toView.transform = CGAffineTransformIdentity;
+            fromView.transform = CGAffineTransformMakeTranslation(
+                -dir * width * 0.3, 0);
         } else {
-            fromView.frame = CGRectOffset(bounds, dir * width, 0);
-            toView.frame = bounds;
-            dim.alpha = 0;
+            fromView.transform =
+                CGAffineTransformMakeTranslation(dir * width, 0);
+            toView.transform = CGAffineTransformIdentity;
         }
     }];
+    __weak __typeof(self) weakSelf = self;
     [animator addCompletion:^(
         UIViewAnimatingPosition finalPosition) {
         (void)finalPosition;
         BOOL cancelled = context.transitionWasCancelled;
-        [dim removeFromSuperview];
-        fromView.layer.shadowOpacity = 0;
-        fromView.layer.shadowPath = NULL;
-        toView.layer.shadowOpacity = 0;
-        toView.layer.shadowPath = NULL;
+        [backdrop removeFromSuperview];
+        fromView.transform = CGAffineTransformIdentity;
+        toView.transform = CGAffineTransformIdentity;
         if (cancelled) {
             [toView removeFromSuperview];
             fromView.frame = bounds;
@@ -240,8 +269,12 @@ static BOOL LCUpdaterNavTransitionInFlight = NO;
             [fromView removeFromSuperview];
             toView.frame = bounds;
         }
+        weakSelf.activeAnimator = nil;
+        weakSelf.activeContext = nil;
         [context completeTransition:!cancelled];
     }];
+    self.activeContext = context;
+    self.activeAnimator = animator;
     return animator;
 }
 @end

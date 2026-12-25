@@ -447,6 +447,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     BOOL _searchingGitHubTweaks;
     UITableView *_tweaksTableView;
     UIView *_searchHeader;
+    CGFloat _baseBottomInset;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -644,14 +645,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             [searchRow.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
             [searchRow.bottomAnchor constraintEqualToAnchor:header.bottomAnchor],
         ]];
-        // Header bottom is safeTop+54; Browse/Installed start
-        // content 2pt below it (collapser topInset =
-        // expanded+4). Automatic adjustment adds safeTop to
-        // this 56, so first content lands at safeTop+56.
-        UIEdgeInsets inset = self.tableView.contentInset;
-        inset.top = 56;
-        self.tableView.contentInset = inset;
-        self.tableView.verticalScrollIndicatorInsets = inset;
+        // Own the top inset like the Browse/Installed
+        // collapser (Never + explicit value): automatic
+        // adjustment under-inset this table on tab switch
+        // and the search header covered the first row
+        // (Hui video 2026-12-25). Value is applied in
+        // viewDidLayoutSubviews, where safe area is real.
+        self.tableView.contentInsetAdjustmentBehavior =
+            UIScrollViewContentInsetAdjustmentNever;
         [self.view bringSubviewToFront:header];
     }
     _refresh = [[UIRefreshControl alloc] init];
@@ -1398,7 +1399,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// Bottom inset is whichever is taller: batch bar or
 /// keyboard overlap. One writer so the two never fight.
 - (void)applyBottomContentInset {
-    CGFloat bottom = MAX(_batchBarContentInset, _keyboardBottomInset);
+    CGFloat bottom = MAX(_baseBottomInset,
+        MAX(_batchBarContentInset, _keyboardBottomInset));
     UIEdgeInsets inset = self.tableView.contentInset;
     if (fabs(inset.bottom - bottom) > 0.5) {
         inset.bottom = bottom;
@@ -1421,6 +1423,40 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (_searchHeader) {
+        // Header bottom (safeTop+54) + 2 gap, same landing
+        // as Browse/Installed. Pin to top when resting at
+        // or above it so a tab switch never leaves the
+        // first row under the search header; a genuinely
+        // scrolled position is preserved.
+        // Never-adjustment also drops the automatic bottom
+        // safe area; restore it (plus floating tab overlap)
+        // as the base the batch/keyboard insets compete with.
+        CGFloat baseBottom = self.view.safeAreaInsets.bottom +
+            LCUpdaterTabBarOverlapInView(self.view, nil);
+        if (fabs(baseBottom - _baseBottomInset) > 0.5) {
+            _baseBottomInset = baseBottom;
+            [self applyBottomContentInset];
+        }
+        CGFloat top = self.view.safeAreaInsets.top + 56;
+        UIEdgeInsets inset = self.tableView.contentInset;
+        if (!self.tableView.refreshControl.isRefreshing &&
+            fabs(inset.top - top) > 0.5) {
+            BOOL restingAtTop =
+                self.tableView.contentOffset.y <= -inset.top + 1;
+            inset.top = top;
+            self.tableView.contentInset = inset;
+            UIEdgeInsets indicator =
+                self.tableView.verticalScrollIndicatorInsets;
+            indicator.top = top;
+            self.tableView.verticalScrollIndicatorInsets =
+                indicator;
+            if (restingAtTop) {
+                self.tableView.contentOffset = CGPointMake(
+                    self.tableView.contentOffset.x, -top);
+            }
+        }
+    }
     // Rotation / Dynamic Type while selecting: bar height changes.
     if (_batchBar) {
         [self updateBatchBarInset];
