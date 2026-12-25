@@ -9054,30 +9054,34 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         // falls back to the aggregate.
         LCUpdaterTargetResolution *actionResolution =
             primaryResolution ?: resolution;
-        UIColor *primaryBackground = nil;
-        UIColor *primaryForeground = nil;
-        LCUpdaterPillColors(
-            LCUpdaterResolutionActionStyle(actionResolution),
-            &primaryBackground, &primaryForeground);
+        // Circular icon button, same 32pt circle as the Manage
+        // gear (Hui 2026-12-25): the text pill ("Update 1.2.0
+        // (149)") squeezed name/meta into truncation. Solid
+        // color + white glyph by action: Update/Install blue,
+        // Reinstall orange, Unlock blue. Full action+version
+        // stays in the accessibility label below.
+        LCPillStyle primaryStyle =
+            LCUpdaterResolutionActionStyle(actionResolution);
+        BOOL unlockAction = !primaryResolution;
+        NSString *primarySymbol = unlockAction
+            ? @"lock.open.fill"
+            : (primaryStyle == LCPillStyleReinstall
+                ? @"arrow.clockwise"
+                : @"arrow.down.to.line");
         UIButtonConfiguration *primaryConfig =
             [UIButtonConfiguration filledButtonConfiguration];
-        primaryConfig.background.backgroundColor = primaryBackground;
+        primaryConfig.background.backgroundColor =
+            primaryStyle == LCPillStyleReinstall
+                ? [UIColor systemOrangeColor]
+                : [UIColor systemBlueColor];
         primaryConfig.background.cornerRadius = 16;
-        primaryConfig.baseForegroundColor = primaryForeground;
-        primaryConfig.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
-        primaryConfig.title = primaryTitle;
-        primaryConfig.titleTextAttributesTransformer =
-            ^NSDictionary<NSAttributedStringKey, id> *
-            (NSDictionary<NSAttributedStringKey, id> *attributes) {
-                NSMutableDictionary<NSAttributedStringKey, id> *updated =
-                    [attributes mutableCopy];
-                updated[NSFontAttributeName] =
-                    LCScaledFont(13, UIFontWeightSemibold);
-                return updated;
-            };
+        primaryConfig.baseForegroundColor = [UIColor whiteColor];
+        primaryConfig.contentInsets = NSDirectionalEdgeInsetsZero;
+        primaryConfig.image = [UIImage systemImageNamed:primarySymbol
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:15
+                                    weight:UIImageSymbolWeightSemibold]];
         primaryButton.configuration = primaryConfig;
-        primaryButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        primaryButton.titleLabel.adjustsFontForContentSizeCategory = YES;
         // Visible title drops the version for Reinstall; the
         // accessibility label keeps app + version + source.
         primaryButton.accessibilityLabel =
@@ -9186,7 +9190,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
             [constraints addObjectsFromArray:@[
                 [primaryButton.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
                 [primaryButton.heightAnchor constraintEqualToConstant:32],
-                [primaryButton.widthAnchor constraintLessThanOrEqualToConstant:180],
+                [primaryButton.widthAnchor constraintEqualToConstant:32],
                 manageButton
                     ? [primaryButton.trailingAnchor constraintEqualToAnchor:manageButton.leadingAnchor constant:-8]
                     : [primaryButton.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin]

@@ -278,6 +278,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         *_rowResolutionCache;
     NSArray<LCSourceVersion *> *_rowResolutionCacheVersions;
     NSString *_rowResolutionCacheInstalledKey;
+    NSTimeInterval _detailTimingStart;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -311,15 +312,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     return self;
 }
+- (void)logDetailTiming:(NSString *)stage {
+    if (_detailTimingStart > 0) {
+        LCUpdaterLog(@"DetailTiming %@: %.1fms versions=%lu",
+            stage,
+            ([NSDate timeIntervalSinceReferenceDate] -
+             _detailTimingStart) * 1000.0,
+            (unsigned long)_versions.count);
+    }
+}
 - (void)viewDidLoad {
+    _detailTimingStart = [NSDate timeIntervalSinceReferenceDate];
     [super viewDidLoad];
+    [self logDetailTiming:@"viewDidLoad-super"];
     self.title = _pageTitle.length ? _pageTitle : LCLocalized(@"Version History");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-    // Discoverable Manage entry (grid only had long-press);
-    // shown for unmatched apps too so they can link a source.
-    // Sources detail (no installed app) still gets the Follow
-    // menu when the source app carries a bundle ID.
-    [self refreshDetailNavigationButtons];
+    // Navigation buttons (Follow claim scan over the whole
+    // snapshot) are deferred to viewDidAppear: they are not
+    // needed for the first frame and must not delay the push.
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 128;
@@ -366,7 +376,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                              selector:@selector(snapshotDidRefresh:)
                                                  name:LCUpdaterSnapshotDidRefreshNotification
                                                object:nil];
+    [self logDetailTiming:@"viewDidLoad-preHeader"];
     [self reloadAppHeader];
+    [self logDetailTiming:@"viewDidLoad-done"];
 }
 - (void)dealloc {
     [_descriptionTranslator cancelPendingTranslation];
@@ -1001,6 +1013,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self logDetailTiming:@"viewWillAppear"];
     _viewAppeared = NO;
     // Returning from translation settings may have changed
     // the config: clear the old config's attempted/retry/
@@ -1064,7 +1077,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    BOOL firstAppear = !_hasAppearedOnce;
     _hasAppearedOnce = YES;
+    [self logDetailTiming:@"viewDidAppear"];
+    [self refreshDetailNavigationButtons];
+    if (firstAppear) {
+        // Publish pinned collapsed rows deferred during the
+        // push (see collapsedVersionIndexes).
+        _collapsedVersionIndexes = nil;
+        [self scheduleCoalescedReloadData:YES header:NO];
+    }
     // Config may have moved while covered without a
     // viewWillAppear reload path running first (staged
     // flush): sync again before auto-translate starts.
@@ -1485,6 +1507,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, head)];
     if (!_resolution) {
         // Resolution is set in viewDidLoad; don't cache a guess.
+        NSMutableArray<NSNumber *> *result = [NSMutableArray array];
+        [indexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            [result addObject:@(idx)];
+        }];
+        return result;
+    }
+    if (!_hasAppearedOnce) {
+        // First paint during the push: head rows only. The pin
+        // scan resolves every remaining version (URL policy +
+        // alias checks each) and ran inside numberOfRows on the
+        // main thread before the transition could start;
+        // viewDidAppear clears this and reloads with pins.
         NSMutableArray<NSNumber *> *result = [NSMutableArray array];
         [indexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
             (void)stop;

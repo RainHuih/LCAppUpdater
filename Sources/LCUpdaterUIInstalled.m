@@ -1768,6 +1768,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
 }
 - (void)openVersionsForItem:(id)item {
+    NSTimeInterval detailTapStart =
+        [NSDate timeIntervalSinceReferenceDate];
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
     LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:installed.displayName
@@ -1779,6 +1781,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     page.sourceDisplayMap = _displayMap;
     page.appDescription = match.sourceApp.appDescription;
     page.appSubtitle = match.sourceApp.subtitle;
+    LCUpdaterLog(@"DetailTiming installed-tap-to-push: %.1fms",
+        ([NSDate timeIntervalSinceReferenceDate] -
+         detailTapStart) * 1000.0);
     [self.navigationController pushViewController:page animated:YES];
 }
 - (void)showManagePageForApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {

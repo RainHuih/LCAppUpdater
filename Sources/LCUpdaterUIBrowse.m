@@ -2287,6 +2287,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 
 - (void)openVersionsForApp:(LCSourceApp *)app {
+    NSTimeInterval detailTapStart =
+        [NSDate timeIntervalSinceReferenceDate];
     LCAppUpdateMatch *match = LCUpdaterMatchForSourceApp(_snapshot, app);
     LCInstalledApp *installed = match.installed ?: LCUpdaterInstalledAppForSourceApp(_snapshot, app);
     LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
@@ -2300,6 +2302,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     page.selectedSourceApp = app;
     page.sourceApps = [self mergedGroupForApp:app];
     page.sourceDisplayMap = _displayMap;
+    LCUpdaterLog(@"DetailTiming browse-tap-to-push: %.1fms",
+        ([NSDate timeIntervalSinceReferenceDate] -
+         detailTapStart) * 1000.0);
     [self.navigationController pushViewController:page animated:YES];
 }
 

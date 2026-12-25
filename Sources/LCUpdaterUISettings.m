@@ -1093,8 +1093,27 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // "Check Updates" pill squeezed the version label.
     UIButton *action;
     if (canUpdate) {
-        action = LCMakeAdaptivePillButton(LCLocalized(@"Update"),
-                                          LCPillStylePrimary);
+        // Same circular spec as the detail header: solid blue
+        // circle + white download glyph; version in the
+        // accessibility label below. 40pt to match this card's
+        // Check circle so the card does not jump between states.
+        action = [UIButton buttonWithType:UIButtonTypeCustom];
+        UIButtonConfiguration *cfg =
+            [UIButtonConfiguration filledButtonConfiguration];
+        cfg.background.backgroundColor = [UIColor systemBlueColor];
+        cfg.background.cornerRadius = 20;
+        cfg.baseForegroundColor = [UIColor whiteColor];
+        cfg.contentInsets = NSDirectionalEdgeInsetsZero;
+        cfg.image = [UIImage systemImageNamed:@"arrow.down.to.line"
+            withConfiguration:[UIImageSymbolConfiguration
+                configurationWithPointSize:17
+                                    weight:UIImageSymbolWeightSemibold]];
+        action.configuration = cfg;
+        action.translatesAutoresizingMaskIntoConstraints = NO;
+        [NSLayoutConstraint activateConstraints:@[
+            [action.widthAnchor constraintEqualToConstant:40],
+            [action.heightAnchor constraintEqualToConstant:40]
+        ]];
     } else {
         action = [UIButton buttonWithType:UIButtonTypeCustom];
         UIButtonConfiguration *cfg =
