@@ -238,4 +238,51 @@ NSArray<NSString *> *LCUpdaterSyncGistIdsToDeleteAfterRotation(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable candidates,
     NSString *_Nullable keepGistId);
 
+/// What the engine must do about entries dropped while
+/// sanitizing a merge/parse, before anything is pushed.
+typedef NS_ENUM(NSInteger, LCUpdaterSyncDroppedDecision) {
+    /// Nothing dropped, or nothing that blocks the push.
+    LCUpdaterSyncDroppedProceed = 0,
+    /// A remote entry this build cannot read would be deleted
+    /// from the cloud copy by pushing the merge: fail closed.
+    LCUpdaterSyncDroppedFailRemote,
+    /// The merge exceeded the entry cap: fail closed.
+    LCUpdaterSyncDroppedFailOverCap,
+    /// A dropped local entry overlaps the cloud copy or a live
+    /// meta record (or its identity is unreadable, so
+    /// non-overlap cannot be proven): fail closed, applying
+    /// would overwrite it or meta would certify the remote
+    /// entry over it.
+    LCUpdaterSyncDroppedFailLocalOverlap,
+    /// Dropped local entries provably do not overlap: push,
+    /// quarantining them on this device with a warning.
+    LCUpdaterSyncDroppedQuarantineLocal,
+};
+
+/// Pure dropped-entry decision, extracted from the engine so
+/// the converge/reset re-read paths (which once passed a nil
+/// parse and pushed the deletion of unreadable remote entries)
+/// are host-testable. Counts are the parse result's plus the
+/// merge result's, as the engine sums them. `droppedLocalKeys`
+/// are exact "kind\nid" keys; `remoteKeys` the parsed remote
+/// entry keys; `metaLiveKeys` the keys with a live (non-deleted)
+/// meta record.
+LCUpdaterSyncDroppedDecision LCUpdaterSyncDroppedDecisionForCounts(
+    NSUInteger remoteDroppedCount, NSUInteger overCapDroppedCount,
+    NSUInteger localDroppedCount, NSUInteger localUnreadableCount,
+    NSArray<NSString *> *_Nullable droppedLocalKeys,
+    NSSet<NSString *> *_Nullable remoteKeys,
+    NSSet<NSString *> *_Nullable metaLiveKeys);
+
+/// YES when a pending rotation cleanup may delete the old
+/// copies now: a marker is recorded, it names the copy this
+/// device currently points at (a rotation that died before
+/// persisting its new id must not delete the still-current
+/// copy), and the current copy has been verified — after a
+/// readback verify failure the old copy is the only verified
+/// one and must stay.
+BOOL LCUpdaterSyncPendingCleanupShouldRetry(
+    NSString *_Nullable pendingCleanupGistId,
+    NSString *_Nullable storedGistId, BOOL verifyFailed);
+
 NS_ASSUME_NONNULL_END

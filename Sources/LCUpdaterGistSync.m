@@ -376,6 +376,12 @@ didCompleteWithError:(NSError *_Nullable)error {
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL autoSyncScheduled;
 @property (nonatomic, strong, nullable) dispatch_block_t debounceBlock;
+// Layer set pinned for the operation currently running on the
+// serial queue (see runPinnedOperation:). Guarded by stateLock:
+// apply/collect read it from the main queue while the sync
+// queue waits in performOnMainQueueSync.
+@property (nonatomic, strong, nullable) NSSet<NSString *> *pinnedIncludedKinds;
+@property (nonatomic, assign) NSUInteger includedKindsPinDepth;
 @property (nonatomic, assign) NSInteger ownWriteDepth;
 @property (nonatomic, strong, nullable) NSDate *lastOwnWriteDate;
 @property (nonatomic, copy, nullable) NSString *lastFingerprint;
@@ -497,6 +503,19 @@ didCompleteWithError:(NSError *_Nullable)error {
                 if (hash.length) {
                     hashes[key] = hash;
                 }
+            }
+            // Singleton layer absent at toggle-off: record the
+            // absence itself (lh = "") as the baseline. Without
+            // it, a value created while excluded had no baseline
+            // record, so the first capture during exclusion
+            // adopted the created value as the epoch-1 baseline
+            // and re-enabling deferred it silently to another
+            // device's entry — no genuine edit, no conflict
+            // warning. With the absence baseline, creation while
+            // excluded reads as an edit (lh "" != hash).
+            NSString *singletonKey = LCEntryKey(kind, kind);
+            if (!hashes[singletonKey]) {
+                hashes[singletonKey] = @"";
             }
             NSMutableDictionary *snapshots = [LCSyncSafeDictionary(
                 [[self defaults]
@@ -750,12 +769,16 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (!strongSelf.enabled) {
             return;
         }
-        NSString *message = nil;
-        BOOL success = [strongSelf performSyncWithMessage:&message];
-        if (!success) {
-            LCUpdaterLog(@"Cloud Sync auto-sync failed: %@",
-                         message ?: kSyncGistMsgGeneric);
-        }
+        // Same layer pin as enqueueOperation: (this dispatch
+        // bypasses it): one round, one includedKinds.
+        [strongSelf runPinnedOperation:^{
+            NSString *message = nil;
+            BOOL success = [strongSelf performSyncWithMessage:&message];
+            if (!success) {
+                LCUpdaterLog(@"Cloud Sync auto-sync failed: %@",
+                             message ?: kSyncGistMsgGeneric);
+            }
+        }];
     });
 }
 
@@ -771,8 +794,46 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
 }
 
+/// Run one serial-queue operation with the layer set pinned at
+/// its start. Every queue entry point funnels through here
+/// (enqueueOperation: and the auto-sync dispatch), so collect /
+/// apply / saveMeta / capture inside one operation all see the
+/// same includedKinds even if the user toggles a layer while
+/// the network round-trip runs; the toggle takes effect from
+/// the next operation, whose baseline capture then records the
+/// exclusion. Depth-counted so a pinned operation that
+/// synchronously runs another pinned section keeps the outer
+/// pin. Serial queue only.
+- (void)runPinnedOperation:(void (^)(void))operation {
+    @synchronized (_stateLock) {
+        if (_includedKindsPinDepth == 0) {
+            _pinnedIncludedKinds = [self currentIncludedKinds];
+        }
+        _includedKindsPinDepth++;
+    }
+    @try {
+        operation();
+    } @finally {
+        @synchronized (_stateLock) {
+            if (_includedKindsPinDepth > 0) {
+                _includedKindsPinDepth--;
+            }
+            if (_includedKindsPinDepth == 0) {
+                _pinnedIncludedKinds = nil;
+            }
+        }
+    }
+}
+
 - (void)enqueueOperation:(void (^)(void))operation {
-    dispatch_async(_queue, operation);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_queue, ^{
+        LCUpdaterGistSync *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf runPinnedOperation:operation];
+    });
 }
 
 - (void)finish:(LCSyncCompletion _Nullable)completion
@@ -1211,7 +1272,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             @{@"json" : jsonOrder, @"repos" : repoOrder});
     }
 
-    if (self.includeTranslation || includeExcludedLayers) {
+    // Layer membership goes through includedKinds (pinned for
+    // the running operation), not the live flags: a toggle
+    // landing mid-operation must not change what this round
+    // collects relative to what apply/saveMeta treat as included.
+    NSSet *collectIncluded = [self includedKinds];
+    if ([collectIncluded containsObject:LCUpdaterSyncKindTranslation] ||
+        includeExcludedLayers) {
         NSDictionary *translation =
             [self collectTranslationWithIncompleteKinds:incompleteKinds];
         if (translation) {
@@ -1219,7 +1286,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
     }
 
-    if (self.includeUIPrefs || includeExcludedLayers) {
+    if ([collectIncluded containsObject:LCUpdaterSyncKindUIPrefs] ||
+        includeExcludedLayers) {
         NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
         NSString *language =
             [defaults stringForKey:LCUpdaterLanguageDefaultsKey];
@@ -1638,7 +1706,24 @@ didCompleteWithError:(NSError *_Nullable)error {
     return entries;
 }
 
+/// The layer set for the operation in flight: pinned when the
+/// operation started (runPinnedOperation:), so a layer toggle
+/// landing mid-operation cannot change the rules between
+/// collect, apply, saveMeta and baseline capture — collect
+/// excluding a layer that apply then treats as included (cloud
+/// value overwriting exclusion-period edits), or a just-disabled
+/// layer still being pushed by the in-flight round. Outside an
+/// operation, the current flag state.
 - (NSSet<NSString *> *)includedKinds {
+    @synchronized (_stateLock) {
+        if (_pinnedIncludedKinds) {
+            return _pinnedIncludedKinds;
+        }
+    }
+    return [self currentIncludedKinds];
+}
+
+- (NSSet<NSString *> *)currentIncludedKinds {
     NSMutableSet *kinds = [NSMutableSet setWithArray:@[
         LCUpdaterSyncKindSource, LCUpdaterSyncKindRepo,
         LCUpdaterSyncKindTweakSource, LCUpdaterSyncKindBinding,
@@ -2302,8 +2387,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             continue;
         }
         for (NSString *key in snapshot) {
+            // An empty hash is the singleton absence baseline
+            // (setLayerIncluded:): keep it, so the record below
+            // carries lh = "" and a value created while excluded
+            // latches as an edit instead of becoming the baseline.
             NSString *hash = LCSyncSafeString(snapshot[key]);
-            if (hash.length) {
+            if (hash) {
                 localOnlyHashes[key] = hash;
             }
         }
@@ -2504,10 +2593,15 @@ didCompleteWithError:(NSError *_Nullable)error {
             continue;
         }
         NSString *currentHash = LCValueHash(raw[@"value"]);
+        // Snapshot present but key absent from it: the entry was
+        // created while excluded (or is the singleton absence
+        // baseline, lh = ""). Either way the baseline is the
+        // absence, not the created value — adopting the created
+        // value here swallowed it as epoch-1 with no edit latch.
         NSString *hash = snapshot
-                             ? LCSyncSafeString(snapshot[key])
+                             ? (LCSyncSafeString(snapshot[key]) ?: @"")
                              : currentHash;
-        if (!hash.length) {
+        if (!hash.length && !snapshot) {
             continue;
         }
         NSMutableDictionary *record = [@{
@@ -2534,7 +2628,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         for (NSString *key in snapshot) {
             NSString *hash = LCSyncSafeString(snapshot[key]);
-            if (!hash.length || meta[key] || recollected[key]) {
+            if (!hash || meta[key] || recollected[key]) {
                 continue;
             }
             NSDictionary *previous = previousMeta[key];
@@ -2549,7 +2643,14 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             record[@"x"] = @YES;
             record[@"lh"] = hash;
-            record[@"e"] = @YES;
+            // Empty hash is the singleton absence baseline and
+            // the entry is still absent: no edit yet. Dropping
+            // the record here would lose the baseline in the
+            // meta rebuild, and a later creation while excluded
+            // would be adopted as its own baseline again.
+            if (hash.length) {
+                record[@"e"] = @YES;
+            }
             meta[key] = record;
         }
     }
@@ -3590,9 +3691,13 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// Returns nil when no cleanup is owed or it completed (marker
 /// cleared), else the old-copy-remains warning. Serial queue
 /// only.
-- (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token {
+- (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token
+                                      verifyFailed:(BOOL)verifyFailed {
     NSString *pending = [self pendingCleanupGistId];
-    if (!pending || ![pending isEqualToString:self.gistId]) {
+    // Pure decision (host-tested): marker must name the stored
+    // copy, and a verify-failed round never deletes the old one.
+    if (!LCUpdaterSyncPendingCleanupShouldRetry(pending, self.gistId,
+                                                verifyFailed)) {
         return nil;
     }
     NSString *warning =
@@ -3622,8 +3727,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     // every round until the old copies are actually deleted,
     // so a later clean sync cannot wash it away.
     NSString *pendingCleanup = [self pendingCleanupGistId];
-    if (pendingCleanup &&
-        [pendingCleanup isEqualToString:self.gistId] &&
+    // Warning pinning uses the same marker/stored-id match as
+    // the retry decision, without the verify gate: the warning
+    // must show precisely while deletion is still owed.
+    if (LCUpdaterSyncPendingCleanupShouldRetry(pendingCleanup,
+                                               self.gistId, NO) &&
         ![candidates containsObject:kSyncGistMsgOldCopyRemains]) {
         [candidates addObject:kSyncGistMsgOldCopyRemains];
     }
@@ -3718,7 +3826,36 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     NSUInteger remoteDropped = parsed.droppedRemoteEntryCount +
                                merged.droppedRemoteEntryCount;
-    if (remoteDropped) {
+    NSUInteger localDropped = merged.droppedLocalEntryCount;
+    // Overlap inputs are only consulted for dropped local
+    // entries; skip building them on the clean/remote paths.
+    NSMutableSet<NSString *> *remoteKeys = nil;
+    NSMutableSet<NSString *> *metaLiveKeys = nil;
+    if (localDropped) {
+        remoteKeys = [NSMutableSet set];
+        for (NSDictionary *entry in remoteEntries ?: @[]) {
+            [remoteKeys addObject:LCEntryKey(entry[@"kind"], entry[@"id"])];
+        }
+        metaLiveKeys = [NSMutableSet set];
+        NSDictionary *meta = [self loadMeta];
+        for (NSString *key in meta) {
+            if (![meta[key][@"del"] boolValue]) {
+                [metaLiveKeys addObject:key];
+            }
+        }
+    }
+    // The decision itself is a pure function
+    // (LCUpdaterSyncDroppedDecisionForCounts) so the
+    // fail-closed rules are host-tested; this method only maps
+    // it to logs and user-facing messages.
+    LCUpdaterSyncDroppedDecision decision =
+        LCUpdaterSyncDroppedDecisionForCounts(
+            remoteDropped,
+            parsed.droppedOverCapEntryCount +
+                merged.droppedOverCapEntryCount,
+            localDropped, merged.droppedLocalUnreadableCount,
+            merged.droppedLocalKeys, remoteKeys, metaLiveKeys);
+    if (decision == LCUpdaterSyncDroppedFailRemote) {
         NSString *descriptor =
             parsed.droppedRemoteDescriptors.firstObject ?:
             merged.droppedRemoteDescriptors.firstObject ?: @"unknown";
@@ -3730,38 +3867,18 @@ didCompleteWithError:(NSError *_Nullable)error {
                                           kSyncGistMsgRemoteDroppedFormat,
                                           descriptor];
     }
-    if (parsed.droppedOverCapEntryCount ||
-        merged.droppedOverCapEntryCount) {
+    if (decision == LCUpdaterSyncDroppedFailOverCap) {
         LCUpdaterLog(@"Cloud Sync refusing to push: merged entries "
                      @"over the %lu entry cap",
                      (unsigned long)LCUpdaterSyncMaxEntries);
         return kSyncGistMsgTooManyEntries;
     }
-    NSUInteger localDropped = merged.droppedLocalEntryCount;
-    if (!localDropped) {
+    if (decision == LCUpdaterSyncDroppedProceed) {
         return nil;
     }
     NSString *descriptor =
         merged.droppedLocalDescriptors.firstObject ?: @"unknown";
-    NSMutableSet<NSString *> *remoteKeys = [NSMutableSet set];
-    for (NSDictionary *entry in remoteEntries ?: @[]) {
-        [remoteKeys addObject:LCEntryKey(entry[@"kind"], entry[@"id"])];
-    }
-    NSDictionary *meta = [self loadMeta];
-    // An unreadable kind/id cannot prove non-overlap.
-    BOOL overlap = merged.droppedLocalUnreadableCount > 0;
-    for (NSString *key in merged.droppedLocalKeys) {
-        if ([remoteKeys containsObject:key]) {
-            overlap = YES;
-            break;
-        }
-        NSDictionary *record = meta[key];
-        if (record && ![record[@"del"] boolValue]) {
-            overlap = YES;
-            break;
-        }
-    }
-    if (overlap) {
+    if (decision == LCUpdaterSyncDroppedFailLocalOverlap) {
         LCUpdaterLog(@"Cloud Sync refusing to push: %lu local "
                      @"entr%@ dropped by sanitization with cloud "
                      @"overlap (%@)",
@@ -4245,7 +4362,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // 304 against the persisted ETag verifies the current
         // copy, so a pending rotation cleanup may proceed.
         NSString *cleanupWarning =
-            [self retryPendingCleanupWithToken:token];
+            [self retryPendingCleanupWithToken:token verifyFailed:NO];
         NSString *warning =
             [self resolveWarningWithConvergeWarning:cleanupWarning
                                      conflictLosses:0
@@ -4343,10 +4460,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     // copy, so a pending rotation cleanup may proceed. A
     // verify-failed converge warning means the copy is still
     // unverified: keep the old copy and the marker.
-    NSString *cleanupWarning = nil;
-    if (![convergeWarning isEqualToString:kSyncGistMsgVerifyFailed]) {
-        cleanupWarning = [self retryPendingCleanupWithToken:token];
-    }
+    NSString *cleanupWarning = [self
+        retryPendingCleanupWithToken:token
+                        verifyFailed:[convergeWarning
+                                         isEqualToString:
+                                             kSyncGistMsgVerifyFailed]];
     NSString *warning = [self
         resolveWarningWithConvergeWarning:cleanupWarning ?:
                                            (convergeWarning ?:
@@ -4563,12 +4681,17 @@ didCompleteWithError:(NSError *_Nullable)error {
         // normal sync, so no deferral there.
         BOOL deferChanged = !metaEmpty && !strongSelf.enabled;
         NSMutableSet *incomplete = [NSMutableSet set];
+        // Genuine keys feed the conflict-loss warning on the
+        // already-enabled re-sync path below, as in performSync:
+        // a local edit overwritten by the cloud copy must not be
+        // silent just because it arrived via enable.
+        NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:metaEmpty
                                                  deferChanged:deferChanged
                                                  dirty:NULL
                                                  genuineDirty:NULL
-                                       genuineKeys:nil
+                                       genuineKeys:genuineKeys
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, parsed.entries, [NSDate date]);
@@ -4612,6 +4735,8 @@ didCompleteWithError:(NSError *_Nullable)error {
             finish(YES, YES, counts, nil);
             return;
         }
+        NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+            local, merged.entries, genuineKeys);
         NSString *outGistId = nil;
         NSString *outETag = remote.etag;
         BOOL mismatch = NO;
@@ -4632,8 +4757,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                   outETag:&outETag
                                   mismatch:&mismatch
                               clockClamped:&clockClamped
-                                   genuineKeys:nil
-                                   conflictLosses:NULL
+                                   genuineKeys:genuineKeys
+                                   conflictLosses:&conflictLosses
                                    warning:&convergeWarning
                                    message:&failure]) {
             finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
@@ -4643,7 +4768,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *warning = [strongSelf
             resolveWarningWithConvergeWarning:convergeWarning ?:
                                                quarantineWarning
-                               conflictLosses:0
+                               conflictLosses:conflictLosses
                                  clockClamped:clockClamped
                                      mismatch:mismatch];
         [strongSelf persistEnabled:YES
@@ -4744,12 +4869,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             clockClamped = clockClamped || parsed.clockClamped;
         }
         NSMutableSet *incomplete = [NSMutableSet set];
+        // Genuine keys feed the conflict-loss warning below, as
+        // in performSync: an edit made while the confirmation
+        // sat open (or while sync was off) that the cloud copy
+        // overwrites must not be silent.
+        NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
         NSArray *local = [strongSelf
             collectLocalEntriesDeferUnseen:strongSelf->_pendingDeferUnseen
                               deferChanged:strongSelf->_pendingDeferChanged
                                      dirty:NULL
                               genuineDirty:NULL
-                           genuineKeys:nil
+                           genuineKeys:genuineKeys
                            incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, remoteEntries, [NSDate date]);
@@ -4767,6 +4897,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                        message:droppedFailure];
             return;
         }
+        NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+            local, merged.entries, genuineKeys);
         NSString *outGistId = nil;
         NSString *outETag = remote.etag;
         BOOL mismatch = NO;
@@ -4789,8 +4921,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                   outETag:&outETag
                                   mismatch:&mismatch
                               clockClamped:&clockClamped
-                                   genuineKeys:nil
-                                   conflictLosses:NULL
+                                   genuineKeys:genuineKeys
+                                   conflictLosses:&conflictLosses
                                    warning:&convergeWarning
                                    message:&failure]) {
             [strongSelf finish:completion
@@ -4810,7 +4942,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *warning = [strongSelf
             resolveWarningWithConvergeWarning:convergeWarning ?:
                                                quarantineWarning
-                               conflictLosses:0
+                               conflictLosses:conflictLosses
                                  clockClamped:clockClamped
                                      mismatch:mismatch];
         [strongSelf persistEnabled:YES
@@ -4898,7 +5030,9 @@ token:token
                lastError:convergeWarning
              markSynced:YES];
     NSString *cleanupWarning = nil;
-    if ([convergeWarning isEqualToString:kSyncGistMsgVerifyFailed]) {
+    if (!LCUpdaterSyncPendingCleanupShouldRetry(
+            outGistId, outGistId,
+            [convergeWarning isEqualToString:kSyncGistMsgVerifyFailed])) {
         // The new copy could not be verified by readback; do not
         // delete the only verified copy on that evidence. The
         // pending-cleanup marker stays: the next sync that

@@ -967,3 +967,39 @@ NSArray<NSString *> *LCUpdaterSyncGistIdsToDeleteAfterRotation(
     }
     return [ids copy];
 }
+
+LCUpdaterSyncDroppedDecision LCUpdaterSyncDroppedDecisionForCounts(
+    NSUInteger remoteDroppedCount, NSUInteger overCapDroppedCount,
+    NSUInteger localDroppedCount, NSUInteger localUnreadableCount,
+    NSArray<NSString *> *droppedLocalKeys,
+    NSSet<NSString *> *remoteKeys, NSSet<NSString *> *metaLiveKeys) {
+    if (remoteDroppedCount > 0) {
+        return LCUpdaterSyncDroppedFailRemote;
+    }
+    if (overCapDroppedCount > 0) {
+        return LCUpdaterSyncDroppedFailOverCap;
+    }
+    if (localDroppedCount == 0) {
+        return LCUpdaterSyncDroppedProceed;
+    }
+    // An unreadable kind/id cannot prove non-overlap.
+    if (localUnreadableCount > 0) {
+        return LCUpdaterSyncDroppedFailLocalOverlap;
+    }
+    for (NSString *key in droppedLocalKeys ?: @[]) {
+        if ([remoteKeys containsObject:key] ||
+            [metaLiveKeys containsObject:key]) {
+            return LCUpdaterSyncDroppedFailLocalOverlap;
+        }
+    }
+    return LCUpdaterSyncDroppedQuarantineLocal;
+}
+
+BOOL LCUpdaterSyncPendingCleanupShouldRetry(
+    NSString *pendingCleanupGistId, NSString *storedGistId,
+    BOOL verifyFailed) {
+    if (verifyFailed || !pendingCleanupGistId.length) {
+        return NO;
+    }
+    return [pendingCleanupGistId isEqualToString:storedGistId ?: @""];
+}

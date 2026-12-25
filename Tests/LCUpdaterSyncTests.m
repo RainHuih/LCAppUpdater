@@ -980,6 +980,62 @@ static void TestDroppedSplitAndPolicyHelpers(void) {
           "rotation plan without keep deletes all candidates");
 }
 
+static void TestDroppedDecisionAndPendingCleanup(void) {
+    // Converge re-read scenario: the parse dropped a remote
+    // entry this build cannot read. Pushing the remerge would
+    // delete it from the cloud copy, so the decision must fail
+    // closed even when nothing else dropped.
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(1, 0, 0, 0, nil, nil, nil) ==
+              LCUpdaterSyncDroppedFailRemote,
+          "dropped remote fails closed (converge re-read)");
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(0, 1, 0, 0, nil, nil, nil) ==
+              LCUpdaterSyncDroppedFailOverCap,
+          "over-cap merge fails closed");
+    // Remote/over-cap outrank local quarantine.
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(
+              1, 1, 1, 0, @[ @"source\ns1" ], nil, nil) ==
+              LCUpdaterSyncDroppedFailRemote,
+          "dropped remote outranks over-cap and local");
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(0, 0, 0, 0, nil, nil, nil) ==
+              LCUpdaterSyncDroppedProceed,
+          "nothing dropped proceeds");
+    // Local-only dropped, provably no overlap: quarantine.
+    NSSet *remoteKeys = [NSSet setWithObject:@"source\ns2"];
+    NSSet *metaLiveKeys = [NSSet setWithObject:@"source\ns3"];
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(
+              0, 0, 1, 0, @[ @"source\ns1" ], remoteKeys, metaLiveKeys) ==
+              LCUpdaterSyncDroppedQuarantineLocal,
+          "local-only dropped quarantines");
+    // Overlap with the remote copy or a live meta record fails.
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(
+              0, 0, 1, 0, @[ @"source\ns2" ], remoteKeys, metaLiveKeys) ==
+              LCUpdaterSyncDroppedFailLocalOverlap,
+          "dropped local overlapping remote fails closed");
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(
+              0, 0, 1, 0, @[ @"source\ns3" ], remoteKeys, metaLiveKeys) ==
+              LCUpdaterSyncDroppedFailLocalOverlap,
+          "dropped local overlapping live meta fails closed");
+    // Unreadable identity cannot prove non-overlap.
+    CHECK(LCUpdaterSyncDroppedDecisionForCounts(0, 0, 1, 1, nil, nil, nil) ==
+              LCUpdaterSyncDroppedFailLocalOverlap,
+          "unreadable dropped local fails closed");
+
+    // Pending rotation cleanup: only a marker naming the stored
+    // copy, after verification, may delete the old copies.
+    CHECK(LCUpdaterSyncPendingCleanupShouldRetry(@"new1", @"new1", NO),
+          "pending cleanup retries for stored copy");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldRetry(@"new1", @"old1", NO),
+          "pending cleanup marker mismatch does not act");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldRetry(@"new1", nil, NO),
+          "pending cleanup without stored copy does not act");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldRetry(nil, @"new1", NO),
+          "no pending cleanup marker does not act");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldRetry(@"", @"", NO),
+          "empty pending cleanup marker does not act");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldRetry(@"new1", @"new1", YES),
+          "verify-failed round never deletes old copy");
+}
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -990,6 +1046,7 @@ int main(void) {
         TestEntriesEqualAndConflictLoss();
         TestCollectStamp();
         TestDroppedSplitAndPolicyHelpers();
+        TestDroppedDecisionAndPendingCleanup();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;
