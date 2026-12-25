@@ -1382,21 +1382,6 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
         cell.detailTextLabel.font =
             LCScaledFont(15, UIFontWeightRegular);
         cell.detailTextLabel.numberOfLines = 1;
-        BOOL pinned = NO;
-        for (NSLayoutConstraint *c in
-             cell.contentView.constraints) {
-            if ([c.identifier isEqualToString:@"lcDetailCenterY"])
-                pinned = YES;
-        }
-        if (!pinned && cell.detailTextLabel) {
-            NSLayoutConstraint *center =
-                [cell.detailTextLabel.centerYAnchor
-                    constraintEqualToAnchor:
-                        cell.contentView.centerYAnchor];
-            center.identifier = @"lcDetailCenterY";
-            center.priority = UILayoutPriorityRequired - 1;
-            center.active = YES;
-        }
     }
     cell.imageView.image = nil; // callers that want an icon set it below
     LCUpdaterHideCellIconTile(cell);
