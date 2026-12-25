@@ -987,6 +987,12 @@ void LCUpdaterInstallArchivedIPA(
             [weakSelf shareArchivedIPA:archived sourceView:sourceView];
             completionHandler(YES);
         }];
+    // Icon + title like every other swipe action in the
+    // app: title-only actions render as oversized blocks
+    // against these tall archive rows; the standard
+    // stacked icon/title keeps each action ~74pt wide.
+    deleteAction.image = [UIImage systemImageNamed:@"trash"];
+    share.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
     share.backgroundColor = [UIColor systemBlueColor];
     UISwipeActionsConfiguration *config =
         [UISwipeActionsConfiguration configurationWithActions:@[deleteAction, share]];

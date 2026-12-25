@@ -1917,7 +1917,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     } else if (match.ignored) {
         UIContextualAction *restore = [UIContextualAction
             contextualActionWithStyle:UIContextualActionStyleNormal
-                                title:LCLocalized(@"Stop Ignoring")
+                                title:LCLocalized(@"Restore")
                               handler:^(__unused UIContextualAction *action,
                                         __unused UIView *sourceView,
                                         void (^completionHandler)(BOOL)) {
