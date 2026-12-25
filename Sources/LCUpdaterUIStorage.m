@@ -251,8 +251,11 @@ static void LCUpdaterStorageDeleteItems(
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = LCLocalized(@"Storage");
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 52;
+    // Fixed heights: AutomaticDimension with a 52 estimate
+    // against ~64-140 actual rows churned estimated heights
+    // while scrolling and ghosted overlapping cards
+    // (Hui video 2026-12-25).
+    self.tableView.estimatedRowHeight = 62;
     // Room for the pinned Clean Selected bar (44 button +
     // 10+10 padding + 16 clearance above the bar).
     self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 80, 0);
@@ -664,7 +667,11 @@ static void LCUpdaterStorageDeleteItems(
     } else {
         title = LCLocalized(@"Clean Selected");
     }
-    [_cleanButton setTitle:title forState:UIControlStateNormal];
+    [UIView performWithoutAnimation:^{
+        [self->_cleanButton setTitle:title
+                            forState:UIControlStateNormal];
+        [self->_cleanButton layoutIfNeeded];
+    }];
 }
 
 #pragma mark - Table
@@ -727,6 +734,9 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             initWithStyle:UITableViewCellStyleDefault
           reuseIdentifier:@"storageheader"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        cell.opaque = YES;
         UILabel *title = LCStorageLabel(cell, 101, 13,
                                         UIFontWeightSemibold,
                                         [UIColor secondaryLabelColor]);
@@ -1010,11 +1020,21 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     return cell;
 }
 
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        return LCScaledValue(142);
+    }
+    return indexPath.row == 0 ? LCScaledValue(50)
+                              : LCScaledValue(62);
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
         return [self headerCellForTableView:tableView];
     }
+
     NSInteger group = indexPath.section - 1;
     if (indexPath.row == 0) {
         return [self groupCellForTableView:tableView group:group];
