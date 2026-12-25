@@ -331,7 +331,7 @@ LCUpdaterRecommendedTweaks(void) {
         @{@"repo": @"Uraniumm/PrisonFLEX",
           @"description": @"FLEX loader"},
         @{@"repo": @"dompling/LC-SS-widget-export",
-          @"description": @"LCFloatingMenu + LCWidgetProbe"},
+          @"description": @"Floating menu for LiveContainer"},
     ];
 }
 
