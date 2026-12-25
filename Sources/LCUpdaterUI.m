@@ -3352,10 +3352,10 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
 static const NSUInteger kIconMaxBodyBytes = 5 * 1024 * 1024;
 static const NSUInteger kIconMaxSourceDimension = 4096;
 static const NSUInteger kIconMaxSourcePixels = 16 * 1024 * 1024;
-static const NSUInteger kIconThumbnailPixels = 256;
+static const NSUInteger kIconThumbnailPixels = 144; // 48pt slot @3x
 static const unsigned long long kIconDiskMaxBytes =
     32ULL * 1024 * 1024;
-static const NSUInteger kIconDiskMaxFiles = 512;
+static const NSUInteger kIconDiskMaxFiles = 2048;
 // Concurrency bounds: every distinct icon URL used to
 // start a task immediately, so a source listing hundreds
 // of apps opened hundreds of connections (and buffered
@@ -3378,7 +3378,7 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
     self = [super init];
     if (self) {
         _memory = [[NSCache alloc] init];
-        _memory.countLimit = 200;
+        _memory.countLimit = 384;
         // Cost is decoded pixels (w*h*4): count alone let 200
         // large icons sit resident through a memory warning.
         _memory.totalCostLimit = 32 * 1024 * 1024;
@@ -7480,8 +7480,28 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
             [bundleKeys addObject:key];
         }
     }
+    // Fast path: case-insensitive compare against the (<=3)
+    // target bundles without allocating a normalized key
+    // per library app — 8000 trim/lowercase allocations made
+    // this scan ~250ms on the detail page. Key check stays
+    // as the exact-semantics fallback for matches only.
+    NSArray<NSString *> *targets = @[bundleIdentifier ?: @"",
+        match.installed.bundleIdentifier ?: @"",
+        match.sourceApp.bundleIdentifier ?: @""];
     for (LCSourceApp *app in snapshot.library ?: @[]) {
-        NSString *key = LCUpdaterFollowBundleKey(app.bundleIdentifier);
+        NSString *candidate = app.bundleIdentifier;
+        if (!candidate.length) { continue; }
+        BOOL hit = NO;
+        for (NSString *target in targets) {
+            if (target.length &&
+                [candidate caseInsensitiveCompare:target] ==
+                    NSOrderedSame) {
+                hit = YES;
+                break;
+            }
+        }
+        if (!hit) { continue; }
+        NSString *key = LCUpdaterFollowBundleKey(candidate);
         if (key && [bundleKeys containsObject:key]) {
             add(app.gitHubFullName, app.sourceURL.absoluteString);
         }
@@ -8601,103 +8621,50 @@ static void LCUpdaterSigInstalled(LCUpdaterSigState *sig,
     LCUpdaterSigBool(sig, app.isLocked);
     LCUpdaterSigField(sig, app.secondaryLabel);
 }
-static void LCUpdaterSigTargetSource(LCUpdaterSigState *sig,
-                                     LCUpdaterTargetSource *source) {
-    if (!source) {
-        LCUpdaterSigRaw(sig, @"<nil>;");
-        return;
+// Per-app subhash cached by object identity: progressive
+// publishes reuse unchanged sources' app objects, so their
+// ~47-field hash is paid once per object, not once per
+// publish on the main thread. Weak keys: entries die with
+// the app. Own lock, held only for map access.
+static uint64_t LCUpdaterSigSourceAppHash(LCSourceApp *app) {
+    static NSMapTable<LCSourceApp *, NSNumber *> *cache;
+    static NSObject *cacheLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMapTable weakToStrongObjectsMapTable];
+        cacheLock = [[NSObject alloc] init];
+    });
+    @synchronized (cacheLock) {
+        NSNumber *hit = [cache objectForKey:app];
+        if (hit) { return hit.unsignedLongLongValue; }
     }
-    LCUpdaterSigField(sig, source.sourceKey);
-    LCUpdaterSigField(sig, source.sourceName);
-    LCUpdaterSigField(sig, source.appName);
-    LCUpdaterSigField(sig, source.bundleIdentifier);
-    LCUpdaterSigField(sig, source.developerName);
-    LCUpdaterSigURL(sig, source.iconURL);
-    LCUpdaterSigField(sig, source.subtitle);
-    LCUpdaterSigField(sig, source.appDescription);
-    LCUpdaterSigURL(sig, source.sourceURL);
-    LCUpdaterSigBool(sig, source.isGitHub);
-    LCUpdaterSigField(sig, source.gitHubFullName);
-    LCUpdaterSigCount(sig, @"candidates", source.candidates.count);
-    for (LCUpdaterTargetCandidate *candidate in source.candidates ?: @[]) {
-        LCUpdaterSigField(sig, candidate.version);
-        LCUpdaterSigField(sig, candidate.buildVersion);
-        LCUpdaterSigDate(sig, candidate.releaseDate);
-        LCUpdaterSigURL(sig, candidate.downloadURL);
-        LCUpdaterSigBool(sig, candidate.downloadRejected);
-        LCUpdaterSigBool(sig, candidate.downloadPolicy.allowed);
-        LCUpdaterSigInteger(sig, candidate.downloadPolicy.decision);
-        LCUpdaterSigURL(sig, candidate.downloadPolicy.resolvedURL);
-        LCUpdaterSigField(sig, candidate.downloadPolicy.reason);
-        // The version object the UI hands to download/install.
-        if ([candidate.originalVersion isKindOfClass:[LCSourceVersion class]]) {
-            LCUpdaterSigVersion(sig, candidate.originalVersion);
-        } else {
-            LCUpdaterSigField(sig, candidate.originalVersion
-                ? NSStringFromClass([candidate.originalVersion class]) : nil);
-        }
+    LCUpdaterSigState sub = {14695981039346656037ULL};
+    LCUpdaterSigSourceApp(&sub, app);
+    @synchronized (cacheLock) {
+        [cache setObject:@(sub.hash) forKey:app];
     }
-    if ([source.originalSource isKindOfClass:[LCSourceApp class]]) {
-        LCUpdaterSigSourceApp(sig, source.originalSource);
-    } else {
-        LCUpdaterSigField(sig, source.originalSource
-            ? NSStringFromClass([source.originalSource class]) : nil);
-    }
+    return sub.hash;
 }
-static void LCUpdaterSigResolution(LCUpdaterSigState *sig,
-                                   LCUpdaterTargetResolution *resolution) {
-    if (!resolution) {
-        LCUpdaterSigRaw(sig, @"<nil>;");
-        return;
-    }
-    LCUpdaterSigInteger(sig, resolution.state);
-    LCUpdaterSigBool(sig, resolution.hasAllowedDownload);
-    LCUpdaterSigBool(sig, resolution.hasUpdate);
-    LCUpdaterSigField(sig, resolution.targetSourceKey);
-    LCUpdaterSigField(sig, resolution.metadataSourceKey);
-    LCUpdaterSigField(sig, resolution.targetIdentity);
-    LCUpdaterSigField(sig, resolution.metadataName);
-    LCUpdaterSigField(sig, resolution.metadataBundleIdentifier);
-    LCUpdaterSigField(sig, resolution.metadataDeveloperName);
-    LCUpdaterSigURL(sig, resolution.metadataIconURL);
-    LCUpdaterSigField(sig, resolution.metadataSubtitle);
-    LCUpdaterSigField(sig, resolution.metadataAppDescription);
-    LCUpdaterSigField(sig, resolution.metadataSourceName);
-    LCUpdaterSigURL(sig, resolution.metadataSourceURL);
-    LCUpdaterSigBool(sig, resolution.metadataIsGitHub);
-    LCUpdaterSigField(sig, resolution.metadataGitHubFullName);
-    LCUpdaterSigRaw(sig, @"<targetCandidate>");
-    LCUpdaterTargetCandidate *target = resolution.targetCandidate;
-    if (target) {
-        LCUpdaterSigField(sig, target.version);
-        LCUpdaterSigField(sig, target.buildVersion);
-        LCUpdaterSigDate(sig, target.releaseDate);
-        LCUpdaterSigURL(sig, target.downloadURL);
-        LCUpdaterSigBool(sig, target.downloadRejected);
-        LCUpdaterSigBool(sig, target.downloadPolicy.allowed);
-        LCUpdaterSigInteger(sig, target.downloadPolicy.decision);
-        LCUpdaterSigURL(sig, target.downloadPolicy.resolvedURL);
-        if ([target.originalVersion isKindOfClass:[LCSourceVersion class]]) {
-            LCUpdaterSigVersion(sig, target.originalVersion);
-        }
-    } else {
-        LCUpdaterSigRaw(sig, @"<nil>;");
-    }
-    LCUpdaterSigRaw(sig, @"<targetSource>");
-    LCUpdaterSigTargetSource(sig, resolution.targetSource);
-    LCUpdaterSigRaw(sig, @"<metadataSource>");
-    LCUpdaterSigTargetSource(sig, resolution.metadataSource);
+static void LCUpdaterSigSourceAppCached(LCUpdaterSigState *sig,
+                                        LCSourceApp *app) {
+    if (!app) { LCUpdaterSigRaw(sig, @"<nil>;"); return; }
+    uint64_t h = LCUpdaterSigSourceAppHash(app);
+    LCUpdaterSigBytes(sig, &h, sizeof(h));
 }
 static void LCUpdaterSigMatch(LCUpdaterSigState *sig, LCAppUpdateMatch *match) {
     LCUpdaterSigInstalled(sig, match.installed);
-    LCUpdaterSigSourceApp(sig, match.sourceApp);
+    LCUpdaterSigSourceAppCached(sig, match.sourceApp);
     LCUpdaterSigCount(sig, @"allVersions", match.allVersions.count);
-    for (LCSourceVersion *version in match.allVersions ?: @[]) {
-        LCUpdaterSigVersion(sig, version);
-    }
-    LCUpdaterSigResolution(sig, match.targetResolution);
+    // Resolution identity/state only: its target/metadata
+    // sources are library apps already hashed above.
+    LCUpdaterTargetResolution *res = match.targetResolution;
+    LCUpdaterSigInteger(sig, res.state);
+    LCUpdaterSigBool(sig, res.hasAllowedDownload);
+    LCUpdaterSigBool(sig, res.hasUpdate);
+    LCUpdaterSigField(sig, res.targetSourceKey);
+    LCUpdaterSigField(sig, res.targetIdentity);
     LCUpdaterSigRaw(sig, @"<lockedSourceApp>");
-    LCUpdaterSigSourceApp(sig, match.lockedSourceApp);
+    LCUpdaterSigSourceAppCached(sig, match.lockedSourceApp);
     LCUpdaterSigBool(sig, match.hasUpdate);
     LCUpdaterSigBool(sig, match.bound);
     LCUpdaterSigBool(sig, match.ignored);
@@ -8725,10 +8692,9 @@ static void LCUpdaterSigStatuses(LCUpdaterSigState *sig, NSString *section,
         // dedupe away as "no display change", or reach the
         // visible-row reload with a shrunk row count.
         LCUpdaterSigBool(sig, status.hasTweakReleaseAssets);
+        // Apps themselves are hashed once via library;
+        // hashing them again per status doubled the cost.
         LCUpdaterSigCount(sig, @"statusApps", status.apps.count);
-        for (LCSourceApp *app in status.apps ?: @[]) {
-            LCUpdaterSigSourceApp(sig, app);
-        }
     }
 }
 static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) {
@@ -8739,7 +8705,7 @@ static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) 
     LCUpdaterSigStatuses(sig, @"gitHubStatuses", snapshot.gitHubStatuses);
     LCUpdaterSigCount(sig, @"library", snapshot.library.count);
     for (LCSourceApp *app in snapshot.library ?: @[]) {
-        LCUpdaterSigSourceApp(sig, app);
+        LCUpdaterSigSourceAppCached(sig, app);
     }
     LCUpdaterSigCount(sig, @"installedApps", snapshot.installedApps.count);
     for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
@@ -8787,8 +8753,40 @@ static NSString *LCUpdaterSnapshotDisplaySignatureCachedLocked(
 }
 NSString *LCUpdaterSnapshotDisplaySignatureCached(
     LCUpdaterSnapshot *snapshot) {
+    if (!snapshot) { return nil; }
+    // Lock only for entry lookup/store: holding the match
+    // lock across the whole hash blocked cell match queries
+    // (and vice versa) for the full compute.
     @synchronized (LCUpdaterMatchIndexLockToken()) {
-        return LCUpdaterSnapshotDisplaySignatureCachedLocked(snapshot);
+        LCUpdaterMatchIndexEntry *entry =
+            LCUpdaterMatchIndexEntryForSnapshot(snapshot);
+        if (entry.displaySignature) {
+            return entry.displaySignature;
+        }
+    }
+    NSTimeInterval sigStart =
+        [NSDate timeIntervalSinceReferenceDate];
+    NSString *signature = LCUpdaterSnapshotDisplaySignature(snapshot);
+    double sigMs = ([NSDate timeIntervalSinceReferenceDate] -
+        sigStart) * 1000.0;
+    if (sigMs > 8.0) {
+        LCUpdaterLog(@"BrowseTiming signature: %.1fms library=%lu",
+            sigMs, (unsigned long)snapshot.library.count);
+    }
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        LCUpdaterMatchIndexEntry *entry =
+            LCUpdaterMatchIndexEntryForSnapshot(snapshot);
+        if (!entry) {
+            entry = [[LCUpdaterMatchIndexEntry alloc] init];
+            entry.snapshot = snapshot;
+            entry.boundCache = [NSMutableDictionary dictionary];
+            entry.winnerCache = [NSMutableDictionary dictionary];
+            LCUpdaterMatchIndexStoreEntry(entry);
+        }
+        if (!entry.displaySignature) {
+            entry.displaySignature = signature;
+        }
+        return entry.displaySignature;
     }
 }
 

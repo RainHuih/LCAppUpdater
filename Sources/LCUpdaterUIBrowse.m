@@ -336,6 +336,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL _snapshotApplyScheduled;
     BOOL _applyingPendingSnapshot;
     NSDate *_lastSnapshotApplyAt;
+    NSDictionary *_pendingComputedFilter;
+    NSString *_pendingComputedQuery;
+    NSString *_pendingComputedFocusedKey;
+    BOOL _pendingComputedScheduled;
     CGFloat _cachedRowHeight;
     NSString *_cachedRowHeightCategory;
 }
@@ -665,6 +669,17 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     CGFloat width = self.view.bounds.size.width;
     if (width >= 1.0 && fabs(width - _lastLayoutWidth) > 0.5) {
         _lastLayoutWidth = width;
+        // Fixed itemSize: every grid item is the same size,
+        // so the per-item delegate made flow layout ask
+        // 8000 times on every invalidate/reload.
+        UICollectionViewFlowLayout *flow =
+            (UICollectionViewFlowLayout *)_collectionView.collectionViewLayout;
+        CGFloat available = width - 32;
+        NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
+        CGFloat spacing = 10 * (CGFloat)(columns - 1);
+        CGFloat itemWidth = floor((available - spacing) / (CGFloat)columns);
+        flow.itemSize = CGSizeMake(MAX(itemWidth, 1),
+            LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
         [self refreshWarningHeader];
         [self rebuildSourceMenu];
         [self refreshControlMenus];
@@ -2007,6 +2022,37 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (void)applyComputedFilter:(NSDictionary *)computed
     query:(NSString *)query
     focusedInstallKey:(NSString *)focusedInstallKey {
+    // Scroll gate: background compute finishing mid-fling
+    // used to land reloadData/layoutIfNeeded + cold visible
+    // cells right in the scroll frames. Stash latest-only
+    // and flush when scrolling settles; user actions that
+    // scroll to top (search/sort/source/layout) pass through.
+    BOOL scrollingNow = _tableView.isDragging ||
+        _tableView.isDecelerating || _tableView.isTracking ||
+        _collectionView.isDragging ||
+        _collectionView.isDecelerating ||
+        _collectionView.isTracking;
+    if (scrollingNow && !_scrollToTopOnNextReload &&
+        _entries.count > 0) {
+        _pendingComputedFilter = computed;
+        _pendingComputedQuery = query;
+        _pendingComputedFocusedKey = focusedInstallKey;
+        if (!_pendingComputedScheduled) {
+            _pendingComputedScheduled = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterBrowseViewController *c = weakSelf;
+                if (!c) { return; }
+                c->_pendingComputedScheduled = NO;
+                [c flushPendingComputedFilter];
+            });
+        }
+        return;
+    }
+    NSTimeInterval applyStart =
+        [NSDate timeIntervalSinceReferenceDate];
     _entries = computed[@"entries"];
     _mergedGroups = [computed[@"mergedGroups"] count]
         ? computed[@"mergedGroups"] : nil;
@@ -2085,6 +2131,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // visible), and no restore below will run. Guarded
         // inside, so progressive applies mid-pull skip it.
         [self clampOverscrollIfSettled];
+        LCUpdaterLog(@"BrowseTiming apply-computed: %.1fms "
+            @"entries=%lu reload=skip",
+            ([NSDate timeIntervalSinceReferenceDate] - applyStart) * 1000.0,
+            (unsigned long)_entries.count);
         return;
     }
     // No-animation reload + offset preservation: progressive
@@ -2219,12 +2269,55 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                              willDecelerate:decelerate
                                    velocity:[scrollView.panGestureRecognizer
                                        velocityInView:scrollView]];
+    if (!decelerate) {
+        [self flushPendingComputedFilter];
+        LCUpdaterFlushBrowseCellTiming();
+    }
+}
+- (void)flushPendingComputedFilter {
+    if (!_pendingComputedFilter) { return; }
+    BOOL scrollingNow = _tableView.isDragging ||
+        _tableView.isDecelerating || _tableView.isTracking ||
+        _collectionView.isDragging ||
+        _collectionView.isDecelerating ||
+        _collectionView.isTracking;
+    if (scrollingNow) {
+        if (!_pendingComputedScheduled) {
+            _pendingComputedScheduled = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterBrowseViewController *c = weakSelf;
+                if (!c) { return; }
+                c->_pendingComputedScheduled = NO;
+                [c flushPendingComputedFilter];
+            });
+        }
+        return;
+    }
+    NSDictionary *computed = _pendingComputedFilter;
+    NSString *query = _pendingComputedQuery;
+    NSString *focused = _pendingComputedFocusedKey;
+    _pendingComputedFilter = nil;
+    _pendingComputedQuery = nil;
+    _pendingComputedFocusedKey = nil;
+    [self applyComputedFilter:computed query:query
+        focusedInstallKey:focused];
 }
 - (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
     if (scrollView != _tableView && scrollView != _collectionView) {
         return;
     }
     [_topCollapser scrollViewDidEndDecelerating:scrollView];
+    [self flushPendingComputedFilter];
+    LCUpdaterFlushBrowseCellTiming();
+}
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
+    if (scrollView != _tableView && scrollView != _collectionView) {
+        return;
+    }
+    [self flushPendingComputedFilter];
 }
 - (void)updateContentVisibility {
     // Empty states always render in the table so the existing empty cell
@@ -2611,23 +2704,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // Scroll-cost evidence for the 8000-app source: aggregate
     // cell-config time, logged per 120 cells so a device log
     // export shows avg/max without per-cell log spam.
-    static NSUInteger cellCount;
-    static double cellTotalMs;
-    static double cellMaxMs;
-    double cellMs = ([NSDate timeIntervalSinceReferenceDate] -
-        cellStart) * 1000.0;
-    cellCount++;
-    cellTotalMs += cellMs;
-    cellMaxMs = MAX(cellMaxMs, cellMs);
-    if (cellCount >= 120) {
-        LCUpdaterLog(@"BrowseTiming cell-config: n=%lu avg=%.2fms "
-            @"max=%.2fms entries=%lu",
-            (unsigned long)cellCount, cellTotalMs / cellCount,
-            cellMaxMs, (unsigned long)_entries.count);
-        cellCount = 0;
-        cellTotalMs = 0;
-        cellMaxMs = 0;
-    }
+    LCUpdaterRecordBrowseCellTiming(
+        ([NSDate timeIntervalSinceReferenceDate] - cellStart) * 1000.0,
+        _entries.count);
     return cell;
 }
 
@@ -2651,6 +2730,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         return [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
                                                          forIndexPath:indexPath];
     }
+    NSTimeInterval gridCellStart =
+        [NSDate timeIntervalSinceReferenceDate];
     LCSourceApp *app = _entries[indexPath.item];
     BOOL showSource = _selectedSourceKey == nil;
     LCUpdaterTargetResolution *resolution = [self resolutionForApp:app];
@@ -2710,6 +2791,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             [controller openVersionsForApp:app];
         }
     };
+    LCUpdaterRecordBrowseCellTiming(
+        ([NSDate timeIntervalSinceReferenceDate] - gridCellStart) * 1000.0,
+        _entries.count);
     return cell;
 }
 
@@ -2721,15 +2805,6 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     [self openVersionsForApp:_entries[indexPath.item]];
 }
 
-- (CGSize)collectionView:(UICollectionView *)collectionView
-                  layout:(UICollectionViewLayout *)layout
-  sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    CGFloat available = collectionView.bounds.size.width - 32; // section insets
-    NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
-    CGFloat spacing = 10 * (CGFloat)(columns - 1);
-    CGFloat width = floor((available - spacing) / (CGFloat)columns);
-    return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));
-}
 
 @end
 
@@ -3544,4 +3619,36 @@ void LCUpdaterImportSourcesFromClipboard(UIViewController *host) {
     alert.preferredAction = confirm.enabled ? confirm : nil;
     LCUpdaterPresentFromHost(host, alert);
 }
+
+// Cell-config aggregate shared by list+grid. Flushes every
+// 40 cells and on scroll end, so a short scroll still
+// leaves a BrowseTiming line in an exported log (the old
+// 120-cell list-only threshold produced none).
+static NSUInteger LCUpdaterCellTimingCount;
+static double LCUpdaterCellTimingTotalMs;
+static double LCUpdaterCellTimingMaxMs;
+static NSUInteger LCUpdaterCellTimingEntries;
+static void LCUpdaterFlushBrowseCellTiming(void) {
+    if (!LCUpdaterCellTimingCount) { return; }
+    LCUpdaterLog(@"BrowseTiming cell-config: n=%lu avg=%.2fms "
+        @"max=%.2fms entries=%lu",
+        (unsigned long)LCUpdaterCellTimingCount,
+        LCUpdaterCellTimingTotalMs / LCUpdaterCellTimingCount,
+        LCUpdaterCellTimingMaxMs,
+        (unsigned long)LCUpdaterCellTimingEntries);
+    LCUpdaterCellTimingCount = 0;
+    LCUpdaterCellTimingTotalMs = 0;
+    LCUpdaterCellTimingMaxMs = 0;
+}
+static void LCUpdaterRecordBrowseCellTiming(double ms,
+                                            NSUInteger entries) {
+    LCUpdaterCellTimingCount++;
+    LCUpdaterCellTimingTotalMs += ms;
+    LCUpdaterCellTimingMaxMs = MAX(LCUpdaterCellTimingMaxMs, ms);
+    LCUpdaterCellTimingEntries = entries;
+    if (LCUpdaterCellTimingCount >= 40) {
+        LCUpdaterFlushBrowseCellTiming();
+    }
+}
+
 
