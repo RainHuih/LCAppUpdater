@@ -1257,15 +1257,8 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                     @"%lu items could not be deleted.",
                     (unsigned long)totalFailed)];
         }
-        UIAlertController *done = [UIAlertController
-            alertControllerWithTitle:LCLocalized(@"Storage")
-                             message:message
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [done addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"OK")
-                      style:UIAlertActionStyleDefault
-                    handler:nil]];
-        LCUpdaterPresentFromHost(self, done);
+        LCUpdaterShowToastOnController(self, message,
+                                       LCUpdaterToastStyleSuccess);
         [self reloadSnapshot];
         [self updateCleanButton];
         return;
@@ -1475,14 +1468,9 @@ static void LCUpdaterStartPluginInstall(UIViewController *host,
     card.cancelDismissesCardOnly = YES;
     card.manualVersion = info.version;
     if (!LCUpdaterBeginWaitingOperation(LCUpdaterFolderGuardKey(nil), card)) {
-        UIAlertController *busy = [UIAlertController
-            alertControllerWithTitle:LCLocalized(@"Operation Failed")
-                             message:LCLocalized(@"Another operation is in progress. Please try again later.")
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [busy addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-                                                 style:UIAlertActionStyleDefault
-                                               handler:nil]];
-        LCUpdaterPresentResult(presenter, busy);
+        LCUpdaterShowToastOnController(presenter,
+            LCLocalized(@"Another operation is in progress. Please try again later."),
+            LCUpdaterToastStyleWarning);
         return;
     }
     __weak LCUpdaterDownloadProgressViewController *weakCard = card;
@@ -1508,11 +1496,18 @@ static void LCUpdaterStartPluginInstall(UIViewController *host,
                 }
                 return;
             }
-            UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"Update Complete") : LCLocalized(@"Update Failed")
-                                                                            message:message
-                                                                     preferredStyle:UIAlertControllerStyleAlert];
-            [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(top, result);
+            if (success) {
+                LCUpdaterShowToastOnController(top,
+                    message.length ? message
+                        : LCLocalized(@"Update Complete"),
+                    LCUpdaterToastStyleSuccess);
+            } else {
+                UIAlertController *result = [UIAlertController alertControllerWithTitle:LCLocalized(@"Update Failed")
+                                                                                message:message
+                                                                         preferredStyle:UIAlertControllerStyleAlert];
+                [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
+                LCUpdaterPresentResult(top, result);
+            }
         });
     }];
 }
@@ -1817,11 +1812,9 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
 - (void)shareLog {
     NSURL *url = LCUpdaterLogFileURL();
     if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Log Empty")
-                                                                       message:LCLocalized(@"There is no log to export yet.")
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-        LCUpdaterPresentFromHost(self, alert);
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"There is no log to export yet."),
+            LCUpdaterToastStyleInfo);
         return;
     }
     // Share a scrubbed copy, never the raw log file: credentials,
@@ -1833,11 +1826,9 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
         stringByAppendingPathComponent:@"LCAppUpdater-Log.txt"];
     if (![scrubbed writeToFile:path atomically:YES
                       encoding:NSUTF8StringEncoding error:nil]) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Log Empty")
-                                                                       message:LCLocalized(@"There is no log to export yet.")
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-        LCUpdaterPresentFromHost(self, alert);
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"There is no log to export yet."),
+            LCUpdaterToastStyleInfo);
         return;
     }
     UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];

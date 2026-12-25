@@ -609,7 +609,21 @@ UIView * _Nonnull LCMakeTabHeader(CGFloat width,
                                BOOL showReopenHint);
 /// Floating toast (no layout space): auto-dismisses, tap to
 /// close, replaces any toast already showing in the host.
+typedef NS_ENUM(NSInteger, LCUpdaterToastStyle) {
+    LCUpdaterToastStyleWarning = 0,
+    LCUpdaterToastStyleSuccess,
+    LCUpdaterToastStyleInfo,
+};
 void LCUpdaterShowToast(UIView * _Nonnull hostView, NSString * _Nonnull text);
+void LCUpdaterShowToastStyled(UIView * _Nonnull hostView,
+                              NSString * _Nonnull text,
+                              LCUpdaterToastStyle style);
+/// Toast on the controller's navigation view when present
+/// (survives a pop), else its own view. Pure-notification
+/// feedback only; decisions stay on card alerts.
+void LCUpdaterShowToastOnController(
+    UIViewController * _Nonnull controller,
+    NSString * _Nonnull text, LCUpdaterToastStyle style);
 /// Merged failed/cached-source warning text, nil when none.
 NSString * _Nullable LCUpdaterSourceWarningText(
     LCUpdaterSnapshot * _Nullable snapshot,

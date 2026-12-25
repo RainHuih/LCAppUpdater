@@ -672,17 +672,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             // while the user believes the new one was saved.
             // A standalone clear (no completion) is accepted
             // silently above.
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:LCLocalized(
-                    @"Invalid API base URL")
-                message:LCLocalized(
-                    @"Enter an https API base URL without credentials, query, or fragment. The previous setting was kept.")
-                preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"OK")
-                style:UIAlertActionStyleDefault handler:nil]];
             dispatch_async(dispatch_get_main_queue(), ^{
-                LCUpdaterPresentResult(weakSelf, alert);
+                LCUpdaterShowToastOnController(weakSelf,
+                    LCLocalized(@"Enter an https API base URL without credentials, query, or fragment. The previous setting was kept."),
+                    LCUpdaterToastStyleWarning);
                 [weakSelf.tableView reloadData];
             });
             return;
@@ -2081,13 +2074,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             controller->_notifyAuthorized = NO;
             [controller.tableView reloadData];
             LCUpdaterNotifyHaptic(NO);
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:LCLocalized(@"Notifications Are Off")
-                message:LCLocalized(@"Allow notifications for LiveContainer in system Settings to receive update alerts.")
-                preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-                style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(controller, alert);
+            LCUpdaterShowToastOnController(controller,
+                LCLocalized(@"Allow notifications for LiveContainer in system Settings to receive update alerts."),
+                LCUpdaterToastStyleWarning);
             return;
         }
         // Granted authorization with every presentation surface
@@ -2114,13 +2103,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [controller.tableView reloadData];
             if (!presentable) {
                 LCUpdaterNotifyHaptic(NO);
-                UIAlertController *alert = [UIAlertController
-                    alertControllerWithTitle:LCLocalized(@"Notifications Are Off")
-                    message:LCLocalized(@"Allow notifications for LiveContainer in system Settings to receive update alerts.")
-                    preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-                    style:UIAlertActionStyleDefault handler:nil]];
-                LCUpdaterPresentResult(controller, alert);
+                LCUpdaterShowToastOnController(controller,
+                    LCLocalized(@"Allow notifications for LiveContainer in system Settings to receive update alerts."),
+                    LCUpdaterToastStyleWarning);
             }
         });
     });
@@ -2172,11 +2157,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             controller->_statusMessage = LCUpdaterLocalizedErrorMessage(error);
             [controller refreshHeaderCard];
             [controller.tableView reloadData];
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Update Check Failed")
-                                                                           message:LCUpdaterLocalizedErrorMessage(error)
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(controller, alert);
+            // Header status already shows the failure;
+            // toast the reason instead of a duplicate card.
+            LCUpdaterShowToastOnController(controller,
+                LCUpdaterLocalizedErrorMessage(error) ?:
+                    LCLocalized(@"Update Check Failed"),
+                LCUpdaterToastStyleWarning);
             return;
         }
         controller->_lastCheckFailed = NO;
@@ -2832,11 +2818,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)showConfigBackupAlertWithTitle:(NSString *)title message:(NSString *)message success:(BOOL)success {
     LCUpdaterNotifyHaptic(success);
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                     message:message
-                                                              preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-    LCUpdaterPresentResult(self, alert);
+    // Export/restore results are pure notifications.
+    NSString *text = message.length
+        ? [NSString stringWithFormat:@"%@: %@", title, message]
+        : title;
+    LCUpdaterShowToastOnController(self, text,
+        success ? LCUpdaterToastStyleSuccess
+                : LCUpdaterToastStyleWarning);
 }
 
 #pragma mark - UIDocumentPickerDelegate (config backup / restore)
@@ -2864,13 +2852,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// The token is never shown in the table any more; it lives only in the
 /// edit alert's secure field while the user types it.
 - (void)showGitHubMessage:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"GitHub Access")
-                                                                   message:message
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-    // Token verification completes async; queue behind any dialog
-    // instead of silently dropping the result.
-    LCUpdaterPresentResult(self, alert);
+    // The verify result already shows in the page status;
+    // the card was a duplicate. Toast the same text.
+    LCUpdaterShowToastOnController(self, message,
+                                   LCUpdaterToastStyleInfo);
 }
 - (void)editGitHubCredentials {
     if (self.presentedViewController) { return; }

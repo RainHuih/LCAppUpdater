@@ -2146,13 +2146,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         NSRange cut = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 60)];
         shown = [[text substringToIndex:cut.length] stringByAppendingString:@"…"];
     }
-    UIAlertController *done = [UIAlertController alertControllerWithTitle:LCLocalized(@"Copied")
-                                                                  message:context.length
-                                                                      ? [NSString stringWithFormat:@"%@\n%@", context, shown]
-                                                                      : shown
-                                                           preferredStyle:UIAlertControllerStyleAlert];
-    [done addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-    LCUpdaterPresentFromHost(self, done);
+    LCUpdaterShowToastOnController(self,
+        context.length
+            ? [NSString stringWithFormat:@"%@: %@ %@",
+                LCLocalized(@"Copied"), context, shown]
+            : [NSString stringWithFormat:@"%@: %@",
+                LCLocalized(@"Copied"), shown],
+        LCUpdaterToastStyleSuccess);
 }
 - (void)copyText:(NSString *)text {
     [self copyText:text context:nil];

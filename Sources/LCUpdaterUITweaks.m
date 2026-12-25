@@ -1247,6 +1247,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     return LCUpdaterTweakSourceCopyMenu(source);
 }
 - (void)showErrorMessage:(NSString *)message completion:(nullable void (^)(void))completion {
+    // Pure notification (busy/validation/short failure):
+    // toast, no modal. Long guidance and follow-up
+    // completions keep the card so nothing is missed.
+    if (!completion && message.length <= 140) {
+        LCUpdaterShowToastOnController(self, message,
+                                       LCUpdaterToastStyleWarning);
+        return;
+    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Operation Failed")
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -1575,11 +1583,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 ? LCLocalizedFormat(@"Backed up tweaks: %lu. Failed: %lu",
                                     (unsigned long)count, (unsigned long)failed)
                 : LCLocalizedFormat(@"Backed up tweaks: %lu", (unsigned long)count);
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Backup Complete")
-                message:message
-                preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(controller, alert);
+            LCUpdaterShowToastOnController(controller, message,
+                failed ? LCUpdaterToastStyleWarning
+                       : LCUpdaterToastStyleSuccess);
         });
     });
 }
@@ -1657,14 +1663,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                             LCUpdaterShowRestartPrompt(controller, message)) {
                             return;
                         }
-                        UIAlertController *done = [UIAlertController
-                            alertControllerWithTitle:LCLocalized(@"Rollback Complete")
-                                             message:message
-                                          preferredStyle:UIAlertControllerStyleAlert];
-                        [done addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-                                                                 style:UIAlertActionStyleDefault
-                                                               handler:nil]];
-                        LCUpdaterPresentResult(controller, done);
+                        LCUpdaterShowToastOnController(controller,
+                            message.length ? message
+                                : LCLocalized(@"Rollback Complete"),
+                            LCUpdaterToastStyleSuccess);
                     });
                 }];
             }, ^{
@@ -2025,11 +2027,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                     }
                     return;
                 }
-                UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"Update Complete") : LCLocalized(@"Update Failed")
-                                                                                message:message
-                                                                         preferredStyle:UIAlertControllerStyleAlert];
-                [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-                LCUpdaterPresentResult(controller, result);
+                if (success) {
+                    LCUpdaterShowToastOnController(controller,
+                        message.length ? message
+                            : LCLocalized(@"Update Complete"),
+                        LCUpdaterToastStyleSuccess);
+                } else {
+                    UIAlertController *result = [UIAlertController alertControllerWithTitle:LCLocalized(@"Update Failed")
+                                                                                    message:message
+                                                                             preferredStyle:UIAlertControllerStyleAlert];
+                    [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
+                    LCUpdaterPresentResult(controller, result);
+                }
             });
         }];
     }, ^{
@@ -2102,14 +2111,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     if (_didShowNextLaunchNote) {
         return;
     }
-    UIAlertController *result = [UIAlertController alertControllerWithTitle:title
-                                                                    message:LCUpdaterJoinSentences(line, LCLocalized(@"Takes effect the next time the app launches."))
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-    // PresentResult queues behind any modal/alert already up
-    // (waiting-card cancel case) instead of dropping the note;
-    // record it as shown once queued so it cannot stack twice.
-    LCUpdaterPresentResult(self, result);
+    LCUpdaterShowToastOnController(self,
+        LCUpdaterJoinSentences(line, LCLocalized(@"Takes effect the next time the app launches.")),
+        LCUpdaterToastStyleSuccess);
     _didShowNextLaunchNote = YES;
 }
 /// Ends the current local import (releases its folder guard) and
@@ -2501,14 +2505,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                     return;
                 }
                 if (candidates.count == 0) {
-                    UIAlertController *alert = [UIAlertController
-                        alertControllerWithTitle:LCLocalized(@"No GitHub Candidates")
-                                         message:LCLocalizedFormat(@"No repository matching %@ was found on GitHub.", query)
-                                  preferredStyle:UIAlertControllerStyleAlert];
-                    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-                                                              style:UIAlertActionStyleDefault
-                                                            handler:nil]];
-                    LCUpdaterPresentResult(controller, alert);
+                    LCUpdaterShowToastOnController(controller,
+                        LCLocalizedFormat(@"No repository matching %@ was found on GitHub.", query),
+                        LCUpdaterToastStyleInfo);
                     return;
                 }
                 NSMutableArray<NSString *> *titles =
@@ -3486,11 +3485,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 if (!controller) {
                     return;
                 }
-                UIAlertController *result = [UIAlertController alertControllerWithTitle:success ? LCLocalized(@"Signing Complete") : LCLocalized(@"Signing Failed")
-                                                                                message:message
-                                                                         preferredStyle:UIAlertControllerStyleAlert];
-                [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-                LCUpdaterPresentResult(controller, result);
+                if (success) {
+                    LCUpdaterShowToastOnController(controller,
+                        message.length ? message
+                            : LCLocalized(@"Signing Complete"),
+                        LCUpdaterToastStyleSuccess);
+                } else {
+                    UIAlertController *result = [UIAlertController alertControllerWithTitle:LCLocalized(@"Signing Failed")
+                                                                                    message:message
+                                                                             preferredStyle:UIAlertControllerStyleAlert];
+                    [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
+                    LCUpdaterPresentResult(controller, result);
+                }
             });
         }];
     }, ^{
@@ -4165,6 +4171,24 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    // Success / no-source / busy are pure notifications;
+    // failures with detail keep the card.
+    BOOL toastable = [title isEqualToString:
+                          LCLocalized(@"Update Complete")] ||
+        [title isEqualToString:LCLocalized(@"Rollback Complete")] ||
+        [title isEqualToString:LCLocalized(@"No update source")] ||
+        [message isEqualToString:LCLocalized(
+            @"Another operation is in progress. Please try again later.")];
+    if (toastable) {
+        NSString *text = message.length
+            ? [NSString stringWithFormat:@"%@: %@", title, message]
+            : title;
+        LCUpdaterShowToastOnController(self, text,
+            [title isEqualToString:LCLocalized(@"No update source")]
+                ? LCUpdaterToastStyleInfo
+                : LCUpdaterToastStyleSuccess);
+        return;
+    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];

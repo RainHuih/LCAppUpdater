@@ -1342,16 +1342,10 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 #pragma mark Actions
 
 - (void)showMessage:(NSString *)message {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Cloud Sync")
-                         message:message
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-                                              style:UIAlertActionStyleDefault
-                                            handler:nil]];
-    // Completions arrive async; queue behind any dialog instead
-    // of silently dropping the result.
-    LCUpdaterPresentResult(self, alert);
+    // Sync on/off/complete/password results are pure
+    // notifications; the status section keeps lastError.
+    LCUpdaterShowToastOnController(self, message,
+                                   LCUpdaterToastStyleInfo);
 }
 
 - (void)setBusy:(BOOL)busy {

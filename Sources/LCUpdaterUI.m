@@ -8255,13 +8255,31 @@ NSString *LCUpdaterSourceWarningText(
 static UIView *LCUpdaterCurrentToast;
 
 void LCUpdaterShowToast(UIView *hostView, NSString *text) {
+    LCUpdaterShowToastStyled(hostView, text,
+                             LCUpdaterToastStyleWarning);
+}
+void LCUpdaterShowToastOnController(UIViewController *controller,
+                                    NSString *text,
+                                    LCUpdaterToastStyle style) {
+    if (!controller) { return; }
+    UIView *host = controller.navigationController.view
+        ?: controller.view;
+    LCUpdaterShowToastStyled(host, text, style);
+}
+void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
+                              LCUpdaterToastStyle style) {
     if (!hostView || !text.length) { return; }
     [LCUpdaterCurrentToast removeFromSuperview];
     UIButton *toast = [UIButton buttonWithType:UIButtonTypeSystem];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
-    config.image = [UIImage systemImageNamed:@"exclamationmark.triangle.fill"];
+    config.image = [UIImage systemImageNamed:
+        style == LCUpdaterToastStyleSuccess
+            ? @"checkmark.circle.fill"
+            : style == LCUpdaterToastStyleInfo
+                ? @"info.circle.fill"
+                : @"exclamationmark.triangle.fill"];
     config.imagePadding = 8;
     config.title = text;
     config.titleLineBreakMode = NSLineBreakByWordWrapping;
@@ -8270,8 +8288,13 @@ void LCUpdaterShowToast(UIView *hostView, NSString *text) {
     toast.configuration = config;
     toast.titleLabel.font = LCScaledFont(13, UIFontWeightMedium);
     toast.titleLabel.numberOfLines = 0;
+    UIColor *tint = style == LCUpdaterToastStyleSuccess
+        ? [UIColor systemGreenColor]
+        : style == LCUpdaterToastStyleInfo
+            ? [UIColor systemBlueColor]
+            : [UIColor systemOrangeColor];
     toast.backgroundColor =
-        [[UIColor systemOrangeColor] colorWithAlphaComponent:0.16];
+        [tint colorWithAlphaComponent:0.16];
     toast.layer.cornerRadius = 16;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -8306,8 +8329,10 @@ void LCUpdaterShowToast(UIView *hostView, NSString *text) {
                            constant:-16],
     ]];
     [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 1; }];
+    NSTimeInterval toastDuration =
+        MIN(7.0, MAX(3.0, 2.5 + text.length / 28.0));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(4.5 * NSEC_PER_SEC)),
+                                 (int64_t)(toastDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (LCUpdaterCurrentToast != toast) { return; }
         [UIView animateWithDuration:0.3 animations:^{

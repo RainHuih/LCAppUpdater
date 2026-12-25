@@ -3370,12 +3370,25 @@ static void LCUpdaterShowSourceListAlert(UIViewController *host,
         return;
     }
     LCUpdaterNotifyHaptic(success);
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:title message:message
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-        style:UIAlertActionStyleDefault handler:nil]];
-    LCUpdaterPresentResult(host, alert);
+    // Copied / nothing-to-copy / import counts are pure
+    // notifications; a long failures list keeps the card.
+    if (message.length > 220) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:title message:message
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
+            style:UIAlertActionStyleDefault handler:nil]];
+        LCUpdaterPresentResult(host, alert);
+        return;
+    }
+    NSString *text = message.length
+        ? [NSString stringWithFormat:@"%@: %@", title,
+            [message stringByReplacingOccurrencesOfString:@"\n"
+                                               withString:@" "]]
+        : title;
+    LCUpdaterShowToastOnController(host, text,
+        success ? LCUpdaterToastStyleSuccess
+                : LCUpdaterToastStyleWarning);
 }
 
 /// Export is clipboard-only: a JSON array of the JSON source URLs

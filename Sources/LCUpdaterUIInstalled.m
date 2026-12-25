@@ -1508,17 +1508,13 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         }
         LCUpdaterNotifyHaptic(YES);
         LCUpdaterRefreshAfterSourceChange();
-        UIAlertController *result = [UIAlertController
-            alertControllerWithTitle:LCLocalized(@"Auto-Link")
-            message:[NSString stringWithFormat:@"%@\n%@",
+        LCUpdaterShowToastOnController(controller,
+            [NSString stringWithFormat:@"%@, %@",
                 LCLocalizedFormat(@"Apps linked: %lu",
                     (unsigned long)plan.links.count),
                 LCLocalizedFormat(@"Ambiguous (skipped): %lu",
-                    (unsigned long)plan.ambiguousCount)]
-            preferredStyle:UIAlertControllerStyleAlert];
-        [result addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
-            style:UIAlertActionStyleDefault handler:nil]];
-        LCUpdaterPresentResult(controller, result);
+                    (unsigned long)plan.ambiguousCount)],
+            LCUpdaterToastStyleSuccess);
     }];
     confirm.enabled = plan.links.count > 0;
     [alert addAction:confirm];
@@ -3527,6 +3523,29 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (void)showManageAlertWithTitle:(NSString *)title
                          message:(NSString *)message
                         popOnOK:(BOOL)popOnOK {
+    // Copied / no-candidates / uninstalled are pure
+    // notifications: toast (on the nav view, so it survives
+    // the uninstall pop). Failures keep the card.
+    BOOL isFailure = [title isEqualToString:
+                          LCLocalized(@"Uninstall Failed")] ||
+        [title isEqualToString:LCLocalized(@"Linking Failed")] ||
+        [title isEqualToString:
+            LCLocalized(@"GitHub Search Failed")];
+    if (!isFailure) {
+        NSString *text = message.length
+            ? [NSString stringWithFormat:@"%@: %@", title, message]
+            : title;
+        LCUpdaterShowToastOnController(self, text,
+            [title isEqualToString:LCLocalized(@"Copied")] ||
+            [title isEqualToString:LCLocalized(@"Uninstalled")]
+                ? LCUpdaterToastStyleSuccess
+                : LCUpdaterToastStyleInfo);
+        if (popOnOK) {
+            [self.navigationController
+                popViewControllerAnimated:YES];
+        }
+        return;
+    }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];

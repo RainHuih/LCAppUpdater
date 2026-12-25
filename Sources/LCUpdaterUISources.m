@@ -1557,11 +1557,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
                 LCUpdaterBindViewController *page = [[LCUpdaterBindViewController alloc] initWithRepo:_repo installed:[self installedApps]];
                 [self.navigationController pushViewController:page animated:YES];
             } else {
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Repository not found")
-                                                                               message:LCLocalized(@"This GitHub repository is no longer in the source list. Go back and refresh.")
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK") style:UIAlertActionStyleDefault handler:nil]];
-                LCUpdaterPresentFromHost(self, alert);
+                LCUpdaterShowToastOnController(self,
+                    LCLocalized(@"This GitHub repository is no longer in the source list. Go back and refresh."),
+                    LCUpdaterToastStyleInfo);
             }
             return;
         }

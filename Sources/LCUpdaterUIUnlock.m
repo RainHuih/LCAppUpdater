@@ -564,15 +564,9 @@ void LCUpdaterPresentUnlock(UIViewController *host,
             // Refuse before anything is stored or sent, with
             // the reason — a mistyped UDID must not overwrite
             // the working one or consume the code.
-            UIAlertController *invalid = [UIAlertController
-                alertControllerWithTitle:LCLocalized(@"Unlock Failed")
-                                 message:LCLocalized(
-                    @"That UDID does not look valid. Check it and try again.")
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [invalid addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"OK")
-                          style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(controller, invalid);
+            LCUpdaterShowToastOnController(controller,
+                LCLocalized(@"That UDID does not look valid. Check it and try again."),
+                LCUpdaterToastStyleWarning);
             return;
         }
         // Blank code is the UDID-only recovery check, not a
@@ -690,15 +684,10 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                         UIViewController *host3 = weakHost;
                         if (!host3) { return; }
                         if (!version) {
-                            UIAlertController *done = [UIAlertController
-                                alertControllerWithTitle:LCLocalized(@"Unlocked")
-                                                 message:message.length ? message
-                                                     : LCLocalized(@"Unlocked. Refresh the source to download.")
-                                          preferredStyle:UIAlertControllerStyleAlert];
-                            [done addAction:[UIAlertAction
-                                actionWithTitle:LCLocalized(@"OK")
-                                          style:UIAlertActionStyleDefault handler:nil]];
-                            LCUpdaterPresentResult(host3, done);
+                            LCUpdaterShowToastOnController(host3,
+                                message.length ? message
+                                    : LCLocalized(@"Unlocked. Refresh the source to download."),
+                                LCUpdaterToastStyleSuccess);
                             return;
                         }
                         LCUpdaterDownloadThenInstall(
