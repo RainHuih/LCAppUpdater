@@ -2851,11 +2851,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// LCFloatingMenu GitHub page (AGPL — flow only, this code is our own).
 /// The token is never shown in the table any more; it lives only in the
 /// edit alert's secure field while the user types it.
-- (void)showGitHubMessage:(NSString *)message {
+- (void)showGitHubMessage:(NSString *)message success:(BOOL)success {
     // The verify result already shows in the page status;
     // the card was a duplicate. Toast the same text.
     LCUpdaterShowToastOnController(self, message,
-                                   LCUpdaterToastStyleInfo);
+        success ? LCUpdaterToastStyleSuccess
+                : LCUpdaterToastStyleWarning);
 }
 - (void)editGitHubCredentials {
     if (self.presentedViewController) { return; }
@@ -2977,7 +2978,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         NSString *message = LCLocalized(@"Configure a token first, then verify the connection.");
         _githubVerifyMessage = message;
         [self.tableView reloadData];
-        [self showGitHubMessage:message];
+        [self showGitHubMessage:message success:NO];
         return;
     }
     _verifyingGitHub = YES;
@@ -2989,6 +2990,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         if (!controller) { return; }
         controller->_verifyingGitHub = NO;
         NSString *message = nil;
+        BOOL verifyOK = NO;
         if (error || !valid) {
             LCUpdaterNotifyHaptic(NO);
             message = LCUpdaterLocalizedErrorMessage(error) ?: LCLocalized(@"Token is invalid");
@@ -3002,6 +3004,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 message = LCLocalized(@"The token belongs to a different account than the configured one. Check the account or token.");
             } else {
                 LCUpdaterNotifyHaptic(YES);
+                verifyOK = YES;
                 message = LCLocalizedFormat(@"Connected, current account: %@", login);
             }
         }
@@ -3014,7 +3017,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             controller->_rateLimitText = nil;
         }
         [controller.tableView reloadData];
-        [controller showGitHubMessage:message];
+        [controller showGitHubMessage:message success:verifyOK];
     }];
 }
 @end

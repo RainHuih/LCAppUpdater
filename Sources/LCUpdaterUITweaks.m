@@ -1247,10 +1247,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     return LCUpdaterTweakSourceCopyMenu(source);
 }
 - (void)showErrorMessage:(NSString *)message completion:(nullable void (^)(void))completion {
+    [self showErrorMessage:message completion:completion modal:NO];
+}
+- (void)showFailureMessage:(NSString *)message {
+    [self showErrorMessage:message completion:nil modal:YES];
+}
+- (void)showErrorMessage:(NSString *)message
+              completion:(nullable void (^)(void))completion
+                   modal:(BOOL)modal {
     // Pure notification (busy/validation/short failure):
-    // toast, no modal. Long guidance and follow-up
-    // completions keep the card so nothing is missed.
-    if (!completion && message.length <= 140) {
+    // toast, no modal. Long guidance, follow-up completions
+    // and download failures (modal:YES) keep the card.
+    if (!modal && !completion && message.length <= 140) {
         LCUpdaterShowToastOnController(self, message,
                                        LCUpdaterToastStyleWarning);
         return;
@@ -1985,7 +1993,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 LCUpdaterDismissWaitingAlert(wait, ^{
                     if (!prepared) {
                         [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
-                        [weakSelf showErrorMessage:message ?: LCLocalized(@"Download Failed")];
+                        [weakSelf showFailureMessage:message ?: LCLocalized(@"Download Failed")];
                         return;
                     }
                     presentSheet();
@@ -1993,7 +2001,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             }];
         }, ^{
             [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
-            [weakSelf showErrorMessage:LCLocalized(@"Download Failed")];
+            [weakSelf showFailureMessage:LCLocalized(@"Download Failed")];
         });
         return;
     }
@@ -3007,7 +3015,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                     }
                     if (status >= 400 || !data.length) {
                         LCUpdaterDismissWaitingAlert(wait, ^{
-                            [controller showErrorMessage:LCLocalizedFormat(@"Download failed (HTTP %ld).", (long)status)];
+                            [controller showFailureMessage:LCLocalizedFormat(@"Download failed (HTTP %ld).", (long)status)];
                         });
                         return;
                     }
@@ -4183,8 +4191,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         NSString *text = message.length
             ? [NSString stringWithFormat:@"%@: %@", title, message]
             : title;
+        BOOL busy = [message isEqualToString:LCLocalized(
+            @"Another operation is in progress. Please try again later.")];
         LCUpdaterShowToastOnController(self, text,
-            [title isEqualToString:LCLocalized(@"No update source")]
+            busy ? LCUpdaterToastStyleWarning
+            : [title isEqualToString:LCLocalized(@"No update source")]
                 ? LCUpdaterToastStyleInfo
                 : LCUpdaterToastStyleSuccess);
         return;

@@ -8269,6 +8269,23 @@ void LCUpdaterShowToastOnController(UIViewController *controller,
 void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
                               LCUpdaterToastStyle style) {
     if (!hostView || !text.length) { return; }
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterShowToastStyled(hostView, text, style);
+        });
+        return;
+    }
+    // Attach above any presented modal/waiting card: a toast
+    // added to the nav view under a presented controller
+    // expires unseen (next-launch note was lost that way).
+    UIViewController *top = hostView.window.rootViewController;
+    while (top.presentedViewController) {
+        top = top.presentedViewController;
+    }
+    if (top.view.window && top.view != hostView &&
+        ![hostView isDescendantOfView:top.view]) {
+        hostView = top.view;
+    }
     [LCUpdaterCurrentToast removeFromSuperview];
     UIButton *toast = [UIButton buttonWithType:UIButtonTypeSystem];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
@@ -8327,10 +8344,15 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         [toast.bottomAnchor
             constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
                            constant:-16],
+        [toast.topAnchor
+            constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
+                                        constant:16],
     ]];
     [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 1; }];
+    UIAccessibilityPostNotification(
+        UIAccessibilityAnnouncementNotification, text);
     NSTimeInterval toastDuration =
-        MIN(7.0, MAX(3.0, 2.5 + text.length / 28.0));
+        MIN(10.0, MAX(3.5, 3.0 + text.length / 18.0));
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(toastDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -8711,7 +8733,8 @@ static void LCUpdaterSigStatuses(LCUpdaterSigState *sig, NSString *section,
 }
 static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) {
     if (!snapshot) { return nil; }
-    LCUpdaterSigState *sig = [NSMutableString string];
+    LCUpdaterSigState state = {14695981039346656037ULL};
+    LCUpdaterSigState *sig = &state;
     LCUpdaterSigStatuses(sig, @"jsonStatuses", snapshot.jsonStatuses);
     LCUpdaterSigStatuses(sig, @"gitHubStatuses", snapshot.gitHubStatuses);
     LCUpdaterSigCount(sig, @"library", snapshot.library.count);

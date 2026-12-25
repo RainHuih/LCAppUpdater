@@ -678,7 +678,8 @@ static void LCUpdaterStorageDeleteItems(
 }
 
 - (void)updateCleanButton {
-    BOOL enabled = _selected.count > 0 && !_cleaning && _loaded;
+    BOOL enabled = _selected.count > 0 && !_cleaning && _loaded &&
+        [self selectedEligibleBytes] > 0;
     _cleanButton.enabled = enabled;
     // Opaque in both states: tertiarySystemFill is
     // translucent, so table text scrolling under the blur
@@ -1047,7 +1048,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     title.text = [self titleForCategory:category];
     title.textColor = cleanable ? [UIColor labelColor]
                                 : [UIColor secondaryLabelColor];
-    if (cleanable) {
+    if (cleanable || selected) {
+        // Selected-but-uncleanable (became fully protected
+        // after ticking) must still show the checkmark so it
+        // can be unticked; lock only for never-selected rows.
         icon.image = [UIImage systemImageNamed:selected
             ? @"checkmark.circle.fill" : @"circle"];
         icon.tintColor = selected ? [UIColor systemBlueColor]
@@ -1082,7 +1086,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         ? UITableViewCellSelectionStyleDefault
         : UITableViewCellSelectionStyleNone;
     cell.separatorInset = UIEdgeInsetsMake(0, 64, 0, 0);
-    cell.accessibilityTraits = cleanable
+    cell.accessibilityTraits = (cleanable || selected)
         ? (UIAccessibilityTraitButton |
            (selected ? UIAccessibilityTraitSelected : 0))
         : UIAccessibilityTraitStaticText;
@@ -1258,7 +1262,8 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                     (unsigned long)totalFailed)];
         }
         LCUpdaterShowToastOnController(self, message,
-                                       LCUpdaterToastStyleSuccess);
+            totalFailed > 0 ? LCUpdaterToastStyleWarning
+                            : LCUpdaterToastStyleSuccess);
         [self reloadSnapshot];
         [self updateCleanButton];
         return;

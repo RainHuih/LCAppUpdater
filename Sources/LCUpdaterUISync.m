@@ -1342,10 +1342,14 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 #pragma mark Actions
 
 - (void)showMessage:(NSString *)message {
+    [self showMessage:message success:NO];
+}
+- (void)showMessage:(NSString *)message success:(BOOL)success {
     // Sync on/off/complete/password results are pure
     // notifications; the status section keeps lastError.
     LCUpdaterShowToastOnController(self, message,
-                                   LCUpdaterToastStyleInfo);
+        success ? LCUpdaterToastStyleSuccess
+                : LCUpdaterToastStyleWarning);
 }
 
 - (void)setBusy:(BOOL)busy {
@@ -1385,7 +1389,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                 [controller.tableView reloadData];
                 LCUpdaterNotifyHaptic(YES);
                 [controller showMessage:LCSyncMessageText(
-                    messageKey, @"Cloud Sync is on.")];
+                    messageKey, @"Cloud Sync is on.") success:YES];
             } else {
                 LCUpdaterNotifyHaptic(NO);
                 [controller showMessage:LCSyncMessageText(
@@ -1477,7 +1481,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                     [inner.tableView reloadData];
                     LCUpdaterNotifyHaptic(YES);
                     [inner showMessage:LCSyncMessageText(
-                        confirmMessageKey, @"Cloud Sync is on.")];
+                        confirmMessageKey, @"Cloud Sync is on.") success:YES];
                 } else {
                     LCUpdaterNotifyHaptic(NO);
                     [inner showMessage:LCSyncMessageText(
@@ -1514,7 +1518,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             [controller showMessage:LCSyncMessageText(
                 messageKey,
                 success ? @"Sync complete."
-                        : @"Cloud Sync failed. Please try again.")];
+                        : @"Cloud Sync failed. Please try again.") success:success];
         });
     }];
 }
@@ -1553,7 +1557,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                     ? @"Password changed."
                     : (mode == LCSyncPasswordModeReset
                            ? @"Password reset."
-                           : @"Cloud Sync is on."))];
+                           : @"Cloud Sync is on.")) success:success];
         });
     }];
     [self.navigationController pushViewController:form animated:YES];
@@ -1606,7 +1610,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             [controller showMessage:LCSyncMessageText(
                 messageKey,
                 success ? @"Cloud Sync is off."
-                        : @"Cloud Sync failed. Please try again.")];
+                        : @"Cloud Sync failed. Please try again.") success:success];
         });
     }];
 }

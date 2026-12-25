@@ -1877,6 +1877,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     sort:(LCUpdaterBrowseSort)sort
     snapshot:(LCUpdaterSnapshot *)snapshot
     metricsKey:(NSString *)metricsKey {
+    // Build the claims/match index here, on the compute
+    // queue, unconditionally: single-source views never call
+    // MatchForSourceApp below, so the first visible cell used
+    // to build the whole index on the main thread mid-scroll.
+    if (snapshot.library.count) {
+        LCUpdaterMatchForSourceApp(snapshot, snapshot.library.firstObject);
+    }
     NSMutableArray<LCSourceApp *> *entries = [NSMutableArray array];
     NSMutableArray<LCSourceApp *> *fullEntries = [NSMutableArray array];
     NSMutableSet<LCSourceApp *> *matched = [NSMutableSet set];
@@ -2120,9 +2127,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                     [_collectionView reloadItemsAtIndexPaths:items];
                 }
             }
-        } else if (showTable) {
-            [_tableView reloadData];
         } else {
+            // Both surfaces reload so the hidden one's count
+            // never goes stale (layout switch before the async
+            // compute lands used to lay out the old count and
+            // index _entries out of bounds). Only the visible
+            // surface gets layoutIfNeeded below, so hidden
+            // cells still are not configured.
+            [_tableView reloadData];
             [_collectionView.collectionViewLayout invalidateLayout];
             [_collectionView reloadData];
         }
@@ -2583,6 +2595,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSTimeInterval cellStart =
         [NSDate timeIntervalSinceReferenceDate];
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    if (indexPath.row >= (NSInteger)_entries.count) { return cell; }
     LCSourceApp *app = _entries[indexPath.row];
     NSArray<LCSourceApp *> *group = [self mergedGroupForApp:app];
     LCUpdaterConfigureSourceAppCellWithSourceLabel(cell, app, _snapshot,
@@ -2634,6 +2647,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item >= (NSInteger)_entries.count) {
+        return [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
+                                                         forIndexPath:indexPath];
+    }
     LCSourceApp *app = _entries[indexPath.item];
     BOOL showSource = _selectedSourceKey == nil;
     LCUpdaterTargetResolution *resolution = [self resolutionForApp:app];
