@@ -1323,8 +1323,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     CGFloat width = self.tableView.bounds.size.width;
     if (header && _searchBar && width > 0 &&
         (fabs(header.frame.size.width - width) > 0.5 ||
-         fabs(header.frame.size.height - LCScaledValue(60)) > 0.5)) {
-        header.frame = CGRectMake(0, 0, width, LCScaledValue(60));
+         fabs(header.frame.size.height - LCScaledValue(56)) > 0.5)) {
+        header.frame = CGRectMake(0, 0, width, LCScaledValue(56));
         self.tableView.tableHeaderView = header;
     }
     // Rotation / Dynamic Type while selecting: bar height changes.

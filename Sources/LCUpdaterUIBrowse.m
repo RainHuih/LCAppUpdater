@@ -522,6 +522,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
                                                    forAxis:UILayoutConstraintAxisHorizontal];
         [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
                                       forAxis:UILayoutConstraintAxisHorizontal];
+        [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
         [topRows addObject:searchRow];
     } else {
         UIStackView *controlsRow = [[UIStackView alloc]
