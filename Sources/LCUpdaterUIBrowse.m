@@ -295,6 +295,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UIRefreshControl *_tableRefresh;
     UIRefreshControl *_collectionRefresh;
     NSUInteger _searchGeneration;
+    NSUInteger _applyFilterGeneration;
     CGFloat _lastLayoutWidth;
     LCUpdaterTopBarCollapser *_topCollapser;
     LCUpdaterBrowseStateResolution *_browseState;
@@ -1769,9 +1770,6 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 
 - (void)applyFilter {
-    // Summary first: the content-key fast path below can return
-    // without reloading when only other sources changed, and
-    // the counts must still track the latest snapshot.
     // Search/filter/selection changes can change which group a
     // row resolves over; a merged resolution cached under the old
     // filter must not install from a now-excluded source.
@@ -1781,25 +1779,91 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         ? UIAccessibilityFocusedElement(UIAccessibilityNotificationVoiceOverIdentifier) : nil;
     NSString *focusedInstallKey = [self focusedInstallEntryKeyForElement:focusedBefore];
     NSMutableArray<NSString *> *availableKeys = [NSMutableArray array];
+    NSUInteger totalApps = 0;
     for (LCSourceStatus *status in _sources) {
         [availableKeys addObject:LCUpdaterSourceKeyForStatus(status)];
+        totalApps += status.apps.count;
     }
     _selectedSourceKey = LCUpdaterBrowseEffectiveSourceKey(_selectedSourceKey, availableKeys);
-
     NSString *query = LCUpdaterNormalizeBrowseQuery(_searchBar.text);
+    NSString *metricsKey =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (@available(iOS 13.0, *)) {
+        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
+            (long)self.traitCollection.legibilityWeight];
+    }
+    // Compute (query match + bundle grouping + representative
+    // resolution + sort + entry/content keys) is O(N) to
+    // O(N log N) over every app in every source: at ~8000
+    // apps (Link source) running it on the main thread on
+    // every progressive publish / keystroke froze scrolling.
+    // Large lists compute on a serial background queue and
+    // only apply on main (generation-guarded); small lists
+    // stay synchronous so behavior is unchanged there.
+    NSArray<LCSourceStatus *> *sources = _sources;
+    NSArray<NSArray<LCSourceApp *> *> *nameSorted = _nameSortedAppsBySource;
+    NSString *selectedKey = _selectedSourceKey;
+    LCUpdaterSnapshot *snapshot = _snapshot;
+    LCUpdaterBrowseSort sort = _sort;
+    if (totalApps < 1500) {
+        NSDictionary *computed = [self computeFilterWithSources:sources
+            nameSorted:nameSorted selectedKey:selectedKey query:query
+            sort:sort snapshot:snapshot metricsKey:metricsKey];
+        [self applyComputedFilter:computed query:query
+            focusedInstallKey:focusedInstallKey];
+        return;
+    }
+    // Prewarm the snapshot claims index on main: its lazy
+    // build mutates the snapshot, background reads after
+    // that are read-only.
+    LCSourceApp *anyApp = sources.firstObject.apps.firstObject;
+    if (anyApp) {
+        (void)LCUpdaterMatchForSourceApp(snapshot, anyApp);
+    }
+    NSUInteger generation = ++_applyFilterGeneration;
+    __weak typeof(self) weakSelf = self;
+    static dispatch_queue_t filterQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        filterQueue = dispatch_queue_create(
+            "com.lcappupdater.browse-filter", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(filterQueue, ^{
+        NSDictionary *computed = [weakSelf computeFilterWithSources:sources
+            nameSorted:nameSorted selectedKey:selectedKey query:query
+            sort:sort snapshot:snapshot metricsKey:metricsKey];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterBrowseViewController *controller = weakSelf;
+            if (!controller ||
+                controller->_applyFilterGeneration != generation) {
+                return;
+            }
+            [controller applyComputedFilter:computed query:query
+                focusedInstallKey:focusedInstallKey];
+        });
+    });
+}
+
+- (NSDictionary *)computeFilterWithSources:(NSArray<LCSourceStatus *> *)sources
+    nameSorted:(NSArray<NSArray<LCSourceApp *> *> *)nameSortedAppsBySource
+    selectedKey:(NSString *)selectedSourceKey
+    query:(NSString *)query
+    sort:(LCUpdaterBrowseSort)sort
+    snapshot:(LCUpdaterSnapshot *)snapshot
+    metricsKey:(NSString *)metricsKey {
     NSMutableArray<LCSourceApp *> *entries = [NSMutableArray array];
     NSMutableArray<LCSourceApp *> *fullEntries = [NSMutableArray array];
     NSMutableSet<LCSourceApp *> *matched = [NSMutableSet set];
-    for (NSUInteger i = 0; i < _sources.count; i++) {
-        LCSourceStatus *status = _sources[i];
-        if (_selectedSourceKey &&
-            ![LCUpdaterSourceKeyForStatus(status) isEqualToString:_selectedSourceKey]) {
+    for (NSUInteger i = 0; i < sources.count; i++) {
+        LCSourceStatus *status = sources[i];
+        if (selectedSourceKey &&
+            ![LCUpdaterSourceKeyForStatus(status) isEqualToString:selectedSourceKey]) {
             continue;
         }
         // Per-source name order is cached at snapshot time; filtering
         // preserves it, so the default sort needs no further work.
-        NSArray<LCSourceApp *> *apps = i < _nameSortedAppsBySource.count
-            ? _nameSortedAppsBySource[i] : status.apps;
+        NSArray<LCSourceApp *> *apps = i < nameSortedAppsBySource.count
+            ? nameSortedAppsBySource[i] : status.apps;
         for (LCSourceApp *app in apps) {
             [fullEntries addObject:app];
             if (LCUpdaterBrowseMatchesQuery(query, app.name, app.bundleIdentifier,
@@ -1809,8 +1873,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             }
         }
     }
-    _mergedGroups = nil;
-    if (!_selectedSourceKey) {
+    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroupsResult = nil;
+    if (!selectedSourceKey) {
         // All view: one entry per bundle ID, grouped from the FULL
         // set before search filtering. A group is shown when ANY
         // member matches, and the representative, picker, and
@@ -1855,9 +1919,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             merged[bundle] = group;
             LCSourceApp *representative = group.firstObject;
             LCAppUpdateMatch *match =
-                LCUpdaterMatchForSourceApp(_snapshot, app);
+                LCUpdaterMatchForSourceApp(snapshot, app);
             LCInstalledApp *installed = match.installed ?:
-                LCUpdaterInstalledAppForSourceApp(_snapshot, app);
+                LCUpdaterInstalledAppForSourceApp(snapshot, app);
             NSMutableArray<LCUpdaterTargetSource *> *sources = [NSMutableArray array];
             for (LCSourceApp *member in group) {
                 [sources addObject:LCUpdaterTargetSourceFromSourceApp(member)];
@@ -1873,11 +1937,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             }
             [mergedEntries addObject:representative];
         }
-        _mergedGroups = merged;
+        mergedGroupsResult = merged;
         entries = mergedEntries;
     }
-    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroups = _mergedGroups;
-    _entries = LCUpdaterBrowseSortedItems(entries, _sort,
+    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroups = mergedGroupsResult;
+    NSArray<LCSourceApp *> *sortedEntries = LCUpdaterBrowseSortedItems(entries, sort,
         ^NSString *(LCSourceApp *app) { return app.name; },
         ^NSDate *(LCSourceApp *app) {
             NSDate *latest = app.latestVersion.releaseDate;
@@ -1898,6 +1962,21 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             return LCTrimmedBundleIdentifier(app.bundleIdentifier);
         });
 
+    return @{
+        @"entries": sortedEntries ?: @[],
+        @"mergedGroups": mergedGroupsResult ?: @{},
+        @"entryKeys": LCUpdaterBrowseEntryKeys(sortedEntries),
+        @"entryContentKeys": LCUpdaterBrowseEntryContentKeys(
+            sortedEntries, mergedGroupsResult, metricsKey),
+    };
+}
+
+- (void)applyComputedFilter:(NSDictionary *)computed
+    query:(NSString *)query
+    focusedInstallKey:(NSString *)focusedInstallKey {
+    _entries = computed[@"entries"];
+    _mergedGroups = [computed[@"mergedGroups"] count]
+        ? computed[@"mergedGroups"] : nil;
     LCSourceStatus *selected = [self selectedSourceStatus];
     BOOL selectedExists = selected != nil;
     BOOL selectedFailed = selected.errorMessage.length > 0;
@@ -1950,15 +2029,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // only (off-screen cells reconfigure when dequeued). Any
     // insert/delete/reorder/empty-state change falls back to a
     // full reload. begin/endUpdates drops cached row heights.
-    NSArray<NSString *> *entryKeys = LCUpdaterBrowseEntryKeys(_entries);
-    NSString *metricsKey =
-        self.traitCollection.preferredContentSizeCategory ?: @"";
-    if (@available(iOS 13.0, *)) {
-        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
-            (long)self.traitCollection.legibilityWeight];
-    }
-    NSArray<NSString *> *entryContentKeys =
-        LCUpdaterBrowseEntryContentKeys(_entries, _mergedGroups, metricsKey);
+    NSArray<NSString *> *entryKeys = computed[@"entryKeys"];
+    NSArray<NSString *> *entryContentKeys = computed[@"entryContentKeys"];
     BOOL sameIdentity = _entries.count > 0 &&
         [entryKeys isEqualToArray:_lastReloadedEntryKeys];
     // Progressive partial touching other sources only: visible
