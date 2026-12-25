@@ -1226,6 +1226,19 @@ UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
     scrollView.showsHorizontalScrollIndicator = showsHorizontalIndicator;
     scrollView.alwaysBounceHorizontal = NO;
     scrollView.directionalLockEnabled = YES;
+    // iOS 26 scroll edge effects: the progressive-blur bands are
+    // taller than this 36pt row, so top+bottom overlap and the
+    // whole pill row reads blurred once content sits under an
+    // edge (device screenshot 2026-12-25). Hide all four edges;
+    // dynamic lookup keeps the iOS 15 deployment target building
+    // against older SDKs.
+    if (@available(iOS 26.0, *)) {
+        for (NSString *edge in @[@"topEdgeEffect", @"bottomEdgeEffect",
+                                 @"leftEdgeEffect", @"rightEdgeEffect"]) {
+            id effect = [scrollView valueForKey:edge];
+            [effect setValue:@YES forKey:@"hidden"];
+        }
+    }
     UIStackView *stack = [[UIStackView alloc] init];
     stack.axis = UILayoutConstraintAxisHorizontal;
     stack.spacing = 8;
