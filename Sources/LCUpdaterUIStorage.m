@@ -189,6 +189,7 @@ static void LCUpdaterStorageDeleteItems(
     /// trailing once unblocked instead of dropping it.
     BOOL _storageDirty;
     BOOL _trailingReloadScheduled;
+    BOOL _pendingScrollReload;
     /// Categories ticked for the bottom Clean Selected bar.
     /// Only categories with eligible items can enter the set;
     /// Downloaded/Duplicate IPAs are mutually exclusive (the
@@ -613,7 +614,17 @@ static void LCUpdaterStorageDeleteItems(
                             [controller->_selected removeObject:key];
                         }
                     }
-                    [controller.tableView reloadData];
+                    // Reloading mid-scroll repositions every
+                    // cell under the finger and ghosts the
+                    // section cards (Hui video); publish on
+                    // scroll end instead.
+                    if (controller.tableView.isDragging ||
+                        controller.tableView.isDecelerating ||
+                        controller.tableView.isTracking) {
+                        controller->_pendingScrollReload = YES;
+                    } else {
+                        [controller.tableView reloadData];
+                    }
                     [controller updateCleanButton];
                 });
             });
@@ -651,9 +662,12 @@ static void LCUpdaterStorageDeleteItems(
 - (void)updateCleanButton {
     BOOL enabled = _selected.count > 0 && !_cleaning && _loaded;
     _cleanButton.enabled = enabled;
+    // Opaque in both states: tertiarySystemFill is
+    // translucent, so table text scrolling under the blur
+    // bar showed through the button as ghost digits.
     _cleanButton.backgroundColor = enabled
         ? [UIColor systemRedColor]
-        : [UIColor tertiarySystemFillColor];
+        : [UIColor secondarySystemGroupedBackgroundColor];
     [_cleanButton setTitleColor:enabled ? [UIColor whiteColor]
                                          : [UIColor secondaryLabelColor]
                        forState:UIControlStateNormal];
@@ -667,11 +681,30 @@ static void LCUpdaterStorageDeleteItems(
     } else {
         title = LCLocalized(@"Clean Selected");
     }
-    [UIView performWithoutAnimation:^{
-        [self->_cleanButton setTitle:title
-                            forState:UIControlStateNormal];
-        [self->_cleanButton layoutIfNeeded];
-    }];
+    if (![title isEqualToString:
+            [_cleanButton titleForState:UIControlStateNormal]]) {
+        [UIView performWithoutAnimation:^{
+            [self->_cleanButton setTitle:title
+                                forState:UIControlStateNormal];
+        }];
+    }
+}
+
+- (void)flushPendingScrollReload {
+    if (!_pendingScrollReload) {
+        return;
+    }
+    _pendingScrollReload = NO;
+    [self.tableView reloadData];
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
+                  willDecelerate:(BOOL)decelerate {
+    if (!decelerate) {
+        [self flushPendingScrollReload];
+    }
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    [self flushPendingScrollReload];
 }
 
 #pragma mark - Table
@@ -853,6 +886,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         cell = [[UITableViewCell alloc]
             initWithStyle:UITableViewCellStyleDefault
           reuseIdentifier:@"storagegroup"];
+        cell.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        cell.opaque = YES;
+        cell.contentView.opaque = YES;
         UIImageView *icon = LCStorageIcon(cell, 104);
         UILabel *title = LCStorageLabel(cell, 101, 16,
                                         UIFontWeightSemibold,
@@ -927,6 +964,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         cell = [[UITableViewCell alloc]
             initWithStyle:UITableViewCellStyleDefault
           reuseIdentifier:@"storagecategory"];
+        cell.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        cell.opaque = YES;
+        cell.contentView.opaque = YES;
         UIImageView *icon = LCStorageIcon(cell, 104);
         UILabel *title = LCStorageLabel(cell, 101, 16,
                                         UIFontWeightRegular,
@@ -1027,6 +1068,16 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     }
     return indexPath.row == 0 ? LCScaledValue(50)
                               : LCScaledValue(62);
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // Estimates must match the fixed heights: a flat 62
+    // estimate against the 142 header shifted contentSize
+    // when the header re-entered, overlapping cards while
+    // scrolling back up.
+    return [self tableView:tableView
+        heightForRowAtIndexPath:indexPath];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
