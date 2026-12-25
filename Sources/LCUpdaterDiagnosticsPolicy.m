@@ -369,8 +369,7 @@ static BOOL LCDiagnosticsDecodedLooksSensitive(NSString *decoded) {
                 @"\\b[_-]*%@\\s*[:=]", name],
             [NSString stringWithFormat:
                 @"[?&#;][_-]*(?:%@|code|key)=", name],
-            @"\\b(?:unlock|verification|activation|redemption|"
-            @"device)[_\\- ]?code\\b",
+            @"\\b(?:unlock|verification|activation|redemption|device)[_\\- ]?code\\b",
             @"(解锁码|兑换码|激活码|设备码|验证码|校验码|密码|密钥|令牌)",
             @"\\bcode\\s*=",
         ];

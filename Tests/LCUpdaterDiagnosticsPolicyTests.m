@@ -558,10 +558,8 @@ int main(void) {
         NSArray<NSString *> *spellings = @[
             @"aHVudGVyMmh1bnRlcjI=",          // base64 padded
             @"aHVudGVyMmh1bnRlcjI",           // base64 unpadded
-            @"\\u0068\\u0075\\u006e\\u0074\\u0065\\u0072\\u0032"
-            @"\\u0068\\u0075\\u006e\\u0074\\u0065\\u0072\\u0032",
-            @"\\u0068\\u0075\\u006E\\u0074\\u0065\\u0072\\u0032"
-            @"\\u0068\\u0075\\u006E\\u0074\\u0065\\u0072\\u0032",
+            @"\\u0068\\u0075\\u006e\\u0074\\u0065\\u0072\\u0032\\u0068\\u0075\\u006e\\u0074\\u0065\\u0072\\u0032",
+            @"\\u0068\\u0075\\u006E\\u0074\\u0065\\u0072\\u0032\\u0068\\u0075\\u006E\\u0074\\u0065\\u0072\\u0032",
             @"%68%75%6e%74%65%72%32%68%75%6e%74%65%72%32",
             @"%68%75%6E%74%65%72%32%68%75%6E%74%65%72%32",
         ];
@@ -578,7 +576,7 @@ int main(void) {
         // URL-safe base64 differs when the secret encodes to
         // '+'/'/': "??>>" -> "Pz8+Pg==" / "Pz8-Pg==".
         NSString *urlSafe = LCUpdaterDiagnosticsScrubbedTextWithSecrets(
-            @"value Pz8-Pg== and Pz8-Pg end", @[@"??>>"]);
+            @"value Pz8-Pg== and Pz8-Pg end", @[@"?""?>>"]);
         CHECK(!LCContains(urlSafe, @"Pz8-Pg"),
               "url-safe base64 exact secret scrubbed");
         NSString *lowerPercent =
