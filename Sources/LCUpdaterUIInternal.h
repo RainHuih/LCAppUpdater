@@ -745,6 +745,7 @@ void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView);
 /// the tile up far beyond its image size (device 2026-12-25).
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint);
+void LCUpdaterHideCellIconTile(UITableViewCell *cell);
 UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
                                           UIStackView * _Nullable * _Nullable outStack,
                                           NSLayoutConstraint * _Nullable * _Nullable outHeight);

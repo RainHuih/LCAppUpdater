@@ -28,6 +28,7 @@ static void LCSyncStyleCell(UITableViewCell *cell) {
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
     cell.imageView.image = nil;
+    LCUpdaterHideCellIconTile(cell);
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;

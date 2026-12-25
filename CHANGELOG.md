@@ -6,6 +6,14 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## 2.1-beta.8
+
+- EN: Settings icon tiles now match iOS Settings (29pt):
+  own subview instead of stock cell imageView, which iOS 26
+  sized far beyond the tile.
+- 中文：Settings 图标砖对齐系统设置（29pt）：改用自有
+  子视图，不再用 iOS 26 会放大尺寸的 stock imageView。
+
 ## 2.1-beta.7
 
 - EN: Emergency fix: Settings icon tiles blew up far beyond

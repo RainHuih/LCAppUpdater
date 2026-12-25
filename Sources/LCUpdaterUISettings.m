@@ -1126,6 +1126,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
     cell.imageView.image = nil; // callers that want an icon set it below
+    LCUpdaterHideCellIconTile(cell);
     // Separator aligns with the text column (margin + 29pt
     // icon tile + 12pt gap), iOS Settings style.
     cell.separatorInset = UIEdgeInsetsMake(0, kCellMargin + 29 + 12, 0, 0);

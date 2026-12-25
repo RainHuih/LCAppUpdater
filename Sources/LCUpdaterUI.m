@@ -1280,21 +1280,40 @@ static UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
 
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint) {
-    cell.imageView.image =
-        LCUpdaterIconTileImage(symbol, tint ?: [UIColor systemBlueColor]);
-    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
-    cell.imageView.tintColor = nil;
-    cell.imageView.clipsToBounds = YES;
-    // Pin once per cell; stock layout on iOS 26 sizes the
-    // imageView far beyond the 29pt image without this.
-    static char kTilePinnedKey;
-    if (!objc_getAssociatedObject(cell, &kTilePinnedKey)) {
-        objc_setAssociatedObject(cell, &kTilePinnedKey, @YES,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Own subview, not cell.imageView: iOS 26 stock layout
+    // sizes imageView far beyond the 29pt tile and ignores
+    // width/height pins (device-verified beta.6/beta.7).
+    cell.imageView.image = nil;
+    UIImageView *tile = [cell.contentView viewWithTag:0x4C43];
+    if (!tile) {
+        tile = [[UIImageView alloc] init];
+        tile.tag = 0x4C43;
+        tile.translatesAutoresizingMaskIntoConstraints = NO;
+        tile.contentMode = UIViewContentModeScaleAspectFit;
+        tile.clipsToBounds = YES;
+        [cell.contentView addSubview:tile];
         [NSLayoutConstraint activateConstraints:@[
-            [cell.imageView.widthAnchor constraintEqualToConstant:29],
-            [cell.imageView.heightAnchor constraintEqualToConstant:29],
+            [tile.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [tile.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [tile.widthAnchor constraintEqualToConstant:29],
+            [tile.heightAnchor constraintEqualToConstant:29],
         ]];
+    }
+    tile.hidden = NO;
+    tile.image = LCUpdaterIconTileImage(symbol, tint ?: [UIColor systemBlueColor]);
+    UIEdgeInsets margins = cell.contentView.layoutMargins;
+    margins.left = 16 + 29 + 12;
+    cell.contentView.layoutMargins = margins;
+    cell.separatorInset = UIEdgeInsetsMake(0, 16 + 29 + 12, 0, 0);
+}
+
+void LCUpdaterHideCellIconTile(UITableViewCell *cell) {
+    UIView *tile = [cell.contentView viewWithTag:0x4C43];
+    tile.hidden = YES;
+    UIEdgeInsets margins = cell.contentView.layoutMargins;
+    if (margins.left > 16) {
+        margins.left = 16;
+        cell.contentView.layoutMargins = margins;
     }
 }
 
