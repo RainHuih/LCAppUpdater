@@ -1815,14 +1815,14 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     } else if (match.ignored) {
         UIContextualAction *restore = [UIContextualAction
             contextualActionWithStyle:UIContextualActionStyleNormal
-                                title:LCLocalized(@"Restore")
+                                title:LCLocalized(@"Stop Ignoring")
                               handler:^(__unused UIContextualAction *action,
                                         __unused UIView *sourceView,
                                         void (^completionHandler)(BOOL)) {
                 LCUpdaterRestoreIgnoredBundle(installed.bundleIdentifier);
                 completionHandler(YES);
             }];
-        restore.backgroundColor = [UIColor systemGreenColor];
+        restore.backgroundColor = [UIColor systemGrayColor];
         restore.image = [UIImage systemImageNamed:@"bell"];
         [actions addObject:restore];
     }
