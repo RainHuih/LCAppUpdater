@@ -390,6 +390,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _pageTitle = [title copy];
+        // Title + large-title mode at init, not viewDidLoad:
+        // the nav bar must know both before the push
+        // transition starts, or the top bar cross-fades from
+        // the root page's hidden/large state late (Hui:
+        // top display delay, 2026-12-25).
+        self.title = _pageTitle.length ? _pageTitle
+            : LCLocalized(@"Version History");
+        self.navigationItem.largeTitleDisplayMode =
+            UINavigationItemLargeTitleDisplayModeNever;
         _installed = installed;
         _versions = [versions copy] ?: @[];
         _match = match;
@@ -1570,6 +1579,42 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // rows, so they re-auto under the new config.
     [self syncTranslationConfigIfChanged];
     if (!_hasAppearedOnce) {
+        // Header must be final before the transition runs:
+        // viewDidLoad may have sized it at a pre-layout
+        // width, and the layout-pass path only marks it
+        // dirty for the coalesced flush, which is gated
+        // until after viewDidAppear + transition end — the
+        // top header then visibly rebuilds ~550ms late.
+        // Force layout now (willAppear precedes the
+        // animation) and rebuild synchronously if the
+        // metrics signature moved.
+        [self.view layoutIfNeeded];
+        BOOL headerNeedsRefresh = LCTableHeaderNeedsRefresh(
+            self.tableView,
+            self.tableView.bounds.size.width);
+        LCUpdaterLog(
+            @"DetailTiming willAppear-header: width=%.1f "
+            @"needsRefresh=%@ headerHeight=%.1f",
+            self.tableView.bounds.size.width,
+            headerNeedsRefresh ? @"Y" : @"N",
+            self.tableView.tableHeaderView.frame.size.height);
+        if (headerNeedsRefresh) {
+            [self reloadAppHeader];
+            // The layout pass above scheduled a coalesced
+            // header rebuild; this synchronous rebuild
+            // satisfies it. Leaving the flag set made the
+            // flush rebuild the header a second time right
+            // after the transition (visible top jump).
+            _pendingHeaderRebuild = NO;
+        }
+        // Right nav buttons were first refreshed in
+        // viewDidAppear, then the off-main menu scan took
+        // ~238ms more: gear/menu landed ~790ms after tap,
+        // the other half of the top display delay. Start
+        // here instead: gear installs synchronously, the
+        // scan overlaps the transition, and the dedupe
+        // makes the viewDidAppear call a no-op.
+        [self refreshDetailNavigationButtons];
         // First push: viewDidLoad just built header + model.
         // Invalidating caches and scheduling the full
         // header+table rebuild here made that flush land
