@@ -1580,7 +1580,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                 _pillButtons[key] = button;
             }
         }
-        NSString *visibleTitle = LCLocalizedFormat(@"%@ (%lu)", baseTitle, (unsigned long)count);
+        NSString *visibleTitle = key.length == 0 ? LCLocalizedFormat(@"%@ (%lu)", baseTitle, (unsigned long)count) : baseTitle;
         NSString *accessible = LCLocalizedFormat(@"%@, Apps: %lu", accessibleBase, (unsigned long)count);
         objc_setAssociatedObject(button, &kLCUpdaterPillTitleAssociation, visibleTitle,
                                  OBJC_ASSOCIATION_COPY_NONATOMIC);
