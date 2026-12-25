@@ -241,6 +241,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Only exact bundle ID matches are linked. Ambiguous apps are skipped.": @"仅关联 Bundle ID 精确匹配的应用；有歧义的应用会跳过。",
             @"Opens layout options": @"打开布局选项",
             @"Opens sort options": @"打开排序选项",
+            @"Opens source filter options": @"打开软件源筛选选项",
             @"Reading Installed Apps": @"正在读取应用",
             @"Recently Updated": @"最近更新",
             @"Recommended Sources": @"推荐软件源",

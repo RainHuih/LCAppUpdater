@@ -172,22 +172,18 @@ NSString *LCUpdaterSourceKeyForStatus(LCSourceStatus *status) {
     return LCUpdaterCanonicalArchiveURLString(status.url) ?: status.name ?: @"";
 }
 
-/// 1.5.20: source pills replace the grouped/collapsible sections, and the
-/// entries can be shown as a list (default) or 3/4-column grids,
-/// sorted by default order / recently updated / name. Layout and sort
-/// persist; the pill selection does not (all sources on each open).
-static char kLCUpdaterPillKeyAssociation;
-static char kLCUpdaterPillTitleAssociation;
-static char kLCUpdaterPillWidthConstraintAssociation;
-static char kLCUpdaterPillHeightConstraintAssociation;
+/// Source filter is a UIMenu dropdown on the summary row (Hui
+/// 2026-12-25: the capsule pill row is gone); entries show as a
+/// list (default) or 3/4-column grids, sorted by default order /
+/// recently updated / name. Layout and sort persist; the source
+/// selection does not (all sources on each open).
 
-// Browse pill/menu buttons are configuration-based; setting
+// Browse menu buttons are configuration-based; setting
 // titleLabel.font directly is overwritten whenever the configuration is
-// reassigned (pill selection restyle, menu title refresh), silently
+// reassigned (menu title refresh), silently
 // falling back to the configuration's default font. Route the font
 // through the configuration's text-attributes transformer instead.
-// 1.5.21: fixed 13pt semibold, matching the reference pill spec
-// (32pt height, 16pt radius, single line) the user asked to follow.
+// Fixed 13pt semibold, single line.
 void LCApplyBrowseButtonFont(UIButtonConfiguration *config) {
     config.titleTextAttributesTransformer =
         ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
@@ -285,9 +281,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
     UILabel *_summaryLabel;
-    UIScrollView *_pillScrollView;
-    UIStackView *_pillStack;
-    NSLayoutConstraint *_pillScrollHeight;
+    UIButton *_sourceMenuButton;
+    /// Menu model rebuilt with each snapshot: dicts with
+    /// key ("" = All), title, count.
+    NSArray<NSDictionary<NSString *, id> *> *_sourceMenuItems;
     UIView *_errorContainer;
     UILabel *_errorLabel;
     UIButton *_errorRetryButton;
@@ -305,8 +302,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSString *_lastDisplaySignature;
     NSUInteger _snapshotGeneration;
     NSMutableDictionary<NSString *, LCUpdaterTargetResolution *> *_resolutionCache;
-    UIButton *_allPillButton;
-    NSMutableDictionary<NSString *, UIButton *> *_pillButtons;
     BOOL _retrying;
     NSString *_retrySourceKey;
     NSUInteger _retryGeneration;
@@ -376,7 +371,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // search collapse (hidesSearchBarWhenScrolling + content scroll
     // view) reappeared over content on pull-down refresh, ghosting
     // a double header. Only the search row collapses;
-    // summary/pills stay (LCUpdaterTopBarCollapser).
+    // summary row stays (LCUpdaterTopBarCollapser).
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.definesPresentationContext = YES;
@@ -387,20 +382,12 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _sort = LCUpdaterLoadBrowseSort(_preferenceStorage);
     _sources = @[];
     _entries = @[];
-    _pillButtons = [NSMutableDictionary dictionary];
+    _sourceMenuItems = @[];
     _displayMap = @{};
     _resolutionCache = [NSMutableDictionary dictionary];
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIStackView *pillStack = nil;
-    NSLayoutConstraint *pillScrollHeight = nil;
-    _pillScrollView = LCUpdaterMakePillScrollView(YES, &pillStack,
-                                                  &pillScrollHeight);
-    _pillStack = pillStack;
-    _pillScrollHeight = pillScrollHeight;
-    _allPillButton = [self pillButtonWithKey:nil];
 
     _errorLabel = [[UILabel alloc] init];
     _errorLabel.font = LCScaledFont(12, UIFontWeightRegular);
@@ -481,13 +468,14 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     ]];
     _errorContainer.hidden = YES;
 
-    // Catalog summary line above the pill row: total apps
-    // across enabled sources · enabled source count (not the
-    // search/pill-filtered count, so typing or switching pills
-    // never rewrites it). Always present with its text set, so
-    // progressive snapshots only swap the numbers in place —
-    // the row height, and with it the collapser's content
-    // inset, never changes under the list.
+    // Catalog summary line: total apps across enabled sources
+    // · enabled source count (not the search/filtered count, so
+    // typing or switching sources never rewrites it), with the
+    // source-filter dropdown and the sort/layout control pinned
+    // trailing on the same row. Always present, so progressive
+    // snapshots only swap numbers/titles in place — the row
+    // height, and with it the collapser's content inset, never
+    // changes under the list.
     _summaryLabel = [[UILabel alloc] init];
     _summaryLabel.font = LCScaledFont(12, UIFontWeightRegular);
     _summaryLabel.textColor = [UIColor secondaryLabelColor];
@@ -495,22 +483,52 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _summaryLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _summaryLabel.adjustsFontForContentSizeCategory = YES;
     _summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_summaryLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                 forAxis:UILayoutConstraintAxisHorizontal];
+
+    _sourceMenuButton =
+        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+    _sourceMenuButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _sourceMenuButton.showsMenuAsPrimaryAction = YES;
+    _sourceMenuButton.titleLabel.numberOfLines = 1;
+    _sourceMenuButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_sourceMenuButton setContentHuggingPriority:UILayoutPriorityRequired
+                                        forAxis:UILayoutConstraintAxisHorizontal];
+    _sourceMenuButton.accessibilityLabel = LCLocalized(@"Sources");
+    _sourceMenuButton.accessibilityHint =
+        LCLocalized(@"Opens source filter options");
+
+    _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
+
     UIView *summaryRow = [[UIView alloc] init];
     summaryRow.translatesAutoresizingMaskIntoConstraints = NO;
     [summaryRow addSubview:_summaryLabel];
+    [summaryRow addSubview:_sourceMenuButton];
+    [summaryRow addSubview:_sortLayoutControl];
     [NSLayoutConstraint activateConstraints:@[
         [_summaryLabel.leadingAnchor
             constraintEqualToAnchor:summaryRow.leadingAnchor constant:16],
         [_summaryLabel.trailingAnchor
-            constraintEqualToAnchor:summaryRow.trailingAnchor constant:-16],
-        [summaryRow.heightAnchor constraintGreaterThanOrEqualToConstant:28],
+            constraintLessThanOrEqualToAnchor:_sourceMenuButton.leadingAnchor
+                                     constant:-8],
         [_summaryLabel.centerYAnchor
-            constraintEqualToAnchor:summaryRow.centerYAnchor]
+            constraintEqualToAnchor:summaryRow.centerYAnchor],
+        [_sourceMenuButton.trailingAnchor
+            constraintEqualToAnchor:_sortLayoutControl.leadingAnchor
+                           constant:-4],
+        [_sourceMenuButton.centerYAnchor
+            constraintEqualToAnchor:summaryRow.centerYAnchor],
+        [_sourceMenuButton.heightAnchor constraintEqualToConstant:32],
+        [_sourceMenuButton.widthAnchor
+            constraintLessThanOrEqualToConstant:170],
+        [_sortLayoutControl.trailingAnchor
+            constraintEqualToAnchor:summaryRow.trailingAnchor constant:-16],
+        [_sortLayoutControl.centerYAnchor
+            constraintEqualToAnchor:summaryRow.centerYAnchor],
+        [summaryRow.heightAnchor constraintEqualToConstant:36]
     ]];
     [self refreshSummaryLabel];
-
-    _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
-    UIView *pillRow = LCUpdaterPillRowWithControl(_pillScrollView, _sortLayoutControl);
+    [self refreshSourceMenu];
 
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
     UIStackView *searchRow = nil;
@@ -533,7 +551,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         searchRow.translatesAutoresizingMaskIntoConstraints = NO;
         [topRows addObject:searchRow];
     }
-    [topRows addObjectsFromArray:@[_headerContainer, summaryRow, pillRow, _errorContainer]];
+    [topRows addObjectsFromArray:@[_headerContainer, summaryRow, _errorContainer]];
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
@@ -633,7 +651,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         _sort = sort;
         [self refreshControlMenus];
         if (layoutChanged) {
-            [self rebuildPills];
+            [self rebuildSourceMenu];
             [_collectionView.collectionViewLayout invalidateLayout];
             _lastReloadedEntryKeys = nil;
             _lastReloadedEntryContentKeys = nil;
@@ -641,9 +659,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         [self applyFilter];
     }
     [self ensureContentLoaded];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [self scrollSelectedPillIntoViewAnimated:NO];
-    });
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -664,7 +679,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     if (width >= 1.0 && fabs(width - _lastLayoutWidth) > 0.5) {
         _lastLayoutWidth = width;
         [self refreshWarningHeader];
-        [self rebuildPills];
+        [self rebuildSourceMenu];
         [self refreshControlMenus];
         [self applyFilter];
         [_collectionView.collectionViewLayout invalidateLayout];
@@ -695,7 +710,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         return;
     }
     [self refreshWarningHeader];
-    [self rebuildPills];
+    [self rebuildSourceMenu];
     [self refreshControlMenus];
     [self applyFilter];
     [_collectionView.collectionViewLayout invalidateLayout];
@@ -776,7 +791,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     [UIView performWithoutAnimation:^{
         [_topCollapser expandAnimated:NO];
         [self refreshControlMenus];
-        [self rebuildPills];
+        [self rebuildSourceMenu];
         // Invalidate + full reload BEFORE the swap is visible:
         // identical-keys fast path only reloads visible items and
         // would keep stale layout attributes for the first frame.
@@ -887,7 +902,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 /// under the spinner, but on the final apply it re-applies
 /// the overscroll position after endRefreshing and cancels
 /// UIKit's snap-back, stranding a blank band between the
-/// pill bar and the list (worse when the final snapshot was
+/// summary row and the list (worse when the final snapshot was
 /// deferred: the restore lands mid-snap-back and freezes
 /// it). Once settled — no manual refresh, no provisional
 /// paint, neither control refreshing, finger off the list —
@@ -911,8 +926,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }
     _clampingOverscroll = YES;
     if (_refreshJustEnded) {
-        // Settle the header height / top inset first: pills
-        // or the warning row may have just changed height,
+        // Settle the header height / top inset first: the
+        // warning row may have just changed height,
         // and the collapser normalises a refresh-inflated
         // inset only on a layout pass. A width change
         // re-enters applyFilter; the guard above keeps that
@@ -971,7 +986,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 
 /// Snapshot-apply gate (2026-12-25 video): progressive
 /// publishes land ~every 150ms during a refresh, and each
-/// apply rebuilds pills/header + reloads the list. Landing
+/// apply rebuilds menu/header + reloads the list. Landing
 /// one mid push/pop (or under a pushed detail page / modal)
 /// re-laid-out the covered list inside the transition —
 /// both pages visible, garbled overlap — and back-to-back
@@ -1003,7 +1018,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 - (void)flushPendingSnapshotApply {
     if (!_pendingSnapshotApply) { return; }
     // Pull-refresh / fling in progress: applying now rebuilds
-    // pills + regroups/resolves every entry + reloads visible
+    // menu + regroups/resolves every entry + reloads visible
     // rows while the list is rebounding under the spinner —
     // the semi-transparent row ghosting in Hui's 2026-12-25
     // video. Stash stays latest-only; flush once settled.
@@ -1054,7 +1069,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // During a manual pull-refresh, progressive publishes
     // (~every 150ms) must not apply at all, coalesced or
     // not: each apply regroups/resolves all entries, rebuilds
-    // pills, clears the resolution cache and reloads visible
+    // menu, clears the resolution cache and reloads visible
     // rows mid-rebound. Stash latest only; the settled final
     // snapshot applies once (manual completion clears the
     // in-flight flag first).
@@ -1163,7 +1178,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL wasRetrying = _retrying;
     id focusedBefore = UIAccessibilityFocusedElement(
         UIAccessibilityNotificationVoiceOverIdentifier);
-    UIButton *removedButton = previousKey.length ? _pillButtons[previousKey] : nil;
     BOOL retryWasRemovedSource = wasRetrying && previousKey.length &&
         [previousKey isEqualToString:_retrySourceKey];
     _snapshot = snapshot;
@@ -1202,12 +1216,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         _retryGeneration++;
     }
     BOOL focusWasRemoved = selectedRemoved &&
-        ((removedButton && focusedBefore == removedButton) ||
-         (wasRetrying && focusedBefore == _errorRetryButton) ||
+        ((wasRetrying && focusedBefore == _errorRetryButton) ||
          (retryWasRemovedSource && [focusedBefore isKindOfClass:[UIButton class]]));
     _displayMap = LCUpdaterSourceDisplayMap(_snapshot);
     [self refreshWarningHeader];
-    [self rebuildPills];
+    [self rebuildSourceMenu];
     [self applyFilter];
     LCUpdaterLog(@"Browse snapshot applied: %lu entries, "
                  @"manualRefresh=%d",
@@ -1224,7 +1237,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
                                         LCLocalized(@"Source removed. Showing all sources."));
         if (focusWasRemoved && UIAccessibilityIsVoiceOverRunning()) {
             UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,
-                                            _allPillButton);
+                                            _sourceMenuButton);
         }
     }
 }
@@ -1540,7 +1553,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     return budgets;
 }
 
-- (void)rebuildPills {
+- (void)rebuildSourceMenu {
     CGFloat viewport = self.view.bounds.size.width;
     if (viewport < 1.0) {
         viewport = UIScreen.mainScreen.bounds.size.width;
@@ -1559,203 +1572,112 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     for (LCSourceStatus *status in _sources) {
         totalApps += status.apps.count;
     }
-    NSMutableArray<NSString *> *orderedKeys = [NSMutableArray arrayWithObject:@""];
+    NSMutableArray<NSDictionary<NSString *, id> *> *items =
+        [NSMutableArray arrayWithCapacity:_sources.count + 1];
+    [items addObject:@{@"key": @"", @"title": LCLocalized(@"All"),
+                       @"count": @(totalApps)}];
+    NSMutableSet<NSString *> *seenKeys = [NSMutableSet setWithObject:@""];
     for (LCSourceStatus *status in _sources) {
-        [orderedKeys addObject:LCUpdaterSourceKeyForStatus(status)];
-    }
-    NSMutableSet<NSString *> *wanted = [NSMutableSet setWithArray:orderedKeys];
-    for (NSString *key in _pillButtons.allKeys) {
-        if (![wanted containsObject:key]) {
-            UIButton *gone = _pillButtons[key];
-            [_pillStack removeArrangedSubview:gone];
-            [gone removeFromSuperview];
-            [_pillButtons removeObjectForKey:key];
+        NSString *key = LCUpdaterSourceKeyForStatus(status);
+        if ([seenKeys containsObject:key ?: @""]) {
+            continue; // duplicate source identity: one menu row
         }
-    }
-    for (UIView *view in [_pillStack.arrangedSubviews copy]) {
-        [_pillStack removeArrangedSubview:view];
-    }
-    CGFloat tallest = 32.0;
-    for (NSString *key in orderedKeys) {
-        UIButton *button = nil;
-        NSString *baseTitle = nil;
-        NSString *accessibleBase = nil;
-        NSUInteger count = totalApps;
-        if (key.length == 0) {
-            button = _allPillButton;
-            baseTitle = LCLocalized(@"All");
-            accessibleBase = LCLocalized(@"All");
-        } else {
-            for (LCSourceStatus *status in _sources) {
-                if ([LCUpdaterSourceKeyForStatus(status) isEqualToString:key]) {
-                    count = status.apps.count;
-                    LCUpdaterSourceDisplayIdentity *identity = _displayMap[key];
-                    if (status.isGitHub) {
-                        // Pill shows the repo name only ("CarCanvas (1)"),
-                        // not "CarCanvas · owner/CarCanvas". Owner is added
-                        // back only when another source has the same repo
-                        // name; accessibility keeps the full owner/repo.
-                        NSString *full = status.gitHubFullName.length
-                            ? status.gitHubFullName : status.name;
-                        NSArray<NSString *> *parts =
-                            [full componentsSeparatedByString:@"/"];
-                        NSString *repo = parts.lastObject.length
-                            ? parts.lastObject : full;
-                        NSUInteger sameRepo = 0;
-                        for (LCSourceStatus *other in _sources) {
-                            if (!other.isGitHub) {
-                                continue;
-                            }
-                            NSString *otherFull = other.gitHubFullName.length
-                                ? other.gitHubFullName : other.name;
-                            if ([otherFull.lastPathComponent
-                                    caseInsensitiveCompare:repo] == NSOrderedSame) {
-                                sameRepo++;
-                            }
-                        }
-                        baseTitle = (sameRepo > 1 && parts.count >= 2)
-                            ? [NSString stringWithFormat:@"%@ · %@",
-                               repo, parts[parts.count - 2]]
-                            : repo;
-                    } else {
-                        baseTitle = identity.wideDisplayName.length
-                            ? identity.wideDisplayName : status.name;
-                    }
-                    accessibleBase = identity.accessibleLabel.length
-                        ? identity.accessibleLabel
-                        : [NSString stringWithFormat:@"%@, %@",
-                           status.name ?: @"", LCUpdaterDisplayIdentityForSourceKey(
-                               _displayMap, key, status.name, status.url, status.isGitHub,
-                               status.gitHubFullName).spokenOrigin ?: @""];
-                    break;
+        [seenKeys addObject:key ?: @""];
+        NSString *title = nil;
+        LCUpdaterSourceDisplayIdentity *identity = _displayMap[key];
+        if (status.isGitHub) {
+            // Menu shows the repo name only ("CarCanvas"), not
+            // "CarCanvas · owner/CarCanvas". Owner is added back
+            // only when another source has the same repo name.
+            NSString *full = status.gitHubFullName.length
+                ? status.gitHubFullName : status.name;
+            NSArray<NSString *> *parts =
+                [full componentsSeparatedByString:@"/"];
+            NSString *repo = parts.lastObject.length
+                ? parts.lastObject : full;
+            NSUInteger sameRepo = 0;
+            for (LCSourceStatus *other in _sources) {
+                if (!other.isGitHub) {
+                    continue;
+                }
+                NSString *otherFull = other.gitHubFullName.length
+                    ? other.gitHubFullName : other.name;
+                if ([otherFull.lastPathComponent
+                        caseInsensitiveCompare:repo] == NSOrderedSame) {
+                    sameRepo++;
                 }
             }
-            if (!baseTitle.length) {
-                continue;
-            }
-            button = _pillButtons[key];
-            if (!button) {
-                button = [self pillButtonWithKey:key];
-                _pillButtons[key] = button;
-            }
+            title = (sameRepo > 1 && parts.count >= 2)
+                ? [NSString stringWithFormat:@"%@ · %@",
+                   repo, parts[parts.count - 2]]
+                : repo;
+        } else {
+            title = identity.wideDisplayName.length
+                ? identity.wideDisplayName : status.name;
         }
-        NSString *visibleTitle = key.length == 0 ? LCLocalizedFormat(@"%@ (%lu)", baseTitle, (unsigned long)count) : baseTitle;
-        NSString *accessible = LCLocalizedFormat(@"%@, Apps: %lu", accessibleBase, (unsigned long)count);
-        objc_setAssociatedObject(button, &kLCUpdaterPillTitleAssociation, visibleTitle,
-                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
-        button.accessibilityLabel = accessible;
-        [_pillStack addArrangedSubview:button];
-        [self updatePillButtonMetrics:button];
-        NSLayoutConstraint *height = objc_getAssociatedObject(
-            button, &kLCUpdaterPillHeightConstraintAssociation);
-        tallest = MAX(tallest, ceil(height.constant));
-    }
-    _pillScrollHeight.constant = MAX(36.0, tallest + 4.0);
-    [self refreshPillSelection];
-    [_pillScrollView layoutIfNeeded];
-    BOOL fits = _pillScrollView.contentSize.width <= _pillScrollView.bounds.size.width + 0.5;
-    _pillScrollView.scrollEnabled = !fits;
-    _pillScrollView.alwaysBounceHorizontal = !fits;
-    _pillScrollView.showsHorizontalScrollIndicator = !fits;
-    if (fits) {
-        _pillScrollView.contentOffset = CGPointZero;
-    } else {
-        CGFloat maxOffset = MAX(_pillScrollView.contentSize.width -
-                                _pillScrollView.bounds.size.width, 0);
-        CGPoint offset = _pillScrollView.contentOffset;
-        _pillScrollView.contentOffset = CGPointMake(MIN(MAX(offset.x, 0), maxOffset), 0);
-    }
-}
-
-- (UIButton *)pillButtonWithKey:(NSString *)key {
-    UIButton *button = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.titleLabel.numberOfLines = 1;
-    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    button.titleLabel.adjustsFontForContentSizeCategory = NO;
-    [button setContentCompressionResistancePriority:UILayoutPriorityRequired
-                                             forAxis:UILayoutConstraintAxisVertical];
-    NSLayoutConstraint *width = [button.widthAnchor constraintEqualToConstant:44];
-    NSLayoutConstraint *height = [button.heightAnchor constraintEqualToConstant:32];
-    [NSLayoutConstraint activateConstraints:@[width, height]];
-    objc_setAssociatedObject(button, &kLCUpdaterPillWidthConstraintAssociation, width,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(button, &kLCUpdaterPillHeightConstraintAssociation, height,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    __weak typeof(self) weakSelf = self;
-    __weak UIButton *weakButton = button;
-    NSString *pillKey = [key copy];
-    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
-        [weakSelf selectSourceKey:pillKey scrollToButton:weakButton];
-    }] forControlEvents:UIControlEventTouchUpInside];
-    // Stash key and display title for selection restyling.
-    objc_setAssociatedObject(button, &kLCUpdaterPillKeyAssociation, pillKey,
-                             OBJC_ASSOCIATION_COPY_NONATOMIC);
-    return button;
-}
-
-- (void)updatePillButtonMetrics:(UIButton *)button {
-    CGFloat viewport = MAX(self.view.bounds.size.width, _lastLayoutWidth);
-    if (viewport < 1.0) {
-        viewport = UIScreen.mainScreen.bounds.size.width;
-    }
-    NSString *title = objc_getAssociatedObject(button, &kLCUpdaterPillTitleAssociation);
-    UIButtonConfiguration *config = button.configuration ?: [UIButtonConfiguration plainButtonConfiguration];
-    config.title = title;
-    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    config.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
-    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
-    LCApplyBrowseButtonFont(config);
-    button.configuration = config;
-    button.titleLabel.numberOfLines = 1;
-    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    button.titleLabel.adjustsFontForContentSizeCategory = NO;
-    CGSize textSize = [title sizeWithAttributes:
-        @{NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
-    CGFloat width = MIN(ceil(textSize.width) + 28.0, MAX(44.0, viewport - 28.0));
-    NSLayoutConstraint *widthConstraint = objc_getAssociatedObject(
-        button, &kLCUpdaterPillWidthConstraintAssociation);
-    NSLayoutConstraint *heightConstraint = objc_getAssociatedObject(
-        button, &kLCUpdaterPillHeightConstraintAssociation);
-    widthConstraint.constant = width;
-    heightConstraint.constant = 32.0;
-}
-
-- (void)refreshPillSelection {
-    for (UIView *subview in _pillStack.arrangedSubviews) {
-        if (![subview isKindOfClass:[UIButton class]]) {
+        if (!title.length) {
             continue;
         }
-        UIButton *button = (UIButton *)subview;
-        NSString *key = objc_getAssociatedObject(button, &kLCUpdaterPillKeyAssociation);
-        BOOL selected = (key == nil && _selectedSourceKey == nil) ||
-                        [key isEqualToString:_selectedSourceKey];
-        NSString *title = objc_getAssociatedObject(button, &kLCUpdaterPillTitleAssociation);
-        UIButtonConfiguration *config = selected
-            ? [UIButtonConfiguration filledButtonConfiguration]
-            : [UIButtonConfiguration plainButtonConfiguration];
-        if (!selected) {
-            config.background.backgroundColor = [UIColor tertiarySystemFillColor];
-            config.baseForegroundColor = [UIColor labelColor];
-        }
-        config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        config.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
-        config.title = title;
-        config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-        config.titleAlignment = UIButtonConfigurationTitleAlignmentCenter;
-        LCApplyBrowseButtonFont(config);
-        button.configuration = config;
-        button.titleLabel.numberOfLines = 1;
-        button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-        button.accessibilityTraits = selected
-            ? (UIAccessibilityTraitButton | UIAccessibilityTraitSelected)
-            : UIAccessibilityTraitButton;
-        button.accessibilityValue = selected ? LCLocalized(@"Selected") : nil;
+        [items addObject:@{@"key": key ?: @"", @"title": title,
+                           @"count": @(status.apps.count)}];
     }
+    _sourceMenuItems = items;
+    [self refreshSourceMenu];
 }
 
-- (void)selectSourceKey:(NSString *)key scrollToButton:(UIButton *)button {
+/// Button title = current filter name + chevron; menu lists
+/// All + every source with app counts, current item checked.
+/// 20+ sources: UIMenu scrolls natively.
+- (void)refreshSourceMenu {
+    if (!_sourceMenuButton) {
+        return;
+    }
+    NSString *selectedKey = _selectedSourceKey ?: @"";
+    NSString *currentTitle = LCLocalized(@"All");
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *actions =
+        [NSMutableArray arrayWithCapacity:_sourceMenuItems.count];
+    for (NSDictionary<NSString *, id> *item in _sourceMenuItems) {
+        NSString *key = item[@"key"];
+        NSString *title = item[@"title"];
+        NSUInteger count = [item[@"count"] unsignedIntegerValue];
+        BOOL selected = [key isEqualToString:selectedKey];
+        if (selected) {
+            currentTitle = title;
+        }
+        UIAction *action = [UIAction
+            actionWithTitle:LCLocalizedFormat(@"%@ (%lu)", title,
+                                              (unsigned long)count)
+                      image:nil
+                 identifier:nil
+                    handler:^(__unused UIAction *a) {
+            [weakSelf selectSourceKey:key.length ? key : nil];
+        }];
+        action.state = selected ? UIMenuElementStateOn
+                                : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    _sourceMenuButton.menu =
+        [UIMenu menuWithTitle:LCLocalized(@"Sources") children:actions];
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration plainButtonConfiguration];
+    config.background.backgroundColor = [UIColor clearColor];
+    config.baseForegroundColor = [UIColor labelColor];
+    config.title = currentTitle;
+    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    config.image = [UIImage systemImageNamed:@"chevron.down"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:11
+                                weight:UIImageSymbolWeightSemibold]];
+    config.imagePlacement = NSDirectionalRectEdgeTrailing;
+    config.imagePadding = 4;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(4, 6, 4, 6);
+    LCApplyBrowseButtonFont(config);
+    _sourceMenuButton.configuration = config;
+    _sourceMenuButton.accessibilityValue = currentTitle;
+}
+
+- (void)selectSourceKey:(NSString *)key {
     if ((key == nil && _selectedSourceKey == nil) ||
         [key isEqualToString:_selectedSourceKey]) {
         return;
@@ -1766,15 +1688,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     [UIView performWithoutAnimation:^{
         [self applyFilter];
     }];
-    if (!button) {
-        button = _selectedSourceKey.length ? _pillButtons[_selectedSourceKey] : _allPillButton;
-    }
-    [self scrollPillButtonIntoView:button animated:NO];
-}
-
-- (void)scrollSelectedPillIntoViewAnimated:(BOOL)animated {
-    UIButton *button = _selectedSourceKey.length ? _pillButtons[_selectedSourceKey] : _allPillButton;
-    [self scrollPillButtonIntoView:button animated:animated];
+    [self refreshSourceMenu];
 }
 
 - (void)handleSwipeSwitch:(UISwipeGestureRecognizer *)swipe {
@@ -1796,22 +1710,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     }
     NSString *key = next == 0 ? nil : sourceKeys[next - 1];
     [_topCollapser expandAnimated:NO];
-    [self selectSourceKey:key scrollToButton:nil];
-}
-
-- (void)scrollPillButtonIntoView:(UIButton *)button animated:(BOOL)animated {
-    if (!button) {
-        return;
-    }
-    [_pillScrollView layoutIfNeeded];
-    CGRect frame = [button convertRect:button.bounds toView:_pillScrollView];
-    // convertRect:toView: yields bounds coordinates (origin = contentOffset);
-    // convert to content coordinates, then clamp via policy so a
-    // long-name pill is never scrolled into the hidden left area.
-    CGFloat offset = LCUpdaterPillScrollOffset(frame.origin.x, frame.size.width,
-                                               _pillScrollView.bounds.size.width,
-                                               _pillScrollView.contentSize.width, 14.0);
-    [_pillScrollView setContentOffset:CGPointMake(offset, 0) animated:animated];
+    [self selectSourceKey:key];
 }
 
 - (LCSourceStatus *)selectedSourceStatus {
@@ -2071,7 +1970,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // Snapshot-driven: no snap animation overlapping reload.
         [_topCollapser expandAnimated:NO];
     }
-    [self refreshPillSelection];
+    [self refreshSourceMenu];
     [self updateContentVisibility];
     // C08: identical row identity/order -> reload visible cells
     // only (off-screen cells reconfigure when dequeued). Any
@@ -2089,7 +1988,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     BOOL sameIdentity = _entries.count > 0 &&
         [entryKeys isEqualToArray:_lastReloadedEntryKeys];
     // Progressive partial touching other sources only: visible
-    // identity+versions unchanged, pills/header already updated
+    // identity+versions unchanged, menu/header already updated
     // above — skip the reload (grid flicker / offset jump).
     if (sameIdentity && !_scrollToTopOnNextReload &&
         [entryContentKeys isEqualToArray:
@@ -2406,7 +2305,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 
 // insetGrouped ignores sectionHeaderHeight for a headerless
 // section and keeps its default top padding (~48pt gap under
-// the pill row); the delegate height is authoritative.
+// the summary row); the delegate height is authoritative.
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
     (void)tableView; (void)section;
