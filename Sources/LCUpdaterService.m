@@ -5711,13 +5711,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         void (^progress)(LCUpdaterSnapshot *) =
             ^(LCUpdaterSnapshot *partial) {
-            // Throttle/coalesce: at most ~7 partials/sec;
+            // Throttle/coalesce: at most ~1.4 partials/sec
+            // (700ms: 150ms partials flickered the grid);
             // skipped ones are superseded by the next
             // completion or the final publish.
             NSDate *now = [NSDate date];
             @synchronized (self->_persistLock) {
                 if (lastPartialAt &&
-                    [now timeIntervalSinceDate:lastPartialAt] < 0.15) {
+                    [now timeIntervalSinceDate:lastPartialAt] < 0.7) {
                     return;
                 }
                 if (generation != self->_stateGeneration) { return; }
@@ -6548,7 +6549,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         @synchronized (lock) {
             NSDate *now = [NSDate date];
             if (lastEmitAt &&
-                [now timeIntervalSinceDate:lastEmitAt] < 0.15) {
+                [now timeIntervalSinceDate:lastEmitAt] < 0.7) {
                 return;
             }
             lastEmitAt = now;

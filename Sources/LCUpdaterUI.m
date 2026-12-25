@@ -3543,6 +3543,11 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
     });
 }
 
+- (UIImage *)cachedIconForURL:(NSURL *)url {
+    if (!LCUpdaterIconURLAllowed(url)) { return nil; }
+    return [_memory objectForKey:url.absoluteString];
+}
+
 - (void)loadIconURL:(NSURL *)url completion:(void (^)(UIImage *))completion {
     // Source-controlled URL: public http/https only. file://
     // read the device filesystem, http://192.168… probed the

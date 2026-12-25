@@ -143,7 +143,19 @@
 }
 - (void)applyIconURL:(NSURL *)iconURL {
     NSString *token = iconURL.absoluteString;
+    // Reconfigure with same URL and a real icon showing:
+    // keep it, no placeholder flash.
+    if (token.length && [token isEqualToString:self.iconToken] &&
+        self.iconView.image && !self.iconView.tintColor) {
+        return;
+    }
     self.iconToken = token;
+    UIImage *cached = [[LCUpdaterIconLoader sharedLoader]
+        cachedIconForURL:iconURL];
+    if (cached) {
+        LCApplyIcon(self.iconView, cached);
+        return;
+    }
     LCApplyIcon(self.iconView, nil);
     if (token.length == 0) {
         return;
@@ -916,7 +928,17 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         return;
     }
     NSString *token = iconURL.absoluteString;
+    if (token.length && [token isEqualToString:self.iconToken] &&
+        _iconView.image && !_iconView.tintColor) {
+        return;
+    }
     self.iconToken = token;
+    UIImage *cached = [[LCUpdaterIconLoader sharedLoader]
+        cachedIconForURL:iconURL];
+    if (cached) {
+        LCApplyIcon(_iconView, cached);
+        return;
+    }
     LCApplyIcon(_iconView, nil);
     if (token.length == 0) {
         return;

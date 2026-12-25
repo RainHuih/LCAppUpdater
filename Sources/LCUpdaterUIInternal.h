@@ -473,6 +473,10 @@ NSSet<NSString *> *LCConfigBackupBoolKeys(void);
 @interface LCUpdaterIconLoader : NSObject
 + (instancetype)sharedLoader;
 - (void)loadIconURL:(NSURL * _Nullable)url completion:(void (^ _Nullable)(UIImage * _Nullable image))completion;
+/// Memory-cache hit, synchronous (NSCache is thread-safe):
+/// cells apply it immediately instead of flashing the
+/// placeholder while the async path round-trips queues.
+- (UIImage * _Nullable)cachedIconForURL:(NSURL * _Nullable)url;
 /// Drop in-memory icons (storage page Icon Cache clean; the disk
 /// files are deleted by the page, next display re-fetches).
 - (void)clearMemoryCache;

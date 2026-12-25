@@ -230,6 +230,44 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     return keys;
 }
 
+/// Content counterpart to the identity keys: name/version/icon/
+/// size/state a cell actually renders. Identity+content unchanged
+/// (progressive partial from another source) -> skip the reload
+/// entirely; identity same but content changed -> visible cells
+/// only. Metrics category rides along so a Dynamic Type change
+/// never dedupes away.
+static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
+    NSArray<LCSourceApp *> *entries,
+    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroups,
+    NSString *metrics) {
+    NSMutableArray<NSString *> *keys =
+        [NSMutableArray arrayWithCapacity:entries.count + 1];
+    [keys addObject:metrics ?: @""];
+    for (LCSourceApp *app in entries) {
+        LCSourceVersion *latest = app.latestVersion;
+        NSMutableString *key = [NSMutableString stringWithFormat:
+            @"%@|%@|%@|%@|%@|%@|%@|%d|%d|%lu",
+            app.name ?: @"", latest.displayVersion ?: @"",
+            latest.buildVersion ?: @"",
+            app.iconURL.absoluteString ?: @"",
+            latest.size ?: latest.displaySize ?: @"",
+            app.sourceName ?: @"", app.developerName ?: @"",
+            app.locked, latest.prerelease,
+            (unsigned long)app.versions.count];
+        NSString *bundle =
+            LCTrimmedBundleIdentifier(app.bundleIdentifier)
+                .lowercaseString;
+        for (LCSourceApp *member in
+                 (bundle.length ? mergedGroups[bundle] : nil) ?: @[]) {
+            [key appendFormat:@"|%@:%@",
+                member.sourceName ?: @"",
+                member.latestVersion.displayVersion ?: @""];
+        }
+        [keys addObject:key];
+    }
+    return keys;
+}
+
 @implementation LCUpdaterBrowseViewController {
     LCUpdaterSnapshot *_snapshot;
     NSArray<LCSourceStatus *> *_sources;
@@ -272,6 +310,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     NSString *_retrySourceKey;
     NSUInteger _retryGeneration;
     NSArray<NSString *> *_lastReloadedEntryKeys; // C08
+    NSArray<NSString *> *_lastReloadedEntryContentKeys;
     BOOL _scrollToTopOnNextReload;
     BOOL _contentLoadInFlight;
     /// Showing an unpublished disk-cache paint (cold race:
@@ -544,6 +583,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
             [self rebuildPills];
             [_collectionView.collectionViewLayout invalidateLayout];
             _lastReloadedEntryKeys = nil;
+            _lastReloadedEntryContentKeys = nil;
         }
         [self applyFilter];
     }
@@ -689,6 +729,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         // would keep stale layout attributes for the first frame.
         [_collectionView.collectionViewLayout invalidateLayout];
         _lastReloadedEntryKeys = nil;
+            _lastReloadedEntryContentKeys = nil;
         [self applyFilter];
         [_collectionView layoutIfNeeded];
         [_tableView layoutIfNeeded];
@@ -1819,6 +1860,25 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // insert/delete/reorder/empty-state change falls back to a
     // full reload. begin/endUpdates drops cached row heights.
     NSArray<NSString *> *entryKeys = LCUpdaterBrowseEntryKeys(_entries);
+    NSString *metricsKey =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (@available(iOS 13.0, *)) {
+        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
+            (long)self.traitCollection.legibilityWeight];
+    }
+    NSArray<NSString *> *entryContentKeys =
+        LCUpdaterBrowseEntryContentKeys(_entries, _mergedGroups, metricsKey);
+    BOOL sameIdentity = _entries.count > 0 &&
+        [entryKeys isEqualToArray:_lastReloadedEntryKeys];
+    // Progressive partial touching other sources only: visible
+    // identity+versions unchanged, pills/header already updated
+    // above — skip the reload (grid flicker / offset jump).
+    if (sameIdentity && !_scrollToTopOnNextReload &&
+        [entryContentKeys isEqualToArray:
+            _lastReloadedEntryContentKeys]) {
+        // No reload: focused control (if any) stays put.
+        return;
+    }
     // No-animation reload + offset preservation: progressive
     // snapshot applies during pull-refresh otherwise animated
     // cell swaps under the spinner (row ghosting) and let
@@ -1828,15 +1888,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     CGPoint collectionOffset = _collectionView.contentOffset;
     BOOL scrollToTop = _scrollToTopOnNextReload;
     _scrollToTopOnNextReload = NO;
-    BOOL restoreTable = !scrollToTop && !_tableRefresh.isRefreshing &&
-        tableOffset.y >= -_tableView.adjustedContentInset.top;
-    BOOL restoreCollection = !scrollToTop &&
-        !_collectionRefresh.isRefreshing &&
-        collectionOffset.y >=
-            -_collectionView.adjustedContentInset.top;
+    // Restore the exact captured offset, overscroll included:
+    // leaving it to the refresh control let reloadData shift
+    // the list under the spinner (offset jump).
+    BOOL restoreTable = !scrollToTop;
+    BOOL restoreCollection = !scrollToTop;
     [UIView performWithoutAnimation:^{
-        if (_entries.count > 0 &&
-            [entryKeys isEqualToArray:_lastReloadedEntryKeys]) {
+        if (sameIdentity) {
             NSArray<NSIndexPath *> *rows =
                 _tableView.indexPathsForVisibleRows;
             if (rows.count) {
@@ -1846,7 +1904,6 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                                       UITableViewRowAnimationNone];
                 [_tableView endUpdates];
             }
-            [_collectionView.collectionViewLayout invalidateLayout];
             NSArray<NSIndexPath *> *items =
                 _collectionView.indexPathsForVisibleItems;
             if (items.count) {
@@ -1885,6 +1942,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
     }];
     _lastReloadedEntryKeys = entryKeys;
+    _lastReloadedEntryContentKeys = entryContentKeys;
     if (focusedInstallKey.length > 0) {
         [_tableView layoutIfNeeded];
         [_collectionView layoutIfNeeded];

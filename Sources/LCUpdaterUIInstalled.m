@@ -103,6 +103,35 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     return keys;
 }
 
+/// Content counterpart (see Browse): rendered name/versions/
+/// icon/state. Identity+content unchanged -> skip reload.
+static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
+    NSArray *items, NSString *metrics) {
+    NSMutableArray<NSString *> *keys =
+        [NSMutableArray arrayWithCapacity:items.count + 1];
+    [keys addObject:metrics ?: @""];
+    for (id item in items) {
+        LCAppUpdateMatch *match = [item isKindOfClass:
+            [LCAppUpdateMatch class]] ? item : nil;
+        LCInstalledApp *installed = match
+            ? match.installed : (LCInstalledApp *)item;
+        LCSourceApp *source = match.sourceApp;
+        [keys addObject:[NSString stringWithFormat:
+            @"%@|%@|%@|%@|%d|%d|%d|%d|%d|%@|%@|%@|%lu",
+            installed.displayName ?: @"",
+            installed.version ?: @"",
+            installed.buildVersion ?: @"",
+            installed.remark ?: @"",
+            installed.isHidden, installed.isLocked,
+            match.hasUpdate, match.ignored, match.bound,
+            source.name ?: @"",
+            source.latestVersion.displayVersion ?: @"",
+            source.iconURL.absoluteString ?: @"",
+            (unsigned long)match.allVersions.count]];
+    }
+    return keys;
+}
+
 @implementation LCUpdaterInstalledViewController {
     LCUpdaterSnapshot *_snapshot;
     NSString *_lastDisplaySignature;
@@ -130,6 +159,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     LCUpdaterTopBarCollapser *_topCollapser;
     BOOL _autoLinkInFlight;
     NSArray<NSString *> *_lastReloadedItemKeys; // C08
+    NSArray<NSString *> *_lastReloadedItemContentKeys;
     BOOL _scrollToTopOnNextReload;
     // Manual-refresh spinner ownership, mirroring Browse:
     // only the owning refresh's completion (or watchdog)
@@ -314,6 +344,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         [self refreshControlMenus];
         [_collectionView.collectionViewLayout invalidateLayout];
         _lastReloadedItemKeys = nil;
+        _lastReloadedItemContentKeys = nil;
         [self reloadContent];
     }
     [self ensureContentLoaded];
@@ -715,21 +746,36 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     // C08: same identity/order -> visible cells only; otherwise
     // full reload (filter/sort/insert/delete/empty-state).
     NSArray<NSString *> *itemKeys = LCUpdaterInstalledItemKeys(_items);
+    NSString *metricsKey =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (@available(iOS 13.0, *)) {
+        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
+            (long)self.traitCollection.legibilityWeight];
+    }
+    NSArray<NSString *> *itemContentKeys =
+        LCUpdaterInstalledItemContentKeys(_items, metricsKey);
+    BOOL sameIdentity = _items.count > 0 &&
+        [itemKeys isEqualToArray:_lastReloadedItemKeys];
+    // Progressive partial elsewhere: identity+versions
+    // unchanged, pills/counts already refreshed by
+    // rebuildItems — skip reload (flicker / offset jump).
+    // Table/collection hidden state set above still applies.
+    if (sameIdentity && !_scrollToTopOnNextReload &&
+        [itemContentKeys isEqualToArray:
+            _lastReloadedItemContentKeys]) {
+        return;
+    }
     // No-animation reload + offset preservation (see Browse):
     // progressive applies during pull-refresh ghosted rows.
     CGPoint tableOffset = _tableView.contentOffset;
     CGPoint collectionOffset = _collectionView.contentOffset;
     BOOL scrollToTop = _scrollToTopOnNextReload;
     _scrollToTopOnNextReload = NO;
-    BOOL restoreTable = !scrollToTop && !_tableRefresh.isRefreshing &&
-        tableOffset.y >= -_tableView.adjustedContentInset.top;
-    BOOL restoreCollection = !scrollToTop &&
-        !_collectionRefresh.isRefreshing &&
-        collectionOffset.y >=
-            -_collectionView.adjustedContentInset.top;
+    // Exact captured offset, overscroll included (see Browse).
+    BOOL restoreTable = !scrollToTop;
+    BOOL restoreCollection = !scrollToTop;
     [UIView performWithoutAnimation:^{
-        if (_items.count > 0 &&
-            [itemKeys isEqualToArray:_lastReloadedItemKeys]) {
+        if (sameIdentity) {
             NSArray<NSIndexPath *> *rows =
                 _tableView.indexPathsForVisibleRows;
             if (rows.count) {
@@ -739,7 +785,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                                       UITableViewRowAnimationNone];
                 [_tableView endUpdates];
             }
-            [_collectionView.collectionViewLayout invalidateLayout];
             NSArray<NSIndexPath *> *items =
                 _collectionView.indexPathsForVisibleItems;
             if (items.count) {
@@ -778,6 +823,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
         }
     }];
     _lastReloadedItemKeys = itemKeys;
+    _lastReloadedItemContentKeys = itemContentKeys;
 }
 - (void)refreshWarningHeader {
     for (UIView *subview in [_headerContainer.subviews copy]) {
@@ -1199,6 +1245,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                     [controller->_collectionView.collectionViewLayout
                         invalidateLayout];
                     controller->_lastReloadedItemKeys = nil;
+                    controller->_lastReloadedItemContentKeys = nil;
                     [controller reloadContent];
                     [controller->_collectionView layoutIfNeeded];
                     [controller->_tableView layoutIfNeeded];
