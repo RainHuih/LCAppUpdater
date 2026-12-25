@@ -2277,7 +2277,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                             _match.allVersions ?: @[],
                                             _descriptionTranslator.displaySubtitle,
                                             _displayMap ?: @{},
-                                            nil, nil, nil, nil,
+                                            nil, nil, nil, nil, nil,
                                             fileSizeLine);
     LCSizeTableHeader(self.tableView, header);
 }

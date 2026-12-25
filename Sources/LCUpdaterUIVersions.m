@@ -1228,6 +1228,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // Sources detail also pins a Latest line (version/date);
     // every detail header pins the labeled file-size line below.
     NSString *primaryTitle = nil;
+    LCUpdaterTargetResolution *primaryResolution = nil;
     void (^primaryHandler)(void) = nil;
     NSString *latestLine = nil;
     LCSourceVersion *target = [self latestDownloadableVersion];
@@ -1253,6 +1254,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                    _resolution.state == LCUpdaterTargetStateUpdate)) {
         LCUpdaterTargetResolution *singleResolution =
             LCUpdaterResolutionForSingleVersion(target, _installed);
+        primaryResolution = singleResolution;
         NSString *action = LCUpdaterResolutionActionTitle(singleResolution);
         // Reinstall drops the version (header Installed/Latest
         // lines already name it); Update/Install keep naming
@@ -1308,6 +1310,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                              _displayMap,
                                              manageHandler,
                                              primaryTitle,
+                                             primaryResolution,
                                              primaryHandler,
                                              latestLine,
                                              fileSizeLine));

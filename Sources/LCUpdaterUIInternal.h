@@ -576,6 +576,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
                                       NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> * _Nullable displayMap,
                                       void (^ _Nullable manageHandler)(void),
                                       NSString * _Nullable primaryTitle,
+                                      LCUpdaterTargetResolution * _Nullable primaryResolution,
                                       void (^ _Nullable primaryHandler)(void),
                                       NSString * _Nullable latestLine,
                                       NSString * _Nullable fileSizeLine);

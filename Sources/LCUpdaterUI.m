@@ -8587,6 +8587,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
                                       NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
                                       void (^manageHandler)(void),
                                       NSString *primaryTitle,
+                                      LCUpdaterTargetResolution *primaryResolution,
                                       void (^primaryHandler)(void),
                                       NSString *latestLine,
                                       NSString *fileSizeLine) {
@@ -8741,8 +8742,15 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     if (primaryHandler && primaryTitle.length) {
         primaryButton = [UIButton buttonWithType:UIButtonTypeCustom];
         primaryButton.translatesAutoresizingMaskIntoConstraints = NO;
+        // Style/a11y follow the single-version resolution the
+        // title was derived from, not the aggregate (another
+        // source may hold the update while this target is a
+        // reinstall, or vice versa). Unlock passes nil and
+        // falls back to the aggregate.
+        LCUpdaterTargetResolution *actionResolution =
+            primaryResolution ?: resolution;
         BOOL secondaryPrimary =
-            resolution.state == LCUpdaterTargetStateCurrent;
+            actionResolution.state == LCUpdaterTargetStateCurrent;
         UIButtonConfiguration *primaryConfig =
             [UIButtonConfiguration filledButtonConfiguration];
         primaryConfig.background.backgroundColor = secondaryPrimary
@@ -8769,10 +8777,10 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         // accessibility label keeps app + version + source.
         primaryButton.accessibilityLabel =
             LCUpdaterInstallAccessibilityLabel(
-                resolution,
+                actionResolution,
                 name.length ? name
                     : (installed.displayName ?: LCLocalized(@"App")),
-                LCUpdaterResolutionVersionString(resolution, nil),
+                LCUpdaterResolutionVersionString(actionResolution, nil),
                 targetIdentity) ?: primaryTitle;
         primaryButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();
         [primaryButton addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
