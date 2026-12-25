@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     name: Compile iOS arm64 dylib
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -54,10 +54,10 @@ jobs:
           # Runner arch in the key: Intel and arm64 caches never mix.
           # build.sh hash covers compiler flags; ccache itself hashes
           # preprocessed source, so stale entries cannot pollute .o.
-          key: ccache-macos15-intel-arm64-${{ hashFiles('Build/build.sh') }}-${{ github.sha }}
+          key: ccache-macos15-arm64-${{ hashFiles('Build/build.sh') }}-${{ github.sha }}
           restore-keys: |
-            ccache-macos15-intel-arm64-${{ hashFiles('Build/build.sh') }}-
-            ccache-macos15-intel-arm64-
+            ccache-macos15-arm64-${{ hashFiles('Build/build.sh') }}-
+            ccache-macos15-arm64-
 
       - name: Build dylib
         env:
