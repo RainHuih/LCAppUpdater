@@ -3944,9 +3944,9 @@ void LCUpdaterConfirmEnableDespiteConflicts(
 @implementation LCUpdaterDownloadProgressViewController {
     CAShapeLayer *_ringLayer;
     CAShapeLayer *_ringTrackLayer;
-    /// Container spun for the indeterminate arc; holds the
-    /// progress arc and its leading-end dot so both rotate
-    /// together around the ring centre.
+    /// Container for the progress arc and its leading-end dot
+    /// (kept from the old indeterminate spin; nothing rotates
+    /// it now — indeterminate is an empty ring).
     CALayer *_ringSpinLayer;
     /// Round dot centred on the arc end. The arc itself uses a
     /// butt cap (see viewDidLoad), so this dot is the only
@@ -4415,17 +4415,17 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         if (!_indeterminate) {
             _indeterminate = YES;
             // The next determinate value is a fresh start again:
-            // it must snap from the spinning arc, not sweep.
+            // it must land from 0, not sweep.
             _ringHasDeterminateValue = NO;
-            // Fixed quarter arc starting exactly at 12
-            // o'clock, same fixed ring as app downloads (no
-            // spin: the rotating arc read as a different,
-            // unfixed ring next to the app download card).
+            // Indeterminate is an empty ring: faint track plus
+            // the down arrow only, no blue arc segment. A fixed
+            // quarter arc read as 25% progress at 0-1% when the
+            // first determinate value landed (Hui 2026-12-25).
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            _ringLayer.hidden = NO;
-            _ringLayer.strokeEnd = 0.25;
-            _ringFraction = 0.25;
+            _ringLayer.hidden = YES;
+            _ringLayer.strokeEnd = 0;
+            _ringFraction = 0;
             UIView *ring = _percentLabel.superview;
             CGFloat radius = (MIN(CGRectGetWidth(ring.bounds),
                                   CGRectGetHeight(ring.bounds)) -
@@ -4476,9 +4476,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
 @end
 
 /// Ring download card in manual/indeterminate mode for tweak
-/// download/update/import work, which has no byte counts: the
-/// fixed quarter arc starts at 12 o'clock (same ring as app
-/// downloads and plugin self-update; Hui 2026-12-20: the tweak
+/// download/update/import work, which has no byte counts: an
+/// empty ring (faint track + down arrow, no arc segment; same
+/// ring as app downloads and plugin self-update; Hui
+/// 2026-12-20: the tweak
 /// path still showed the spinner waiting card). No pause /
 /// background buttons; Cancel dismisses the card only and the
 /// work's completion still reports, exactly like the waiting
