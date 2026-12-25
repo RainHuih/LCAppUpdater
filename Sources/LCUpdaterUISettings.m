@@ -978,7 +978,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // than later titles sit to the card above (measured on
         // device: card-to-card 26.7pt first vs 40pt between
         // sections, header height 24 + footer 2 + top padding 2
-        // in both). The extra 13 here equalizes all six titles.
+        // in both). The extra 13 here equalizes all seven titles.
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-17]
     ]];
     // Check / Update lives on the header card's right side; no

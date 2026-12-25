@@ -134,12 +134,13 @@ install flow.
   permission requested only when enabled or when following an app, the
   same update set is not renotified; Followed Apps and Ignored Apps
   lists), Sources, Downloads, Interface (language, translation,
-  entry mode), GitHub Access, and Data (config backup/restore — sources,
-  tweak update sources, links, ignored apps, followed apps, and
-  settings; the GitHub token and translation keys are never included
-  in a backup file — **Cloud Sync**, diagnostic logs,
-  **Export Diagnostics**, and **Storage**).
-- **Cloud Sync** (Settings → Data; optional, off until you enable it) —
+  entry mode), Sync & Backup (**Cloud Sync** and config
+  backup/restore — sources, tweak update sources, links, ignored
+  apps, followed apps, and settings; the GitHub token and
+  translation keys are never included in a backup file), GitHub
+  Access, and Diagnostics (diagnostic logs, **Export
+  Diagnostics**, and **Storage**).
+- **Cloud Sync** (Settings → Sync & Backup; optional, off until you enable it) —
   syncs the core configuration (sources, repositories, tweak update
   sources, bindings, followed/ignored apps, disabled sources) between
   devices through a private GitHub Gist, end-to-end encrypted with your
@@ -176,12 +177,12 @@ install flow.
   the config backup file: backups
   never contain the token or translation keys, synced translation
   keys travel only inside the encrypted Gist.
-- **Export Diagnostics** (Settings → Data) shows a preview of what is
+- **Export Diagnostics** (Settings → Diagnostics) shows a preview of what is
   included, then shares a redacted `.txt` bundle (versions, counts, source
   hosts only, whitelisted settings, recent log) for issue reports; tokens,
   API keys, UDID, and unlock codes are never included. Sharing from
   **View Log** likewise exports a redacted copy, never the raw log file
-  (viewing the log on device stays raw). **Storage** (Settings → Data)
+  (viewing the log on device stays raw). **Storage** (Settings → Diagnostics)
   shows usage by category (downloaded IPAs, duplicate IPAs — same bundle,
   version and size, with a matching recorded actual SHA-256 on both
   copies — tweak backups,
