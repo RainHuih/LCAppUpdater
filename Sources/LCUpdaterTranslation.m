@@ -3919,9 +3919,14 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
         // request is proven: remember it so later chunks
         // start from it. Remembered before the slot frees,
         // like the breaker clear, so queued work picks it up.
+        // Remember the body actually sent, not the pending
+        // template: while this retry queued, another row may
+        // have proven and remembered a newer shape that
+        // LCApplyDowngradeShape layered over the pending one,
+        // and writing the stale pending shape back would
+        // clobber that proven shape.
         if (pendingDowngradeShape) {
-            LCRememberDowngradeShape(configFingerprint,
-                                     pendingDowngradeShape);
+            LCRememberDowngradeShape(configFingerprint, body);
         }
         releaseOnce();
         completion(translated, nil);
