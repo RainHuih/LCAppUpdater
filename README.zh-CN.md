@@ -56,8 +56,8 @@
 
 ## 使用说明
 
-- **添加软件源**：设置 → 软件源管理 → `+`，每行一个 JSON URL 或 `owner/repo`，可一次多个。
-- **GitHub Token**（可选，设置 → GitHub 授权）：避免匿名 API 限流；存钥匙串，
+- **添加软件源**：设置 → 软件源 → 管理 → `+`，每行一个 JSON URL 或 `owner/repo`，可一次多个。
+- **GitHub Token**（可选，设置 → GitHub）：避免匿名 API 限流；存钥匙串，
   不进备份、不同步；云同步另需 Gist 权限。
 - **软件源格式**：JSON 源为 AltStore 结构（`name`、`apps[]` 含
   `bundleIdentifier` 与 `versions[]` 的 `version` / `date` / `downloadURL` / `size`）；
@@ -83,7 +83,7 @@ sh Tests/run_tests.sh    # 单元测试
 自更新仅安装 SHA-256 与 GitHub 发布资产摘要一致的 dylib（无摘要则不安装）；
 无独立发布者签名，信任基于 TLS 与本仓库。每个 Release 附带
 `LCAppUpdater.dylib.sha256` 供手动校验（`shasum -a 256 -c`）。
-内置与用户软件源均为第三方 HTTPS JSON，无内容签名，请按不可信输入对待：
+内置与用户软件源均为第三方 HTTP(S) JSON（明文 HTTP 会警告但允许），无内容签名，请按不可信输入对待：
 插件校验结构、大小与下载完整性，但被攻陷的源仍可列出错误元数据。
 加密源的 XOR 密钥流只是混淆，不是加密。
 

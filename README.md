@@ -78,9 +78,9 @@ the dylib and restarting.
 
 ## Usage notes
 
-- **Add a source**: Settings → Source Management → `+`, one JSON URL or
+- **Add a source**: Settings → Sources → Manage → `+`, one JSON URL or
   `owner/repo` per line, several at once.
-- **GitHub token** (optional, Settings → GitHub Access): avoids the
+- **GitHub token** (optional, Settings → GitHub): avoids the
   anonymous API rate limit; stored in the Keychain, never backed up or
   synced. Cloud Sync additionally needs the Gist permission.
 - **Sources format**: AltStore shape (`name`, `apps[]` with
@@ -111,7 +111,8 @@ GitHub reports for the release asset (missing digest = no install);
 there is no separate publisher signature, so trust rests on TLS plus
 this repository. Each release ships `LCAppUpdater.dylib.sha256` for
 manual verification (`shasum -a 256 -c`). Sources are third-party JSON
-fetched over HTTPS without content signatures — treat them as untrusted
+fetched over HTTP(S) (plain HTTP warns but is allowed) without
+content signatures — treat them as untrusted
 input: structure, size, and download integrity are validated, but a
 compromised source can still list wrong metadata. The bundled XOR
 keystream for encrypted sources is obfuscation, not encryption.
