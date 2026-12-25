@@ -18,16 +18,16 @@
         self.accessoryType = UITableViewCellAccessoryNone;
         self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
         _iconView = LCMakeAppIconView();
-        _iconView.layer.cornerRadius = 12.5; // 54pt icon
+        _iconView.layer.cornerRadius = 10; // 44pt icon
         _titleLabel = [[UILabel alloc] init];
-        _titleLabel.font = LCScaledFont(17, UIFontWeightSemibold);
+        _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.numberOfLines = 1;
         _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _versionLabel = [[UILabel alloc] init];
-        _versionLabel.font = LCScaledFont(13, UIFontWeightRegular);
+        _versionLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _versionLabel.textColor = [UIColor secondaryLabelColor];
         _versionLabel.numberOfLines = 1;
         _versionLabel.adjustsFontForContentSizeCategory = YES;
@@ -46,7 +46,7 @@
         _sourceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _sourceLabel.adjustsFontForContentSizeCategory = YES;
         _sourceLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton = LCMakePillButton(LCLocalized(@"Update"), LCPillStylePrimary);
+        _actionButton = LCMakeSizedPill(LCLocalized(@"Update"), LCPillStylePrimary, 64, 28, 14);
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         // VoiceOver: the button is a separate element from the row itself.
         // Row tap opens version history; button tap installs/updates.
@@ -87,7 +87,7 @@
         UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[titleRow, _versionLabel, _subtitleLabel, _sourceLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
         text.alignment = UIStackViewAlignmentLeading;
-        text.spacing = 4.0;
+        text.spacing = 2.0;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         [text setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
@@ -97,22 +97,22 @@
         [NSLayoutConstraint activateConstraints:@[
             [_iconView.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [_iconView.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:54],
-            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:54],
-            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:9],
-            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-9],
+            _iconWidth = [_iconView.widthAnchor constraintEqualToConstant:44],
+            _iconHeight = [_iconView.heightAnchor constraintEqualToConstant:44],
+            [_iconView.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
+            [_iconView.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
             [text.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:kIconTextGap],
             [text.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
-            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:9],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-9],
+            [text.topAnchor constraintGreaterThanOrEqualToAnchor:self.contentView.topAnchor constant:10],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:self.contentView.bottomAnchor constant:-10],
             [_actionButton.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_actionButton.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor]
         ]];
         _textTrailingToAction = [text.trailingAnchor constraintEqualToAnchor:_actionButton.leadingAnchor constant:-kTextButtonGap];
         _textTrailingToEdge = [text.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin];
         _textTrailingToAction.active = YES;
-        // Separator aligned with the text column (16 + 54 + 12).
-        self.separatorInset = UIEdgeInsetsMake(0, 82, 0, 0);
+        // Separator aligned with the text column (16 + 44 + 12).
+        self.separatorInset = UIEdgeInsetsMake(0, 72, 0, 0);
     }
     return self;
 }
@@ -159,7 +159,7 @@
 }
 - (void)setActionTitle:(NSString *)title style:(LCPillStyle)style {
     LCStylePillButton(self.actionButton, title, style);
-    self.actionButton.layer.cornerRadius = kActionPillRadius;
+    self.actionButton.layer.cornerRadius = 14; // 64x28 row pill
 }
 - (void)configureTitle:(NSString *)title
            versionFrom:(NSString *)from
@@ -188,10 +188,15 @@
             initWithString:joined
                 attributes:@{
                     NSFontAttributeName:
-                        LCScaledFont(13, UIFontWeightRegular),
+                        LCScaledFont(12, UIFontWeightRegular),
                     NSForegroundColorAttributeName:
                         [UIColor secondaryLabelColor]
                 }]];
+    }
+    if (meta.length) {
+        [meta addAttribute:NSFontAttributeName
+                     value:LCScaledMono(12, UIFontWeightMedium)
+                     range:NSMakeRange(0, versionText.length)];
     }
     self.versionLabel.attributedText = meta.length ? meta : nil;
     self.versionLabel.hidden = meta.length == 0;
@@ -218,11 +223,11 @@
     self.actionButton.accessibilityElementsHidden = !hasAction;
 }
 - (void)applyInstalledListStyle:(BOOL)installed {
-    CGFloat icon = installed ? 60 : 54;
+    CGFloat icon = installed ? 48 : 44;
     _iconWidth.constant = icon;
     _iconHeight.constant = icon;
-    _iconView.layer.cornerRadius = installed ? 13.5 : 12.5;
-    _titleLabel.font = LCScaledFont(17, installed
+    _iconView.layer.cornerRadius = installed ? 11 : 10;
+    _titleLabel.font = LCScaledFont(16, installed
         ? UIFontWeightRegular : UIFontWeightSemibold);
     // Separator aligned with text column (16 + icon + 12).
     self.separatorInset =

@@ -998,19 +998,19 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = [[UIImageView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:26 weight:UIImageSymbolWeightSemibold];
     icon.image = [UIImage systemImageNamed:@"arrow.down.app" withConfiguration:config] ?: [UIImage systemImageNamed:@"arrow.down.circle"];
     // Solid tile + white glyph, same language as the row
     // icon tiles below.
     icon.tintColor = [UIColor whiteColor];
     icon.contentMode = UIViewContentModeCenter;
     icon.backgroundColor = [UIColor systemBlueColor];
-    icon.layer.cornerRadius = 11;
+    icon.layer.cornerRadius = 13;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     UILabel *name = [[UILabel alloc] init];
     name.translatesAutoresizingMaskIntoConstraints = NO;
-    name.font = LCScaledFont(20, UIFontWeightBold);
+    name.font = LCScaledFont(19, UIFontWeightSemibold);
     name.textColor = [UIColor labelColor];
     name.adjustsFontForContentSizeCategory = YES;
     name.text = @"LCAppUpdater";
@@ -1019,7 +1019,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     version.font = LCScaledMono(13, UIFontWeightMedium);
     version.textColor = [UIColor secondaryLabelColor];
     version.adjustsFontForContentSizeCategory = YES;
-    version.text = LCUpdaterVersion;
+    // Dev builds carry a long timestamp+sha suffix
+    // (2.1-beta.9-dev.202612250257.c18ea57) that truncates
+    // ugly in the card; show base + channel, full string in
+    // accessibility.
+    NSString *fullVersion = LCUpdaterVersion;
+    NSRange devRange = [fullVersion rangeOfString:@"-dev."];
+    version.text = devRange.location != NSNotFound
+        ? [NSString stringWithFormat:@"%@ · Dev",
+              [fullVersion substringToIndex:devRange.location]]
+        : fullVersion;
+    version.accessibilityLabel = fullVersion;
     UILabel *state = [[UILabel alloc] init];
     state.translatesAutoresizingMaskIntoConstraints = NO;
     state.font = LCScaledFont(13, UIFontWeightRegular);
@@ -1049,7 +1059,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                 forAxis:UILayoutConstraintAxisHorizontal];
     }
-    version.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    version.lineBreakMode = NSLineBreakByTruncatingTail;
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[name, version, state]];
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 2.0;
@@ -1061,14 +1071,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
         [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
         // Top floor with centerY: card can never shrink below
-        // icon + 2x8 and clip the text stack (Manage header
+        // icon + 2x12 and clip the text stack (Manage header
         // squeeze pattern); no change at current heights.
-        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:8],
-        [icon.widthAnchor constraintEqualToConstant:44],
-        [icon.heightAnchor constraintEqualToConstant:44],
+        [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:12],
+        [icon.widthAnchor constraintEqualToConstant:52],
+        [icon.heightAnchor constraintEqualToConstant:52],
         [text.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:kIconTextGap],
-        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:8],
-        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-8],
+        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:12],
+        [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12],
         [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
         [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:4],
@@ -1098,20 +1108,20 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cfg.image = [UIImage systemImageNamed:@"arrow.clockwise"
                             withConfiguration:
                                 [UIImageSymbolConfiguration
-                                    configurationWithPointSize:15
+                                    configurationWithPointSize:17
                                                         weight:
                                                             UIImageSymbolWeightSemibold]];
         cfg.background.backgroundColor =
             [[UIColor systemBlueColor] colorWithAlphaComponent:0.14];
-        cfg.background.cornerRadius = 18;
+        cfg.background.cornerRadius = 20;
         cfg.baseForegroundColor = [UIColor systemBlueColor];
         cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
         if (_checkingUpdate) { cfg.showsActivityIndicator = YES; }
         action.configuration = cfg;
         action.translatesAutoresizingMaskIntoConstraints = NO;
         [NSLayoutConstraint activateConstraints:@[
-            [action.widthAnchor constraintEqualToConstant:36],
-            [action.heightAnchor constraintEqualToConstant:36]
+            [action.widthAnchor constraintEqualToConstant:40],
+            [action.heightAnchor constraintEqualToConstant:40]
         ]];
     }
     action.enabled = !_checkingUpdate;

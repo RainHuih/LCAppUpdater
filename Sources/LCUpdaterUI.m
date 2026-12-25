@@ -931,7 +931,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
     if (ringCard) {
         CGFloat width = CGRectGetWidth(presenter.view.bounds);
         if (width > 0) {
-            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(240));
+            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(200));
             [alert.view layoutIfNeeded];
         }
     }
@@ -946,8 +946,8 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                         if (ringCard) {
                             CGFloat height =
                                 weakAlert.preferredContentSize.height;
-                            return MIN(height > 0 ? height : LCScaledValue(240),
-                                       MIN(LCScaledValue(320),
+                            return MIN(height > 0 ? height : LCScaledValue(200),
+                                       MIN(LCScaledValue(260),
                                            context.maximumDetentValue));
                         }
                         return MIN(LCScaledValue(240), context.maximumDetentValue);
@@ -956,7 +956,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
             alert.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];
         }
-        alert.sheetPresentationController.prefersGrabberVisible = NO;
+        alert.sheetPresentationController.prefersGrabberVisible = YES;
         alert.sheetPresentationController.preferredCornerRadius = 28;
         LCUpdaterApplySolidSheetBackground(alert);
     }
@@ -3996,7 +3996,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringTrackLayer.fillColor = [UIColor clearColor].CGColor;
     _ringTrackLayer.strokeColor =
         [[UIColor systemBlueColor] colorWithAlphaComponent:0.15].CGColor;
-    _ringTrackLayer.lineWidth = 5;
+    _ringTrackLayer.lineWidth = 4;
     // Butt cap on the progress arc: a round cap extends half
     // the line width before the path start, so the arc tail
     // poked counterclockwise past 12 o'clock and the ring
@@ -4012,7 +4012,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringLayer = [CAShapeLayer layer];
     _ringLayer.fillColor = [UIColor clearColor].CGColor;
     _ringLayer.strokeColor = [UIColor systemBlueColor].CGColor;
-    _ringLayer.lineWidth = 5;
+    _ringLayer.lineWidth = 4;
     _ringLayer.lineCap = kCALineCapButt;
     // CAShapeLayer defaults strokeEnd to 1: setting 0 bare would
     // implicitly animate a full ring shrinking to nothing on
@@ -4045,13 +4045,13 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [_percentLabel.centerYAnchor constraintEqualToAnchor:ring.centerYAnchor],
         [_percentLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:ring.leadingAnchor constant:8],
         [_percentLabel.trailingAnchor constraintLessThanOrEqualToAnchor:ring.trailingAnchor constant:-8],
-        [ring.widthAnchor constraintEqualToConstant:72],
-        [ring.heightAnchor constraintEqualToConstant:72],
+        [ring.widthAnchor constraintEqualToConstant:56],
+        [ring.heightAnchor constraintEqualToConstant:56],
     ]];
 
     _titleLabel = [[UILabel alloc] init];
     _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _titleLabel.font = LCScaledFont(17, UIFontWeightSemibold);
+    _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     _titleLabel.textColor = [UIColor labelColor];
     _titleLabel.numberOfLines = 1;
     _titleLabel.textAlignment = NSTextAlignmentNatural;
@@ -4067,14 +4067,21 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _versionLabel.numberOfLines = 1;
     _versionLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _versionLabel.adjustsFontForContentSizeCategory = YES;
-    _versionLabel.text = self.download.version.length
+    NSString *fullVersion = self.download.version.length
         ? self.download.version : self.manualVersion;
+    // Dev builds carry "-dev.<timestamp>.<sha>": show the base
+    // version only, full string stays in accessibility.
+    NSRange devRange = [fullVersion rangeOfString:@"-dev."];
+    _versionLabel.text = devRange.location != NSNotFound
+        ? [fullVersion substringToIndex:devRange.location]
+        : fullVersion;
+    _versionLabel.accessibilityLabel = fullVersion;
     _versionLabel.hidden = !_versionLabel.text.length;
     _detailLabel = [[UILabel alloc] init];
     _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
     _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
     _detailLabel.textColor = [UIColor secondaryLabelColor];
-    _detailLabel.numberOfLines = 2;
+    _detailLabel.numberOfLines = 1;
     _detailLabel.textAlignment = NSTextAlignmentNatural;
     _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _detailLabel.adjustsFontForContentSizeCategory = YES;
@@ -4085,7 +4092,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     textStack.spacing = 2;
     textStack.alignment = UIStackViewAlignmentFill;
     textStack.translatesAutoresizingMaskIntoConstraints = NO;
-    // Compact row: 72pt ring left, name/version/status right.
+    // Compact row: 56pt ring left, name/version/status right.
     // The old centered column (88pt ring over centered text in
     // a sheet that sized far past its content) read as a huge
     // mostly-empty card (Hui 2026-12-25).
@@ -4133,7 +4140,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     // Equal, not >=: the stack is pinned to both safe-area
     // edges, and Fill distribution would dump any surplus
     // sheet height into the loosest row, stretching buttons.
-    [buttons.heightAnchor constraintEqualToConstant:LCScaledValue(48)].active = YES;
+    [buttons.heightAnchor constraintEqualToConstant:LCScaledValue(44)].active = YES;
     // App downloads only (not plugin self-update): send the
     // download to the background; progress stays in Downloads
     // and completion posts a notification. Primary filled
@@ -4166,7 +4173,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         [background.trailingAnchor constraintEqualToAnchor:backgroundRow.trailingAnchor],
         [background.topAnchor constraintEqualToAnchor:backgroundRow.topAnchor],
         [background.bottomAnchor constraintEqualToAnchor:backgroundRow.bottomAnchor],
-        [backgroundRow.heightAnchor constraintEqualToConstant:LCScaledValue(48)],
+        [backgroundRow.heightAnchor constraintEqualToConstant:LCScaledValue(44)],
     ]];
     // No flexible spacer and no equal bottom pin: the sheet
     // height is the stack's fitted height (see layout pass),
@@ -4254,7 +4261,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
         CGFloat total = MIN(20 + ceil(fitting.height) + 16,
-                            LCScaledValue(320));
+                            LCScaledValue(260));
         if (fabs(self.preferredContentSize.height - total) > 1) {
             self.preferredContentSize = CGSizeMake(width, total);
             if (@available(iOS 16.0, *)) {
@@ -4310,21 +4317,20 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         progress = download.progress;
         received = LCFormatSize(@(download.receivedBytes));
         expected = LCFormatSize(@(download.expectedBytes));
-        [parts addObject:LCLocalized(@"Downloading…")];
     } else {
         progress = _manualExpected > 0
             ? MIN(1.0, (double)_manualReceived / (double)_manualExpected) : -1;
         received = LCFormatSize(@(_manualReceived));
         expected = LCFormatSize(@(_manualExpected));
-        [parts addObject:_manualStatus.length
-            ? _manualStatus : LCLocalized(@"Downloading…")];
+        if (_manualStatus.length &&
+            ![_manualStatus isEqualToString:LCLocalized(@"Downloading…")]) {
+            [parts addObject:_manualStatus];
+        }
     }
     int64_t receivedBytes = download ? download.receivedBytes
                                      : _manualReceived;
     if (progress >= 0 && received.length && expected.length) {
         [parts addObject:[NSString stringWithFormat:@"%@ / %@", received, expected]];
-        [parts addObject:[NSString stringWithFormat:@"%ld%%",
-            (long)lround(progress * 100)]];
     } else if (received.length && receivedBytes > 0) {
         // Indeterminate with nothing received yet (tweak
         // downloads have no byte counts): "0 bytes" is noise

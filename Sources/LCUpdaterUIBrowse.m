@@ -255,6 +255,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
     NSDate *_lastContentLoadCompletion;
+    LCUpdaterSnapshot *_pendingSnapshotApply;
+    BOOL _pendingSnapshotProvisional;
+    BOOL _snapshotApplyScheduled;
+    BOOL _applyingPendingSnapshot;
+    NSDate *_lastSnapshotApplyAt;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -434,7 +439,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     _tableView.delegate = self;
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
-    _tableView.estimatedRowHeight = 72;
+    _tableView.estimatedRowHeight = 64;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];
@@ -522,6 +527,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     LCUpdaterSyncRootNavigationBar(self, NO, animated);
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // Snapshot applies deferred while covered / in a
+    // transition flush now that the page has settled.
+    [self flushPendingSnapshotApply];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -718,8 +730,105 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     }
     [self applySnapshot:snapshot provisional:YES];
 }
+
+/// Snapshot-apply gate (2026-12-25 video): progressive
+/// publishes land ~every 150ms during a refresh, and each
+/// apply rebuilds pills/header + reloads the list. Landing
+/// one mid push/pop (or under a pushed detail page / modal)
+/// re-laid-out the covered list inside the transition —
+/// both pages visible, garbled overlap — and back-to-back
+/// reloads during pull-refresh ghosted rows. Defer to the
+/// latest snapshot only: stash while a transition runs,
+/// while covered, or off-window (repeat paints), coalesce
+/// bursts to >=400ms, flush on transition completion /
+/// viewDidAppear / timer. First paint (no snapshot yet,
+/// off-window, no transition) still applies synchronously
+/// so header metrics exist before first layout.
+- (BOOL)snapshotApplyCanRun {
+    return self.isViewLoaded && self.view.window &&
+        LCUpdaterHostIsVisibleTop(self) &&
+        !LCUpdaterHostTransitionCoordinator(self);
+}
+- (void)scheduleSnapshotApplyFlushAfter:(NSTimeInterval)delay {
+    if (_snapshotApplyScheduled) { return; }
+    _snapshotApplyScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) controller = weakSelf;
+        if (!controller) { return; }
+        controller->_snapshotApplyScheduled = NO;
+        [controller flushPendingSnapshotApply];
+    });
+}
+- (void)flushPendingSnapshotApply {
+    if (!_pendingSnapshotApply) { return; }
+    if (![self snapshotApplyCanRun]) {
+        // Covered by a settled detail/modal: no appearance
+        // hook fires for this page until it is uncovered;
+        // re-check on a short timer while in a window.
+        // Off-window (other tab) waits for viewDidAppear.
+        if (self.isViewLoaded && self.view.window) {
+            [self scheduleSnapshotApplyFlushAfter:0.45];
+        }
+        return;
+    }
+    NSTimeInterval since = _lastSnapshotApplyAt
+        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    if (since < 0.4) {
+        [self scheduleSnapshotApplyFlushAfter:0.4 - since];
+        return;
+    }
+    LCUpdaterSnapshot *pending = _pendingSnapshotApply;
+    BOOL provisional = _pendingSnapshotProvisional;
+    _pendingSnapshotApply = nil;
+    _lastSnapshotApplyAt = [NSDate date];
+    _applyingPendingSnapshot = YES;
+    [self applySnapshot:pending provisional:provisional];
+    _applyingPendingSnapshot = NO;
+}
+/// Returns YES when the snapshot was stashed for later.
+- (BOOL)deferSnapshotApplyIfNeeded:(LCUpdaterSnapshot *)snapshot
+                       provisional:(BOOL)provisional {
+    if (_applyingPendingSnapshot || !self.isViewLoaded) {
+        return NO;
+    }
+    BOOL firstPaint = !_snapshot && !self.view.window &&
+        !LCUpdaterHostTransitionCoordinator(self);
+    if (firstPaint) {
+        _lastSnapshotApplyAt = [NSDate date];
+        return NO;
+    }
+    NSTimeInterval since = _lastSnapshotApplyAt
+        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    if ([self snapshotApplyCanRun] && since >= 0.4) {
+        _lastSnapshotApplyAt = [NSDate date];
+        return NO;
+    }
+    _pendingSnapshotApply = snapshot;
+    _pendingSnapshotProvisional = provisional;
+    [self endRefreshingUnlessManualRefreshInFlight];
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        LCUpdaterHostTransitionCoordinator(self);
+    if (coordinator) {
+        __weak typeof(self) weakSelf = self;
+        [coordinator animateAlongsideTransition:nil
+                                     completion:^(
+            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            [weakSelf flushPendingSnapshotApply];
+        }];
+    }
+    [self scheduleSnapshotApplyFlushAfter:
+        [self snapshotApplyCanRun] ? MAX(0.05, 0.4 - since) : 0.45];
+    return YES;
+}
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
           provisional:(BOOL)provisional {
+    if ([self deferSnapshotApplyIfNeeded:snapshot
+                             provisional:provisional]) {
+        return;
+    }
     // Only the published snapshot may be shown: a completion
     // can hold an unpublished disk-cache paint, an
     // early-released base, or a snapshot a newer publish
@@ -1653,7 +1762,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _errorRetryButton.enabled = !_retrying;
     _errorRetryButton.accessibilityLabel = [self retryControlTitleForSelectedSource:selected];
     if (_entries.count == 0) {
-        [_topCollapser expandAnimated:YES];
+        // Snapshot-driven: no snap animation overlapping reload.
+        [_topCollapser expandAnimated:NO];
     }
     [self refreshPillSelection];
     [self updateContentVisibility];
@@ -1662,24 +1772,60 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // insert/delete/reorder/empty-state change falls back to a
     // full reload. begin/endUpdates drops cached row heights.
     NSArray<NSString *> *entryKeys = LCUpdaterBrowseEntryKeys(_entries);
-    if (_entries.count > 0 &&
-        [entryKeys isEqualToArray:_lastReloadedEntryKeys]) {
-        NSArray<NSIndexPath *> *rows = _tableView.indexPathsForVisibleRows;
-        if (rows.count) {
-            [_tableView beginUpdates];
-            [_tableView reloadRowsAtIndexPaths:rows
-                              withRowAnimation:UITableViewRowAnimationNone];
-            [_tableView endUpdates];
+    // No-animation reload + offset preservation: progressive
+    // snapshot applies during pull-refresh otherwise animated
+    // cell swaps under the spinner (row ghosting) and let
+    // reloadData shift the offset. Overscroll (spinner) is
+    // left to the refresh control.
+    CGPoint tableOffset = _tableView.contentOffset;
+    CGPoint collectionOffset = _collectionView.contentOffset;
+    BOOL restoreTable = !_tableRefresh.isRefreshing &&
+        tableOffset.y >= -_tableView.adjustedContentInset.top;
+    BOOL restoreCollection = !_collectionRefresh.isRefreshing &&
+        collectionOffset.y >=
+            -_collectionView.adjustedContentInset.top;
+    [UIView performWithoutAnimation:^{
+        if (_entries.count > 0 &&
+            [entryKeys isEqualToArray:_lastReloadedEntryKeys]) {
+            NSArray<NSIndexPath *> *rows =
+                _tableView.indexPathsForVisibleRows;
+            if (rows.count) {
+                [_tableView beginUpdates];
+                [_tableView reloadRowsAtIndexPaths:rows
+                                  withRowAnimation:
+                                      UITableViewRowAnimationNone];
+                [_tableView endUpdates];
+            }
+            NSArray<NSIndexPath *> *items =
+                _collectionView.indexPathsForVisibleItems;
+            if (items.count) {
+                [_collectionView reloadItemsAtIndexPaths:items];
+            }
+        } else {
+            [_tableView reloadData];
+            [_collectionView reloadData];
         }
-        NSArray<NSIndexPath *> *items =
-            _collectionView.indexPathsForVisibleItems;
-        if (items.count) {
-            [_collectionView reloadItemsAtIndexPaths:items];
+        [_tableView layoutIfNeeded];
+        [_collectionView layoutIfNeeded];
+        if (restoreTable) {
+            CGFloat maxY = MAX(
+                -_tableView.adjustedContentInset.top,
+                _tableView.contentSize.height -
+                    CGRectGetHeight(_tableView.bounds) +
+                    _tableView.adjustedContentInset.bottom);
+            _tableView.contentOffset = CGPointMake(
+                tableOffset.x, MIN(tableOffset.y, maxY));
         }
-    } else {
-        [_tableView reloadData];
-        [_collectionView reloadData];
-    }
+        if (restoreCollection) {
+            CGFloat maxY = MAX(
+                -_collectionView.adjustedContentInset.top,
+                _collectionView.contentSize.height -
+                    CGRectGetHeight(_collectionView.bounds) +
+                    _collectionView.adjustedContentInset.bottom);
+            _collectionView.contentOffset = CGPointMake(
+                collectionOffset.x, MIN(collectionOffset.y, maxY));
+        }
+    }];
     _lastReloadedEntryKeys = entryKeys;
     if (focusedInstallKey.length > 0) {
         [_tableView layoutIfNeeded];

@@ -1348,7 +1348,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 preferred);
         };
     } else if (target && (_directSource ||
-                   _resolution.state == LCUpdaterTargetStateUpdate)) {
+                   _resolution.state == LCUpdaterTargetStateUpdate ||
+                   _resolution.state == LCUpdaterTargetStateCurrent)) {
+        // Up-to-date aggregate detail included: bottom bar
+        // shows secondary Reinstall (single-resolution state
+        // Current -> _stickySecondary below), same handler
+        // as the version row. Previously only direct-source
+        // or Update pages got a primary, so up-to-date had
+        // no sticky bar at all.
         LCUpdaterTargetResolution *singleResolution =
             LCUpdaterResolutionForSingleVersion(target, _installed);
         primaryResolution = singleResolution;

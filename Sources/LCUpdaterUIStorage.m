@@ -204,11 +204,18 @@ static void LCUpdaterStorageDeleteItems(
 /// the bottom while the table scrolls under it (a subview of
 /// the table itself would scroll with the content).
 - (void)loadView {
-    UIView *container = [[UIView alloc] init];
+    UIView *container = [[UIView alloc]
+        initWithFrame:UIScreen.mainScreen.bounds];
     container.backgroundColor = [UIColor systemGroupedBackgroundColor];
     UITableView *table = [[UITableView alloc]
         initWithFrame:CGRectZero
                 style:UITableViewStyleInsetGrouped];
+    // Replacing UITableViewController's table in loadView does
+    // not wire the new table to this controller: without these
+    // two lines the page renders as an empty gray view (the
+    // scan still runs and reloadData has no data source to ask).
+    table.dataSource = self;
+    table.delegate = self;
     table.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:table];
     [NSLayoutConstraint activateConstraints:@[
@@ -243,6 +250,10 @@ static void LCUpdaterStorageDeleteItems(
     _refreshItem.accessibilityLabel = LCLocalized(@"Refresh");
     self.navigationItem.rightBarButtonItem = _refreshItem;
     [self installCleanBar];
+    // Show the header + groups immediately (sizes read "…"/0
+    // until the scan lands) instead of a blank page while the
+    // off-main scan runs.
+    [self.tableView reloadData];
     [[NSNotificationCenter defaultCenter]
         addObserver:self
            selector:@selector(downloadsDidChange:)
