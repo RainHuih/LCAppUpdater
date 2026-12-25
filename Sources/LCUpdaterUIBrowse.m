@@ -547,6 +547,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _tableView.estimatedRowHeight = 64;
     _tableView.sectionHeaderHeight = 12;
     _tableView.sectionFooterHeight = 12;
+    _tableView.estimatedSectionHeaderHeight = 12;
+    _tableView.estimatedSectionFooterHeight = 12;
+    _tableView.tableHeaderView = nil;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];
@@ -558,6 +561,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
     flow.minimumLineSpacing = 12;
     flow.minimumInteritemSpacing = 12;
+    flow.headerReferenceSize = CGSizeZero;
+    flow.footerReferenceSize = CGSizeZero;
     _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
     _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     _collectionView.dataSource = self;
@@ -2328,6 +2333,30 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return _entries.count > 0 ? (NSInteger)_entries.count : 1;
+}
+
+// insetGrouped ignores sectionHeaderHeight for a headerless
+// section and keeps its default top padding (~48pt gap under
+// the pill row); the delegate height is authoritative.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 12;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 12;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {

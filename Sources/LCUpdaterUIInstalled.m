@@ -300,7 +300,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _tableView.rowHeight = UITableViewAutomaticDimension;
     _tableView.estimatedRowHeight = 68;
+    _tableView.sectionHeaderHeight = 24;
     _tableView.sectionFooterHeight = 12;
+    _tableView.estimatedSectionHeaderHeight = 24;
+    _tableView.estimatedSectionFooterHeight = 12;
+    _tableView.tableHeaderView = nil;
     [_tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [_tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     _tableRefresh = [[UIRefreshControl alloc] init];
@@ -312,6 +316,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
     flow.minimumLineSpacing = 12;
     flow.minimumInteritemSpacing = 12;
+    flow.headerReferenceSize = CGSizeZero;
+    flow.footerReferenceSize = CGSizeZero;
     _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
     _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
     _collectionView.dataSource = self;
@@ -1854,6 +1860,31 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         case LCUpdaterInstalledSectionUnmatched:
             return LCLocalized(@"No matching source");
     }
+    return nil;
+}
+// Delegate heights are authoritative: insetGrouped otherwise
+// keeps default header padding, widening the pill-to-card gap
+// past Browse's. Titled sections match Settings (24 scaled);
+// the headerless empty state matches Browse (12).
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length
+        ? LCScaledValue(24) : 12;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 12;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
