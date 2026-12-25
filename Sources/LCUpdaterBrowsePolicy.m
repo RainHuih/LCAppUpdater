@@ -51,17 +51,23 @@ LCUpdaterBrowseLayout LCUpdaterBrowseLayoutFromStoredValue(id stored) {
 }
 
 LCUpdaterBrowseSort LCUpdaterBrowseSortFromStoredValue(id stored) {
+    // Recently Updated is the default only when no sort was
+    // chosen: a missing, non-string, or unknown stored value
+    // (including a backup/sync restore that carried no sort)
+    // maps to Recent, while each explicit stored value —
+    // "default" included — is respected as the user's choice.
     if (![stored isKindOfClass:[NSString class]]) {
-        return LCUpdaterBrowseSortDefault;
+        return LCUpdaterBrowseSortRecent;
     }
     NSString *value = (NSString *)stored;
-    if ([value isEqualToString:kLCUpdaterBrowseSortRecent]) {
-        return LCUpdaterBrowseSortRecent;
+    if ([value isEqualToString:kLCUpdaterBrowseSortDefault]) {
+        return LCUpdaterBrowseSortDefault;
     }
     if ([value isEqualToString:kLCUpdaterBrowseSortName]) {
         return LCUpdaterBrowseSortName;
     }
-    return LCUpdaterBrowseSortDefault;
+    // "recent" and anything unrecognised.
+    return LCUpdaterBrowseSortRecent;
 }
 
 NSString *LCUpdaterBrowseLayoutStoredValue(LCUpdaterBrowseLayout layout) {
@@ -200,6 +206,12 @@ void LCUpdaterSaveBrowseLayout(id<LCUpdaterPreferenceStorage> storage, LCUpdater
 }
 
 LCUpdaterBrowseSort LCUpdaterLoadBrowseSort(id<LCUpdaterPreferenceStorage> storage) {
+    // No write-back migration (unlike the removed Cards layout):
+    // writing the resolved Recent here would turn "never chose"
+    // into an explicit choice that config backup / cloud sync
+    // then propagate, and must never overwrite an explicit
+    // "default". The key is written only by an explicit
+    // selection (LCUpdaterSaveBrowseSort).
     id stored = [storage objectForKey:LCUpdaterBrowseSortDefaultsKey];
     return LCUpdaterBrowseSortFromStoredValue(
         LCUpdaterNormalizePreferenceIsValid(stored)

@@ -28,7 +28,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// Container for the Sources Overlay / dock-fallback entry. The
 /// plugin's own tab bar controller is built lazily on first
 /// selection, so attaching the overlay does not load the
-/// Installed / Sources lists at LiveContainer launch. The
+/// Installed / Browse lists at LiveContainer launch. The
 /// child is pinned to
 /// this controller's bounds (not its safe area): the host tab bar
 /// controller already insets this view / propagates the bottom
@@ -89,7 +89,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (!self.isViewLoaded) { return; }
     if (old) {
         // Segment switch dismisses the keyboard: the outgoing
-        // page (Installed/Sources/Tweaks search) must not keep
+        // page (Installed/Browse/Tweaks search) must not keep
         // first responder over the incoming page. Presented
         // sheets live outside old.view and are untouched.
         [old.view endEditing:YES];
@@ -393,6 +393,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (void)embedPluginTabsInNativeContainer:
     (LCUpdaterNativeTabViewController *)container;
 - (void)prepareManagerForDisplay:(UIViewController *)tabs;
+- (void)resetNativeContainerToInstalledForEntry;
 - (UITabBarController * _Nullable)findNativeHostTabBarController;
 - (BOOL)isSourcesHostController:(UIViewController *)controller;
 - (NSString *)nativeTabDiagTitle:(NSString * _Nullable)title;
@@ -1628,6 +1629,22 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
 }
 
+/// Entry default is Installed (page 0), not the last-used
+/// page: the container is reused across overlay visits and
+/// dock opens, so entry edges reset it explicitly. Called
+/// only on entry (overlay selection arriving on the host
+/// Sources tab, dock tap-open). In-plugin explicit jumps
+/// (onboarding to Browse, source management to Settings,
+/// Tweaks flows) and language-change rebuilds preserve
+/// their page and never pass through here.
+- (void)resetNativeContainerToInstalledForEntry {
+    _nativeTabContainer.initialInternalIndex = 0;
+    if (_nativeTabContainer.pluginTabs) {
+        _nativeTabContainer.pluginTabs.selectedIndex = 0;
+        [_nativeTabContainer syncPageSwitcher];
+    }
+}
+
 - (LCUpdaterNativeTabViewController *)makeNativeTabContainer {
     LCUpdaterNativeTabViewController *container =
         [[LCUpdaterNativeTabViewController alloc] init];
@@ -1679,7 +1696,7 @@ static void *LCUpdaterPluginTabsKVOContext =
        forControlEvents:UIControlEventValueChanged];
     container.pageSwitcher = switcher;
     // Tweaks "+" lives beside its search field (beta.15, like
-    // Sources), not in the switcher row.
+    // Browse), not in the switcher row.
     [container addChildViewController:tabs];
     tabs.view.translatesAutoresizingMaskIntoConstraints = NO;
     [container.view addSubview:tabs.view];
@@ -1689,9 +1706,9 @@ static void *LCUpdaterPluginTabsKVOContext =
         [switcher.topAnchor constraintEqualToAnchor:safe.topAnchor
                                             constant:8],
         [switcher.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
-                                                constant:20],
+                                                constant:16],
         [switcher.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
-                                                 constant:-20],
+                                                 constant:-16],
         [switcher.heightAnchor constraintEqualToConstant:36],
         [tabs.view.topAnchor constraintEqualToAnchor:switcher.bottomAnchor
                                             constant:8],
@@ -2762,6 +2779,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         if (selectedIndex == (NSInteger)sourcesIndex) {
             if (_nativeTabContainer.pluginTabs &&
                 !_nativePreparedForSelection) {
+                [self resetNativeContainerToInstalledForEntry];
                 [self prepareManagerForDisplay:
                     _nativeTabContainer.pluginTabs];
                 _nativePreparedForSelection = YES;
@@ -2817,6 +2835,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         if (sourcesSelected) {
             if (_nativeTabContainer.pluginTabs &&
                 !_nativePreparedForSelection) {
+                [self resetNativeContainerToInstalledForEntry];
                 [self prepareManagerForDisplay:
                     _nativeTabContainer.pluginTabs];
                 _nativePreparedForSelection = YES;
@@ -3092,6 +3111,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     UIViewController *root = [self nativeDockRootViewController];
     if (root) {
+        [self resetNativeContainerToInstalledForEntry];
         [self openEmbeddedNativeTabInRoot:root];
     }
 }
@@ -3698,7 +3718,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     __weak UIViewController *weakTabs = tabs;
     onboarding.onFinish = ^(BOOL goToSources) {
         if (goToSources) {
-            LCUpdaterPluginContainer(weakTabs).selectedIndex = 1; // Sources
+            LCUpdaterPluginContainer(weakTabs).selectedIndex = 1; // Browse
         }
     };
     // Mark seen only once it actually landed: a presentation
@@ -3721,7 +3741,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     UIImage *img3 = [UIImage systemImageNamed:@"puzzlepiece"];
     UIImage *img4 = [UIImage systemImageNamed:@"gearshape"];
     installed.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"Installed") image:img1 tag:0];
-    browse.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"Sources") image:img2 tag:1];
+    browse.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"Browse") image:img2 tag:1];
     tweaks.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"Tweaks") image:img3 tag:2];
     settings.tabBarItem = [[UITabBarItem alloc] initWithTitle:LCLocalized(@"Settings") image:img4 tag:3];
     UINavigationController *n2 = [[UINavigationController alloc] initWithRootViewController:installed];
@@ -3763,13 +3783,16 @@ static void *LCUpdaterPluginTabsKVOContext =
     tabs.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     tabs.view.opaque = YES;
     tabs.viewControllers = [self makePages];
+    // Entry default: Installed, not last-used (fresh sheet
+    // each presentation; explicit for clarity).
+    tabs.selectedIndex = 0;
     tabs.delegate = self;
     return tabs;
 }
 
 /// 1.5.1: every tab is an entry point. Selecting a tab — switching from
 /// another tab or re-tapping the current one — returns it to its root
-/// page (Installed / Sources / Tweaks / Settings main page).
+/// page (Installed / Browse / Tweaks / Settings main page).
 /// Animated NO: this is a tab switch, not a navigation. The pop runs
 /// synchronously at selection time, so programmatic flows that select a
 /// tab and then push (LCUpdaterOpenSourceManagement / Detail) are

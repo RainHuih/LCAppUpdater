@@ -295,7 +295,7 @@
         _badgeLabel = [[UILabel alloc] init];
         _badgeLabel.hidden = YES;
         _detailLabel = [[UILabel alloc] init];
-        _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
+        _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _detailLabel.textColor = [UIColor secondaryLabelColor];
         _detailLabel.numberOfLines = 1;
         _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -320,7 +320,8 @@
             [_detailLabel.leadingAnchor constraintEqualToAnchor:_titleLabel.leadingAnchor],
             [_detailLabel.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-4],
             [_detailLabel.topAnchor constraintEqualToAnchor:_titleLabel.bottomAnchor constant:2],
-            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8]
+            [_detailLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-8],
+            [self.contentView.heightAnchor constraintGreaterThanOrEqualToConstant:64]
         ]];
     }
     return self;
@@ -385,7 +386,7 @@
         // entries failed and why, instead of silently
         // counting only the successes.
         _errorLabel = [[UILabel alloc] init];
-        _errorLabel.font = LCScaledFont(13, UIFontWeightRegular);
+        _errorLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _errorLabel.textColor = [UIColor systemRedColor];
         _errorLabel.numberOfLines = 0;
         _errorLabel.adjustsFontForContentSizeCategory = YES;
@@ -430,7 +431,7 @@
             row.layoutMargins = UIEdgeInsetsMake(6, 12, 6, 12);
             row.layoutMarginsRelativeArrangement = YES;
             row.backgroundColor = [UIColor tertiarySystemFillColor];
-            row.layer.cornerRadius = 12;
+            row.layer.cornerRadius = 16;
             row.layer.cornerCurve = kCACornerCurveContinuous;
             row.tag = (NSInteger)i;
             UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
@@ -631,7 +632,7 @@
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _detailLabel = [[UILabel alloc] init];
-        _detailLabel.font = LCScaledFont(13, UIFontWeightRegular);
+        _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _detailLabel.textColor = [UIColor secondaryLabelColor];
         _detailLabel.textAlignment = NSTextAlignmentCenter;
         _detailLabel.numberOfLines = 0;

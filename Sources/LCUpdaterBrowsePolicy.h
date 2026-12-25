@@ -15,24 +15,34 @@ typedef NS_ENUM(NSInteger, LCUpdaterBrowseLayout) {
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterBrowseSort) {
-    /// Historical order: sources by name, apps by name within each source.
+    /// Historical order: sources by name, apps by name within each
+    /// source. Only an explicitly stored "default" selects this;
+    /// it is no longer the fallback for an absent preference.
     LCUpdaterBrowseSortDefault = 0,
-    /// Latest-version release date, newest first; undated entries last.
+    /// Latest-version release date, newest first; undated entries
+    /// last. The default for a user who has not chosen a sort.
     LCUpdaterBrowseSortRecent,
     /// App name A-Z (localized standard compare).
     LCUpdaterBrowseSortName
 };
 
-/// Parse stored preferences. Missing, unknown, or removed-layout values
-/// (legacy "cards") fall back to the defaults (list layout, default
-/// sort), so a saved Cards preference migrates to List on load.
+/// Parse stored preferences. Layout: missing, unknown, or
+/// removed-layout values (legacy "cards") fall back to list, so a
+/// saved Cards preference migrates to List on load. Sort: only the
+/// explicit stored values "default" / "recent" / "name" select
+/// that order — a user who chose Default Order keeps it — while a
+/// missing, non-string, or unknown value (never chosen, or a
+/// backup/sync restore that carried no sort) falls back to
+/// Recently Updated.
 FOUNDATION_EXPORT LCUpdaterBrowseLayout LCUpdaterBrowseLayoutFromStoredValue(
     id _Nullable stored);
 FOUNDATION_EXPORT LCUpdaterBrowseSort LCUpdaterBrowseSortFromStoredValue(
     id _Nullable stored);
 
 /// Canonical stored values ("list"/"grid3"/"grid4" and
-/// "default"/"recent"/"name"). Unknown enum values normalize to defaults.
+/// "default"/"recent"/"name"). Unknown enum values normalize to
+/// "list" / "default" respectively; saving is always an explicit
+/// choice, so a saved "default" is honoured on the next load.
 FOUNDATION_EXPORT NSString *LCUpdaterBrowseLayoutStoredValue(
     LCUpdaterBrowseLayout layout);
 FOUNDATION_EXPORT NSString *LCUpdaterBrowseSortStoredValue(
@@ -88,6 +98,10 @@ FOUNDATION_EXPORT LCUpdaterBrowseStateResolution *LCUpdaterResolveBrowseState(
 
 /// Persist and load browse preferences exclusively through injected storage.
 /// Existing defaults keys and stored values remain unchanged.
+/// Loading a sort never writes back: an absent key stays absent
+/// (config backup / cloud sync carry no sort, and restoring that
+/// absence yields Recently Updated), an explicit "default" stays
+/// untouched, and only an explicit user selection saves.
 FOUNDATION_EXPORT LCUpdaterBrowseLayout LCUpdaterLoadBrowseLayout(
     id<LCUpdaterPreferenceStorage> _Nullable storage);
 FOUNDATION_EXPORT void LCUpdaterSaveBrowseLayout(

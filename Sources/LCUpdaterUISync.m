@@ -352,11 +352,13 @@ static void LCSyncConfigureWarningCell(UITableViewCell *cell,
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
 }
 
-/// Centered 200x40 pill for the password form's action row.
-/// The full-width centered text row read as a giant button
-/// (Hui, beta.9); the cell keeps its inset-grouped card look
-/// and the pill sits inside it. Created once per cell (tag)
-/// and reconfigured on reuse by the view controller.
+/// Centered primary-action pill (password form, Enable row):
+/// hugs its title (plus spinner) up to a 340pt cap, 44pt
+/// tall, never edge-to-edge. The full-width centered text
+/// row read as a giant button (Hui, beta.9); the cell keeps
+/// its inset-grouped card look and the pill sits inside it.
+/// Created once per cell (tag) and reconfigured on reuse by
+/// the view controller.
 static UIButton *LCSyncActionButtonInCell(UITableViewCell *cell) {
     UIButton *button = (UIButton *)
         [cell.contentView viewWithTag:kLCSyncActionButtonTag];
@@ -372,8 +374,20 @@ static UIButton *LCSyncActionButtonInCell(UITableViewCell *cell) {
         [NSLayoutConstraint activateConstraints:@[
             [button.centerXAnchor
                 constraintEqualToAnchor:cell.contentView.centerXAnchor],
-            [button.widthAnchor constraintEqualToConstant:200],
-            [button.heightAnchor constraintEqualToConstant:40],
+            // Hug content, capped: the side inequalities also
+            // keep 16pt clear on narrow cells, where the cap
+            // alone would still touch the card edges.
+            [button.widthAnchor
+                constraintLessThanOrEqualToConstant:340],
+            [button.leadingAnchor
+                constraintGreaterThanOrEqualToAnchor:
+                    cell.contentView.leadingAnchor
+                                            constant:16],
+            [button.trailingAnchor
+                constraintLessThanOrEqualToAnchor:
+                    cell.contentView.trailingAnchor
+                                         constant:-16],
+            [button.heightAnchor constraintEqualToConstant:44],
             [button.topAnchor
                 constraintEqualToAnchor:cell.contentView.topAnchor
                                constant:8],
@@ -386,6 +400,41 @@ static UIButton *LCSyncActionButtonInCell(UITableViewCell *cell) {
     cell.detailTextLabel.text = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     return button;
+}
+
+/// Title/state for a primary-action pill. Active (valid or
+/// busy) is blue-filled; inactive is gray. Busy shows the
+/// configuration spinner. Enabled is separate from active:
+/// the Enable pill stays tappable while gray when the token
+/// is missing, so a tap can explain what to configure first.
+static void LCSyncConfigureActionButton(UIButton *button,
+                                        NSString *title,
+                                        BOOL active, BOOL busy,
+                                        BOOL enabled) {
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration filledButtonConfiguration];
+    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
+    config.background.cornerRadius = 22;
+    config.contentInsets =
+        NSDirectionalEdgeInsetsMake(0, 24, 0, 24);
+    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    config.title = title;
+    if (active) {
+        config.baseBackgroundColor = [UIColor systemBlueColor];
+        config.baseForegroundColor = [UIColor whiteColor];
+    } else {
+        config.baseBackgroundColor =
+            [UIColor tertiarySystemFillColor];
+        config.baseForegroundColor = [UIColor secondaryLabelColor];
+    }
+    config.showsActivityIndicator = busy;
+    button.configuration = config;
+    // After configuration: assigning it resets the title font.
+    button.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    button.enabled = enabled;
+    button.accessibilityLabel = title;
 }
 
 #pragma mark - Change / reset password form
@@ -630,33 +679,15 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 /// with a spinner; invalid is gray and disabled.
 - (void)configureActionButton:(UIButton *)button {
     BOOL valid = [self formValid];
-    UIButtonConfiguration *config =
-        [UIButtonConfiguration filledButtonConfiguration];
-    config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    config.background.cornerRadius = 20;
-    config.title = _busy
+    NSString *title = _busy
         ? LCLocalized(@"Working…")
         : (_mode == LCSyncPasswordModeChange
                ? LCLocalized(@"Change Password")
                : (_mode == LCSyncPasswordModeReset
                       ? LCLocalized(@"Reset Password")
                       : LCLocalized(@"Enable Cloud Sync")));
-    if (valid || _busy) {
-        config.baseBackgroundColor = [UIColor systemBlueColor];
-        config.baseForegroundColor = [UIColor whiteColor];
-    } else {
-        config.baseBackgroundColor =
-            [UIColor tertiarySystemFillColor];
-        config.baseForegroundColor = [UIColor secondaryLabelColor];
-    }
-    config.showsActivityIndicator = _busy;
-    button.configuration = config;
-    // After configuration: assigning it resets the title font.
-    button.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-    button.titleLabel.adjustsFontForContentSizeCategory = YES;
-    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    button.enabled = valid && !_busy;
-    button.accessibilityLabel = config.title;
+    LCSyncConfigureActionButton(button, title, valid || _busy,
+                                _busy, valid && !_busy);
 }
 
 - (void)refreshActionCell {
@@ -959,26 +990,16 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         return cell;
     }
     if (indexPath.section == 3) {
+        // Same primary pill as the password form, not a
+        // full-width centered text row.
         UITableViewCell *cell = [self dequeueCell:@"syncenable"
                                             style:UITableViewCellStyleDefault];
-        cell.textLabel.text = _busy ? LCLocalized(@"Enabling…")
-                                    : LCLocalized(@"Enable Cloud Sync");
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        BOOL valid = [self enableValid];
-        cell.textLabel.textColor = valid ? [UIColor systemBlueColor]
-                                         : [UIColor tertiaryLabelColor];
-        // Selectable while the token is missing so a tap can
-        // explain what to configure first.
-        cell.selectionStyle = (valid || (!LCSyncHasToken() && !_busy))
-            ? UITableViewCellSelectionStyleDefault
-            : UITableViewCellSelectionStyleNone;
-        if (_busy) {
-            UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
-                initWithActivityIndicatorStyle:
-                    UIActivityIndicatorViewStyleMedium];
-            [spinner startAnimating];
-            cell.accessoryView = spinner;
-        }
+        UIButton *button = LCSyncActionButtonInCell(cell);
+        [button removeTarget:self action:NULL
+            forControlEvents:UIControlEventTouchUpInside];
+        [button addTarget:self action:@selector(enableButtonTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [self configureEnableButton:button];
         _enableCell = cell;
         return cell;
     }
@@ -1019,15 +1040,30 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         _password = field.text ?: @"";
     }
     [_strengthView updateWithPassword:_password confirm:_confirm];
-    UITableViewCell *cell = _enableCell;
-    if (cell) {
-        BOOL valid = [self enableValid];
-        cell.textLabel.textColor = valid ? [UIColor systemBlueColor]
-                                         : [UIColor tertiaryLabelColor];
-        cell.selectionStyle = (valid || (!LCSyncHasToken() && !_busy))
-            ? UITableViewCellSelectionStyleDefault
-            : UITableViewCellSelectionStyleNone;
+    UIButton *button = (UIButton *)
+        [_enableCell.contentView viewWithTag:kLCSyncActionButtonTag];
+    if (button) {
+        [self configureEnableButton:button];
     }
+}
+
+- (void)enableButtonTapped:(UIButton *)button {
+    // enableTapped re-checks validity and explains a missing
+    // token, which is why the gray pill stays enabled then.
+    [self enableTapped];
+}
+
+/// Enable pill state, shared by cell creation and live
+/// refresh while typing. Busy keeps the blue fill with a
+/// spinner; invalid is gray, and disabled unless the token
+/// is missing (tap explains what to configure first).
+- (void)configureEnableButton:(UIButton *)button {
+    BOOL valid = [self enableValid];
+    NSString *title = _busy ? LCLocalized(@"Enabling…")
+                            : LCLocalized(@"Enable Cloud Sync");
+    LCSyncConfigureActionButton(
+        button, title, valid || _busy, _busy,
+        valid || (!LCSyncHasToken() && !_busy));
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)field {

@@ -61,14 +61,19 @@ int main(void) {
                         @"unknown layout falls back to list");
     failures += LCCheck(LCUpdaterBrowseLayoutFromStoredValue(@(2)) == LCUpdaterBrowseLayoutList,
                         @"non-string layout falls back to list");
-    failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(nil) == LCUpdaterBrowseSortDefault,
-                        @"missing sort defaults to default order");
+    failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(nil) == LCUpdaterBrowseSortRecent,
+                        @"missing sort defaults to recently updated");
+    failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"default") == LCUpdaterBrowseSortDefault,
+                        @"explicit default sort stays default order");
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"recent") == LCUpdaterBrowseSortRecent,
                         @"recent sort is accepted");
     failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"name") == LCUpdaterBrowseSortName,
                         @"name sort is accepted");
-    failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"unknown") == LCUpdaterBrowseSortDefault,
-                        @"unknown sort falls back to default order");
+    failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@"unknown") == LCUpdaterBrowseSortRecent,
+                        @"unknown sort falls back to recently updated");
+    failures += LCCheck(LCUpdaterBrowseSortFromStoredValue(@(2)) == LCUpdaterBrowseSortRecent &&
+                        LCUpdaterBrowseSortFromStoredValue([NSNull null]) == LCUpdaterBrowseSortRecent,
+                        @"non-string sort falls back to recently updated");
 
     NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
                                      @(LCUpdaterBrowseLayoutGrid)];
@@ -112,17 +117,33 @@ int main(void) {
     [storage removeObjectForKey:LCUpdaterBrowseLayoutDefaultsKey];
     [storage removeObjectForKey:LCUpdaterBrowseSortDefaultsKey];
     failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList &&
-                        LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortDefault,
-                        @"removed preference keys fall back to defaults");
+                        LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
+                        @"removed preference keys fall back to list and recently updated");
+    // Loading never writes the sort back: an absent key (never
+    // chose, or a backup/sync restore carrying no sort) stays
+    // absent instead of becoming an explicit choice.
+    failures += LCCheck(storage.values[LCUpdaterBrowseSortDefaultsKey] == nil,
+                        @"missing sort loads as recent without writing back");
+    // An explicit Default Order choice is respected and untouched.
+    LCUpdaterSaveBrowseSort(storage, LCUpdaterBrowseSortDefault);
+    failures += LCCheck(LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortDefault &&
+                        [storage.values[LCUpdaterBrowseSortDefaultsKey]
+                            isEqualToString:@"default"],
+                        @"explicitly saved default sort stays default order");
+    storage.values[LCUpdaterBrowseSortDefaultsKey] = @"not-a-sort";
+    failures += LCCheck(LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent &&
+                        [storage.values[LCUpdaterBrowseSortDefaultsKey]
+                            isEqualToString:@"not-a-sort"],
+                        @"invalid sort loads as recent without overwriting storage");
     storage.values[LCUpdaterBrowseLayoutDefaultsKey] = @(1);
     storage.values[LCUpdaterBrowseSortDefaultsKey] = @NO;
     failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList &&
-                        LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortDefault,
+                        LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
                         @"wrong-type and false stored preferences fall back safely");
     storage.values[LCUpdaterBrowseLayoutDefaultsKey] = @"not-a-layout";
     storage.values[LCUpdaterBrowseSortDefaultsKey] = [NSNull null];
     failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList &&
-                        LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortDefault,
+                        LCUpdaterLoadBrowseSort(storage) == LCUpdaterBrowseSortRecent,
                         @"unknown and null stored preferences fall back safely");
     storage.values[LCUpdaterBrowseLayoutDefaultsKey] = @"cards";
     failures += LCCheck(LCUpdaterLoadBrowseLayout(storage) == LCUpdaterBrowseLayoutList,
@@ -131,7 +152,7 @@ int main(void) {
                             isEqualToString:@"list"],
                         @"saved cards preference migrates to stored list");
     failures += LCCheck(LCUpdaterLoadBrowseLayout(nil) == LCUpdaterBrowseLayoutList &&
-                        LCUpdaterLoadBrowseSort(nil) == LCUpdaterBrowseSortDefault,
+                        LCUpdaterLoadBrowseSort(nil) == LCUpdaterBrowseSortRecent,
                         @"nil storage falls back without touching host defaults");
     failures += LCCheck([LCUpdaterBrowseLayoutDefaultsKey isEqualToString:@"LCAppUpdaterBrowseLayout"] &&
                         [LCUpdaterBrowseSortDefaultsKey isEqualToString:@"LCAppUpdaterBrowseSort"],

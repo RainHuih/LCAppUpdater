@@ -1361,12 +1361,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         NSLayoutYAxisAnchor *bottom =
             (tabBar && !tabBar.hidden) ? tabBar.topAnchor
                                        : host.safeAreaLayoutGuide.bottomAnchor;
+        // Primary CTA capped at 340pt and centered, not
+        // edge-to-edge on wide screens; on narrow screens it
+        // keeps >=16pt side margins, i.e. its width is
+        // min(340, container - 32). The container-width
+        // equality sits below required priority so the 340
+        // cap and the margin inequalities win where they bind.
+        NSLayoutConstraint *stickyWidth =
+            [_stickyButton.widthAnchor
+                constraintEqualToAnchor:bar.contentView.widthAnchor
+                               constant:-32];
+        stickyWidth.priority = UILayoutPriorityDefaultHigh;
         [NSLayoutConstraint activateConstraints:@[
             [bar.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
             [bar.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
             [bar.bottomAnchor constraintEqualToAnchor:bottom],
-            [_stickyButton.leadingAnchor constraintEqualToAnchor:bar.contentView.leadingAnchor constant:20],
-            [_stickyButton.trailingAnchor constraintEqualToAnchor:bar.contentView.trailingAnchor constant:-20],
+            [_stickyButton.centerXAnchor
+                constraintEqualToAnchor:bar.contentView.centerXAnchor],
+            [_stickyButton.widthAnchor
+                constraintLessThanOrEqualToConstant:340],
+            [_stickyButton.leadingAnchor
+                constraintGreaterThanOrEqualToAnchor:
+                    bar.contentView.leadingAnchor constant:16],
+            [_stickyButton.trailingAnchor
+                constraintLessThanOrEqualToAnchor:
+                    bar.contentView.trailingAnchor constant:-16],
+            stickyWidth,
             [_stickyButton.topAnchor constraintEqualToAnchor:bar.contentView.topAnchor constant:8],
             [_stickyButton.bottomAnchor constraintEqualToAnchor:bar.contentView.bottomAnchor constant:-8],
             [_stickyButton.heightAnchor constraintEqualToConstant:44]

@@ -156,6 +156,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     NSMutableArray<LCUpdaterCardAction *> *_actions;
     NSMutableArray<UITextField *> *_textFields;
     NSMutableArray<UIButton *> *_buttons;
+    UIStackView *_buttonsStack;
     UIStackView *_contentStack;
     BOOL _resolved;
     NSLayoutConstraint *_buttonsBottom;
@@ -237,6 +238,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
         self->_actions = nil;
         self->_textFields = nil;
         self->_buttons = nil;
+        self->_buttonsStack = nil;
     };
     if (!self.presentingViewController && !self.isBeingPresented) {
         // Dismissing a controller that is not presented may
@@ -298,6 +300,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
         [_buttons addObject:[self buttonForAction:ok]];
     }
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:_buttons];
+    _buttonsStack = buttons;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
     buttons.spacing = 12;
     if (_buttons.count <= 2) {
@@ -308,20 +311,31 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     }
     [self.view addSubview:buttons];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    // Action row capped at 340 and centered (wide sheets / iPad
+    // no longer stretch buttons edge to edge); the 750-priority
+    // preferred width still fills safe-32 on narrow screens, so
+    // margins stay >= 16 and <=2 buttons share the row equally
+    // (FillEqually above), >2 stack at the same capped width.
+    NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
+        constraintEqualToAnchor:safe.widthAnchor constant:-32];
+    buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     _buttonsBottom = [buttons.bottomAnchor
         constraintEqualToAnchor:safe.bottomAnchor constant:-16];
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
-        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-14],
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
         [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
         [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
-        [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+        [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
+        buttonsPreferredWidth,
         _buttonsBottom,
     ]];
     for (UIButton *button in _buttons) {
@@ -372,12 +386,24 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     // stack directly so long messages size the card (and scroll
     // only when the detent caps it).
     CGSize fitting = [_contentStack systemLayoutSizeFittingSize:
-        CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
+        CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
         withHorizontalFittingPriority:UILayoutPriorityRequired
         verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
     CGFloat buttonHeight = LCScaledValue(50);
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
         : _buttons.count * buttonHeight + (_buttons.count - 1) * 12;
+    // Measure the action row at its capped width: a long title
+    // that wraps at 340 (wide sheet) grows past the fixed-height
+    // formula, and the detent must grow with it.
+    if (_buttonsStack) {
+        CGSize buttonsFitting = [_buttonsStack
+            systemLayoutSizeFittingSize:
+                CGSizeMake(MIN(340, width - 32),
+                           UILayoutFittingCompressedSize.height)
+            withHorizontalFittingPriority:UILayoutPriorityRequired
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        buttonsHeight = MAX(buttonsHeight, ceil(buttonsFitting.height));
+    }
     CGFloat total = 20 + ceil(fitting.height) + 14 + buttonsHeight + 16 + 12;
     if (fabs(self.preferredContentSize.height - total) > 8) {
         [UIView performWithoutAnimation:^{
@@ -1216,7 +1242,7 @@ UIView *LCUpdaterPillRowWithControl(UIScrollView *pillScrollView,
         [pillScrollView.topAnchor constraintEqualToAnchor:row.topAnchor],
         [pillScrollView.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
         [pillScrollView.trailingAnchor constraintEqualToAnchor:control.leadingAnchor constant:-8],
-        [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-14],
+        [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-16],
         [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor]
     ]];
     return row;
@@ -1345,7 +1371,7 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.layoutMargins = margins;
     cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
-    cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
+    cell.detailTextLabel.font = LCScaledFont(12, UIFontWeightRegular);
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
@@ -1393,8 +1419,8 @@ UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
     height.priority = UILayoutPriorityRequired;
     [NSLayoutConstraint activateConstraints:@[
         height,
-        [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:14],
-        [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-14],
+        [stack.leadingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.trailingAnchor constant:-16],
         [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:2],
         [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-2]
     ]];
@@ -3144,8 +3170,8 @@ void LCStyleCurrentBadge(UILabel *badge) {
     badge.adjustsFontSizeToFitWidth = YES;
     badge.minimumScaleFactor = 0.5;
     badge.baselineAdjustment = UIBaselineAdjustmentAlignCenters;
-    badge.textColor = [UIColor systemGreenColor];
-    badge.backgroundColor = [[UIColor systemGreenColor] colorWithAlphaComponent:0.14];
+    badge.textColor = [UIColor secondaryLabelColor];
+    badge.backgroundColor = [UIColor tertiarySystemFillColor];
     badge.layer.cornerRadius = 10.0;
     badge.clipsToBounds = YES;
 }
@@ -3799,7 +3825,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     [spinner startAnimating];
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(20, UIFontWeightBold);
+    title.font = LCScaledFont(19, UIFontWeightBold);
     title.textColor = [UIColor labelColor];
     title.textAlignment = NSTextAlignmentCenter;
     title.numberOfLines = 2;
@@ -3807,7 +3833,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     title.text = self.cardTitle;
     UILabel *message = [[UILabel alloc] init];
     message.translatesAutoresizingMaskIntoConstraints = NO;
-    message.font = LCScaledFont(13, UIFontWeightRegular);
+    message.font = LCScaledFont(12, UIFontWeightRegular);
     message.textColor = [UIColor secondaryLabelColor];
     message.textAlignment = NSTextAlignmentCenter;
     message.numberOfLines = 3;
@@ -3833,11 +3859,14 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24],
-        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
-        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-24],
         [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:160],
+        // Hug/center via the stack alignment; cap matches the
+        // other card-dialog action buttons.
+        [cancel.widthAnchor constraintLessThanOrEqualToConstant:340],
     ]];
 }
 - (void)cancelTapped {
@@ -4201,14 +4230,30 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _stack = stack;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
+    // Center alignment only centers the button row: the header
+    // is pinned to the full stack width below, so ring/text
+    // layout is unchanged. Button row capped at 340 centered
+    // (single Close, or Background+Pause+Cancel sharing the
+    // capped row with Background flexing); the 750-priority
+    // preferred width fills the stack on narrow screens, where
+    // the 20pt stack margins keep >= 16. Row height stays the
+    // equal LCScaledValue(44) set above.
+    stack.alignment = UIStackViewAlignmentCenter;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
+        constraintEqualToAnchor:stack.widthAnchor];
+    buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
         [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
+        [header.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
+        [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [buttons.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor],
+        buttonsPreferredWidth,
     ]];
     [self refreshProgress];
     __weak typeof(self) weakSelf = self;
@@ -4272,7 +4317,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         // view let the sheet detent grow far past the content
         // (huge empty card, Hui 2026-12-25). 20 top + stack +
         // 16 bottom; hard cap keeps it a compact card even at
-        // large Dynamic Type.
+        // large Dynamic Type. Fitting width stays width-40
+        // (20pt stack margins); the 340 button-row cap lives
+        // inside the stack and does not change its height
+        // (row height is fixed at LCScaledValue(44)).
         CGSize fitting = [_stack systemLayoutSizeFittingSize:
             CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
@@ -8010,7 +8058,7 @@ UIView *LCMakeTabHeader(CGFloat width,
         config.title = title;
         config.titleLineBreakMode = NSLineBreakByWordWrapping;
         config.imagePadding = 8;
-        config.contentInsets = NSDirectionalEdgeInsetsMake(10, 12, 10, 12);
+        config.contentInsets = NSDirectionalEdgeInsetsMake(12, 16, 12, 16);
         config.baseForegroundColor = [UIColor labelColor];
         button.configuration = config;
         button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
@@ -8021,7 +8069,7 @@ UIView *LCMakeTabHeader(CGFloat width,
                                                  forAxis:UILayoutConstraintAxisVertical];
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
         button.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
-        button.layer.cornerRadius = 10;
+        button.layer.cornerRadius = 16;
         button.layer.cornerCurve = kCACornerCurveContinuous;
         button.accessibilityLabel = accessibleTitle;
         button.accessibilityHint = LCLocalized(@"Tap to open this source's details");
@@ -8050,8 +8098,8 @@ UIView *LCMakeTabHeader(CGFloat width,
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [wrap addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [stack.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [stack.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:4],
         [stack.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-2]
     ]];
@@ -8806,7 +8854,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 12;
+    card.layer.cornerRadius = 16;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     UIImageView *icon = LCMakeAppIconView();
     LCApplyIcon(icon, installed.icon);
@@ -8828,7 +8876,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     title.text = name.length ? name : (installed.displayName ?: LCLocalized(@"App"));
     UILabel *tagline = [[UILabel alloc] init];
     tagline.translatesAutoresizingMaskIntoConstraints = NO;
-    tagline.font = LCScaledFont(13, UIFontWeightRegular);
+    tagline.font = LCScaledFont(12, UIFontWeightRegular);
     tagline.textColor = [UIColor secondaryLabelColor];
     tagline.numberOfLines = 3;
     tagline.adjustsFontForContentSizeCategory = YES;
@@ -8884,7 +8932,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     UILabel *metaLine = [[UILabel alloc] init];
     metaLine.translatesAutoresizingMaskIntoConstraints = NO;
-    metaLine.font = LCScaledFont(12.5, UIFontWeightRegular);
+    metaLine.font = LCScaledFont(12, UIFontWeightRegular);
     metaLine.textColor = [UIColor secondaryLabelColor];
     metaLine.numberOfLines = 1;
     metaLine.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -8905,7 +8953,7 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     }
     UILabel *status = [[UILabel alloc] init];
     status.translatesAutoresizingMaskIntoConstraints = NO;
-    status.font = LCScaledFont(13, UIFontWeightSemibold);
+    status.font = LCScaledFont(12, UIFontWeightSemibold);
     status.textColor = [UIColor systemBlueColor];
     status.adjustsFontForContentSizeCategory = YES;
     status.numberOfLines = 1;
@@ -9024,8 +9072,8 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [icon.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
     ]];

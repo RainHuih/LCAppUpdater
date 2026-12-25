@@ -284,6 +284,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UISearchBar *_searchBar;
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
+    UILabel *_summaryLabel;
     UIScrollView *_pillScrollView;
     UIStackView *_pillStack;
     NSLayoutConstraint *_pillScrollHeight;
@@ -320,6 +321,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL _provisionalSnapshot;
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
+    /// Set when a refresh control actually ends (manual
+    /// completion, watchdog expiry, deferred final snapshot);
+    /// the next settled overscroll clamp animates instead of
+    /// jumping, standing in for the endRefreshing snap-back
+    /// that applyFilter's exact offset restore cancels.
+    BOOL _refreshJustEnded;
+    BOOL _clampingOverscroll; // re-entry guard (layout pass)
     NSDate *_lastContentLoadCompletion;
     LCUpdaterSnapshot *_pendingSnapshotApply;
     BOOL _pendingSnapshotProvisional;
@@ -333,8 +341,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    // Catalog page title. Source-management strings below
+    // (Add Source, Import Sources, "Sources are empty", ...)
+    // stay source concepts; only this page is Browse.
     self.title = LCUpdaterIsNativeEmbedded(self)
-        ? nil : LCLocalized(@"Sources");
+        ? nil : LCLocalized(@"Browse");
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     if (!LCUpdaterIsNativeEmbedded(self)) {
         self.navigationItem.leftBarButtonItem = LCSymbolBarItem(@"xmark", LCLocalized(@"Close"), self, @selector(close));
@@ -467,6 +478,35 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     ]];
     _errorContainer.hidden = YES;
 
+    // Catalog summary line above the pill row: total apps
+    // across enabled sources · enabled source count (not the
+    // search/pill-filtered count, so typing or switching pills
+    // never rewrites it). Always present with its text set, so
+    // progressive snapshots only swap the numbers in place —
+    // the row height, and with it the collapser's content
+    // inset, never changes under the list.
+    _summaryLabel = [[UILabel alloc] init];
+    _summaryLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    _summaryLabel.textColor = [UIColor secondaryLabelColor];
+    _summaryLabel.numberOfLines = 1;
+    _summaryLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _summaryLabel.adjustsFontForContentSizeCategory = YES;
+    _summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *summaryRow = [[UIView alloc] init];
+    summaryRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [summaryRow addSubview:_summaryLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [_summaryLabel.leadingAnchor
+            constraintEqualToAnchor:summaryRow.leadingAnchor constant:16],
+        [_summaryLabel.trailingAnchor
+            constraintEqualToAnchor:summaryRow.trailingAnchor constant:-16],
+        [_summaryLabel.topAnchor
+            constraintEqualToAnchor:summaryRow.topAnchor],
+        [_summaryLabel.bottomAnchor
+            constraintEqualToAnchor:summaryRow.bottomAnchor]
+    ]];
+    [self refreshSummaryLabel];
+
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
     UIView *pillRow = LCUpdaterPillRowWithControl(_pillScrollView, _sortLayoutControl);
 
@@ -490,7 +530,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         searchRow.translatesAutoresizingMaskIntoConstraints = NO;
         [topRows addObject:searchRow];
     }
-    [topRows addObjectsFromArray:@[_headerContainer, pillRow, _errorContainer]];
+    [topRows addObjectsFromArray:@[_headerContainer, summaryRow, pillRow, _errorContainer]];
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
@@ -765,6 +805,29 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }
 }
 
+/// Summary counts from the current snapshot's enabled
+/// sources (_sources): every catalog app they carry, not the
+/// filtered/shown subset. Text-only, set only on change, and
+/// called from applyFilter ahead of its content-key early
+/// return, so a progressive snapshot that changes only other
+/// sources' counts still updates the line without a reload.
+/// A deduped snapshot needs no call: the display signature
+/// covers each status's enabled flag and app count, so equal
+/// signature means equal counts. Never calls back into
+/// applyFilter/applySnapshot, so it cannot loop.
+- (void)refreshSummaryLabel {
+    NSUInteger totalApps = 0;
+    for (LCSourceStatus *status in _sources) {
+        totalApps += status.apps.count;
+    }
+    NSString *text = LCLocalizedFormat(@"%lu apps · %lu sources",
+                                       (unsigned long)totalApps,
+                                       (unsigned long)_sources.count);
+    if (![text isEqualToString:_summaryLabel.text]) {
+        _summaryLabel.text = text;
+    }
+}
+
 - (void)refreshWarningHeader {
     for (UIView *subview in [_headerContainer.subviews copy]) {
         [subview removeFromSuperview];
@@ -797,8 +860,85 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 /// stop the spinner while the forced build is still running.
 - (void)endRefreshingUnlessManualRefreshInFlight {
     if (_manualRefreshInFlight) { return; }
+    if (_tableRefresh.isRefreshing ||
+        _collectionRefresh.isRefreshing) {
+        _refreshJustEnded = YES;
+    }
     [_tableRefresh endRefreshing];
     [_collectionRefresh endRefreshing];
+}
+
+/// Pull-refresh blank gap: applyFilter restores the exact
+/// captured offset, overscroll included, inside
+/// performWithoutAnimation. Mid-refresh that holds the list
+/// under the spinner, but on the final apply it re-applies
+/// the overscroll position after endRefreshing and cancels
+/// UIKit's snap-back, stranding a blank band between the
+/// pill bar and the list (worse when the final snapshot was
+/// deferred: the restore lands mid-snap-back and freezes
+/// it). Once settled — no manual refresh, no provisional
+/// paint, neither control refreshing, finger off the list —
+/// clamp both scroll views to the resting top. Animated
+/// when a refresh control just ended (the snap-back the
+/// restore cancelled); instant for a stale gap found later
+/// and for the hidden/off-window view, where nobody sees a
+/// jump. Short content needs no special case: its resting
+/// offset is the same -adjustedContentInset.top. Scroll-to-
+/// top already lands exactly there, so this is a no-op for
+/// filter/sort/layout changes, and the collapser only counts
+/// travel above the resting top, so the animated return
+/// moves the header exactly as a natural bounce-back would.
+- (void)clampOverscrollIfSettled {
+    if (_clampingOverscroll || !self.isViewLoaded ||
+        !_tableView || !_collectionView ||
+        _manualRefreshInFlight || _provisionalSnapshot ||
+        _tableRefresh.isRefreshing ||
+        _collectionRefresh.isRefreshing) {
+        return;
+    }
+    _clampingOverscroll = YES;
+    if (_refreshJustEnded) {
+        // Settle the header height / top inset first: pills
+        // or the warning row may have just changed height,
+        // and the collapser normalises a refresh-inflated
+        // inset only on a layout pass. A width change
+        // re-enters applyFilter; the guard above keeps that
+        // from recursing into here, and this outer call
+        // clamps after it returns. Skipped otherwise so
+        // first paint in viewDidLoad never forces layout.
+        [self.view layoutIfNeeded];
+    }
+    BOOL animate = _refreshJustEnded;
+    BOOL heldByFinger = NO;
+    for (UIScrollView *scrollView in
+             @[_tableView, _collectionView]) {
+        CGFloat minY = -scrollView.adjustedContentInset.top;
+        if (scrollView.contentOffset.y >= minY - 0.5) {
+            continue;
+        }
+        if (scrollView.isDragging || scrollView.isTracking) {
+            // Finger still down (refresh finished mid-pull):
+            // never fight the pull. Keep _refreshJustEnded so
+            // the first apply after release still animates;
+            // the natural bounce-back may settle it first.
+            heldByFinger = YES;
+            continue;
+        }
+        if (scrollView.isDecelerating && !animate) {
+            continue; // bounce-back already returning to top
+        }
+        CGPoint target = CGPointMake(scrollView.contentOffset.x,
+                                     minY);
+        if (animate && !scrollView.hidden && scrollView.window) {
+            [scrollView setContentOffset:target animated:YES];
+        } else {
+            scrollView.contentOffset = target;
+        }
+    }
+    if (!heldByFinger) {
+        _refreshJustEnded = NO;
+    }
+    _clampingOverscroll = NO;
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
@@ -968,6 +1108,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             !_manualRefreshInFlight) {
             [self applyFilter];
         }
+        // Deduped final snapshot (refresh changed nothing):
+        // no reload/restore runs, so clamp here or the
+        // overscroll gap survives the refresh that ended
+        // above. No-op when applyFilter already clamped.
+        [self clampOverscrollIfSettled];
         return; // badge-poll tick with no display change
     }
     _lastDisplaySignature = signature;
@@ -1032,7 +1177,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }
 }
 
-/// Cache-first load mirroring Installed (beta.2): Sources
+/// Cache-first load mirroring Installed (beta.2): Browse
 /// only applied latestSnapshot, so cold open / an empty
 /// timed-out snapshot sat on All (0) / "Sources are empty"
 /// until a manual pull finished a full forced refresh.
@@ -1166,6 +1311,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             return;
         }
         controller->_manualRefreshInFlight = NO;
+        if (controller->_tableRefresh.isRefreshing ||
+            controller->_collectionRefresh.isRefreshing) {
+            controller->_refreshJustEnded = YES;
+        }
         [controller->_tableRefresh endRefreshing];
         [controller->_collectionRefresh endRefreshing];
         [controller applyFilter];
@@ -1682,6 +1831,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 
 - (void)applyFilter {
+    // Summary first: the content-key fast path below can return
+    // without reloading when only other sources changed, and
+    // the counts must still track the latest snapshot.
+    [self refreshSummaryLabel];
     // Search/filter/selection changes can change which group a
     // row resolves over; a merged resolution cached under the old
     // filter must not install from a now-excluded source.
@@ -1877,13 +2030,19 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         [entryContentKeys isEqualToArray:
             _lastReloadedEntryContentKeys]) {
         // No reload: focused control (if any) stays put.
+        // Still clamp a settled overscroll gap: this skip is
+        // a final-apply path too (refresh changed nothing
+        // visible), and no restore below will run. Guarded
+        // inside, so progressive applies mid-pull skip it.
+        [self clampOverscrollIfSettled];
         return;
     }
     // No-animation reload + offset preservation: progressive
     // snapshot applies during pull-refresh otherwise animated
     // cell swaps under the spinner (row ghosting) and let
-    // reloadData shift the offset. Overscroll (spinner) is
-    // left to the refresh control.
+    // reloadData shift the offset. Overscroll is restored
+    // exactly below, then clampOverscrollIfSettled removes
+    // it once the refresh has actually ended.
     CGPoint tableOffset = _tableView.contentOffset;
     CGPoint collectionOffset = _collectionView.contentOffset;
     BOOL scrollToTop = _scrollToTopOnNextReload;
@@ -1941,6 +2100,15 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                 collectionOffset.x, MIN(collectionOffset.y, maxY));
         }
     }];
+    // After reloadData + exact restore: if the refresh just
+    // ended, the restored overscroll would strand the blank
+    // gap (restore cancelled the snap-back); clamp it back
+    // to the resting top, animated. Mid-refresh/provisional
+    // applies return inside the helper, preserving the
+    // spinner hold. Also covers content shorter than the
+    // viewport, whose restore caps at the resting top but
+    // keeps any captured overscroll below it.
+    [self clampOverscrollIfSettled];
     _lastReloadedEntryKeys = entryKeys;
     _lastReloadedEntryContentKeys = entryContentKeys;
     if (focusedInstallKey.length > 0) {
@@ -2563,7 +2731,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     _textView.autocorrectionType = UITextAutocorrectionTypeNo;
     _textView.keyboardType = UIKeyboardTypeURL;
     _textView.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    _textView.layer.cornerRadius = 12;
+    _textView.layer.cornerRadius = 16;
     _textView.layer.cornerCurve = kCACornerCurveContinuous;
     _textView.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
     _textView.delegate = self;
@@ -2640,11 +2808,11 @@ LCUpdaterDetectSourcesInText(NSString *text) {
         [_scrollView.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor],
         [_scrollView.topAnchor constraintEqualToAnchor:guide.topAnchor],
         [_scrollView.bottomAnchor constraintEqualToAnchor:guide.bottomAnchor],
-        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-20],
+        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
         [stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
         [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16],
-        [stack.widthAnchor constraintEqualToAnchor:_scrollView.frameLayoutGuide.widthAnchor constant:-40],
+        [stack.widthAnchor constraintEqualToAnchor:_scrollView.frameLayoutGuide.widthAnchor constant:-32],
         [_segmented.heightAnchor constraintGreaterThanOrEqualToConstant:36],
         [_textView.heightAnchor constraintGreaterThanOrEqualToConstant:56],
         [_textView.heightAnchor constraintLessThanOrEqualToConstant:120],

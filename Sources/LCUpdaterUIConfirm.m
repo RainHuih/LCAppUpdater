@@ -109,7 +109,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [_skipButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [_skipButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [_skipButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [_skipButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [iconCircle.widthAnchor constraintEqualToConstant:88],
         [iconCircle.heightAnchor constraintEqualToConstant:88],
@@ -124,8 +124,8 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
         [stack.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [_dots.bottomAnchor constraintEqualToAnchor:_nextButton.topAnchor constant:-20],
         [_dots.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_nextButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:24],
-        [_nextButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-24],
+        [_nextButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [_nextButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [_nextButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
         [_nextButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
     ]];
@@ -157,13 +157,10 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
         self.view.accessibilityLabel = LCLocalizedFormat(@"Step %lu of %lu",
             (unsigned long)(step + 1), (unsigned long)[self steps].count);
     };
-    if (animated) {
-        [UIView transitionWithView:self.view duration:0.25
-                           options:UIViewAnimationOptionTransitionCrossDissolve
-                        animations:apply completion:nil];
-    } else {
-        apply();
-    }
+    // Instant step change (UI plan: no crossfade in UI paths);
+    // `animated` kept for call-site compatibility.
+    (void)animated;
+    apply();
 }
 
 - (void)nextTapped {
@@ -234,7 +231,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     chip.layer.cornerCurve = kCACornerCurveContinuous;
     UILabel *label = [[UILabel alloc] init];
     label.translatesAutoresizingMaskIntoConstraints = NO;
-    label.font = LCScaledMono(13, UIFontWeightSemibold);
+    label.font = LCScaledMono(12, UIFontWeightSemibold);
     label.textColor = highlighted ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor];
     label.numberOfLines = 1;
     label.lineBreakMode = NSLineBreakByTruncatingMiddle;
@@ -298,7 +295,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     title.accessibilityTraits = UIAccessibilityTraitHeader;
     UILabel *subtitle = [[UILabel alloc] init];
     subtitle.translatesAutoresizingMaskIntoConstraints = NO;
-    subtitle.font = LCScaledFont(13, UIFontWeightRegular);
+    subtitle.font = LCScaledFont(12, UIFontWeightRegular);
     subtitle.textColor = [UIColor secondaryLabelColor];
     subtitle.numberOfLines = 1;
     subtitle.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -361,7 +358,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         if (self.metaLine.length) {
             UILabel *meta = [[UILabel alloc] init];
             meta.translatesAutoresizingMaskIntoConstraints = NO;
-            meta.font = LCScaledFont(13, UIFontWeightRegular);
+            meta.font = LCScaledFont(12, UIFontWeightRegular);
             meta.textColor = [UIColor secondaryLabelColor];
             meta.numberOfLines = 1;
             meta.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -395,7 +392,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     } else if (self.metaLine.length) {
         UILabel *meta = [[UILabel alloc] init];
         meta.translatesAutoresizingMaskIntoConstraints = NO;
-        meta.font = LCScaledFont(13, UIFontWeightRegular);
+        meta.font = LCScaledFont(12, UIFontWeightRegular);
         meta.textColor = [UIColor secondaryLabelColor];
         meta.numberOfLines = 0;
         meta.adjustsFontForContentSizeCategory = YES;
@@ -425,7 +422,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         backupIcon.translatesAutoresizingMaskIntoConstraints = NO;
         UILabel *backup = [[UILabel alloc] init];
         backup.translatesAutoresizingMaskIntoConstraints = NO;
-        backup.font = LCScaledFont(13, UIFontWeightRegular);
+        backup.font = LCScaledFont(12, UIFontWeightRegular);
         backup.textColor = self.backupStatusWarning
             ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
         backup.numberOfLines = 0;
@@ -449,7 +446,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         notes.editable = NO;
         notes.selectable = YES;
         notes.backgroundColor = [UIColor secondarySystemBackgroundColor];
-        notes.layer.cornerRadius = 14;
+        notes.layer.cornerRadius = 16;
         notes.layer.cornerCurve = kCACornerCurveContinuous;
         notes.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
         notes.attributedText = self.notesText;
@@ -518,10 +515,10 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
-        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
-        [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
         [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(50)],
         [stack.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-14]
@@ -545,7 +542,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     }
     if (_notesView && _notesHeight) {
         CGFloat fitting = [_notesView sizeThatFits:
-            CGSizeMake(width - 40, CGFLOAT_MAX)].height;
+            CGSizeMake(width - 32, CGFLOAT_MAX)].height;
         CGFloat height = MIN(MAX(ceil(fitting), LCScaledValue(44)), LCScaledValue(180));
         _notesView.scrollEnabled = fitting > height + 1 ||
             CGRectGetHeight(_notesView.bounds) < height - 1;

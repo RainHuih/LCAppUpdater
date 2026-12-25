@@ -253,10 +253,11 @@ static void LCUpdaterStorageDeleteItems(
     self.title = LCLocalized(@"Storage");
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 52;
-    // Room for the pinned Clean Selected bar.
-    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 88, 0);
+    // Room for the pinned Clean Selected bar (44 button +
+    // 10+10 padding + 16 clearance above the bar).
+    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 80, 0);
     self.tableView.verticalScrollIndicatorInsets =
-        UIEdgeInsetsMake(0, 0, 88, 0);
+        UIEdgeInsetsMake(0, 0, 80, 0);
     _selected = [NSMutableSet set];
     _collapsedGroups = [NSMutableSet set];
     _refreshItem = [[UIBarButtonItem alloc]
@@ -299,6 +300,14 @@ static void LCUpdaterStorageDeleteItems(
            forControlEvents:UIControlEventTouchUpInside];
     [bar.contentView addSubview:_cleanButton];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    // Cap the button at 340 wide, centered, instead of
+    // stretching full-width on wide screens. The equal-width
+    // constraint sits one priority below required so the
+    // required >=16 margins win on narrow screens, giving
+    // width = min(340, container - 32).
+    NSLayoutConstraint *cleanWidth =
+        [_cleanButton.widthAnchor constraintEqualToConstant:340];
+    cleanWidth.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [bar.trailingAnchor
@@ -307,13 +316,18 @@ static void LCUpdaterStorageDeleteItems(
         [_cleanButton.topAnchor
             constraintEqualToAnchor:bar.contentView.topAnchor
                            constant:10],
+        [_cleanButton.centerXAnchor
+            constraintEqualToAnchor:bar.contentView.centerXAnchor],
         [_cleanButton.leadingAnchor
-            constraintEqualToAnchor:bar.contentView.leadingAnchor
-                           constant:16],
+            constraintGreaterThanOrEqualToAnchor:bar.contentView.leadingAnchor
+                                        constant:16],
         [_cleanButton.trailingAnchor
-            constraintEqualToAnchor:bar.contentView.trailingAnchor
-                           constant:-16],
-        [_cleanButton.heightAnchor constraintEqualToConstant:52],
+            constraintLessThanOrEqualToAnchor:bar.contentView.trailingAnchor
+                                     constant:-16],
+        [_cleanButton.widthAnchor
+            constraintLessThanOrEqualToConstant:340],
+        cleanWidth,
+        [_cleanButton.heightAnchor constraintEqualToConstant:44],
         [_cleanButton.bottomAnchor
             constraintEqualToAnchor:safe.bottomAnchor constant:-10],
     ]];

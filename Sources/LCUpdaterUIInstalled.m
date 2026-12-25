@@ -28,6 +28,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterInstalledFilter) {
     LCUpdaterInstalledFilterUnmatched,
 };
 
+/// Table section identity. The grid stays flat (updates
+/// first, via the grouped _items order) so its index paths
+/// keep mapping 1:1 onto _items; only the table is sectioned.
+typedef NS_ENUM(NSInteger, LCUpdaterInstalledSectionKind) {
+    LCUpdaterInstalledSectionUpdates = 0,
+    LCUpdaterInstalledSectionUpToDate,
+    LCUpdaterInstalledSectionUnmatched,
+};
+
 /// Recent search queries (max 8), shared by Installed/Sources.
 /// Shown as search suggestions when the field is empty (iOS 16+);
 /// saved on Search button / dismiss with a non-empty query.
@@ -144,6 +153,17 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     LCUpdaterBrowseLayout _layout;
     id<LCUpdaterPreferenceStorage> _preferenceStorage;
     NSArray *_items;
+    /// Grouped view of _items for the table: _sections[i]
+    /// holds the rows of section i, _sectionKinds[i] its
+    /// LCUpdaterInstalledSectionKind. _items is always the
+    /// concatenation of _sections (updates first), which is
+    /// what the flat grid renders.
+    NSArray<NSArray *> *_sections;
+    NSArray<NSNumber *> *_sectionKinds;
+    UIView *_summaryRow;
+    UILabel *_summaryLabel;
+    UIButton *_updateAllButton;
+    BOOL _startingUpdateAll;
     NSUInteger _counts[4];
     UIView *_headerContainer;
     UIScrollView *_pillScrollView;
@@ -160,12 +180,17 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     BOOL _autoLinkInFlight;
     NSArray<NSString *> *_lastReloadedItemKeys; // C08
     NSArray<NSString *> *_lastReloadedItemContentKeys;
+    NSArray<NSNumber *> *_lastReloadedSectionKinds;
     BOOL _scrollToTopOnNextReload;
     // Manual-refresh spinner ownership, mirroring Browse:
     // only the owning refresh's completion (or watchdog)
     // may end the spinner.
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
+    /// Set when we end a refresh control that was actually
+    /// spinning; the next reload/clamp consumes it to
+    /// animate the overscroll clamp instead of jumping.
+    BOOL _overscrollClampAnimatedPending;
     /// Unpublished disk-cache paint (see Browse): display
     /// only, replaced by the first publish.
     BOOL _provisionalSnapshot;
@@ -211,6 +236,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         [[LCUpdaterUserDefaultsStorage alloc] initWithUserDefaults:[NSUserDefaults standardUserDefaults]];
     _layout = LCUpdaterLoadBrowseLayout(_preferenceStorage);
     _items = @[];
+    _sections = @[];
+    _sectionKinds = @[];
     _pillButtons = [NSMutableArray array];
     _pillWidths = [NSMutableArray array];
 
@@ -229,13 +256,58 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
     UIView *pillRow = LCUpdaterPillRowWithControl(_pillScrollView, _sortLayoutControl);
+    // Summary line + Update All, above the pill row. The
+    // button lives here (not only in the table's Updates
+    // Available header) so the flat grid keeps it too.
+    // Hidden until the first snapshot: "0 updates" before
+    // anything is read would be a false claim.
+    _summaryRow = [[UIView alloc] init];
+    _summaryRow.translatesAutoresizingMaskIntoConstraints = NO;
+    _summaryRow.hidden = YES;
+    _summaryLabel = [[UILabel alloc] init];
+    _summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _summaryLabel.font = LCScaledFont(12, UIFontWeightRegular);
+    _summaryLabel.adjustsFontForContentSizeCategory = YES;
+    _summaryLabel.textColor = [UIColor secondaryLabelColor];
+    _summaryLabel.numberOfLines = 1;
+    _summaryLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_summaryRow addSubview:_summaryLabel];
+    _updateAllButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+    _updateAllButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _updateAllButton.titleLabel.font =
+        LCScaledFont(13, UIFontWeightSemibold);
+    _updateAllButton.titleLabel.adjustsFontForContentSizeCategory = YES;
+    [_updateAllButton setTitle:LCLocalized(@"Update All")
+                      forState:UIControlStateNormal];
+    _updateAllButton.hidden = YES;
+    [_updateAllButton addTarget:self
+                         action:@selector(updateAllTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+    [_summaryRow addSubview:_updateAllButton];
+    [NSLayoutConstraint activateConstraints:@[
+        [_summaryRow.heightAnchor constraintGreaterThanOrEqualToConstant:28],
+        [_summaryLabel.leadingAnchor
+            constraintEqualToAnchor:_summaryRow.leadingAnchor constant:16],
+        [_summaryLabel.centerYAnchor
+            constraintEqualToAnchor:_summaryRow.centerYAnchor],
+        [_summaryLabel.trailingAnchor
+            constraintLessThanOrEqualToAnchor:_updateAllButton.leadingAnchor
+                                     constant:-12],
+        [_updateAllButton.trailingAnchor
+            constraintEqualToAnchor:_summaryRow.trailingAnchor constant:-16],
+        [_updateAllButton.centerYAnchor
+            constraintEqualToAnchor:_summaryRow.centerYAnchor],
+        [_updateAllButton.leadingAnchor
+            constraintGreaterThanOrEqualToAnchor:_summaryRow.leadingAnchor
+                                        constant:16],
+    ]];
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
     if (nativeEmbedded) {
         // No navigation bar in native mode (blank title row);
         // search lives in the header stack instead.
         [topRows addObject:_searchBar];
     }
-    [topRows addObjectsFromArray:@[_headerContainer, pillRow]];
+    [topRows addObjectsFromArray:@[_headerContainer, _summaryRow, pillRow]];
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
@@ -259,7 +331,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [self.view addSubview:_tableView];
 
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
-    flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
+    flow.sectionInset = UIEdgeInsetsMake(16, 16, 16, 16);
     flow.minimumLineSpacing = 12;
     flow.minimumInteritemSpacing = 12;
     _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
@@ -345,6 +417,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         [_collectionView.collectionViewLayout invalidateLayout];
         _lastReloadedItemKeys = nil;
         _lastReloadedItemContentKeys = nil;
+        _lastReloadedSectionKinds = nil;
         [self reloadContent];
     }
     [self ensureContentLoaded];
@@ -481,10 +554,83 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 /// its completion (or watchdog) may end it. An
 /// intermediate snapshot landing mid-refresh must not
 /// stop the spinner while the forced build still runs.
-- (void)endRefreshingUnlessManualRefreshInFlight {
-    if (_manualRefreshInFlight) { return; }
+///
+/// Ending a spinning control arms the animated overscroll
+/// clamp: reloadContent's offset restore preserves the
+/// exact captured offset (overscroll included, so
+/// progressive applies mid-pull do not fight the user),
+/// and writing that overscroll back after endRefreshing
+/// cancelled UIKit's bounce-back, stranding a blank gap
+/// between the pill bar and the list. The clamp that
+/// follows the reload (or stands alone on the dedupe /
+/// content-key-skip / deferred paths) closes it.
+- (void)endRefreshControls {
+    if (_tableRefresh.isRefreshing ||
+        _collectionRefresh.isRefreshing) {
+        _overscrollClampAnimatedPending = YES;
+    }
     [_tableRefresh endRefreshing];
     [_collectionRefresh endRefreshing];
+}
+- (void)endRefreshingUnlessManualRefreshInFlight {
+    if (_manualRefreshInFlight) { return; }
+    [self endRefreshControls];
+}
+
+/// Clamp one list back to its resting range: never above
+/// -adjustedContentInset.top (the overscroll gap), and
+/// pinned to that top when the content is shorter than
+/// the viewport (no other resting offset exists). Long
+/// content scrolled past the bottom is left alone here —
+/// that can be a live bottom bounce; reloadContent's
+/// restore already caps it after a reload. Never fights
+/// an active pull: a manual refresh in flight, a spinning
+/// control, or a finger still down (progressive /
+/// provisional applies mid-pull) all skip the clamp, and
+/// the refresh completion re-arms it.
+- (void)clampOverscrollForScrollView:(UIScrollView *)scrollView
+                      refreshControl:(UIRefreshControl *)refreshControl
+                            animated:(BOOL)animated {
+    if (!scrollView || _manualRefreshInFlight ||
+        refreshControl.isRefreshing || scrollView.isDragging ||
+        scrollView.isTracking) {
+        return;
+    }
+    CGFloat minY = -scrollView.adjustedContentInset.top;
+    CGFloat maxY = MAX(minY, scrollView.contentSize.height -
+        CGRectGetHeight(scrollView.bounds) +
+        scrollView.adjustedContentInset.bottom);
+    CGFloat targetY = MAX(scrollView.contentOffset.y, minY);
+    if (maxY <= minY + 0.5) {
+        targetY = minY;
+    }
+    if (fabs(targetY - scrollView.contentOffset.y) <= 0.5) {
+        return;
+    }
+    // Animate only closing the top gap on the visible
+    // list; the hidden list and short-content pinning
+    // settle instantly so a layout switch never reveals
+    // a half-finished offset animation.
+    BOOL animate = animated && !scrollView.hidden &&
+        scrollView.window &&
+        scrollView.contentOffset.y < minY - 0.5;
+    [scrollView setContentOffset:
+        CGPointMake(scrollView.contentOffset.x, targetY)
+                        animated:animate];
+}
+
+/// Clamp both lists, consuming the just-ended-refresh
+/// animation flag. Safe to call after every reload and
+/// on snapshot paths that skip the reload entirely.
+- (void)clampOverscrollOffsets {
+    BOOL animated = _overscrollClampAnimatedPending;
+    _overscrollClampAnimatedPending = NO;
+    [self clampOverscrollForScrollView:_tableView
+                        refreshControl:_tableRefresh
+                              animated:animated];
+    [self clampOverscrollForScrollView:_collectionView
+                        refreshControl:_collectionRefresh
+                              animated:animated];
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
@@ -575,6 +721,13 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _pendingSnapshotApply = snapshot;
     _pendingSnapshotProvisional = provisional;
     [self endRefreshingUnlessManualRefreshInFlight];
+    // Visible page, apply only coalesced: close any
+    // refresh-end overscroll gap now instead of leaving
+    // it until the flush. Covered / transitioning /
+    // off-window keeps the flag for the flush's reload.
+    if ([self snapshotApplyCanRun]) {
+        [self clampOverscrollOffsets];
+    }
     id<UIViewControllerTransitionCoordinator> coordinator =
         LCUpdaterHostTransitionCoordinator(self);
     if (coordinator) {
@@ -636,6 +789,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         // Badge-poll tick with no display change. Keep the old
         // snapshot object: displayed items are its objects and
         // statusOfItem: identity-checks against _snapshot.updates.
+        // No reload follows, so close a refresh-end
+        // overscroll gap here.
+        [self clampOverscrollOffsets];
         return;
     }
     _snapshot = snapshot;
@@ -684,31 +840,177 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _counts[LCUpdaterInstalledFilterUpdates] = visibleUpdates;
     _counts[LCUpdaterInstalledFilterLatest] = latest.count;
     _counts[LCUpdaterInstalledFilterUnmatched] = unmatched.count;
-    NSMutableArray *items = [NSMutableArray array];
-    switch (_filter) {
-        case LCUpdaterInstalledFilterUpdates:
-            for (LCAppUpdateMatch *match in updates) {
-                if (!match.ignored) {
-                    [items addObject:match];
-                }
-            }
-            break;
-        case LCUpdaterInstalledFilterLatest: [items addObjectsFromArray:latest]; break;
-        case LCUpdaterInstalledFilterUnmatched: [items addObjectsFromArray:unmatched]; break;
-        case LCUpdaterInstalledFilterAll:
-        default:
-            [items addObjectsFromArray:updates];
-            [items addObjectsFromArray:latest];
-            [items addObjectsFromArray:unmatched];
-            break;
+    // Grouping composes with filter/search/sort: the query
+    // already narrowed each group above, the filter picks
+    // which groups show, and name sort orders within a
+    // group (never across groups, or updates would sink
+    // back into the alphabetical mix). Empty groups are
+    // omitted, so an isolating filter shows exactly one
+    // section and search never leaves an empty header.
+    // Ignored updates stay in the Updates group under All
+    // (their status reads "Ignored"); the Updates filter
+    // keeps excluding them, as before.
+    NSMutableArray *visibleUpdateItems = [NSMutableArray array];
+    for (LCAppUpdateMatch *match in updates) {
+        if (!match.ignored) {
+            [visibleUpdateItems addObject:match];
+        }
     }
     if (_sortByName) {
-        [items sortUsingComparator:^NSComparisonResult(id a, id b) {
-            return [[self nameOfItem:a] localizedStandardCompare:[self nameOfItem:b]];
-        }];
+        NSComparator byName = ^NSComparisonResult(id a, id b) {
+            return [[self nameOfItem:a]
+                localizedStandardCompare:[self nameOfItem:b]];
+        };
+        [updates sortUsingComparator:byName];
+        [visibleUpdateItems sortUsingComparator:byName];
+        [latest sortUsingComparator:byName];
+        [unmatched sortUsingComparator:byName];
     }
+    NSMutableArray<NSArray *> *sections = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *kinds = [NSMutableArray array];
+    void (^addSection)(NSArray *, LCUpdaterInstalledSectionKind) =
+        ^(NSArray *group, LCUpdaterInstalledSectionKind kind) {
+            if (group.count > 0) {
+                [sections addObject:[group copy]];
+                [kinds addObject:@(kind)];
+            }
+        };
+    switch (_filter) {
+        case LCUpdaterInstalledFilterUpdates:
+            addSection(visibleUpdateItems,
+                       LCUpdaterInstalledSectionUpdates);
+            break;
+        case LCUpdaterInstalledFilterLatest:
+            addSection(latest, LCUpdaterInstalledSectionUpToDate);
+            break;
+        case LCUpdaterInstalledFilterUnmatched:
+            addSection(unmatched, LCUpdaterInstalledSectionUnmatched);
+            break;
+        case LCUpdaterInstalledFilterAll:
+        default:
+            addSection(updates, LCUpdaterInstalledSectionUpdates);
+            addSection(latest, LCUpdaterInstalledSectionUpToDate);
+            addSection(unmatched, LCUpdaterInstalledSectionUnmatched);
+            break;
+    }
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSArray *section in sections) {
+        [items addObjectsFromArray:section];
+    }
+    _sections = sections;
+    _sectionKinds = kinds;
     _items = items;
     [self refreshPills];
+    [self refreshSummary];
+}
+
+/// Snapshot-wide counts, deliberately not search/filter
+/// narrowed: the line describes the installed set, while
+/// the pills describe the current view. Updates counts
+/// non-ignored update-available matches (the Updates pill
+/// count without a query); installed is the snapshot's
+/// installed total, falling back to the three match
+/// groups if a snapshot ever lacks the flat list.
+- (void)refreshSummary {
+    if (!_summaryRow) {
+        return;
+    }
+    if (!_snapshot) {
+        _summaryRow.hidden = YES;
+        return;
+    }
+    NSUInteger updateCount = 0;
+    for (LCAppUpdateMatch *match in _snapshot.updates) {
+        if (!match.ignored) {
+            updateCount++;
+        }
+    }
+    NSUInteger installedCount = _snapshot.installedApps.count;
+    if (installedCount == 0) {
+        installedCount = _snapshot.updates.count +
+            _snapshot.upToDate.count + _snapshot.unmatchedApps.count;
+    }
+    _summaryLabel.text = LCLocalizedFormat(
+        @"%lu updates · %lu installed",
+        (unsigned long)updateCount, (unsigned long)installedCount);
+    _summaryRow.hidden = NO;
+    // Update All only when at least one update can actually
+    // start; updates with no allowed download keep the
+    // count honest but must not offer a dead button.
+    _updateAllButton.hidden = [self actionableUpdateMatches].count == 0;
+    _updateAllButton.enabled = !_startingUpdateAll;
+}
+
+/// Update-available matches that startUpdateForMatch:
+/// would accept (same gate as the row Update pill),
+/// deduped by bundle ID so one app listed twice in the
+/// snapshot cannot start twice from one tap.
+- (NSArray<LCAppUpdateMatch *> *)actionableUpdateMatches {
+    NSMutableArray<LCAppUpdateMatch *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (LCAppUpdateMatch *match in _snapshot.updates ?: @[]) {
+        if (!match.hasUpdate || match.ignored) {
+            continue;
+        }
+        NSString *key = match.installed.bundleIdentifier.lowercaseString
+            ?: match.installed.bundlePath ?: @"";
+        if ([seen containsObject:key]) {
+            continue;
+        }
+        LCUpdaterTargetResolution *resolution =
+            LCUpdaterResolutionForMatch(match);
+        if (!resolution.hasAllowedDownload ||
+            !LCUpdaterTargetVersionForResolution(resolution)) {
+            continue;
+        }
+        [seen addObject:key];
+        [result addObject:match];
+    }
+    return result;
+}
+
+/// No batch mechanism exists to call: sequentially start
+/// each actionable match through the existing per-app
+/// handler. Each start keeps its own confirmation/
+/// progress flow (startUpdateForMatch: requires
+/// confirmation), and the download layer's in-flight
+/// registry dedupes a repeat start of the same
+/// bundle+version, so a second tap cannot duplicate a
+/// flow already running. _startingUpdateAll only guards
+/// re-entry during this synchronous loop; it is not held
+/// across the async flows, whose completion this file
+/// cannot observe.
+- (void)updateAllTapped {
+    if (_startingUpdateAll) {
+        return;
+    }
+    NSArray<LCAppUpdateMatch *> *matches =
+        [self actionableUpdateMatches];
+    if (matches.count == 0) {
+        [self refreshSummary];
+        return;
+    }
+    _startingUpdateAll = YES;
+    _updateAllButton.enabled = NO;
+    for (LCAppUpdateMatch *match in matches) {
+        [self startUpdateForMatch:match];
+    }
+    _startingUpdateAll = NO;
+    [self refreshSummary];
+}
+
+/// Table row -> item through the section model; nil for
+/// the empty-state row or a stale index path.
+- (id)itemAtTableIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section < 0 ||
+        indexPath.section >= (NSInteger)_sections.count) {
+        return nil;
+    }
+    NSArray *section = _sections[(NSUInteger)indexPath.section];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)section.count) {
+        return nil;
+    }
+    return section[(NSUInteger)indexPath.row];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != _tableView && scrollView != _collectionView) {
@@ -755,7 +1057,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     NSArray<NSString *> *itemContentKeys =
         LCUpdaterInstalledItemContentKeys(_items, metricsKey);
     BOOL sameIdentity = _items.count > 0 &&
-        [itemKeys isEqualToArray:_lastReloadedItemKeys];
+        [itemKeys isEqualToArray:_lastReloadedItemKeys] &&
+        [_sectionKinds isEqualToArray:_lastReloadedSectionKinds];
     // Progressive partial elsewhere: identity+versions
     // unchanged, pills/counts already refreshed by
     // rebuildItems — skip reload (flicker / offset jump).
@@ -763,6 +1066,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     if (sameIdentity && !_scrollToTopOnNextReload &&
         [itemContentKeys isEqualToArray:
             _lastReloadedItemContentKeys]) {
+        // No reload to strand the offset, but a refresh
+        // that just ended can still leave the overscroll
+        // gap (and short content its pin) unclosed.
+        [self clampOverscrollOffsets];
         return;
     }
     // No-animation reload + offset preservation (see Browse):
@@ -803,14 +1110,25 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             _collectionView.contentOffset = CGPointMake(
                 0, -_collectionView.adjustedContentInset.top);
         }
+        // Restore writes only on a real shift: rewriting
+        // the model offset an animated overscroll clamp
+        // is already heading to would cancel that
+        // animation and jump. The lower bound is clamped
+        // after this block (see below), once reloadData /
+        // layout have settled insets and contentSize.
         if (restoreTable) {
             CGFloat maxY = MAX(
                 -_tableView.adjustedContentInset.top,
                 _tableView.contentSize.height -
                     CGRectGetHeight(_tableView.bounds) +
                     _tableView.adjustedContentInset.bottom);
-            _tableView.contentOffset = CGPointMake(
-                tableOffset.x, MIN(tableOffset.y, maxY));
+            CGFloat targetY = MIN(tableOffset.y, maxY);
+            if (fabs(targetY - _tableView.contentOffset.y) > 0.5 ||
+                fabs(tableOffset.x -
+                     _tableView.contentOffset.x) > 0.5) {
+                _tableView.contentOffset = CGPointMake(
+                    tableOffset.x, targetY);
+            }
         }
         if (restoreCollection) {
             CGFloat maxY = MAX(
@@ -818,12 +1136,35 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                 _collectionView.contentSize.height -
                     CGRectGetHeight(_collectionView.bounds) +
                     _collectionView.adjustedContentInset.bottom);
-            _collectionView.contentOffset = CGPointMake(
-                collectionOffset.x, MIN(collectionOffset.y, maxY));
+            CGFloat targetY = MIN(collectionOffset.y, maxY);
+            if (fabs(targetY -
+                     _collectionView.contentOffset.y) > 0.5 ||
+                fabs(collectionOffset.x -
+                     _collectionView.contentOffset.x) > 0.5) {
+                _collectionView.contentOffset = CGPointMake(
+                    collectionOffset.x, targetY);
+            }
         }
     }];
     _lastReloadedItemKeys = itemKeys;
     _lastReloadedItemContentKeys = itemContentKeys;
+    _lastReloadedSectionKinds = _sectionKinds;
+    if (scrollToTop) {
+        // Filter/sort/layout already landed exactly on
+        // the resting top above; drop any pending
+        // animated clamp so it cannot fire on a later,
+        // unrelated reload.
+        _overscrollClampAnimatedPending = NO;
+    } else {
+        // Clamp the restored offset to
+        // >= -adjustedContentInset.top — the refresh-
+        // completion / final-apply case, animated when
+        // the refresh control just ended. Mid-pull
+        // progressive/provisional applies (and search /
+        // trait reloads with no gap) skip or no-op inside
+        // the clamp and keep the exact offset.
+        [self clampOverscrollOffsets];
+    }
 }
 - (void)refreshWarningHeader {
     for (UIView *subview in [_headerContainer.subviews copy]) {
@@ -985,8 +1326,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         controller->_autoLinkInFlight = NO;
         if (controller->_manualRefreshGeneration == generation) {
             controller->_manualRefreshInFlight = NO;
-            [controller->_tableRefresh endRefreshing];
-            [controller->_collectionRefresh endRefreshing];
+            // Arms the animated overscroll clamp the
+            // applySnapshot below consumes in its reload.
+            [controller endRefreshControls];
         }
         // Plan only from the latest published snapshot: the
         // raw completion can be an early-released or
@@ -1246,6 +1588,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                         invalidateLayout];
                     controller->_lastReloadedItemKeys = nil;
                     controller->_lastReloadedItemContentKeys = nil;
+                    controller->_lastReloadedSectionKinds = nil;
                     [controller reloadContent];
                     [controller->_collectionView layoutIfNeeded];
                     [controller->_tableView layoutIfNeeded];
@@ -1335,8 +1678,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             return;
         }
         controller->_manualRefreshInFlight = NO;
-        [controller->_tableRefresh endRefreshing];
-        [controller->_collectionRefresh endRefreshing];
+        [controller endRefreshControls];
         [controller reloadContent];
     });
 }
@@ -1484,10 +1826,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.row >= (NSInteger)_items.count) {
+    id item = [self itemAtTableIndexPath:indexPath];
+    if (!item) {
         return nil;
     }
-    id item = _items[indexPath.row];
     LCAppUpdateMatch *match =
         [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
     LCUpdaterTargetResolution *resolution =
@@ -1515,10 +1857,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.row >= (NSInteger)_items.count) {
+    id item = [self itemAtTableIndexPath:indexPath];
+    if (!item) {
         return nil;
     }
-    id item = _items[indexPath.row];
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match =
         [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
@@ -1569,11 +1911,39 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     return config;
 }
 #pragma mark - Table
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    // One headerless section carries the empty state.
+    return _items.count > 0 ? (NSInteger)_sections.count : 1;
+}
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return _items.count > 0 ? (NSInteger)_items.count : 1;
+    if (_items.count == 0) {
+        return 1;
+    }
+    if (section < 0 || section >= (NSInteger)_sections.count) {
+        return 0;
+    }
+    return (NSInteger)_sections[(NSUInteger)section].count;
+}
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section {
+    if (_items.count == 0 || section < 0 ||
+        section >= (NSInteger)_sectionKinds.count) {
+        return nil;
+    }
+    switch ((LCUpdaterInstalledSectionKind)
+                _sectionKinds[(NSUInteger)section].integerValue) {
+        case LCUpdaterInstalledSectionUpdates:
+            return LCLocalized(@"Updates Available");
+        case LCUpdaterInstalledSectionUpToDate:
+            return LCLocalized(@"Up to Date");
+        case LCUpdaterInstalledSectionUnmatched:
+            return LCLocalized(@"No matching source");
+    }
+    return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (_items.count == 0) {
+    id item = [self itemAtTableIndexPath:indexPath];
+    if (!item) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
         if (!_snapshot) {
             [empty configureSymbol:@"arrow.clockwise" title:LCLocalized(@"Reading Installed Apps") detail:nil actionTitle:nil];
@@ -1584,7 +1954,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         }
         return empty;
     }
-    id item = _items[indexPath.row];
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
@@ -1685,16 +2054,18 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.row < (NSInteger)_items.count) {
-        [self openVersionsForItem:_items[indexPath.row]];
+    id item = [self itemAtTableIndexPath:indexPath];
+    if (item) {
+        [self openVersionsForItem:item];
     }
 }
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
                                         point:(CGPoint)point {
     (void)point;
-    if (indexPath.row >= (NSInteger)_items.count) { return nil; }
-    return [self manageContextMenuForItem:_items[indexPath.row]];
+    id item = [self itemAtTableIndexPath:indexPath];
+    if (!item) { return nil; }
+    return [self manageContextMenuForItem:item];
 }
 #pragma mark - Collection
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {

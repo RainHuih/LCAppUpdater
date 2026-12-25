@@ -3,6 +3,163 @@
 
 #import "LCUpdaterUIInternal.h"
 
+#pragma mark - Tweak row display
+
+/// YES when `text` is dotted digits only ("1.0.49") with at
+/// least `minComponents` components. No sign, no build suffix.
+static BOOL LCUpdaterIsDottedVersion(NSString *text,
+                                     NSUInteger minComponents) {
+    if (!text.length) {
+        return NO;
+    }
+    NSArray<NSString *> *parts = [text componentsSeparatedByString:@"."];
+    if (parts.count < minComponents) {
+        return NO;
+    }
+    for (NSString *part in parts) {
+        if (!part.length) {
+            return NO;
+        }
+        for (NSUInteger i = 0; i < part.length; i++) {
+            unichar c = [part characterAtIndex:i];
+            if (c < '0' || c > '9') {
+                return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+/// Splits a model display name ("Foo_v1.0.49.dylib", already
+/// ".disabled"-stripped by the manager, but stripped again here
+/// defensively) into the row title ("Foo") and the version
+/// carried by the file name ("1.0.49", no "v"), either of which
+/// may be nil/unchanged when nothing unambiguous is present.
+/// Display only: the model name, file name and relative path
+/// are never rewritten, so rename/delete/manage keep operating
+/// on the real file.
+///
+/// Version suffixes stripped, conservatively:
+///   Foo_v1.0.49 / Foo-v1.2   ("v" + dotted, >= 2 components)
+///   Foo_1.0.49  / Foo-1.0.49 (bare dotted, >= 3 components;
+///                             "Foo_1.2" is left alone, it is
+///                             as likely part of the name)
+/// "Foo_v2", "Foo_2024", "Foo_v1.0-beta" are left untouched.
+static void LCUpdaterTweakDisplayParts(NSString *displayName,
+                                       NSString **outName,
+                                       NSString **outVersion) {
+    NSString *name = displayName ?: @"";
+    NSString *version = nil;
+    // ".disabled" may trail the whole name (Foo.dylib.disabled)
+    // or, in hand-renamed files, sit before the extension.
+    for (int pass = 0; pass < 2; pass++) {
+        if ([name.lowercaseString hasSuffix:@".disabled"]) {
+            name = [name substringToIndex:name.length - @".disabled".length];
+        }
+        if ([name.lowercaseString hasSuffix:@".dylib"]) {
+            name = [name substringToIndex:name.length - @".dylib".length];
+        }
+    }
+    NSRange separator = [name rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"_-"]
+        options:NSBackwardsSearch];
+    if (separator.location != NSNotFound && separator.location > 0) {
+        NSString *tail = [name substringFromIndex:separator.location + 1];
+        NSString *candidate = nil;
+        if (tail.length > 1 &&
+            ([tail hasPrefix:@"v"] || [tail hasPrefix:@"V"]) &&
+            LCUpdaterIsDottedVersion([tail substringFromIndex:1], 2)) {
+            candidate = [tail substringFromIndex:1];
+        } else if (LCUpdaterIsDottedVersion(tail, 3)) {
+            candidate = tail;
+        }
+        if (candidate.length) {
+            NSString *base = [[name substringToIndex:separator.location]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet characterSetWithCharactersInString:@"_- "]];
+            if (base.length) {
+                name = base;
+                version = candidate;
+            }
+        }
+    }
+    if (outName) {
+        *outName = name.length ? name : (displayName ?: @"");
+    }
+    if (outVersion) {
+        *outVersion = version;
+    }
+}
+
+/// "v1.0.49" label for a version from the file name or the
+/// bound source. A leading digit gains the "v"; an existing
+/// "v"/"V" before a digit is normalized; anything else (a tag
+/// like "release-3") is shown as-is rather than dressed up as
+/// a version it may not be. Nil for empty input.
+static NSString *LCUpdaterTweakVersionLabel(NSString *version) {
+    NSString *trimmed = [version stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) {
+        return nil;
+    }
+    unichar first = [trimmed characterAtIndex:0];
+    if (first >= '0' && first <= '9') {
+        return [@"v" stringByAppendingString:trimmed];
+    }
+    if ((first == 'v' || first == 'V') && trimmed.length > 1) {
+        unichar second = [trimmed characterAtIndex:1];
+        if (second >= '0' && second <= '9') {
+            return [@"v" stringByAppendingString:
+                        [trimmed substringFromIndex:1]];
+        }
+    }
+    return trimmed;
+}
+
+/// Short meta date ("Dec 19"), in the UI language. The year is
+/// omitted by design (row meta); the manage page keeps the
+/// full date. Per-call formatter for the same reason as
+/// LCFormatDate: a cached one would keep the pre-language-
+/// switch locale.
+static NSString *LCUpdaterTweakShortDate(NSDate *date) {
+    if (!date) {
+        return nil;
+    }
+    NSLocale *locale = LCUpdaterUILocale();
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.locale = locale;
+    fmt.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"MMM d"
+                                                      options:0
+                                                       locale:locale];
+    return [fmt stringFromDate:date];
+}
+
+/// Deterministic tile color for a tweak/recommended name:
+/// FNV-1a over the lowercased cleaned name (NSString -hash is
+/// not a cross-launch contract), so the same tweak keeps its
+/// color across launches, enable/disable renames and version
+/// bumps. Palette is system colors with enough contrast for
+/// the white glyph (no yellow/gray).
+static UIColor *LCUpdaterTweakTileColor(NSString *name) {
+    NSArray<UIColor *> *palette = @[
+        [UIColor systemBlueColor],
+        [UIColor systemPurpleColor],
+        [UIColor systemPinkColor],
+        [UIColor systemOrangeColor],
+        [UIColor systemGreenColor],
+        [UIColor systemTealColor],
+        [UIColor systemIndigoColor],
+        [UIColor systemRedColor],
+    ];
+    const char *bytes = name.lowercaseString.UTF8String ?: "";
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)bytes; *p; p++) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return palette[hash % palette.count];
+}
+
 #pragma mark - Tweaks
 
 @interface LCUpdaterTweakCell : UITableViewCell
@@ -12,9 +169,19 @@
 @property (nonatomic, strong) UISwitch *enableSwitch;
 @property (nonatomic, copy) void (^actionHandler)(void);
 @property (nonatomic, copy) void (^switchHandler)(BOOL enabled);
+/// 29pt Settings-style icon tile (shared helper) plus the
+/// text-column shift this custom cell needs: its labels are
+/// pinned to the content view's leading anchor, not the
+/// layout margins the helper adjusts for stock cells, so
+/// without the shift the tile would sit under the title.
+- (void)applyIconTileSymbol:(NSString *)symbol
+                      color:(UIColor *)color
+                     dimmed:(BOOL)dimmed;
 @end
 
-@implementation LCUpdaterTweakCell
+@implementation LCUpdaterTweakCell {
+    NSLayoutConstraint *_textLeadingConstraint;
+}
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
@@ -30,7 +197,10 @@
         _detailLabel = [[UILabel alloc] init];
         _detailLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _detailLabel.textColor = [UIColor secondaryLabelColor];
-        _detailLabel.numberOfLines = 2;
+        // Single-line meta ("v1.0.49 · 1.2 MB · Dec 19"),
+        // truncating tail; status parts are ordered so the
+        // ones that must survive truncation come first.
+        _detailLabel.numberOfLines = 1;
         _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _detailLabel.adjustsFontForContentSizeCategory = YES;
         _detailLabel.translatesAutoresizingMaskIntoConstraints = NO;
@@ -52,8 +222,10 @@
         right.translatesAutoresizingMaskIntoConstraints = NO;
         [self.contentView addSubview:text];
         [self.contentView addSubview:right];
+        _textLeadingConstraint =
+            [text.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin];
         [NSLayoutConstraint activateConstraints:@[
-            [text.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            _textLeadingConstraint,
             [text.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:kCellPaddingY],
             [text.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
             [text.trailingAnchor constraintEqualToAnchor:right.leadingAnchor constant:-kTextButtonGap],
@@ -74,12 +246,48 @@
         self.switchHandler(self.enableSwitch.isOn);
     }
 }
+- (void)applyIconTileSymbol:(NSString *)symbol
+                      color:(UIColor *)color
+                     dimmed:(BOOL)dimmed {
+    LCUpdaterSetCellIconTile(self, symbol, color);
+    // Tile at kCellMargin, 29pt wide, 12pt gap (the helper's
+    // own geometry); shift the custom text stack to match.
+    _textLeadingConstraint.constant = kCellMargin + 29 + 12;
+    // Dim via the helper's tile view (tag 0x4C43 in
+    // LCUpdaterSetCellIconTile). If that tag ever changes the
+    // dim silently no-ops; the title color still carries the
+    // disabled state, and configure always re-applies alpha.
+    [self.contentView viewWithTag:0x4C43].alpha = dimmed ? 0.5 : 1.0;
+}
 - (void)prepareForReuse {
     [super prepareForReuse];
     self.actionHandler = nil;
     self.switchHandler = nil;
+    // Full visual reset: this class backs tweak rows and the
+    // recommended/search/import rows (separate reuse ids, but
+    // a row must never inherit the previous row's tile color,
+    // dimmed title, pill style or accessibility name).
+    // Configure re-applies every one of these per row.
+    LCUpdaterHideCellIconTile(self);
+    [self.contentView viewWithTag:0x4C43].alpha = 1.0;
+    _textLeadingConstraint.constant = kCellMargin;
+    self.titleLabel.text = nil;
+    self.titleLabel.textColor = [UIColor labelColor];
+    self.titleLabel.alpha = 1.0;
+    self.detailLabel.text = nil;
+    self.detailLabel.textColor = [UIColor secondaryLabelColor];
+    self.detailLabel.numberOfLines = 1;
     self.actionButton.hidden = NO;
+    self.actionButton.enabled = YES;
+    LCStylePillButton(self.actionButton, LCLocalized(@"Update"),
+                      LCPillStylePrimary);
     self.enableSwitch.hidden = NO;
+    self.enableSwitch.enabled = YES;
+    self.selectionStyle = UITableViewCellSelectionStyleDefault;
+    self.accessoryType = UITableViewCellAccessoryNone;
+    self.accessibilityLabel = nil;
+    self.accessibilityValue = nil;
+    self.enableSwitch.accessibilityLabel = nil;
 }
 @end
 
@@ -99,6 +307,81 @@ NSArray<LCUpdaterTweakItem *> *LCUpdaterAllTweakItemsOnDisk(void) {
         }
     }
     return all;
+}
+
+/// Curated recommended tweaks for the root Tweaks page, in
+/// display order: {repo: owner/repo, description: localized
+/// key}. Descriptions are generic one-liners justified by the
+/// repo name only (not verified against the repos); no
+/// version/size/star/date is shown, so nothing here can go
+/// stale or read as measured data. Install routes through the
+/// existing GitHub import flow for the repo, after the
+/// conflict-warning card. LCUpdateChecker is listed neutrally
+/// like the rest; it overlaps LCAppUpdater's own update
+/// checking, which the warning card calls out.
+static NSArray<NSDictionary<NSString *, NSString *> *> *
+LCUpdaterRecommendedTweaks(void) {
+    return @[
+        @{@"repo": @"Kan9e/LCGridLayout",
+          @"description": @"Grid layout for LiveContainer"},
+        @{@"repo": @"oilycn/LCSwitcher",
+          @"description": @"App switcher for LiveContainer"},
+        @{@"repo": @"123huaiyy/LCAnimeTheme",
+          @"description": @"Anime theme for LiveContainer"},
+        @{@"repo": @"Uraniumm/PrisonFLEX",
+          @"description": @"FLEX loader"},
+        @{@"repo": @"githubdulong/LCUpdateChecker",
+          @"description": @"Update checker for LiveContainer"},
+    ];
+}
+
+/// Lowercase owner/repo set of recommended tweaks already on
+/// disk. Two signals, strongest first:
+///  1. a tweak bound to a GitHub source with this exact repo
+///     (how a previous recommended/manual GitHub import with
+///     a saved source presents);
+///  2. a tweak whose cleaned file name equals the repo name
+///     (LCGridLayout_v1.0.dylib, LCGridLayout.framework, a
+///     disabled copy) — the same file-name identity the
+///     import duplicate check uses.
+/// Signal 2 can false-positive on an unrelated file that
+/// happens to share the name; the row then reads Installed
+/// instead of hiding, and the Import-from-GitHub row below
+/// still reaches the real repo (with its duplicate handling).
+static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
+    NSArray<LCUpdaterTweakItem *> *items) {
+    NSMutableSet<NSString *> *installed = [NSMutableSet set];
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
+    for (NSDictionary<NSString *, NSString *> *entry in
+         LCUpdaterRecommendedTweaks()) {
+        NSString *repo = entry[@"repo"];
+        NSString *repoName = [repo lastPathComponent];
+        for (LCUpdaterTweakItem *item in items) {
+            if (item.isFolder || item.isTweakLoader || item.isSelfPlugin) {
+                continue;
+            }
+            LCUpdaterTweakSource *source =
+                [manager sourceForRelativePath:item.relativePath];
+            // Length check first: messaging nil for
+            // caseInsensitiveCompare: returns NSOrderedSame.
+            BOOL bound = [source.kind isEqualToString:@"github"] &&
+                source.repo.length &&
+                [source.repo caseInsensitiveCompare:repo] == NSOrderedSame;
+            NSString *cleaned = nil;
+            LCUpdaterTweakDisplayParts(item.displayName, &cleaned, nil);
+            if ([cleaned.lowercaseString hasSuffix:@".framework"]) {
+                cleaned = [cleaned substringToIndex:
+                    cleaned.length - @".framework".length];
+            }
+            BOOL named = [cleaned caseInsensitiveCompare:repoName] ==
+                NSOrderedSame;
+            if (bound || named) {
+                [installed addObject:repo.lowercaseString];
+                break;
+            }
+        }
+    }
+    return installed;
 }
 
 /// Long-press copy for a tweak's update source address (Hui
@@ -156,6 +439,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSString *_searchQuery;
     UISearchBar *_searchBar;
     UILongPressGestureRecognizer *_folderLongPress;
+    // Root only: lowercase repos from the recommended list
+    // already on disk (recomputed in reload, where the disk
+    // scan already happens). Empty inside folders.
+    NSSet<NSString *> *_installedRecommendedRepos;
+    BOOL _searchingGitHubTweaks;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -310,6 +598,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _folderLongPress.delegate = self;
     [self.tableView addGestureRecognizer:_folderLongPress];
     [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"tweak"];
+    [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"recommended"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 72;
@@ -357,6 +646,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         _tweaks = [manager scanFolderItems:_folder];
         _folders = @[];
         _folderCounts = @{};
+        _installedRecommendedRepos = [NSSet set];
     } else {
         NSArray<LCUpdaterTweakItem *> *all = [manager scanRootItems];
         NSMutableArray<LCUpdaterTweakItem *> *tweaks = [NSMutableArray array];
@@ -371,10 +661,20 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         _tweaks = tweaks;
         _folders = folders;
         NSMutableDictionary<NSString *, NSNumber *> *counts = [NSMutableDictionary dictionary];
+        // Recommended installed state covers folder tweaks
+        // too; reuse the per-folder scans the counts need
+        // instead of scanning the disk a second time.
+        NSMutableArray<LCUpdaterTweakItem *> *allTweaks =
+            [tweaks mutableCopy];
         for (LCUpdaterTweakItem *folder in folders) {
-            counts[folder.relativePath] = @([[manager scanFolderItems:folder.relativePath] count]);
+            NSArray<LCUpdaterTweakItem *> *folderItems =
+                [manager scanFolderItems:folder.relativePath];
+            counts[folder.relativePath] = @(folderItems.count);
+            [allTweaks addObjectsFromArray:folderItems];
         }
         _folderCounts = counts;
+        _installedRecommendedRepos =
+            LCUpdaterInstalledRecommendedRepos(allTweaks);
     }
     [self applySearchFilter];
     [_refresh endRefreshing];
@@ -431,14 +731,49 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _selectAction.attributes = [self hasSelectableTweaks]
         ? 0 : UIMenuElementAttributesDisabled;
 }
+/// Recommended section: root page only (installing from a
+/// folder page would land in that folder), after the installed
+/// tweaks and folders so the user's own list stays primary,
+/// and hidden while searching so results stay installed-only.
+/// Rows are the curated repos, then Search GitHub, then the
+/// existing Import-from-GitHub entry.
+- (BOOL)showsRecommendedSection {
+    NSString *query = [_searchQuery stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return !_folder.length && !query.length;
+}
+- (NSInteger)recommendedSection {
+    if (![self showsRecommendedSection]) {
+        return -1;
+    }
+    return _visibleFolders.count > 0 ? 2 : 1;
+}
+- (BOOL)isRecommendedSection:(NSInteger)section {
+    return section >= 0 && section == [self recommendedSection];
+}
+- (BOOL)isFolderSection:(NSInteger)section {
+    return !_folder.length && section == 1 &&
+        _visibleFolders.count > 0;
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     if (_folder.length) {
         return 1;
     }
-    return _visibleFolders.count > 0 ? 2 : 1;
+    NSInteger sections = 1;
+    if (_visibleFolders.count > 0) {
+        sections++;
+    }
+    if ([self showsRecommendedSection]) {
+        sections++;
+    }
+    return sections;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (!_folder.length && section == 1) {
+    if ([self isRecommendedSection:section]) {
+        // Curated repos + Search GitHub + Import from GitHub.
+        return (NSInteger)LCUpdaterRecommendedTweaks().count + 2;
+    }
+    if ([self isFolderSection:section]) {
         return (NSInteger)_visibleFolders.count;
     }
     if (_visibleTweaks.count == 0) {
@@ -447,7 +782,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     return (NSInteger)_visibleTweaks.count;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (!_folder.length && section == 1) {
+    if ([self isRecommendedSection:section]) {
+        return LCLocalized(@"Recommended Tweaks");
+    }
+    if ([self isFolderSection:section]) {
         return LCLocalized(@"Grouped by App");
     }
     if (_folder.length || _visibleTweaks.count > 0) {
@@ -465,6 +803,13 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     (void)tableView; (void)section;
     return nil;
 }
+/// Single-line row meta, truncating tail. Order is the
+/// truncation priority: warnings and state the user must not
+/// miss first, then the core "v1.0.49 · 1.2 MB · Dec 19"
+/// facts, then secondary status that may truncate away (the
+/// manage page carries the full facts). Missing parts are
+/// omitted, never placeholdered: an unknown version shows
+/// nothing here instead of "Unknown Version".
 - (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item source:(LCUpdaterTweakSource *)source {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     NSUInteger sameName = 0;
@@ -482,24 +827,6 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     if (!item.isEnabled) {
         [parts addObject:LCLocalized(@"Disabled")];
     }
-    if (item.isFramework) {
-        [parts addObject:LCLocalized(@"Framework")];
-    }
-    if (item.size) {
-        [parts addObject:LCFormatSize(item.size)];
-    }
-    if (item.modificationDate) {
-        [parts addObject:LCFormatDate(item.modificationDate)];
-    }
-    if (item.isTweakLoader) {
-        [parts addObject:LCLocalized(@"Built into LiveContainer")];
-    } else if (!item.isFramework) {
-        NSString *version = source.installedVersion.length ? source.installedVersion : LCLocalized(@"Unknown Version");
-        [parts addObject:LCLocalizedFormat(@"Version: %@", version)];
-    }
-    if (item.isSelfPlugin) {
-        [parts addObject:LCLocalized(@"Official Source")];
-    }
     // #34: the plugin's own row always reads the live self-update
     // offer, never a cached tweak result — a channel switch or a
     // failed refresh invalidates the offer, and a stale cached
@@ -513,45 +840,197 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         } else {
             [parts addObject:LCLocalized(@"Update available")];
         }
-    } else if (item.isSelfPlugin && info) {
-        [parts addObject:LCLocalized(@"Up to Date")];
-    } else if (!item.isFramework && !item.isTweakLoader && !source) {
-        [parts addObject:LCLocalized(@"No update source")];
+    }
+    // Core facts: version (bound source first, then the file
+    // name's suffix), size, short date.
+    if (!item.isFramework && !item.isTweakLoader) {
+        NSString *fileVersion = nil;
+        LCUpdaterTweakDisplayParts(item.displayName, nil, &fileVersion);
+        NSString *version = LCUpdaterTweakVersionLabel(
+            source.installedVersion.length ? source.installedVersion
+                                           : fileVersion);
+        if (version.length) {
+            [parts addObject:version];
+        }
+    }
+    NSString *size = LCFormatSize(item.size);
+    if (size.length) {
+        [parts addObject:size];
+    }
+    NSString *date = LCUpdaterTweakShortDate(item.modificationDate);
+    if (date.length) {
+        [parts addObject:date];
+    }
+    // Secondary status, preserved from the old two-line meta.
+    if (item.isFramework) {
+        [parts addObject:LCLocalized(@"Framework")];
+    }
+    if (item.isTweakLoader) {
+        [parts addObject:LCLocalized(@"Built into LiveContainer")];
+    }
+    if (item.isSelfPlugin) {
+        [parts addObject:LCLocalized(@"Official Source")];
+    }
+    if (!(info && info.available)) {
+        if (item.isSelfPlugin && info) {
+            [parts addObject:LCLocalized(@"Up to Date")];
+        } else if (!item.isFramework && !item.isTweakLoader && !source) {
+            [parts addObject:LCLocalized(@"No update source")];
+        }
     }
     return [parts componentsJoinedByString:@" · "];
 }
+/// One recommended-section row: a curated repo (Install /
+/// Installed pill), then Search GitHub, then the existing
+/// Import-from-GitHub entry. Same cell class and tile style
+/// as tweak rows; every visual state is set explicitly so a
+/// reused cell cannot leak the previous row's.
+- (UITableViewCell *)recommendedCellForIndexPath:(NSIndexPath *)indexPath
+                                       tableView:(UITableView *)tableView {
+    NSInteger row = indexPath.row;
+    LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"recommended" forIndexPath:indexPath];
+    NSArray<NSDictionary<NSString *, NSString *> *> *entries =
+        LCUpdaterRecommendedTweaks();
+    cell.enableSwitch.hidden = YES;
+    cell.switchHandler = nil;
+    cell.detailLabel.textColor = [UIColor secondaryLabelColor];
+    __weak typeof(self) weakSelf = self;
+    if (row < (NSInteger)entries.count) {
+        NSDictionary<NSString *, NSString *> *entry =
+            entries[(NSUInteger)row];
+        NSString *repo = entry[@"repo"];
+        NSString *name = [repo lastPathComponent];
+        BOOL installed = [_installedRecommendedRepos
+            containsObject:repo.lowercaseString];
+        [cell applyIconTileSymbol:@"puzzlepiece.fill"
+                            color:LCUpdaterTweakTileColor(name)
+                           dimmed:NO];
+        cell.titleLabel.text = name;
+        cell.titleLabel.textColor = [UIColor labelColor];
+        cell.detailLabel.text = LCLocalized(entry[@"description"]);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessibilityLabel = repo;
+        cell.accessibilityValue = cell.detailLabel.text;
+        cell.actionButton.accessibilityHint = repo;
+        cell.actionButton.hidden = NO;
+        // Batch selection owns the page, as on tweak rows.
+        cell.actionButton.enabled = !installed && !tableView.isEditing;
+        LCStylePillButton(cell.actionButton,
+                          LCLocalized(installed ? @"Installed" : @"Install"),
+                          installed ? LCPillStyleNeutral
+                                    : LCPillStylePrimary);
+        if (installed) {
+            // Neutral pill at full strength still reads as a
+            // button; gray the title to match its disabled
+            // state (restyled on every configure, so reuse
+            // cannot keep the gray).
+            [cell.actionButton setTitleColor:[UIColor secondaryLabelColor]
+                                    forState:UIControlStateNormal];
+            [cell.actionButton setTitleColor:[UIColor secondaryLabelColor]
+                                    forState:UIControlStateHighlighted];
+            cell.actionHandler = nil;
+        } else {
+            cell.actionHandler = ^{
+                [weakSelf confirmInstallRecommendedRepo:repo name:name];
+            };
+        }
+        return cell;
+    }
+    BOOL searchRow = row == (NSInteger)entries.count;
+    [cell applyIconTileSymbol:searchRow ? @"magnifyingglass"
+                                        : @"arrow.down.app"
+                        color:searchRow ? [UIColor systemGrayColor]
+                                        : [UIColor systemBlueColor]
+                       dimmed:NO];
+    cell.titleLabel.text = LCLocalized(searchRow ? @"Search GitHub"
+                                                 : @"Import from GitHub Repo");
+    cell.titleLabel.textColor = [UIColor labelColor];
+    // The search row's detail is the exact prefilled query;
+    // the import row reuses the existing prompt's wording.
+    cell.detailLabel.text = searchRow
+        ? @"LiveContainer tweak"
+        : LCLocalized(@"Enter owner/repo or a GitHub link. Apps and tweaks are detected automatically.");
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessibilityLabel = cell.titleLabel.text;
+    cell.accessibilityValue = cell.detailLabel.text;
+    cell.actionButton.accessibilityHint = nil;
+    cell.actionButton.hidden = YES;
+    cell.actionButton.enabled = NO;
+    cell.actionHandler = nil;
+    return cell;
+}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (!_folder.length && indexPath.section == 1) {
+    if ([self isRecommendedSection:indexPath.section]) {
+        return [self recommendedCellForIndexPath:indexPath
+                                       tableView:tableView];
+    }
+    if ([self isFolderSection:indexPath.section]) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"folder"];
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"folder"];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
+        // Reset any tile/dim state defensively (separate reuse
+        // id, so a tile should never be present; only touch
+        // layout margins when one actually is): folder rows
+        // keep their plain folder glyph, never a tweak tile.
+        if ([cell.contentView viewWithTag:0x4C43]) {
+            LCUpdaterHideCellIconTile(cell);
+        }
+        cell.alpha = 1.0;
         cell.textLabel.text = folder.displayName;
+        cell.textLabel.textColor = [UIColor labelColor];
         cell.detailTextLabel.text = LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]);
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
         cell.imageView.tintColor = [UIColor systemBlueColor];
+        cell.accessibilityLabel = folder.displayName;
+        cell.accessibilityValue = cell.detailTextLabel.text;
         return cell;
     }
     if (_visibleTweaks.count == 0) {
         LCUpdaterEmptyCell *cell = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
+        if ([cell.contentView viewWithTag:0x4C43]) {
+            LCUpdaterHideCellIconTile(cell);
+        }
+        cell.alpha = 1.0;
         cell.iconView.image = [UIImage systemImageNamed:@"puzzlepiece"];
         BOOL searching = _searchQuery.length > 0;
         cell.titleLabel.text = LCLocalized(searching ? @"No Results" : @"No Tweaks Yet");
         cell.detailLabel.text = searching ? nil : LCLocalized(@"Tap + at the top right to import a .dylib, .deb or .framework from files, a URL, or a GitHub repo.");
         cell.actionButton.hidden = YES;
+        cell.accessibilityLabel = cell.titleLabel.text;
+        cell.accessibilityValue = cell.detailLabel.text;
         return cell;
     }
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak" forIndexPath:indexPath];
     LCUpdaterTweakItem *item = _visibleTweaks[indexPath.row];
     LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
-    cell.titleLabel.text = item.displayName;
+    // Cleaned title for display only; the real file name stays
+    // the accessibility name (and on the manage page), and
+    // every action below still operates on the model item.
+    NSString *cleanedName = nil;
+    LCUpdaterTweakDisplayParts(item.displayName, &cleanedName, nil);
+    BOOL dimmed = !item.isEnabled;
+    [cell applyIconTileSymbol:@"puzzlepiece.fill"
+                        color:LCUpdaterTweakTileColor(cleanedName)
+                       dimmed:dimmed];
+    cell.titleLabel.text = cleanedName;
+    cell.titleLabel.textColor = dimmed ? [UIColor secondaryLabelColor]
+                                       : [UIColor labelColor];
     cell.detailLabel.text = [self detailTextForItem:item source:source];
     cell.detailLabel.textColor = [cell.detailLabel.text containsString:@"⚠"]
         ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessibilityLabel = item.fileName;
+    cell.accessibilityValue = cell.detailLabel.text;
     cell.enableSwitch.hidden = item.isTweakLoader;
     cell.enableSwitch.on = item.isEnabled;
+    cell.enableSwitch.accessibilityLabel = item.fileName;
     // Batch selection owns the row: the switch / update button must
     // not fire underneath a selection tap.
     cell.enableSwitch.enabled = !tableView.isEditing;
@@ -560,6 +1039,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         : _updateResults[item.relativePath];
     cell.actionButton.hidden = !(info && info.available);
     cell.actionButton.enabled = !tableView.isEditing;
+    cell.actionButton.accessibilityHint = LCLocalized(@"Tap to download first, then confirm before updating this tweak");
+    LCStylePillButton(cell.actionButton, LCLocalized(@"Update"),
+                      LCPillStylePrimary);
     __weak typeof(self) weakSelf = self;
     cell.actionHandler = ^{
         [weakSelf confirmUpdateForItem:item info:info];
@@ -585,7 +1067,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         return;
     }
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (!_folder.length && indexPath.section == 1) {
+    if ([self isRecommendedSection:indexPath.section]) {
+        // Curated rows act only through their Install pill;
+        // the two entry rows act on tap, like the + menu.
+        NSInteger entries = (NSInteger)LCUpdaterRecommendedTweaks().count;
+        if (indexPath.row == entries) {
+            [self searchGitHubForRecommendedTweaks];
+        } else if (indexPath.row == entries + 1) {
+            [self importFromGitHubTapped];
+        }
+        return;
+    }
+    if ([self isFolderSection:indexPath.section]) {
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
         LCUpdaterTweaksViewController *page = [[LCUpdaterTweaksViewController alloc] initWithFolder:folder.relativePath];
         [self.navigationController pushViewController:page animated:YES];
@@ -660,7 +1153,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         return;
     }
     NSIndexPath *indexPath = [self.tableView indexPathForRowAtPoint:[gesture locationInView:self.tableView]];
-    if (!indexPath || indexPath.section != 1 || indexPath.row >= (NSInteger)_visibleFolders.count) {
+    if (!indexPath || ![self isFolderSection:indexPath.section] ||
+        indexPath.row >= (NSInteger)_visibleFolders.count) {
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -1866,6 +2360,133 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [weakSelf importFromURLGuarded:url];
     }]];
     LCUpdaterPresentFromHost(self, alert);
+}
+/// Conflict-warning card before a recommended/search install
+/// routes into the existing GitHub import flow. UIAlertController
+/// is the unified card dialog in this codebase (macro to
+/// LCUpdaterCardAlertController in LCUpdaterUIInternal.h), so
+/// this matches every other confirmation. Cancel does nothing;
+/// Install proceeds to importFromGitHubRepo: unchanged, with
+/// its own asset choice, duplicate handling and confirmation.
+- (void)confirmInstallRecommendedRepo:(NSString *)repo
+                                 name:(NSString *)name {
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObject:
+        LCLocalized(@"Tweaks can conflict with each other and may cause crashes. Install one at a time and test.")];
+    if ([name isEqualToString:@"LCUpdateChecker"]) {
+        [lines addObject:LCLocalized(@"LCUpdateChecker and LCAppUpdater both check for updates and may conflict.")];
+    } else if ([name isEqualToString:@"LCGridLayout"] ||
+               [name isEqualToString:@"LCSwitcher"] ||
+               [name isEqualToString:@"LCFloatingMenu"]) {
+        [lines addObject:LCLocalized(@"UI tweaks such as LCGridLayout, LCSwitcher and LCFloatingMenu may conflict with each other.")];
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Install Tweak?")
+                         message:[lines componentsJoinedByString:@"\n\n"]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Install")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf importFromGitHubRepo:repo];
+    }]];
+    LCUpdaterPresentFromHost(self, alert);
+}
+/// Search GitHub row: the existing repository-search service
+/// (built for binding unmatched apps; there is no tweak
+/// search UI) with the query prefilled as "LiveContainer
+/// tweak" through its app-name parameter, which phrase-quotes
+/// it across repo name/description. Results are the service's
+/// ranked candidates; picking one goes through the same
+/// conflict card and unified GitHub import as a recommended
+/// Install, so app/tweak routing stays the import flow's call.
+- (void)searchGitHubForRecommendedTweaks {
+    if (_searchingGitHubTweaks) {
+        return;
+    }
+    _searchingGitHubTweaks = YES;
+    NSString *query = @"LiveContainer tweak";
+    UIViewController *wait = LCUpdaterMakeWaitingCard(
+        LCLocalized(@"Search GitHub"), LCLocalized(@"Searching GitHub…"));
+    if (!LCUpdaterBeginWaitingOperation(@"tweak-search-github", wait)) {
+        _searchingGitHubTweaks = NO;
+        [self showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterPresentWaitingAlert(self, wait, ^{
+        [[LCUpdaterService sharedService]
+            searchGitHubCandidatesForAppName:query
+                        bundleIdentifier:nil
+                              completion:^(NSArray<LCUpdaterGitHubCandidate *> *candidates,
+                                           NSError *error) {
+            LCUpdaterTweaksViewController *controller = weakSelf;
+            if (!controller) {
+                LCUpdaterDismissWaitingAlert(wait, nil);
+                return;
+            }
+            controller->_searchingGitHubTweaks = NO;
+            LCUpdaterDismissWaitingAlert(wait, ^{
+                if (error) {
+                    UIAlertController *alert = [UIAlertController
+                        alertControllerWithTitle:LCLocalized(@"GitHub Search Failed")
+                                         message:LCUpdaterLocalizedErrorMessage(error) ?: LCLocalized(@"Unknown Error")
+                                  preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
+                                                              style:UIAlertActionStyleDefault
+                                                            handler:nil]];
+                    LCUpdaterPresentResult(controller, alert);
+                    return;
+                }
+                if (candidates.count == 0) {
+                    UIAlertController *alert = [UIAlertController
+                        alertControllerWithTitle:LCLocalized(@"No GitHub Candidates")
+                                         message:LCLocalizedFormat(@"No repository matching %@ was found on GitHub.", query)
+                                  preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"OK")
+                                                              style:UIAlertActionStyleDefault
+                                                            handler:nil]];
+                    LCUpdaterPresentResult(controller, alert);
+                    return;
+                }
+                NSMutableArray<NSString *> *titles =
+                    [NSMutableArray array];
+                for (LCUpdaterGitHubCandidate *candidate in candidates) {
+                    NSMutableArray<NSString *> *lines =
+                        [NSMutableArray arrayWithObject:candidate.fullName];
+                    if (candidate.repoDescription.length) {
+                        [lines addObject:candidate.repoDescription];
+                    }
+                    if (candidate.reasons &
+                        LCUpdaterGitHubCandidateReasonHasTweak) {
+                        [lines addObject:LCLocalized(@"Tweak in Releases")];
+                    }
+                    [titles addObject:[lines componentsJoinedByString:@"\n"]];
+                }
+                LCUpdaterPushChoiceWhenFree(controller,
+                    LCLocalized(@"Search GitHub"), titles,
+                    ^(NSInteger index) {
+                        LCUpdaterTweaksViewController *host = weakSelf;
+                        if (host && index >= 0 &&
+                            index < (NSInteger)candidates.count) {
+                            LCUpdaterGitHubCandidate *candidate =
+                                candidates[(NSUInteger)index];
+                            [host confirmInstallRecommendedRepo:candidate.fullName
+                                                           name:candidate.repo];
+                        }
+                    });
+            });
+        }];
+    }, ^{
+        // Waiting card never presented: work did not start.
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (controller) {
+            controller->_searchingGitHubTweaks = NO;
+            [controller showErrorMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        }
+    });
 }
 - (void)importFromGitHubTapped {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Import from GitHub Repo")
