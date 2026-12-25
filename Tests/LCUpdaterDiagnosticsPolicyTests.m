@@ -574,9 +574,9 @@ int main(void) {
                   "encoded exact-secret spelling scrubbed");
         }
         // URL-safe base64 differs when the secret encodes to
-        // '+'/'/': "??>>" -> "Pz8+Pg==" / "Pz8-Pg==".
+        // '+'/'/': "\x3f\x3f>>" -> "Pz8+Pg==" / "Pz8-Pg==".
         NSString *urlSafe = LCUpdaterDiagnosticsScrubbedTextWithSecrets(
-            @"value Pz8-Pg== and Pz8-Pg end", @[@"?""?>>"]);
+            @"value Pz8-Pg== and Pz8-Pg end", @[@"\x3f\x3f>>"]);
         CHECK(!LCContains(urlSafe, @"Pz8-Pg"),
               "url-safe base64 exact secret scrubbed");
         NSString *lowerPercent =
