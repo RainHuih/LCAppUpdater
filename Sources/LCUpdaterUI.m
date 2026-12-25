@@ -8943,13 +8943,13 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
                                      constant:-16],
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
-        // Clear the floating tab bar pill (~64pt + margin)
-        // instead of sitting on top of it. -72 (was -88):
-        // Hui asked a notch lower; -64 would overlap the
-        // pill's top edge.
+        // Sit just above the floating tab bar pill.
+        // -52 (was -72, before that -88): Hui asked lower
+        // again; this hugs the pill's top edge without
+        // covering it.
         [toast.bottomAnchor
             constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
-                           constant:-72],
+                           constant:-52],
         [toast.topAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],
