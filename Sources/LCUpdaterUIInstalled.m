@@ -83,7 +83,7 @@ void LCUpdaterApplySearchSuggestions(UISearchController *search) {
 }
 
 
-/// Installed page, rebuilt to mirror Sources: status filter pills,
+/// Installed page, rebuilt to mirror Sources: status filter dropdown,
 /// one-row sort/layout/count toolbar, list/grid layouts sharing
 /// the browse layout preference. Tap opens version history; the list
 /// Detail header gear and long-press context menu open the Manage page.
@@ -160,14 +160,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     /// what the flat grid renders.
     NSArray<NSArray *> *_sections;
     NSArray<NSNumber *> *_sectionKinds;
-    UIView *_summaryRow;
-    UILabel *_summaryLabel;
     NSUInteger _counts[4];
     UIView *_headerContainer;
-    UIScrollView *_pillScrollView;
-    UIStackView *_pillStack;
-    NSMutableArray<UIButton *> *_pillButtons;
-    NSMutableArray<NSLayoutConstraint *> *_pillWidths;
+    UIButton *_filterMenuButton;
     LCUpdaterSortLayoutControl *_sortLayoutControl;
     UITableView *_tableView;
     UICollectionView *_collectionView;
@@ -231,7 +226,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // search collapse (hidesSearchBarWhenScrolling + content scroll
     // view) reappeared over content on pull-down refresh, ghosting
     // a double header. Only the search row collapses;
-    // summary/pills stay (LCUpdaterTopBarCollapser).
+    // summary row stays (LCUpdaterTopBarCollapser).
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.definesPresentationContext = YES;
@@ -241,55 +236,65 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _items = @[];
     _sections = @[];
     _sectionKinds = @[];
-    _pillButtons = [NSMutableArray array];
-    _pillWidths = [NSMutableArray array];
-
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    UIStackView *pillStack = nil;
-    _pillScrollView = LCUpdaterMakePillScrollView(NO, &pillStack, NULL);
-    _pillStack = pillStack;
-    for (NSInteger i = 0; i < 4; i++) {
-        UIButton *pill = [self pillButtonForFilter:(LCUpdaterInstalledFilter)i];
-        NSLayoutConstraint *width = [pill.widthAnchor constraintEqualToConstant:44];
-        width.active = YES;
-        [_pillButtons addObject:pill];
-        [_pillWidths addObject:width];
-        [_pillStack addArrangedSubview:pill];
-    }
+    // Status-filter dropdown + sort/layout control live on the
+    // search row (Hui 2026-12-25, same as Browse); counts are
+    // in the dropdown menu. Modal mode keeps a controls-only row.
+    _filterMenuButton =
+        [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
+    _filterMenuButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _filterMenuButton.showsMenuAsPrimaryAction = YES;
+    _filterMenuButton.titleLabel.numberOfLines = 1;
+    _filterMenuButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [_filterMenuButton setContentHuggingPriority:UILayoutPriorityRequired
+                                        forAxis:UILayoutConstraintAxisHorizontal];
+    _filterMenuButton.accessibilityLabel = LCLocalized(@"Filter");
+    _filterMenuButton.accessibilityHint =
+        LCLocalized(@"Opens filter options");
+
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
-    UIView *pillRow = LCUpdaterPillRowWithControl(_pillScrollView, _sortLayoutControl);
-    // Summary line above the pill row.
-    // Hidden until the first snapshot: "0 updates" before
-    // anything is read would be a false claim.
-    _summaryRow = [[UIView alloc] init];
-    _summaryRow.translatesAutoresizingMaskIntoConstraints = NO;
-    _summaryRow.hidden = YES;
-    _summaryLabel = [[UILabel alloc] init];
-    _summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    _summaryLabel.font = LCScaledFont(12, UIFontWeightRegular);
-    _summaryLabel.adjustsFontForContentSizeCategory = YES;
-    _summaryLabel.textColor = [UIColor secondaryLabelColor];
-    _summaryLabel.numberOfLines = 1;
-    _summaryLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    [_summaryRow addSubview:_summaryLabel];
-    [NSLayoutConstraint activateConstraints:@[
-        [_summaryRow.heightAnchor constraintGreaterThanOrEqualToConstant:28],
-        [_summaryLabel.leadingAnchor
-            constraintEqualToAnchor:_summaryRow.leadingAnchor constant:16],
-        [_summaryLabel.centerYAnchor
-            constraintEqualToAnchor:_summaryRow.centerYAnchor],
-        [_summaryLabel.trailingAnchor
-            constraintLessThanOrEqualToAnchor:_summaryRow.trailingAnchor
-                                     constant:-16],
-    ]];
+
+    [_filterMenuButton.heightAnchor constraintEqualToConstant:32].active = YES;
+    [_filterMenuButton.widthAnchor
+        constraintLessThanOrEqualToConstant:110].active = YES;
+    [self refreshFilterMenu];
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
+    UIStackView *searchRow = nil;
     if (nativeEmbedded) {
         // No navigation bar in native mode (blank title row);
-        // search lives in the header stack instead.
-        [topRows addObject:_searchBar];
+        // search + filter/sort controls share the header row.
+        searchRow = [[UIStackView alloc]
+            initWithArrangedSubviews:@[_searchBar, _filterMenuButton,
+                                       _sortLayoutControl]];
+        searchRow.axis = UILayoutConstraintAxisHorizontal;
+        searchRow.alignment = UIStackViewAlignmentCenter;
+        searchRow.spacing = 4;
+        searchRow.directionalLayoutMargins =
+            NSDirectionalEdgeInsetsMake(0, 8, 0, 16);
+        searchRow.layoutMarginsRelativeArrangement = YES;
+        searchRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [_searchBar setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                   forAxis:UILayoutConstraintAxisHorizontal];
+        [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                      forAxis:UILayoutConstraintAxisHorizontal];
+        [topRows addObject:searchRow];
+    } else {
+        UIStackView *controlsRow = [[UIStackView alloc]
+            initWithArrangedSubviews:@[LCUpdaterFlexibleSpacer(),
+                                       _filterMenuButton,
+                                       _sortLayoutControl]];
+        controlsRow.axis = UILayoutConstraintAxisHorizontal;
+        controlsRow.alignment = UIStackViewAlignmentCenter;
+        controlsRow.spacing = 4;
+        controlsRow.directionalLayoutMargins =
+            NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
+        controlsRow.layoutMarginsRelativeArrangement = YES;
+        controlsRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [controlsRow.heightAnchor constraintEqualToConstant:36].active = YES;
+        [topRows addObject:controlsRow];
     }
-    [topRows addObjectsFromArray:@[_headerContainer, _summaryRow, pillRow]];
+    [topRows addObject:_headerContainer];
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
@@ -297,7 +302,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     topStack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:topStack];
     _topCollapser = [[LCUpdaterTopBarCollapser alloc] initWithStack:topStack hostView:self.view
-        collapsibleSearchRow:(nativeEmbedded ? _searchBar : nil)];
+        collapsibleSearchRow:searchRow];
 
     _tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
     _tableView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -337,8 +342,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [_collectionRefresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     _collectionView.refreshControl = _collectionRefresh;
     [self.view addSubview:_collectionView];
-    LCUpdaterInstallSwipeSwitch(_tableView, self, @selector(handleSwipeSwitch:));
-    LCUpdaterInstallSwipeSwitch(_collectionView, self, @selector(handleSwipeSwitch:));
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -504,7 +507,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     if (width >= 1.0 && fabs(width - _lastLayoutWidth) > 0.5) {
         _lastLayoutWidth = width;
         [self refreshWarningHeader];
-        [self refreshPills];
+        [self refreshFilterMenu];
         [_collectionView.collectionViewLayout invalidateLayout];
     }
 }
@@ -553,7 +556,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 /// progressive applies mid-pull do not fight the user),
 /// and writing that overscroll back after endRefreshing
 /// cancelled UIKit's bounce-back, stranding a blank gap
-/// between the pill bar and the list. The clamp that
+/// between the summary row and the list. The clamp that
 /// follows the reload (or stands alone on the dedupe /
 /// content-key-skip / deferred paths) closes it.
 - (void)endRefreshControls {
@@ -637,7 +640,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 
 /// Snapshot-apply gate (2026-12-25 video): progressive
 /// publishes land ~every 150ms during a refresh, and each
-/// apply rebuilds pills/header + reloads the list. Landing
+/// apply rebuilds filter menu/header + reloads the list. Landing
 /// one mid push/pop (or under a pushed detail page / modal)
 /// re-laid-out the covered list inside the transition —
 /// both pages visible, garbled overlap — and back-to-back
@@ -925,40 +928,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     _sections = sections;
     _sectionKinds = kinds;
     _items = items;
-    [self refreshPills];
-    [self refreshSummary];
-}
-
-/// Snapshot-wide counts, deliberately not search/filter
-/// narrowed: the line describes the installed set, while
-/// the pills describe the current view. Updates counts
-/// non-ignored update-available matches (the Updates pill
-/// count without a query); installed is the snapshot's
-/// installed total, falling back to the three match
-/// groups if a snapshot ever lacks the flat list.
-- (void)refreshSummary {
-    if (!_summaryRow) {
-        return;
-    }
-    if (!_snapshot) {
-        _summaryRow.hidden = YES;
-        return;
-    }
-    NSUInteger updateCount = 0;
-    for (LCAppUpdateMatch *match in _snapshot.updates) {
-        if (!match.ignored) {
-            updateCount++;
-        }
-    }
-    NSUInteger installedCount = _snapshot.installedApps.count;
-    if (installedCount == 0) {
-        installedCount = _snapshot.updates.count +
-            _snapshot.upToDate.count + _snapshot.unmatchedApps.count;
-    }
-    _summaryLabel.text = LCLocalizedFormat(
-        @"%lu updates · %lu installed",
-        (unsigned long)updateCount, (unsigned long)installedCount);
-    _summaryRow.hidden = NO;
+    [self refreshFilterMenu];
 }
 
 /// Table row -> item through the section model; nil for
@@ -1074,7 +1044,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         [itemKeys isEqualToArray:_lastReloadedItemKeys] &&
         [_sectionKinds isEqualToArray:_lastReloadedSectionKinds];
     // Progressive partial elsewhere: identity+versions
-    // unchanged, pills/counts already refreshed by
+    // unchanged, filter menu/counts already refreshed by
     // rebuildItems — skip reload (flicker / offset jump).
     // Table/collection hidden state set above still applies.
     if (sameIdentity && !_scrollToTopOnNextReload &&
@@ -1202,7 +1172,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         [header.bottomAnchor constraintEqualToAnchor:_headerContainer.bottomAnchor]
     ]];
 }
-#pragma mark - Pills & toolbar
+#pragma mark - Filter menu & toolbar
 - (NSString *)titleForFilter:(LCUpdaterInstalledFilter)filter {
     switch (filter) {
         case LCUpdaterInstalledFilterUpdates: return LCLocalized(@"Updates");
@@ -1212,47 +1182,49 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         default: return LCLocalized(@"All");
     }
 }
-- (UIButton *)pillButtonForFilter:(LCUpdaterInstalledFilter)filter {
-    UIButton *button = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    button.titleLabel.numberOfLines = 1;
-    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    button.titleLabel.adjustsFontForContentSizeCategory = NO;
-    [button.heightAnchor constraintEqualToConstant:32].active = YES;
-    __weak typeof(self) weakSelf = self;
-    [button addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
-        [weakSelf selectFilter:filter];
-    }] forControlEvents:UIControlEventTouchUpInside];
-    return button;
-}
-- (void)refreshPills {
-    CGFloat viewport = MAX(self.view.bounds.size.width, 1.0);
-    for (NSInteger i = 0; i < (NSInteger)_pillButtons.count; i++) {
-        UIButton *button = _pillButtons[i];
-        NSString *base = [self titleForFilter:(LCUpdaterInstalledFilter)i];
-        NSString *title = LCLocalizedFormat(@"%@ (%lu)", base, (unsigned long)_counts[i]);
-        BOOL selected = (LCUpdaterInstalledFilter)i == _filter;
-        UIButtonConfiguration *config = selected
-            ? [UIButtonConfiguration filledButtonConfiguration]
-            : [UIButtonConfiguration plainButtonConfiguration];
-        if (!selected) {
-            config.background.backgroundColor = [UIColor tertiarySystemFillColor];
-            config.baseForegroundColor = [UIColor labelColor];
-        }
-        config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-        config.contentInsets = NSDirectionalEdgeInsetsMake(6, 14, 6, 14);
-        config.title = title;
-        config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-        LCApplyBrowseButtonFont(config);
-        button.configuration = config;
-        button.accessibilityLabel = LCLocalizedFormat(@"%@, Apps: %lu", base, (unsigned long)_counts[i]);
-        button.accessibilityTraits = selected
-            ? (UIAccessibilityTraitButton | UIAccessibilityTraitSelected)
-            : UIAccessibilityTraitButton;
-        CGSize textSize = [title sizeWithAttributes:
-            @{NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold]}];
-        _pillWidths[i].constant = MIN(ceil(textSize.width) + 28.0, MAX(44.0, viewport - 28.0));
+/// Button title = current filter name + chevron; menu lists
+/// the four status filters with counts, current checked
+/// (mirrors Browse's source dropdown).
+- (void)refreshFilterMenu {
+    if (!_filterMenuButton) {
+        return;
     }
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *actions =
+        [NSMutableArray arrayWithCapacity:4];
+    for (NSInteger i = 0; i < 4; i++) {
+        LCUpdaterInstalledFilter filter = (LCUpdaterInstalledFilter)i;
+        UIAction *action = [UIAction
+            actionWithTitle:LCLocalizedFormat(@"%@ (%lu)",
+                [self titleForFilter:filter],
+                (unsigned long)_counts[i])
+                      image:nil
+                 identifier:nil
+                    handler:^(__unused UIAction *a) {
+            [weakSelf selectFilter:filter];
+        }];
+        action.state = filter == _filter ? UIMenuElementStateOn
+                                          : UIMenuElementStateOff;
+        [actions addObject:action];
+    }
+    _filterMenuButton.menu =
+        [UIMenu menuWithTitle:LCLocalized(@"Filter") children:actions];
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration plainButtonConfiguration];
+    config.background.backgroundColor = [UIColor clearColor];
+    config.baseForegroundColor = [UIColor labelColor];
+    config.title = [self titleForFilter:_filter];
+    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    config.image = [UIImage systemImageNamed:@"chevron.down"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:11
+                                weight:UIImageSymbolWeightSemibold]];
+    config.imagePlacement = NSDirectionalRectEdgeTrailing;
+    config.imagePadding = 4;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(4, 6, 4, 6);
+    LCApplyBrowseButtonFont(config);
+    _filterMenuButton.configuration = config;
+    _filterMenuButton.accessibilityValue = [self titleForFilter:_filter];
 }
 - (void)showUpdatesFilter {
     if (!self.isViewLoaded) {
@@ -1260,15 +1232,6 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         return;
     }
     [self selectFilter:LCUpdaterInstalledFilterUpdates];
-}
-- (void)handleSwipeSwitch:(UISwipeGestureRecognizer *)swipe {
-    NSInteger step = swipe.direction == UISwipeGestureRecognizerDirectionLeft ? 1 : -1;
-    NSInteger next = LCUpdaterSwipeSwitchNextIndex(_filter, 4, step);
-    if (next == _filter) {
-        return;
-    }
-    [_topCollapser expandAnimated:NO];
-    [self selectFilter:(LCUpdaterInstalledFilter)next];
 }
 - (void)refreshNavigationButtons {
     NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray array];
@@ -1533,13 +1496,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         [self rebuildItems];
         [self reloadContent];
     }];
-    UIButton *button = _pillButtons[filter];
-    [_pillScrollView layoutIfNeeded];
-    CGRect frame = [button convertRect:button.bounds toView:_pillScrollView];
-    CGFloat offset = LCUpdaterPillScrollOffset(frame.origin.x, frame.size.width,
-                                               _pillScrollView.bounds.size.width,
-                                               _pillScrollView.contentSize.width, 14.0);
-    [_pillScrollView setContentOffset:CGPointMake(offset, 0) animated:NO];
+    [self refreshFilterMenu];
 }
 - (NSString *)layoutTitle:(LCUpdaterBrowseLayout)layout {
     switch (layout) {

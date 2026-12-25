@@ -28,7 +28,6 @@
 #import "LCUpdaterBackgroundDownloadPolicy.h"
 #import "LCUpdaterPresentationPolicy.h"
 #import "LCUpdaterRingPolicy.h"
-#import "LCUpdaterSwipeSwitchPolicy.h"
 #import "LCUpdaterTweakConflictPolicy.h"
 #import "LCUpdaterReleaseAliasPolicy.h"
 #import "LCUpdaterRollbackPolicy.h"
@@ -264,6 +263,7 @@ BOOL LCUpdaterIsNativeEmbedded(UIViewController * _Nullable controller);
 void LCUpdaterSyncRootNavigationBar(UIViewController * _Nullable controller, BOOL appearing, BOOL animated);
 void LCUpdaterForceRedrawView(UIView * _Nullable view);
 UIButton *LCUpdaterMakePlusButton(NSString *label);
+UIView *LCUpdaterFlexibleSpacer(void);
 NSString *LCUpdaterJoinSentences(NSString * _Nullable first, NSString * _Nullable second);
 void LCUpdaterLightHaptic(void);
 UIViewController *LCUpdaterMakeTweakDownloadCard(
@@ -740,7 +740,6 @@ void LCUpdaterInstallArchivedIPA(
     NSString * _Nullable installedBuild,
     UIImage * _Nullable installedIcon,
     void (^ _Nullable onArchivesChanged)(void));
-void LCUpdaterInstallSwipeSwitch(UIView * _Nullable view, id _Nullable target, SEL action);
 BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
     LCAppUpdateMatch * _Nullable match,
     NSArray<LCSourceApp *> * _Nullable extraSourceApps,

@@ -2103,6 +2103,15 @@ void LCUpdaterForceRedrawView(UIView *view) {
     [view layoutIfNeeded];
 }
 
+UIView *LCUpdaterFlexibleSpacer(void) {
+    UIView *spacer = [[UIView alloc] init];
+    spacer.translatesAutoresizingMaskIntoConstraints = NO;
+    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow
+                              forAxis:UILayoutConstraintAxisHorizontal];
+    [spacer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                            forAxis:UILayoutConstraintAxisHorizontal];
+    return spacer;
+}
 UIButton *LCUpdaterMakePlusButton(NSString *label) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2326,24 +2335,6 @@ void LCUpdaterLightHaptic(void) {
         UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [gen prepare];
         [gen impactOccurred];
-    }
-}
-/// Left/right flicks on the list/grid switch pill selection
-/// (Sources: All + each source; Installed: status filters).
-/// UISwipeGestureRecognizer only fires on a clear horizontal
-/// flick, so vertical scrolling, the collapsing header and
-/// search are untouched. On Installed a quick flick switches
-/// filter; row swipe actions remain reachable by drag-and-hold.
-/// Touches are cancelled on recognition so the flick never
-/// also taps a row.
-void LCUpdaterInstallSwipeSwitch(UIView *view, id target, SEL action) {
-    for (NSNumber *direction in @[@(UISwipeGestureRecognizerDirectionLeft),
-                                  @(UISwipeGestureRecognizerDirectionRight)]) {
-        UISwipeGestureRecognizer *swipe = [[UISwipeGestureRecognizer alloc]
-            initWithTarget:target action:action];
-        swipe.direction = (UISwipeGestureRecognizerDirection)direction.unsignedIntegerValue;
-        swipe.cancelsTouchesInView = YES;
-        [view addGestureRecognizer:swipe];
     }
 }
 void LCUpdaterNotifyHaptic(BOOL success) {

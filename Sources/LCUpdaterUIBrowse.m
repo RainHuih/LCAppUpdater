@@ -280,7 +280,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UISearchBar *_searchBar;
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
-    UILabel *_summaryLabel;
     UIButton *_sourceMenuButton;
     /// Menu model rebuilt with each snapshot: dicts with
     /// key ("" = All), title, count.
@@ -468,24 +467,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     ]];
     _errorContainer.hidden = YES;
 
-    // Catalog summary line: total apps across enabled sources
-    // · enabled source count (not the search/filtered count, so
-    // typing or switching sources never rewrites it), with the
-    // source-filter dropdown and the sort/layout control pinned
-    // trailing on the same row. Always present, so progressive
-    // snapshots only swap numbers/titles in place — the row
-    // height, and with it the collapser's content inset, never
-    // changes under the list.
-    _summaryLabel = [[UILabel alloc] init];
-    _summaryLabel.font = LCScaledFont(12, UIFontWeightRegular);
-    _summaryLabel.textColor = [UIColor secondaryLabelColor];
-    _summaryLabel.numberOfLines = 1;
-    _summaryLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    _summaryLabel.adjustsFontForContentSizeCategory = YES;
-    _summaryLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [_summaryLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
-                                                 forAxis:UILayoutConstraintAxisHorizontal];
-
+    // Source-filter dropdown + sort/layout control live on the
+    // search row (Hui 2026-12-25); the counts line is gone —
+    // per-source counts are in the dropdown menu. Modal mode
+    // (search in the nav bar) keeps a controls-only row.
     _sourceMenuButton =
         [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
     _sourceMenuButton.translatesAutoresizingMaskIntoConstraints = NO;
@@ -500,34 +485,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
 
-    UIView *summaryRow = [[UIView alloc] init];
-    summaryRow.translatesAutoresizingMaskIntoConstraints = NO;
-    [summaryRow addSubview:_summaryLabel];
-    [summaryRow addSubview:_sourceMenuButton];
-    [summaryRow addSubview:_sortLayoutControl];
-    [NSLayoutConstraint activateConstraints:@[
-        [_summaryLabel.leadingAnchor
-            constraintEqualToAnchor:summaryRow.leadingAnchor constant:16],
-        [_summaryLabel.trailingAnchor
-            constraintLessThanOrEqualToAnchor:_sourceMenuButton.leadingAnchor
-                                     constant:-8],
-        [_summaryLabel.centerYAnchor
-            constraintEqualToAnchor:summaryRow.centerYAnchor],
-        [_sourceMenuButton.trailingAnchor
-            constraintEqualToAnchor:_sortLayoutControl.leadingAnchor
-                           constant:-4],
-        [_sourceMenuButton.centerYAnchor
-            constraintEqualToAnchor:summaryRow.centerYAnchor],
-        [_sourceMenuButton.heightAnchor constraintEqualToConstant:32],
-        [_sourceMenuButton.widthAnchor
-            constraintLessThanOrEqualToConstant:170],
-        [_sortLayoutControl.trailingAnchor
-            constraintEqualToAnchor:summaryRow.trailingAnchor constant:-16],
-        [_sortLayoutControl.centerYAnchor
-            constraintEqualToAnchor:summaryRow.centerYAnchor],
-        [summaryRow.heightAnchor constraintEqualToConstant:36]
-    ]];
-    [self refreshSummaryLabel];
+    [_sourceMenuButton.heightAnchor constraintEqualToConstant:32].active = YES;
+    [_sourceMenuButton.widthAnchor
+        constraintLessThanOrEqualToConstant:110].active = YES;
     [self refreshSourceMenu];
 
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
@@ -539,7 +499,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         [addButton addTarget:self action:@selector(addSource)
             forControlEvents:UIControlEventTouchUpInside];
         searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[_searchBar, addButton]];
+            initWithArrangedSubviews:@[_searchBar, _sourceMenuButton,
+                                  _sortLayoutControl, addButton]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 8;
@@ -549,9 +510,27 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             NSDirectionalEdgeInsetsMake(0, 8, 0, 16);
         searchRow.layoutMarginsRelativeArrangement = YES;
         searchRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [_searchBar setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                   forAxis:UILayoutConstraintAxisHorizontal];
+        [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                      forAxis:UILayoutConstraintAxisHorizontal];
         [topRows addObject:searchRow];
+    } else {
+        UIStackView *controlsRow = [[UIStackView alloc]
+            initWithArrangedSubviews:@[LCUpdaterFlexibleSpacer(),
+                                       _sourceMenuButton,
+                                       _sortLayoutControl]];
+        controlsRow.axis = UILayoutConstraintAxisHorizontal;
+        controlsRow.alignment = UIStackViewAlignmentCenter;
+        controlsRow.spacing = 4;
+        controlsRow.directionalLayoutMargins =
+            NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
+        controlsRow.layoutMarginsRelativeArrangement = YES;
+        controlsRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [controlsRow.heightAnchor constraintEqualToConstant:36].active = YES;
+        [topRows addObject:controlsRow];
     }
-    [topRows addObjectsFromArray:@[_headerContainer, summaryRow, _errorContainer]];
+    [topRows addObjectsFromArray:@[_headerContainer, _errorContainer]];
     UIStackView *topStack = [[UIStackView alloc]
         initWithArrangedSubviews:topRows];
     topStack.axis = UILayoutConstraintAxisVertical;
@@ -599,8 +578,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     [_collectionRefresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     _collectionView.refreshControl = _collectionRefresh;
     [self.view addSubview:_collectionView];
-    LCUpdaterInstallSwipeSwitch(_tableView, self, @selector(handleSwipeSwitch:));
-    LCUpdaterInstallSwipeSwitch(_collectionView, self, @selector(handleSwipeSwitch:));
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -830,29 +807,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 - (void)snapshotArrived:(NSNotification *)note {
     if ([note.object isKindOfClass:[LCUpdaterSnapshot class]]) {
         [self applySnapshot:note.object];
-    }
-}
-
-/// Summary counts from the current snapshot's enabled
-/// sources (_sources): every catalog app they carry, not the
-/// filtered/shown subset. Text-only, set only on change, and
-/// called from applyFilter ahead of its content-key early
-/// return, so a progressive snapshot that changes only other
-/// sources' counts still updates the line without a reload.
-/// A deduped snapshot needs no call: the display signature
-/// covers each status's enabled flag and app count, so equal
-/// signature means equal counts. Never calls back into
-/// applyFilter/applySnapshot, so it cannot loop.
-- (void)refreshSummaryLabel {
-    NSUInteger totalApps = 0;
-    for (LCSourceStatus *status in _sources) {
-        totalApps += status.apps.count;
-    }
-    NSString *text = LCLocalizedFormat(@"%lu apps · %lu sources",
-                                       (unsigned long)totalApps,
-                                       (unsigned long)_sources.count);
-    if (![text isEqualToString:_summaryLabel.text]) {
-        _summaryLabel.text = text;
     }
 }
 
@@ -1691,28 +1645,6 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     [self refreshSourceMenu];
 }
 
-- (void)handleSwipeSwitch:(UISwipeGestureRecognizer *)swipe {
-    NSMutableArray<NSString *> *rawKeys = [NSMutableArray array];
-    for (LCSourceStatus *status in _sources) {
-        [rawKeys addObject:LCUpdaterSourceKeyForStatus(status) ?: @""];
-    }
-    // All (nil) plus unique non-empty source keys; duplicates or
-    // unkeyable sources are skipped so cycling can never trap.
-    NSArray<NSString *> *sourceKeys = LCUpdaterSwipeSwitchUniqueKeys(rawKeys);
-    NSInteger count = (NSInteger)sourceKeys.count + 1;
-    NSInteger found = _selectedSourceKey.length
-        ? (NSInteger)[sourceKeys indexOfObject:_selectedSourceKey] : NSNotFound;
-    NSInteger current = found == NSNotFound ? 0 : found + 1;
-    NSInteger step = swipe.direction == UISwipeGestureRecognizerDirectionLeft ? 1 : -1;
-    NSInteger next = LCUpdaterSwipeSwitchNextIndex(current, count, step);
-    if (next == current) {
-        return;
-    }
-    NSString *key = next == 0 ? nil : sourceKeys[next - 1];
-    [_topCollapser expandAnimated:NO];
-    [self selectSourceKey:key];
-}
-
 - (LCSourceStatus *)selectedSourceStatus {
     if (!_selectedSourceKey) {
         return nil;
@@ -1798,7 +1730,6 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // Summary first: the content-key fast path below can return
     // without reloading when only other sources changed, and
     // the counts must still track the latest snapshot.
-    [self refreshSummaryLabel];
     // Search/filter/selection changes can change which group a
     // row resolves over; a merged resolution cached under the old
     // filter must not install from a now-excluded source.
