@@ -600,6 +600,7 @@ NSArray<LCSourceStatus *> *LCUpdaterAllSourceStatuses(LCUpdaterSnapshot * _Nulla
                  meta:(NSString * _Nullable)meta
             metaColor:(UIColor * _Nullable)metaColor
           updateBadge:(BOOL)updateBadge
+         currentBadge:(BOOL)currentBadge
               iconURL:(NSURL * _Nullable)iconURL
                  icon:(UIImage * _Nullable)icon;
 - (void)setDetailsAccessibilityLabel:(nullable NSString *)label;

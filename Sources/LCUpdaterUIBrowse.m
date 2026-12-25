@@ -2069,9 +2069,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         gridMetaColor = [UIColor systemBlueColor];
         gridUpdate = YES;
     } else if (resolution.state == LCUpdaterTargetStateCurrent) {
-        gridMeta = [NSString stringWithFormat:@"%@ · %@",
-            plain, LCLocalized(@"Up to date")];
-        gridMetaColor = [UIColor systemGreenColor];
+        gridMeta = [plain hasPrefix:@"v"] ? plain
+            : [NSString stringWithFormat:@"v%@", plain];
     } else if (resolution.state == LCUpdaterTargetStateInstall) {
         gridMeta = gridSize.length
             ? [NSString stringWithFormat:@"v%@ · %@", plain, gridSize]
@@ -2083,6 +2082,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                    meta:gridMeta
               metaColor:gridMetaColor
             updateBadge:gridUpdate
+           currentBadge:resolution.state == LCUpdaterTargetStateCurrent
                 iconURL:app.iconURL
                    icon:installed.icon];
     [cell setDetailsAccessibilityLabel:LCUpdaterDetailsAccessibilityLabel(

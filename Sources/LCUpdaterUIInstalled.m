@@ -1501,13 +1501,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                                       installed, installed.version)];
         gridMetaColor = [UIColor systemBlueColor];
     } else if (match && match.ignored) {
-        gridMeta = [NSString stringWithFormat:@"%@ · %@",
-            installed.version ?: @"?", LCLocalized(@"Ignored")];
+        gridMeta = LCLocalized(@"Ignored");
     } else if ([self statusOfItem:item] ==
                    LCUpdaterInstalledFilterLatest && match) {
-        gridMeta = [NSString stringWithFormat:@"%@ · %@",
-            installed.version ?: @"?", status];
-        gridMetaColor = [UIColor systemGreenColor];
+        NSString *v = installed.version ?: @"?";
+        gridMeta = [v hasPrefix:@"v"] ? v
+            : [NSString stringWithFormat:@"v%@", v];
     } else {
         gridMeta = status;
     }
@@ -1516,6 +1515,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                    meta:gridMeta
               metaColor:gridMetaColor
             updateBadge:gridUpdate
+           currentBadge:[self statusOfItem:item] == LCUpdaterInstalledFilterLatest && match != nil
                 iconURL:installed.icon ? nil : match.sourceApp.iconURL
                    icon:installed.icon];
     NSString *gridVersion =

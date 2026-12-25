@@ -782,17 +782,13 @@
 }
 @end
 
-/// Home-screen-like grid: transparent cell, icon sized from the
-/// cell width (3-col ~64pt, 4-col ~56pt), name reserved 2 lines,
-/// one meta line. Height derives from the same icon size so rows
-/// align across a layout.
-static CGFloat LCUpdaterGridIconSize(CGFloat cellWidth) {
-    return MIN(64.0, MAX(52.0, floor(cellWidth * 0.7)));
-}
+/// Subtle card grid: fixed 52pt icon, one-line name, one short
+/// meta line. Height is width-independent so rows align.
 CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
-    CGFloat height = 6 + LCUpdaterGridIconSize(cellWidth) + 6 + 6;
-    height += ceil(2 * LCScaledFont(12, UIFontWeightMedium).lineHeight);
-    height += 2 + ceil(LCScaledFont(11, UIFontWeightRegular).lineHeight);
+    (void)cellWidth;
+    CGFloat height = 12 + 52 + 8 + 12;
+    height += ceil(LCScaledFont(12.5, UIFontWeightMedium).lineHeight);
+    height += 3 + ceil(LCScaledFont(10.5, UIFontWeightRegular).lineHeight);
     return height;
 }
 
@@ -801,36 +797,37 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     UIView *_updateDot;
     UILabel *_nameLabel;
     UILabel *_metaLabel;
-    NSLayoutConstraint *_iconWidth;
-    NSLayoutConstraint *_iconHeight;
-    NSLayoutConstraint *_nameHeight;
     LCUpdaterDetailsControl *_detailsControl;
     void (^_detailsHandler)(void);
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.backgroundColor = [UIColor clearColor];
+        self.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
         self.contentView.backgroundColor = [UIColor clearColor];
+        self.layer.cornerRadius = 16;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.clipsToBounds = YES;
         _iconView = LCMakeAppIconView();
         _updateDot = [[UIView alloc] init];
         _updateDot.backgroundColor = [UIColor systemBlueColor];
         _updateDot.layer.cornerRadius = 5;
         _updateDot.layer.borderWidth = 1.5;
         _updateDot.layer.borderColor =
-            [UIColor systemGroupedBackgroundColor].CGColor;
+            [UIColor secondarySystemGroupedBackgroundColor].CGColor;
         _updateDot.hidden = YES;
         _updateDot.translatesAutoresizingMaskIntoConstraints = NO;
         _nameLabel = [[UILabel alloc] init];
-        _nameLabel.font = LCScaledFont(12, UIFontWeightMedium);
+        _nameLabel.font = LCScaledFont(12.5, UIFontWeightMedium);
         _nameLabel.textColor = [UIColor labelColor];
         _nameLabel.textAlignment = NSTextAlignmentCenter;
-        _nameLabel.numberOfLines = 2;
+        _nameLabel.numberOfLines = 1;
         _nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _nameLabel.adjustsFontForContentSizeCategory = YES;
         _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel = [[UILabel alloc] init];
-        _metaLabel.font = LCScaledFont(11, UIFontWeightRegular);
+        _metaLabel.font = LCScaledFont(10.5, UIFontWeightRegular);
         _metaLabel.textColor = [UIColor secondaryLabelColor];
         _metaLabel.textAlignment = NSTextAlignmentCenter;
         _metaLabel.numberOfLines = 1;
@@ -840,32 +837,27 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         UIStackView *text = [[UIStackView alloc]
             initWithArrangedSubviews:@[_nameLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
-        text.spacing = 2;
+        text.spacing = 3;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         UIView *content = [[UIView alloc] init];
         content.backgroundColor = [UIColor clearColor];
+        _iconView.layer.cornerRadius = 52 * 0.225;
         [content addSubview:_iconView];
         [content addSubview:_updateDot];
         [content addSubview:text];
-        _iconWidth = [_iconView.widthAnchor
-            constraintEqualToConstant:56];
-        _iconHeight = [_iconView.heightAnchor
-            constraintEqualToConstant:56];
-        _nameHeight = [_nameLabel.heightAnchor
-            constraintEqualToConstant:
-                ceil(2 * _nameLabel.font.lineHeight)];
         [NSLayoutConstraint activateConstraints:@[
-            [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:6],
+            [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
             [_iconView.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-            _iconWidth, _iconHeight, _nameHeight,
+            [_iconView.widthAnchor constraintEqualToConstant:52],
+            [_iconView.heightAnchor constraintEqualToConstant:52],
             [_updateDot.widthAnchor constraintEqualToConstant:10],
             [_updateDot.heightAnchor constraintEqualToConstant:10],
             [_updateDot.topAnchor constraintEqualToAnchor:_iconView.topAnchor constant:-2],
             [_updateDot.trailingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:2],
-            [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:6],
-            [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:2],
-            [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-2],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-6]
+            [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:8],
+            [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:6],
+            [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-6],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-12]
         ]];
         _detailsControl = [[LCUpdaterDetailsControl alloc] initWithFrame:CGRectZero];
         [_detailsControl installContentView:content];
@@ -881,32 +873,36 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     }
     return self;
 }
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    CGFloat size = LCUpdaterGridIconSize(self.bounds.size.width);
-    if (fabs(_iconWidth.constant - size) > 0.5) {
-        _iconWidth.constant = size;
-        _iconHeight.constant = size;
-        _iconView.layer.cornerRadius = size * 0.225;
-    }
-}
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     LCApplyIconBorder(_iconView);
     _updateDot.layer.borderColor =
-        [UIColor systemGroupedBackgroundColor].CGColor;
-    _nameHeight.constant =
-        ceil(2 * LCScaledFont(12, UIFontWeightMedium).lineHeight);
+        [UIColor secondarySystemGroupedBackgroundColor].CGColor;
 }
 - (void)configureName:(NSString *)name
                  meta:(NSString *)meta
             metaColor:(UIColor *)metaColor
           updateBadge:(BOOL)updateBadge
+         currentBadge:(BOOL)currentBadge
               iconURL:(NSURL *)iconURL
                  icon:(UIImage *)icon {
     _nameLabel.text = name;
-    _metaLabel.text = meta.length ? meta : nil;
-    _metaLabel.textColor = metaColor ?: [UIColor secondaryLabelColor];
+    if (currentBadge && meta.length) {
+        NSMutableAttributedString *text =
+            [[NSMutableAttributedString alloc] initWithString:
+                [NSString stringWithFormat:@"\u25CF %@", meta]];
+        [text addAttribute:NSForegroundColorAttributeName
+                     value:[UIColor systemGreenColor]
+                     range:NSMakeRange(0, 1)];
+        [text addAttribute:NSForegroundColorAttributeName
+                     value:[UIColor secondaryLabelColor]
+                     range:NSMakeRange(1, text.length - 1)];
+        _metaLabel.attributedText = text;
+    } else {
+        _metaLabel.text = meta.length ? meta : nil;
+        _metaLabel.textColor =
+            metaColor ?: [UIColor secondaryLabelColor];
+    }
     _metaLabel.hidden = meta.length == 0;
     _updateDot.hidden = !updateBadge;
     if (icon) {
@@ -950,7 +946,7 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     _iconView.tintColor = nil;
     _updateDot.hidden = YES;
     _nameLabel.text = nil;
-    _metaLabel.text = nil;
+    _metaLabel.attributedText = nil;
     _metaLabel.textColor = [UIColor secondaryLabelColor];
     [_detailsControl prepareForReuse];
 }
