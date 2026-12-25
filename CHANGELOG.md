@@ -6,6 +6,13 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## 2.1-beta.9
+
+- EN: Private dev channel for the maintainer (owner-only row,
+  token required); Settings icon tiles match iOS Settings.
+- 中文：维护者私有 Dev 通道（仅本人可见，需 token）；
+  Settings 图标砖对齐系统设置。
+
 ## 2.1-beta.8
 
 - EN: Settings icon tiles now match iOS Settings (29pt):
