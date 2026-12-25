@@ -740,6 +740,11 @@ UIView *LCUpdaterPillRowWithControl(UIScrollView * _Nullable pillScrollView,
 /// than small embedded scroll views overlap and blur the whole
 /// content. Hide all four edges on such views.
 void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView);
+/// 29x29 iOS-Settings icon tile on a stock cell. Pins the
+/// imageView to 29x29: iOS 26 stock layout otherwise blows
+/// the tile up far beyond its image size (device 2026-12-25).
+void LCUpdaterSetCellIconTile(UITableViewCell *cell,
+                              NSString *symbol, UIColor *tint);
 UIScrollView *LCUpdaterMakePillScrollView(BOOL showsHorizontalIndicator,
                                           UIStackView * _Nullable * _Nullable outStack,
                                           NSLayoutConstraint * _Nullable * _Nullable outHeight);

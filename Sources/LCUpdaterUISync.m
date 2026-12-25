@@ -62,12 +62,7 @@ static NSString *LCSyncDeviceLabel(void) {
 
 static void LCSyncSetIcon(UITableViewCell *cell, NSString *symbol,
                           UIColor *tint) {
-    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
-        configurationWithPointSize:17 weight:UIImageSymbolWeightMedium];
-    cell.imageView.image =
-        [UIImage systemImageNamed:symbol withConfiguration:config];
-    cell.imageView.contentMode = UIViewContentModeCenter;
-    cell.imageView.tintColor = tint ?: [UIColor systemBlueColor];
+    LCUpdaterSetCellIconTile(cell, symbol, tint);
 }
 
 static NSString *LCSyncIssueHint(NSString *code) {

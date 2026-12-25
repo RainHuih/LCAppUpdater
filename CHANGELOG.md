@@ -6,6 +6,16 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## 2.1-beta.7
+
+- EN: Emergency fix: Settings icon tiles blew up far beyond
+  their 29pt size under iOS 26 stock cell layout; the tile
+  imageView is now pinned to 29x29, and Cloud Sync rows use
+  the same tiles.
+- 中文：紧急修复：Settings 图标砖在 iOS 26 stock cell
+  布局下远超 29pt；imageView 现钉死 29x29，Cloud Sync
+  行统一用图标砖。
+
 ## 2.1-beta.6
 
 - EN: Translation crash root cause fixed (#38): chunk

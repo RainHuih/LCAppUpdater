@@ -1219,6 +1219,85 @@ UIView *LCUpdaterPillRowWithControl(UIScrollView *pillScrollView,
     return row;
 }
 
+
+static UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
+    static NSMutableDictionary<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%@", symbol, tint];
+    UIImage *cached = cache[key];
+    if (cached) return cached;
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:15
+                                weight:UIImageSymbolWeightSemibold];
+    UIImage *glyph = [[UIImage systemImageNamed:symbol
+                              withConfiguration:config]
+        imageWithTintColor:[UIColor whiteColor]
+             renderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (!glyph) return nil;
+    UIImageAsset *asset = [[UIImageAsset alloc] init];
+    for (NSNumber *styleNumber in
+         @[ @(UIUserInterfaceStyleLight),
+            @(UIUserInterfaceStyleDark) ]) {
+        UITraitCollection *traits = [UITraitCollection
+            traitCollectionWithUserInterfaceStyle:
+                (UIUserInterfaceStyle)styleNumber.integerValue];
+        UIColor *fill = [tint resolvedColorWithTraitCollection:traits];
+        UIGraphicsImageRendererFormat *format =
+            [UIGraphicsImageRendererFormat preferredFormat];
+        format.opaque = NO;
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(29, 29) format:format];
+        UIImage *tile = [renderer
+            imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+                UIBezierPath *path = [UIBezierPath
+                    bezierPathWithRoundedRect:CGRectMake(0, 0, 29, 29)
+                                 cornerRadius:7];
+                [fill setFill];
+                [path fill];
+                CGSize size = glyph.size;
+                CGFloat scale = MIN(19.0 / MAX(size.width, 1),
+                                    19.0 / MAX(size.height, 1));
+                scale = MIN(scale, 1.0);
+                CGSize fitted = CGSizeMake(size.width * scale,
+                                           size.height * scale);
+                [glyph drawInRect:CGRectMake(
+                    (29 - fitted.width) / 2,
+                    (29 - fitted.height) / 2,
+                    fitted.width, fitted.height)];
+            }];
+        [asset registerImage:tile withTraitCollection:traits];
+    }
+    UIImage *image = [asset imageWithTraitCollection:
+        [UITraitCollection currentTraitCollection]];
+    cache[key] = image;
+    return image;
+}
+
+void LCUpdaterSetCellIconTile(UITableViewCell *cell,
+                              NSString *symbol, UIColor *tint) {
+    cell.imageView.image =
+        LCUpdaterIconTileImage(symbol, tint ?: [UIColor systemBlueColor]);
+    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    cell.imageView.tintColor = nil;
+    cell.imageView.clipsToBounds = YES;
+    // Pin once per cell; stock layout on iOS 26 sizes the
+    // imageView far beyond the 29pt image without this.
+    static char kTilePinnedKey;
+    if (!objc_getAssociatedObject(cell, &kTilePinnedKey)) {
+        objc_setAssociatedObject(cell, &kTilePinnedKey, @YES,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [NSLayoutConstraint activateConstraints:@[
+            [cell.imageView.widthAnchor constraintEqualToConstant:29],
+            [cell.imageView.heightAnchor constraintEqualToConstant:29],
+        ]];
+    }
+}
+
 void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView) {
     // Dynamic lookup keeps the iOS 15 deployment target building
     // against older SDKs; the selector guard turns a future
