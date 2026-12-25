@@ -88,7 +88,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     _nextButton.translatesAutoresizingMaskIntoConstraints = NO;
     _nextButton.backgroundColor = [UIColor systemBlueColor];
     [_nextButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    _nextButton.titleLabel.font = LCScaledFont(17, UIFontWeightSemibold);
+    _nextButton.titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
     _nextButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     _nextButton.layer.cornerRadius = 14;
     _nextButton.layer.cornerCurve = kCACornerCurveContinuous;
@@ -107,6 +107,10 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     [self.view addSubview:_dots];
     [self.view addSubview:_nextButton];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    NSLayoutConstraint *nextPreferredWidth = [_nextButton.widthAnchor
+        constraintEqualToAnchor:safe.widthAnchor constant:-32];
+    nextPreferredWidth.priority = UILayoutPriorityDefaultHigh;
+    nextPreferredWidth.active = YES;
     [NSLayoutConstraint activateConstraints:@[
         [_skipButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
         [_skipButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
@@ -124,10 +128,12 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
         [stack.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [_dots.bottomAnchor constraintEqualToAnchor:_nextButton.topAnchor constant:-20],
         [_dots.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_nextButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [_nextButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [_nextButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [_nextButton.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [_nextButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+        [_nextButton.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
         [_nextButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
-        [_nextButton.heightAnchor constraintGreaterThanOrEqualToConstant:50],
+        [_nextButton.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
     ]];
 
     UISwipeGestureRecognizer *left = [[UISwipeGestureRecognizer alloc]
@@ -507,20 +513,33 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     [confirm addTarget:self action:@selector(confirmTapped) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[cancel, confirm]];
     buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.spacing = 12;
+    buttons.spacing = 10;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIButton *button in @[cancel, confirm]) {
+        button.titleLabel.numberOfLines = 0;
+        button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        button.titleLabel.textAlignment = NSTextAlignmentCenter;
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        button.titleLabel.minimumScaleFactor = 0.8;
+    }
     [self.view addSubview:buttons];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
+        constraintEqualToAnchor:safe.widthAnchor constant:-32];
+    buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
+    buttonsPreferredWidth.active = YES;
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+        [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
-        [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(50)],
+        [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
         [stack.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-14]
     ]];
     if (notes) {

@@ -210,10 +210,16 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     }
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
     config.background.cornerRadius = 14;
+    config.titleLineBreakMode = NSLineBreakByWordWrapping;
     config.title = action.title;
     button.configuration = config;
     button.titleLabel.font = [UIFont systemFontOfSize:16
                                                weight:UIFontWeightSemibold];
+    button.titleLabel.numberOfLines = 0;
+    button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    button.titleLabel.textAlignment = NSTextAlignmentCenter;
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = 0.8;
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     button.enabled = action.enabled;
     button.accessibilityLabel = action.title;
@@ -302,7 +308,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:_buttons];
     _buttonsStack = buttons;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    buttons.spacing = 12;
+    buttons.spacing = 10;
     if (_buttons.count <= 2) {
         buttons.axis = UILayoutConstraintAxisHorizontal;
         buttons.distribution = UIStackViewDistributionFillEqually;
@@ -339,7 +345,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
         _buttonsBottom,
     ]];
     for (UIButton *button in _buttons) {
-        [button.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(50)].active = YES;
+        [button.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)].active = YES;
     }
     if (self.sheetPresentationController) {
         __weak typeof(self) weakSelf = self;
@@ -389,9 +395,9 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
         CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
         withHorizontalFittingPriority:UILayoutPriorityRequired
         verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    CGFloat buttonHeight = LCScaledValue(50);
+    CGFloat buttonHeight = LCScaledValue(48);
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
-        : _buttons.count * buttonHeight + (_buttons.count - 1) * 12;
+        : _buttons.count * buttonHeight + (_buttons.count - 1) * 10;
     // Measure the action row at its capped width: a long title
     // that wraps at 340 (wide sheet) grows past the fixed-height
     // formula, and the detent must grow with it.
@@ -405,7 +411,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
         buttonsHeight = MAX(buttonsHeight, ceil(buttonsFitting.height));
     }
     CGFloat total = 20 + ceil(fitting.height) + 14 + buttonsHeight + 16 + 12;
-    if (fabs(self.preferredContentSize.height - total) > 8) {
+    if (fabs(self.preferredContentSize.height - total) > 1) {
         [UIView performWithoutAnimation:^{
             self.preferredContentSize = CGSizeMake(width, total);
             if (@available(iOS 16.0, *)) {
@@ -872,6 +878,18 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         }
         return;
     }
+    // Card alerts size their detent from preferredContentSize,
+    // which is only computed in a layout pass: measure at
+    // presenter width BEFORE presenting, or the resolver sees
+    // height 0, falls back to half the maximum detent, and the
+    // card opens far taller than its content.
+    if ([result isKindOfClass:[LCUpdaterCardAlertController class]]) {
+        CGFloat width = CGRectGetWidth(presenter.view.bounds);
+        if (width > 0) {
+            result.view.frame = CGRectMake(0, 0, width, LCScaledValue(600));
+            [result.view layoutIfNeeded];
+        }
+    }
     __weak UIViewController *weakPresenter = presenter;
     [presenter presentViewController:result animated:YES completion:^{
         if (result.presentingViewController) {
@@ -951,15 +969,18 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
     }
     LCUpdaterArmWaitingAlert(alert);
     alert.modalPresentationStyle = UIModalPresentationPageSheet;
-    // The ring download card sizes to its content (preferred-
-    // ContentSize, maintained in its layout pass); the spinner
-    // waiting card keeps the fixed height.
+    // Both cards size to content (preferredContentSize,
+    // maintained in their layout passes).
     BOOL ringCard = [alert isKindOfClass:
         NSClassFromString(@"LCUpdaterDownloadProgressViewController")];
-    if (ringCard) {
+    // Measure BEFORE presenting (both cards): the detent
+    // resolver reads preferredContentSize, and a height-0 read
+    // fell back to a fixed tall detent that left a large empty
+    // area under the buttons (Hui 2026-12-25 screenshot).
+    {
         CGFloat width = CGRectGetWidth(presenter.view.bounds);
         if (width > 0) {
-            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(200));
+            alert.view.frame = CGRectMake(0, 0, width, LCScaledValue(240));
             [alert.view layoutIfNeeded];
         }
     }
@@ -971,14 +992,15 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                     customDetentWithIdentifier:ringCard
                         ? @"LCUpdaterDownloadFit" : @"LCUpdaterWaitingFit"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
+                        CGFloat height =
+                            weakAlert.preferredContentSize.height;
                         if (ringCard) {
-                            CGFloat height =
-                                weakAlert.preferredContentSize.height;
                             return MIN(height > 0 ? height : LCScaledValue(200),
                                        MIN(LCScaledValue(260),
                                            context.maximumDetentValue));
                         }
-                        return MIN(LCScaledValue(240), context.maximumDetentValue);
+                        return MIN(height > 0 ? height : LCScaledValue(240),
+                                   context.maximumDetentValue);
                     }]];
         } else {
             alert.sheetPresentationController.detents = @[
@@ -3761,7 +3783,9 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
 @property (nonatomic, copy) NSString *cardMessage;
 @end
 
-@implementation LCUpdaterWaitingViewController
+@implementation LCUpdaterWaitingViewController {
+    UIStackView *_stack;
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
@@ -3791,10 +3815,19 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     cancel.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config = [UIButtonConfiguration grayButtonConfiguration];
     config.cornerStyle = UIButtonConfigurationCornerStyleFixed;
-    config.background.cornerRadius = 12;
+    config.background.cornerRadius = 14;
+    config.titleLineBreakMode = NSLineBreakByWordWrapping;
     config.title = LCLocalized(@"Cancel");
     cancel.configuration = config;
     cancel.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    cancel.titleLabel.numberOfLines = 0;
+    cancel.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    cancel.titleLabel.textAlignment = NSTextAlignmentCenter;
+    // Low hugging so the 750-priority row width below wins and
+    // the single button fills the row instead of shrink-wrapping
+    // into a small centered capsule.
+    [cancel setContentHuggingPriority:UILayoutPriorityDefaultLow - 1
+                              forAxis:UILayoutConstraintAxisHorizontal];
     [cancel addTarget:self action:@selector(cancelTapped)
         forControlEvents:UIControlEventTouchUpInside];
     UIStackView *stack = [[UIStackView alloc]
@@ -3803,19 +3836,43 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     stack.alignment = UIStackViewAlignmentCenter;
     stack.spacing = 12;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
+    _stack = stack;
     [self.view addSubview:stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    // Single-button row: min(340, safe-32) centered, same as
+    // every other card dialog; never a shrink-wrapped capsule.
+    NSLayoutConstraint *cancelPreferredWidth = [cancel.widthAnchor
+        constraintEqualToAnchor:safe.widthAnchor constant:-32];
+    cancelPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-24],
-        [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:44],
-        [cancel.widthAnchor constraintGreaterThanOrEqualToConstant:160],
-        // Hug/center via the stack alignment; cap matches the
-        // other card-dialog action buttons.
+        [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
         [cancel.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [cancel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+        [cancel.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
+        cancelPreferredWidth,
     ]];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat width = CGRectGetWidth(self.view.bounds);
+    if (width <= 0 || !_stack) { return; }
+    CGSize fitting = [_stack systemLayoutSizeFittingSize:
+        CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
+        withHorizontalFittingPriority:UILayoutPriorityRequired
+        verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat total = 24 + ceil(fitting.height) + 24;
+    if (fabs(self.preferredContentSize.height - total) > 1) {
+        [UIView performWithoutAnimation:^{
+            self.preferredContentSize = CGSizeMake(width, total);
+            if (@available(iOS 16.0, *)) {
+                [self.sheetPresentationController invalidateDetents];
+            }
+        }];
+    }
 }
 - (void)cancelTapped {
     [self dismissViewControllerAnimated:YES completion:nil];
@@ -4124,10 +4181,11 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     buttons.spacing = 10;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    // Equal, not >=: the stack is pinned to both safe-area
-    // edges, and Fill distribution would dump any surplus
-    // sheet height into the loosest row, stretching buttons.
-    [buttons.heightAnchor constraintEqualToConstant:LCScaledValue(44)].active = YES;
+    // >=, not equal: a long title wraps and the row (and the
+    // fitted sheet height) grows instead of truncating. The
+    // sheet height is content-fitted, so no surplus height can
+    // stretch the row.
+    [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)].active = YES;
     // App downloads only (not plugin self-update): send the
     // download to the background; progress stays in Downloads
     // and completion posts a notification. Primary filled
@@ -4163,12 +4221,32 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     [buttons addArrangedSubview:background];
     [buttons addArrangedSubview:pause];
     [buttons addArrangedSubview:cancel];
-    [background setContentHuggingPriority:UILayoutPriorityDefaultLow
+    // Hugging must stay BELOW the row-width constraint
+    // (Required-1 below): Required hugging on Cancel beat the
+    // old 750 preferred width, so a lone Close shrink-wrapped
+    // into a small capsule. Background flexes most; Pause/
+    // Cancel keep intrinsic width via higher hugging plus
+    // Required compression resistance, so they are never
+    // squeezed out of the three-button row.
+    [background setContentHuggingPriority:200
                                   forAxis:UILayoutConstraintAxisHorizontal];
-    [pause setContentHuggingPriority:UILayoutPriorityRequired
+    [pause setContentHuggingPriority:300
                              forAxis:UILayoutConstraintAxisHorizontal];
-    [cancel setContentHuggingPriority:UILayoutPriorityRequired
+    [cancel setContentHuggingPriority:300
                               forAxis:UILayoutConstraintAxisHorizontal];
+    [pause setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                           forAxis:UILayoutConstraintAxisHorizontal];
+    [cancel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                            forAxis:UILayoutConstraintAxisHorizontal];
+    [background setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                forAxis:UILayoutConstraintAxisHorizontal];
+    for (UIButton *button in @[background, pause, cancel]) {
+        button.titleLabel.numberOfLines = 0;
+        button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        button.titleLabel.textAlignment = NSTextAlignmentCenter;
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        button.titleLabel.minimumScaleFactor = 0.8;
+    }
     // No flexible spacer and no equal bottom pin: the sheet
     // height is the stack's fitted height (see layout pass),
     // so surplus height can never inflate the card or stretch
@@ -4182,17 +4260,17 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     // is pinned to the full stack width below, so ring/text
     // layout is unchanged. Button row capped at 340 centered
     // (single Close, or Background+Pause+Cancel sharing the
-    // capped row with Background flexing); the 750-priority
+    // capped row with Background flexing); the Required-1
     // preferred width fills the stack on narrow screens, where
-    // the 20pt stack margins keep >= 16. Row height stays the
-    // equal LCScaledValue(44) set above.
+    // the 20pt stack margins keep >= 16. Row height is
+    // >= LCScaledValue(48) set above.
     stack.alignment = UIStackViewAlignmentCenter;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:stack];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
         constraintEqualToAnchor:stack.widthAnchor];
-    buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
+    buttonsPreferredWidth.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
@@ -4268,14 +4346,14 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         // large Dynamic Type. Fitting width stays width-40
         // (20pt stack margins); the 340 button-row cap lives
         // inside the stack and does not change its height
-        // (row height is fixed at LCScaledValue(44)).
+        // (row height >= LCScaledValue(48), wrapping titles grow it).
         CGSize fitting = [_stack systemLayoutSizeFittingSize:
             CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
         CGFloat total = MIN(20 + ceil(fitting.height) + 16,
                             LCScaledValue(260));
-        if (fabs(self.preferredContentSize.height - total) > 8) {
+        if (fabs(self.preferredContentSize.height - total) > 1) {
             [UIView performWithoutAnimation:^{
                 self.preferredContentSize = CGSizeMake(width, total);
                 if (@available(iOS 16.0, *)) {

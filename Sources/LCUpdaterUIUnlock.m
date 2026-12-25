@@ -193,12 +193,23 @@
     UIStackView *buttons = [[UIStackView alloc]
         initWithArrangedSubviews:@[cancel, _unlockButton]];
     buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.spacing = 12;
+    buttons.spacing = 10;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIButton *button in @[cancel, _unlockButton]) {
+        button.titleLabel.numberOfLines = 0;
+        button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        button.titleLabel.textAlignment = NSTextAlignmentCenter;
+        button.titleLabel.adjustsFontSizeToFitWidth = YES;
+        button.titleLabel.minimumScaleFactor = 0.8;
+    }
     [self.view addSubview:buttons];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
+        constraintEqualToAnchor:safe.widthAnchor constant:-32];
+    buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
+    buttonsPreferredWidth.active = YES;
     UILayoutGuide *content = scroll.contentLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
@@ -210,9 +221,11 @@
         [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:20],
         [_stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
         [_stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40],
-        [buttons.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [buttons.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
-        [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(50)],
+        [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+        [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
+        [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
     ]];
     // Buttons ride above the keyboard; hidden, the guide rests at
     // the safe-area bottom, so this is also the resting position.
@@ -249,8 +262,9 @@
         CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
         withHorizontalFittingPriority:UILayoutPriorityRequired
         verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    // 20 top + stack + 14 gap + 50 buttons + 16 bottom + 12 grabber.
-    CGFloat total = ceil(fitting.height) + 112;
+    // 20 top + stack + 14 gap + 48 buttons + 16 bottom + 12 grabber.
+    CGFloat total = ceil(fitting.height) + 20 + 14 +
+        LCScaledValue(48) + 16 + 12;
     if (fabs(self.preferredContentSize.height - total) > 1) {
         self.preferredContentSize = CGSizeMake(width, total);
         if (@available(iOS 16.0, *)) {
