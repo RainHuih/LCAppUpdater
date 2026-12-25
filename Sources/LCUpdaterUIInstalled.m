@@ -271,7 +271,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                     _sortLayoutControl])]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
-        searchRow.spacing = 4;
+        searchRow.spacing = 8;
         searchRow.directionalLayoutMargins =
             NSDirectionalEdgeInsetsMake(0, 8, 0, 16);
         searchRow.layoutMarginsRelativeArrangement = YES;
@@ -288,7 +288,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                     _sortLayoutControl])]];
         controlsRow.axis = UILayoutConstraintAxisHorizontal;
         controlsRow.alignment = UIStackViewAlignmentCenter;
-        controlsRow.spacing = 4;
+        controlsRow.spacing = 8;
         controlsRow.directionalLayoutMargins =
             NSDirectionalEdgeInsetsMake(0, 16, 0, 16);
         controlsRow.layoutMarginsRelativeArrangement = YES;

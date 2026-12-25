@@ -555,11 +555,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         _searchBar.placeholder = LCLocalized(@"Search tweaks");
         _searchBar.searchBarStyle = UISearchBarStyleMinimal;
         _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
-        UIButton *plus = LCUpdaterMakePlusButton(LCLocalized(@"Add"));
+        UIButton *plus = LCUpdaterMakeGroupedPlusButton(LCLocalized(@"Add"));
         plus.menu = _plusMenu;
         plus.showsMenuAsPrimaryAction = YES;
         UIStackView *searchRow = [[UIStackView alloc]
-            initWithArrangedSubviews:@[_searchBar, plus]];
+            initWithArrangedSubviews:@[_searchBar,
+                LCUpdaterGroupedIconCapsule(@[plus])]];
         searchRow.axis = UILayoutConstraintAxisHorizontal;
         searchRow.alignment = UIStackViewAlignmentCenter;
         searchRow.spacing = 8;
@@ -567,24 +568,30 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             NSDirectionalEdgeInsetsMake(0, 8, 0, 16);
         searchRow.layoutMarginsRelativeArrangement = YES;
         searchRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [_searchBar setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                                   forAxis:UILayoutConstraintAxisHorizontal];
+        [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                      forAxis:UILayoutConstraintAxisHorizontal];
         UIView *header = [[UIView alloc] init];
         header.backgroundColor = [UIColor systemGroupedBackgroundColor];
         [header addSubview:searchRow];
         [NSLayoutConstraint activateConstraints:@[
+            // Match Browse/Installed: search row 2pt below the
+            // top edge, same margins (Hui 2026-12-25 unify).
             [searchRow.topAnchor constraintEqualToAnchor:header.topAnchor
-                                                constant:4],
+                                                constant:2],
             [searchRow.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
             [searchRow.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
             [searchRow.bottomAnchor constraintEqualToAnchor:header.bottomAnchor
-                                                   constant:-4],
-            [header.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(60)],
+                                                   constant:-2],
+            [header.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(56)],
         ]];
         // tableHeaderView sizes from frame, not constraints:
         // a zero frame let the first section header ("Global
         // Tweaks") slide up over the search row (beta.18).
         header.frame = CGRectMake(0, 0,
             MAX(self.tableView.bounds.size.width, 320),
-            LCScaledValue(60));
+            LCScaledValue(56));
         self.tableView.tableHeaderView = header;
     }
     _refresh = [[UIRefreshControl alloc] init];
