@@ -1002,6 +1002,17 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 }
 - (void)flushPendingSnapshotApply {
     if (!_pendingSnapshotApply) { return; }
+    // Pull-refresh / fling in progress: applying now rebuilds
+    // pills + regroups/resolves every entry + reloads visible
+    // rows while the list is rebounding under the spinner —
+    // the semi-transparent row ghosting in Hui's 2026-12-25
+    // video. Stash stays latest-only; flush once settled.
+    if (_manualRefreshInFlight ||
+        _tableView.isDragging || _tableView.isDecelerating ||
+        _collectionView.isDragging || _collectionView.isDecelerating) {
+        [self scheduleSnapshotApplyFlushAfter:0.3];
+        return;
+    }
     if (![self snapshotApplyCanRun]) {
         // Covered by a settled detail/modal: no appearance
         // hook fires for this page until it is uncovered;
@@ -1040,13 +1051,29 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }
     NSTimeInterval since = _lastSnapshotApplyAt
         ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
-    if ([self snapshotApplyCanRun] && since >= 0.4) {
+    // During a manual pull-refresh, progressive publishes
+    // (~every 150ms) must not apply at all, coalesced or
+    // not: each apply regroups/resolves all entries, rebuilds
+    // pills, clears the resolution cache and reloads visible
+    // rows mid-rebound. Stash latest only; the settled final
+    // snapshot applies once (manual completion clears the
+    // in-flight flag first).
+    if (!_manualRefreshInFlight &&
+        [self snapshotApplyCanRun] && since >= 0.4) {
         _lastSnapshotApplyAt = [NSDate date];
         return NO;
     }
     _pendingSnapshotApply = snapshot;
     _pendingSnapshotProvisional = provisional;
-    [self endRefreshingUnlessManualRefreshInFlight];
+    // Visible page: keep the spinner up until the deferred
+    // apply lands and reloads, then end it (applySnapshot
+    // ends refreshing after applyFilter). Ending it here
+    // started the bounce-back animation and the deferred
+    // reload + offset restore fought it. Covered/off-window
+    // still ends now so the control cannot stick.
+    if (![self snapshotApplyCanRun]) {
+        [self endRefreshingUnlessManualRefreshInFlight];
+    }
     id<UIViewControllerTransitionCoordinator> coordinator =
         LCUpdaterHostTransitionCoordinator(self);
     if (coordinator) {
@@ -1093,6 +1120,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         }
         snapshot = latest;
     }
+    // This apply substitutes the latest published snapshot,
+    // so any stashed progressive is superseded.
+    _pendingSnapshotApply = nil;
     BOOL wasProvisional = _provisionalSnapshot;
     _provisionalSnapshot = provisional;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
@@ -1140,7 +1170,6 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _snapshotGeneration++;
     _displayMapSignature = nil;
     [_resolutionCache removeAllObjects];
-    [self endRefreshingUnlessManualRefreshInFlight];
     [_topCollapser refreshMetrics];
     NSArray *allSources = [(_snapshot.jsonStatuses ?: @[]) arrayByAddingObjectsFromArray:_snapshot.gitHubStatuses ?: @[]];
     NSMutableArray<LCSourceStatus *> *enabledSources = [NSMutableArray array];
@@ -1180,6 +1209,16 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     [self refreshWarningHeader];
     [self rebuildPills];
     [self applyFilter];
+    LCUpdaterLog(@"Browse snapshot applied: %lu entries, "
+                 @"manualRefresh=%d",
+                 (unsigned long)_entries.count,
+                 _manualRefreshInFlight);
+    // End the spinner AFTER the reload: ending it first
+    // started the contentOffset bounce-back, and the reload
+    // + exact offset restore in applyFilter fought the
+    // animation (row ghosting on rebound).
+    [self endRefreshingUnlessManualRefreshInFlight];
+    [self clampOverscrollIfSettled];
     if (selectedRemoved) {
         UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
                                         LCLocalized(@"Source removed. Showing all sources."));
@@ -1324,6 +1363,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             return;
         }
         controller->_manualRefreshInFlight = NO;
+        if (controller->_pendingSnapshotApply) {
+            // Progressive snapshots were stashed during the
+            // refresh; apply the latest once (it ends the
+            // spinner after reloading).
+            [controller flushPendingSnapshotApply];
+            return;
+        }
         if (controller->_tableRefresh.isRefreshing ||
             controller->_collectionRefresh.isRefreshing) {
             controller->_refreshJustEnded = YES;
@@ -1342,7 +1388,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     }
     _manualRefreshInFlight = YES;
     NSUInteger generation = ++_manualRefreshGeneration;
-    [self applyFilter];
+    // Only the empty state needs the Loading flip; with
+    // content on screen applyFilter here regrouped/resolved
+    // every entry and reloaded rows at the exact moment the
+    // finger was pulling, before any new data existed.
+    if (_entries.count == 0) {
+        [self applyFilter];
+    }
     [self armManualRefreshWatchdogGeneration:generation
                                    startedAt:[NSDate date]
                                        delay:90
