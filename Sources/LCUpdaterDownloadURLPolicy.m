@@ -473,6 +473,57 @@ static BOOL LCUpdaterIconHostAllowed(NSString *rawHost) {
     return YES;
 }
 
+static NSString *LCUpdaterRedirectNormalizedHost(NSURL *url) {
+    NSString *host = url.host.lowercaseString ?: @"";
+    while ([host hasSuffix:@"."]) {
+        host = [host substringToIndex:host.length - 1];
+    }
+    return host;
+}
+
+static NSInteger LCUpdaterRedirectEffectivePort(NSURL *url) {
+    if (url.port) {
+        return url.port.integerValue;
+    }
+    return [url.scheme.lowercaseString isEqualToString:@"https"]
+        ? 443 : 80;
+}
+
+BOOL LCUpdaterHTTPRedirectAllowed(NSURL *fromURL,
+                                  NSURL *redirectURL) {
+    if (![fromURL isKindOfClass:[NSURL class]] ||
+        ![redirectURL isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSString *fromScheme = fromURL.scheme.lowercaseString;
+    NSString *toScheme = redirectURL.scheme.lowercaseString;
+    if (![toScheme isEqualToString:@"http"] &&
+        ![toScheme isEqualToString:@"https"]) {
+        return NO;
+    }
+    NSString *fromHost = LCUpdaterRedirectNormalizedHost(fromURL);
+    NSString *toHost = LCUpdaterRedirectNormalizedHost(redirectURL);
+    if (toHost.length == 0) {
+        return NO;
+    }
+    BOOL sameHost = fromHost.length &&
+        [fromHost isEqualToString:toHost];
+    BOOL publicTarget = LCUpdaterIconHostAllowed(toHost);
+    if (!sameHost && !publicTarget) {
+        return NO;
+    }
+    if (sameHost && !publicTarget &&
+        LCUpdaterRedirectEffectivePort(fromURL) !=
+            LCUpdaterRedirectEffectivePort(redirectURL)) {
+        return NO;
+    }
+    if ([fromScheme isEqualToString:@"https"] &&
+        [toScheme isEqualToString:@"http"] && !sameHost) {
+        return NO;
+    }
+    return YES;
+}
+
 BOOL LCUpdaterIconURLAllowed(NSURL *url) {
     if (![url isKindOfClass:[NSURL class]]) {
         return NO;

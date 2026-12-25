@@ -337,6 +337,152 @@ static NSString *LCDiagnosticsRedactURLsInText(NSString *text) {
     return result;
 }
 
+/// Percent-decode repeatedly (bounded) so double-encoded forms
+/// are judged by what they ultimately spell.
+static NSString *LCDiagnosticsPercentDecoded(NSString *token) {
+    NSString *decoded = token;
+    for (NSUInteger round = 0; round < 3; round++) {
+        NSString *next = [decoded stringByRemovingPercentEncoding];
+        if (!next || [next isEqualToString:decoded]) {
+            break;
+        }
+        decoded = next;
+    }
+    return decoded;
+}
+
+/// YES when percent-decoded text carries a credential: a URL
+/// (any path/query may hold one), a credential assignment or
+/// query parameter, or a labelled unlock/verification code.
+/// Plain encoded prose ("hello%20world", "name%3DJohn") is not.
+static BOOL LCDiagnosticsDecodedLooksSensitive(NSString *decoded) {
+    if ([decoded containsString:@"://"] ||
+        [decoded hasPrefix:@"//"]) {
+        return YES;
+    }
+    static NSArray<NSRegularExpression *> *regexes;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *name = LCDiagnosticsCredentialNamePattern();
+        NSArray<NSString *> *patterns = @[
+            [NSString stringWithFormat:
+                @"\\b[_-]*%@\\s*[:=]", name],
+            [NSString stringWithFormat:
+                @"[?&#;][_-]*(?:%@|code|key)=", name],
+            @"\\b(?:unlock|verification|activation|redemption|"
+            @"device)[_\\- ]?code\\b",
+            @"(解锁码|兑换码|激活码|设备码|验证码|校验码|密码|密钥|令牌)",
+            @"\\bcode\\s*=",
+        ];
+        NSMutableArray<NSRegularExpression *> *compiled =
+            [NSMutableArray array];
+        for (NSString *pattern in patterns) {
+            NSRegularExpression *regex = [NSRegularExpression
+                regularExpressionWithPattern:pattern
+                                     options:
+                                         NSRegularExpressionCaseInsensitive
+                                       error:nil];
+            if (regex) {
+                [compiled addObject:regex];
+            }
+        }
+        regexes = [compiled copy];
+    });
+    for (NSRegularExpression *regex in regexes) {
+        if ([regex firstMatchInString:decoded
+                              options:0
+                                range:NSMakeRange(0, decoded.length)]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Whole percent-encoded forms slip past every literal pattern
+/// above: "https%3A%2F%2Fhost%2Fa.json%3Fcode%3DSECRET" has no
+/// "://", "?" or "=" for the URL/assignment passes to anchor
+/// on, yet anyone can decode it. Judge each encoded token by
+/// its decoded form: a decoded URL reduces to scheme + host
+/// like a literal one, any other credential-bearing decoded
+/// form is removed whole, and encoded prose is left untouched.
+static NSString *LCDiagnosticsRedactPercentEncodedInText(
+        NSString *text) {
+    if (![text containsString:@"%"]) {
+        return text;
+    }
+    static NSRegularExpression *regex;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        regex = [NSRegularExpression
+            regularExpressionWithPattern:
+                @"[^\\s<>\"']*%[0-9A-Fa-f]{2}[^\\s<>\"']*"
+                                 options:0
+                                   error:nil];
+    });
+    if (!regex) {
+        return text;
+    }
+    NSMutableString *result = [NSMutableString string];
+    NSUInteger cursor = 0;
+    NSArray<NSTextCheckingResult *> *matches =
+        [regex matchesInString:text
+                       options:0
+                         range:NSMakeRange(0, text.length)];
+    for (NSTextCheckingResult *match in matches) {
+        NSRange range = match.range;
+        if (range.location < cursor) {
+            continue;
+        }
+        NSUInteger end = LCDiagnosticsTrimURLTail(
+            text, range.location, range.location + range.length);
+        if (end <= range.location) {
+            continue;
+        }
+        NSString *token = [text substringWithRange:
+            NSMakeRange(range.location, end - range.location)];
+        NSString *decoded = LCDiagnosticsPercentDecoded(token);
+        if ([decoded isEqualToString:token] ||
+            !LCDiagnosticsDecodedLooksSensitive(decoded)) {
+            continue;
+        }
+        NSString *replacement = @"***";
+        if ([decoded containsString:@"://"] ||
+            [decoded hasPrefix:@"//"]) {
+            // The decoded token may carry leading prose glued
+            // on by the encoding ("see%20https%3A%2F%2F…"):
+            // redact from the scheme onward.
+            NSRange scheme = [decoded rangeOfString:@"://"];
+            NSString *urlPart = decoded;
+            if (scheme.location != NSNotFound &&
+                scheme.location > 0) {
+                NSUInteger start = scheme.location;
+                while (start > 0) {
+                    unichar c = [decoded characterAtIndex:start - 1];
+                    BOOL schemeChar =
+                        (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '+' || c == '-' || c == '.';
+                    if (!schemeChar) {
+                        break;
+                    }
+                    start--;
+                }
+                urlPart = [decoded substringFromIndex:start];
+            }
+            replacement =
+                LCDiagnosticsRedactedURLToken(urlPart) ?: @"***";
+        }
+        [result appendString:
+            [text substringWithRange:NSMakeRange(cursor,
+                                                 range.location - cursor)]];
+        [result appendString:replacement];
+        cursor = end;
+    }
+    [result appendString:[text substringFromIndex:cursor]];
+    return result;
+}
+
 /// Every spelling of an exact secret that could appear in text:
 /// verbatim, JSON-escaped, slash-escaped, \u-escaped, and
 /// percent-encoded. Removal-only; never rendered.
@@ -360,6 +506,8 @@ static NSArray<NSString *> *LCDiagnosticsSecretSpellings(
         }
     }
     NSMutableString *unicode = [NSMutableString string];
+    NSMutableString *unicodeFull = [NSMutableString string];
+    NSMutableString *unicodeFullUpper = [NSMutableString string];
     for (NSUInteger i = 0; i < secret.length; i++) {
         unichar c = [secret characterAtIndex:i];
         if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') {
@@ -367,13 +515,71 @@ static NSArray<NSString *> *LCDiagnosticsSecretSpellings(
         } else {
             [unicode appendFormat:@"%C", c];
         }
+        // Every character \u-escaped, either hex case: a JSON
+        // encoder that escapes non-ASCII only is the common
+        // case, but a fully-escaped spelling decodes the same.
+        [unicodeFull appendFormat:@"\\u%04x", c];
+        [unicodeFullUpper appendFormat:@"\\u%04X", c];
     }
     [spellings addObject:unicode];
+    [spellings addObject:unicodeFull];
+    [spellings addObject:unicodeFullUpper];
     NSString *percent = [secret
         stringByAddingPercentEncodingWithAllowedCharacters:
             [NSCharacterSet alphanumericCharacterSet]];
     if (percent.length) {
         [spellings addObject:percent];
+        // Lowercase percent-hex ("%2f" for "%2F") decodes
+        // identically and must not survive.
+        NSMutableString *percentLower =
+            [NSMutableString stringWithCapacity:percent.length];
+        for (NSUInteger i = 0; i < percent.length; i++) {
+            unichar c = [percent characterAtIndex:i];
+            if (c == '%' && i + 2 < percent.length) {
+                [percentLower appendFormat:@"%%%@",
+                    [[percent substringWithRange:
+                        NSMakeRange(i + 1, 2)] lowercaseString]];
+                i += 2;
+            } else {
+                [percentLower appendFormat:@"%C", c];
+            }
+        }
+        [spellings addObject:percentLower];
+    }
+    // Every UTF-8 byte percent-encoded, either hex case.
+    NSData *utf8 = [secret dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8.length) {
+        NSMutableString *percentAll = [NSMutableString string];
+        NSMutableString *percentAllLower = [NSMutableString string];
+        const unsigned char *bytes = utf8.bytes;
+        for (NSUInteger i = 0; i < utf8.length; i++) {
+            [percentAll appendFormat:@"%%%02X", bytes[i]];
+            [percentAllLower appendFormat:@"%%%02x", bytes[i]];
+        }
+        [spellings addObject:percentAll];
+        [spellings addObject:percentAllLower];
+        // Base64 in its common spellings: standard, URL-safe,
+        // each with and without padding.
+        NSString *base64 = [utf8 base64EncodedStringWithOptions:0];
+        if (base64.length) {
+            NSString *urlSafe = [[base64
+                stringByReplacingOccurrencesOfString:@"+"
+                                          withString:@"-"]
+                stringByReplacingOccurrencesOfString:@"/"
+                                          withString:@"_"];
+            for (NSString *candidate in @[base64, urlSafe]) {
+                [spellings addObject:candidate];
+                NSUInteger end = candidate.length;
+                while (end > 0 &&
+                       [candidate characterAtIndex:end - 1] == '=') {
+                    end--;
+                }
+                if (end >= 4 && end < candidate.length) {
+                    [spellings addObject:
+                        [candidate substringToIndex:end]];
+                }
+            }
+        }
     }
     return [spellings allObjects];
 }
@@ -423,6 +629,9 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     result = LCDiagnosticsReplace(result, @"/Users/[^/\\s]+", @"~");
     // Credential-bearing URLs anywhere in the text.
     result = LCDiagnosticsRedactURLsInText(result);
+    // Whole percent-encoded URLs/assignments have no literal
+    // separators for the passes above; judge them decoded.
+    result = LCDiagnosticsRedactPercentEncodedInText(result);
     NSString *name = LCDiagnosticsCredentialNamePattern();
     // Authorization headers, any scheme (Bearer/Basic/Digest/
     // Token/custom), with or without the colon.
@@ -437,6 +646,15 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1***");
     result = LCDiagnosticsReplace(result,
         @"\\bbearer\\s+[A-Za-z0-9._~+/=-]{8,}", @"Bearer ***");
+    // Bare Basic credentials without the Authorization label:
+    // "Basic dXNlcjpwYXNz". The value must look like base64
+    // (digit, '+'/'/'/'=', or at least two capitals) so prose
+    // like "Basic authentication is enabled" stays readable.
+    result = LCDiagnosticsReplaceCaseSensitive(result,
+        @"\\b[Bb]asic\\s+(?=[A-Za-z0-9+/=]*[0-9+/=]|"
+        @"[A-Za-z0-9+/=]*[A-Z][A-Za-z0-9+/=]*[A-Z])"
+        @"[A-Za-z0-9+/]{4,}={0,2}(?![A-Za-z0-9+/=])",
+        @"Basic ***");
     // Cookie headers carry session credentials to end of line,
     // with a colon, '=', or bare space before name=value pairs.
     result = LCDiagnosticsReplace(result,
@@ -639,10 +857,12 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"[A-Za-z0-9_-]{8,}\\b",
         @"***");
     // Grouped unlock-style codes (letter+digit groups), even
-    // without a label.
+    // without a label — two groups already ("ABCD-1234"), the
+    // shape a bare unlock code takes in a log line. Pure-digit
+    // groups (dates) and version strings stay.
     result = LCDiagnosticsReplace(result,
         @"\\b(?=[A-Za-z0-9-]*[A-Za-z])(?=[A-Za-z0-9-]*[0-9])"
-        @"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){2,}\\b",
+        @"[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){1,}\\b",
         @"***");
     // UDIDs: modern grouped form, undashed 24/25-hex, then legacy
     // 40-hex (a SHA-1 in a log line is redacted too —

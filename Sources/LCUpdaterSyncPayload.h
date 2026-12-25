@@ -274,6 +274,28 @@ LCUpdaterSyncDroppedDecision LCUpdaterSyncDroppedDecisionForCounts(
     NSSet<NSString *> *_Nullable remoteKeys,
     NSSet<NSString *> *_Nullable metaLiveKeys);
 
+/// Pending rotation-cleanup state. A recorded marker always
+/// owes the user the old-copy warning until the cleanup is
+/// confirmed done, even when it cannot be acted on from here:
+/// a marker naming a copy this device no longer points at
+/// (account switch, crash between marker and persist, orphan
+/// from a failed rotation) is Stranded — warn, never delete
+/// (deleting "everything except the marker" in the wrong
+/// account would remove that account's live copy). It becomes
+/// actionable again if this device re-adopts the marker copy.
+typedef NS_ENUM(NSInteger, LCUpdaterSyncPendingCleanupState) {
+    LCUpdaterSyncPendingCleanupNone = 0,
+    LCUpdaterSyncPendingCleanupRetry,
+    LCUpdaterSyncPendingCleanupStranded,
+    LCUpdaterSyncPendingCleanupVerifyBlocked,
+};
+LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateFor(
+    NSString *_Nullable pendingCleanupGistId,
+    NSString *_Nullable storedGistId, BOOL verifyFailed);
+/// YES while the old-copy warning must stay pinned: any
+/// recorded marker, actionable or stranded.
+BOOL LCUpdaterSyncPendingCleanupShouldWarn(
+    NSString *_Nullable pendingCleanupGistId);
 /// YES when a pending rotation cleanup may delete the old
 /// copies now: a marker is recorded, it names the copy this
 /// device currently points at (a rotation that died before

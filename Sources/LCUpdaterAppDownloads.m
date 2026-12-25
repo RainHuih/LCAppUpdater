@@ -1919,6 +1919,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             download = self->_byDataTask[(NSURLSessionDataTask *)task].download;
         }
     });
+    if (!LCUpdaterHTTPRedirectAllowed(
+            response.URL ?: task.originalRequest.URL,
+            request.URL)) {
+        // A public download must not bounce cross-host at a
+        // private / loopback target or downgrade cross-host;
+        // the loopback plaintext exemption is for the
+        // user-configured initial URL only (SSRF).
+        if (download) {
+            dispatch_sync(_queue, ^{
+                download.finishError = LCUpdaterDownloadErrorWithKey(@"Download unavailable", nil);
+            });
+        }
+        completionHandler(nil);
+        return;
+    }
     if (download) {
         LCUpdaterDownloadURLPolicyResult *policy =
             LCUpdaterEvaluateArchiveDownloadURL(request.URL, download.sourceURL, download.sourceIsGitHub);

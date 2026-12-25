@@ -250,13 +250,18 @@ didCompleteWithError:(NSError *)error {
 }
 - (void)URLSession:(__unused NSURLSession *)session
               task:(NSURLSessionTask *)task
-willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
     if (!LCUpdaterUnlockRedirectIsAllowed(task.originalRequest.URL,
-                                          request.URL)) {
+                                          request.URL) ||
+        !LCUpdaterHTTPRedirectAllowed(
+            response.URL ?: task.originalRequest.URL,
+            request.URL)) {
         // UDID/code must not follow a downgrade or (for redeem) a
-        // cross-host redirect to an undisclosed host.
+        // cross-host redirect to an undisclosed host; and no
+        // source fetch may be bounced cross-host at a private /
+        // loopback target or downgraded cross-host (SSRF).
         completionHandler(nil);
         return;
     }

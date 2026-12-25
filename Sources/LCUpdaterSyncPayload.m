@@ -995,11 +995,28 @@ LCUpdaterSyncDroppedDecision LCUpdaterSyncDroppedDecisionForCounts(
     return LCUpdaterSyncDroppedQuarantineLocal;
 }
 
+LCUpdaterSyncPendingCleanupState LCUpdaterSyncPendingCleanupStateFor(
+    NSString *pendingCleanupGistId, NSString *storedGistId,
+    BOOL verifyFailed) {
+    if (!pendingCleanupGistId.length) {
+        return LCUpdaterSyncPendingCleanupNone;
+    }
+    if (![pendingCleanupGistId isEqualToString:storedGistId ?: @""]) {
+        return LCUpdaterSyncPendingCleanupStranded;
+    }
+    return verifyFailed ? LCUpdaterSyncPendingCleanupVerifyBlocked
+                        : LCUpdaterSyncPendingCleanupRetry;
+}
+
+BOOL LCUpdaterSyncPendingCleanupShouldWarn(
+    NSString *pendingCleanupGistId) {
+    return pendingCleanupGistId.length > 0;
+}
+
 BOOL LCUpdaterSyncPendingCleanupShouldRetry(
     NSString *pendingCleanupGistId, NSString *storedGistId,
     BOOL verifyFailed) {
-    if (verifyFailed || !pendingCleanupGistId.length) {
-        return NO;
-    }
-    return [pendingCleanupGistId isEqualToString:storedGistId ?: @""];
+    return LCUpdaterSyncPendingCleanupStateFor(
+               pendingCleanupGistId, storedGistId, verifyFailed) ==
+           LCUpdaterSyncPendingCleanupRetry;
 }

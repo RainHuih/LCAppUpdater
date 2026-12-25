@@ -328,5 +328,74 @@ int main(void) {
     failures += LCCheck(!LCUpdaterIconURLAllowed(nil),
                         @"icon nil rejected");
 
+    // Redirect hops: initial URL is user-configured (LAN
+    // legal), but a server must not bounce cross-host at a
+    // private/loopback target or downgrade cross-host.
+    struct { NSString *from; NSString *to; BOOL allowed; } hops[] = {
+        // Cross-host private / loopback / link-local: refused.
+        {@"https://cdn.example.com/app.ipa",
+         @"https://192.168.1.1/admin", NO},
+        {@"https://cdn.example.com/app.ipa",
+         @"http://127.0.0.1:8080/admin", NO},
+        {@"http://cdn.example.com/app.ipa",
+         @"http://localhost/admin", NO},
+        {@"https://cdn.example.com/app.ipa",
+         @"https://169.254.169.254/latest/meta-data", NO},
+        {@"https://cdn.example.com/app.ipa",
+         @"https://nas.local/app.ipa", NO},
+        {@"https://cdn.example.com/app.ipa",
+         @"https://[::1]/admin", NO},
+        {@"https://cdn.example.com/app.ipa",
+         @"https://2130706433/admin", NO},
+        // https -> http downgrade cross-host: refused even
+        // to a public host; same-host keeps old semantics.
+        {@"https://cdn.example.com/app.ipa",
+         @"http://mirror.example.com/app.ipa", NO},
+        {@"https://cdn.example.com/app.ipa",
+         @"http://cdn.example.com/app.ipa", YES},
+        // Public cross-host https and http->https: allowed.
+        {@"https://example.com/app.ipa",
+         @"https://cdn.example.com/app.ipa", YES},
+        {@"http://example.com/app.ipa",
+         @"https://cdn.example.com/app.ipa", YES},
+        {@"http://example.com/app.ipa",
+         @"http://cdn.example.com/app.ipa", YES},
+        // Configured LAN service redirecting within itself:
+        // allowed; another port on it is a different target.
+        {@"http://192.168.1.10:8080/apps.json",
+         @"http://192.168.1.10:8080/apps2.json", YES},
+        {@"http://192.168.1.10/apps.json",
+         @"http://192.168.1.10/other.json", YES},
+        {@"http://192.168.1.10:8080/apps.json",
+         @"http://192.168.1.10:22/admin", NO},
+        {@"http://127.0.0.1:8080/app.ipa",
+         @"http://127.0.0.1:8080/app2.ipa", YES},
+        // LAN bouncing to a different private host: refused.
+        {@"http://192.168.1.10/apps.json",
+         @"http://192.168.1.1/admin", NO},
+        // Non-http(s) targets: refused.
+        {@"https://cdn.example.com/app.ipa",
+         @"file:///var/mobile/app.ipa", NO},
+    };
+    for (NSUInteger i = 0; i < sizeof(hops) / sizeof(hops[0]); i++) {
+        failures += LCCheck(
+            LCUpdaterHTTPRedirectAllowed(
+                [NSURL URLWithString:hops[i].from],
+                [NSURL URLWithString:hops[i].to]) ==
+                hops[i].allowed,
+            [NSString stringWithFormat:@"redirect %@ -> %@",
+                hops[i].from, hops[i].to]);
+    }
+    failures += LCCheck(!LCUpdaterHTTPRedirectAllowed(nil,
+        [NSURL URLWithString:@"https://cdn.example.com/a"]),
+        @"redirect nil from rejected");
+    // Initial LAN/loopback download URL itself stays legal
+    // (user-configured); only redirect hops are judged.
+    failures += LCCheck(LCEvaluate(
+        @"http://192.168.1.10:8080/app.ipa",
+        @"http://192.168.1.10:8080/apps.json",
+        NO, YES, LCUpdaterDownloadURLDecisionAllowed, nil),
+        @"initial LAN download allowed");
+
     return failures == 0 ? 0 : 1;
 }

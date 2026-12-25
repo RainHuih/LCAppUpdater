@@ -101,7 +101,12 @@ static NSString *const kSyncGistPendingWarningKey =
 /// retries the cleanup and the old-copy warning stays pinned
 /// until it lands. Only acted on while it matches the stored
 /// Gist id (a rotation that died before persisting its id must
-/// not delete the still-current copy).
+/// not delete the still-current copy); a mismatched marker is
+/// stranded, not dropped — the warning stays pinned (see
+/// lastErrorText / resolveWarning) until this device re-adopts
+/// the marker copy and the cleanup lands, or every copy is
+/// deleted. Account switches and crash windows must not
+/// silently strand an old-password copy.
 static NSString *const kSyncGistPendingCleanupKey =
     @"LCAppUpdaterSyncPendingCleanupGistId";
 static NSString *const kSyncGistDisabledSourcesKey = @"LCAppUpdaterDisabledSources";
@@ -411,6 +416,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                  includeExcludedLayers:(BOOL)includeExcludedLayers;
 - (NSMutableDictionary<NSString *, NSDictionary *> *)loadMeta;
 - (void)captureExcludedLayerBaseline;
+- (NSString *_Nullable)pendingCleanupGistId;
 @end
 
 @implementation LCUpdaterGistSync
@@ -548,6 +554,16 @@ didCompleteWithError:(NSError *_Nullable)error {
 }
 
 - (NSString *_Nullable)lastErrorText {
+    // A recorded pending cleanup pins the old-copy warning
+    // above whatever transient error was recorded last (e.g.
+    // CloudNotFound after an account switch): the stranded
+    // old-password copy is the fact that must not be washed
+    // away. The transient failure still reaches the user via
+    // the operation's completion message.
+    if (LCUpdaterSyncPendingCleanupShouldWarn(
+            [self pendingCleanupGistId])) {
+        return kSyncGistMsgOldCopyRemains;
+    }
     NSString *stored = [[self defaults] stringForKey:kSyncGistLastErrorKey];
     return stored.length ? stored : nil;
 }
@@ -3702,10 +3718,24 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// only.
 - (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token
                                       verifyFailed:(BOOL)verifyFailed {
+    return [self retryPendingCleanupWithToken:token
+                                 verifyFailed:verifyFailed
+                                currentGistId:self.gistId];
+}
+
+/// As above, against the copy the caller just verified and is
+/// about to persist (enable/confirm adopt a copy before the
+/// stored id moves): if that copy is the marker copy, the
+/// stranded cleanup becomes actionable right away instead of
+/// waiting for the next sync round.
+- (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token
+                                      verifyFailed:(BOOL)verifyFailed
+                                     currentGistId:
+                                         (NSString *_Nullable)currentGistId {
     NSString *pending = [self pendingCleanupGistId];
-    // Pure decision (host-tested): marker must name the stored
+    // Pure decision (host-tested): marker must name the current
     // copy, and a verify-failed round never deletes the old one.
-    if (!LCUpdaterSyncPendingCleanupShouldRetry(pending, self.gistId,
+    if (!LCUpdaterSyncPendingCleanupShouldRetry(pending, currentGistId,
                                                 verifyFailed)) {
         return nil;
     }
@@ -3736,11 +3766,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     // every round until the old copies are actually deleted,
     // so a later clean sync cannot wash it away.
     NSString *pendingCleanup = [self pendingCleanupGistId];
-    // Warning pinning uses the same marker/stored-id match as
-    // the retry decision, without the verify gate: the warning
-    // must show precisely while deletion is still owed.
-    if (LCUpdaterSyncPendingCleanupShouldRetry(pendingCleanup,
-                                               self.gistId, NO) &&
+    // Any recorded marker pins the warning, actionable or
+    // stranded (account switch / crash window / orphan): the
+    // old copy is still out there either way, and a clean
+    // round in another account must not wash the warning away.
+    if (LCUpdaterSyncPendingCleanupShouldWarn(pendingCleanup) &&
         ![candidates containsObject:kSyncGistMsgOldCopyRemains]) {
         [candidates addObject:kSyncGistMsgOldCopyRemains];
     }
@@ -3973,6 +4003,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             if (appliedOnce) {
                 [self clearStoredETag];
             }
+            // Report the copy this round created/used so
+            // rotation can track it as a pending cleanup
+            // instead of leaving an untracked orphan.
+            if (outGistId && currentGistId.length) {
+                *outGistId = currentGistId;
+            }
             return NO;
         }
         currentGistId = pushedGistId ?: currentGistId;
@@ -4120,6 +4156,12 @@ didCompleteWithError:(NSError *_Nullable)error {
                 if (message) {
                     *message = droppedFailure;
                 }
+                // Report the copy this round created/used so
+                // rotation can track it as a pending cleanup
+                // instead of leaving an untracked orphan.
+                if (outGistId && currentGistId.length) {
+                    *outGistId = currentGistId;
+                }
                 return NO;
             }
             if (clockClamped && remerged.clockClamped) {
@@ -4151,6 +4193,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             if (message) {
                 *message = failure ?: kSyncGistMsgGeneric;
             }
+            // Report the copy this round created/used so
+            // rotation can track it as a pending cleanup
+            // instead of leaving an untracked orphan.
+            if (outGistId && currentGistId.length) {
+                *outGistId = currentGistId;
+            }
             return NO;
         }
         NSArray<NSDictionary *> *freshRemote = @[];
@@ -4168,6 +4216,12 @@ didCompleteWithError:(NSError *_Nullable)error {
                 if (message) {
                     *message = kSyncGistMsgCloudNotFound;
                 }
+                // Report the copy this round created/used so
+                // rotation can track it as a pending cleanup
+                // instead of leaving an untracked orphan.
+                if (outGistId && currentGistId.length) {
+                    *outGistId = currentGistId;
+                }
                 return NO;
             }
             currentGistId = nil;
@@ -4184,6 +4238,12 @@ didCompleteWithError:(NSError *_Nullable)error {
                 [self clearStoredETag];
                 if (message) {
                     *message = failure ?: kSyncGistMsgWrongPassword;
+                }
+                // Report the copy this round created/used so
+                // rotation can track it as a pending cleanup
+                // instead of leaving an untracked orphan.
+                if (outGistId && currentGistId.length) {
+                    *outGistId = currentGistId;
                 }
                 return NO;
             }
@@ -4217,6 +4277,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             [self clearStoredETag];
             if (message) {
                 *message = droppedFailure;
+            }
+            // Report the copy this round created/used so
+            // rotation can track it as a pending cleanup
+            // instead of leaving an untracked orphan.
+            if (outGistId && currentGistId.length) {
+                *outGistId = currentGistId;
             }
             return NO;
         }
@@ -4650,9 +4716,20 @@ didCompleteWithError:(NSError *_Nullable)error {
             [strongSelf adoptKeyData:keyData
                                 salt:salt
                           iterations:LCUpdaterSyncDefaultPBKDF2Iterations];
+            // Adopting a copy can make a stranded rotation
+            // cleanup actionable (or strand it in this account):
+            // retry now, and resolveWarning pins the warning
+            // while any marker remains.
+            NSString *cleanupWarning = [strongSelf
+                retryPendingCleanupWithToken:token
+                                verifyFailed:[convergeWarning
+                                                 isEqualToString:
+                                                     kSyncGistMsgVerifyFailed]
+                               currentGistId:outGistId];
             NSString *warning = [strongSelf
-                resolveWarningWithConvergeWarning:convergeWarning ?:
-                                                   quarantineWarning
+                resolveWarningWithConvergeWarning:cleanupWarning ?:
+                                                   (convergeWarning ?:
+                                                    quarantineWarning)
                                    conflictLosses:conflictLosses
                                      clockClamped:NO
                                          mismatch:mismatch];
@@ -4781,9 +4858,16 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         [strongSelf adoptKeyData:keyData salt:salt iterations:iterations];
+        NSString *cleanupWarning = [strongSelf
+            retryPendingCleanupWithToken:token
+                            verifyFailed:[convergeWarning
+                                             isEqualToString:
+                                                 kSyncGistMsgVerifyFailed]
+                           currentGistId:outGistId ?: remote.gistId];
         NSString *warning = [strongSelf
-            resolveWarningWithConvergeWarning:convergeWarning ?:
-                                               quarantineWarning
+            resolveWarningWithConvergeWarning:cleanupWarning ?:
+                                               (convergeWarning ?:
+                                                quarantineWarning)
                                conflictLosses:conflictLosses
                                  clockClamped:clockClamped
                                      mismatch:mismatch];
@@ -4955,9 +5039,20 @@ didCompleteWithError:(NSError *_Nullable)error {
         [strongSelf adoptKeyData:strongSelf->_pendingKeyData
                             salt:strongSelf->_pendingKeySalt
                       iterations:strongSelf->_pendingKeyIterations];
+        // Confirming into another account must not silently
+        // strand a pending cleanup from the old account: retry
+        // if the adopted copy is the marker copy, otherwise
+        // resolveWarning keeps the old-copy warning pinned.
+        NSString *cleanupWarning = [strongSelf
+            retryPendingCleanupWithToken:token
+                            verifyFailed:[convergeWarning
+                                             isEqualToString:
+                                                 kSyncGistMsgVerifyFailed]
+                           currentGistId:outGistId ?: remote.gistId];
         NSString *warning = [strongSelf
-            resolveWarningWithConvergeWarning:convergeWarning ?:
-                                               quarantineWarning
+            resolveWarningWithConvergeWarning:cleanupWarning ?:
+                                               (convergeWarning ?:
+                                                quarantineWarning)
                                conflictLosses:conflictLosses
                                  clockClamped:clockClamped
                                      mismatch:mismatch];
@@ -5027,11 +5122,21 @@ token:token
                          warning:&convergeWarning
                          message:&failure] ||
         !outGistId.length) {
-        // The old copy still opens with the old password (a new
-        // copy may exist as an orphan under the new password if
-        // creation landed before the failure; the next rotation
-        // or delete removes it as a duplicate). Cached key and
-        // stored Gist id are left as they were.
+        // The old copy still opens with the old password. If
+        // creation landed before the failure, the new copy is
+        // an orphan under the new password: record it as the
+        // pending-cleanup marker so it is tracked (warning
+        // pinned, stranded until adopted) instead of silently
+        // accumulating. Cached key and stored Gist id are left
+        // as they were; the marker names a copy this device
+        // does not point at, so nothing deletes on it here.
+        if (outGistId.length &&
+            ![outGistId isEqualToString:self.gistId ?: @""]) {
+            [self setPendingCleanupGistId:outGistId];
+            LCUpdaterLog(@"Cloud Sync rotation failed after "
+                         @"creating a new copy; tracked as "
+                         @"pending cleanup");
+        }
         if (message) {
             *message = failure ?: kSyncGistMsgGeneric;
         }
@@ -5492,6 +5597,14 @@ token:token
             // Every copy is gone, so no rotation cleanup is owed.
             [[strongSelf defaults]
                 removeObjectForKey:kSyncGistPendingCleanupKey];
+        }
+        if (!message && !deleted &&
+            LCUpdaterSyncPendingCleanupShouldWarn(
+                [strongSelf pendingCleanupGistId])) {
+            // Disabling without deleting must not wash away a
+            // pending rotation cleanup: the old copy is still
+            // in the account.
+            message = kSyncGistMsgOldCopyRemains;
         }
         if (message) {
             [[strongSelf defaults] setObject:message forKey:kSyncGistLastErrorKey];

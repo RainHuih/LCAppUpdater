@@ -1034,6 +1034,30 @@ static void TestDroppedDecisionAndPendingCleanup(void) {
           "empty pending cleanup marker does not act");
     CHECK(!LCUpdaterSyncPendingCleanupShouldRetry(@"new1", @"new1", YES),
           "verify-failed round never deletes old copy");
+    // Stranded marker (account switch / crash between marker
+    // and persist / rotation orphan): never deletes, but the
+    // old-copy warning stays pinned until cleanup lands.
+    CHECK(LCUpdaterSyncPendingCleanupStateFor(@"new1", @"other1", NO) ==
+              LCUpdaterSyncPendingCleanupStranded,
+          "marker mismatch is stranded, not dropped");
+    CHECK(LCUpdaterSyncPendingCleanupStateFor(@"new1", nil, NO) ==
+              LCUpdaterSyncPendingCleanupStranded,
+          "marker without stored copy is stranded");
+    CHECK(LCUpdaterSyncPendingCleanupStateFor(@"new1", @"new1", YES) ==
+              LCUpdaterSyncPendingCleanupVerifyBlocked,
+          "verify failure blocks cleanup deletion");
+    CHECK(LCUpdaterSyncPendingCleanupStateFor(@"new1", @"new1", NO) ==
+              LCUpdaterSyncPendingCleanupRetry,
+          "matching verified marker retries cleanup");
+    CHECK(LCUpdaterSyncPendingCleanupStateFor(nil, @"new1", NO) ==
+              LCUpdaterSyncPendingCleanupNone,
+          "no marker is no cleanup");
+    CHECK(LCUpdaterSyncPendingCleanupShouldWarn(@"new1"),
+          "stranded marker still warns");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldWarn(nil),
+          "no marker does not warn");
+    CHECK(!LCUpdaterSyncPendingCleanupShouldWarn(@""),
+          "empty marker does not warn");
 }
 
 int main(void) {

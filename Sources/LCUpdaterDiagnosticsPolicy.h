@@ -14,9 +14,14 @@
 //   GitHub/OpenAI-style tokens, Bearer/Authorization values,
 //   token/api-key/secret/password/UDID/unlock-code assignments,
 //   UDIDs (legacy 40-hex and modern grouped form), UUIDs, e-mail
-//   addresses, container paths and credential-bearing URLs. Exact
-//   secret values the caller knows (saved token, translation key,
-//   device UDID) can be passed in and are removed verbatim first.
+//   addresses, container paths and credential-bearing URLs.
+//   Percent-encoded forms are judged by their decoded text, so a
+//   whole encoded URL or assignment cannot slip past the literal
+//   patterns. Exact secret values the caller knows (saved token,
+//   translation key, device UDID) can be passed in and are removed
+//   first in every spelling: verbatim, JSON/\u-escaped,
+//   percent-encoded (either hex case) and base64 (standard and
+//   URL-safe, padded or not).
 // - Settings are filtered through the config-backup whitelist the
 //   caller supplies, then sanitized recursively; a key that merely
 //   looks like a credential is dropped even if whitelisted, so a

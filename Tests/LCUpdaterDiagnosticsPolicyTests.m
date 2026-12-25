@@ -491,6 +491,109 @@ int main(void) {
               LCContains(secretText, @"keepme"),
               "numeric and *Key secret settings dropped");
 
+        // --- B3: encoded forms must not slip past redaction.
+        // Whole percent-encoded URL: no literal :// ? = for the
+        // URL/assignment passes, yet trivially decodable.
+        NSString *encodedURL = LCUpdaterDiagnosticsScrubbedText(
+            @"fetch https%3A%2F%2Fsrc.example.com%2Fa.json"
+            @"%3Fcode%3DSECRET99 failed");
+        CHECK(!LCContains(encodedURL, @"SECRET99") &&
+              !LCContains(encodedURL, @"a.json") &&
+              LCContains(encodedURL, @"https://src.example.com"),
+              "percent-encoded url reduced to host");
+        NSString *encodedLower = LCUpdaterDiagnosticsScrubbedText(
+            @"fetch https%3a%2f%2fsrc.example.com%2fa.json"
+            @"%3ftoken%3dSECRET99 failed");
+        CHECK(!LCContains(encodedLower, @"SECRET99"),
+              "lowercase percent-encoded url scrubbed");
+        NSString *doubleEncoded = LCUpdaterDiagnosticsScrubbedText(
+            @"fetch https%253A%252F%252Fsrc.example.com%252Fa.json"
+            @"%253Fcode%253DSECRET99 failed");
+        CHECK(!LCContains(doubleEncoded, @"SECRET99"),
+              "double percent-encoded url scrubbed");
+        NSString *encodedAssign = LCUpdaterDiagnosticsScrubbedText(
+            @"retry token%3DSECRET99 later");
+        CHECK(!LCContains(encodedAssign, @"SECRET99"),
+              "percent-encoded assignment scrubbed");
+        NSString *encodedUnlock = LCUpdaterDiagnosticsScrubbedText(
+            @"unlock%20code%20SECRET99 redeemed");
+        CHECK(!LCContains(encodedUnlock, @"SECRET99"),
+              "percent-encoded unlock label scrubbed");
+        // Encoded prose and ordinary text survive.
+        NSString *encodedProse = LCUpdaterDiagnosticsScrubbedText(
+            @"hello%20world name%3DJohn coverage 100%25 done");
+        CHECK(LCContains(encodedProse, @"hello%20world") &&
+              LCContains(encodedProse, @"name%3DJohn") &&
+              LCContains(encodedProse, @"100%25"),
+              "percent-encoded prose preserved");
+        CHECK(LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"see https://example.com/docs/page for help"),
+                  @"https://example.com"),
+              "normal url still host-only");
+        // Bare Basic base64, with and without padding/label case.
+        CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"auth Basic dXNlcjpwYXNzd29yZA== end"),
+                  @"dXNlcjpwYXNzd29yZA"),
+              "bare Basic base64 scrubbed");
+        CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"basic dXNlcjpwYXNz end"), @"dXNlcjpwYXNz"),
+              "lowercase basic base64 scrubbed");
+        CHECK(LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"Basic authentication is enabled"),
+                  @"Basic authentication is enabled"),
+              "Basic prose preserved");
+        // Bare two-group unlock-style code; dates/versions stay.
+        CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
+                  @"redeemed ABCD-1234 ok"), @"ABCD-1234"),
+              "two-group unlock code scrubbed");
+        NSString *dates = LCUpdaterDiagnosticsScrubbedText(
+            @"on 2026-12-25 version 2.1-beta.5 build 1234");
+        CHECK(LCContains(dates, @"2026-12-25") &&
+              LCContains(dates, @"2.1-beta.5"),
+              "dates and versions preserved");
+        // Exact-secret encoded spellings: base64 (padded,
+        // unpadded, URL-safe), full \u escape either hex case,
+        // lowercase percent-hex, every-byte percent-encoding.
+        NSString *exactSecret = @"hunter2hunter2";
+        NSArray<NSString *> *spellings = @[
+            @"aHVudGVyMmh1bnRlcjI=",          // base64 padded
+            @"aHVudGVyMmh1bnRlcjI",           // base64 unpadded
+            @"\\u0068\\u0075\\u006e\\u0074\\u0065\\u0072\\u0032"
+            @"\\u0068\\u0075\\u006e\\u0074\\u0065\\u0072\\u0032",
+            @"\\u0068\\u0075\\u006E\\u0074\\u0065\\u0072\\u0032"
+            @"\\u0068\\u0075\\u006E\\u0074\\u0065\\u0072\\u0032",
+            @"%68%75%6e%74%65%72%32%68%75%6e%74%65%72%32",
+            @"%68%75%6E%74%65%72%32%68%75%6E%74%65%72%32",
+        ];
+        for (NSString *spelling in spellings) {
+            NSString *scrubbed =
+                LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                    [NSString stringWithFormat:@"value %@ end",
+                        spelling],
+                    @[exactSecret]);
+            CHECK(!LCContains(scrubbed, spelling) &&
+                  LCContains(scrubbed, @"***"),
+                  "encoded exact-secret spelling scrubbed");
+        }
+        // URL-safe base64 differs when the secret encodes to
+        // '+'/'/': "??>>" -> "Pz8+Pg==" / "Pz8-Pg==".
+        NSString *urlSafe = LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+            @"value Pz8-Pg== and Pz8-Pg end", @[@"??>>"]);
+        CHECK(!LCContains(urlSafe, @"Pz8-Pg"),
+              "url-safe base64 exact secret scrubbed");
+        NSString *lowerPercent =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value a%2fb%3dc end", @[@"a/b=c"]);
+        CHECK(!LCContains(lowerPercent, @"a%2fb"),
+              "lowercase percent-hex exact secret scrubbed");
+        // Idempotent on the new passes too.
+        NSString *encodedOnce = LCUpdaterDiagnosticsScrubbedText(
+            @"https%3A%2F%2Fsrc.example.com%2Fa%3Fcode%3DSECRET99 "
+            @"Basic dXNlcjpwYXNz ABCD-1234");
+        CHECK([LCUpdaterDiagnosticsScrubbedText(encodedOnce)
+                  isEqualToString:encodedOnce],
+              "encoded-form scrub idempotent");
+
         if (failures) {
             fprintf(stderr, "%d diagnostics policy test(s) failed\n",
                     failures);

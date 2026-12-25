@@ -85,4 +85,28 @@ FOUNDATION_EXPORT NSURL * _Nullable LCUpdaterSourceRedirectBaseURL(
 FOUNDATION_EXPORT BOOL LCUpdaterIconURLAllowed(
     NSURL * _Nullable url);
 
+/// YES when an HTTP redirect hop may be followed. The
+/// initial URL is user-configured and never judged here
+/// (a LAN source/download stays legal); only where a
+/// server sends the request next is checked, hop by hop
+/// (`fromURL` is the previous hop, not the original, so a
+/// chain cannot leave and sneak back):
+/// - non-http(s) targets are refused;
+/// - a cross-host hop to a non-public host (private /
+///   loopback / link-local / intranet name, judged by the
+///   icon policy's host rules) is refused — a public
+///   source or download must not bounce the device at the
+///   LAN. Same-host hops stay allowed so a configured LAN
+///   service can redirect within itself, but a port change
+///   on a non-public host is refused (another local
+///   service is a different target);
+/// - an https -> http downgrade is refused cross-host;
+///   same-host keeps the existing semantics (the host was
+///   already trusted with the request, and download
+///   redirects are upgraded back to https by the archive
+///   policy, loopback same-origin excepted).
+FOUNDATION_EXPORT BOOL LCUpdaterHTTPRedirectAllowed(
+    NSURL * _Nullable fromURL,
+    NSURL * _Nullable redirectURL);
+
 NS_ASSUME_NONNULL_END
