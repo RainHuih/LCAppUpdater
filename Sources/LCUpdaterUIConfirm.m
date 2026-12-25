@@ -517,11 +517,11 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
     for (UIButton *button in @[cancel, confirm]) {
-        button.titleLabel.numberOfLines = 0;
-        button.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        button.titleLabel.numberOfLines = 1;
+        button.titleLabel.lineBreakMode = NSLineBreakByClipping;
         button.titleLabel.textAlignment = NSTextAlignmentCenter;
         button.titleLabel.adjustsFontSizeToFitWidth = YES;
-        button.titleLabel.minimumScaleFactor = 0.8;
+        button.titleLabel.minimumScaleFactor = 0.7;
     }
     [self.view addSubview:buttons];
 
