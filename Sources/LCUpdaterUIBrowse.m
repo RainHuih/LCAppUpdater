@@ -564,8 +564,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
     flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
-    flow.minimumLineSpacing = 12;
-    flow.minimumInteritemSpacing = 12;
+    flow.minimumLineSpacing = 10;
+    flow.minimumInteritemSpacing = 10;
     flow.headerReferenceSize = CGSizeZero;
     flow.footerReferenceSize = CGSizeZero;
     _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
@@ -1511,7 +1511,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // active (hidden collection still reloads), which then
     // flashed on switching to Grid.
     NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
-        CGFloat spacing = 12.0 * (CGFloat)(columns - 1);
+        CGFloat spacing = 10.0 * (CGFloat)(columns - 1);
         CGFloat cellWidth = floor((available - spacing) / (CGFloat)columns);
         CGFloat textWidth = MAX(cellWidth - 8.0, 1.0) * 2.0;
         [surfaces addObject:
@@ -1530,7 +1530,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     CGFloat safeViewport = MAX(viewport, 1.0);
     CGFloat available = MAX(safeViewport - 32.0, 1.0);
     NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
-    CGFloat spacing = 12.0 * (CGFloat)(columns - 1);
+    CGFloat spacing = 10.0 * (CGFloat)(columns - 1);
     CGFloat cellWidth = floor((available - spacing) / (CGFloat)columns);
     CGFloat textWidth = MAX(cellWidth - 8.0, 1.0);
     NSUInteger budget = LCUpdaterMeasuredGridMarkerBudget(
@@ -2567,7 +2567,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
   sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat available = collectionView.bounds.size.width - 32; // section insets
     NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
-    CGFloat spacing = 12 * (CGFloat)(columns - 1);
+    CGFloat spacing = 10 * (CGFloat)(columns - 1);
     CGFloat width = floor((available - spacing) / (CGFloat)columns);
     return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));
 }

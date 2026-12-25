@@ -800,13 +800,14 @@
 }
 @end
 
-/// Subtle card grid: fixed 52pt icon, one-line name, one short
-/// meta line. Height is width-independent so rows align.
+/// Subtle card grid: fixed 44pt icon, one-line name, one short
+/// meta line (5 columns, Hui 2026-12-25). Height is
+/// width-independent so rows align.
 CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     (void)cellWidth;
-    CGFloat height = 12 + 52 + 8 + 12;
-    height += ceil(LCScaledFont(12.5, UIFontWeightMedium).lineHeight);
-    height += 3 + ceil(LCScaledFont(10.5, UIFontWeightRegular).lineHeight);
+    CGFloat height = 10 + 44 + 6 + 10;
+    height += ceil(LCScaledFont(11.5, UIFontWeightMedium).lineHeight);
+    height += 2 + ceil(LCScaledFont(9.5, UIFontWeightRegular).lineHeight);
     return height;
 }
 
@@ -837,7 +838,7 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         _updateDot.hidden = YES;
         _updateDot.translatesAutoresizingMaskIntoConstraints = NO;
         _nameLabel = [[UILabel alloc] init];
-        _nameLabel.font = LCScaledFont(12.5, UIFontWeightMedium);
+        _nameLabel.font = LCScaledFont(11.5, UIFontWeightMedium);
         _nameLabel.textColor = [UIColor labelColor];
         _nameLabel.textAlignment = NSTextAlignmentCenter;
         _nameLabel.numberOfLines = 1;
@@ -845,7 +846,7 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         _nameLabel.adjustsFontForContentSizeCategory = YES;
         _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _metaLabel = [[UILabel alloc] init];
-        _metaLabel.font = LCScaledFont(10.5, UIFontWeightRegular);
+        _metaLabel.font = LCScaledFont(9.5, UIFontWeightRegular);
         _metaLabel.textColor = [UIColor secondaryLabelColor];
         _metaLabel.textAlignment = NSTextAlignmentCenter;
         _metaLabel.numberOfLines = 1;
@@ -855,27 +856,27 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         UIStackView *text = [[UIStackView alloc]
             initWithArrangedSubviews:@[_nameLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
-        text.spacing = 3;
+        text.spacing = 2;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         UIView *content = [[UIView alloc] init];
         content.backgroundColor = [UIColor clearColor];
-        _iconView.layer.cornerRadius = 52 * 0.225;
+        _iconView.layer.cornerRadius = 44 * 0.225;
         [content addSubview:_iconView];
         [content addSubview:_updateDot];
         [content addSubview:text];
         [NSLayoutConstraint activateConstraints:@[
-            [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
+            [_iconView.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
             [_iconView.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-            [_iconView.widthAnchor constraintEqualToConstant:52],
-            [_iconView.heightAnchor constraintEqualToConstant:52],
+            [_iconView.widthAnchor constraintEqualToConstant:44],
+            [_iconView.heightAnchor constraintEqualToConstant:44],
             [_updateDot.widthAnchor constraintEqualToConstant:10],
             [_updateDot.heightAnchor constraintEqualToConstant:10],
             [_updateDot.topAnchor constraintEqualToAnchor:_iconView.topAnchor constant:-2],
             [_updateDot.trailingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:2],
-            [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:8],
-            [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:6],
-            [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-6],
-            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-12]
+            [text.topAnchor constraintEqualToAnchor:_iconView.bottomAnchor constant:6],
+            [text.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:4],
+            [text.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-4],
+            [text.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-10]
         ]];
         _detailsControl = [[LCUpdaterDetailsControl alloc] initWithFrame:CGRectZero];
         [_detailsControl installContentView:content];

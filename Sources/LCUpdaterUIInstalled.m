@@ -328,8 +328,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 
     UICollectionViewFlowLayout *flow = [[UICollectionViewFlowLayout alloc] init];
     flow.sectionInset = UIEdgeInsetsMake(12, 16, 16, 16);
-    flow.minimumLineSpacing = 12;
-    flow.minimumInteritemSpacing = 12;
+    flow.minimumLineSpacing = 10;
+    flow.minimumInteritemSpacing = 10;
     flow.headerReferenceSize = CGSizeZero;
     flow.footerReferenceSize = CGSizeZero;
     _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:flow];
@@ -2180,7 +2180,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // active (hidden collection still reloads), which then
     // flashed on switching to Grid.
     NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
-    CGFloat spacing = 12 * (CGFloat)(columns - 1);
+    CGFloat spacing = 10 * (CGFloat)(columns - 1);
     CGFloat width = floor((available - spacing) / (CGFloat)columns);
     return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));
 }
