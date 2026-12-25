@@ -4556,12 +4556,17 @@ didCompleteWithError:(NSError *_Nullable)error {
                 return;
             }
             NSMutableSet *incomplete = [NSMutableSet set];
+            // No remote copy to lose to in the initial merge, but
+            // an edit landing during the converge round-trip can
+            // still be overwritten by the re-merge; genuine keys
+            // feed that conflict-loss count, as in performSync.
+            NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
             NSArray *local =
                 [strongSelf collectLocalEntriesDeferUnseen:NO
                                               deferChanged:NO
                                                      dirty:NULL
                                               genuineDirty:NULL
-                                           genuineKeys:nil
+                                           genuineKeys:genuineKeys
                                            incompleteKinds:incomplete];
             LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
                 local, @[], [NSDate date]);
@@ -4603,6 +4608,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                        nil);
                 return;
             }
+            NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+                local, merged.entries, genuineKeys);
             NSString *outGistId = nil;
             NSString *outETag = nil;
             BOOL mismatch = NO;
@@ -4624,8 +4631,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                       outETag:&outETag
                                       mismatch:&mismatch
                                   clockClamped:NULL
-                                       genuineKeys:nil
-                                       conflictLosses:NULL
+                                       genuineKeys:genuineKeys
+                                       conflictLosses:&conflictLosses
                                        warning:&convergeWarning
                                        message:&failure]) {
                 finish(NO, NO, nil, failure ?: kSyncGistMsgGeneric);
@@ -4637,7 +4644,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSString *warning = [strongSelf
                 resolveWarningWithConvergeWarning:convergeWarning ?:
                                                    quarantineWarning
-                                   conflictLosses:0
+                                   conflictLosses:conflictLosses
                                      clockClamped:NO
                                          mismatch:mismatch];
             [strongSelf persistEnabled:YES
@@ -4976,6 +4983,8 @@ token:token
                        deferUnseen:(BOOL)deferUnseen
                    incompleteKinds:(NSMutableSet<NSString *> *)incomplete
                       clockClamped:(BOOL *_Nullable)clockClamped
+                       genuineKeys:(NSSet<NSString *> *_Nullable)genuineKeys
+                    conflictLosses:(NSUInteger)initialConflictLosses
                  quarantineWarning:(NSString *_Nullable)quarantineWarning
                            warning:(NSString *_Nullable *_Nullable)warning
                            message:(NSString *_Nullable *_Nullable)message {
@@ -4984,6 +4993,10 @@ token:token
     BOOL mismatch = NO;
     NSString *convergeWarning = nil;
     NSString *failure = nil;
+    // Caller counted losses from its initial merge; the converge
+    // re-merge (edit during round-trip / concurrent overwrite)
+    // accumulates onto the same total so neither is silent.
+    NSUInteger conflictLosses = initialConflictLosses;
     if (![self pushApplyConverge:entries
                    remoteEntries:nil
                            force:YES
@@ -5000,8 +5013,8 @@ token:token
                         outETag:&outETag
                         mismatch:&mismatch
                     clockClamped:clockClamped
-                     genuineKeys:nil
-                  conflictLosses:NULL
+                     genuineKeys:genuineKeys
+                  conflictLosses:&conflictLosses
                          warning:&convergeWarning
                          message:&failure] ||
         !outGistId.length) {
@@ -5057,7 +5070,7 @@ token:token
         resolveWarningWithConvergeWarning:cleanupWarning ?:
                                            (convergeWarning ?:
                                             quarantineWarning)
-                           conflictLosses:0
+                           conflictLosses:conflictLosses
                              clockClamped:clockClamped ? *clockClamped
                                                         : NO
                                  mismatch:mismatch];
@@ -5157,12 +5170,16 @@ token:token
         }
         BOOL metaEmpty = [strongSelf loadMeta].count == 0;
         NSMutableSet *incomplete = [NSMutableSet set];
+        // Genuine keys feed the conflict-loss warning, as in
+        // performSync: rotating the password must not silently
+        // overwrite a local edit the cloud copy beats.
+        NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:metaEmpty
                                                  deferChanged:NO
                                                  dirty:NULL
                                                  genuineDirty:NULL
-                                       genuineKeys:nil
+                                       genuineKeys:genuineKeys
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, parsed.entries, [NSDate date]);
@@ -5179,6 +5196,10 @@ token:token
             return;
         }
         BOOL clockClamped = parsed.clockClamped || merged.clockClamped;
+        NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+            local, merged.entries, genuineKeys);
+        NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
+            local, merged.entries, genuineKeys);
         NSString *warning = nil;
         if (![strongSelf
                 rotateToNewGistWithEntries:merged.entries
@@ -5190,6 +5211,8 @@ token:token
                                deferUnseen:metaEmpty
                            incompleteKinds:incomplete
                               clockClamped:&clockClamped
+                               genuineKeys:genuineKeys
+                            conflictLosses:conflictLosses
                          quarantineWarning:quarantineWarning
                                    warning:&warning
                                    message:&failure]) {
@@ -5318,12 +5341,17 @@ token:token
             [strongSelf finish:completion success:NO message:kSyncGistMsgGeneric];
             return;
         }
+        // Genuine keys feed the conflict-loss warning, as in
+        // performSync: a carried-over entry beating a local edit
+        // (or an edit during the converge round-trip) must not
+        // be silent just because it arrived via reset.
+        NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:NO
                                           deferChanged:NO
                                                  dirty:NULL
                                           genuineDirty:NULL
-                                       genuineKeys:nil
+                                       genuineKeys:genuineKeys
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged =
             LCUpdaterSyncMergeEntries(local, carryOver, [NSDate date]);
@@ -5355,6 +5383,8 @@ token:token
                                deferUnseen:NO
                            incompleteKinds:incomplete
                               clockClamped:NULL
+                               genuineKeys:genuineKeys
+                            conflictLosses:conflictLosses
                          quarantineWarning:quarantineWarning
                                    warning:&warning
                                    message:&failure]) {
