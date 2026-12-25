@@ -130,6 +130,10 @@ static int LCExpect(BOOL condition, NSString *name) {
     return condition ? LCPass(name) : LCFail(name);
 }
 
+// The signed-executable helpers below are only used by the
+// __arm64__ host checks in main; on x86_64 hosts (Intel CI
+// runners) they would be unused-function errors under -Werror.
+#if defined(__arm64__)
 static NSString *LCActiveSignedDylibFixturePath(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *developerDirs = [NSMutableArray array];
@@ -313,6 +317,7 @@ static BOOL LCTamperedCopyIsRejected(NSString *sourcePath,
     }
     return !tamperedValid && untouchedValid;
 }
+#endif // __arm64__
 
 int main(void) {
     int failures = 0;
