@@ -1375,7 +1375,7 @@ void LCUpdaterStyleSettingsCell(UITableViewCell *cell) {
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
-    if (cell.style == UITableViewCellStyleValue1) {
+    if (cell.detailTextLabel.textAlignment == NSTextAlignmentRight) {
         // Right-side value (1 hour / 0) sat below the title:
         // 12pt detail baseline-aligns low. Larger value font
         // plus an explicit centerY pin centers it.

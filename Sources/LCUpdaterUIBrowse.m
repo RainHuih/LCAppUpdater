@@ -511,7 +511,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UIView *pillRow = LCUpdaterPillRowWithControl(_pillScrollView, _sortLayoutControl);
 
     NSMutableArray<UIView *> *topRows = [NSMutableArray array];
-    UIView *searchRow = nil;
+    UIStackView *searchRow = nil;
     if (nativeEmbedded) {
         // Search + Add in the header area; navigation bar is
         // hidden in native mode, so "+" must live here.
