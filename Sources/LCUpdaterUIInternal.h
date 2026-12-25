@@ -262,6 +262,13 @@ void LCUpdaterDismissWaitingAlert(UIViewController * _Nullable alert,
 void LCUpdaterEndWaitingOperation(id _Nullable alert);
 BOOL LCUpdaterIsNativeEmbedded(UIViewController * _Nullable controller);
 void LCUpdaterSyncRootNavigationBar(UIViewController * _Nullable controller, BOOL appearing, BOOL animated);
+/// Max floating-tab-bar intrusion into hostView (0 when none
+/// visible). Bar discovery is cached briefly: layout passes
+/// land every frame during push/pop, and re-walking the whole
+/// window tree per pass was main-thread drag inside the
+/// transition. excludedSubtree bars never count.
+CGFloat LCUpdaterTabBarOverlapInView(UIView * _Nullable hostView,
+                                     UIView * _Nullable excludedSubtree);
 void LCUpdaterForceRedrawView(UIView * _Nullable view);
 UIButton *LCUpdaterMakePlusButton(NSString *label);
 /// Plus button sized/styled to sit inside LCUpdaterGroupedIconCapsule.

@@ -1633,43 +1633,13 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
 /// the host's safe-area inset alone does not always cover a
 /// floating bar. 0 when there is no visible tab bar in the window.
 - (CGFloat)tabBarOverlap {
-    UIWindow *window = _hostView.window;
-    if (!window) {
-        return 0;
-    }
     // Max overlap over every visible tab bar: the first BFS
     // hit can be a stale bar (overlay mode keeps several in
     // the window), which under-inset the scroll content and
     // left the last row trapped under the floating bar.
-    CGFloat overlap = 0;
-    NSMutableArray<NSArray *> *queue =
-        [NSMutableArray arrayWithObject:@[window, @0]];
-    for (NSUInteger head = 0; head < queue.count; head++) {
-        NSArray *entry = queue[head];
-        UIView *view = entry[0];
-        NSUInteger depth = [entry[1] unsignedIntegerValue];
-        if ([view isKindOfClass:[UITabBar class]] &&
-            !view.hidden && view.alpha > 0.01 &&
-            view.window == window) {
-            CGRect barInHost = [view convertRect:view.bounds
-                                          toView:_hostView];
-            CGFloat candidate =
-                CGRectGetHeight(_hostView.bounds) -
-                CGRectGetMinY(barInHost);
-            // A bar mostly off-screen (hidden by a push /
-            // sheet) intrudes by at most its own height;
-            // clamp nonsense from mid-animation frames.
-            candidate = MIN(MAX(candidate, 0),
-                            CGRectGetHeight(barInHost) + 40);
-            overlap = MAX(overlap, candidate);
-        }
-        if (depth < 8) {
-            for (UIView *sub in view.subviews) {
-                [queue addObject:@[sub, @(depth + 1)]];
-            }
-        }
-    }
-    return overlap;
+    // Discovery is cached (LCUpdaterTabBarOverlapInView):
+    // this runs from applyInsets on every layout pass.
+    return LCUpdaterTabBarOverlapInView(_hostView, nil);
 }
 - (CGFloat)bottomInset {
     CGFloat keyboardOverlap = 0;
@@ -1730,9 +1700,16 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
 }
 - (void)refreshMetrics {
     // Content views are added after the collapser is created;
-    // keep backdrop + stack above them.
-    [_hostView bringSubviewToFront:_backdrop];
-    [_hostView bringSubviewToFront:_stack];
+    // keep backdrop + stack above them. Guarded: this runs on
+    // every layout pass, and bringSubviewToFront: reorders +
+    // invalidates even when already front.
+    NSArray<UIView *> *hostSubviews = _hostView.subviews;
+    if (hostSubviews.lastObject != _stack ||
+        (hostSubviews.count > 1 &&
+         hostSubviews[hostSubviews.count - 2] != _backdrop)) {
+        [_hostView bringSubviewToFront:_backdrop];
+        [_hostView bringSubviewToFront:_stack];
+    }
     if (_searchAnimating) {
         // Mid-animation layout passes land here every frame;
         // the expanded height (and with it the content inset)
@@ -2094,6 +2071,87 @@ void LCUpdaterSyncRootNavigationBar(UIViewController *controller,
     }
     [controller.navigationController
         setNavigationBarHidden:appearing animated:animated];
+}
+
+/// Cached floating-tab-bar discovery shared by the native-tab
+/// container and the top collapser. Both used to BFS the whole
+/// window (depth 8, one array + NSNumber per node) on EVERY
+/// layout pass; push/pop transitions lay out per frame while
+/// the nav bar shows/hides, so the walk ran dozens of times
+/// inside one transition on the main thread. Bars are cached
+/// weakly for 1s per window; overlap itself is recomputed
+/// from live frames each call, and a cache whose bars all left
+/// the window rediscovers immediately.
+CGFloat LCUpdaterTabBarOverlapInView(UIView *hostView,
+                                     UIView *excludedSubtree) {
+    UIWindow *window = hostView.window;
+    if (!hostView || !window) {
+        return 0;
+    }
+    static NSHashTable<UITabBar *> *cachedBars;
+    static __weak UIWindow *cachedWindow;
+    static NSTimeInterval lastDiscovery;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    // Empty result caches too (no tab bar in this window):
+    // otherwise the walk repeats on every layout pass.
+    BOOL cacheUsable = cachedBars &&
+        cachedWindow == window && now - lastDiscovery < 1.0;
+    if (cacheUsable && cachedBars.count > 0) {
+        cacheUsable = NO;
+        for (UITabBar *bar in cachedBars) {
+            if (bar.window == window) {
+                cacheUsable = YES;
+                break;
+            }
+        }
+    }
+    if (!cacheUsable) {
+        if (!cachedBars) {
+            cachedBars = [NSHashTable weakObjectsHashTable];
+        }
+        [cachedBars removeAllObjects];
+        // Level-order walk, allocation-light: two frontier
+        // arrays swapped per depth, no per-node containers.
+        NSMutableArray<UIView *> *frontier =
+            [NSMutableArray arrayWithObject:window];
+        for (NSUInteger depth = 0; depth <= 8 && frontier.count;
+             depth++) {
+            NSMutableArray<UIView *> *next =
+                depth < 8 ? [NSMutableArray array] : nil;
+            for (UIView *view in frontier) {
+                if ([view isKindOfClass:[UITabBar class]]) {
+                    [cachedBars addObject:(UITabBar *)view];
+                }
+                if (next) {
+                    [next addObjectsFromArray:view.subviews];
+                }
+            }
+            frontier = next;
+        }
+        cachedWindow = window;
+        lastDiscovery = now;
+    }
+    CGFloat overlap = 0;
+    for (UITabBar *bar in cachedBars) {
+        if (bar.window != window || bar.hidden ||
+            bar.alpha <= 0.01 ||
+            (excludedSubtree &&
+             [bar isDescendantOfView:excludedSubtree])) {
+            continue;
+        }
+        CGRect barInHost = [bar convertRect:bar.bounds
+                                     toView:hostView];
+        CGFloat candidate =
+            CGRectGetHeight(hostView.bounds) -
+            CGRectGetMinY(barInHost);
+        // A bar mostly off-screen (hidden by a push / sheet)
+        // intrudes by at most its own height; clamp nonsense
+        // from mid-animation frames.
+        candidate = MIN(MAX(candidate, 0),
+                        CGRectGetHeight(barInHost) + 40);
+        overlap = MAX(overlap, candidate);
+    }
+    return overlap;
 }
 
 /// Ghosting after page switches / returning from background:

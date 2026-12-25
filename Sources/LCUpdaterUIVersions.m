@@ -170,6 +170,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCUpdaterVersionsSectionCopy,
 };
 
+
+/// CADisplayLink retains its target; route through a weak
+/// proxy so the transition frame sampler can never keep the
+/// detail page alive.
+@interface LCUpdaterWeakDisplayLinkTarget : NSObject
+@property (nonatomic, weak) id target;
+@property (nonatomic, assign) SEL selector;
+- (void)tick:(CADisplayLink *)link;
+@end
+@implementation LCUpdaterWeakDisplayLinkTarget
+- (void)tick:(CADisplayLink *)link {
+    id target = self.target;
+    if (target && [target respondsToSelector:self.selector]) {
+        ((void (*)(id, SEL, CADisplayLink *))objc_msgSend)(
+            target, self.selector, link);
+    } else {
+        [link invalidate];
+    }
+}
+@end
+
 @implementation LCUpdaterVersionsViewController {
     NSString *_pageTitle;
     LCInstalledApp *_installed;
@@ -347,6 +368,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     double _cellConfigTotalMs;
     double _cellConfigMaxMs;
     BOOL _cellConfigAggregateLogged;
+    /// Transition frame sampler (DetailTiming): display-link
+    /// frame count / worst frame gap + layout-pass count
+    /// between viewWillAppear and transition completion.
+    /// Splits "animator duration is long" (duration=~550ms,
+    /// gaps ~8-17ms) from "main thread drags the animation"
+    /// (duration=~350ms, gaps >> frame interval).
+    CADisplayLink *_transitionDisplayLink;
+    LCUpdaterWeakDisplayLinkTarget *_transitionLinkTarget;
+    NSUInteger _transitionFrames;
+    double _transitionLastFrameTs;
+    double _transitionMaxGapMs;
+    NSUInteger _transitionLayouts;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -499,6 +532,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self logDetailTiming:@"viewDidLoad-done"];
 }
 - (void)dealloc {
+    [self stopTransitionFrameSampler];
     [_descriptionTranslator cancelPendingTranslation];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
@@ -653,6 +687,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (_transitionDisplayLink) {
+        _transitionLayouts++;
+    }
     if (!_firstLayoutLogged) {
         _firstLayoutLogged = YES;
         [self logDetailTiming:@"first-layout"];
@@ -1449,6 +1486,23 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         });
     });
 }
+
+- (void)transitionDisplayLinkTick:(CADisplayLink *)link {
+    double ts = link.timestamp;
+    if (_transitionLastFrameTs > 0) {
+        double gapMs = (ts - _transitionLastFrameTs) * 1000.0;
+        if (gapMs > _transitionMaxGapMs) {
+            _transitionMaxGapMs = gapMs;
+        }
+    }
+    _transitionLastFrameTs = ts;
+    _transitionFrames++;
+}
+- (void)stopTransitionFrameSampler {
+    [_transitionDisplayLink invalidate];
+    _transitionDisplayLink = nil;
+    _transitionLinkTarget = nil;
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self logDetailTiming:@"viewWillAppear"];
@@ -1461,6 +1515,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     id<UIViewControllerTransitionCoordinator> coordinator =
         self.transitionCoordinator;
     if (coordinator) {
+        // Animator's own duration vs wall time to completion:
+        // equal means the ~550ms is the animation itself
+        // (system/LC container), completion >> duration with
+        // large frame gaps means main-thread drag.
+        LCUpdaterLog(
+            @"DetailTiming transition-start: duration=%.0fms "
+            @"interactive=%@ percent=%.2f",
+            coordinator.transitionDuration * 1000.0,
+            coordinator.isInteractive ? @"Y" : @"N",
+            coordinator.percentComplete);
+        [self stopTransitionFrameSampler];
+        _transitionFrames = 0;
+        _transitionLastFrameTs = 0;
+        _transitionMaxGapMs = 0;
+        _transitionLayouts = 0;
+        _transitionLinkTarget =
+            [[LCUpdaterWeakDisplayLinkTarget alloc] init];
+        _transitionLinkTarget.target = self;
+        _transitionLinkTarget.selector =
+            @selector(transitionDisplayLinkTick:);
+        _transitionDisplayLink = [CADisplayLink
+            displayLinkWithTarget:_transitionLinkTarget
+                         selector:@selector(tick:)];
+        [_transitionDisplayLink
+            addToRunLoop:[NSRunLoop mainRunLoop]
+                 forMode:NSRunLoopCommonModes];
         __weak typeof(self) weakSelfTransition = self;
         [coordinator animateAlongsideTransition:nil
                                      completion:^(
@@ -1470,11 +1550,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             if (controller) {
                 LCUpdaterLog(
                     @"DetailTiming transition-complete: %.1fms "
-                    @"cancelled=%@ versions=%lu",
+                    @"cancelled=%@ frames=%lu maxGap=%.1fms "
+                    @"layouts=%lu versions=%lu",
                     ([NSDate timeIntervalSinceReferenceDate] -
                      controller->_detailTimingStart) * 1000.0,
                     context.isCancelled ? @"Y" : @"N",
+                    (unsigned long)controller->_transitionFrames,
+                    controller->_transitionMaxGapMs,
+                    (unsigned long)controller->_transitionLayouts,
                     (unsigned long)controller->_versions.count);
+                [controller stopTransitionFrameSampler];
             }
         }];
     }
@@ -1652,6 +1737,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    // Pop starts its own willAppear sampler on return; a
+    // sampler left running here would count the pop frames
+    // into the next push if completion never fired.
+    if (!self.transitionCoordinator) {
+        [self stopTransitionFrameSampler];
+    }
     _viewAppeared = NO;
     // Leaving for good (pop/dismiss, not covered by a push):
     // abandon auto-translation instead of letting completions

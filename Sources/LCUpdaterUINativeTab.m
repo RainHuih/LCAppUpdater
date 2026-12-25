@@ -173,40 +173,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // does not always cover it (Settings rows slid under the
     // bar in beta.11 videos). Measure the bar and feed the
     // uncovered overlap as bottom additional safe area.
-    CGFloat overlap = 0;
-    UIWindow *window = self.view.window;
-    if (window) {
-        // Depth-capped: tab bars live near the window root;
-        // walking a 512-cell grid every layout is waste.
-        NSMutableArray<NSArray *> *queue =
-            [NSMutableArray arrayWithObject:@[window, @0]];
-        // Index cursor, not removeObjectAtIndex:0 (O(n) shift
-        // per node on every layout pass).
-        for (NSUInteger head = 0; head < queue.count; head++) {
-            NSArray *entry = queue[head];
-            UIView *view = entry[0];
-            NSUInteger depth = [entry[1] unsignedIntegerValue];
-            if ([view isKindOfClass:[UITabBar class]] &&
-                !view.hidden && view.alpha > 0.01 &&
-                ![view isDescendantOfView:_pluginTabs.view]) {
-                CGRect bar = [view convertRect:view.bounds
-                                        toView:self.view];
-                CGFloat candidate =
-                    CGRectGetHeight(self.view.bounds) -
-                    CGRectGetMinY(bar);
-                candidate = MIN(MAX(candidate, 0),
-                                CGRectGetHeight(bar) + 40);
-                // First BFS hit may be a stale/other bar;
-                // the intruding bar is the max overlap.
-                overlap = MAX(overlap, candidate);
-            }
-            if (depth < 8) {
-                for (UIView *sub in view.subviews) {
-                    [queue addObject:@[sub, @(depth + 1)]];
-                }
-            }
-        }
-    }
+    CGFloat overlap =
+        LCUpdaterTabBarOverlapInView(self.view, _pluginTabs.view);
     // +12 so the last row rests clear of the floating bar,
     // not flush under its top edge (overlay screenshot).
     CGFloat extra = overlap > 0
