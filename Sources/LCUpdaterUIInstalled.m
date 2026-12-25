@@ -311,6 +311,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
     if (layout != _layout) {
         _layout = layout;
         [self refreshControlMenus];
+        [_collectionView.collectionViewLayout invalidateLayout];
+        _lastReloadedItemKeys = nil;
         [self reloadContent];
     }
     [self ensureContentLoaded];
@@ -740,6 +742,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                 [_collectionView reloadItemsAtIndexPaths:items];
             }
         } else {
+            [_collectionView.collectionViewLayout invalidateLayout];
             [_tableView reloadData];
             [_collectionView reloadData];
         }
@@ -1179,7 +1182,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                 LCUpdaterLightHaptic();
                 [controller->_topCollapser expandAnimated:YES];
                 [controller refreshControlMenus];
+                [controller->_collectionView.collectionViewLayout
+                    invalidateLayout];
+                controller->_lastReloadedItemKeys = nil;
                 [controller reloadContent];
+                [controller->_collectionView layoutIfNeeded];
+                [controller->_tableView layoutIfNeeded];
             }
         }];
         action.state = layout == _layout ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -1692,7 +1700,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
                   layout:(UICollectionViewLayout *)layout
   sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
     CGFloat available = collectionView.bounds.size.width - 32;
-    NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
+    // Collection only ever displays the grid; sizing by
+    // _layout cached 1-column huge cards while List was
+    // active (hidden collection still reloads), which then
+    // flashed on switching to Grid.
+    NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
     CGFloat spacing = 12 * (CGFloat)(columns - 1);
     CGFloat width = floor((available - spacing) / (CGFloat)columns);
     return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));

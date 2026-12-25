@@ -379,11 +379,13 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
         : _buttons.count * buttonHeight + (_buttons.count - 1) * 12;
     CGFloat total = 20 + ceil(fitting.height) + 14 + buttonsHeight + 16 + 12;
-    if (fabs(self.preferredContentSize.height - total) > 1) {
-        self.preferredContentSize = CGSizeMake(width, total);
-        if (@available(iOS 16.0, *)) {
-            [self.sheetPresentationController invalidateDetents];
-        }
+    if (fabs(self.preferredContentSize.height - total) > 8) {
+        [UIView performWithoutAnimation:^{
+            self.preferredContentSize = CGSizeMake(width, total);
+            if (@available(iOS 16.0, *)) {
+                [self.sheetPresentationController invalidateDetents];
+            }
+        }];
     }
 }
 - (void)viewDidAppear:(BOOL)animated {
@@ -3974,6 +3976,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     double _manualSpeed; NSTimeInterval _manualSampleTime; int64_t _manualSampleBytes;
     int64_t _manualExpected;
     NSString *_manualStatus;
+    NSTimeInterval _lastUIRefresh;
 }
 - (BOOL)userDismissed { return _userDismissed; }
 - (BOOL)backgrounded { return _backgrounded; }
@@ -4013,7 +4016,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _ringLayer.fillColor = [UIColor clearColor].CGColor;
     _ringLayer.strokeColor = [UIColor systemBlueColor].CGColor;
     _ringLayer.lineWidth = 4;
-    _ringLayer.lineCap = kCALineCapButt;
+    _ringLayer.lineCap = kCALineCapRound;
     // CAShapeLayer defaults strokeEnd to 1: setting 0 bare would
     // implicitly animate a full ring shrinking to nothing on
     // presentation. Land empty with actions disabled, and stay
@@ -4037,8 +4040,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _percentLabel.font = LCScaledFont(15, UIFontWeightSemibold);
     _percentLabel.textColor = [UIColor labelColor];
     _percentLabel.textAlignment = NSTextAlignmentCenter;
-    _percentLabel.adjustsFontSizeToFitWidth = YES;
-    _percentLabel.minimumScaleFactor = 0.7;
+    _percentLabel.numberOfLines = 1;
+    _percentLabel.lineBreakMode = NSLineBreakByClipping;
     [ring addSubview:_percentLabel];
     [NSLayoutConstraint activateConstraints:@[
         [_percentLabel.centerXAnchor constraintEqualToAnchor:ring.centerXAnchor],
@@ -4085,6 +4088,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _detailLabel.textAlignment = NSTextAlignmentNatural;
     _detailLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _detailLabel.adjustsFontForContentSizeCategory = YES;
+    [_detailLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [_detailLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     UIStackView *textStack = [[UIStackView alloc]
         initWithArrangedSubviews:@[_titleLabel, _versionLabel,
                                    _detailLabel]];
@@ -4262,11 +4267,13 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
         CGFloat total = MIN(20 + ceil(fitting.height) + 16,
                             LCScaledValue(260));
-        if (fabs(self.preferredContentSize.height - total) > 1) {
-            self.preferredContentSize = CGSizeMake(width, total);
-            if (@available(iOS 16.0, *)) {
-                [self.sheetPresentationController invalidateDetents];
-            }
+        if (fabs(self.preferredContentSize.height - total) > 8) {
+            [UIView performWithoutAnimation:^{
+                self.preferredContentSize = CGSizeMake(width, total);
+                if (@available(iOS 16.0, *)) {
+                    [self.sheetPresentationController invalidateDetents];
+                }
+            }];
         }
     }
 }
@@ -4281,7 +4288,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     }
     CGPoint end = LCUpdaterRingEndPoint(center, radius, _ringFraction);
     CGFloat dotRadius = _ringLayer.lineWidth / 2.0;
-    _ringEndDotLayer.hidden = NO;
+    _ringEndDotLayer.hidden = YES; // dot removed: arc with round cap only
     _ringEndDotLayer.path = [UIBezierPath
         bezierPathWithArcCenter:end
                          radius:dotRadius
@@ -4300,7 +4307,11 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _manualReceived = received;
     _manualExpected = expected;
     _manualStatus = [status copy];
-    if (self.isViewLoaded) {
+    // Download delegates can fire many times per second; the
+    // 0.25s timer already refreshes at 4/s. Direct refreshes
+    // here made label text churn mid-animation (ghosting).
+    BOOL complete = expected > 0 && received >= expected;
+    if (self.isViewLoaded && (complete || now - _lastUIRefresh >= 0.25)) {
         [self refreshProgress];
     }
 }
@@ -4308,6 +4319,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     if (_finished) {
         return;
     }
+    _lastUIRefresh = [NSDate timeIntervalSinceReferenceDate];
     LCUpdaterAppDownload *download = self.download;
     double progress;
     NSString *received;
@@ -4341,9 +4353,15 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         ? LCUpdaterSpeedETAText(download.speedBytesPerSecond, download.etaSeconds)
         : LCUpdaterSpeedETAText(_manualSpeed, LCUpdaterDownloadETASeconds(_manualReceived, _manualExpected, _manualSpeed));
     if (speedText.length) { [parts addObject:speedText]; }
-    _detailLabel.text = parts.count
+    NSString *detailText = parts.count
         ? [parts componentsJoinedByString:@" · "]
         : LCLocalized(@"Downloading…");
+    if (![_detailLabel.text isEqualToString:detailText]) {
+        [UIView performWithoutAnimation:^{
+            self->_detailLabel.text = detailText;
+            [self->_detailLabel layoutIfNeeded];
+        }];
+    }
     if (progress >= 0) {
         if (_indeterminate) {
             _indeterminate = NO;
@@ -4363,7 +4381,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             // to meet it.
             [CATransaction setDisableActions:YES];
         } else {
-            [CATransaction setAnimationDuration:0.3];
+            [CATransaction setAnimationDuration:0.2];
             [CATransaction setAnimationTimingFunction:
                 [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut]];
         }
@@ -4379,11 +4397,20 @@ void LCUpdaterConfirmEnableDespiteConflicts(
                         CGRectGetMidY(ring.bounds))
                                   radius:radius];
         [CATransaction commit];
-        _percentLabel.text = [NSString stringWithFormat:@"%ld%%",
+        NSString *percentText = [NSString stringWithFormat:@"%ld%%",
             (long)lround(progress * 100)];
-        _percentLabel.superview.accessibilityValue = _percentLabel.text;
+        if (![_percentLabel.text isEqualToString:percentText]) {
+            [UIView performWithoutAnimation:^{
+                self->_percentLabel.text = percentText;
+            }];
+        }
+        _percentLabel.superview.accessibilityValue = percentText;
     } else {
-        _percentLabel.text = @"\u2193";
+        if (![_percentLabel.text isEqualToString:@"\u2193"]) {
+            [UIView performWithoutAnimation:^{
+                self->_percentLabel.text = @"\u2193";
+            }];
+        }
         _percentLabel.superview.accessibilityValue = received;
         if (!_indeterminate) {
             _indeterminate = YES;

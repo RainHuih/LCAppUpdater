@@ -515,6 +515,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
         [self refreshControlMenus];
         if (layoutChanged) {
             [self rebuildPills];
+            [_collectionView.collectionViewLayout invalidateLayout];
+            _lastReloadedEntryKeys = nil;
         }
         [self applyFilter];
     }
@@ -650,8 +652,14 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     [_topCollapser expandAnimated:YES];
     [self refreshControlMenus];
     [self rebuildPills];
-    [self applyFilter];
+    // Invalidate + full reload BEFORE the swap is visible:
+    // identical-keys fast path only reloads visible items and
+    // would keep stale layout attributes for the first frame.
     [_collectionView.collectionViewLayout invalidateLayout];
+    _lastReloadedEntryKeys = nil;
+    [self applyFilter];
+    [_collectionView layoutIfNeeded];
+    [_tableView layoutIfNeeded];
 }
 
 - (void)selectSort:(LCUpdaterBrowseSort)sort {
@@ -1200,7 +1208,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                                          textWidth)];
     } else if (_layout == LCUpdaterBrowseLayoutGrid) {
         CGFloat available = MAX(safeViewport - 32.0, 1.0);
-        NSUInteger columns = LCUpdaterBrowseColumnCount(_layout);
+        // Collection only ever displays the grid; sizing by
+    // _layout cached 1-column huge cards while List was
+    // active (hidden collection still reloads), which then
+    // flashed on switching to Grid.
+    NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
         CGFloat spacing = 12.0 * (CGFloat)(columns - 1);
         CGFloat cellWidth = floor((available - spacing) / (CGFloat)columns);
         CGFloat textWidth = MAX(cellWidth - 8.0, 1.0) * 2.0;
@@ -1796,12 +1808,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                                       UITableViewRowAnimationNone];
                 [_tableView endUpdates];
             }
+            [_collectionView.collectionViewLayout invalidateLayout];
             NSArray<NSIndexPath *> *items =
                 _collectionView.indexPathsForVisibleItems;
             if (items.count) {
                 [_collectionView reloadItemsAtIndexPaths:items];
             }
         } else {
+            [_collectionView.collectionViewLayout invalidateLayout];
             [_tableView reloadData];
             [_collectionView reloadData];
         }
