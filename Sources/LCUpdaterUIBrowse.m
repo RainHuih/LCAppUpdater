@@ -5,6 +5,9 @@
 
 #pragma mark - Browse tab
 
+static void LCUpdaterFlushBrowseCellTiming(void);
+static void LCUpdaterRecordBrowseCellTiming(double ms, NSUInteger entries);
+
 
 /// Developer segment is noise when it just repeats the app
 /// name ("AddRepo x CyPwn" under AddRepo) or is a filename

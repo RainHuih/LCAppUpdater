@@ -8728,29 +8728,6 @@ static NSString *LCUpdaterSnapshotDisplaySignature(LCUpdaterSnapshot *snapshot) 
         (unsigned long long)state.hash];
 }
 
-/// Signature cached on the snapshot's LRU entry: both tab
-/// controllers compute it for every broadcast snapshot, and
-/// hashing a 512-app library twice per tick is pure waste
-/// when the snapshot object is unchanged.
-static NSString *LCUpdaterSnapshotDisplaySignatureCachedLocked(
-    LCUpdaterSnapshot *snapshot) {
-    if (!snapshot) { return nil; }
-    LCUpdaterMatchIndexEntry *entry =
-        LCUpdaterMatchIndexEntryForSnapshot(snapshot);
-    if (entry.displaySignature) {
-        return entry.displaySignature;
-    }
-    NSString *signature = LCUpdaterSnapshotDisplaySignature(snapshot);
-    if (!entry) {
-        entry = [[LCUpdaterMatchIndexEntry alloc] init];
-        entry.snapshot = snapshot;
-        entry.boundCache = [NSMutableDictionary dictionary];
-        entry.winnerCache = [NSMutableDictionary dictionary];
-        LCUpdaterMatchIndexStoreEntry(entry);
-    }
-    entry.displaySignature = signature;
-    return signature;
-}
 NSString *LCUpdaterSnapshotDisplaySignatureCached(
     LCUpdaterSnapshot *snapshot) {
     if (!snapshot) { return nil; }
