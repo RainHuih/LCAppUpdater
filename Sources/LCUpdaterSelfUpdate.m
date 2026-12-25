@@ -875,8 +875,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         self->_lastCheckAttemptTime =
             [NSDate timeIntervalSinceReferenceDate];
         LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLegSelfUpdate);
-        NSString *repo = channelAtStart == 2 ? LCUpdaterDevRepo : self.repositoryFullName;
         NSInteger channelAtStart = LCUpdaterSelfUpdateChannel();
+        NSString *repo = channelAtStart == 2 ? LCUpdaterDevRepo : self.repositoryFullName;
         if (channelAtStart != 0) {
             // Beta channel: newest by version across stable +
             // prerelease. /releases/latest never returns prereleases.
