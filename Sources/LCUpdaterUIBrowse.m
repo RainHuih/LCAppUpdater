@@ -3033,10 +3033,45 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 
 - (void)openVersionsForApp:(LCSourceApp *)app {
-    NSTimeInterval detailTapStart =
+    [self openVersionsForApp:app
+                    tapStart:[NSDate timeIntervalSinceReferenceDate]
+                    vmGateMs:0];
+}
+/// tapStart/vmGateMs come from the didSelect entry points
+/// so the log splits the VM pending-gate from page
+/// construction; the grid details handler (no VM gate of
+/// its own) passes its tap time with vmGateMs 0 and is
+/// gated here instead.
+- (void)openVersionsForApp:(LCSourceApp *)app
+                  tapStart:(NSTimeInterval)detailTapStart
+                  vmGateMs:(double)vmGateMs {
+    // One combined resolve (the old match-then-installed
+    // pair rescanned claims twice), and on large lists the
+    // non-blocking variant: a grid details tap landing
+    // after the state generation moved (cell configured
+    // ready, index since invalidated) used to pay the
+    // synchronous main-thread index Ensure here. Pending
+    // is a no-op, exactly like a pending didSelect; the
+    // ready notification reconfigures the cell.
+    LCAppUpdateMatch *match = nil;
+    LCInstalledApp *installed = nil;
+    if (_snapshot.library.count >= 1500) {
+        LCUpdaterMatchLookupState state =
+            LCUpdaterMatchAndInstalledForSourceAppIfReady(
+                _snapshot, app, &match, &installed);
+        if (state == LCUpdaterMatchLookupStatePending) {
+            LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
+                         @"pending vm-gate=%.1fms library=%lu",
+                vmGateMs,
+                (unsigned long)_snapshot.library.count);
+            return;
+        }
+    } else {
+        LCUpdaterMatchAndInstalledForSourceApp(
+            _snapshot, app, &match, &installed);
+    }
+    NSTimeInterval constructStart =
         [NSDate timeIntervalSinceReferenceDate];
-    LCAppUpdateMatch *match = LCUpdaterMatchForSourceApp(_snapshot, app);
-    LCInstalledApp *installed = match.installed ?: LCUpdaterInstalledAppForSourceApp(_snapshot, app);
     LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
                                                                                         installed:installed
                                                                                          versions:app.versions
@@ -3048,9 +3083,15 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     page.selectedSourceApp = app;
     page.sourceApps = [self mergedGroupForApp:app];
     page.sourceDisplayMap = _displayMap;
-    LCUpdaterLog(@"DetailTiming browse-tap-to-push: %.1fms",
+    double constructMs =
         ([NSDate timeIntervalSinceReferenceDate] -
-         detailTapStart) * 1000.0);
+         constructStart) * 1000.0;
+    LCUpdaterLog(@"DetailTiming browse-tap-to-push: %.1fms "
+                 @"vm-gate=%.1fms construct=%.1fms library=%lu",
+        ([NSDate timeIntervalSinceReferenceDate] -
+         detailTapStart) * 1000.0,
+        vmGateMs, constructMs,
+        (unsigned long)_snapshot.library.count);
     [self.navigationController pushViewController:page animated:YES];
 }
 
@@ -3429,6 +3470,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSTimeInterval tapStart =
+        [NSDate timeIntervalSinceReferenceDate];
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row >= (NSInteger)_entries.count) {
         return;
@@ -3441,10 +3484,17 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     BOOL pending = NO;
     [self browseCellVMAtIndex:(NSUInteger)indexPath.row
                       pending:&pending];
+    double vmGateMs = ([NSDate timeIntervalSinceReferenceDate] -
+                       tapStart) * 1000.0;
     if (pending) {
+        LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
+                     @"pending vm-gate=%.1fms library=%lu",
+            vmGateMs, (unsigned long)_snapshot.library.count);
         return;
     }
-    [self openVersionsForApp:_entries[indexPath.row]];
+    [self openVersionsForApp:_entries[indexPath.row]
+                    tapStart:tapStart
+                    vmGateMs:vmGateMs];
 }
 
 #pragma mark UICollectionView
@@ -3474,6 +3524,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    NSTimeInterval tapStart =
+        [NSDate timeIntervalSinceReferenceDate];
     [collectionView deselectItemAtIndexPath:indexPath animated:YES];
     if (indexPath.item >= (NSInteger)_entries.count) {
         return;
@@ -3482,10 +3534,17 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     BOOL pending = NO;
     [self browseCellVMAtIndex:(NSUInteger)indexPath.item
                       pending:&pending];
+    double vmGateMs = ([NSDate timeIntervalSinceReferenceDate] -
+                       tapStart) * 1000.0;
     if (pending) {
+        LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
+                     @"pending vm-gate=%.1fms library=%lu",
+            vmGateMs, (unsigned long)_snapshot.library.count);
         return;
     }
-    [self openVersionsForApp:_entries[indexPath.item]];
+    [self openVersionsForApp:_entries[indexPath.item]
+                    tapStart:tapStart
+                    vmGateMs:vmGateMs];
 }
 
 

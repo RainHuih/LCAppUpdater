@@ -557,6 +557,17 @@ NSString *LCUpdaterBoundedTextPrefix(NSString *text,
         }
         return @"";
     }
+    // Fast path: UTF-16 length within BOTH ceilings means the
+    // grapheme count (never above the UTF-16 length) also fits,
+    // so nothing truncates and no ellipsis is added. Return the
+    // original string untouched instead of enumerating every
+    // composed sequence and rebuilding it cluster by cluster —
+    // the common case (descriptions/notes under their caps)
+    // paid that on every header sync and cell configuration.
+    if (text.length <= rawUTF16Ceiling &&
+        text.length <= graphemeCeiling) {
+        return text;
+    }
     NSUInteger rawLimit = MIN(text.length, rawUTF16Ceiling);
     NSMutableArray<NSString *> *clusters = [NSMutableArray array];
     __block BOOL truncated = rawLimit < text.length;

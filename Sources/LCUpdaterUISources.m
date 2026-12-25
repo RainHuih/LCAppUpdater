@@ -1625,8 +1625,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     }
     if (indexPath.section == 2 && _displayedApps.count > 0) {
         LCSourceApp *app = _displayedApps[indexPath.row];
-        LCAppUpdateMatch *match = LCUpdaterMatchForSourceApp(_snapshot, app);
-        LCInstalledApp *installed = match.installed ?: LCUpdaterInstalledAppForSourceApp(_snapshot, app);
+        // One combined resolve instead of match-then-
+        // installed rescanning claims twice (Browse tap).
+        LCAppUpdateMatch *match = nil;
+        LCInstalledApp *installed = nil;
+        LCUpdaterMatchAndInstalledForSourceApp(
+            _snapshot, app, &match, &installed);
         LCUpdaterVersionsViewController *page = [[LCUpdaterVersionsViewController alloc] initWithTitle:app.name
                                                                                             installed:installed
                                                                                              versions:app.versions

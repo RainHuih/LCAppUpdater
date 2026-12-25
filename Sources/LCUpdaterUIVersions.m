@@ -291,6 +291,62 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     BOOL _hasDescriptionCached;
     NSArray<LCSourceApp *> *_sourcePickerCountsFor;
     NSDictionary<NSString *, NSNumber *> *_sourcePickerCounts;
+    /// Archived-size index prebuilt when the scan lands
+    /// (off-main, beside the scan): displaySizeForVersion:
+    /// is a lookup, not a per-cell archive scan. Invalidated
+    /// with _archivedIPAsCache.
+    NSDictionary<NSString *, NSDictionary *> *_archivedSizeIndex;
+    /// Locked-app cache keyed by _versions/_match/
+    /// selectedSourceApp identity (+ direct flag): the
+    /// needs-unlock scan over the locked app's versions,
+    /// the locked version set, and its canonical source key
+    /// are computed once per model identity instead of per
+    /// cell (containsObject: was a linear scan per row).
+    NSArray<LCSourceVersion *> *_lockedCacheVersions;
+    LCAppUpdateMatch *_lockedCacheMatch;
+    LCSourceApp *_lockedCacheSelected;
+    BOOL _lockedCacheDirect;
+    BOOL _lockedCacheValid;
+    LCSourceApp *_lockedCachedApp;
+    NSSet<NSValue *> *_lockedCachedVersionSet;
+    NSString *_lockedCachedSourceKey;
+    /// Last snapshot this page's model was built/applied
+    /// from (sealed display signature + state generation):
+    /// an identical re-broadcast dedupes in
+    /// snapshotDidRefresh: instead of staging a flush that
+    /// rebuilds the model, clears expanded/translation
+    /// state, and first-pays the match index on the main
+    /// thread. Weak snapshot: identity dedupe must never
+    /// retain a superseded library.
+    __weak LCUpdaterSnapshot *_lastAppliedSnapshot;
+    NSString *_lastAppliedSignature;
+    NSUInteger _lastAppliedGeneration;
+    BOOL _lastAppliedValid;
+    NSUInteger _snapshotDedupeCount;
+    /// Nav-menu scan dedupe key (snapshot/generation/model
+    /// identity/language of the last scan started): will/
+    /// did/apply calls with the same key reuse the in-flight
+    /// or applied menu instead of rescanning the library
+    /// off-main three times per appearance. Follow/ignore
+    /// toggles bump the state generation, so their refresh
+    /// always rescans.
+    __weak LCUpdaterSnapshot *_navScanSnapshot;
+    __weak LCAppUpdateMatch *_navScanMatch;
+    __weak LCSourceApp *_navScanSelected;
+    __weak NSArray<LCSourceApp *> *_navScanSourceApps;
+    __weak LCInstalledApp *_navScanInstalled;
+    NSString *_navScanBundle;
+    NSUInteger _navScanGeneration;
+    BOOL _navScanEnglish;
+    BOOL _navScanValid;
+    /// DetailTiming evidence: first layout once, and the
+    /// first-screen cell-configuration aggregate (n/avg/max
+    /// logged at first viewDidAppear, then stopped).
+    BOOL _firstLayoutLogged;
+    NSUInteger _cellConfigCount;
+    double _cellConfigTotalMs;
+    double _cellConfigMaxMs;
+    BOOL _cellConfigAggregateLogged;
 }
 - (instancetype)initWithTitle:(NSString *)title
                     installed:(LCInstalledApp *)installed
@@ -376,6 +432,56 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     } else {
         _resolution = _match ? LCUpdaterResolutionForMatch(_match)
             : LCUpdaterResolveAggregateTarget(@[], _installed.version, _installed.buildVersion);
+    }
+    // Capture the snapshot this page was built from, when
+    // identity proves it: the presenter resolved match/
+    // selected/installed out of the then-latest snapshot,
+    // and those exact objects are still in the latest one.
+    // A re-broadcast of that snapshot (badge poll, refresh
+    // completion) then dedupes in snapshotDidRefresh:
+    // instead of staging the flush that first-paid the
+    // match index (~310ms) right after the push. A refresh
+    // that landed between construction and load fails the
+    // identity check and captures nothing, so its apply is
+    // never deduped away.
+    LCUpdaterSnapshot *builtFrom =
+        [LCUpdaterService sharedService].latestSnapshot;
+    // Every non-nil model object must be identical in the
+    // latest snapshot: a progressive publish reuses
+    // unchanged library apps, so selected-app identity
+    // alone could capture a newer snapshot than the match/
+    // installed the page was actually built from.
+    BOOL derivedFromLatest = NO;
+    if (builtFrom &&
+        (self.selectedSourceApp || _match || _installed)) {
+        // (Count guards: indexOfObjectIdenticalTo: on a nil
+        // array returns 0, which is not NSNotFound.)
+        BOOL selectedOK = !self.selectedSourceApp ||
+            (builtFrom.library.count &&
+             [builtFrom.library indexOfObjectIdenticalTo:
+                 self.selectedSourceApp] != NSNotFound);
+        BOOL matchOK = !_match ||
+            (builtFrom.updates.count &&
+             [builtFrom.updates indexOfObjectIdenticalTo:
+                 _match] != NSNotFound) ||
+            (builtFrom.upToDate.count &&
+             [builtFrom.upToDate indexOfObjectIdenticalTo:
+                 _match] != NSNotFound);
+        BOOL installedOK = !_installed ||
+            (_match && _installed == _match.installed) ||
+            (builtFrom.installedApps.count &&
+             [builtFrom.installedApps indexOfObjectIdenticalTo:
+                 _installed] != NSNotFound) ||
+            (builtFrom.unmatchedApps.count &&
+             [builtFrom.unmatchedApps indexOfObjectIdenticalTo:
+                 _installed] != NSNotFound);
+        derivedFromLatest = selectedOK && matchOK && installedOK;
+    }
+    if (derivedFromLatest) {
+        _lastAppliedSnapshot = builtFrom;
+        _lastAppliedSignature = builtFrom.displaySignature;
+        _lastAppliedGeneration = builtFrom.stateGeneration;
+        _lastAppliedValid = YES;
     }
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(contentSizeCategoryDidChange:)
@@ -547,6 +653,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (!_firstLayoutLogged) {
+        _firstLayoutLogged = YES;
+        [self logDetailTiming:@"first-layout"];
+    }
     // Layout only marks the header dirty: rebuilding assigns
     // tableHeaderView and adjusts contentOffset
     // (LCSizeTableHeader), which re-enters layout/table
@@ -624,6 +734,72 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         }
     }
     return YES;
+}
+/// Header rebuild + reloadData with the counts-match gate
+/// (#38), shared by the coalesced flush and the synchronous
+/// appearance/source-switch rebuilds: the pre-header
+/// reloadData only exists to publish changed counts before
+/// the header assignment can synchronously lay out against
+/// UIKit's cached counts, so when live counts already match
+/// the cache it is skipped (one reload total). The
+/// post-header reload runs when row content is dirty, when
+/// the pre-header reload published rows against pre-sync
+/// translator state, or when the header itself moved the
+/// counts (description toggle row 1 <-> 2). reloadBlock
+/// performs one reloadData (the flush passes its timed
+/// counter; synchronous paths pass a plain reload).
+/// Out params (either may be NULL) report the pre-header
+/// counts match and the header rebuild time for logging.
+- (void)performHeaderRebuild:(BOOL)header
+                  reloadData:(BOOL)reloadData
+                 reloadBlock:(void (^)(void))reloadBlock
+       countsMatchPreHeader:(BOOL *)outCountsMatch
+                   headerMs:(double *)outHeaderMs {
+    BOOL countsMatchPreHeader =
+        [self tableCountsMatchCachedCounts];
+    if (outCountsMatch) {
+        *outCountsMatch = countsMatchPreHeader;
+    }
+    if (outHeaderMs) {
+        *outHeaderMs = 0;
+    }
+    BOOL publishedCountsPreHeader = NO;
+    if (header && !countsMatchPreHeader) {
+        reloadBlock();
+        publishedCountsPreHeader = YES;
+    }
+    if (header) {
+        NSTimeInterval headerStart =
+            [NSDate timeIntervalSinceReferenceDate];
+        [self reloadAppHeader];
+        if (outHeaderMs) {
+            *outHeaderMs =
+                ([NSDate timeIntervalSinceReferenceDate] -
+                 headerStart) * 1000.0;
+        }
+        if (reloadData || publishedCountsPreHeader ||
+            ![self tableCountsMatchCachedCounts]) {
+            reloadBlock();
+        }
+    } else if (reloadData) {
+        reloadBlock();
+    }
+}
+/// Synchronous full rebuild (non-animated appearance,
+/// source switch): model already applied by the caller;
+/// pending coalesced flags are satisfied by this rebuild.
+/// Counts-match gate applies exactly as in the flush, so
+/// the old unconditional reloadData -> header -> reloadData
+/// is one reload whenever counts already match.
+- (void)reloadHeaderAndTableNow {
+    _pendingReloadData = NO;
+    _pendingHeaderRebuild = NO;
+    __weak typeof(self) weakSelf = self;
+    [self performHeaderRebuild:YES
+                    reloadData:YES
+                   reloadBlock:^{
+        [weakSelf.tableView reloadData];
+    } countsMatchPreHeader:NULL headerMs:NULL];
 }
 - (void)flushCoalescedReload {
     if (!self.isViewLoaded ||
@@ -719,45 +895,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         header = YES;
         reloadData = YES;
     }
-    // The first reloadData only exists to publish changed
-    // counts before the header assignment can synchronously
-    // lay out against UIKit's cached counts (#38). When the
-    // model counts already match the cache (the common
-    // refresh/translation flush: same sections, same row
-    // counts) it publishes nothing the post-header reload
-    // would not, so skip it: one reload total instead of
-    // two full reconfigures. Changed counts keep the
-    // publish-first order.
-    BOOL countsMatchPreHeader =
-        [self tableCountsMatchCachedCounts];
-    BOOL publishedCountsPreHeader = NO;
-    if (header && !countsMatchPreHeader) {
-        timedReloadData();
-        publishedCountsPreHeader = YES;
-    }
-    if (header) {
-        NSTimeInterval headerStart =
-            [NSDate timeIntervalSinceReferenceDate];
-        [self reloadAppHeader];
-        headerMs = ([NSDate timeIntervalSinceReferenceDate] -
-                    headerStart) * 1000.0;
-        // Reload after the header when row content is dirty
-        // (the header rebuild re-syncs the description
-        // translator, so this reload is the one publishing
-        // its text), when the header itself moved the counts
-        // (toggle row appearing/vanishing: Description
-        // section 1 <-> 2 rows, #38), or when the pre-header
-        // reload already published rows against the
-        // pre-sync translator state. A header-only flush
-        // with counts unchanged throughout (layout width /
-        // font change) reloads nothing.
-        if (reloadData || publishedCountsPreHeader ||
-            ![self tableCountsMatchCachedCounts]) {
-            timedReloadData();
-        }
-    } else if (reloadData) {
-        timedReloadData();
-    }
+    BOOL countsMatchPreHeader = NO;
+    [self performHeaderRebuild:header
+                    reloadData:reloadData
+                   reloadBlock:timedReloadData
+         countsMatchPreHeader:&countsMatchPreHeader
+                     headerMs:&headerMs];
     double flushMs =
         ([NSDate timeIntervalSinceReferenceDate] - flushStart) * 1000.0;
     if (flushMs > 4.0) {
@@ -770,14 +913,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                      @"applyModel=%.1fms header=%.1fms "
                      @"reloads=%lu reloadMs=%.1fms staged=%@ "
                      @"versions=%lu countsMatchPreHeader=%@ "
-                     @"pendingReload=%@ pendingHeader=%@",
+                     @"pendingReload=%@ pendingHeader=%@ "
+                     @"page=%@ library=%lu deduped=%lu",
             flushMs, applyMs, headerMs,
             (unsigned long)reloadCount, reloadMs,
             staged ? @"Y" : @"N",
             (unsigned long)_versions.count,
             countsMatchPreHeader ? @"Y" : @"N",
             pendingReload ? @"Y" : @"N",
-            pendingHeader ? @"Y" : @"N");
+            pendingHeader ? @"Y" : @"N",
+            _directSource ? @"direct" : @"aggregate",
+            (unsigned long)(staged
+                ? staged.library.count
+                : [LCUpdaterService sharedService]
+                      .latestSnapshot.library.count),
+            (unsigned long)_snapshotDedupeCount);
     }
 }
 /// Apply any staged snapshot immediately (appearance / source
@@ -832,6 +982,42 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // snapshot object re-notified after a newer one landed)
     // must not roll the page back.
     if (snapshot != [LCUpdaterService sharedService].latestSnapshot) {
+        return;
+    }
+    // Dedupe (Installed/Browse signature rule, plus the
+    // state generation): a re-broadcast whose sealed
+    // display signature and state generation both match
+    // the snapshot this page's model was built/applied
+    // from changes nothing the page renders or acts on —
+    // the signature covers library versions/descriptions/
+    // locked apps, installed apps, and match resolution/
+    // ignored/bound state. Staging it anyway rebuilt the
+    // model in the flush, cleared expanded/translation
+    // state, invalidated the archive cache, and first-paid
+    // the match index on the main thread (~310ms) right
+    // after the push. Identical object identity dedupes
+    // even unsealed; an unsealed different object never
+    // dedupes on signature (no main-thread hash here).
+    // Pending reload/header flags from other causes stay;
+    // only a superseded staged snapshot is dropped, since
+    // the latest is display-identical to the applied one
+    // and the staged older one must not apply after it.
+    if (_lastAppliedValid &&
+        snapshot.stateGeneration == _lastAppliedGeneration &&
+        (snapshot == _lastAppliedSnapshot ||
+         (snapshot.displaySignature.length &&
+          [snapshot.displaySignature
+              isEqualToString:_lastAppliedSignature]))) {
+        _snapshotDedupeCount++;
+        if (_pendingSnapshot && _pendingSnapshot != snapshot) {
+            _pendingSnapshot = nil;
+        }
+        LCUpdaterLog(@"DetailTiming snapshot-dedupe: "
+                     @"gen=%lu library=%lu deduped=%lu page=%@",
+            (unsigned long)snapshot.stateGeneration,
+            (unsigned long)snapshot.library.count,
+            (unsigned long)_snapshotDedupeCount,
+            _directSource ? @"direct" : @"aggregate");
         return;
     }
     // Stage, do not mutate: the model applies inside the
@@ -893,6 +1079,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     });
 }
 - (void)applySnapshotModel:(LCUpdaterSnapshot *)snapshot {
+    // Record what the model now reflects, for the
+    // snapshotDidRefresh: dedupe above.
+    _lastAppliedSnapshot = snapshot;
+    _lastAppliedSignature = snapshot.displaySignature;
+    _lastAppliedGeneration = snapshot.stateGeneration;
+    _lastAppliedValid = YES;
     _displayMap = LCUpdaterSourceDisplayMap(snapshot);
     NSString *bundle = LCTrimmedBundleIdentifier(
         _installed.bundleIdentifier.length
@@ -1075,6 +1267,43 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // immediately; menu state computes off-main from
     // captured inputs and applies on main (token-guarded
     // so a source switch / follow toggle supersedes).
+    // Dedupe: will/did/apply each called this within one
+    // appearance, rescanning the library off-main per call
+    // and disabling/replacing the menu each time. Same
+    // snapshot + state generation + model identity +
+    // language as the last scan started means the in-flight
+    // or applied menu already describes this state, so
+    // keep it (no token bump: the in-flight apply must
+    // still land). Follow/ignore toggles bump the state
+    // generation and a source switch changes the selected
+    // identity, so both always rescan.
+    LCUpdaterSnapshot *navSnapshot =
+        [LCUpdaterService sharedService].latestSnapshot;
+    NSUInteger navGeneration =
+        [[LCUpdaterService sharedService] stateGeneration];
+    BOOL navEnglish = LCUpdaterUsesEnglish();
+    if (_navScanValid &&
+        _navScanSnapshot == navSnapshot &&
+        _navScanGeneration == navGeneration &&
+        _navScanMatch == _match &&
+        _navScanSelected == self.selectedSourceApp &&
+        _navScanSourceApps == _sourceApps &&
+        _navScanInstalled == _installed &&
+        [_navScanBundle isEqualToString:_bundleIdentifier ?: @""] &&
+        _navScanEnglish == navEnglish) {
+        LCUpdaterLog(@"DetailTiming nav-menu-dedupe: gen=%lu",
+            (unsigned long)navGeneration);
+        return;
+    }
+    _navScanSnapshot = navSnapshot;
+    _navScanGeneration = navGeneration;
+    _navScanMatch = _match;
+    _navScanSelected = self.selectedSourceApp;
+    _navScanSourceApps = _sourceApps;
+    _navScanInstalled = _installed;
+    _navScanBundle = [(_bundleIdentifier ?: @"") copy];
+    _navScanEnglish = navEnglish;
+    _navScanValid = YES;
     NSUInteger token = ++_navButtonsToken;
     // Disable the previous menu while the scan runs: its
     // Follow/Ignore labels describe the pre-refresh state,
@@ -1097,8 +1326,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSString *bundleIdentifier = _bundleIdentifier;
     LCSourceApp *selected = self.selectedSourceApp;
     NSArray<LCSourceApp *> *sourceApps = _sourceApps;
-    LCUpdaterSnapshot *snapshot =
-        [LCUpdaterService sharedService].latestSnapshot;
+    LCUpdaterSnapshot *snapshot = navSnapshot;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(
                        QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1224,6 +1452,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self logDetailTiming:@"viewWillAppear"];
+    // Transition-complete evidence: will->did spans ~520ms
+    // in device logs while tap/viewDidLoad are single-digit
+    // ms; the coordinator completion stamps where the
+    // animation itself ends relative to viewDidAppear and
+    // the first flush, splitting animation time from
+    // post-transition work.
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        self.transitionCoordinator;
+    if (coordinator) {
+        __weak typeof(self) weakSelfTransition = self;
+        [coordinator animateAlongsideTransition:nil
+                                     completion:^(
+            id<UIViewControllerTransitionCoordinatorContext> context) {
+            LCUpdaterVersionsViewController *controller =
+                weakSelfTransition;
+            if (controller) {
+                LCUpdaterLog(
+                    @"DetailTiming transition-complete: %.1fms "
+                    @"cancelled=%@ versions=%lu",
+                    ([NSDate timeIntervalSinceReferenceDate] -
+                     controller->_detailTimingStart) * 1000.0,
+                    context.isCancelled ? @"Y" : @"N",
+                    (unsigned long)controller->_versions.count);
+            }
+        }];
+    }
     _viewAppeared = NO;
     // Returning from translation settings may have changed
     // the config: clear the old config's attempted/retry/
@@ -1273,16 +1527,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // This appearance rebuilds header + table in full, so
     // any coalesced work dirtied while covered is satisfied;
     // a staged snapshot applies first, in this same turn.
-    // Order reloadData -> header -> reloadData: publish new
-    // counts before the header assignment can lay out, then
-    // republish after the header/translator sync may have
-    // changed the description toggle row count.
+    // Counts-match gate (shared with the flush): the
+    // pre-header reload only publishes changed counts, so
+    // matching counts rebuild in one reload total.
     [self applyPendingSnapshotIfNeeded];
-    _pendingReloadData = NO;
-    _pendingHeaderRebuild = NO;
-    [self.tableView reloadData];
-    [self reloadAppHeader];
-    [self.tableView reloadData];
+    [self reloadHeaderAndTableNow];
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -1290,6 +1539,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     BOOL firstAppear = !_hasAppearedOnce;
     _hasAppearedOnce = YES;
     [self logDetailTiming:@"viewDidAppear"];
+    if (firstAppear && !_cellConfigAggregateLogged) {
+        _cellConfigAggregateLogged = YES;
+        LCUpdaterLog(@"DetailTiming cell-config first-screen: "
+                     @"n=%lu avg=%.2fms max=%.2fms",
+            (unsigned long)_cellConfigCount,
+            _cellConfigCount
+                ? _cellConfigTotalMs / (double)_cellConfigCount
+                : 0.0,
+            _cellConfigMaxMs);
+    }
     [self refreshDetailNavigationButtons];
     if (firstAppear) {
         // Publish pinned collapsed rows deferred during the
@@ -1405,6 +1664,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 - (void)invalidateArchivedIPAs {
     _archivedIPAsCache = nil;
+    _archivedSizeIndex = nil;
     _archivedIPAsLoaded = NO;
     _archivedScanGeneration++;
 }
@@ -1436,6 +1696,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 NSArray<LCUpdaterArchivedIPA *> *archives =
                     [[LCUpdaterAppDownloadManager sharedManager]
                         archivedIPAs];
+                // Prebuild the size index here, off-main with
+                // the scan, so the landing reload's cells are
+                // dictionary lookups instead of archive scans.
+                NSDictionary<NSString *, NSDictionary *> *sizeIndex =
+                    LCUpdaterArchivedSizeIndex(archives);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     LCUpdaterVersionsViewController *controller =
                         weakSelf;
@@ -1451,6 +1716,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                         return;
                     }
                     controller->_archivedIPAsCache = archives;
+                    controller->_archivedSizeIndex = sizeIndex;
                     controller->_archivedIPAsLoaded = YES;
                     [controller scheduleCoalescedReloadData:YES
                                                      header:YES];
@@ -1464,8 +1730,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         : (_installed.bundleIdentifier.length
             ? _installed.bundleIdentifier
             : self.selectedSourceApp.bundleIdentifier);
-    return LCUpdaterDisplaySizeForVersion(version, bundle,
-                                          _archivedIPAsCache);
+    return LCUpdaterArchivedDisplaySizeFromIndex(
+        _archivedSizeIndex, bundle, version);
 }
 - (void)openManage {
     if (!_installed) return;
@@ -1487,11 +1753,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // staged one. Publish the staged snapshot and let the
         // user tap again on fresh rows.
         [self applyPendingSnapshotIfNeeded];
-        _pendingReloadData = NO;
-        _pendingHeaderRebuild = NO;
-        [self.tableView reloadData];
-        [self reloadAppHeader];
-        [self.tableView reloadData];
+        [self reloadHeaderAndTableNow];
         return;
     }
     if (index < 0 || index >= (NSInteger)_sourceApps.count ||
@@ -1521,39 +1783,81 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // blank bundle): refresh it, or it stays stale across the
     // source switch.
     [self refreshDetailNavigationButtons];
-    _pendingReloadData = NO;
-    _pendingHeaderRebuild = NO;
-    [self.tableView reloadData];
-    [self reloadAppHeader];
-    [self.tableView reloadData];
+    // Counts-match gate: picker/versions/description counts
+    // usually survive a source switch, so one reload total;
+    // changed counts keep the publish-first order (#38).
+    [self reloadHeaderAndTableNow];
 }
 /// The real locked source app behind this page, if unlocking is
 /// the way to a download: the picked source on a direct page, or
 /// the aggregate match's preserved locked source on the installed
 /// (aggregate) page, which has no selectedSourceApp.
-- (LCSourceApp *)lockedSourceApp {
-    if (_directSource) {
-        return LCUpdaterAppNeedsUnlock(self.selectedSourceApp)
-            ? self.selectedSourceApp : nil;
+/// Locked state for the current model identity, computed
+/// once: needs-unlock scans the locked app's versions for
+/// a download URL, and the row check below was a linear
+/// containsObject: plus two canonical-key derivations per
+/// cell. Identity key = _versions/_match/selectedSourceApp
+/// pointers + direct flag; a snapshot apply or source
+/// switch replaces at least one of them. (In-place
+/// mutation of a version's downloadURL under the same
+/// identities would stale this, as it would the row
+/// resolution cache; unlock refresh publishes new objects.)
+- (void)refreshLockedCacheIfNeeded {
+    if (_lockedCacheValid &&
+        _lockedCacheVersions == _versions &&
+        _lockedCacheMatch == _match &&
+        _lockedCacheSelected == self.selectedSourceApp &&
+        _lockedCacheDirect == _directSource) {
+        return;
     }
-    return LCUpdaterAppNeedsUnlock(_match.lockedSourceApp)
-        ? _match.lockedSourceApp : nil;
+    _lockedCacheVersions = _versions;
+    _lockedCacheMatch = _match;
+    _lockedCacheSelected = self.selectedSourceApp;
+    _lockedCacheDirect = _directSource;
+    _lockedCacheValid = YES;
+    LCSourceApp *candidate = _directSource
+        ? self.selectedSourceApp : _match.lockedSourceApp;
+    _lockedCachedApp = LCUpdaterAppNeedsUnlock(candidate)
+        ? candidate : nil;
+    if (_lockedCachedApp) {
+        NSMutableSet<NSValue *> *versionSet =
+            [NSMutableSet setWithCapacity:
+                _lockedCachedApp.versions.count];
+        for (LCSourceVersion *version in
+                 _lockedCachedApp.versions ?: @[]) {
+            [versionSet addObject:
+                [NSValue valueWithNonretainedObject:version]];
+        }
+        _lockedCachedVersionSet = [versionSet copy];
+        _lockedCachedSourceKey = LCUpdaterCanonicalJSONSourceKey(
+            _lockedCachedApp.sourceURL.absoluteString);
+    } else {
+        _lockedCachedVersionSet = nil;
+        _lockedCachedSourceKey = nil;
+    }
+}
+- (LCSourceApp *)lockedSourceApp {
+    [self refreshLockedCacheIfNeeded];
+    return _lockedCachedApp;
 }
 /// Locked app for one version row: on the aggregate page only
-/// rows belonging to the locked source offer Unlock.
+/// rows belonging to the locked source offer Unlock. O(1):
+/// pointer set hit, else one canonical-key derivation for
+/// the row against the cached locked key.
 - (LCSourceApp *)lockedSourceAppForVersion:(LCSourceVersion *)version {
     LCSourceApp *locked = [self lockedSourceApp];
     if (!locked || _directSource) {
         return locked;
     }
-    if ([locked.versions containsObject:version]) {
+    if (version &&
+        [_lockedCachedVersionSet containsObject:
+            [NSValue valueWithNonretainedObject:version]]) {
         return locked;
     }
     NSString *rowKey = LCUpdaterCanonicalJSONSourceKey(
         version.sourceURL.absoluteString);
-    NSString *lockedKey = LCUpdaterCanonicalJSONSourceKey(
-        locked.sourceURL.absoluteString);
-    return rowKey.length && [rowKey isEqualToString:lockedKey ?: @""]
+    return rowKey.length &&
+            [rowKey isEqualToString:_lockedCachedSourceKey ?: @""]
         ? locked : nil;
 }
 /// Point the description translator at the current originals and
@@ -1917,7 +2221,48 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [footer addSubview:button];
     return footer;
 }
+/// Per-section estimates instead of the flat 128: picker
+/// and copy rows are subtitle cells (~60), version rows
+/// carry meta + 3-line notes (~170), the description body
+/// is tall (~300) with a 44 toggle row. Closer estimates
+/// mean less contentSize/offset correction as automatic
+/// heights land during the push transition. Scaled with
+/// Dynamic Type like the fonts they estimate.
+- (CGFloat)tableView:(UITableView *)tableView
+    estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    switch ([self sectionKindAtIndex:indexPath.section]) {
+        case LCUpdaterVersionsSectionSources:
+        case LCUpdaterVersionsSectionCopy:
+            return LCScaledValue(60);
+        case LCUpdaterVersionsSectionDescription:
+            return LCScaledValue(indexPath.row > 0 ? 44 : 300);
+        case LCUpdaterVersionsSectionVersions:
+        default:
+            return LCScaledValue(170);
+    }
+}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (_cellConfigAggregateLogged) {
+        return [self detailCellForRowAtIndexPath:indexPath
+                                       tableView:tableView];
+    }
+    NSTimeInterval cellStart =
+        [NSDate timeIntervalSinceReferenceDate];
+    UITableViewCell *cell =
+        [self detailCellForRowAtIndexPath:indexPath
+                                tableView:tableView];
+    double cellMs = ([NSDate timeIntervalSinceReferenceDate] -
+                     cellStart) * 1000.0;
+    _cellConfigCount++;
+    _cellConfigTotalMs += cellMs;
+    if (cellMs > _cellConfigMaxMs) {
+        _cellConfigMaxMs = cellMs;
+    }
+    return cell;
+}
+- (UITableViewCell *)detailCellForRowAtIndexPath:(NSIndexPath *)indexPath
+                                       tableView:(UITableView *)tableView {
     LCUpdaterVersionsSectionKind kind = [self sectionKindAtIndex:indexPath.section];
     if (kind == LCUpdaterVersionsSectionSources) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"source"];

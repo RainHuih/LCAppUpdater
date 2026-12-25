@@ -446,6 +446,26 @@ int main(void) {
     failures += LCCheck([boundaryOut isEqualToString:@"AB"] && boundaryTruncated,
                         @"raw ceiling immediately before a large cluster retains preceding graphemes only");
 
+    // Fast path: length within both ceilings returns the
+    // original object (no rebuild), reports no truncation,
+    // and never appends the ellipsis — including when the
+    // UTF-16 length equals the tighter ceiling exactly.
+    BOOL fastTruncated = YES;
+    NSString *fastInput = [NSString stringWithFormat:@"%@%@",
+        @"fast", @"-path"];
+    NSString *fastOut = LCUpdaterBoundedTextPrefix(
+        fastInput, fastInput.length, fastInput.length + 10,
+        @"\u2026", &fastTruncated);
+    failures += LCCheck(fastOut == fastInput && !fastTruncated,
+                        @"within both ceilings returns the original string untruncated");
+    BOOL fastGraphemeTruncated = YES;
+    NSString *fastGraphemeOut = LCUpdaterBoundedTextPrefix(
+        fastInput, fastInput.length + 10, fastInput.length,
+        @"\u2026", &fastGraphemeTruncated);
+    failures += LCCheck(fastGraphemeOut == fastInput &&
+                        !fastGraphemeTruncated,
+                        @"length equal to the grapheme ceiling still takes the fast path");
+
     BOOL exactTruncated = YES;
     NSString *exact = LCUpdaterBoundedTextPrefix(@"abc", 3, 3, @"…", &exactTruncated);
     failures += LCCheck([exact isEqualToString:@"abc"] && !exactTruncated,

@@ -728,6 +728,17 @@ NSNumber * _Nullable LCUpdaterDisplaySizeForVersion(
     LCSourceVersion * _Nullable version,
     NSString * _Nullable bundleIdentifier,
     NSArray<LCUpdaterArchivedIPA *> * _Nullable archives);
+/// Prebuilt archived-size index + lookup (LCUpdaterUI.m):
+/// build once when an archive scan lands, then per-cell
+/// display sizes are dictionary lookups with exactly
+/// LCUpdaterArchivedDisplaySize's matching/ambiguity rules.
+NSDictionary<NSString *, NSDictionary *> * _Nonnull
+LCUpdaterArchivedSizeIndex(
+    NSArray<LCUpdaterArchivedIPA *> * _Nullable archives);
+NSNumber * _Nullable LCUpdaterArchivedDisplaySizeFromIndex(
+    NSDictionary<NSString *, NSDictionary *> * _Nullable index,
+    NSString * _Nullable bundleIdentifier,
+    LCSourceVersion * _Nullable version);
 void LCUpdaterDownloadThenInstall(
     UIViewController * _Nonnull host,
     NSString * _Nullable appName,

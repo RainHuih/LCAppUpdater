@@ -2309,6 +2309,106 @@ NSNumber *LCUpdaterArchivedDisplaySize(
     }
     return found;
 }
+/// Prebuilt archived-size index: bundle -> clean version ->
+/// {any, builds{build -> size}} (nested, so no separator
+/// collision between bundle and version strings), where a
+/// size slot holds
+/// NSNull once two matching archives disagree (the ambiguity
+/// rule LCUpdaterArchivedDisplaySize applies by returning
+/// nil). Built once when a scan lands so displaySizeForVersion:
+/// is a dictionary lookup per cell instead of a full archive
+/// scan with per-archive bundle trimming + version splitting.
+/// Semantics are exactly LCUpdaterArchivedDisplaySize's:
+/// declared OR actual bundle matches, size > 0, clean version
+/// equal, build equal when the source version carries one,
+/// disagreeing sizes yield nil. Safe to build off-main (pure
+/// reads of the scanned archive objects).
+NSDictionary<NSString *, NSDictionary *> *
+LCUpdaterArchivedSizeIndex(
+    NSArray<LCUpdaterArchivedIPA *> *archives) {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *index =
+        [NSMutableDictionary dictionary];
+    for (LCUpdaterArchivedIPA *archived in archives ?: @[]) {
+        if (archived.size <= 0) {
+            continue;
+        }
+        NSString *cleanVersion = nil;
+        NSString *suffixBuild = nil;
+        LCUpdaterSplitArchiveVersion(archived.version,
+                                     &cleanVersion, &suffixBuild);
+        if (!cleanVersion.length) {
+            continue;
+        }
+        NSString *archivedBuild = archived.buildVersion.length
+            ? archived.buildVersion : suffixBuild;
+        NSString *buildKey = archivedBuild ?: @"";
+        NSMutableArray<NSString *> *bundles =
+            [NSMutableArray arrayWithCapacity:2];
+        NSString *declared = LCTrimmedBundleIdentifier(
+            archived.bundleIdentifier).lowercaseString;
+        if (declared.length) {
+            [bundles addObject:declared];
+        }
+        NSString *actual = LCTrimmedBundleIdentifier(
+            archived.actualBundleIdentifier).lowercaseString;
+        if (actual.length && ![actual isEqualToString:declared]) {
+            [bundles addObject:actual];
+        }
+        NSNumber *size = @(archived.size);
+        for (NSString *bundle in bundles) {
+            NSMutableDictionary *byVersion = index[bundle];
+            if (!byVersion) {
+                byVersion = [NSMutableDictionary dictionary];
+                index[bundle] = byVersion;
+            }
+            NSMutableDictionary *entry = byVersion[cleanVersion];
+            if (!entry) {
+                entry = [NSMutableDictionary dictionary];
+                entry[@"builds"] = [NSMutableDictionary dictionary];
+                byVersion[cleanVersion] = entry;
+            }
+            id any = entry[@"any"];
+            if (!any) {
+                entry[@"any"] = size;
+            } else if ([any isKindOfClass:[NSNumber class]] &&
+                       [any longLongValue] != archived.size) {
+                entry[@"any"] = [NSNull null];
+            }
+            NSMutableDictionary *builds = entry[@"builds"];
+            id byBuild = builds[buildKey];
+            if (!byBuild) {
+                builds[buildKey] = size;
+            } else if ([byBuild isKindOfClass:[NSNumber class]] &&
+                       [byBuild longLongValue] != archived.size) {
+                builds[buildKey] = [NSNull null];
+            }
+        }
+    }
+    return [index copy];
+}
+/// Archived size from a prebuilt index (see above), or nil.
+NSNumber *LCUpdaterArchivedDisplaySizeFromIndex(
+    NSDictionary<NSString *, NSDictionary *> *index,
+    NSString *bundleIdentifier,
+    LCSourceVersion *version) {
+    NSString *bundle = LCTrimmedBundleIdentifier(bundleIdentifier)
+        .lowercaseString;
+    NSString *wantedVersion = [version.version
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!bundle.length || !wantedVersion.length || !index) {
+        return nil;
+    }
+    NSDictionary *entry =
+        ((NSDictionary *)index[bundle])[wantedVersion];
+    if (!entry) {
+        return nil;
+    }
+    id found = version.buildVersion.length
+        ? ((NSDictionary *)entry[@"builds"])[version.buildVersion]
+        : entry[@"any"];
+    return [found isKindOfClass:[NSNumber class]] ? found : nil;
+}
 /// Size to label a version with: the source-declared size when it
 /// is a valid positive value, else the archived IPA's actual
 /// size, else nil (the label is hidden, never fabricated).
@@ -6677,6 +6777,17 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
     /// success, text change, and config change.
     NSUInteger _breakerRetriesUsed;
     NSString *_breakerRetryKey;
+    /// Raw inputs of the last setDescription:subtitle: that
+    /// actually applied, for the identity fast path. Weak:
+    /// retaining the unbounded original would defeat the
+    /// bound below, and a deallocated original zeroes the
+    /// pointer, so a recycled address can never alias it.
+    /// Lengths ride along so an in-place mutation that
+    /// changes length still misses the fast path.
+    __weak NSString *_rawDescription;
+    __weak NSString *_rawSubtitle;
+    NSUInteger _rawDescriptionLength;
+    NSUInteger _rawSubtitleLength;
 }
 /// Clear displayed translation + auto state (not the
 /// originals/needs flags) and drop in-flight completions
@@ -6723,6 +6834,22 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
 - (void)setDescription:(NSString *)description
               subtitle:(NSString *)subtitle {
     NSString *language = LCUpdaterTranslationTargetLanguage();
+    // Identity fast path: the same raw objects at the same
+    // lengths under the same language bound to the same
+    // strings as last time, so skip the bounded-prefix scans
+    // and the full-text comparisons every header sync paid.
+    // Config sync still runs, exactly as the same-text path
+    // below does. (A same-length in-place mutation of a
+    // mutable original would slip past; callers pass model
+    // strings, which are never mutated in place.)
+    if (_language && [_language isEqualToString:language] &&
+        _rawDescription == description &&
+        _rawSubtitle == subtitle &&
+        _rawDescriptionLength == description.length &&
+        _rawSubtitleLength == subtitle.length) {
+        [self syncConfigIfChanged];
+        return;
+    }
     // Bound what is retained / sent for translation (#38):
     // source metadata can carry an unbounded description, and
     // every header sync copied + language-scanned + chunked
@@ -6742,6 +6869,12 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
                  [_subtitle isEqualToString:
                      boundedSubtitle ?: @""]) &&
                 [_language isEqualToString:language];
+    // Record the raw identity either way: the next sync
+    // with these exact objects takes the fast path above.
+    _rawDescription = description;
+    _rawSubtitle = subtitle;
+    _rawDescriptionLength = description.length;
+    _rawSubtitleLength = subtitle.length;
     if (same && _language) {
         // Same originals, but the config may have moved
         // (returning from translation settings): clear the
@@ -9574,12 +9707,23 @@ UIView *LCMakeAppSummaryHeader(CGFloat width,
     UIImageView *icon = LCMakeAppIconView();
     LCApplyIcon(icon, installed.icon);
     if (!installed.icon && iconURL.absoluteString.length) {
-        __weak UIImageView *weakIcon = icon;
-        [[LCUpdaterIconLoader sharedLoader] loadIconURL:iconURL completion:^(UIImage *image) {
-            if (image) {
-                LCApplyIcon(weakIcon, image);
-            }
-        }];
+        // Synchronous cache hit first: Browse/Installed just
+        // rendered this icon, so it is normally in memory and
+        // the header paints it in the first frame instead of
+        // flashing the placeholder until the loader's queue +
+        // main-queue completion lands mid-transition.
+        UIImage *cached = [[LCUpdaterIconLoader sharedLoader]
+            cachedIconForURL:iconURL];
+        if (cached) {
+            LCApplyIcon(icon, cached);
+        } else {
+            __weak UIImageView *weakIcon = icon;
+            [[LCUpdaterIconLoader sharedLoader] loadIconURL:iconURL completion:^(UIImage *image) {
+                if (image) {
+                    LCApplyIcon(weakIcon, image);
+                }
+            }];
+        }
     }
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;

@@ -2406,6 +2406,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     /// Same lazy actual-size fallback cache as the detail page:
     /// scanned once, only when a declared size is missing.
     NSArray<LCUpdaterArchivedIPA *> *_archivedIPAsCache;
+    /// Size index prebuilt when the archive scan lands:
+    /// displaySizeForVersion: lookups, not archive scans.
+    NSDictionary<NSString *, NSDictionary *> *_archivedSizeIndex;
     BOOL _archivedIPAsLoaded;
     /// Coalesced-reload state (#38), ported from the Versions
     /// page: description auto-translate, snapshot arrivals and
@@ -2620,6 +2623,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         // flush, atomically with the reload that publishes
         // it — downloadsChanged only stages this refresh.
         _archivedIPAsCache = nil;
+        _archivedSizeIndex = nil;
         _archivedIPAsLoaded = NO;
         [self refreshRollbackArchive];
         [self rebuildSections];
@@ -2683,6 +2687,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     // armed by the clear (manual toggle still works).
     [_descriptionTranslator clearCachedTranslation];
     _archivedIPAsCache = nil;
+    _archivedSizeIndex = nil;
     _archivedIPAsLoaded = NO;
     [self scheduleCoalescedReloadData:YES header:YES];
 }
@@ -2815,6 +2820,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
     _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:_app.bundleIdentifier];
     _archivedIPAsCache = nil;
+    _archivedSizeIndex = nil;
     _archivedIPAsLoaded = NO;
     [self refreshRollbackArchive];
     [self rebuildSections];
@@ -2975,9 +2981,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         _archivedIPAsLoaded = YES;
         _archivedIPAsCache = [[LCUpdaterAppDownloadManager sharedManager]
             archivedIPAs];
+        _archivedSizeIndex =
+            LCUpdaterArchivedSizeIndex(_archivedIPAsCache);
     }
-    return LCUpdaterDisplaySizeForVersion(version, _app.bundleIdentifier,
-                                          _archivedIPAsCache);
+    return LCUpdaterArchivedDisplaySizeFromIndex(
+        _archivedSizeIndex, _app.bundleIdentifier, version);
 }
 - (void)refreshHeader {
     [self syncDescriptionTranslation];
