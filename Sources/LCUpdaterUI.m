@@ -1793,7 +1793,10 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
                 UIViewAnimationOptionBeginFromCurrentState
         animations:^{
             self->_searchHeightConstraint.constant = 0;
-            self->_searchRow.alpha = 0;
+            // No alpha fade: the translucent row over the
+            // section header sliding under it read as double
+            // text (Hui video 2026-12-26). Height clip alone
+            // (clipsToBounds) is a clean collapse.
             [self->_hostView layoutIfNeeded];
         } completion:^(__unused BOOL finished) {
             if (generation == self->_searchAnimationGeneration) {
@@ -1907,7 +1910,11 @@ static BOOL LCUpdaterViewTreeHasFirstResponder(UIView *view) {
     // opaque backdrop; fade the backdrop out while overscrolled
     // past the top so the spinner is visible, restore at rest.
     if (offset < -8) {
-        _backdrop.alpha = MAX(0, 1 + offset / 60.0);
+        // Floor at 0.92: fading further let header text
+        // double over the content beneath (ghosting, Hui
+        // video 2026-12-26); the spinner still reads
+        // through the slight fade at deep overscroll.
+        _backdrop.alpha = MAX(0.92, 1 + offset / 60.0);
     } else {
         _backdrop.alpha = 1;
     }

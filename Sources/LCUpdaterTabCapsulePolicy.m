@@ -40,16 +40,18 @@ double LCUpdaterTabCapsuleToastBottomConstant(
     double safeAreaBottom,
     BOOL capsuleVisible) {
     if (!capsuleVisible || capsuleTopFromHostBottom <= 0) {
-        return -52.0;
+        // Clear the floating host bar itself (~64 tall from
+        // the safe bottom): -52 overlapped its top edge.
+        return -76.0;
     }
     // Toast bottom one gap above the capsule top, expressed
     // against the safe area bottom the constraint anchors to.
     double constant = fmax(0, safeAreaBottom) -
         capsuleTopFromHostBottom - LCUpdaterTabCapsuleGap;
-    // Never let a mis-measured capsule push the toast below
-    // the settled pill-hugging position's neighbourhood or
-    // off the bottom edge.
-    return fmin(-12.0, constant);
+    // Floor the raise: even a mis-measured capsule top must
+    // keep the toast above host bar + capsule + gap
+    // (76 + 40 + 12), never overlapping either.
+    return fmin(-128.0, constant);
 }
 
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,

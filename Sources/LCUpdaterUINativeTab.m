@@ -548,17 +548,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     _selectedIndex = index;
     [self didChangeValueForKey:@"selectedIndex"];
     if (!self.isViewLoaded) { return; }
-    if (old) {
-        // Segment switch dismisses the keyboard: the outgoing
-        // page (Installed/Browse/Tweaks search) must not keep
-        // first responder over the incoming page. Presented
-        // sheets live outside old.view and are untouched.
-        [old.view endEditing:YES];
-        [old willMoveToParentViewController:nil];
-        [old.view removeFromSuperview];
-        [old removeFromParentViewController];
-    }
-    [self installSelectedPage];
+    // Instant swap, explicitly without animation: the tap
+    // arrives inside the segmented control's own selection
+    // animation transaction, and implicit layer animations
+    // on the incoming page read as a translucent crossfade
+    // over the outgoing one (Hui video 2026-12-26). The
+    // host tab bar switches instantly; match it.
+    [UIView performWithoutAnimation:^{
+        if (old) {
+            // Segment switch dismisses the keyboard: the
+            // outgoing page (Installed/Browse/Tweaks
+            // search) must not keep first responder over
+            // the incoming page. Presented sheets live
+            // outside old.view and are untouched.
+            [old.view endEditing:YES];
+            [old willMoveToParentViewController:nil];
+            [old.view removeFromSuperview];
+            [old removeFromParentViewController];
+        }
+        [self installSelectedPage];
+        [self.view layoutIfNeeded];
+    }];
 }
 - (void)installSelectedPage {
     UIViewController *page = self.selectedViewController;
@@ -579,6 +589,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         [self addChildViewController:page];
     }
     page.view.translatesAutoresizingMaskIntoConstraints = NO;
+    // Opaque page backing: a clear nav-controller view let
+    // the outgoing page / host content bleed through during
+    // the switch frame.
+    if (!page.view.backgroundColor ||
+        page.view.backgroundColor == [UIColor clearColor]) {
+        page.view.backgroundColor =
+            [UIColor systemGroupedBackgroundColor];
+    }
+    page.view.opaque = YES;
     [self.view addSubview:page.view];
     [NSLayoutConstraint activateConstraints:@[
         [page.view.topAnchor constraintEqualToAnchor:self.view.topAnchor],
@@ -1095,24 +1114,34 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         return;
     }
     _tabCapsuleContentSignature = signature;
+    // Selection change: segment widths, images, pill and
+    // badges move in ONE spring. Applying widths/images
+    // instantly while the pill sprang behind them left the
+    // label at its destination with the pill (and the
+    // control's own image crossfade) trailing — two labels
+    // read as superimposed mid-switch (Hui video
+    // 2026-12-26). Badge/title-only syncs stay instant.
+    BOOL selectionChanged = _tabCapsulePillIndex >= 0 &&
+        _tabCapsulePillIndex != selected;
+    void (^apply)(void) = ^{
     NSUInteger count =
-        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
+        (NSUInteger)MAX(self->_pageSwitcher.numberOfSegments, 0);
     CGFloat switcherWidth =
         (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
-    _pageSwitcher.apportionsSegmentWidthsByContent = NO;
+    self->_pageSwitcher.apportionsSegmentWidthsByContent = NO;
     for (NSInteger i = 0;
-         i < (NSInteger)_pageSwitcher.numberOfSegments; i++) {
+         i < (NSInteger)self->_pageSwitcher.numberOfSegments; i++) {
         NSUInteger index = (NSUInteger)i;
-        [_pageSwitcher
+        [self->_pageSwitcher
             setWidth:LCUpdaterTabCapsuleSegmentWidth(
                          index, selected, count, switcherWidth)
             forSegmentAtIndex:i];
-        NSString *title = index < _tabCapsuleTitles.count
-            ? _tabCapsuleTitles[index] : @"";
-        UIImage *fallback = index < _tabCapsuleImages.count
-            ? _tabCapsuleImages[index] : nil;
-        if (!_tabCapsuleImageCache) {
-            _tabCapsuleImageCache =
+        NSString *title = index < self->_tabCapsuleTitles.count
+            ? self->_tabCapsuleTitles[index] : @"";
+        UIImage *fallback = index < self->_tabCapsuleImages.count
+            ? self->_tabCapsuleImages[index] : nil;
+        if (!self->_tabCapsuleImageCache) {
+            self->_tabCapsuleImageCache =
                 [NSMutableDictionary dictionary];
         }
         NSString *cacheKey = [NSString stringWithFormat:
@@ -1120,7 +1149,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             i == selected,
             (long)self.traitCollection.userInterfaceStyle,
             title];
-        UIImage *image = _tabCapsuleImageCache[cacheKey];
+        UIImage *image = self->_tabCapsuleImageCache[cacheKey];
         if (!image) {
             image = i == selected
                 ? LCUpdaterTabCapsuleSelectedImage(
@@ -1130,26 +1159,40 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                       index, NO, fallback,
                       self.traitCollection);
             if (image) {
-                _tabCapsuleImageCache[cacheKey] = image;
+                self->_tabCapsuleImageCache[cacheKey] = image;
             }
         }
         if (image) {
             NSUInteger badgeN =
-                index < _tabCapsuleBadgeCounts.count
-                    ? _tabCapsuleBadgeCounts[index]
+                index < self->_tabCapsuleBadgeCounts.count
+                    ? self->_tabCapsuleBadgeCounts[index]
                           .unsignedIntegerValue
                     : 0;
             image.accessibilityLabel = badgeN > 0
                 ? [NSString stringWithFormat:@"%@, %lu",
                       title, (unsigned long)badgeN]
                 : title;
-            [_pageSwitcher setImage:image forSegmentAtIndex:i];
+            [self->_pageSwitcher setImage:image forSegmentAtIndex:i];
         } else {
-            [_pageSwitcher setTitle:title forSegmentAtIndex:i];
+            [self->_pageSwitcher setTitle:title forSegmentAtIndex:i];
         }
     }
-    [self layoutTabCapsulePillAnimated:YES];
-    [self layoutTabCapsuleBadgesAnimated:YES];
+    [self layoutTabCapsulePillAnimated:NO];
+    [self layoutTabCapsuleBadgesAnimated:NO];
+    [self->_pageSwitcher layoutIfNeeded];
+    };
+    if (selectionChanged) {
+        [UIView animateWithDuration:0.28
+                              delay:0
+             usingSpringWithDamping:0.85
+              initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:apply
+                         completion:nil];
+    } else {
+        [UIView performWithoutAnimation:apply];
+    }
 }
 - (void)navigationController:
             (UINavigationController *)navigationController
@@ -2715,8 +2758,8 @@ static void *LCUpdaterPluginTabsKVOContext =
     // material layer clips inside it — Liquid Glass on
     // iOS 26+ (resolved dynamically like the dock button:
     // the CI SDK predates UIGlassEffect), chrome material
-    // with a subtle hairline below that. No opaque base
-    // and no tint: a single glass surface like the host
+    // with a subtle hairline below that. Frosted tint, no
+    // opaque base: a single glass surface like the host
     // tab bar's, switcher insets 3 on every side of the
     // 40-high capsule (hit area expands to the touch
     // floor). Width comes from the segment count (264 for
@@ -2744,6 +2787,27 @@ static void *LCUpdaterPluginTabsKVOContext =
                             @selector(setIsInteractive:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(
                     effect, @selector(setIsInteractive:), YES);
+            }
+            // Frost the glass: untinted regular glass over a
+            // clear segmented track let list text/icons bleed
+            // through almost unblurred (Hui video 2026-12-26),
+            // unlike the host bar's frosted pill. A dynamic
+            // background tint keeps the glass read while
+            // knocking the bleed down.
+            if ([effect respondsToSelector:
+                            @selector(setTintColor:)]) {
+                UIColor *tint = [UIColor
+                    colorWithDynamicProvider:
+                        ^UIColor *(UITraitCollection *traits) {
+                            return traits.userInterfaceStyle ==
+                                    UIUserInterfaceStyleDark
+                                ? [UIColor colorWithWhite:0.08
+                                                    alpha:0.42]
+                                : [UIColor colorWithWhite:1.0
+                                                    alpha:0.48];
+                        }];
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    effect, @selector(setTintColor:), tint);
             }
             material = [[UIVisualEffectView alloc]
                 initWithEffect:effect];

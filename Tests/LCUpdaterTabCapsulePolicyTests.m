@@ -67,30 +67,36 @@ int main(void) {
             @"negative inputs clamp inset");
 
         // Toast: capsule top 144 above the host bottom,
-        // safe bottom 34 -> one gap above the capsule top.
+        // safe bottom 34 -> above capsule, floored at the
+        // host-bar + capsule + gap raise.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
                        144, 34, YES),
-                   -122),
+                   -128),
             @"toast sits above visible capsule");
-        // Hidden capsule (detail push / batch bar): settled
-        // pill-hugging position.
+        failures += LCExpect(
+            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
+                       200, 34, YES),
+                   -178),
+            @"toast follows a higher capsule top");
+        // Hidden capsule (detail push / batch bar): clear
+        // of the floating host bar.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
                        144, 34, NO),
-                   -52),
-            @"toast hugs host pill when capsule hidden");
+                   -76),
+            @"toast clears host bar when capsule hidden");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
                        0, 34, YES),
-                   -52),
+                   -76),
             @"unmeasured capsule keeps settled toast");
-        // A capsule measured implausibly low never pushes
-        // the toast off the bottom edge.
+        // A capsule measured implausibly low never lets
+        // the toast overlap bar or capsule.
         failures += LCExpect(
             LCUpdaterTabCapsuleToastBottomConstant(10, 34, YES)
-                <= -12,
-            @"toast constant clamped above bottom edge");
+                <= -128,
+            @"toast constant floored above capsule");
 
         // Visibility: root pages show, pushed detail and
         // batch selection hide.
