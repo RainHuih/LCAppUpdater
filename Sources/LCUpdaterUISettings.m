@@ -956,6 +956,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (!self.isViewLoaded) { return; }
+    // Off-window (another tab selected): header rebuild +
+    // full reload per snapshot publish was pure waste;
+    // viewWillAppear refreshes on return.
+    if (!self.view.window) { return; }
     [self refreshHeaderCard];
     [self.tableView reloadData];
 }
@@ -967,6 +971,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (!self.isViewLoaded) { return; }
+    // Progress ticks fire 4x/s during a download; the
+    // summary row re-scans the archive store (dispatch_sync
+    // + directory scan) per reload. Off-window: skip, the
+    // row re-renders on appear. On-window progress-only
+    // ticks still reload (count text), structural changes
+    // always do.
+    if (!self.view.window) { return; }
     NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:2];
     if (path.section < [self.tableView numberOfSections] &&
         path.row < [self.tableView numberOfRowsInSection:path.section]) {

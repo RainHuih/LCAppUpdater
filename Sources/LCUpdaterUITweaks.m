@@ -118,19 +118,28 @@ static NSString *LCUpdaterTweakVersionLabel(NSString *version) {
 
 /// Short meta date ("Dec 19"), in the UI language. The year is
 /// omitted by design (row meta); the manage page keeps the
-/// full date. Per-call formatter for the same reason as
-/// LCFormatDate: a cached one would keep the pre-language-
-/// switch locale.
+/// full date. Formatter cached per locale identifier: this
+/// runs per cell while scrolling, and constructing an
+/// NSDateFormatter + template lookup per row was a proven
+/// per-cell cost. Language switch changes the identifier, so
+/// the cache never serves a stale locale. Main-thread only
+/// (cell config).
 static NSString *LCUpdaterTweakShortDate(NSDate *date) {
     if (!date) {
         return nil;
     }
     NSLocale *locale = LCUpdaterUILocale();
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.locale = locale;
-    fmt.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"MMM d"
-                                                      options:0
-                                                       locale:locale];
+    static NSDateFormatter *fmt;
+    static NSString *fmtLocaleID;
+    if (![fmtLocaleID isEqualToString:locale.localeIdentifier]) {
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = locale;
+        fmt.dateFormat =
+            [NSDateFormatter dateFormatFromTemplate:@"MMM d"
+                                            options:0
+                                             locale:locale];
+        fmtLocaleID = locale.localeIdentifier;
+    }
     return [fmt stringFromDate:date];
 }
 
@@ -141,7 +150,10 @@ static NSString *LCUpdaterTweakShortDate(NSDate *date) {
 /// bumps. Palette is system colors with enough contrast for
 /// the white glyph (no yellow/gray).
 static UIColor *LCUpdaterTweakTileColor(NSString *name) {
-    NSArray<UIColor *> *palette = @[
+    static NSArray<UIColor *> *palette;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        palette = @[
         [UIColor systemBlueColor],
         [UIColor systemPurpleColor],
         [UIColor systemPinkColor],
@@ -150,7 +162,8 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
         [UIColor systemTealColor],
         [UIColor systemIndigoColor],
         [UIColor systemRedColor],
-    ];
+        ];
+    });
     const char *bytes = name.lowercaseString.UTF8String ?: "";
     uint32_t hash = 2166136261u;
     for (const unsigned char *p = (const unsigned char *)bytes; *p; p++) {
@@ -413,6 +426,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSArray<LCUpdaterTweakItem *> *_tweaks;
     NSArray<LCUpdaterTweakItem *> *_folders;
     NSDictionary<NSString *, NSNumber *> *_folderCounts;
+    /// lowercase displayName -> count, rebuilt once per
+    /// reload; detailText used to rescan _tweaks per cell
+    /// (O(N^2) while scrolling).
+    NSDictionary<NSString *, NSNumber *> *_sameNameCounts;
     NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_updateResults;
     BOOL _checkingAll;
     BOOL _didShowRestartPrompt; // 1.5.15/1.5.16: one restart prompt per page session, even for multi-file picks
@@ -808,6 +825,15 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         _installedRecommendedRepos =
             LCUpdaterInstalledRecommendedRepos(allTweaks);
     }
+    {
+        NSMutableDictionary<NSString *, NSNumber *> *same =
+            [NSMutableDictionary dictionary];
+        for (LCUpdaterTweakItem *item in _tweaks) {
+            NSString *key = item.displayName.lowercaseString;
+            same[key] = @([same[key] unsignedIntegerValue] + 1);
+        }
+        _sameNameCounts = same;
+    }
     [self applySearchFilter];
     // Reload before ending the spinner: endRefreshing
     // first started the bounce-back that reloadData then
@@ -947,10 +973,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// nothing here instead of "Unknown Version".
 - (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item source:(LCUpdaterTweakSource *)source {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSUInteger sameName = 0;
-    for (LCUpdaterTweakItem *other in _tweaks) {
-        if ([other.displayName caseInsensitiveCompare:item.displayName] == NSOrderedSame) sameName++;
-    }
+    NSUInteger sameName =
+        [_sameNameCounts[item.displayName.lowercaseString]
+            unsignedIntegerValue];
     if (sameName > 1) [parts addObject:LCLocalized(@"⚠ Same-name conflict")];
     BOOL deadSource = source && (([source.kind isEqualToString:@"github"] && !source.repo.length) ||
                                  (![source.kind isEqualToString:@"github"] && !source.urlString.length));

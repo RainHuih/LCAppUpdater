@@ -1745,10 +1745,17 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
         height += _searchExpandedHeight;
     }
     _expandedHeight = height;
-    _stack.transform = CGAffineTransformIdentity;
-    _stack.alpha = 1;
-    _stack.hidden = NO;
-    _backdropBottom.constant = 4;
+    // Same-value writes every layout pass can re-dirty
+    // layout; only write on change (applyInsets already
+    // guards its writes the same way).
+    if (!CGAffineTransformIsIdentity(_stack.transform)) {
+        _stack.transform = CGAffineTransformIdentity;
+    }
+    if (_stack.alpha != 1) { _stack.alpha = 1; }
+    if (_stack.hidden) { _stack.hidden = NO; }
+    if (_backdropBottom.constant != 4) {
+        _backdropBottom.constant = 4;
+    }
     [self applyInsets];
 }
 /// Current on-screen search-row height, presentation layer

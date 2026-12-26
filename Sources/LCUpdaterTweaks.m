@@ -157,6 +157,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
 
 @implementation LCUpdaterTweakManager {
     NSMutableDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *_sharedUpdateResults;
+    NSDictionary *_registryCache;
     // path -> [NSError, source fingerprint at failure time]
     NSMutableDictionary<NSString *, NSArray *> *_sharedSourceErrors;
     // Results held by an open confirm dialog or a running install (#7).
@@ -711,13 +712,44 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 // Registry
 // ---------------------------------------------------------------------------
 
+/// Registry cache: sourceForRelativePath: runs per Tweaks
+/// cell while scrolling and used to copy + re-parse the
+/// whole defaults dictionary every call. Cached here;
+/// invalidated by our own saveRegistry: and by any defaults
+/// write (cloud-sync apply writes the key directly), via
+/// NSUserDefaultsDidChangeNotification observed once.
 - (NSDictionary *)loadRegistry {
-    NSDictionary *registry = [[NSUserDefaults standardUserDefaults] dictionaryForKey:LCUpdaterTweakSourcesDefaultsKey];
-    return registry ?: @{};
+    @synchronized (self) {
+        if (!_registryCache) {
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                [[NSNotificationCenter defaultCenter]
+                    addObserver:self
+                       selector:@selector(registryDefaultsChanged)
+                           name:NSUserDefaultsDidChangeNotification
+                         object:nil];
+            });
+            NSDictionary *registry =
+                [[NSUserDefaults standardUserDefaults]
+                    dictionaryForKey:
+                        LCUpdaterTweakSourcesDefaultsKey];
+            _registryCache = registry ?: @{};
+        }
+        return _registryCache;
+    }
+}
+
+- (void)registryDefaultsChanged {
+    @synchronized (self) {
+        _registryCache = nil;
+    }
 }
 
 - (void)saveRegistry:(NSDictionary *)registry {
     [[NSUserDefaults standardUserDefaults] setObject:registry forKey:LCUpdaterTweakSourcesDefaultsKey];
+    @synchronized (self) {
+        _registryCache = registry;
+    }
 }
 
 - (BOOL)isSelfPluginRelativePath:(NSString *)relativePath {

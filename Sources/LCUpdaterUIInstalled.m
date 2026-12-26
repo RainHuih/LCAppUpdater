@@ -183,6 +183,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     NSArray<NSString *> *_lastReloadedItemContentKeys;
     NSArray<NSNumber *> *_lastReloadedSectionKinds;
     BOOL _scrollToTopOnNextReload;
+    /// Hidden surface missed a reload (visible-only
+    /// reloadContent); flushed when it becomes visible.
+    BOOL _hiddenSurfaceStale;
     // Manual-refresh spinner ownership, mirroring Browse:
     // only the owning refresh's completion (or watchdog)
     // may end the spinner.
@@ -1068,6 +1071,38 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // unchanged, filter menu/counts already refreshed by
     // rebuildItems — skip reload (flicker / offset jump).
     // Table/collection hidden state set above still applies.
+    if (_hiddenSurfaceStale) {
+        // This surface was hidden for the last reload;
+        // it must repaint even if identity/content keys
+        // match the visible surface's last reload.
+        _hiddenSurfaceStale = NO;
+        [UIView performWithoutAnimation:^{
+            if (showTable) {
+                [_tableView reloadData];
+                [_tableView layoutIfNeeded];
+            } else {
+                [_collectionView.collectionViewLayout
+                    invalidateLayout];
+                [_collectionView reloadData];
+                [_collectionView layoutIfNeeded];
+            }
+        }];
+        _lastReloadedItemKeys = itemKeys;
+        _lastReloadedItemContentKeys = itemContentKeys;
+        _lastReloadedSectionKinds = _sectionKinds;
+        if (_scrollToTopOnNextReload) {
+            _scrollToTopOnNextReload = NO;
+            _overscrollClampAnimatedPending = NO;
+            UIScrollView *visible =
+                showTable ? (UIScrollView *)_tableView
+                          : (UIScrollView *)_collectionView;
+            visible.contentOffset = CGPointMake(
+                0, -visible.adjustedContentInset.top);
+        } else {
+            [self clampOverscrollOffsets];
+        }
+        return;
+    }
     if (sameIdentity && !_scrollToTopOnNextReload &&
         [itemContentKeys isEqualToArray:
             _lastReloadedItemContentKeys]) {
@@ -1087,28 +1122,43 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     BOOL restoreTable = !scrollToTop;
     BOOL restoreCollection = !scrollToTop;
     [UIView performWithoutAnimation:^{
+        // Visible surface only (Browse parity): reloading
+        // + laying out the hidden surface configured ~35
+        // unseen cells per publish. The hidden surface is
+        // marked stale and flushed by the branch above
+        // when a layout switch makes it visible.
+        _hiddenSurfaceStale = YES;
         if (sameIdentity) {
-            NSArray<NSIndexPath *> *rows =
-                _tableView.indexPathsForVisibleRows;
-            if (rows.count) {
-                [_tableView beginUpdates];
-                [_tableView reloadRowsAtIndexPaths:rows
-                                  withRowAnimation:
-                                      UITableViewRowAnimationNone];
-                [_tableView endUpdates];
+            if (showTable) {
+                NSArray<NSIndexPath *> *rows =
+                    _tableView.indexPathsForVisibleRows;
+                if (rows.count) {
+                    [_tableView beginUpdates];
+                    [_tableView reloadRowsAtIndexPaths:rows
+                                      withRowAnimation:
+                                          UITableViewRowAnimationNone];
+                    [_tableView endUpdates];
+                }
+            } else {
+                NSArray<NSIndexPath *> *items =
+                    _collectionView.indexPathsForVisibleItems;
+                if (items.count) {
+                    [_collectionView
+                        reloadItemsAtIndexPaths:items];
+                }
             }
-            NSArray<NSIndexPath *> *items =
-                _collectionView.indexPathsForVisibleItems;
-            if (items.count) {
-                [_collectionView reloadItemsAtIndexPaths:items];
-            }
-        } else {
-            [_collectionView.collectionViewLayout invalidateLayout];
+        } else if (showTable) {
             [_tableView reloadData];
+        } else {
+            [_collectionView.collectionViewLayout
+                invalidateLayout];
             [_collectionView reloadData];
         }
-        [_tableView layoutIfNeeded];
-        [_collectionView layoutIfNeeded];
+        if (showTable) {
+            [_tableView layoutIfNeeded];
+        } else {
+            [_collectionView layoutIfNeeded];
+        }
         if (scrollToTop) {
             _tableView.contentOffset = CGPointMake(
                 0, -_tableView.adjustedContentInset.top);

@@ -2,6 +2,72 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterUIInternal.h"
+#import <QuartzCore/QuartzCore.h>
+
+#pragma mark - Main-thread hitch watchdog
+
+/// Breadcrumb for hitch attribution: set on tab switch so a
+/// >50ms runloop turn logs which page it landed on.
+static NSString *LCUpdaterHitchBreadcrumb;
+static void LCUpdaterInstallHitchWatchdog(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        static CFTimeInterval turnStart;
+        static CFTimeInterval lastLog;
+        static NSUInteger coalesced;
+        CFRunLoopObserverRef observer =
+            CFRunLoopObserverCreateWithHandler(
+                NULL,
+                kCFRunLoopBeforeSources |
+                    kCFRunLoopBeforeWaiting,
+                YES, 0,
+                ^(CFRunLoopObserverRef obs,
+                  CFRunLoopActivity activity) {
+                    CFTimeInterval now =
+                        CACurrentMediaTime();
+                    if (activity ==
+                        kCFRunLoopBeforeSources) {
+                        turnStart = now;
+                        return;
+                    }
+                    if (turnStart <= 0) {
+                        return;
+                    }
+                    CFTimeInterval dur = now - turnStart;
+                    turnStart = 0;
+                    if (dur < 0.050) {
+                        return;
+                    }
+                    // Throttle: at most one line/sec; the
+                    // log writer rewrites the whole file per
+                    // line, so an unthrottled watchdog would
+                    // become its own hitch.
+                    if (now - lastLog < 1.0) {
+                        coalesced++;
+                        return;
+                    }
+                    lastLog = now;
+                    LCUpdaterLog(
+                        @"Hitch %.0fms%@%@",
+                        dur * 1000,
+                        LCUpdaterHitchBreadcrumb
+                            ? [NSString stringWithFormat:
+                                  @" after %@",
+                                  LCUpdaterHitchBreadcrumb]
+                            : @"",
+                        coalesced
+                            ? [NSString stringWithFormat:
+                                  @" (+%lu coalesced)",
+                                  (unsigned long)coalesced]
+                            : @"");
+                    coalesced = 0;
+                });
+        CFRunLoopAddObserver(CFRunLoopGetMain(),
+                             observer,
+                             kCFRunLoopCommonModes);
+        CFRelease(observer);
+    });
+}
 
 #pragma mark - Floating tab capsule registry
 
@@ -535,6 +601,19 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// own selected painting is square-cornered on iOS 26.
 @property (nonatomic, strong, nullable) UIView *tabCapsulePillView;
 @property (nonatomic, assign) NSInteger tabCapsulePillIndex;
+/// Per-segment badge counts in makePages order (Installed
+/// app updates / Browse none / Tweaks managed updates /
+/// Settings self-update), pushed by the manager on its
+/// existing badge cadence; no extra polling.
+@property (nonatomic, copy, nullable)
+    NSArray<NSNumber *> *tabCapsuleBadgeCounts;
+@property (nonatomic, strong, nullable)
+    NSArray<UILabel *> *tabCapsuleBadgeLabels;
+/// Rendered segment images keyed index|selected|style|title
+/// so a switch re-renders nothing already seen.
+@property (nonatomic, strong, nullable)
+    NSMutableDictionary<NSString *, UIImage *>
+        *tabCapsuleImageCache;
 /// Signature of the last applied segment content, so
 /// badge-driven syncs do not re-render segment images.
 @property (nonatomic, copy, nullable)
@@ -579,12 +658,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)observePluginTabs;
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
 - (void)applyTabCapsuleSegmentContent;
+- (void)layoutTabCapsuleBadgesAnimated:(BOOL)animated;
 - (void)resetTabCapsuleScrollState;
 @end
 
 @implementation LCUpdaterNativeTabViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
+    LCUpdaterInstallHitchWatchdog();
     _tabCapsuleSyncedIndex = -1;
     _tabCapsulePillIndex = -1;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
@@ -924,6 +1005,75 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         _tabCapsulePillView.frame = frame;
     }
 }
+/// Frame per-segment red badges at the icon's top-right,
+/// like the host tab bar. Overlay labels (not baked into
+/// segment images) so counts update without re-rendering
+/// and the pill slide carries them via the same spring.
+- (void)layoutTabCapsuleBadgesAnimated:(BOOL)animated {
+    if (!_pageSwitcher || !_tabCapsuleBadgeLabels.count) {
+        return;
+    }
+    NSUInteger count =
+        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
+    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
+    CGFloat switcherWidth =
+        CGRectGetWidth(_pageSwitcher.bounds);
+    if (switcherWidth < 1) {
+        switcherWidth =
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+    }
+    CGFloat x = 3;
+    for (NSUInteger i = 0; i < count &&
+         i < _tabCapsuleBadgeLabels.count; i++) {
+        CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
+            i, selected, count, switcherWidth);
+        UILabel *badge = _tabCapsuleBadgeLabels[i];
+        NSUInteger n = i < _tabCapsuleBadgeCounts.count
+            ? _tabCapsuleBadgeCounts[i].unsignedIntegerValue
+            : 0;
+        badge.hidden = n == 0;
+        if (n > 0) {
+            badge.text = n > 99 ? @"99+"
+                : [NSString stringWithFormat:@"%lu",
+                      (unsigned long)n];
+            [badge sizeToFit];
+            CGFloat bw = MAX(CGRectGetWidth(badge.bounds) + 8,
+                             16);
+            CGFloat bh = 16;
+            // Icon center: slot center unselected; selected
+            // composite is icon+label centered as a pair.
+            CGFloat iconCenterX = x + width / 2;
+            if ((NSInteger)i == selected &&
+                i < _tabCapsuleTitles.count) {
+                UIFont *font = [UIFont
+                    systemFontOfSize:13
+                              weight:UIFontWeightSemibold];
+                CGFloat textW = [_tabCapsuleTitles[i]
+                    sizeWithAttributes:@{
+                        NSFontAttributeName : font}].width;
+                iconCenterX -= (19 + 5 + textW) / 2 - 9.5;
+            }
+            CGRect frame = CGRectMake(
+                iconCenterX + 4, 1, bw, bh);
+            badge.layer.cornerRadius = bh / 2;
+            if (animated &&
+                !CGRectIsEmpty(badge.frame)) {
+                [UIView animateWithDuration:0.28
+                    delay:0
+                    usingSpringWithDamping:0.85
+                    initialSpringVelocity:0
+                    options:
+                        UIViewAnimationOptionBeginFromCurrentState |
+                        UIViewAnimationOptionAllowUserInteraction
+                    animations:^{ badge.frame = frame; }
+                    completion:nil];
+            } else {
+                badge.frame = frame;
+            }
+        }
+        x += width;
+    }
+}
 - (void)applyTabCapsuleSegmentContent {
     if (!_pageSwitcher) {
         return;
@@ -934,9 +1084,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // segmented relayout each time (periodic hitch). Only
     // real changes (selection, titles, appearance) apply.
     NSString *signature = [NSString stringWithFormat:
-        @"%ld|%ld|%@", (long)selected,
+        @"%ld|%ld|%@|%@", (long)selected,
         (long)self.traitCollection.userInterfaceStyle,
-        [_tabCapsuleTitles componentsJoinedByString:@"\n"]];
+        [_tabCapsuleTitles componentsJoinedByString:@"\n"],
+        [_tabCapsuleBadgeCounts componentsJoinedByString:@","]];
     if ([signature isEqualToString:
              _tabCapsuleContentSignature]) {
         return;
@@ -958,19 +1109,45 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             ? _tabCapsuleTitles[index] : @"";
         UIImage *fallback = index < _tabCapsuleImages.count
             ? _tabCapsuleImages[index] : nil;
-        UIImage *image = i == selected
-            ? LCUpdaterTabCapsuleSelectedImage(
-                  index, title, fallback, self.traitCollection)
-            : LCUpdaterTabCapsuleIconImage(
-                  index, NO, fallback, self.traitCollection);
+        if (!_tabCapsuleImageCache) {
+            _tabCapsuleImageCache =
+                [NSMutableDictionary dictionary];
+        }
+        NSString *cacheKey = [NSString stringWithFormat:
+            @"%lu|%d|%ld|%@", (unsigned long)index,
+            i == selected,
+            (long)self.traitCollection.userInterfaceStyle,
+            title];
+        UIImage *image = _tabCapsuleImageCache[cacheKey];
+        if (!image) {
+            image = i == selected
+                ? LCUpdaterTabCapsuleSelectedImage(
+                      index, title, fallback,
+                      self.traitCollection)
+                : LCUpdaterTabCapsuleIconImage(
+                      index, NO, fallback,
+                      self.traitCollection);
+            if (image) {
+                _tabCapsuleImageCache[cacheKey] = image;
+            }
+        }
         if (image) {
-            image.accessibilityLabel = title;
+            NSUInteger badgeN =
+                index < _tabCapsuleBadgeCounts.count
+                    ? _tabCapsuleBadgeCounts[index]
+                          .unsignedIntegerValue
+                    : 0;
+            image.accessibilityLabel = badgeN > 0
+                ? [NSString stringWithFormat:@"%@, %lu",
+                      title, (unsigned long)badgeN]
+                : title;
             [_pageSwitcher setImage:image forSegmentAtIndex:i];
         } else {
             [_pageSwitcher setTitle:title forSegmentAtIndex:i];
         }
     }
     [self layoutTabCapsulePillAnimated:YES];
+    [self layoutTabCapsuleBadgesAnimated:YES];
 }
 - (void)navigationController:
             (UINavigationController *)navigationController
@@ -1046,6 +1223,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     [self applyTabCapsuleSegmentContent];
 }
 - (void)pageSwitcherChanged:(UISegmentedControl *)sender {
+    LCUpdaterHitchBreadcrumb = [NSString stringWithFormat:
+        @"tab switch to %ld",
+        (long)sender.selectedSegmentIndex];
     if (!_pluginTabs ||
         sender.selectedSegmentIndex < 0 ||
         (NSUInteger)sender.selectedSegmentIndex >=
@@ -2597,6 +2777,26 @@ static void *LCUpdaterPluginTabsKVOContext =
     pill.accessibilityElementsHidden = YES;
     [material.contentView addSubview:pill];
     [material.contentView addSubview:switcher];
+    // Per-segment badges above the switcher (host tab bar
+    // style: red pill, white count). Non-interactive; the
+    // count rides the segment image's accessibility label.
+    NSMutableArray<UILabel *> *badgeLabels =
+        [NSMutableArray array];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UILabel *badge = [[UILabel alloc] init];
+        badge.backgroundColor = [UIColor systemRedColor];
+        badge.textColor = [UIColor whiteColor];
+        badge.font = [UIFont systemFontOfSize:11
+                                       weight:UIFontWeightSemibold];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.clipsToBounds = YES;
+        badge.userInteractionEnabled = NO;
+        badge.accessibilityElementsHidden = YES;
+        badge.hidden = YES;
+        [material.contentView addSubview:badge];
+        [badgeLabels addObject:badge];
+    }
+    container.tabCapsuleBadgeLabels = badgeLabels;
     container.tabCapsulePillView = pill;
     container.tabCapsuleView = capsule;
     LCUpdaterRegisterTabCapsuleView(capsule);
@@ -4566,6 +4766,12 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self applySourcesOverlayBadge];
     if (_nativeTabContainer) {
         _nativeTabContainer.tabBarItem.badgeValue = totalBadge;
+        // Per-segment breakdown, same cadence as the total:
+        // Installed apps / Browse none / Tweaks managed /
+        // Settings self-update.
+        _nativeTabContainer.tabCapsuleBadgeCounts = @[
+            @(_badgeCount), @0, @(tweakCount),
+            @(pluginUpdate ? 1 : 0) ];
         [_nativeTabContainer syncPageSwitcher];
     }
     if (_dockBadge) {
