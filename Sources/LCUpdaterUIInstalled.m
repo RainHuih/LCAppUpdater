@@ -2434,13 +2434,19 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
-    cell.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    // Settings-style icon tile (Hui 2026-12-26: detail /
+    // Manage pages should match Settings, plain glyphs
+    // were the leftover). Status rows pass
+    // secondaryLabelColor; a tile needs a saturated fill.
+    LCUpdaterStyleSettingsCell(cell);
     if (symbol.length) {
-        UIImageSymbolConfiguration *config =
-            [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightRegular];
-        cell.imageView.image = [UIImage systemImageNamed:symbol withConfiguration:config];
-        cell.imageView.tintColor = tint ?: [UIColor systemBlueColor];
+        UIColor *tileTint = tint ?: [UIColor systemBlueColor];
+        if (tileTint == [UIColor secondaryLabelColor]) {
+            tileTint = [UIColor systemGrayColor];
+        }
+        LCUpdaterSetCellIconTile(cell, symbol, tileTint);
     } else {
+        LCUpdaterHideCellIconTile(cell);
         cell.imageView.image = nil;
         cell.imageView.tintColor = nil;
     }
