@@ -985,6 +985,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Entry-row summaries (followed counts, language,
         // sync state, GitHub account) may have changed in
         // a subpage; refresh just those rows on return.
+        // Row count can change in a subpage (Dev row
+        // appears after GitHub credentials are saved):
+        // reloading a row the table does not have yet
+        // crashes. Full reload when counts moved.
+        if ([self.tableView numberOfSections] > 0 &&
+            [self.tableView numberOfRowsInSection:0] !=
+                [self tableView:self.tableView
+                    numberOfRowsInSection:0]) {
+            [self.tableView reloadData];
+        }
         NSMutableArray<NSIndexPath *> *entries =
             [NSMutableArray array];
         NSInteger lastUpdateRow =

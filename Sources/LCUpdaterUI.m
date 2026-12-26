@@ -9424,7 +9424,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     LCUpdaterPendingToastText = nil;
     LCUpdaterCurrentToastStyle = style;
     LCUpdaterCurrentToastText = text;
-    NSUInteger generation = ++LCUpdaterToastGeneration;
+    NSUInteger toastGeneration = ++LCUpdaterToastGeneration;
     // Sit exactly 24 above the capsule resting top the
     // owning container published in window coordinates
     // (16 more while the batch bar owns the spot),
@@ -9484,7 +9484,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(toastDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (generation == LCUpdaterToastGeneration) {
+        if (toastGeneration == LCUpdaterToastGeneration) {
             finish();
         }
     });

@@ -637,8 +637,12 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
                 continue;
             }
             BOOL match = NO;
-            if (dataUUID.length && [entry isEqualToString:dataUUID]) {
-                match = YES;
+            if (dataUUID.length) {
+                // Known UUID: match ONLY that container.
+                // Falling through to bundle-ID matching
+                // deleted every same-bundle clone's data
+                // (global review 2026-12-26).
+                match = [entry isEqualToString:dataUUID];
             } else {
                 NSDictionary *container = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"LCContainerInfo.plist"]];
                 if ([LCSafeString(LCSafeDictionary(container)[@"appIdentifier"]) isEqualToString:app.bundleIdentifier]) {

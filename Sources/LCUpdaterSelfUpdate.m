@@ -5,6 +5,7 @@
 #import "LCUpdaterSelfUpdatePolicy.h"
 #import "LCUpdaterAutoCheckPolicy.h"
 #import "LCUpdaterCore.h"
+#import "LCUpdaterDownloadURLPolicy.h"
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterLog.h"
 #import "LCUpdaterFileHashPolicy.h"
@@ -80,11 +81,29 @@ typedef void (^LCUpdaterReleasePageCompletion)(NSArray<NSDictionary *> * _Nullab
 willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    // Source-controlled asset URLs must not bounce the
+    // device at the LAN or downgrade cross-host (same
+    // policy as app downloads; global review 2026-12-26).
+    if (!LCUpdaterHTTPRedirectAllowed(
+            response.URL ?: task.originalRequest.URL,
+            request.URL)) {
+        completionHandler(nil);
+        return;
+    }
     NSMutableURLRequest *next = [request mutableCopy];
     // Same rule as the initial request (1.5.0): the token only ever goes
     // to https://api.github.com. Checking the host alone would attach it
     // to a cleartext http://api.github.com redirect.
-    BOOL api = [next.URL.scheme.lowercaseString isEqualToString:@"https"] &&
+    // Token only when the ORIGINAL request was already
+    // api.github.com: a source URL redirecting INTO the
+    // API must not spend the user's token there.
+    BOOL originalAPI =
+        [task.originalRequest.URL.scheme.lowercaseString
+            isEqualToString:@"https"] &&
+        [task.originalRequest.URL.host.lowercaseString
+            isEqualToString:@"api.github.com"];
+    BOOL api = originalAPI &&
+               [next.URL.scheme.lowercaseString isEqualToString:@"https"] &&
                [next.URL.host.lowercaseString isEqualToString:@"api.github.com"] &&
                (!next.URL.port || next.URL.port.integerValue == 443);
     if (api && self.token.length) {

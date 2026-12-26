@@ -6358,6 +6358,13 @@ didFinishDownloadingToURL:(NSURL *)location {
         if (!download) {
             return;
         }
+        // Cap/space checks in didWriteData are async: a
+        // fast server can finish before the cancel lands.
+        // A recorded finishError must win over staging
+        // (global review 2026-12-26).
+        if (download.finishError) {
+            return;
+        }
         // An HTTP error body (e.g. a JSON error page) still arrives
         // here — never archive it as an IPA.
         NSHTTPURLResponse *http = [downloadTask.response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)downloadTask.response : nil;
@@ -6380,6 +6387,17 @@ didFinishDownloadingToURL:(NSURL *)location {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
     int64_t size = [(NSNumber *)attrs[NSFileSize] longLongValue];
+    // Final size gate at staging, same bounds as the
+    // streaming checks, in case they raced the finish.
+    int64_t declaredBytes = download.expectedSize.longLongValue;
+    if (size > LCUpdaterRangeDownloadMaxBytes ||
+        (declaredBytes > 0 &&
+         declaredBytes <= LCUpdaterRangeDownloadMaxBytes / 2 &&
+         size > declaredBytes * 2 + 64LL * 1024 * 1024)) {
+        download.finishError = LCUpdaterDownloadErrorWithKey(
+            @"The download size does not match the source metadata.", nil);
+        return NO;
+    }
     if (size <= 0) {
         download.finishError = LCUpdaterDownloadErrorWithKey(@"The download finished but no file was received.", nil);
         return NO;

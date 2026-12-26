@@ -642,6 +642,15 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                                         fullPath:(NSString *)fullPath
                                     relativePath:(NSString *)relativePath {
     NSFileManager *fm = [NSFileManager defaultManager];
+    // Symlinks inside the Tweaks root must not become
+    // items: enable/delete/rename/import would act on
+    // the target outside the root (global review
+    // 2026-12-26). lstat, not fileExists (follows links).
+    struct stat itemStat;
+    if (lstat(fullPath.fileSystemRepresentation, &itemStat) != 0 ||
+        S_ISLNK(itemStat.st_mode)) {
+        return nil;
+    }
     BOOL isDirectory = NO;
     if (![fm fileExistsAtPath:fullPath isDirectory:&isDirectory]) {
         return nil;
@@ -738,6 +747,11 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         return @[];
     }
     NSString *directory = [root stringByAppendingPathComponent:relativeFolderPath];
+    struct stat folderStat;
+    if (lstat(directory.fileSystemRepresentation, &folderStat) != 0 ||
+        S_ISLNK(folderStat.st_mode) || !S_ISDIR(folderStat.st_mode)) {
+        return @[];
+    }
     return [self scanItemsInDirectory:directory relativePrefix:relativeFolderPath];
 }
 
@@ -2586,8 +2600,14 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     }
     NSString *path = paths[index];
     NSString *fileName = [path lastPathComponent];
-    // A .deb must never replace LiveContainer's own loader, even though
-    // the row/update-check protection never sees this path.
+    // A .deb must never replace LiveContainer's loader
+    // or this plugin itself, nor install hidden files
+    // the scan cannot see (global review 2026-12-26).
+    if ([fileName hasPrefix:@"."] ||
+        [fileName.lowercaseString isEqualToString:@"lcappupdater.dylib"]) {
+        [self installExtractedDylibs:paths folder:folder root:root source:source targetRelativePath:targetRelativePath needsRestart:needsRestart index:index + 1 success:successCount error:LCTweakError(LCLocalized(@"This .deb contains a file that cannot be installed as a tweak.")) completion:completion];
+        return;
+    }
     if ([fileName.lowercaseString isEqualToString:@"tweakloader.dylib"]) {
         [self installExtractedDylibs:paths folder:folder root:root source:source targetRelativePath:targetRelativePath needsRestart:needsRestart index:index + 1 success:successCount error:LCTweakError(LCLocalized(@"TweakLoader.dylib is LiveContainer's built-in loader and cannot be installed from a .deb.")) completion:completion];
         return;
@@ -2609,7 +2629,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         NSString *targetStem = [targetBase hasSuffix:@".disabled"]
             ? [targetBase substringToIndex:targetBase.length - 9] : targetBase;
         BOOL targetIsDylib = [targetStem hasSuffix:@".dylib"];
-        BOOL targetIsLoader = [targetStem isEqualToString:@"tweakloader.dylib"];
+        BOOL targetIsLoader = [targetStem isEqualToString:@"tweakloader.dylib"] ||
+            [targetStem isEqualToString:@"lcappupdater.dylib"];
         NSString *targetDestination = (targetIsDylib && !targetIsLoader)
             ? [root stringByAppendingPathComponent:targetRelativePath] : nil;
         if (targetDestination.length &&
