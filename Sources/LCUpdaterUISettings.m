@@ -2375,10 +2375,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
     // Checking toast only when the check actually takes a
-    // moment: a fast check goes straight to the result toast
-    // instead of queueing "Checking…" ahead of it.
+    // moment: a fast check goes straight to the result
+    // toast. 0.35s, not 1s — at 1s the feedback itself
+    // felt late (Hui 2026-12-26), and the result toast
+    // now preempts the progress toast instead of
+    // queueing behind it.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(1.0 * NSEC_PER_SEC)),
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         LCUpdaterTokenViewController *controller = weakSelf;
         if (controller && controller->_checkingUpdate) {

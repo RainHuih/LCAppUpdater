@@ -8959,6 +8959,10 @@ static UIView *LCUpdaterCurrentToast;
 static NSLayoutConstraint *LCUpdaterCurrentToastBottomConstraint;
 static NSMutableArray<NSDictionary *> *LCUpdaterToastQueue;
 static BOOL LCUpdaterToastShowing;
+static LCUpdaterToastStyle LCUpdaterCurrentToastStyle;
+static NSString *LCUpdaterCurrentToastText;
+static NSUInteger LCUpdaterToastGeneration;
+static void LCUpdaterFinishCurrentToast(void);
 
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
@@ -9061,6 +9065,30 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         LCUpdaterLog(@"Toast dropped (queue full): %@", text);
         return;
     }
+    // Dedupe: the same message already on screen or queued
+    // (double-tap check, repeated copy) adds nothing but
+    // queue latency for whatever follows it.
+    if ([text isEqualToString:LCUpdaterCurrentToastText]) {
+        return;
+    }
+    for (NSDictionary *queued in LCUpdaterToastQueue) {
+        if ([text isEqualToString:queued[@"text"]]) {
+            return;
+        }
+    }
+    // A result also drops still-queued progress toasts:
+    // "Checking…" after "Up to date" is stale news.
+    if (style != LCUpdaterToastStyleInfo) {
+        NSMutableArray<NSDictionary *> *kept =
+            [NSMutableArray array];
+        for (NSDictionary *queued in LCUpdaterToastQueue) {
+            if ([queued[@"style"] integerValue] !=
+                    LCUpdaterToastStyleInfo) {
+                [kept addObject:queued];
+            }
+        }
+        LCUpdaterToastQueue = kept;
+    }
     NSDictionary *entry = @{@"host": hostView, @"text": text,
                             @"style": @(style)};
     if (style == LCUpdaterToastStyleWarning) {
@@ -9075,6 +9103,18 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         [LCUpdaterToastQueue insertObject:entry atIndex:insertAt];
     } else {
         [LCUpdaterToastQueue addObject:entry];
+    }
+    // A result preempts a showing progress (Info) toast
+    // instead of queueing behind its full duration: the
+    // update check finishing just after "Checking…"
+    // appeared made "Up to date" arrive seconds late
+    // (Hui 2026-12-26, toast always half a beat slow).
+    if (LCUpdaterToastShowing &&
+        LCUpdaterCurrentToast &&
+        LCUpdaterCurrentToastStyle == LCUpdaterToastStyleInfo &&
+        style != LCUpdaterToastStyleInfo) {
+        LCUpdaterFinishCurrentToast();
+        return;
     }
     LCUpdaterToastAdvanceQueue();
 }
@@ -9228,6 +9268,26 @@ static NSString *LCUpdaterToastDisplayText(NSString *text) {
     return text;
 }
 
+/// Dismiss the showing toast and advance the queue at
+/// fade-out start, not completion: serializing on the
+/// 0.25s fade added dead time between every pair. The
+/// generation bump invalidates the pending expiry timer.
+static void LCUpdaterFinishCurrentToast(void) {
+    UIView *toast = LCUpdaterCurrentToast;
+    if (!toast) { return; }
+    LCUpdaterToastGeneration++;
+    LCUpdaterCurrentToast = nil;
+    LCUpdaterCurrentToastBottomConstraint = nil;
+    LCUpdaterCurrentToastText = nil;
+    LCUpdaterToastShowing = NO;
+    [UIView animateWithDuration:0.15 animations:^{
+        toast.alpha = 0;
+    } completion:^(__unused BOOL done) {
+        [toast removeFromSuperview];
+    }];
+    LCUpdaterToastAdvanceQueue();
+}
+
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
                                       NSUInteger attempt) {
@@ -9237,9 +9297,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         // and retry; the expiry timer only starts once the
         // toast is actually on screen. Bounded so a stuck
         // host cannot jam the queue forever.
-        if (attempt < 16) {
+        if (attempt < 32) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.5 * NSEC_PER_SEC)),
+                                         (int64_t)(0.25 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterShowToastAttempt(hostView, text, style,
                                           attempt + 1);
@@ -9321,21 +9381,10 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.layer.shadowOffset = CGSizeMake(0, 6);
     toast.accessibilityLabel = text;
     toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
-    __block BOOL finished = NO;
     void (^finish)(void) = ^{
-        if (finished) { return; }
-        finished = YES;
-        [UIView animateWithDuration:0.25 animations:^{
-            toast.alpha = 0;
-        } completion:^(__unused BOOL done) {
-            [toast removeFromSuperview];
-            if (LCUpdaterCurrentToast == toast) {
-                LCUpdaterCurrentToast = nil;
-                LCUpdaterCurrentToastBottomConstraint = nil;
-            }
-            LCUpdaterToastShowing = NO;
-            LCUpdaterToastAdvanceQueue();
-        }];
+        if (LCUpdaterCurrentToast == toast) {
+            LCUpdaterFinishCurrentToast();
+        }
     };
     [toast addAction:[UIAction actionWithHandler:^(__unused UIAction *a) {
         finish();
@@ -9343,6 +9392,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
+    LCUpdaterCurrentToastStyle = style;
+    LCUpdaterCurrentToastText = text;
+    NSUInteger generation = ++LCUpdaterToastGeneration;
     // Sit exactly 24 above the capsule resting top the
     // owning container published in window coordinates
     // (16 more while the batch bar owns the spot),
@@ -9370,7 +9422,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],
     ]];
-    [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 1; }];
+    [UIView animateWithDuration:0.18 animations:^{ toast.alpha = 1; }];
     // One geometry line per toast (next runloop, frames
     // laid out): the toast overlapped the capsule on
     // device with no numbers to show why. Capsule rect is
@@ -9392,12 +9444,19 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     });
     UIAccessibilityPostNotification(
         UIAccessibilityAnnouncementNotification, text);
-    NSTimeInterval toastDuration =
-        MIN(12.0, MAX(4.0, 3.5 + text.length / 16.0));
+    // Short confirmations clear fast; only warnings with
+    // real content linger. The old 4s floor made every
+    // queued toast behind a short one feel late.
+    NSTimeInterval toastDuration = style ==
+            LCUpdaterToastStyleWarning
+        ? MIN(7.0, 3.5 + text.length / 24.0)
+        : MIN(4.0, 2.2 + text.length / 40.0);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(toastDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        finish();
+        if (generation == LCUpdaterToastGeneration) {
+            finish();
+        }
     });
 }
 
