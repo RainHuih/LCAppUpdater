@@ -1374,6 +1374,20 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
 }
+// Delegate heights alone are not authoritative for
+// insetGrouped: without these, untitled entry sections
+// keep the default header/footer padding and the cards
+// float ~70pt apart (Hui screenshot 2026-12-26), same
+// mechanism Browse/Installed already guard against.
+// Titled sections still render their titleForHeader.
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (UIView *)tableView:(UITableView *)tableView viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
 - (void)styleSettingsCell:(UITableViewCell *)cell {
     LCUpdaterStyleSettingsCell(cell);
 }
