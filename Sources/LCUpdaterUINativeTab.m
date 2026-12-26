@@ -78,20 +78,67 @@ NSString *const
     LCUpdaterTabCapsuleScrollVisibilityDidChangeNotification =
         @"LCUpdaterTabCapsuleScrollVisibilityDidChange";
 
-/// The one live tab capsule (native container only; the
-/// modal manager keeps its own tab bar and never registers).
-/// Weak: the container owns the view, and a rebuilt
-/// container re-registers its own capsule.
+/// Live tab capsules (native containers only; the modal
+/// manager keeps its own tab bar and never registers).
+/// Weak set, not a single slot: dock and overlay containers
+/// coexist, and the single slot held whichever registered
+/// last — on device that was not the capsule in the toast
+/// host's window branch, measurement returned null, and
+/// the toast fell to the no-capsule spot on top of the
+/// visible capsule (Hui log 2026-12-26, capsule inf).
+static NSHashTable<UIView *> *LCUpdaterRegisteredTabCapsuleViews;
 static __weak UIView *LCUpdaterRegisteredTabCapsuleView;
 static BOOL LCUpdaterTabCapsuleHiddenForBatchBar;
 static BOOL LCUpdaterTabCapsuleScrollHidden;
 
 void LCUpdaterRegisterTabCapsuleView(UIView *view) {
-    LCUpdaterRegisteredTabCapsuleView = view;
-    if (!view) {
-        LCUpdaterTabCapsuleHiddenForBatchBar = NO;
-        LCUpdaterTabCapsuleScrollHidden = NO;
+    if (!LCUpdaterRegisteredTabCapsuleViews) {
+        LCUpdaterRegisteredTabCapsuleViews =
+            [NSHashTable weakObjectsHashTable];
     }
+    if (view) {
+        [LCUpdaterRegisteredTabCapsuleViews addObject:view];
+        LCUpdaterRegisteredTabCapsuleView = view;
+    } else {
+        // A container going away unregisters only itself;
+        // clearing the whole registry would drop a sibling
+        // container's live capsule.
+        UIView *gone = LCUpdaterRegisteredTabCapsuleView;
+        if (gone) {
+            [LCUpdaterRegisteredTabCapsuleViews removeObject:gone];
+        }
+        LCUpdaterRegisteredTabCapsuleView =
+            LCUpdaterRegisteredTabCapsuleViews.anyObject;
+        if (!LCUpdaterRegisteredTabCapsuleViews.count) {
+            LCUpdaterTabCapsuleHiddenForBatchBar = NO;
+            LCUpdaterTabCapsuleScrollHidden = NO;
+        }
+    }
+}
+
+/// Pick the registered capsule that can actually be
+/// measured against hostView: same window, has a
+/// superview, laid out, finite conversion. Any capsule
+/// in the same window converts correctly through window
+/// coordinates even across hierarchy branches (overlay
+/// sheet vs window root toast host) — ancestry is not
+/// required, and requiring it is what failed on device.
+static UIView *LCUpdaterMeasurableTabCapsuleInView(
+    UIView *hostView) {
+    if (!hostView.window) { return nil; }
+    for (UIView *capsule in
+         LCUpdaterRegisteredTabCapsuleViews) {
+        if (!capsule.window ||
+            capsule.window != hostView.window ||
+            !capsule.superview ||
+            CGRectGetHeight(capsule.bounds) < 1 ||
+            !isfinite(capsule.center.x) ||
+            !isfinite(capsule.center.y)) {
+            continue;
+        }
+        return capsule;
+    }
+    return nil;
 }
 
 void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden) {
@@ -386,15 +433,24 @@ static CGRect LCUpdaterTabCapsuleRectInView(UIView *capsule,
         capsule.center.y - CGRectGetHeight(capsule.bounds) / 2,
         CGRectGetWidth(capsule.bounds),
         CGRectGetHeight(capsule.bounds));
-    return [capsule.superview convertRect:rect toView:hostView];
+    CGRect converted =
+        [capsule.superview convertRect:rect toView:hostView];
+    return (isfinite(converted.origin.x) &&
+            isfinite(converted.origin.y) &&
+            isfinite(converted.size.width) &&
+            isfinite(converted.size.height))
+        ? converted : CGRectNull;
 }
 
 CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
-    UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
-    if (!LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView)) {
+    UIView *capsule =
+        LCUpdaterMeasurableTabCapsuleInView(hostView);
+    if (!capsule ||
+        !LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView)) {
         return 0;
     }
     CGRect rect = LCUpdaterTabCapsuleRectInView(capsule, hostView);
+    if (CGRectIsNull(rect)) { return 0; }
     CGFloat offset =
         CGRectGetHeight(hostView.bounds) - CGRectGetMaxY(rect);
     return offset > 0 ? offset : 0;
@@ -408,8 +464,9 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
 /// this is where the capsule sits when shown, which is
 /// what toast and batch-bar placement must clear.
 CGRect LCUpdaterTabCapsuleRestingRectInView(UIView *hostView) {
-    UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
-    if (!LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView)) {
+    UIView *capsule =
+        LCUpdaterMeasurableTabCapsuleInView(hostView);
+    if (!capsule) {
         return CGRectNull;
     }
     return LCUpdaterTabCapsuleRectInView(capsule, hostView);
@@ -426,13 +483,18 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     // toast raises past its top instead (policy).
     CGRect capsuleRect =
         LCUpdaterTabCapsuleRestingRectInView(hostView);
-    BOOL available = !CGRectIsNull(capsuleRect);
-    // A capsule with no laid-out height yet measures a
-    // top through its center; report unmeasured (0) so
-    // the policy takes the -180 fallback until the
-    // container layout pass re-measures.
+    // Expected = a capsule is registered at all. Expected
+    // but unmeasured (other window, not laid out, null
+    // conversion) must take the high -200 fallback, never
+    // the -120 no-capsule spot that overlapped the
+    // capsule on device.
+    BOOL available =
+        LCUpdaterRegisteredTabCapsuleViews.count > 0;
+    // Unmeasured reports top 0 so the policy takes the
+    // -200 fallback until layout re-measures.
     CGFloat topFromBottom =
-        available && CGRectGetHeight(capsuleRect) >= 1
+        !CGRectIsNull(capsuleRect) &&
+                CGRectGetHeight(capsuleRect) >= 1
             ? CGRectGetHeight(hostView.bounds) -
                   CGRectGetMinY(capsuleRect)
             : 0;
@@ -452,6 +514,13 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
 @end
 
 @implementation LCUpdaterTabCapsuleView
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) {
+        LCUpdaterRegisterTabCapsuleView(self);
+        LCUpdaterRefreshToastBottomConstant();
+    }
+}
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     (void)event;
     return CGRectContainsPoint(
@@ -788,6 +857,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     }
     // A toast shown before the capsule settled keeps its
     // bottom edge clear above the resting spot.
+    if (_tabCapsuleView) {
+        LCUpdaterRegisterTabCapsuleView(_tabCapsuleView);
+    }
     LCUpdaterRefreshToastBottomConstant();
     // Shadow path follows the capsule size (rotation) so
     // scrolling content under the blur does not force an

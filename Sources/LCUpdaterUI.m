@@ -9120,11 +9120,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     config.imagePadding = 8;
     config.preferredSymbolConfigurationForImage =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:20
+            configurationWithPointSize:18
                                weight:UIImageSymbolWeightSemibold];
     config.title = text;
     config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(12, 16, 12, 16);
+    config.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
     // Opaque dark capsule, white text, style shown by the
     // icon tint only. The old translucent tinted
     // wash let underlying text bleed through (Hui
@@ -9133,7 +9133,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     config.imageColorTransformer =
         ^UIColor *(__unused UIColor *color) { return tint; };
     toast.configuration = config;
-    toast.titleLabel.font = LCScaledFont(14, UIFontWeightSemibold);
+    toast.titleLabel.font = LCScaledFont(13, UIFontWeightSemibold);
     // Compact hug-content toast (Hui 2026-12-26): cap the
     // width and the label's wrap width so short text stays
     // a small pill instead of stretching near full-width;
@@ -9144,14 +9144,14 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         CGRectGetWidth(hostView.bounds) > 48
             ? CGRectGetWidth(hostView.bounds) - 48 : 340.0);
     toast.titleLabel.preferredMaxLayoutWidth =
-        toastMaxWidth - 32 - 20 - 8;
+        toastMaxWidth - 28 - 18 - 8;
     toast.backgroundColor = [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             return traits.userInterfaceStyle == UIUserInterfaceStyleDark
                 ? [UIColor colorWithWhite:0.22 alpha:1]
                 : [UIColor colorWithWhite:0.12 alpha:1];
         }];
-    toast.layer.cornerRadius = 18;
+    toast.layer.cornerRadius = 16;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     // No colored border: the icon carries the style color.
     // Hairline only, so the dark pill still separates from
@@ -9187,11 +9187,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
-    // Sit 16 above the tab capsule's measured resting
-    // top (fallback -180 against the safe area bottom
-    // while unmeasured, -196 while the batch bar owns
+    // Sit 36 above the tab capsule's measured resting
+    // top (fallback -200 against the safe area bottom
+    // while unmeasured, -216 while the batch bar owns
     // the spot), or clear of the floating host bar pill
-    // at -100 when no capsule shares this hierarchy. The
+    // at -120 when no capsule is registered at all. The
     // old estimate overlapped the capsule on device (Hui
     // 2026-12-26): its resting top runs higher than host
     // bar + gap + 40 assumed. The stored constraint
