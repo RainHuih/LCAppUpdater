@@ -9187,13 +9187,16 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
-    // Sit just above the floating tab bar pill, or above
-    // the tab capsule while it is visible over this
-    // hierarchy. -52 (was -72, before that -88): Hui
-    // asked lower again; that hugs the pill's top edge
-    // without covering it. The capsule case is measured
-    // from its real frame, not hardcoded, and the stored
-    // constraint follows scroll-hide / show.
+    // Sit 16 above the tab capsule's measured resting
+    // top (fallback -180 against the safe area bottom
+    // while unmeasured, -196 while the batch bar owns
+    // the spot), or clear of the floating host bar pill
+    // at -100 when no capsule shares this hierarchy. The
+    // old estimate overlapped the capsule on device (Hui
+    // 2026-12-26): its resting top runs higher than host
+    // bar + gap + 40 assumed. The stored constraint
+    // re-measures on container layout / batch toggles,
+    // never on scroll-hide (fixed Y).
     LCUpdaterCurrentToastBottomConstraint = [toast.bottomAnchor
         constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
                        constant:
@@ -9215,6 +9218,23 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                         constant:16],
     ]];
     [UIView animateWithDuration:0.25 animations:^{ toast.alpha = 1; }];
+    // One geometry line per toast (next runloop, frames
+    // laid out): the toast overlapped the capsule on
+    // device with no numbers to show why. Capsule rect is
+    // the resting spot (hide transform excluded), null
+    // when no capsule shares the hierarchy.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (toast.superview != hostView) { return; }
+        LCUpdaterLog(
+            @"Toast frame %@ capsule %@ safeBottom %.1f "
+            @"bottomConstant %.1f host %@",
+            NSStringFromCGRect(toast.frame),
+            NSStringFromCGRect(
+                LCUpdaterTabCapsuleRestingRectInView(hostView)),
+            hostView.safeAreaInsets.bottom,
+            LCUpdaterCurrentToastBottomConstraint.constant,
+            NSStringFromCGRect(hostView.bounds));
+    });
     UIAccessibilityPostNotification(
         UIAccessibilityAnnouncementNotification, text);
     NSTimeInterval toastDuration =

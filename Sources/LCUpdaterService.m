@@ -21,6 +21,7 @@
 #import "LCUpdaterTokenStore.h"
 #import "LCUpdaterUnlockPolicy.h"
 #import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
 
 NSString * const LCUpdaterSnapshotDidRefreshNotification =
     @"LCUpdaterSnapshotDidRefresh";
@@ -415,6 +416,40 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 #pragma mark - Icons
 
+/// Installed icon at display size. imageWithContentsOfFile
+/// kept the full-size bitmap (LCAppIcon/AppIcon files run
+/// 180-1024px) with lazy decode: first draw decoded on the
+/// render path and every scroll frame sampled the large
+/// texture down to the 44-48pt slot. ImageIO thumbnail at
+/// 144px (48pt @3x, same cap as the remote icon loader),
+/// decoded immediately here on the scan path. Falls back
+/// to the plain load if thumbnailing fails.
+static UIImage *LCDownsampledIconAtPath(NSString *path) {
+    CGImageSourceRef source = CGImageSourceCreateWithURL(
+        (__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (source) {
+        NSDictionary *options = @{
+            (__bridge NSString *)
+                kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (__bridge NSString *)
+                kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (__bridge NSString *)
+                kCGImageSourceThumbnailMaxPixelSize: @144,
+            (__bridge NSString *)
+                kCGImageSourceShouldCacheImmediately: @YES,
+        };
+        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, (__bridge CFDictionaryRef)options);
+        CFRelease(source);
+        if (thumb) {
+            UIImage *image = [UIImage imageWithCGImage:thumb];
+            CGImageRelease(thumb);
+            return image;
+        }
+    }
+    return [UIImage imageWithContentsOfFile:path];
+}
+
 static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     NSDictionary *icons = LCSafeDictionary(info[@"CFBundleIcons"]);
@@ -448,7 +483,7 @@ static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
             }
             NSString *path = [bundlePath stringByAppendingPathComponent:fileName];
             if ([fm fileExistsAtPath:path]) {
-                UIImage *image = [UIImage imageWithContentsOfFile:path];
+                UIImage *image = LCDownsampledIconAtPath(path);
                 if (image) {
                     return image;
                 }
@@ -464,12 +499,12 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
         dark = UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     }
     NSString *preferred = [bundlePath stringByAppendingPathComponent:dark ? @"LCAppIconDark.png" : @"LCAppIconLight.png"];
-    UIImage *image = [UIImage imageWithContentsOfFile:preferred];
+    UIImage *image = LCDownsampledIconAtPath(preferred);
     if (image) {
         return image;
     }
     NSString *other = [bundlePath stringByAppendingPathComponent:dark ? @"LCAppIconLight.png" : @"LCAppIconDark.png"];
-    image = [UIImage imageWithContentsOfFile:other];
+    image = LCDownsampledIconAtPath(other);
     if (image) {
         return image;
     }

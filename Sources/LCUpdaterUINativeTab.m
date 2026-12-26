@@ -98,12 +98,10 @@ void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden) {
     LCUpdaterTabCapsuleHiddenForBatchBar = hidden;
 }
 
-/// Scroll-hide state for toast placement: a toast raised
-/// while the capsule is scroll-hidden (or sliding away)
-/// drops to the lower pill-hugging spot instead of
-/// floating at capsule height over empty space. Changes
-/// post a notification so a toast already on screen can
-/// follow the capsule down / back up.
+/// Scroll-hide state. Toast placement ignores it (fixed
+/// Y above the capsule's resting spot; following the
+/// capsule made the toast jump while scrolling). Changes
+/// still post a notification for other consumers.
 void LCUpdaterSetTabCapsuleScrollHidden(BOOL hidden) {
     if (LCUpdaterTabCapsuleScrollHidden == hidden) {
         return;
@@ -402,30 +400,45 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
     return offset > 0 ? offset : 0;
 }
 
-CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
+/// Capsule resting rect in hostView coordinates, or
+/// CGRectNull when no registered capsule shares
+/// hostView's hierarchy. Center + bounds, so the
+/// scroll-hide / detail / batch slide transform (and the
+/// hidden flag after it) never shifts the measured spot:
+/// this is where the capsule sits when shown, which is
+/// what toast and batch-bar placement must clear.
+CGRect LCUpdaterTabCapsuleRestingRectInView(UIView *hostView) {
     UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
+    if (!LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView)) {
+        return CGRectNull;
+    }
+    return LCUpdaterTabCapsuleRectInView(capsule, hostView);
+}
+
+CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     // Fixed Y (Hui 2026-12-26): the toast always sits
     // above the capsule's RESTING spot, whether the
-    // capsule is currently shown, scroll-hidden, faded
-    // for a detail push, or replaced by the batch bar.
-    // Following capsule visibility made the toast jump
-    // up/down while scrolling. Resting geometry comes
-    // from the model center (hide is a transform, so the
-    // frame's center never moves).
-    BOOL visible = capsule != nil && capsule.superview &&
-        capsule.window == hostView.window &&
-        LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView);
-    CGFloat topFromBottom = 0;
-    if (visible) {
-        CGPoint center = [capsule.superview
-            convertPoint:capsule.center toView:hostView];
-        CGFloat top = center.y -
-            CGRectGetHeight(capsule.bounds) / 2;
-        topFromBottom =
-            CGRectGetHeight(hostView.bounds) - top;
-    }
+    // capsule is currently shown, scroll-hidden, or faded
+    // for a detail push. Following capsule visibility
+    // made the toast jump up/down while scrolling. The
+    // batch bar is the one exception: it replaces the
+    // capsule in the same spot and stands taller, so the
+    // toast raises past its top instead (policy).
+    CGRect capsuleRect =
+        LCUpdaterTabCapsuleRestingRectInView(hostView);
+    BOOL available = !CGRectIsNull(capsuleRect);
+    // A capsule with no laid-out height yet measures a
+    // top through its center; report unmeasured (0) so
+    // the policy takes the -180 fallback until the
+    // container layout pass re-measures.
+    CGFloat topFromBottom =
+        available && CGRectGetHeight(capsuleRect) >= 1
+            ? CGRectGetHeight(hostView.bounds) -
+                  CGRectGetMinY(capsuleRect)
+            : 0;
     return (CGFloat)LCUpdaterTabCapsuleToastBottomConstant(
-        topFromBottom, hostView.safeAreaInsets.bottom, visible);
+        topFromBottom, hostView.safeAreaInsets.bottom,
+        available, LCUpdaterTabCapsuleHiddenForBatchBar);
 }
 
 /// Capsule container with an expanded hit area: the
@@ -675,6 +688,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @property (nonatomic, strong, nullable)
     NSMapTable<UIScrollView *, NSNumber *>
         *tabCapsuleScrollBaselines;
+/// FrameTiming diagnostic: display link live only while
+/// a root page is user-scrolling (started from the scroll
+/// forwarding below, invalidated when the scroll view
+/// stops), counting frame intervals so a felt lag with
+/// clean CPU metrics can be split into dropped frames
+/// vs compositor smoothness. Weak scroll view: pages own
+/// their table/collection.
+@property (nonatomic, strong, nullable)
+    CADisplayLink *frameTimingLink;
+@property (nonatomic, weak, nullable)
+    UIScrollView *frameTimingScrollView;
+@property (nonatomic, assign) NSInteger frameTimingPage;
+@property (nonatomic, assign) NSUInteger frameTimingFrames;
+@property (nonatomic, assign) NSUInteger frameTimingSlow16;
+@property (nonatomic, assign) NSUInteger frameTimingSlow33;
+@property (nonatomic, assign) double frameTimingMaxMs;
+@property (nonatomic, assign) double frameTimingLastTimestamp;
+@property (nonatomic, assign) CGFloat frameTimingLastOffsetY;
 - (void)syncPageSwitcher;
 - (void)observePluginTabs;
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
@@ -808,9 +839,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     [self syncPageSwitcher];
     // The visible container owns scroll-hide input; a
     // sibling container (dock vs overlay) may have
-    // registered while this one was away.
+    // registered while this one was away. Same for the
+    // capsule view itself: registration at creation left
+    // the last-built sibling registered, so toast / batch
+    // placement measured a capsule that was not the one
+    // on screen (or none in this hierarchy, dropping the
+    // toast onto the visible capsule).
     if (_tabCapsuleView) {
         LCUpdaterRegisterTabCapsuleScrollHandler(self);
+        LCUpdaterRegisterTabCapsuleView(_tabCapsuleView);
+        LCUpdaterSetTabCapsuleHiddenForBatchBar(
+            _tabCapsuleHiddenForBatchBar);
+        LCUpdaterRefreshToastBottomConstant();
     }
     [self updateTabCapsuleVisibilityAnimated:NO];
 }
@@ -820,6 +860,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     LCUpdaterSetTabCapsuleHiddenForBatchBar(
         _tabCapsuleHiddenForBatchBar);
     [self updateTabCapsuleVisibilityAnimated:YES];
+    // A toast already on screen raises past the batch
+    // bar's top / settles back with the capsule.
+    LCUpdaterRefreshToastBottomConstant();
 }
 /// Show the capsule and forget scroll accumulation. Page
 /// switch, re-entry, and detail/batch transitions land
@@ -914,6 +957,80 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// same registry and are ignored here, as are the hidden
 /// list/grid twin and detail/batch forced hides
 /// (transitions reset scroll state on the way back).
+/// Start the FrameTiming link if not already running.
+/// Common modes: the default mode does not fire while
+/// scroll tracking owns the run loop. The link retains
+/// the container until frameTimingTick: sees the scroll
+/// stop and invalidates it, so it cannot leak past the
+/// scroll (a vanished scroll view also ends it).
+- (void)frameTimingStartIfNeededForScrollView:
+    (UIScrollView *)scrollView {
+    if (_frameTimingLink) {
+        // Same scroll continuing (or a twin taking over
+        // mid-fling): keep counting, follow the live view.
+        _frameTimingScrollView = scrollView;
+        return;
+    }
+    _frameTimingScrollView = scrollView;
+    _frameTimingPage = _tabCapsuleSyncedIndex;
+    _frameTimingFrames = 0;
+    _frameTimingSlow16 = 0;
+    _frameTimingSlow33 = 0;
+    _frameTimingMaxMs = 0;
+    _frameTimingLastTimestamp = 0;
+    _frameTimingLastOffsetY = scrollView.contentOffset.y;
+    CADisplayLink *link = [CADisplayLink
+        displayLinkWithTarget:self
+                     selector:@selector(frameTimingTick:)];
+    [link addToRunLoop:NSRunLoop.mainRunLoop
+               forMode:NSRunLoopCommonModes];
+    _frameTimingLink = link;
+}
+- (void)frameTimingTick:(CADisplayLink *)link {
+    UIScrollView *scrollView = _frameTimingScrollView;
+    BOOL scrolling = scrollView &&
+        (scrollView.isDragging || scrollView.isDecelerating ||
+         scrollView.isTracking);
+    if (!scrolling) {
+        // Scroll end (drag released without deceleration,
+        // deceleration finished, or page gone): log once
+        // and go idle. Short/no-move scrolls stay silent.
+        [link invalidate];
+        if (_frameTimingLink == link) {
+            _frameTimingLink = nil;
+        }
+        _frameTimingScrollView = nil;
+        if (_frameTimingFrames >= 10) {
+            LCUpdaterLog(
+                @"FrameTiming page=%ld frames=%lu slow16=%lu "
+                @"slow33=%lu max=%.1fms",
+                (long)_frameTimingPage,
+                (unsigned long)_frameTimingFrames,
+                (unsigned long)_frameTimingSlow16,
+                (unsigned long)_frameTimingSlow33,
+                _frameTimingMaxMs);
+        }
+        return;
+    }
+    // Only intervals where the offset actually moved
+    // count: a finger held still mid-drag needs no new
+    // frames and would dilute the slow counts.
+    CGFloat offsetY = scrollView.contentOffset.y;
+    if (fabs(offsetY - _frameTimingLastOffsetY) < 0.01) {
+        _frameTimingLastTimestamp = link.timestamp;
+        return;
+    }
+    _frameTimingLastOffsetY = offsetY;
+    if (_frameTimingLastTimestamp > 0) {
+        double ms =
+            (link.timestamp - _frameTimingLastTimestamp) * 1000.0;
+        _frameTimingFrames++;
+        if (ms > 16.7) { _frameTimingSlow16++; }
+        if (ms > 33.3) { _frameTimingSlow33++; }
+        if (ms > _frameTimingMaxMs) { _frameTimingMaxMs = ms; }
+    }
+    _frameTimingLastTimestamp = link.timestamp;
+}
 - (void)tabCapsuleScrollViewDidScroll:(UIScrollView *)scrollView {
     if (!_tabCapsuleView ||
         ![scrollView isDescendantOfView:self.view]) {
@@ -931,6 +1048,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     [_tabCapsuleScrollBaselines
         setObject:@(scrollView.contentOffset.y)
            forKey:scrollView];
+    // FrameTiming starts on real user scroll even when
+    // the capsule is forced hidden (detail/batch): the
+    // lag being measured is the list's, not the capsule's.
+    if (!scrollView.hidden && scrollView.window &&
+        (scrollView.isDragging || scrollView.isDecelerating ||
+         scrollView.isTracking)) {
+        [self frameTimingStartIfNeededForScrollView:scrollView];
+    }
     if (_tabCapsuleForcedHidden || scrollView.hidden ||
         !scrollView.window) {
         return;
@@ -2786,10 +2911,16 @@ static void *LCUpdaterPluginTabsKVOContext =
         Class glassClass = NSClassFromString(@"UIGlassEffect");
         id effect = glassClass ? [[glassClass alloc] init] : nil;
         if (effect) {
+            // Non-interactive glass: interactive glass
+            // re-samples/deforms against the backdrop on
+            // touch, extra compositor work over a scrolling
+            // list (Hui lag report 2026-12-26, CPU metrics
+            // clean). The switcher's own selection pill is
+            // the press feedback; tint/look unchanged.
             if ([effect respondsToSelector:
                             @selector(setIsInteractive:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(
-                    effect, @selector(setIsInteractive:), YES);
+                    effect, @selector(setIsInteractive:), NO);
             }
             // Frost the glass: untinted regular glass over a
             // clear segmented track let list text/icons bleed
@@ -4250,9 +4381,12 @@ static void *LCUpdaterPluginTabsKVOContext =
                     [[UIColor systemBlueColor]
                         colorWithAlphaComponent:0.55]);
             }
+            // Non-interactive, like the capsule: no backdrop
+            // re-sample on touch; the button highlight is
+            // the press feedback.
             if ([effect respondsToSelector:@selector(setIsInteractive:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(
-                    effect, @selector(setIsInteractive:), YES);
+                    effect, @selector(setIsInteractive:), NO);
             }
             UIVisualEffectView *glass =
                 [[UIVisualEffectView alloc] initWithEffect:effect];
@@ -4547,6 +4681,22 @@ static void *LCUpdaterPluginTabsKVOContext =
             @"Tap to open or close LCAppUpdater above the tab bar.");
     }
     _dockButton.frame = [self nativeDockFrameInRootView:root.view];
+    // Explicit shadow path (capsule already has one):
+    // without it the compositor derives the shadow from
+    // the glass alpha every frame content moves under it.
+    // Rebuilt only on size change; this runs on the tick.
+    CGSize dockSize = _dockButton.bounds.size;
+    if (dockSize.width > 0 &&
+        !CGSizeEqualToSize(
+            dockSize,
+            _dockButton.layer.shadowPath
+                ? CGPathGetBoundingBox(
+                      _dockButton.layer.shadowPath).size
+                : CGSizeZero)) {
+        _dockButton.layer.shadowPath = [UIBezierPath
+            bezierPathWithRoundedRect:_dockButton.bounds
+                         cornerRadius:22.0].CGPath;
+    }
     _dockButton.hidden = NO;
     [root.view bringSubviewToFront:_dockButton];
 }
@@ -4653,6 +4803,17 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self stopVisibilityTimer];
     __weak typeof(self) weakSelf = self;
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(__unused NSTimer *timer) {
+        // No host sync while inactive (control center,
+        // app switcher, background): nothing visible can
+        // change, and DidBecomeActive/WillEnterForeground
+        // already force a full sync on return. Gated here,
+        // not in updateOverlayVisibility, so those
+        // handlers (which fire before state flips back to
+        // active) still run.
+        if (UIApplication.sharedApplication.applicationState !=
+            UIApplicationStateActive) {
+            return;
+        }
         [weakSelf updateOverlayVisibility];
     }];
     timer.tolerance = 0.04;

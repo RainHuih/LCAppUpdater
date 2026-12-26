@@ -66,37 +66,58 @@ int main(void) {
                    52),
             @"negative inputs clamp inset");
 
-        // Toast: capsule top 144 above the host bottom,
-        // safe bottom 34 -> above capsule, floored at the
-        // host-bar + capsule + gap raise.
+        // Toast: bottom exactly 16 above the measured
+        // capsule resting top, against the safe bottom:
+        // 34-144-16 = -126, 34-200-16 = -182,
+        // 34-220-16 = -202. Measured always wins; -180 is
+        // only the unmeasured fallback.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       144, 34, YES),
-                   -144),
-            @"toast sits above visible capsule");
+                       144, 34, YES, NO),
+                   -126) &&
+            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
+                       200, 34, YES, NO),
+                   -182) &&
+            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
+                       220, 34, YES, NO),
+                   -202),
+            @"toast follows measured capsule top");
+        // No capsule in the hierarchy (modal / dock):
+        // clear of the floating host bar pill at -100.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       200, 34, YES),
-                   -182),
-            @"toast follows a higher capsule top");
-        // Hidden capsule (detail push / batch bar): clear
-        // of the floating host bar.
+                       144, 34, NO, NO),
+                   -100),
+            @"toast clears host bar without capsule");
+        // Capsule registered but unmeasured: -180
+        // fallback, not the no-capsule spot.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       144, 34, NO),
-                   -76),
-            @"toast clears host bar when capsule hidden");
+                       0, 34, YES, NO),
+                   -180),
+            @"unmeasured capsule takes fallback");
+        // Batch bar owns the spot: its top is at least 16
+        // above the capsule top, so the toast raises 16
+        // more (34-200-32 = -198, 34-144-32 = -142) and
+        // the fallback drops to -196.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       0, 34, YES),
-                   -76),
-            @"unmeasured capsule keeps settled toast");
-        // A capsule measured implausibly low never lets
-        // the toast overlap bar or capsule.
+                       200, 34, YES, YES),
+                   -198) &&
+            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
+                       144, 34, YES, YES),
+                   -142) &&
+            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
+                       0, 34, YES, YES),
+                   -196),
+            @"toast clears batch bar top");
+        // Batch bar under a sheet (no capsule here) does
+        // not raise the sheet's toast.
         failures += LCExpect(
-            LCUpdaterTabCapsuleToastBottomConstant(10, 34, YES)
-                <= -144,
-            @"toast constant floored above capsule");
+            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
+                       144, 34, NO, YES),
+                   -100),
+            @"batch bar ignored without capsule");
 
         // Visibility: root pages show, pushed detail and
         // batch selection hide.

@@ -1494,6 +1494,22 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         return;
     }
     [_batchBar.superview layoutIfNeeded];
+    // Explicit shadow path so scrolling under the bar
+    // does not re-derive its shadow from alpha per frame
+    // (capsule/dock already carry one). Size-guarded:
+    // this also runs on inset refreshes.
+    CGSize barSize = _batchBar.bounds.size;
+    if (barSize.width > 0 && barSize.height > 0 &&
+        !CGSizeEqualToSize(
+            barSize,
+            _batchBar.layer.shadowPath
+                ? CGPathGetBoundingBox(
+                      _batchBar.layer.shadowPath).size
+                : CGSizeZero)) {
+        _batchBar.layer.shadowPath = [UIBezierPath
+            bezierPathWithRoundedRect:_batchBar.bounds
+                         cornerRadius:16].CGPath;
+    }
     CGFloat height = CGRectGetHeight(_batchBar.bounds);
     if (height < 1) {
         height = [_batchBar systemLayoutSizeFittingSize:

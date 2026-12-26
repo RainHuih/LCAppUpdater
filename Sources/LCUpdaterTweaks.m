@@ -177,6 +177,9 @@ static void LCTweakTryPatchRPath(NSString *path) {
     NSArray<NSString *> *_restoredTweakUpdateIdentifiers;
     BOOL _restoredTweakCheckResultLoaded;
     NSRecursiveLock *_sharedStateLock; // B01
+    // Directory scan cache: path -> @[dirMtime, scanDate,
+    // items]. See scanItemsInDirectory:.
+    NSMutableDictionary<NSString *, NSArray *> *_scanCache;
 }
 
 static NSString * const kLastTweakCheckResultKey =
@@ -666,6 +669,27 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 - (NSArray<LCUpdaterTweakItem *> *)scanItemsInDirectory:(NSString *)directory
                                           relativePrefix:(NSString *)prefix {
     NSFileManager *fm = [NSFileManager defaultManager];
+    // viewDidLoad + viewWillAppear both reload, and root
+    // reload also scans every folder for counts: the same
+    // directory was listed + stat'ed per file several
+    // times per appearance on the main thread. Reuse a
+    // scan younger than 1s whose directory mtime is
+    // unchanged (add/remove/rename/replace all move it;
+    // our own writes are move/atomic/copy). The TTL
+    // bounds staleness from an in-place external edit to
+    // size/date only, and pull-to-refresh (>1s later)
+    // always rescans.
+    NSDate *dirMtime = [fm attributesOfItemAtPath:directory
+                                            error:nil]
+        [NSFileModificationDate];
+    @synchronized (self) {
+        NSArray *cached = _scanCache[directory];
+        if (cached && dirMtime &&
+            [cached[0] isEqualToDate:dirMtime] &&
+            -[cached[1] timeIntervalSinceNow] < 1.0) {
+            return cached[2];
+        }
+    }
     NSError *error = nil;
     NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:directory error:&error];
     if (!names) {
@@ -688,6 +712,15 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     [items sortUsingComparator:^NSComparisonResult(LCUpdaterTweakItem *a, LCUpdaterTweakItem *b) {
         return [a.displayName caseInsensitiveCompare:b.displayName];
     }];
+    if (dirMtime) {
+        @synchronized (self) {
+            if (!_scanCache) {
+                _scanCache = [NSMutableDictionary dictionary];
+            }
+            _scanCache[directory] =
+                @[dirMtime, [NSDate date], [items copy]];
+        }
+    }
     return items;
 }
 

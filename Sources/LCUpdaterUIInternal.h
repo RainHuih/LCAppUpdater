@@ -283,8 +283,8 @@ void LCUpdaterRegisterTabCapsuleView(UIView * _Nullable view);
 /// fade-out does not.
 void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden);
 /// Whether the capsule is scroll-hidden (slid away while
-/// the user scrolls up). Toast placement treats the spot
-/// as empty and drops to the settled lower position.
+/// the user scrolls up). Toast placement ignores it:
+/// fixed Y above the resting spot, no jump on scroll.
 void LCUpdaterSetTabCapsuleScrollHidden(BOOL hidden);
 /// Root pages forward every scrollViewDidScroll here; the
 /// live native container turns it into capsule scroll-hide
@@ -303,9 +303,17 @@ extern NSString *const
 /// detail push, so the batch bar can take its exact spot.
 CGFloat LCUpdaterTabCapsuleBottomOffsetInView(
     UIView * _Nullable hostView);
+/// Capsule resting rect in hostView coordinates (model
+/// center + bounds, hide transform excluded), or
+/// CGRectNull when no registered capsule shares
+/// hostView's hierarchy.
+CGRect LCUpdaterTabCapsuleRestingRectInView(
+    UIView * _Nullable hostView);
 /// Toast bottom constraint constant for a toast attaching
-/// to hostView: above the capsule while it is visible in
-/// the same hierarchy, the settled -52 otherwise.
+/// to hostView, against its safe area bottom: 16 above
+/// the capsule's measured resting top (fallback -180
+/// while unmeasured, 16 more while the batch bar owns
+/// the spot), -100 when no capsule shares the hierarchy.
 CGFloat LCUpdaterToastBottomConstantForHostView(
     UIView * _Nullable hostView);
 /// Re-measure the on-screen toast's bottom constant

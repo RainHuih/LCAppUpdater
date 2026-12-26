@@ -38,22 +38,33 @@ double LCUpdaterTabCapsuleContentExtraInset(double hostBarOverlap,
 double LCUpdaterTabCapsuleToastBottomConstant(
     double capsuleTopFromHostBottom,
     double safeAreaBottom,
-    BOOL capsuleVisible) {
-    if (!capsuleVisible || capsuleTopFromHostBottom <= 0) {
-        // Clear the floating host bar itself (~64 tall from
-        // the safe bottom): -52 overlapped its top edge.
-        return -76.0;
+    BOOL capsuleAvailable,
+    BOOL batchBarVisible) {
+    if (!capsuleAvailable) {
+        // No capsule in this hierarchy (modal sheet, dock):
+        // clear the floating host bar pill itself. -76
+        // still grazed it; -100 keeps a visible gap. A
+        // batch bar under a sheet is not in this hierarchy
+        // either, so it does not raise the toast here.
+        return -100.0;
     }
-    // Toast bottom 16 above the capsule top, expressed
-    // against the safe area bottom the constraint anchors
-    // to. The bottom edge is anchored, so a taller toast
-    // grows upward and never eats into this gap.
-    double constant = fmax(0, safeAreaBottom) -
-        capsuleTopFromHostBottom - 16.0;
-    // Floor the raise: even a mis-measured capsule top must
-    // keep the toast above host bar + capsule + gap
-    // (76 + 40 + 16, plus margin), never overlapping either.
-    return fmin(-144.0, constant);
+    // Batch bar top is at least 16 above the capsule top
+    // (see header), so the toast clears it by the same 16.
+    double extra = batchBarVisible ? 16.0 : 0;
+    if (capsuleTopFromHostBottom <= 0) {
+        // Capsule registered but not laid out yet: fall
+        // back high (-180) rather than guessing a lower
+        // spot; the container's layout pass re-measures
+        // the on-screen toast once the capsule settles.
+        return -180.0 - extra;
+    }
+    // Toast bottom 16 above the measured capsule resting
+    // top, expressed against the safe area bottom the
+    // constraint anchors to. The bottom edge is anchored,
+    // so a taller toast grows upward and never eats into
+    // this gap.
+    return fmax(0, safeAreaBottom) -
+        capsuleTopFromHostBottom - 16.0 - extra;
 }
 
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,

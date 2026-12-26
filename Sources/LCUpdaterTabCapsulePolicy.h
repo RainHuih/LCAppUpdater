@@ -52,16 +52,26 @@ double LCUpdaterTabCapsuleContentExtraInset(double hostBarOverlap,
                                             double safeAreaBottom);
 
 /// Toast bottom constraint constant relative to the host
-/// view's safe area bottom. Without a visible capsule the
-/// toast hugs the host tab bar pill at -52 (the settled
-/// position). With the capsule visible it sits one gap
-/// above the capsule top: `capsuleTopFromHostBottom` is
-/// the measured distance from the host view's bottom edge
-/// to the capsule's top edge.
+/// view's safe area bottom. With a capsule in the toast's
+/// hierarchy the toast bottom sits 16 above the capsule's
+/// measured resting top (`capsuleTopFromHostBottom`: host
+/// bottom edge to capsule top edge) — measured, never
+/// estimated from host bar + gap + 40, which put the
+/// resting top too low and overlapped the capsule (Hui
+/// screenshot 2026-12-26; the container bottom need not
+/// be the window bottom). A capsule present but
+/// unmeasured (top <= 0, not laid out yet) falls back to
+/// -180. Without a capsule in the hierarchy the toast
+/// clears the host tab bar pill at -100. While the
+/// Tweaks batch bar owns the capsule spot its top sits
+/// at least 16 above the capsule top (56 min height vs
+/// the capsule's 40, same bottom edge), so the toast
+/// raises 16 more and the fallback drops to -196.
 double LCUpdaterTabCapsuleToastBottomConstant(
     double capsuleTopFromHostBottom,
     double safeAreaBottom,
-    BOOL capsuleVisible);
+    BOOL capsuleAvailable,
+    BOOL batchBarVisible);
 
 /// The capsule hides while a detail page is pushed (nav
 /// stack deeper than the root) and while the Tweaks batch
