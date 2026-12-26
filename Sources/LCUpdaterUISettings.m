@@ -1744,21 +1744,27 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         [self styleSettingsCell:cell];
         // Main page: entry row named for the subpage it
-        // opens (Interface: Entry Mode + Language), summary
-        // is the current language. Inside, the row itself
-        // is Language.
+        // opens (Interface: Entry Mode + Language), no
+        // summary — a lone language value ("System") read
+        // as the whole subpage's state (Hui 2026-12-26).
+        // Inside, the row itself is Language with its value.
         BOOL entryRow = _settingsPage == 0;
         [self setSettingsRowIcon:cell
                           symbol:entryRow ? @"paintpalette" : @"globe"
                             tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(
             entryRow ? @"Interface" : @"Language");
-        NSString *override = [[NSUserDefaults standardUserDefaults]
-            stringForKey:LCUpdaterLanguageDefaultsKey];
-        cell.detailTextLabel.text = !override.length
-            ? LCLocalized(@"System")
-            : ([override.lowercaseString hasPrefix:@"en"]
-                ? @"English" : @"中文");
+        if (entryRow) {
+            cell.detailTextLabel.text = nil;
+        } else {
+            NSString *override =
+                [[NSUserDefaults standardUserDefaults]
+                    stringForKey:LCUpdaterLanguageDefaultsKey];
+            cell.detailTextLabel.text = !override.length
+                ? LCLocalized(@"System")
+                : ([override.lowercaseString hasPrefix:@"en"]
+                    ? @"English" : @"中文");
+        }
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
