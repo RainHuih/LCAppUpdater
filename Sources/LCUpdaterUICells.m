@@ -173,28 +173,16 @@
     LCStylePillButton(self.actionButton, title, style);
     self.actionButton.layer.cornerRadius = 14; // 64x28 row pill
 }
-- (void)configureTitle:(NSString *)title
-           versionFrom:(NSString *)from
-             versionTo:(NSString *)to
-         emphasizeNew:(BOOL)emphasizeNew
-            secondary:(NSString *)secondary
-               source:(NSString *)source
-          actionTitle:(NSString *)actionTitle
-          actionStyle:(LCPillStyle)style {
-    self.titleLabel.text = title;
-    [self setBetaBadgeVisible:NO];
-    // One meta line: version (transition when updating) ·
-    // status/developer · source. Separate subtitle/source
-    // rows made rows tall and ragged.
-    NSMutableAttributedString *meta = [[NSMutableAttributedString alloc] init];
+NSAttributedString *LCUpdaterAppCellMetaAttributed(
+    NSString *from, NSString *to, BOOL emphasizeNew,
+    NSString *secondary, NSString *source) {
+    NSMutableAttributedString *meta =
+        [[NSMutableAttributedString alloc] init];
     NSAttributedString *versionText =
         LCVersionTransitionText(from, to, emphasizeNew);
     if ((from.length + to.length) > 0 && versionText.length) {
         [meta appendAttributedString:versionText];
     }
-    // Secondary/source segments share one attributes
-    // dictionary (built lazily, only when a segment
-    // exists) instead of a font+color+dict per segment.
     NSDictionary<NSAttributedStringKey, id> *segmentAttributes = nil;
     NSString *segments[2] = {secondary, source};
     for (NSUInteger i = 0; i < 2; i++) {
@@ -219,7 +207,29 @@
                      value:LCScaledMono(12, UIFontWeightMedium)
                      range:NSMakeRange(0, versionText.length)];
     }
-    self.versionLabel.attributedText = meta.length ? meta : nil;
+    return meta.length ? meta : nil;
+}
+- (void)configureTitle:(NSString *)title
+           versionFrom:(NSString *)from
+             versionTo:(NSString *)to
+         emphasizeNew:(BOOL)emphasizeNew
+            secondary:(NSString *)secondary
+               source:(NSString *)source
+          actionTitle:(NSString *)actionTitle
+          actionStyle:(LCPillStyle)style {
+    [self configureTitle:title
+        metaAttributed:LCUpdaterAppCellMetaAttributed(
+            from, to, emphasizeNew, secondary, source)
+           actionTitle:actionTitle
+           actionStyle:style];
+}
+- (void)configureTitle:(NSString *)title
+      metaAttributed:(NSAttributedString *)meta
+          actionTitle:(NSString *)actionTitle
+          actionStyle:(LCPillStyle)style {
+    self.titleLabel.text = title;
+    [self setBetaBadgeVisible:NO];
+    self.versionLabel.attributedText = meta;
     self.versionLabel.hidden = meta.length == 0;
     self.subtitleLabel.text = nil;
     self.subtitleLabel.hidden = YES;

@@ -865,6 +865,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // ON-but-unauthorized, permission revoked in Settings).
     BOOL _notifyAuthorizationKnown;
     BOOL _notifyAuthorized;
+    // Set when a change notification lands while off-window
+    // (or before first appear): viewWillAppear only pays
+    // the header rebuild + full reload when something
+    // actually changed (63ms Hitch on tab switch to
+    // Settings, Hui log 2026-12-26).
+    BOOL _settingsNeedsReload;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -892,8 +898,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     LCUpdaterSyncRootNavigationBar(self, YES, animated);
-    [self refreshHeaderCard];
-    [self.tableView reloadData];
+    if (_settingsNeedsReload ||
+        !self.tableView.tableHeaderView) {
+        _settingsNeedsReload = NO;
+        [self refreshHeaderCard];
+        [self.tableView reloadData];
+    }
     [self refreshNotifyAuthorization];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
@@ -959,7 +969,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Off-window (another tab selected): header rebuild +
     // full reload per snapshot publish was pure waste;
     // viewWillAppear refreshes on return.
-    if (!self.view.window) { return; }
+    if (!self.view.window) {
+        _settingsNeedsReload = YES;
+        return;
+    }
     [self refreshHeaderCard];
     [self.tableView reloadData];
 }
@@ -977,7 +990,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // row re-renders on appear. On-window progress-only
     // ticks still reload (count text), structural changes
     // always do.
-    if (!self.view.window) { return; }
+    if (!self.view.window) {
+        _settingsNeedsReload = YES;
+        return;
+    }
     NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:2];
     if (path.section < [self.tableView numberOfSections] &&
         path.row < [self.tableView numberOfRowsInSection:path.section]) {

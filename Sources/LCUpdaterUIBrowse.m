@@ -80,6 +80,13 @@ static BOOL LCUpdaterDeveloperRepeatsName(NSString *developer,
 @property (nonatomic, copy) NSString *actionAccessibilityLabel;
 @property (nonatomic, copy) NSString *accessibilityLabel;
 @property (nonatomic, copy) NSString *effectiveBundle;
+// List meta attributed string, built on first apply and
+// reused on every dequeue (cell-config was rebuilding it
+// per cell during scroll). Keyed by content size
+// category so Dynamic Type changes rebuild it.
+@property (nonatomic, strong)
+    NSAttributedString *listMetaAttributed;
+@property (nonatomic, copy) NSString *listMetaCategory;
 // Grid fields, built lazily by LCUpdaterBrowseCellVMGrid.
 @property (nonatomic, assign) BOOL gridBuilt;
 @property (nonatomic, copy) NSString *gridMeta;
@@ -285,17 +292,22 @@ static void LCUpdaterApplyBrowseCellVM(
     } else {
         [cell applyIconURL:app.iconURL];
     }
+    NSString *category = cell.traitCollection
+        .preferredContentSizeCategory;
+    if (!vm.listMetaAttributed ||
+        ![vm.listMetaCategory isEqualToString:category]) {
+        vm.listMetaCategory = category;
+        vm.listMetaAttributed = LCUpdaterAppCellMetaAttributed(
+            vm.resolution.state == LCUpdaterTargetStateUpdate
+                ? (vm.installed.version ?: @"?") : nil,
+            vm.listVersion,
+            vm.resolution.state == LCUpdaterTargetStateUpdate,
+            vm.secondary, vm.sourceLabel);
+    }
     [cell configureTitle:app.name
-             versionFrom:vm.resolution.state ==
-                             LCUpdaterTargetStateUpdate
-                ? (vm.installed.version ?: @"?") : nil
-               versionTo:vm.listVersion
-           emphasizeNew:vm.resolution.state ==
-                             LCUpdaterTargetStateUpdate
-              secondary:vm.secondary
-                 source:vm.sourceLabel
-            actionTitle:vm.actionTitle
-            actionStyle:vm.actionStyle];
+        metaAttributed:vm.listMetaAttributed
+           actionTitle:vm.actionTitle
+           actionStyle:vm.actionStyle];
     [cell setBetaBadgeVisible:vm.beta];
     [cell setActionAccessibilityLabel:vm.actionAccessibilityLabel];
     __weak UIViewController *weakController = controller;

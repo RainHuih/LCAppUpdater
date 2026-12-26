@@ -449,7 +449,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceHealth) {
                source:(nullable NSString *)source
           actionTitle:(nullable NSString *)actionTitle
           actionStyle:(LCPillStyle)style;
+/// Same, with a caller-cached meta attributed string
+/// (Browse VM): cell-config then skips rebuilding it on
+/// every dequeue during scroll.
+- (void)configureTitle:(NSString *)title
+      metaAttributed:(nullable NSAttributedString *)meta
+          actionTitle:(nullable NSString *)actionTitle
+          actionStyle:(LCPillStyle)style;
 @end
+/// The one meta-line builder (version transition ·
+/// secondary · source) shared by the cell and VM caches.
+NSAttributedString * _Nullable LCUpdaterAppCellMetaAttributed(
+    NSString * _Nullable from, NSString * _Nullable to,
+    BOOL emphasizeNew, NSString * _Nullable secondary,
+    NSString * _Nullable source);
 
 void LCUpdaterApplySearchSuggestions(UISearchController *search);
 /// Shared UI helpers defined in LCUpdaterUI.m (de-static'd for
