@@ -274,6 +274,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// transition (the beta.3 overview crash).
     BOOL _pendingReloadData;
     BOOL _pendingHeaderRebuild;
+    /// Layout-only header dirty (metrics signature moved in
+    /// a layout pass): unlike _pendingHeaderRebuild (content
+    /// changed), the flush re-checks the signature and skips
+    /// the rebuild when it already matches — during the push
+    /// the width/signature transiently mismatches, and the
+    /// unconditional post-transition rebuild re-assigned
+    /// tableHeaderView on every push (one-frame content jump
+    /// right after landing: the jitter).
+    BOOL _pendingHeaderLayoutRefresh;
     BOOL _coalescedReloadScheduled;
     BOOL _transitionFlushHooked;
     BOOL _viewAppeared;
@@ -710,7 +719,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // coalesced flush rebuilds on the next main-queue turn,
     // after appearance/transition.
     if (LCTableHeaderNeedsRefresh(self.tableView, self.tableView.bounds.size.width)) {
-        [self scheduleCoalescedReloadData:NO header:YES];
+        _pendingHeaderLayoutRefresh = YES;
+        [self scheduleCoalescedReloadData:NO header:NO];
     }
 }
 /// Whether a coalesced flush may touch the table now: page
@@ -840,6 +850,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)reloadHeaderAndTableNow {
     _pendingReloadData = NO;
     _pendingHeaderRebuild = NO;
+    _pendingHeaderLayoutRefresh = NO;
     __weak typeof(self) weakSelf = self;
     [self performHeaderRebuild:YES
                     reloadData:YES
@@ -850,7 +861,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)flushCoalescedReload {
     if (!self.isViewLoaded ||
         (!_pendingReloadData && !_pendingHeaderRebuild &&
-         !_pendingSnapshot)) {
+         !_pendingHeaderLayoutRefresh && !_pendingSnapshot)) {
         return;
     }
     if (![self coalescedReloadCanRun]) {
@@ -869,6 +880,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 if (controller &&
                     (controller->_pendingReloadData ||
                      controller->_pendingHeaderRebuild ||
+                     controller->_pendingHeaderLayoutRefresh ||
                      controller->_pendingSnapshot)) {
                     [controller scheduleCoalescedReloadData:NO
                                                      header:NO];
@@ -892,7 +904,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 }
                 controller->_transitionFlushHooked = NO;
                 if (controller->_pendingReloadData ||
-                    controller->_pendingHeaderRebuild) {
+                    controller->_pendingHeaderRebuild ||
+                    controller->_pendingHeaderLayoutRefresh) {
                     [controller scheduleCoalescedReloadData:NO
                                                      header:NO];
                 }
@@ -903,6 +916,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSTimeInterval flushStart = [NSDate timeIntervalSinceReferenceDate];
     BOOL reloadData = _pendingReloadData;
     BOOL header = _pendingHeaderRebuild;
+    BOOL layoutHeaderPending = _pendingHeaderLayoutRefresh;
+    // Layout-only dirty re-checks the metrics signature at
+    // flush time: the push transition transiently mismatches
+    // it, but by flush time (post-transition) the header
+    // built in willAppear already matches, so rebuilding
+    // would only re-assign tableHeaderView and jump the
+    // content one frame after landing.
+    BOOL layoutHeaderNeeded = layoutHeaderPending &&
+        LCTableHeaderNeedsRefresh(self.tableView,
+                                  self.tableView.bounds.size.width);
+    header = header || layoutHeaderNeeded;
+    CGFloat offsetBefore = self.tableView.contentOffset.y;
+    CGFloat headerHeightBefore =
+        self.tableView.tableHeaderView.frame.size.height;
     // As-dirtied flags for the log: a staged snapshot forces
     // both below, which must not rewrite what was pending.
     BOOL pendingReload = reloadData;
@@ -913,6 +940,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // of being swallowed by (or recursing into) this flush.
     _pendingReloadData = NO;
     _pendingHeaderRebuild = NO;
+    _pendingHeaderLayoutRefresh = NO;
     // Apply the staged snapshot model atomically with the
     // reload that publishes it (same main-queue turn, no
     // interleaving data-source query can see new model +
@@ -949,7 +977,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                      headerMs:&headerMs];
     double flushMs =
         ([NSDate timeIntervalSinceReferenceDate] - flushStart) * 1000.0;
-    if (flushMs > 4.0) {
+    if (flushMs > 4.0 || layoutHeaderPending) {
         // reloads/reloadMs are the reloadData calls actually
         // made, not the pending flags: the old reload=yes/no
         // field hid the second, unconditional reload (a
@@ -960,7 +988,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                      @"reloads=%lu reloadMs=%.1fms staged=%@ "
                      @"versions=%lu countsMatchPreHeader=%@ "
                      @"pendingReload=%@ pendingHeader=%@ "
-                     @"page=%@ library=%lu deduped=%lu",
+                     @"page=%@ library=%lu deduped=%lu "
+                     @"layoutHeader=%@ offset=%.1f->%.1f "
+                     @"headerH=%.1f->%.1f insetTop=%.1f",
             flushMs, applyMs, headerMs,
             (unsigned long)reloadCount, reloadMs,
             staged ? @"Y" : @"N",
@@ -973,7 +1003,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 ? staged.library.count
                 : [LCUpdaterService sharedService]
                       .latestSnapshot.library.count),
-            (unsigned long)_snapshotDedupeCount);
+            (unsigned long)_snapshotDedupeCount,
+            layoutHeaderPending
+                ? (layoutHeaderNeeded ? @"rebuilt" : @"skipped")
+                : @"none",
+            offsetBefore, self.tableView.contentOffset.y,
+            headerHeightBefore,
+            self.tableView.tableHeaderView.frame.size.height,
+            self.tableView.adjustedContentInset.top);
     }
 }
 /// Apply any staged snapshot immediately (appearance / source
@@ -1606,6 +1643,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             // flush rebuild the header a second time right
             // after the transition (visible top jump).
             _pendingHeaderRebuild = NO;
+            _pendingHeaderLayoutRefresh = NO;
             // Settle the header assignment's invalidated
             // layout before the transition starts and pin
             // to the top: otherwise the first transition
@@ -1745,7 +1783,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // their auto-translate can start from a stable page.
     [self syncDescriptionTranslation];
     if (_pendingReloadData || _pendingHeaderRebuild ||
-        _pendingSnapshot) {
+        _pendingHeaderLayoutRefresh || _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
     } else if (configChanged) {
         // Rows must reconfigure to drop the old config's
@@ -2865,6 +2903,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             controller->_rowAnimationInFlight = NO;
             if (controller->_pendingReloadData ||
                 controller->_pendingHeaderRebuild ||
+                controller->_pendingHeaderLayoutRefresh ||
                 controller->_pendingSnapshot) {
                 [controller scheduleCoalescedReloadData:NO header:NO];
             }
