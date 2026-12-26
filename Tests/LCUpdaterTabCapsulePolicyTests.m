@@ -32,10 +32,10 @@ int main(void) {
             LCNear(LCUpdaterTabCapsuleBottomOffset(84, 34), 96),
             @"capsule rests one gap above host bar top");
         // Content extra: bar clearance 84+12-34=62, plus
-        // capsule 52 and gap 12.
+        // capsule 44 and gap 12.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(84, 34),
-                   126),
+                   118),
             @"content inset clears capsule and host bar");
 
         // No host bar (dock / modal fallback): capsule 12
@@ -45,7 +45,7 @@ int main(void) {
             @"fallback capsule above safe area");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(0, 34),
-                   64),
+                   56),
             @"fallback inset is capsule plus gap");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleBottomOffset(0, 0), 12),
@@ -55,7 +55,7 @@ int main(void) {
         // bar clearance beyond capsule + gap.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(20, 34),
-                   64),
+                   56),
             @"covered overlap adds no bar clearance");
         // Negative measurements clamp instead of inverting.
         failures += LCExpect(
@@ -63,7 +63,7 @@ int main(void) {
             @"negative inputs clamp to fallback");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(-5, -1),
-                   64),
+                   56),
             @"negative inputs clamp inset");
 
         // Toast: capsule top 144 above the host bottom,
@@ -107,69 +107,16 @@ int main(void) {
             LCUpdaterTabCapsuleShouldHide(3, YES),
             @"detail plus batch hides capsule");
 
-        // Scroll-minimize accumulation: same direction
-        // adds, reversal restarts from the new delta.
+        // Geometry: 44pt touch floor, 12pt gap, width from
+        // segment count (264 for four pages, narrower for
+        // three, clamped below one).
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleAccumulateScrollDelta(
-                       10, 5),
-                   15),
-            @"scroll delta accumulates upward");
-        failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleAccumulateScrollDelta(
-                       10, -3),
-                   -3),
-            @"scroll reversal restarts accumulation");
-        failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleAccumulateScrollDelta(
-                       -10, 4),
-                   4),
-            @"scroll reversal restarts downward too");
-
-        // Decision: threshold crossing toggles, jitter
-        // inside the band keeps the state.
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(24, NO, YES, NO)
-                == LCUpdaterTabCapsuleScrollActionMinimize,
-            @"upward threshold minimizes");
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(23, NO, YES, NO)
-                == LCUpdaterTabCapsuleScrollActionNone,
-            @"below threshold keeps expanded");
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(-24, NO, YES, YES)
-                == LCUpdaterTabCapsuleScrollActionExpand,
-            @"downward threshold expands");
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(-10, NO, YES, YES)
-                == LCUpdaterTabCapsuleScrollActionNone,
-            @"below threshold keeps minimized");
-        // Top always expands, never minimizes (pull-refresh
-        // and bounce included); short lists never minimize.
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(100, YES, YES, YES)
-                == LCUpdaterTabCapsuleScrollActionExpand,
-            @"top expands minimized capsule");
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(100, YES, YES, NO)
-                == LCUpdaterTabCapsuleScrollActionNone,
-            @"top never minimizes");
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(100, NO, NO, NO)
-                == LCUpdaterTabCapsuleScrollActionNone,
-            @"short list never minimizes");
-        failures += LCExpect(
-            LCUpdaterTabCapsuleScrollDecision(100, NO, NO, YES)
-                == LCUpdaterTabCapsuleScrollActionExpand,
-            @"short list expands minimized capsule");
-
-        // Geometry constants: expanded narrower than the
-        // host bar, minimized at the 44pt touch floor with
-        // room for the selected icon+label segment.
-        failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleExpandedWidth, 320) &&
+            LCNear(LCUpdaterTabCapsuleHeight, 44) &&
             LCNear(LCUpdaterTabCapsuleGap, 12) &&
-            LCNear(LCUpdaterTabCapsuleMinimizedHeight, 44) &&
-            LCNear(LCUpdaterTabCapsuleMinimizedWidth, 264),
+            LCNear(LCUpdaterTabCapsuleWidth(4), 264) &&
+            LCNear(LCUpdaterTabCapsuleWidth(3), 216) &&
+            LCNear(LCUpdaterTabCapsuleWidth(0),
+                   LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");
 
         if (failures) {

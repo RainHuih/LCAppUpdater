@@ -4,9 +4,15 @@
 #import "LCUpdaterTabCapsulePolicy.h"
 #import <math.h>
 
-const double LCUpdaterTabCapsuleHeight = 52.0;
+const double LCUpdaterTabCapsuleHeight = 44.0;
 const double LCUpdaterTabCapsuleGap = 12.0;
-const double LCUpdaterTabCapsuleExpandedWidth = 320.0;
+
+double LCUpdaterTabCapsuleWidth(NSUInteger segmentCount) {
+    double count = segmentCount > 0 ? (double)segmentCount : 1;
+    // Selected icon+label segment plus 48pt per icon slot:
+    // 264 at four segments, 216 at three.
+    return 72.0 + 48.0 * count;
+}
 
 double LCUpdaterTabCapsuleBottomOffset(double hostBarOverlap,
                                        double safeAreaBottom) {
@@ -49,38 +55,4 @@ double LCUpdaterTabCapsuleToastBottomConstant(
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
                                    BOOL batchBarVisible) {
     return navigationDepth > 1 || batchBarVisible;
-}
-
-const double LCUpdaterTabCapsuleMinimizeThreshold = 24.0;
-const double LCUpdaterTabCapsuleMinimizedHeight = 44.0;
-const double LCUpdaterTabCapsuleMinimizedWidth = 264.0;
-
-double LCUpdaterTabCapsuleAccumulateScrollDelta(
-    double accumulated, double delta) {
-    if ((accumulated > 0 && delta < 0) ||
-        (accumulated < 0 && delta > 0)) {
-        return delta;
-    }
-    return accumulated + delta;
-}
-
-LCUpdaterTabCapsuleScrollAction
-LCUpdaterTabCapsuleScrollDecision(double accumulatedDelta,
-                                  BOOL atTop,
-                                  BOOL scrollable,
-                                  BOOL minimized) {
-    if (atTop || !scrollable) {
-        return minimized
-            ? LCUpdaterTabCapsuleScrollActionExpand
-            : LCUpdaterTabCapsuleScrollActionNone;
-    }
-    if (!minimized &&
-        accumulatedDelta >= LCUpdaterTabCapsuleMinimizeThreshold) {
-        return LCUpdaterTabCapsuleScrollActionMinimize;
-    }
-    if (minimized &&
-        accumulatedDelta <= -LCUpdaterTabCapsuleMinimizeThreshold) {
-        return LCUpdaterTabCapsuleScrollActionExpand;
-    }
-    return LCUpdaterTabCapsuleScrollActionNone;
 }
