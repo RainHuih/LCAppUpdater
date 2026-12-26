@@ -137,6 +137,16 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             source.latestVersion.displayVersion ?: @"",
             source.iconURL.absoluteString ?: @"",
             (unsigned long)match.allVersions.count]];
+        // Target build/prerelease/link render in the row
+        // and decide the action; include them so a
+        // same-display-version correction cannot dedupe.
+        keys[keys.count - 1] = [keys.lastObject
+            stringByAppendingFormat:@"|%@|%d|%@|%@",
+            source.latestVersion.buildVersion ?: @"",
+            source.latestVersion.prerelease,
+            source.latestVersion.downloadURL.absoluteString
+                ?: @"",
+            source.sourceName ?: @""];
     }
     return keys;
 }

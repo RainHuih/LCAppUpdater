@@ -259,13 +259,16 @@ int main(void) {
         // outright for being future-dated.
         failures += LCExpect(
             !LCUpdaterPreUpdateBackupDesignationExpired(
-                [now dateByAddingTimeInterval:365 * 24 * 3600],
+                [now dateByAddingTimeInterval:3600],
                 nil, now) &&
             !LCUpdaterPreUpdateBackupDesignationExpired(
                 nil,
+                [now dateByAddingTimeInterval:3600],
+                now) &&
+            LCUpdaterPreUpdateBackupDesignationExpired(
                 [now dateByAddingTimeInterval:365 * 24 * 3600],
-                now),
-            @"future designation/handoff not expired outright");
+                nil, now),
+            @"near-future clamps, far-future designation expires");
 
         // --- Prune planner honours the protected backup ---
         // Newest first: new version, backup (previous), ancient.

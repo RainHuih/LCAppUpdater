@@ -30,6 +30,26 @@ static NSError *LCUpdaterArchiveStoreSHAError(NSString *message) {
                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"archive SHA-256 mismatch"}];
 }
 
+/// A declared fact that is present but malformed (non-empty
+/// non-hex SHA, zero/fractional/negative size) must fail
+/// closed, never silently disable verification: normalizing
+/// it to nil made a source's broken digest indistinguishable
+/// from no digest at all (global review 2026-12-26). Absent
+/// (nil / empty string) stays undeclared.
+static BOOL LCUpdaterDeclaredSHA256IsMalformed(NSString *value) {
+    if (![value isKindOfClass:[NSString class]]) {
+        return value != nil;
+    }
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return trimmed.length > 0 &&
+        !LCUpdaterNormalizedDeclaredSHA256(value).length;
+}
+static BOOL LCUpdaterDeclaredSizeIsMalformed(NSNumber *value) {
+    return value != nil &&
+        !LCUpdaterNormalizedDeclaredSize(value);
+}
+
 static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entry) {
     NSMutableDictionary *copy = [entry mutableCopy];
     for (NSString *key in @[@"canonicalSourceURL", @"canonicalDownloadURL",
@@ -198,11 +218,38 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
         if (!found && [oldFile isKindOfClass:[NSString class]] &&
             [(NSString *)oldFile isEqualToString:fileName]) {
             NSMutableDictionary *merged = [old mutableCopy];
+            // Provenance/declared/actual facts are commit-time
+            // record, never metadata: this merge must not
+            // rewrite or drop them (a caller passing a whole
+            // entry dictionary could otherwise rebind the
+            // slot to another source or forge its digest).
+            // Backup designations, delete-pending, file
+            // fingerprint and the actual-identity backfill
+            // (actualBundleIdentifier/Version/Build, read from
+            // the package itself) stay updatable.
+            static NSSet<NSString *> *provenanceKeys;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                provenanceKeys = [NSSet setWithArray:@[
+                    LCUpdaterArchiveIndexSchemaKey, @"appName",
+                    @"bundleIdentifier", @"version",
+                    @"canonicalSourceURL",
+                    @"canonicalDownloadURL", @"downloadScheme",
+                    @"declaredSize", @"size", @"declaredSHA256",
+                    @"sha256", @"actualSize", @"actualSHA256",
+                    @"sourceKey", @"declaredVersion",
+                    @"declaredBuild", @"assetKey",
+                ]];
+            });
             for (NSString *key in removingKeys ?: @[]) {
-                [merged removeObjectForKey:key];
+                if (![provenanceKeys containsObject:key]) {
+                    [merged removeObjectForKey:key];
+                }
             }
             for (NSString *key in fields ?: @{}) {
-                merged[key] = fields[key];
+                if (![provenanceKeys containsObject:key]) {
+                    merged[key] = fields[key];
+                }
             }
             // The file identity itself is not updatable through here.
             merged[@"file"] = fileName;
@@ -290,12 +337,29 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     }
     // A changed trusted digest declaration conflicts with the
     // recorded facts; a changed declared size does not (advisory,
-    // warned at confirm). Invalid declarations (0, float, bad
-    // hex) are advisory noise and are dropped.
-    (void)expectedSize;
+    // warned at confirm). A present-but-malformed declaration
+    // (0/float size, bad hex) conflicts too: it must not
+    // silently disable the verification it claims to carry.
+    if (LCUpdaterDeclaredSizeIsMalformed(expectedSize) ||
+        LCUpdaterDeclaredSHA256IsMalformed(expectedSHA256)) {
+        result.status = LCUpdaterArchiveStoreLookupContentConflict;
+        return result;
+    }
     NSString *normalizedExpectedSHA = LCUpdaterNormalizedDeclaredSHA256(expectedSHA256);
     if (normalizedExpectedSHA.length &&
         [normalizedExpectedSHA caseInsensitiveCompare:record.actualSHA256] != NSOrderedSame) {
+        result.status = LCUpdaterArchiveStoreLookupContentConflict;
+        return result;
+    }
+    // Reusable means the bytes on disk still are the recorded
+    // bytes: size alone let a same-size replacement/corruption
+    // reuse (and install) under the recorded digest. Hash the
+    // actual file before offering it (global review
+    // 2026-12-26).
+    NSString *actualSHA = [self SHA256OfContainedFileAtPath:path];
+    if (!actualSHA.length ||
+        [actualSHA caseInsensitiveCompare:record.actualSHA256] !=
+            NSOrderedSame) {
         result.status = LCUpdaterArchiveStoreLookupContentConflict;
         return result;
     }
@@ -436,6 +500,19 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     int64_t actualSize = (int64_t)info.st_size;
     NSNumber *normalizedDeclaredSize = LCUpdaterNormalizedDeclaredSize(declaredSize);
     NSString *normalizedDeclaredSHA = LCUpdaterNormalizedDeclaredSHA256(declaredSHA256);
+    if (LCUpdaterDeclaredSizeIsMalformed(declaredSize) ||
+        LCUpdaterDeclaredSHA256IsMalformed(declaredSHA256)) {
+        // Present-but-malformed declared facts fail closed:
+        // archiving with the digest silently dropped would
+        // publish unverified bytes as a verified slot.
+        close(stagedFd);
+        if (!parentIsRoot) { close(parentFd); }
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreSHAError(@"declared archive metadata is malformed");
+        }
+        return NO;
+    }
     // Declared size mismatch alone never rejects the archive; it
     // is recorded as declared and warned about at confirm.
     // Declared SHA-256 below stays a hard integrity check.
@@ -625,6 +702,13 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     // source declaration, so both stay strict here.
     NSNumber *normalizedExpectedSize = LCUpdaterNormalizedDeclaredSize(expectedSize);
     NSString *normalizedExpectedSHA = LCUpdaterNormalizedDeclaredSHA256(expectedSHA256);
+    if (LCUpdaterDeclaredSizeIsMalformed(expectedSize) ||
+        LCUpdaterDeclaredSHA256IsMalformed(expectedSHA256)) {
+        if (error) {
+            *error = LCUpdaterArchiveStoreSHAError(@"selected archive metadata is malformed");
+        }
+        return NO;
+    }
     if (normalizedExpectedSize &&
         normalizedExpectedSize.longLongValue != info.st_size) {
         if (error) {

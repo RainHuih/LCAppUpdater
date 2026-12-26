@@ -117,7 +117,7 @@ static NSString *LCDiagnosticsCredentialNamePattern(void) {
            @"sid|sessid|api[_-]?key|apikey|(?:license|encryption|master|consumer|ssh|activation|"
            @"product|access|private|signing|secret)key|key|auth|session|sessionid|signature|sig|credential|"
            @"bearer|cookie|csrf|xsrf|phpsessid|jsessionid|2fa|(?:unlock|verification|activation|redemption|device|"
-           @"login|sms|one[_-]?time)[_-]?code|udid)(?:[._-][A-Za-z0-9]+)*";
+           @"login|sms|one[_-]?time)[_-]?code|udid)s?(?:[._-][A-Za-z0-9]+)*";
 }
 
 /// Host part of a URL-looking token, or nil when the token is not
@@ -719,6 +719,16 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     result = LCDiagnosticsReplace(result,
         @"\\b(code)(\\s*[:=]?\\s+)[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4}){2,}\\b",
         @"$1$2***");
+    // code: <long/mixed value> (JSON or prose), keeping
+    // short numeric status codes readable.
+    result = LCDiagnosticsReplace(result,
+        @"(\\b[\"']?codes?[\"']?\\s*[:=]\\s*[\"']?)"
+        @"(?=[A-Za-z0-9._-]*[A-Za-z])(?=[A-Za-z0-9._-]*[0-9])"
+        @"[A-Za-z0-9._-]{6,}",
+        @"$1***");
+    result = LCDiagnosticsReplace(result,
+        @"(\\b[\"']?codes?[\"']?\\s*[:=]\\s*[\"']?)[0-9]{6,}",
+        @"$1***");
     // Quoted credential fields, either quote style for the name
     // and the value: "access_token": 'value with spaces'.
     result = LCDiagnosticsReplace(result,
@@ -938,7 +948,9 @@ static BOOL LCDiagnosticsKeyLooksSecret(NSString *key) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         needles = [NSSet setWithArray:@[
-            @"token", @"secret", @"password", @"passwd", @"pwd",
+            @"token", @"tokens", @"secret", @"secrets",
+            @"password", @"passwords", @"passwd", @"pwd",
+            @"code", @"codes", @"authentication",
             @"udid", @"unlock", @"verification", @"credential",
             @"authorization", @"auth", @"session", @"cookie",
             @"signature", @"sig", @"bearer", @"apikey",

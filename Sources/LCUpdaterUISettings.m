@@ -15,6 +15,7 @@
 @property (nonatomic) BOOL allowsReselect;
 /// Clears the selection (a cancelled pop must leave the page usable).
 - (void)resetSelection;
+- (void)resetSelectionToIndex:(NSInteger)index;
 - (instancetype)initWithTitle:(NSString *)title
                        footer:(nullable NSString *)footer
                       options:(NSArray<NSString *> *)options
@@ -224,8 +225,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)resetSelection {
-    // Back to the current value's checkmark, not blank.
-    _selectedIndex = _initialSelectedIndex;
+    [self resetSelectionToIndex:_initialSelectedIndex];
+}
+- (void)resetSelectionToIndex:(NSInteger)index {
+    // Back to the applied value's checkmark, not blank.
+    _selectedIndex = index;
     if (self.isViewLoaded) {
         [self.tableView reloadData];
     }
@@ -2242,19 +2246,53 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                               (unsigned long)value))];
     }
     __weak typeof(self) weakSelf = self;
+    __block __weak LCUpdaterChoiceViewController *weakChoice = nil;
+    __block NSInteger appliedKeepCount = (NSInteger)current;
     LCUpdaterChoiceViewController *choice = [[LCUpdaterChoiceViewController alloc]
         initWithTitle:LCLocalized(@"Keep IPAs")
                footer:LCLocalized(@"None deletes every downloaded IPA after install, installed or not.")
               options:labels
         selectedIndex:(NSInteger)MIN(current, 3)
              onSelect:^(NSInteger index) {
-                 NSUserDefaults *defaults =
-                     [NSUserDefaults standardUserDefaults];
-                 [defaults setObject:@(index)
-                              forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
-                 [[LCUpdaterAppDownloadManager sharedManager] pruneArchivesNow];
-                 [weakSelf.tableView reloadData];
+                 void (^apply)(void) = ^{
+                     appliedKeepCount = index;
+                     NSUserDefaults *defaults =
+                         [NSUserDefaults standardUserDefaults];
+                     [defaults setObject:@(index)
+                                  forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
+                     [[LCUpdaterAppDownloadManager sharedManager] pruneArchivesNow];
+                     [weakSelf.tableView reloadData];
+                 };
+                 if (index >= appliedKeepCount) {
+                     apply();
+                     return;
+                 }
+                 // Lowering prunes stored archives at once:
+                 // confirm before deleting anything.
+                 UIAlertController *alert = [UIAlertController
+                     alertControllerWithTitle:LCLocalized(@"Keep Fewer IPAs?")
+                                      message:LCLocalized(@"Archived IPAs above the new limit will be deleted now.")
+                               preferredStyle:UIAlertControllerStyleAlert];
+                 [alert addAction:[UIAlertAction
+                     actionWithTitle:LCLocalized(@"Cancel")
+                               style:UIAlertActionStyleCancel
+                             handler:^(__unused UIAlertAction *a) {
+                                 [weakChoice resetSelectionToIndex:appliedKeepCount];
+                             }]];
+                 [alert addAction:[UIAlertAction
+                     actionWithTitle:LCLocalized(@"Delete")
+                               style:UIAlertActionStyleDestructive
+                             handler:^(__unused UIAlertAction *a) {
+                                 apply();
+                             }]];
+                 UIViewController *host = weakChoice ?: weakSelf;
+                 if (host) {
+                     LCUpdaterPresentFromHost(host, alert);
+                 } else {
+                     [weakChoice resetSelectionToIndex:appliedKeepCount];
+                 }
              }];
+    weakChoice = choice;
     [self.navigationController pushViewController:choice animated:YES];
 }
 - (void)pickLanguage {

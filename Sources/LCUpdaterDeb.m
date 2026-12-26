@@ -6,12 +6,20 @@
 #import <zlib.h>
 #import <string.h>
 #import <stdlib.h>
+#import <limits.h>
 #import <sys/stat.h>
 
 NSString * const LCUpdaterDebErrorDomain = @"LCAppUpdater.Deb";
 // A01/A09: hard caps so a malicious .deb cannot exhaust memory/disk.
+// The whole-file cap (member cap + ar/control slack, matching the
+// capped asset download) also bounds callers that read a local
+// .deb into memory without a ceiling of their own. Member and
+// extracted-dylib bytes are referenced no-copy (below), so peak
+// memory is the input plus, for gzip, the decompressed tar —
+// not input + member copy + tar + dylib copy (~768 MB at cap).
 static const NSUInteger kLCDebMaxMemberBytes = 256 * 1024 * 1024;
 static const NSUInteger kLCDebMaxGunzipBytes = 256 * 1024 * 1024;
+static const NSUInteger kLCDebMaxDebBytes = 272 * 1024 * 1024;
 
 static NSError *LCDebError(LCUpdaterDebError code, NSString *message) {
     // Callers pass the English key; localize here so every .deb error
@@ -68,8 +76,13 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
         if (![rawName isEqualToString:@"//"] && [rawName hasSuffix:@"/"]) {
             rawName = [rawName substringToIndex:rawName.length - 1];
         }
-        long long size = strtoll([LCDebTrimField(header + 48, 10) UTF8String], NULL, 10);
-        if (size < 0 || (NSUInteger)size > kLCDebMaxMemberBytes || offset + 60 + (NSUInteger)size > length) {
+        // Strict decimal size: strtoll alone reads "12x" as 12
+        // and "" as 0, desyncing the member walk from the file.
+        NSString *sizeField = LCDebTrimField(header + 48, 10);
+        char *sizeEnd = NULL;
+        long long size = strtoll(sizeField.UTF8String, &sizeEnd, 10);
+        if (!sizeField.length || !sizeEnd || *sizeEnd != '\0' ||
+            size < 0 || (NSUInteger)size > kLCDebMaxMemberBytes || offset + 60 + (NSUInteger)size > length) {
             if (error) {
                 *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
                                     @"Corrupt .deb file.");
@@ -82,13 +95,21 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
         NSUInteger nameLength = 0;
         if ([rawName hasPrefix:@"#1/"]) {
             long long parsedNameLength = strtoll([[rawName substringFromIndex:3] UTF8String], NULL, 10);
-            nameLength = parsedNameLength > 0 ? (NSUInteger)parsedNameLength : 0;
-            if (nameLength > 0 && nameLength <= (NSUInteger)size) {
-                name = [[NSString alloc] initWithBytes:bytes + dataOffset
-                                                  length:nameLength
-                                                encoding:NSUTF8StringEncoding] ?: rawName;
-                dataOffset += nameLength;
+            if (parsedNameLength <= 0 ||
+                parsedNameLength > size) {
+                // A name length outside the member is corrupt,
+                // not a member to skip under its raw "#1/" name.
+                if (error) {
+                    *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                        @"Corrupt .deb file.");
+                }
+                return nil;
             }
+            nameLength = (NSUInteger)parsedNameLength;
+            name = [[NSString alloc] initWithBytes:bytes + dataOffset
+                                              length:nameLength
+                                            encoding:NSUTF8StringEncoding] ?: rawName;
+            dataOffset += nameLength;
         } else if ([rawName hasPrefix:@"/"] && rawName.length > 1 && gnuNameTable) {
             // GNU long name: "/<offset>" into the "//" string table.
             long long parsedOffset = strtoll([[rawName substringFromIndex:1] UTF8String], NULL, 10);
@@ -96,7 +117,12 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
             if (tableOffset < gnuNameTable.length) {
                 const uint8_t *table = gnuNameTable.bytes;
                 NSUInteger end = tableOffset;
-                while (end < gnuNameTable.length && table[end] != '\n' && table[end] != '/') {
+                // Entries end "/\n"; a '/' inside the name is
+                // part of it, so only stop at the terminator.
+                while (end < gnuNameTable.length && table[end] != '\n' &&
+                       !(table[end] == '/' &&
+                         end + 1 < gnuNameTable.length &&
+                         table[end + 1] == '\n')) {
                     end++;
                 }
                 name = [[NSString alloc] initWithBytes:table + tableOffset
@@ -104,8 +130,18 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
                                                 encoding:NSUTF8StringEncoding] ?: rawName;
             }
         }
-        NSData *memberData = [NSData dataWithBytes:bytes + dataOffset
-                                            length:(NSUInteger)size - (dataOffset - (offset + 60))];
+        if (![name isEqualToString:@"//"] &&
+            [name hasSuffix:@"/"]) {
+            name = [name substringToIndex:name.length - 1];
+        }
+        // No-copy: the member is a slice of debData, which the
+        // caller keeps alive for the whole extraction (see
+        // LCUpdaterDebExtractDylibs). Copying it doubled the
+        // peak for a plain-tar .deb.
+        NSData *memberData = [[NSData alloc]
+            initWithBytesNoCopy:(void *)(bytes + dataOffset)
+                         length:(NSUInteger)size - (dataOffset - (offset + 60))
+                   freeWhenDone:NO];
         if ([name isEqualToString:@"//"]) {
             gnuNameTable = memberData;
         } else if ([name isEqualToString:@"data.tar.gz"] || [name isEqualToString:@"data.tar"]) {
@@ -210,6 +246,93 @@ static long long LCDebOctal(const uint8_t *bytes, NSUInteger length) {
     return value;
 }
 
+/// NUL-terminated header field (name/prefix): read to the first
+/// NUL, not the whole field — trimming NULs off both ends left
+/// interior NULs in a name shorter than its field. Non-UTF-8
+/// bytes fall back to Latin-1 so the ".dylib" suffix still
+/// matches instead of the entry silently vanishing.
+static NSString *LCDebTarField(const uint8_t *bytes, NSUInteger length) {
+    NSUInteger end = 0;
+    while (end < length && bytes[end] != 0) {
+        end++;
+    }
+    return [[NSString alloc] initWithBytes:bytes
+                                    length:end
+                                  encoding:NSUTF8StringEncoding] ?:
+        [[NSString alloc] initWithBytes:bytes
+                                 length:end
+                               encoding:NSISOLatin1StringEncoding] ?:
+        @"";
+}
+
+/// Parse a pax extended header ('x') for the two overrides that
+/// change how the NEXT entry is read: path (long name the ustar
+/// header only truncates) and size (the header size field is a
+/// placeholder). Records are "<len> <key>=<value>\n" with len
+/// covering the whole record. Unknown keys (atime, SCHILY.*…)
+/// are ignored; a malformed record stops the parse and keeps
+/// whatever was already read, matching the old skip-the-header
+/// behavior instead of rejecting a readable .deb.
+static void LCDebParsePax(const uint8_t *bytes, NSUInteger length,
+                          NSString **outName, long long *outSize) {
+    NSUInteger offset = 0;
+    while (offset < length) {
+        NSUInteger space = offset;
+        while (space < length && bytes[space] != ' ' &&
+               space - offset < 20) {
+            space++;
+        }
+        if (space >= length || bytes[space] != ' ' ||
+            space == offset || space - offset > 10) {
+            return;
+        }
+        long long recordLength = 0;
+        for (NSUInteger i = offset; i < space; i++) {
+            if (bytes[i] < '0' || bytes[i] > '9') {
+                return;
+            }
+            recordLength = recordLength * 10 + (bytes[i] - '0');
+        }
+        if (recordLength < (long long)(space - offset + 2) ||
+            offset + (NSUInteger)recordLength > length ||
+            bytes[offset + (NSUInteger)recordLength - 1] != '\n') {
+            return;
+        }
+        NSUInteger recordEnd = offset + (NSUInteger)recordLength - 1;
+        NSUInteger equals = space + 1;
+        while (equals < recordEnd && bytes[equals] != '=') {
+            equals++;
+        }
+        if (equals < recordEnd) {
+            NSString *key = LCDebTarField(bytes + space + 1,
+                                          equals - space - 1);
+            NSUInteger valueLength = recordEnd - equals - 1;
+            if ([key isEqualToString:@"path"] &&
+                valueLength > 0 && valueLength <= 4096) {
+                *outName = LCDebTarField(bytes + equals + 1,
+                                         valueLength);
+            } else if ([key isEqualToString:@"size"] &&
+                       valueLength > 0 && valueLength <= 19) {
+                long long value = 0;
+                BOOL valid = YES;
+                for (NSUInteger i = 0; i < valueLength; i++) {
+                    uint8_t c = bytes[equals + 1 + i];
+                    if (c < '0' || c > '9' ||
+                        value > (LLONG_MAX - (c - '0')) / 10) {
+                        valid = NO;
+                        break;
+                    }
+                    value = value * 10 + (c - '0');
+                }
+                if (valid) {
+                    *outSize = value;
+                }
+            }
+        }
+        offset += (NSUInteger)recordLength;
+    }
+}
+
 static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
                                                          NSString *directory,
                                                          NSError **error) {
@@ -219,6 +342,8 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
     NSMutableSet<NSString *> *usedNames = [NSMutableSet set];
     NSUInteger offset = 0;
     NSString *pendingLongName = nil;
+    NSString *pendingPaxName = nil;
+    long long pendingPaxSize = -1;
     while (offset + 512 <= length) {
         const uint8_t *header = bytes + offset;
         BOOL allZero = YES;
@@ -239,32 +364,42 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
             }
             return nil;
         }
+        char typeflag = (char)header[156];
+        // A pax header describes the next file entry, not the
+        // next header of any kind: keep it pending across
+        // 'x'/'g'/'L'/'K' metadata entries.
+        NSString *paxName = nil;
+        if (typeflag != 'x' && typeflag != 'g' &&
+            typeflag != 'L' && typeflag != 'K') {
+            paxName = pendingPaxName;
+            if (pendingPaxSize >= 0) {
+                size = pendingPaxSize;
+            }
+            pendingPaxName = nil;
+            pendingPaxSize = -1;
+        }
         NSUInteger dataOffset = offset + 512;
-        if (dataOffset + (NSUInteger)size > length) {
+        if (size < 0 || (NSUInteger)size > length ||
+            dataOffset + (NSUInteger)size > length) {
             if (error) {
                 *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
                                     @"Corrupt .deb file.");
             }
             return nil;
         }
-        char typeflag = (char)header[156];
         NSString *name = nil;
-        if (pendingLongName.length) {
+        if (pendingLongName.length && typeflag != 'x' &&
+            typeflag != 'g' && typeflag != 'L' &&
+            typeflag != 'K') {
             name = pendingLongName;
             pendingLongName = nil;
+        } else if (paxName.length) {
+            name = paxName;
         } else {
-            NSString *shortName = [[NSString alloc] initWithBytes:header
-                                                            length:100
-                                                          encoding:NSUTF8StringEncoding];
-            shortName = [shortName stringByTrimmingCharactersInSet:
-                [NSCharacterSet characterSetWithCharactersInString:@"\0"]];
+            NSString *shortName = LCDebTarField(header, 100);
             BOOL isUstar = (memcmp(header + 257, "ustar", 5) == 0);
             if (isUstar && header[345] != 0) {
-                NSString *prefix = [[NSString alloc] initWithBytes:header + 345
-                                                            length:155
-                                                          encoding:NSUTF8StringEncoding];
-                prefix = [prefix stringByTrimmingCharactersInSet:
-                    [NSCharacterSet characterSetWithCharactersInString:@"\0"]];
+                NSString *prefix = LCDebTarField(header + 345, 155);
                 if (prefix.length) {
                     name = [prefix stringByAppendingFormat:@"/%@", shortName];
                 } else {
@@ -274,19 +409,30 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
                 name = shortName;
             }
         }
-        if (typeflag == 'L') {
+        if (typeflag == 'x') {
+            // Pax extended header: path/size overrides for the
+            // next entry (bsdtar writes these for long names;
+            // skipping them lost the .dylib suffix or desynced
+            // the walk on a placeholder header size).
+            LCDebParsePax(bytes + dataOffset, (NSUInteger)size,
+                          &pendingPaxName, &pendingPaxSize);
+        } else if (typeflag == 'L') {
             if (size > 4096) {
                 if (error) { *error = LCDebError(LCUpdaterDebErrorCorruptArchive, @"Corrupt .deb file."); }
                 return nil;
             }
             // GNU longname: the data is the next entry's full name.
-            pendingLongName = [[NSString alloc] initWithBytes:bytes + dataOffset
-                                                       length:(NSUInteger)size
-                                                     encoding:NSUTF8StringEncoding];
-            pendingLongName = [pendingLongName stringByTrimmingCharactersInSet:
-                [NSCharacterSet characterSetWithCharactersInString:@"\0"]];
-        } else if (typeflag == '0' || typeflag == '\0') {
-            if ([name.lowercaseString hasSuffix:@".dylib"]) {
+            pendingLongName = LCDebTarField(bytes + dataOffset,
+                                            (NSUInteger)size);
+        } else if (typeflag == '0' || typeflag == '\0' ||
+                   typeflag == '7') {
+            // '7' is a contiguous regular file. A trailing
+            // slash on a regular entry is writer noise.
+            while ([name hasSuffix:@"/"]) {
+                name = [name substringToIndex:name.length - 1];
+            }
+            if ([name.lowercaseString hasSuffix:@".dylib"] &&
+                name.lastPathComponent.length > @".dylib".length) {
                 if (extracted.count >= 64) {
                     if (error) { *error = LCDebError(LCUpdaterDebErrorCorruptArchive, @"Corrupt .deb file."); }
                     return nil;
@@ -309,8 +455,13 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
                     if (error) { *error = LCDebError(LCUpdaterDebErrorCorruptArchive, @"Corrupt .deb file."); }
                     return nil;
                 }
-                NSData *content = [NSData dataWithBytes:bytes + dataOffset
-                                                  length:(NSUInteger)size];
+                // No-copy slice of tarData (retained by the
+                // caller for the whole extraction); the atomic
+                // write below is synchronous.
+                NSData *content = [[NSData alloc]
+                    initWithBytesNoCopy:(void *)(bytes + dataOffset)
+                                 length:(NSUInteger)size
+                           freeWhenDone:NO];
                 // A05: known-insufficient free space fails before
                 // the atomic write (unknown free space proceeds).
                 NSDictionary *fsAttrs = [[NSFileManager defaultManager]
@@ -350,6 +501,17 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
 
 NSArray<NSString *> * _Nullable LCUpdaterDebExtractDylibs(NSData *debData,
                                                             NSError **error) {
+    if (![debData isKindOfClass:[NSData class]] ||
+        debData.length > kLCDebMaxDebBytes) {
+        if (error) {
+            *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                @"Corrupt .deb file.");
+        }
+        return nil;
+    }
+    // tarData (and, for plain tar, every extracted slice) is a
+    // no-copy view into debData: keep it alive past extraction.
+    NSData *keepAlive = debData;
     NSError *dataError = nil;
     NSData *tarData = LCDebDataMember(debData, &dataError);
     if (!tarData) {
@@ -389,6 +551,7 @@ NSArray<NSString *> * _Nullable LCUpdaterDebExtractDylibs(NSData *debData,
     }
     NSError *tarError = nil;
     NSArray<NSString *> *extracted = LCDebExtractTar(tar, directory, &tarError);
+    (void)keepAlive.length;
     if (!extracted) {
         [[NSFileManager defaultManager] removeItemAtPath:directory error:nil];
         if (error) {

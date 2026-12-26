@@ -2375,8 +2375,15 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [self finishLocalImportWithGuardHolder:nil];
         return;
     }
+    __block BOOL importFinished = NO;
     void (^finish)(void) = ^{
-        [weakSelf finishLocalImportWithGuardHolder:guardHolder];
+        if (importFinished) { return; }
+        importFinished = YES;
+        // Release the guard even when the page is gone:
+        // finishLocalImport on a nil weakSelf used to
+        // strand the folder guard until process restart.
+        LCUpdaterEndWaitingOperation(guardHolder);
+        [weakSelf finishLocalImportWithGuardHolder:nil];
     };
     // Duplicate .dylib: offer enable/check/replace instead of
     // the exists-error (or an enabled twin beside a disabled

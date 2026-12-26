@@ -185,7 +185,12 @@ BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
     return [NSString stringWithFormat:@"%@/%@", self.owner ?: @"", self.repo ?: @""];
 }
 - (NSURL *)pageURL {
-    return [NSURL URLWithString:[NSString stringWithFormat:@"https://github.com/%@/%@", self.owner, self.repo]];
+    NSCharacterSet *allowed =
+        [NSCharacterSet URLPathAllowedCharacterSet];
+    return [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://github.com/%@/%@",
+        [self.owner ?: @"" stringByAddingPercentEncodingWithAllowedCharacters:allowed],
+        [self.repo ?: @"" stringByAddingPercentEncodingWithAllowedCharacters:allowed]]];
 }
 - (NSDictionary *)dictionaryValue {
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
@@ -210,14 +215,33 @@ BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
     }
     NSString *owner = LCSafeString(d[@"owner"]);
     NSString *repo = LCSafeString(d[@"repo"]);
-    if (owner.length == 0 || repo.length == 0) {
+    // Stored/synced dictionaries are untrusted input: apply
+    // the same charset rules as parseInput so a crafted
+    // owner like "x/../../user" cannot splice a different
+    // api.github.com endpoint into token-bearing requests
+    // (global review 2026-12-26).
+    NSString *validatedOwner = nil;
+    NSString *validatedRepo = nil;
+    if (![self parseInput:[NSString stringWithFormat:@"%@/%@",
+                              owner ?: @"", repo ?: @""]
+                    owner:&validatedOwner
+                     repo:&validatedRepo] ||
+        ![validatedOwner isEqualToString:owner] ||
+        ![validatedRepo isEqualToString:repo]) {
+        return nil;
+    }
+    if (owner.length > 39 || repo.length > 100) {
         return nil;
     }
     LCGitHubRepo *item = [[LCGitHubRepo alloc] init];
     item.owner = owner;
     item.repo = repo;
-    item.bundleIdentifier = LCSafeString(d[@"bundleIdentifier"]);
-    item.displayName = LCSafeString(d[@"displayName"]);
+    NSString *bundleID = LCSafeString(d[@"bundleIdentifier"]);
+    item.bundleIdentifier = bundleID.length > 256
+        ? [bundleID substringToIndex:256] : bundleID;
+    NSString *displayName = LCSafeString(d[@"displayName"]);
+    item.displayName = displayName.length > 256
+        ? [displayName substringToIndex:256] : displayName;
     return item;
 }
 + (BOOL)parseInput:(NSString *)input owner:(NSString **)owner repo:(NSString **)repo {

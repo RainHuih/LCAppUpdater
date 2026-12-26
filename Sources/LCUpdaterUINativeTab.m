@@ -117,6 +117,18 @@ static CGSize LCUpdaterCapsuleTopWindowSize;
 static BOOL LCUpdaterCapsuleTopPublisherVisible;
 static BOOL LCUpdaterTabCapsuleScrollHidden;
 
+static void LCUpdaterUnregisterTabCapsuleView(UIView *view) {
+    if (!view) { return; }
+    [LCUpdaterRegisteredTabCapsuleViews removeObject:view];
+    if (LCUpdaterRegisteredTabCapsuleView == view) {
+        LCUpdaterRegisteredTabCapsuleView =
+            LCUpdaterRegisteredTabCapsuleViews.anyObject;
+    }
+    if (!LCUpdaterRegisteredTabCapsuleViews.count) {
+        LCUpdaterTabCapsuleHiddenForBatchBar = NO;
+        LCUpdaterTabCapsuleScrollHidden = NO;
+    }
+}
 void LCUpdaterRegisterTabCapsuleView(UIView *view) {
     if (!LCUpdaterRegisteredTabCapsuleViews) {
         LCUpdaterRegisteredTabCapsuleViews =
@@ -979,6 +991,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    // DisplayLink retains its target; never let the
+    // diagnostic link keep a disappearing container alive.
+    [_frameTimingLink invalidate];
+    _frameTimingLink = nil;
+    _frameTimingScrollView = nil;
     // Host tab switch: retain the published top and do
     // NOT refresh — a visible toast must not move, and
     // returning republishes the same value (Hui video
@@ -1004,9 +1021,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (LCUpdaterTabCapsuleScrollHandler == self) {
         LCUpdaterRegisterTabCapsuleScrollHandler(nil);
     }
-    if (LCUpdaterRegisteredTabCapsuleView == _tabCapsuleView) {
-        LCUpdaterRegisterTabCapsuleView(nil);
-    }
+    LCUpdaterUnregisterTabCapsuleView(_tabCapsuleView);
+    [_frameTimingLink invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (_observingPluginTabs) {
         [_pluginTabs removeObserver:self
@@ -2125,6 +2141,9 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
 }
 - (id)guardedSelectedTab:(id)tab forHost:(UITabBarController *)host {
+    if (_hostTabBarController && host != _hostTabBarController) {
+        return tab;
+    }
     if (LCUpdaterSourcesOverlayHideTweaksEnabled() && tab &&
         [self isTweaksNativeTabTitle:
             [self nativeTabTitleOfTab:tab]]) {
@@ -2151,6 +2170,9 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (UIViewController *)guardedSelectedViewController:
     (UIViewController *)controller
     forHost:(UITabBarController *)host {
+    if (_hostTabBarController && host != _hostTabBarController) {
+        return controller;
+    }
     if (LCUpdaterSourcesOverlayHideTweaksEnabled() && controller &&
         [self isTweaksHostController:controller]) {
         NSUInteger sourcesIndex =
@@ -4121,6 +4143,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         [_nativeTabContainer.view removeFromSuperview];
         _nativeTabContainer.view.layer.cornerRadius = 0;
     }
+    // Detached container is kept for reuse; its capsule
+    // must leave the registry or toast anchoring counts a
+    // capsule that is not on screen.
+    LCUpdaterUnregisterTabCapsuleView(
+        _nativeTabContainer.tabCapsuleView);
     _sourcesOverlayAttached = NO;
     _sourcesOverlayHostController = nil;
     _nativePreparedForSelection = NO;
@@ -4147,8 +4174,21 @@ static void *LCUpdaterPluginTabsKVOContext =
          tabs == (UITabBarController *)
              _nativeTabContainer.pluginTabs) ||
         [self isOwnNativeTabCandidate:tabs] ||
+        (_hostTabBarController && tabs != _hostTabBarController) ||
         [self sourcesIndexInNativeTabs:incoming] == NSNotFound) {
         return nil;
+    }
+    // Foreign bar with Sources+Tweaks titles is not the LC
+    // host: require >=3 canonical LC titles (Apps/Sources/
+    // Tweaks/Settings) before filtering anything out.
+    {
+        NSMutableSet<NSString *> *canonical = [NSMutableSet set];
+        for (id tab in incoming) {
+            NSString *title = [self canonicalNativeHostTitle:
+                [self nativeTabTitleOfTab:tab]];
+            if (title) { [canonical addObject:title]; }
+        }
+        if (canonical.count < 3) { return nil; }
     }
     NSUInteger tweaksIndex =
         [self tweaksIndexInNativeTabs:incoming];
@@ -4178,7 +4218,10 @@ static void *LCUpdaterPluginTabsKVOContext =
         (_nativeTabContainer &&
          tabs == (UITabBarController *)
              _nativeTabContainer.pluginTabs) ||
-        [self sourcesIndexInControllers:incoming] == NSNotFound) {
+        (_hostTabBarController && tabs != _hostTabBarController) ||
+        [self sourcesIndexInControllers:incoming] == NSNotFound ||
+        [self knownTopLevelHostTabCountForControllers:incoming
+                                                items:nil] < 3) {
         return nil;
     }
     for (UIViewController *controller in incoming) {

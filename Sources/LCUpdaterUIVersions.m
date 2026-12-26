@@ -2612,6 +2612,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         if (bundleRow) {
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
             cell.detailTextLabel.text = _bundleIdentifier;
+            cell.accessibilityLabel = LCLocalizedFormat(
+                @"Copy bundle ID %@", _bundleIdentifier);
         } else {
             LCSourceVersion *latest = [self latestDownloadableVersion];
             cell.textLabel.text = LCLocalized(@"Copy Latest IPA Link");
@@ -2647,8 +2649,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCUpdaterVersionCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ver" forIndexPath:indexPath];
     NSInteger versionIndex = [self versionIndexForDisplayRow:indexPath.row];
     if (versionIndex < 0 || versionIndex >= (NSInteger)_versions.count) {
-        // Stale row index (model shrank under a cached count):
-        // render blank; the coalesced reload is already queued.
+        // Stale row index (model shrank under a cached
+        // count): blank the reused cell instead of showing
+        // the previous row; reload is already queued.
+        cell.versionLabel.text = nil;
+        cell.badgeLabel.hidden = YES;
+        cell.metaLabel.text = nil;
+        cell.metaLabel.hidden = YES;
+        cell.notesLabel.attributedText = nil;
+        cell.notesLabel.hidden = YES;
+        [cell setNotesExpanded:NO hasMore:NO];
+        [cell setTranslateTitle:nil];
+        cell.actionButton.hidden = YES;
+        cell.actionButton.enabled = NO;
+        cell.actionButton.accessibilityLabel = nil;
+        cell.actionHandler = nil;
+        cell.expandHandler = nil;
+        cell.translateHandler = nil;
+        cell.accessibilityLabel = nil;
         [self scheduleCoalescedReloadData:YES header:NO];
         return cell;
     }

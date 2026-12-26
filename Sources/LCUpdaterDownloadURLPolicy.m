@@ -271,6 +271,9 @@ NSString *LCUpdaterDiagnosticSourceOrigin(NSURL *url) {
     components.password = nil;
     components.query = nil;
     components.fragment = nil;
+    // Origin means origin: path can embed secrets
+    // (/unlock/<code>/apps.json) and this string is logged.
+    components.path = @"";
     if ([components.scheme.lowercaseString isEqualToString:@"file"]) {
         return @"file://<local>";
     }

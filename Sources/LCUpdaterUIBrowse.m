@@ -463,10 +463,22 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
 static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSArray<LCSourceApp *> *entries,
     NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroups,
-    NSString *metrics) {
+    NSString *metrics,
+    NSArray<LCInstalledApp *> *installedApps) {
     NSMutableArray<NSString *> *keys =
-        [NSMutableArray arrayWithCapacity:entries.count + 1];
+        [NSMutableArray arrayWithCapacity:entries.count + 2];
     [keys addObject:metrics ?: @""];
+    // Installed state drives Update/Current/Reinstall and
+    // the rendered installed version: an install landing
+    // with unchanged source data must not dedupe away.
+    NSMutableString *installedKey = [NSMutableString string];
+    for (LCInstalledApp *installed in installedApps ?: @[]) {
+        [installedKey appendFormat:@"%@=%@/%@;",
+            installed.bundleIdentifier.lowercaseString ?: @"",
+            installed.version ?: @"",
+            installed.buildVersion ?: @""];
+    }
+    [keys addObject:installedKey];
     for (LCSourceApp *app in entries) {
         LCSourceVersion *latest = app.latestVersion;
         NSMutableString *key = [NSMutableString stringWithFormat:
@@ -478,6 +490,10 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             app.sourceName ?: @"", app.developerName ?: @"",
             app.locked, latest.prerelease,
             (unsigned long)app.versions.count];
+        [key appendFormat:@"|%@|%@|%@",
+            latest.downloadURL.absoluteString ?: @"",
+            latest.version ?: @"",
+            latest.releaseDate ?: @""];
         NSString *bundle =
             LCTrimmedBundleIdentifier(app.bundleIdentifier)
                 .lowercaseString;
@@ -2658,7 +2674,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         @"mergedGroups": mergedGroupsResult ?: @{},
         @"entryKeys": LCUpdaterBrowseEntryKeys(sortedEntries),
         @"entryContentKeys": LCUpdaterBrowseEntryContentKeys(
-            sortedEntries, mergedGroupsResult, metricsKey),
+            sortedEntries, mergedGroupsResult, metricsKey,
+            snapshot.installedApps),
         @"nameSorted": nameSorted ?: @[],
         @"sources": sources ?: @[],
     };
@@ -4062,6 +4079,19 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 /// page after the refresh. Detection failure also adds
 /// normally: the refresh guidance is the fallback, never a
 /// blocked import.
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (self.isBeingDismissed ||
+        self.navigationController.isBeingDismissed ||
+        self.isMovingFromParentViewController) {
+        // Cancel/swipe during repo detection: never leave
+        // the sheet permanently in checking state if this
+        // controller is retained/re-presented.
+        if (_checkingRepo) {
+            [self setCheckingRepo:NO];
+        }
+    }
+}
 - (void)confirm {
     if (_checkingRepo) {
         return;
@@ -4104,6 +4134,7 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     [[LCUpdaterService sharedService] checkGitHubRepoAssets:repo
         completion:^(LCUpdaterRepoAssetOptions assets, NSError *error) {
         LCUpdaterAddSourceViewController *controller = weakSelf;
+        [controller setCheckingRepo:NO];
         if (!controller || !controller.view.window ||
             controller.isBeingDismissed ||
             controller.navigationController.isBeingDismissed) {
@@ -4112,7 +4143,6 @@ LCUpdaterDetectSourcesInText(NSString *text) {
             // would lose it (or resurrect the sheet).
             return;
         }
-        [controller setCheckingRepo:NO];
         if (error) {
             [controller addEntries:@[entry]];
             return;
@@ -4140,12 +4170,12 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     [[LCUpdaterService sharedService] checkGitHubRepoAssets:repo
         completion:^(LCUpdaterRepoAssetOptions assets, NSError *error) {
         LCUpdaterAddSourceViewController *controller = weakSelf;
+        [controller setCheckingRepo:NO];
         if (!controller || !controller.view.window ||
             controller.isBeingDismissed ||
             controller.navigationController.isBeingDismissed) {
             return;
         }
-        [controller setCheckingRepo:NO];
         BOOL hasTweak = error != nil ||
             (assets & LCUpdaterRepoAssetTweak) != 0;
         NSString *message = hasTweak

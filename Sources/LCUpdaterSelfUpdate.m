@@ -53,7 +53,7 @@ typedef BOOL (*LCLaunchClassicImp)(id, SEL, BOOL);
 static const NSUInteger LCUpdaterReleasePageSize = 100;
 static const NSUInteger LCUpdaterReleaseMaxPages = 5;
 static const NSTimeInterval LCUpdaterReleasePageCacheTTL = 60;
-static const NSUInteger LCUpdaterReleasePageCacheLimit = 200;
+static const NSUInteger LCUpdaterReleasePageCacheLimit = 40; // parsed object graphs; 200 was GB-scale
 /// 1.5.16: how long GitHub checks stay paused after a rate limit.
 static const NSTimeInterval LCUpdaterGitHubRateLimitBackoff = 15 * 60;
 static NSString * const LCUpdaterGitHubRateLimitedUntilKey = @"LCAppUpdaterGitHubRateLimitedUntil";
@@ -335,13 +335,25 @@ static NSString *LCNormalizeRepo(NSString *input) {
                 [clean addObject:part];
             }
         }
-        if (clean.count >= 2) {
-            candidate = [NSString stringWithFormat:@"%@/%@", clean[0], [clean[1] stringByDeletingPathExtension]];
+        if (clean.count >= 2 &&
+            [url.scheme.lowercaseString isEqualToString:@"https"]) {
+            // Only exact .git suffix: stringByDeletingPathExtension
+            // turned my.repo into my (different repo).
+            NSString *repoPart = clean[1];
+            if ([repoPart hasSuffix:@".git"]) {
+                repoPart = [repoPart substringToIndex:repoPart.length - 4];
+            }
+            candidate = [NSString stringWithFormat:@"%@/%@", clean[0], repoPart];
         }
     }
     NSArray *parts = [candidate componentsSeparatedByString:@"/"];
     NSRegularExpression *ok = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9._-]+$" options:0 error:nil];
     if (parts.count == 2 &&
+        ![parts[0] isEqualToString:@"."] &&
+        ![parts[0] isEqualToString:@".."] &&
+        ![parts[1] isEqualToString:@"."] &&
+        ![parts[1] isEqualToString:@".."] &&
+        parts[0].length <= 39 && parts[1].length <= 100 &&
         [ok numberOfMatchesInString:parts[0] options:0 range:NSMakeRange(0, [parts[0] length])] > 0 &&
         [ok numberOfMatchesInString:parts[1] options:0 range:NSMakeRange(0, [parts[1] length])] > 0) {
         return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
@@ -418,7 +430,15 @@ static NSString *LCNormalizeRepo(NSString *input) {
 
 + (nullable NSDate *)gitHubRateLimitedUntil {
     id stored = [[NSUserDefaults standardUserDefaults] objectForKey:LCUpdaterGitHubRateLimitedUntilKey];
-    return [stored isKindOfClass:[NSDate class]] ? stored : nil;
+    if (![stored isKindOfClass:[NSDate class]]) {
+        return nil;
+    }
+    // Clamp: a far-future stored date (tamper/clock change)
+    // must not pause checks forever.
+    NSDate *cap = [NSDate dateWithTimeIntervalSinceNow:
+                       LCUpdaterGitHubRateLimitBackoff];
+    return [(NSDate *)stored compare:cap] == NSOrderedDescending
+        ? cap : stored;
 }
 
 + (void)noteGitHubRateLimited {
@@ -1518,6 +1538,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 
 - (BOOL)beginInstallForDestination:(NSString *)destination {
     if (!destination.length) { return NO; }
+    destination = destination.stringByStandardizingPath;
     [_stateLock lock];
     BOOL busy = [_installDestinations containsObject:destination];
     if (!busy) { [_installDestinations addObject:destination]; }
@@ -1526,6 +1547,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 }
 - (void)endInstallForDestination:(NSString *)destination {
     if (!destination.length) { return; }
+    destination = destination.stringByStandardizingPath;
     [_stateLock lock];
     [_installDestinations removeObject:destination];
     [_stateLock unlock];
@@ -1604,6 +1626,54 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // payload cannot point the installer (or its token-bearing
     // redirect chain) at an arbitrary or cleartext URL. The
     // mandatory digest above still gates the bytes themselves.
+    // Repo binding (review 2026-12-26): digest+host alone
+    // let a tampered persisted offer install ANY GitHub
+    // asset with its own self-consistent digest. URLs must
+    // belong to the fixed repo for the current channel,
+    // prerelease only on beta/dev, isNewer recomputed.
+    {
+        NSInteger channel = LCUpdaterSelfUpdateChannel();
+        NSString *expectedRepo = channel == 2
+            ? LCUpdaterDevRepo : LCUpdaterSelfUpdateDefaultRepo;
+        BOOL bound = LCUpdaterSelfUpdateVersionIsNewer(
+            self.installedVersion, info.version) &&
+            (!info.isPrerelease || channel > 0);
+        for (NSURL *candidate in
+             @[info.apiAssetURL ?: [NSURL new],
+               info.browserDownloadURL ?: [NSURL new]]) {
+            if (!candidate.host.length) { continue; }
+            if (candidate.user.length || candidate.password.length ||
+                candidate.query.length || candidate.fragment.length) {
+                bound = NO;
+                break;
+            }
+            NSString *path = candidate.path ?: @"";
+            if ([candidate.host.lowercaseString
+                    isEqualToString:@"api.github.com"]) {
+                NSString *prefix = [NSString stringWithFormat:
+                    @"/repos/%@/releases/assets/", expectedRepo];
+                NSString *assetID = [path hasPrefix:prefix]
+                    ? [path substringFromIndex:prefix.length] : @"";
+                bound = bound && assetID.length &&
+                    [assetID rangeOfCharacterFromSet:
+                        [[NSCharacterSet decimalDigitCharacterSet]
+                            invertedSet]].location == NSNotFound;
+            } else if ([candidate.host.lowercaseString
+                           isEqualToString:@"github.com"]) {
+                NSString *prefix = [NSString stringWithFormat:
+                    @"/%@/releases/download/", expectedRepo];
+                bound = bound && [path hasPrefix:prefix] &&
+                    [path.lowercaseString hasSuffix:@".dylib"];
+            } else {
+                bound = NO;
+            }
+            if (!bound) { break; }
+        }
+        if (!bound) {
+            done(NO, LCLocalized(@"No installable update is available. Check for an update first."), NO);
+            return;
+        }
+    }
     NSURL *assetURL = info.apiAssetURL ?: info.browserDownloadURL;
     {
         NSString *host = assetURL.host.lowercaseString;
@@ -1626,6 +1696,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // session -> delegate -> completion-block -> session retain cycle).
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     config.timeoutIntervalForRequest = 30;
+    config.timeoutIntervalForResource = 300;
     config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
     LCUpdaterInstallDownloadDelegate *delegate = [[LCUpdaterInstallDownloadDelegate alloc] init];
     delegate.redirector = _redirector;

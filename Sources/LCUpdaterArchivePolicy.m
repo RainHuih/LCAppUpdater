@@ -623,6 +623,182 @@ BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
     return YES;
 }
 
+static uint16_t LCUpdaterZipLE16(const uint8_t *p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static uint32_t LCUpdaterZipLE32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint64_t LCUpdaterZipLE64(const uint8_t *p) {
+    uint64_t value = 0;
+    for (int i = 7; i >= 0; i--) {
+        value = (value << 8) | p[i];
+    }
+    return value;
+}
+static BOOL LCUpdaterReadFullyAt(int fd, uint64_t offset,
+                                 void *buffer, size_t length) {
+    uint8_t *bytes = (uint8_t *)buffer;
+    size_t total = 0;
+    while (total < length) {
+        ssize_t count = pread(fd, bytes + total, length - total,
+                              (off_t)(offset + total));
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return NO;
+        }
+        total += (size_t)count;
+    }
+    return YES;
+}
+
+BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
+    if (![path isKindOfClass:[NSString class]] || !path.length) {
+        return NO;
+    }
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return NO;
+    }
+    BOOL looks = NO;
+    struct stat info;
+    memset(&info, 0, sizeof(info));
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size < 22) {
+        close(fd);
+        return NO;
+    }
+    uint64_t fileSize = (uint64_t)info.st_size;
+    uint64_t tailLength = fileSize < 65557 ? fileSize : 65557;
+    NSMutableData *tail =
+        [NSMutableData dataWithLength:(NSUInteger)tailLength];
+    if (!LCUpdaterReadFullyAt(fd, fileSize - tailLength,
+                              tail.mutableBytes,
+                              (size_t)tailLength)) {
+        close(fd);
+        return NO;
+    }
+    const uint8_t *tailBytes = (const uint8_t *)tail.bytes;
+    int64_t eocd = -1;
+    for (int64_t i = (int64_t)tailLength - 22; i >= 0; i--) {
+        if (LCUpdaterZipLE32(tailBytes + i) == 0x06054b50 &&
+            i + 22 + LCUpdaterZipLE16(tailBytes + i + 20) ==
+                (int64_t)tailLength) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd < 0) {
+        close(fd);
+        return NO;
+    }
+    uint64_t eocdOffset = fileSize - tailLength + (uint64_t)eocd;
+    uint64_t entries = LCUpdaterZipLE16(tailBytes + eocd + 10);
+    uint64_t cdSize = LCUpdaterZipLE32(tailBytes + eocd + 12);
+    uint64_t cdOffset = LCUpdaterZipLE32(tailBytes + eocd + 16);
+    uint64_t cdEnd = eocdOffset;
+    if (entries == 0xFFFF || cdSize == 0xFFFFFFFF ||
+        cdOffset == 0xFFFFFFFF) {
+        // Zip64: locator immediately before the EOCD, record
+        // immediately before the locator, central directory
+        // immediately before the record.
+        uint8_t locator[20];
+        uint8_t record[56];
+        if (eocdOffset < 20 ||
+            !LCUpdaterReadFullyAt(fd, eocdOffset - 20, locator,
+                                  sizeof(locator)) ||
+            LCUpdaterZipLE32(locator) != 0x07064b50) {
+            close(fd);
+            return NO;
+        }
+        uint64_t zip64Offset = LCUpdaterZipLE64(locator + 8);
+        if (zip64Offset > eocdOffset - 20 ||
+            eocdOffset - 20 - zip64Offset < sizeof(record) ||
+            !LCUpdaterReadFullyAt(fd, zip64Offset, record,
+                                  sizeof(record)) ||
+            LCUpdaterZipLE32(record) != 0x06064b50 ||
+            zip64Offset + LCUpdaterZipLE64(record + 4) + 12 !=
+                eocdOffset - 20) {
+            close(fd);
+            return NO;
+        }
+        entries = LCUpdaterZipLE64(record + 32);
+        cdSize = LCUpdaterZipLE64(record + 40);
+        cdOffset = LCUpdaterZipLE64(record + 48);
+        cdEnd = zip64Offset;
+    }
+    // Exact bounds: a truncated body loses the EOCD or leaves
+    // the central directory short; PK-prefixed garbage has no
+    // consistent directory at all. The entry cap bounds the
+    // scan (real IPAs carry far fewer entries).
+    if (entries == 0 || entries > 1000000 ||
+        cdOffset > cdEnd || cdSize != cdEnd - cdOffset) {
+        close(fd);
+        return NO;
+    }
+    BOOL foundPayloadApp = NO;
+    uint64_t offset = cdOffset;
+    uint64_t parsed = 0;
+    while (offset < cdEnd) {
+        uint8_t header[46];
+        if (cdEnd - offset < sizeof(header) ||
+            !LCUpdaterReadFullyAt(fd, offset, header,
+                                  sizeof(header)) ||
+            LCUpdaterZipLE32(header) != 0x02014b50) {
+            close(fd);
+            return NO;
+        }
+        uint16_t nameLength = LCUpdaterZipLE16(header + 28);
+        uint64_t entryLength = 46 + (uint64_t)nameLength +
+            LCUpdaterZipLE16(header + 30) +
+            LCUpdaterZipLE16(header + 32);
+        uint32_t localOffset = LCUpdaterZipLE32(header + 42);
+        if (entryLength > cdEnd - offset ||
+            (localOffset != 0xFFFFFFFF &&
+             (uint64_t)localOffset >= cdOffset)) {
+            close(fd);
+            return NO;
+        }
+        if (!foundPayloadApp && nameLength > 12 &&
+            nameLength <= 4096) {
+            uint8_t name[4096];
+            if (!LCUpdaterReadFullyAt(fd, offset + 46, name,
+                                      nameLength)) {
+                close(fd);
+                return NO;
+            }
+            if (memcmp(name, "Payload/", 8) == 0) {
+                const uint8_t *component = name + 8;
+                NSUInteger componentLength = nameLength - 8;
+                const uint8_t *slash =
+                    memchr(component, '/', componentLength);
+                if (slash) {
+                    componentLength =
+                        (NSUInteger)(slash - component);
+                }
+                if (componentLength > 4 &&
+                    memcmp(component + componentLength - 4,
+                           ".app", 4) == 0) {
+                    foundPayloadApp = YES;
+                }
+            }
+        }
+        offset += entryLength;
+        parsed++;
+        if (parsed > entries) {
+            close(fd);
+            return NO;
+        }
+    }
+    looks = parsed == entries && foundPayloadApp;
+    close(fd);
+    return looks;
+}
+
 @implementation LCUpdaterArchivePlanEntry
 + (instancetype)entryWithPath:(NSString *)path
                      groupKey:(NSString *)groupKey
@@ -643,22 +819,70 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
     NSString *exceptPath) {
     NSMutableArray<LCUpdaterArchivePlanEntry *> *plan = [NSMutableArray array];
     NSMutableSet<NSString *> *selectedPaths = [NSMutableSet set];
-    NSSet<NSString *> *protectedSet = protectedPaths ?: [NSSet set];
+
+    // Path identity, not spelling: protection recorded as
+    // "/a/x.ipa" must lock the entry scanned as "/a//x.ipa"
+    // or "/A/x.ipa" (case-insensitive volume), and a path
+    // listed twice is one archive — counting it twice ate a
+    // keep-count slot and inflated the cap total, pruning
+    // real archives early. Dedupe first (newest occurrence
+    // wins, size takes the max), then group and total.
+    NSString *(^pathKey)(NSString *) = ^NSString *(NSString *path) {
+        return path.length
+            ? path.stringByStandardizingPath.lowercaseString
+            : @"";
+    };
+    NSMutableSet<NSString *> *protectedKeys = [NSMutableSet set];
+    for (id path in protectedPaths ?: [NSSet set]) {
+        if ([path isKindOfClass:[NSString class]] &&
+            [(NSString *)path length]) {
+            [protectedKeys addObject:pathKey(path)];
+        }
+    }
+    NSString *exceptKey = pathKey(exceptPath);
+    NSMutableArray<LCUpdaterArchivePlanEntry *> *entries =
+        [NSMutableArray array];
+    NSMutableDictionary<NSString *, LCUpdaterArchivePlanEntry *>
+        *entryByKey = [NSMutableDictionary dictionary];
+    for (LCUpdaterArchivePlanEntry *entry in newestFirst ?: @[]) {
+        if (![entry isKindOfClass:
+                [LCUpdaterArchivePlanEntry class]] ||
+            entry.path.length == 0) {
+            continue;
+        }
+        NSString *key = pathKey(entry.path);
+        LCUpdaterArchivePlanEntry *existing = entryByKey[key];
+        if (existing) {
+            if (entry.size > existing.size) {
+                LCUpdaterArchivePlanEntry *merged =
+                    [LCUpdaterArchivePlanEntry
+                        entryWithPath:existing.path
+                             groupKey:existing.groupKey
+                                 size:entry.size];
+                entryByKey[key] = merged;
+                [entries replaceObjectAtIndex:
+                    [entries indexOfObjectIdenticalTo:existing]
+                                   withObject:merged];
+            }
+            continue;
+        }
+        entryByKey[key] = entry;
+        [entries addObject:entry];
+    }
 
     BOOL (^isLocked)(LCUpdaterArchivePlanEntry *) = ^BOOL(LCUpdaterArchivePlanEntry *entry) {
         if (entry.path.length == 0) {
             return YES;
         }
-        if (exceptPath.length && [entry.path isEqualToString:exceptPath]) {
-            return YES;
-        }
-        return [protectedSet containsObject:entry.path];
+        NSString *key = pathKey(entry.path);
+        return [key isEqualToString:exceptKey] ||
+            [protectedKeys containsObject:key];
     };
 
     if (keepCount > 0) {
         NSMutableDictionary<NSString *, NSMutableArray<LCUpdaterArchivePlanEntry *> *> *groups = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *groupOrder = [NSMutableArray array];
-        for (LCUpdaterArchivePlanEntry *entry in newestFirst) {
+        for (LCUpdaterArchivePlanEntry *entry in entries) {
             NSString *key = entry.groupKey.length ? entry.groupKey : entry.path;
             NSMutableArray<LCUpdaterArchivePlanEntry *> *group = groups[key];
             if (!group) {
@@ -672,10 +896,11 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
             NSMutableArray<LCUpdaterArchivePlanEntry *> *group = groups[key];
             for (NSUInteger i = keepCount; i < group.count; i++) {
                 LCUpdaterArchivePlanEntry *entry = group[i];
-                if (isLocked(entry) || [selectedPaths containsObject:entry.path]) {
+                if (isLocked(entry) ||
+                    [selectedPaths containsObject:pathKey(entry.path)]) {
                     continue;
                 }
-                [selectedPaths addObject:entry.path];
+                [selectedPaths addObject:pathKey(entry.path)];
                 [plan addObject:entry];
             }
         }
@@ -683,8 +908,8 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
 
     NSMutableArray<LCUpdaterArchivePlanEntry *> *remaining = [NSMutableArray array];
     int64_t total = 0;
-    for (LCUpdaterArchivePlanEntry *entry in newestFirst) {
-        if ([selectedPaths containsObject:entry.path]) {
+    for (LCUpdaterArchivePlanEntry *entry in entries) {
+        if ([selectedPaths containsObject:pathKey(entry.path)]) {
             continue;
         }
         [remaining addObject:entry];
@@ -694,10 +919,11 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
 
     for (NSInteger i = (NSInteger)remaining.count - 1; i >= 0 && total > maxBytes; i--) {
         LCUpdaterArchivePlanEntry *entry = remaining[(NSUInteger)i];
-        if (isLocked(entry) || [selectedPaths containsObject:entry.path]) {
+        if (isLocked(entry) ||
+            [selectedPaths containsObject:pathKey(entry.path)]) {
             continue;
         }
-        [selectedPaths addObject:entry.path];
+        [selectedPaths addObject:pathKey(entry.path)];
         [plan addObject:entry];
         int64_t size = entry.size > 0 ? entry.size : 0;
         total -= size;
@@ -795,14 +1021,20 @@ BOOL LCUpdaterMarkerMatchesTargetVersion(NSString *targetVersion,
     if (!wantedBuild.length) {
         wantedBuild = suffixBuild;
     }
-    if (!wantedBuild.length) {
-        return YES;
-    }
     NSString *actualBuild =
         [installedBuild isKindOfClass:[NSString class]]
         ? [installedBuild stringByTrimmingCharactersInSet:
               [NSCharacterSet whitespaceAndNewlineCharacterSet]]
         : nil;
+    if (!wantedBuild.length) {
+        // The recorded target carried no build (the IPA had no
+        // CFBundleVersion): only a marker with no build either
+        // can be that install. A marker carrying a build is a
+        // different build of the same version and must not
+        // finish/auto-delete/release a rollback copy on
+        // version alone (global review 2026-12-26).
+        return !actualBuild.length;
+    }
     return actualBuild.length &&
         [actualBuild isEqualToString:wantedBuild];
 }
@@ -824,8 +1056,21 @@ static BOOL LCUpdaterInstallHandoffMatches(
         if (!marker.installationDate || marker.bundleIdentifier.length == 0) {
             continue;
         }
+        // doUseLCBundleId: the marker observes the rewritten
+        // bundle, alternateBundleIdentifier carries the
+        // original the handoff keys on. Matching only the
+        // observed ID stranded every such handoff (never
+        // finished, never auto-deleted, backup never
+        // released) while the alias/auto-delete paths already
+        // accepted the alternate.
+        NSString *alternateBundle =
+            LCUpdaterTrimmedBundleID(marker.alternateBundleIdentifier);
         if ([LCUpdaterTrimmedBundleID(marker.bundleIdentifier)
-                caseInsensitiveCompare:expectedBundleIdentifier] != NSOrderedSame) {
+                caseInsensitiveCompare:expectedBundleIdentifier] != NSOrderedSame &&
+            !(alternateBundle.length &&
+              [alternateBundle
+                  caseInsensitiveCompare:expectedBundleIdentifier] ==
+                  NSOrderedSame)) {
             continue;
         }
         // Strict actual-version/build equality is required for
@@ -1267,12 +1512,20 @@ BOOL LCUpdaterHandoffCreatesBackupAmbiguity(
 /// Age of a handoff record with its start clamped to now:
 /// a future handoffDate (clock skew / restored backup) counts
 /// as just handed off (age 0), never as a negative age that
-/// satisfies every "< limit" test even at a zero limit, and
-/// never as expired outright.
+/// satisfies every "< limit" test even at a zero limit. But
+/// the clamp is stateless — re-clamping on every check would
+/// keep a far-future record at age 0 until the clock reaches
+/// it, protecting the archive (and blocking keep 0) for
+/// years. Futurity beyond the longest handoff window (24 h)
+/// is a corrupt record, not skew: it reads as long expired.
 static NSTimeInterval LCUpdaterHandoffClampedAge(
     NSDate *handoffDate, NSDate *now) {
-    NSDate *start = [handoffDate compare:now] ==
-            NSOrderedDescending ? now : handoffDate;
+    NSTimeInterval futurity =
+        [handoffDate timeIntervalSinceDate:now];
+    if (futurity > 24 * 60 * 60) {
+        return HUGE_VAL;
+    }
+    NSDate *start = futurity > 0 ? now : handoffDate;
     return [now timeIntervalSinceDate:start];
 }
 
@@ -1578,8 +1831,14 @@ BOOL LCUpdaterHandoffFinalMarkerScanPending(
     // LCUpdaterHandoffClampedAge): the attribution window
     // runs from now, not from a future start that would
     // defer the final scan until the clock catches up.
-    NSDate *start = [handoffDate compare:now] ==
-            NSOrderedDescending ? now : handoffDate;
+    // Futurity beyond 24 h is corrupt, not skew: the window
+    // counts as already ended so the final scan runs instead
+    // of being deferred on every check.
+    NSTimeInterval futurity =
+        [handoffDate timeIntervalSinceDate:now];
+    NSDate *start = futurity > 24 * 60 * 60
+        ? [now dateByAddingTimeInterval:-attributionWindow - 1]
+        : (futurity > 0 ? now : handoffDate);
     NSDate *windowEnd =
         [start dateByAddingTimeInterval:attributionWindow];
     if ([now compare:windowEnd] == NSOrderedAscending) {
@@ -1792,6 +2051,7 @@ BOOL LCUpdaterKeepZeroArchiveMatchesInstalled(
     NSString *build = [actualBuild
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    BOOL actualAuthoritative = version.length > 0;
     if (!version.length) {
         version = [declaredVersion
             stringByTrimmingCharactersInSet:
@@ -1810,6 +2070,19 @@ BOOL LCUpdaterKeepZeroArchiveMatchesInstalled(
     NSString *installedBuildTrimmed = [installedBuild
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (actualAuthoritative) {
+        // The archive's actual identity is authoritative: an
+        // actual build unknown on one side matches only an
+        // unknown build on the other. Version-only matching
+        // deleted a different build's rollback copy at keep 0
+        // (global review 2026-12-26). The declared fallback
+        // below stays lenient: a source tag without a build
+        // says nothing about the package's build.
+        if (!build.length || !installedBuildTrimmed.length) {
+            return !build.length && !installedBuildTrimmed.length;
+        }
+        return [build isEqualToString:installedBuildTrimmed];
+    }
     return !build.length || !installedBuildTrimmed.length ||
         [build isEqualToString:installedBuildTrimmed];
 }
@@ -2176,8 +2449,12 @@ BOOL LCUpdaterRecordedSizeMatches(id recordedSize,
         return YES;
     }
     double value = [(NSNumber *)recordedSize doubleValue];
+    // (double)INT64_MAX rounds up to exactly 2^63, so the
+    // bound must be >=: value == 2^63 passed a > test and
+    // converting it to int64_t below was undefined behavior
+    // (global review 2026-12-26).
     if (!(value > 0) || value != floor(value) ||
-        value > (double)INT64_MAX) {
+        value >= (double)INT64_MAX) {
         return YES;
     }
     return (int64_t)value == currentSize;

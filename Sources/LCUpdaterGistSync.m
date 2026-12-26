@@ -86,6 +86,11 @@ static NSString *const kSyncGistIncludeUIPrefsKey = @"LCAppUpdaterSyncIncludeUIP
 /// if the layer is turned back on first.
 static NSString *const kSyncGistTranslationPurgeKey =
     @"LCAppUpdaterSyncTranslationPurgePending";
+/// Quarantined local entries {entryKey: valueHash}: an
+/// unchanged quarantined entry must not read as a genuine
+/// edit every round (infinite auto-sync loop).
+static NSString *const kSyncGistQuarantineKey =
+    @"LCAppUpdaterSyncQuarantinedEntries";
 static NSString *const kSyncGistDeviceIdKey = @"LCAppUpdaterSyncDeviceId";
 static NSString *const kSyncGistMetaKey = @"LCAppUpdaterSyncMeta";
 /// Per-kind hash snapshot captured synchronously when a layer is
@@ -392,6 +397,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 @property (nonatomic, strong) NSObject *stateLock;
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, assign) BOOL autoSyncScheduled;
+@property (nonatomic, assign) NSUInteger autoSyncFailures;
 @property (nonatomic, strong, nullable) dispatch_block_t debounceBlock;
 // Layer set pinned for the operation currently running on the
 // serial queue (see runPinnedOperation:). Guarded by stateLock:
@@ -549,7 +555,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
         if (wasIncluded && !included &&
             (self.enabled || self.gistId.length)) {
-            [[self defaults] setBool:YES
+            // Fixed toggle-time stamp: re-stamping now on
+            // every collect could delete keys another
+            // device re-added after the purge.
+            [[self defaults] setObject:@((long long)
+                [[NSDate date] timeIntervalSince1970])
                               forKey:kSyncGistTranslationPurgeKey];
             if (self.enabled) {
                 [self scheduleAutoSync];
@@ -818,6 +828,23 @@ didCompleteWithError:(NSError *_Nullable)error {
             if (!success) {
                 LCUpdaterLog(@"Cloud Sync auto-sync failed: %@",
                              message ?: kSyncGistMsgGeneric);
+                // Backoff retry: fingerprint baseline already
+                // advanced, so without this an offline edit
+                // waits for the next foreground/edit.
+                NSUInteger failures = ++strongSelf->_autoSyncFailures;
+                if (failures <= 3) {
+                    NSTimeInterval delay =
+                        failures == 1 ? 60 : failures == 2 ? 300 : 900;
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)(delay * NSEC_PER_SEC)),
+                        dispatch_get_global_queue(
+                            QOS_CLASS_UTILITY, 0), ^{
+                            [strongSelf scheduleAutoSync];
+                        });
+                }
+            } else {
+                strongSelf->_autoSyncFailures = 0;
             }
         }];
     });
@@ -1628,6 +1655,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             // has not changed since; keep deferring to remote.
             updatedAt = 1;
             changed = YES;
+        } else if (!record &&
+                   [LCSyncSafeDictionary([[self defaults]
+                       dictionaryForKey:kSyncGistQuarantineKey])[key]
+                       isEqualToString:hash ?: @""]) {
+            // Quarantined and unchanged: defer, not genuine,
+            // not dirty — breaks the auto-sync loop.
+            updatedAt = 1;
         } else if (!record && deferUnseen) {
             updatedAt = 1;
             changed = YES;
@@ -1747,12 +1781,17 @@ didCompleteWithError:(NSError *_Nullable)error {
     // can re-upload on its next sync (UI warns).
     if (![includedKinds containsObject:
               LCUpdaterSyncKindTranslation] &&
-        [[self defaults] boolForKey:
+        [[self defaults] objectForKey:
                              kSyncGistTranslationPurgeKey]) {
+        id purgeStamp = [[self defaults]
+            objectForKey:kSyncGistTranslationPurgeKey];
+        long long purgeAt = [purgeStamp isKindOfClass:
+            [NSNumber class]] && [purgeStamp longLongValue] > 1
+            ? [purgeStamp longLongValue] : now;
         [entries addObject:@{
             @"kind" : LCUpdaterSyncKindTranslation,
             @"id" : @"translation",
-            @"updatedAt" : @(now),
+            @"updatedAt" : @(purgeAt),
             @"deviceId" : device,
             @"deleted" : @YES,
         }];
@@ -3062,8 +3101,11 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSDictionary *files = LCSyncSafeDictionary(gist[@"files"]);
             NSString *description = LCSyncSafeString(gist[@"description"]);
             NSString *candidate = LCSyncSafeString(gist[@"id"]);
-            if (files[kSyncGistGistFileName] &&
-                [description containsString:kSyncGistGistDescriptionMarker] &&
+            // Exact description + sole file: substring match
+            // deleted user backups/forks carrying extra files.
+            if (files.count == 1 && files[kSyncGistGistFileName] &&
+                [description isEqualToString:
+                    kSyncGistGistDescription] &&
                 LCIsValidGistId(candidate) &&
                 [gist[@"public"] isKindOfClass:[NSNumber class]]) {
                 [found addObject:@{
@@ -4043,6 +4085,25 @@ didCompleteWithError:(NSError *_Nullable)error {
                  @"dropped by sanitization (%@)",
                  (unsigned long)localDropped,
                  localDropped == 1 ? @"y" : @"ies", descriptor);
+    // Persist quarantine hashes so collect stops treating
+    // these as fresh genuine edits every round.
+    {
+        NSDictionary *values = [self
+            collectRawValuesWithIncompleteKinds:nil
+                         includeExcludedLayers:YES];
+        NSMutableDictionary *quarantine =
+            [LCSyncSafeDictionary([[self defaults]
+                dictionaryForKey:kSyncGistQuarantineKey])
+                mutableCopy] ?: [NSMutableDictionary dictionary];
+        for (NSString *key in merged.droppedLocalKeys ?: @[]) {
+            NSString *hash = LCValueHash(values[key][@"value"]);
+            if (hash.length) {
+                quarantine[key] = hash;
+            }
+        }
+        [[self defaults] setObject:quarantine
+                            forKey:kSyncGistQuarantineKey];
+    }
     if (warning) {
         *warning = [NSString
             stringWithFormat:@"%@\n%@",

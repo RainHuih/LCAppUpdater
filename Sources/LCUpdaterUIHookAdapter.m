@@ -347,7 +347,10 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
                     ? [setTabsOverrides componentsJoinedByString:@", "]
                     : @"UITabBarController (base)");
         }
-    }
+    // Hooking stays inside the lock: marking the class
+    // logged before hooks land let a concurrent caller
+    // return believing it was hooked, and two callers
+    // could register a swizzled IMP as the original.
     struct { SEL sel; IMP swizzled; } hooks[] = {
         { NSSelectorFromString(@"setSelectedTab:"),
           (IMP)LCUpdaterSwizzledSetSelectedTab },
@@ -384,6 +387,7 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
             }
         }
         free(methods);
+    }
     }
 }
 

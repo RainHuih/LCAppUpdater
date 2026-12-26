@@ -78,6 +78,18 @@ FOUNDATION_EXPORT BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
     int64_t expectedMtimeNsec,
     NSError * _Nullable * _Nullable error);
 
+/// YES when `path` is a regular file holding a structurally
+/// complete ZIP (end-of-central-directory and central
+/// directory bounds exact, every central entry parses, zip64
+/// included) with a `Payload/<App>.app/` entry: an IPA, not a
+/// truncated body or PK-prefixed garbage. Content identity
+/// (Info.plist, hashes) is checked elsewhere; this only
+/// proves the archive is whole enough to install from, so a
+/// truncated download can never be archived into (and poison)
+/// a provenance slot. Symlinks fail closed.
+FOUNDATION_EXPORT BOOL LCUpdaterFileLooksLikeIPAArchive(
+    NSString * _Nullable path);
+
 /// Split an archive file name into lossy display app/version strings.
 /// Recognizes origin slots (`origin_<app>_<version>_<32 hex>.ipa`), the
 /// legacy `<name>_<8 hex>_<version>.ipa` / `_unknown_` forms, and plain
@@ -148,9 +160,12 @@ LCUpdaterInstalledVersionWithBuildFallback(
 
 /// YES when an installed marker's version/build is the handoff
 /// target: clean versions equal (a " (build)" suffix on the target
-/// splits off), and builds equal whenever the target build is
-/// known (an unknown installed build never matches a known target
-/// build). The target is the IPA's ACTUAL internal version/build
+/// splits off), and builds equal — an unknown build on either
+/// side matches only an unknown build on the other (the IPA
+/// that recorded no CFBundleVersion installs a bundle with
+/// none; a marker carrying a build is a different build and
+/// must never finish/delete/release on version alone). The
+/// target is the IPA's ACTUAL internal version/build
 /// recorded at handoff, never the source-declared tag. A
 /// nil/empty target never matches: legacy handoffs without an
 /// actual target fail closed (no finish, no auto-delete, no

@@ -136,6 +136,10 @@
             BOOL installedAfterPending = NO;
             NSNumber *pendingCreated = pendingDates[pathKey];
             for (LCUpdaterInstalledAppMarker *marker in markers) {
+                // doUseLCBundleId: the marker's alternate ID is
+                // the archive's original bundle; matching only
+                // the rewritten ID never staled the pending
+                // outcome for such installs.
                 if (LCUpdaterKeepZeroArchiveMatchesInstalled(
                         item.bundleIdentifier, declaredVersion,
                         declaredBuild.length ? declaredBuild
@@ -145,7 +149,18 @@
                         marker.bundleIdentifier,
                         marker.installedVersion,
                         marker.installedBuild,
-                        marker.installationSucceeded)) {
+                        marker.installationSucceeded) ||
+                    (marker.alternateBundleIdentifier.length &&
+                     LCUpdaterKeepZeroArchiveMatchesInstalled(
+                        item.bundleIdentifier, declaredVersion,
+                        declaredBuild.length ? declaredBuild
+                                             : item.buildVersion,
+                        item.actualBundleIdentifier,
+                        item.actualVersion, item.actualBuild,
+                        marker.alternateBundleIdentifier,
+                        marker.installedVersion,
+                        marker.installedBuild,
+                        marker.installationSucceeded))) {
                     matchesInstalled = YES;
                     if (pendingCreated && marker.installationDate &&
                         marker.installationDate.timeIntervalSince1970 >
@@ -420,9 +435,15 @@
         // An ambiguous-finished record is retained only for the
         // keep-0 auto-delete retry: LiveContainer already
         // finished reading the IPA, so manual deletion is safe
-        // and must not be refused as still-installing.
-        if (handoff && !handoff.completed &&
-            !handoff.ambiguousFinished &&
+        // and must not be refused as still-installing. A merged
+        // record is the exception: completed/ambiguousFinished
+        // describe the EARLIER install, installInProgress the
+        // same-path reinstall LiveContainer may still be
+        // reading — deleting then unlinks the IPA mid-install
+        // (global review 2026-12-26).
+        if (handoff &&
+            ((!handoff.completed && !handoff.ambiguousFinished) ||
+             handoff.installInProgress) &&
             [handoff.protectionExpiry timeIntervalSinceNow] > 0) {
             result = LCUpdaterProtectedArchiveError(handoff.protectionExpiry);
         } else if (LCUpdaterPathIsContainedInDirectory(key, archiveDir, YES)) {
@@ -544,6 +565,20 @@
                                                  expectedSHA256:request.expectedSHA256];
         NSURL *url = lookup.status == LCUpdaterArchiveStoreLookupReusable ? lookup.fileURL : nil;
         BOOL conflict = lookup.status == LCUpdaterArchiveStoreLookupContentConflict;
+        if (url &&
+            (!lookup.record.actualBundleIdentifier.length ||
+             !lookup.record.actualVersion.length) &&
+            !LCUpdaterFileLooksLikeIPAArchive(url.path)) {
+            // A slot archived before structural staging checks
+            // (truncated/PK-garbage body, recorded hash matching
+            // the garbage) must not keep reusing: report a
+            // conflict so the caller re-downloads over it.
+            // Records with a complete actual identity were
+            // readable IPAs at commit; the lookup hash check
+            // already proves those bytes unchanged.
+            url = nil;
+            conflict = YES;
+        }
         if (url) {
             // Exempt before the completion hops to main: the
             // confirm/pending registration happens there, and
@@ -846,6 +881,64 @@
             ? LCUpdaterStorageDuplicateEligiblePaths(freshItems,
                                                      requestedKeys)
             : nil;
+        if (duplicatesOnly && duplicateEligible.count) {
+            // Duplicate eligibility rests on the RECORDED
+            // actual SHA-256 of both copies. A file replaced
+            // or corrupted since archiving (same size, fresh
+            // mtime) keeps its recorded hash, so recorded-only
+            // proof could delete the only copy of different
+            // bytes — or delete a copy whose keeper no longer
+            // holds the recorded bytes either. Verify the
+            // actual hash of the candidate AND of a surviving
+            // keeper before deleting (global review
+            // 2026-12-26); unverified copies are kept.
+            NSMutableDictionary<NSString *, NSString *>
+                *actualHashes = [NSMutableDictionary dictionary];
+            NSString *(^actualHash)(NSString *) =
+                ^NSString *(NSString *path) {
+                    NSString *cached = actualHashes[path];
+                    if (!cached) {
+                        cached = [self.archiveStore
+                            SHA256OfContainedFileAtPath:path] ?: @"";
+                        actualHashes[path] = cached;
+                    }
+                    return cached;
+                };
+            NSMutableSet<NSString *> *verified =
+                [NSMutableSet set];
+            for (NSString *key in duplicateEligible) {
+                LCUpdaterStorageItem *item = byPath[key];
+                NSString *recorded = item.sha256;
+                if (!recorded.length ||
+                    [actualHash(key)
+                        caseInsensitiveCompare:recorded] !=
+                        NSOrderedSame) {
+                    continue;
+                }
+                BOOL keeperVerified = NO;
+                for (LCUpdaterStorageItem *candidate in
+                     freshItems) {
+                    if ([candidate.path isEqualToString:key] ||
+                        [duplicateEligible
+                            containsObject:candidate.path] ||
+                        candidate.size != item.size ||
+                        ![candidate.sha256
+                            isEqualToString:recorded]) {
+                        continue;
+                    }
+                    if ([actualHash(candidate.path)
+                            caseInsensitiveCompare:recorded] ==
+                        NSOrderedSame) {
+                        keeperVerified = YES;
+                        break;
+                    }
+                }
+                if (keeperVerified) {
+                    [verified addObject:key];
+                }
+            }
+            duplicateEligible = [verified copy];
+        }
         NSString *archiveDir = [self archiveDirectory];
         NSUInteger deleted = 0;
         NSUInteger keptProtected = 0;

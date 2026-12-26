@@ -461,34 +461,48 @@ void LCUpdaterInstallArchivedIPA(
                                     effectiveTargetBuild);
                 return;
             }
-            // S1: the archived file no longer matches its download
-            // record — delete it and say so instead of installing it.
+            // S1: the archived file no longer matches its
+            // download record — never install it, but do
+            // not auto-delete what may be the only copy:
+            // ask first (global review 2026-12-26).
             releaseVerifyPin();
             [manager releasePreUpdateBackupAtPath:backupPath designation:backupDesignation];
-            LCUpdaterLog(@"Archived IPA failed verification, deleting: %@",
+            LCUpdaterLog(@"Archived IPA failed verification: %@",
                          archived.filePath);
-            [manager deleteArchivedFileAtPath:archived.filePath
-                                  completion:^(NSError *deleteError) {
-                UIViewController *reloadController = weakHost;
-                if (onArchivesChanged) {
-                    onArchivesChanged();
-                }
-                if (reloadController) {
-                    NSString *message = deleteError
-                        ? LCLocalizedFormat(@"This IPA no longer matches its download record, and it could not be deleted: %@", LCUpdaterLocalizedErrorMessage(deleteError))
-                        : LCLocalized(@"This IPA file no longer matches its download record. It has been deleted; please download it again.");
-                    UIAlertController *damaged = [UIAlertController
-                        alertControllerWithTitle:LCLocalized(@"Downloaded File Damaged")
-                                         message:message
-                                  preferredStyle:UIAlertControllerStyleAlert];
-                    [damaged addAction:[UIAlertAction
-                        actionWithTitle:LCLocalized(@"OK")
-                                  style:UIAlertActionStyleDefault
-                                handler:nil]];
-                    LCUpdaterPresentAlertFromController(reloadController,
-                                                        damaged);
-                }
-            }];
+            UIAlertController *damaged = [UIAlertController
+                alertControllerWithTitle:LCLocalized(@"Downloaded File Damaged")
+                                 message:LCLocalized(@"This IPA file no longer matches its download record, so it was not installed. Delete it, or keep it?")
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [damaged addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Keep")
+                          style:UIAlertActionStyleCancel
+                        handler:nil]];
+            [damaged addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Delete")
+                          style:UIAlertActionStyleDestructive
+                        handler:^(__unused UIAlertAction *action) {
+                [manager deleteArchivedFileAtPath:archived.filePath
+                                      completion:^(NSError *deleteError) {
+                    if (onArchivesChanged) {
+                        onArchivesChanged();
+                    }
+                    UIViewController *reloadController = weakHost;
+                    if (deleteError && reloadController) {
+                        UIAlertController *failed = [UIAlertController
+                            alertControllerWithTitle:LCLocalized(@"Unable to Delete IPA")
+                                             message:LCUpdaterLocalizedErrorMessage(deleteError)
+                                      preferredStyle:UIAlertControllerStyleAlert];
+                        [failed addAction:[UIAlertAction
+                            actionWithTitle:LCLocalized(@"OK")
+                                      style:UIAlertActionStyleDefault
+                                    handler:nil]];
+                        LCUpdaterPresentAlertFromController(
+                            reloadController, failed);
+                    }
+                }];
+            }]];
+            LCUpdaterPresentAlertFromController(strongController,
+                                                damaged);
         }];
     }, ^{
         [manager releasePreUpdateBackupAtPath:backupPath designation:backupDesignation];
@@ -1166,12 +1180,37 @@ void LCUpdaterInstallArchivedIPA(
     __weak typeof(self) weakSelf = self;
     LCUpdaterPushChoiceSelected(self, LCLocalized(@"Keep IPAs"),
         labels, (NSInteger)MIN(current, 3), ^(NSInteger index) {
-            [[NSUserDefaults standardUserDefaults]
-                setObject:@(index)
-                   forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
-            [[LCUpdaterAppDownloadManager sharedManager]
-                pruneArchivesNow];
-            [weakSelf.tableView reloadData];
+            void (^apply)(void) = ^{
+                [[NSUserDefaults standardUserDefaults]
+                    setObject:@(index)
+                       forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
+                [[LCUpdaterAppDownloadManager sharedManager]
+                    pruneArchivesNow];
+                [weakSelf.tableView reloadData];
+            };
+            if (index >= (NSInteger)current) {
+                apply();
+                return;
+            }
+            // Lowering prunes stored archives immediately:
+            // confirm the deletion, do not spring it.
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:LCLocalized(@"Keep Fewer IPAs?")
+                                 message:LCLocalized(@"Archived IPAs above the new limit will be deleted now.")
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Cancel")
+                          style:UIAlertActionStyleCancel
+                        handler:nil]];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Delete")
+                          style:UIAlertActionStyleDestructive
+                        handler:^(__unused UIAlertAction *a) {
+                            apply();
+                        }]];
+            if (weakSelf) {
+                LCUpdaterPresentFromHost(weakSelf, alert);
+            }
         });
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

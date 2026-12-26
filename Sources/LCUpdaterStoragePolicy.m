@@ -48,8 +48,14 @@ LCUpdaterStorageProtection LCUpdaterStorageArchiveProtection(
     }
     if (handoffExpiry) {
         // Fail closed when "now" is unknown: an unconfirmed install
-        // may still be reading this file.
-        if (!now || [handoffExpiry timeIntervalSinceDate:now] > 0) {
+        // may still be reading this file. An expiry further out
+        // than any handoff window (24 h prune protection) is a
+        // corrupt/future-dated record, not skew: honoring it
+        // would protect the archive until that date arrives.
+        NSTimeInterval remaining = now
+            ? [handoffExpiry timeIntervalSinceDate:now] : 0;
+        if (!now || (remaining > 0 &&
+                     remaining <= 24 * 60 * 60)) {
             protection |= LCUpdaterStorageProtectionInstallHandoff;
         }
     }
@@ -72,19 +78,129 @@ NSString *LCUpdaterStorageDuplicateGroupKey(NSString *bundleIdentifier,
     return [NSString stringWithFormat:@"%@\n%@", bundle, release];
 }
 
-/// Valid items with duplicate paths collapsed (first occurrence
-/// wins), so a path listed twice is never counted or deleted twice.
+/// Identity key for one file across spellings: standardized
+/// (collapses "//", ".", "..") and lowercased (the archive
+/// volume is case-insensitive; treating case variants as one
+/// file only ever over-protects on a case-sensitive volume).
+static NSString *LCUpdaterStoragePathKey(NSString *path) {
+    return path.stringByStandardizingPath.lowercaseString;
+}
+
+/// Valid items with duplicate paths collapsed, so a path listed
+/// twice is never counted or deleted twice. Duplicates MERGE
+/// instead of first-wins: a protected copy listed after an
+/// unprotected one must not leave the file eligible (the
+/// protection bits union, size/date take the max/newest, and
+/// identity fields fill in from whichever copy recorded them).
+/// A merged copy is a fresh item — callers' items never mutate.
+/// Conflicting file identity (inode/mtime) zeroes the inode so
+/// fd-based deletion fails closed on the inconsistent snapshot.
 static NSArray<LCUpdaterStorageItem *> *LCUpdaterStorageDedupedItems(
     NSArray<LCUpdaterStorageItem *> *items) {
     NSMutableArray<LCUpdaterStorageItem *> *result = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableDictionary<NSString *, LCUpdaterStorageItem *> *byKey =
+        [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *mergedKeys = [NSMutableSet set];
+    NSMutableSet<NSString *> *identityConflictKeys =
+        [NSMutableSet set];
     for (LCUpdaterStorageItem *item in items ?: @[]) {
         if (![item isKindOfClass:[LCUpdaterStorageItem class]] ||
-            !item.path.length || [seen containsObject:item.path]) {
+            !item.path.length) {
             continue;
         }
-        [seen addObject:item.path];
-        [result addObject:item];
+        NSString *key = LCUpdaterStoragePathKey(item.path);
+        LCUpdaterStorageItem *existing = byKey[key];
+        if (!existing) {
+            byKey[key] = item;
+            [result addObject:item];
+            continue;
+        }
+        if (![mergedKeys containsObject:key]) {
+            LCUpdaterStorageItem *copy = [LCUpdaterStorageItem
+                itemWithPath:existing.path
+                        size:existing.size
+                modifiedDate:existing.modifiedDate
+            bundleIdentifier:existing.bundleIdentifier
+                     version:existing.version
+                  protection:existing.protection];
+            copy.buildVersion = existing.buildVersion;
+            copy.sha256 = existing.sha256;
+            copy.inode = existing.inode;
+            copy.mtimeSec = existing.mtimeSec;
+            copy.mtimeNsec = existing.mtimeNsec;
+            byKey[key] = copy;
+            [result replaceObjectAtIndex:
+                [result indexOfObjectIdenticalTo:existing]
+                              withObject:copy];
+            [mergedKeys addObject:key];
+            existing = copy;
+        }
+        existing.protection |= item.protection;
+        existing.size = MAX(existing.size, item.size);
+        if (item.modifiedDate &&
+            (!existing.modifiedDate ||
+             [item.modifiedDate compare:existing.modifiedDate] ==
+                 NSOrderedDescending)) {
+            existing.modifiedDate = item.modifiedDate;
+        }
+        // Identity fields fill from either copy, but a
+        // conflict clears the field: an inconsistent snapshot
+        // must not prove a duplicate (bundle/version/SHA) or
+        // authorize fd-based deletion (inode/mtime).
+        BOOL bundleConflict = NO;
+        if (!existing.bundleIdentifier.length) {
+            existing.bundleIdentifier = item.bundleIdentifier;
+        } else if (item.bundleIdentifier.length &&
+                   [existing.bundleIdentifier
+                       caseInsensitiveCompare:
+                           item.bundleIdentifier] !=
+                       NSOrderedSame) {
+            existing.bundleIdentifier = nil;
+            existing.version = nil;
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
+            bundleConflict = YES;
+        }
+        if (bundleConflict) {
+            // Version stays cleared with the bundle.
+        } else if (!existing.version.length) {
+            existing.version = item.version;
+        } else if (item.version.length &&
+                   [existing.version caseInsensitiveCompare:
+                       item.version] != NSOrderedSame) {
+            existing.version = nil;
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
+        }
+        if (!existing.buildVersion.length) {
+            existing.buildVersion = item.buildVersion;
+        }
+        if (!existing.sha256.length) {
+            existing.sha256 = item.sha256;
+        } else if (item.sha256.length &&
+                   [existing.sha256 caseInsensitiveCompare:
+                       item.sha256] != NSOrderedSame) {
+            existing.sha256 = nil;
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
+        }
+        if ((existing.inode && item.inode &&
+             existing.inode != item.inode) ||
+            (existing.inode && item.inode &&
+             (existing.mtimeSec != item.mtimeSec ||
+              existing.mtimeNsec != item.mtimeNsec))) {
+            existing.inode = 0;
+            existing.mtimeSec = 0;
+            existing.mtimeNsec = 0;
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
+            [identityConflictKeys addObject:key];
+        } else if (!existing.inode && item.inode &&
+                   ![identityConflictKeys containsObject:key]) {
+            existing.inode = item.inode;
+            existing.mtimeSec = item.mtimeSec;
+            existing.mtimeNsec = item.mtimeNsec;
+        }
     }
     return result;
 }
@@ -270,17 +386,22 @@ BOOL LCUpdaterStorageIsAtomicTempFileName(NSString *fileName) {
 NSSet<NSString *> *LCUpdaterStorageDuplicateEligiblePaths(
     NSArray<LCUpdaterStorageItem *> *freshArchiveItems,
     NSArray<NSString *> *requestedPaths) {
+    // Match by path identity, not spelling: a requested
+    // "/a//x.ipa" is the fresh snapshot's "/a/x.ipa". The
+    // returned set carries the snapshot's own spelling.
     NSMutableSet<NSString *> *requested = [NSMutableSet set];
     for (id path in requestedPaths ?: @[]) {
         if ([path isKindOfClass:[NSString class]] &&
             [(NSString *)path length]) {
-            [requested addObject:path];
+            [requested addObject:LCUpdaterStoragePathKey(path)];
         }
     }
     NSMutableSet<NSString *> *eligible = [NSMutableSet set];
     for (LCUpdaterStorageItem *item in
          LCUpdaterStorageDuplicateItems(freshArchiveItems)) {
-        if (!item.isProtected && [requested containsObject:item.path]) {
+        if (!item.isProtected &&
+            [requested containsObject:
+                LCUpdaterStoragePathKey(item.path)]) {
             [eligible addObject:item.path];
         }
     }

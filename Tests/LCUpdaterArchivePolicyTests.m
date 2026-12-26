@@ -614,8 +614,14 @@ int main(void) {
                                              @"1.2.0", @"50") &&
         !LCUpdaterMarkerMatchesTargetVersion(@"1.3.0", @"50",
                                              @"1.3.0", nil) &&
+        // Unknown target build matches only an unknown
+        // installed build: a marker carrying a build proves a
+        // different build of the same version (keep-0 must not
+        // delete that build's rollback copy).
+        !LCUpdaterMarkerMatchesTargetVersion(@"1.3.0", nil,
+                                             @"1.3.0", @"49") &&
         LCUpdaterMarkerMatchesTargetVersion(@"1.3.0", nil,
-                                            @"1.3.0", @"49") &&
+                                            @"1.3.0", nil) &&
         !LCUpdaterMarkerMatchesTargetVersion(nil, nil,
                                             @"9.9", @"1"),
         @"marker matches target version and build exactly");
@@ -1744,7 +1750,7 @@ int main(void) {
             NSDate *futureNow =
                 [NSDate dateWithTimeIntervalSince1970:200000];
             NSDate *futureHandoff =
-                [futureNow dateByAddingTimeInterval:365 * 24 * 3600];
+                [futureNow dateByAddingTimeInterval:3600];
             failures += LCExpect(
                 LCUpdaterHandoffCountsForAmbiguity(
                     futureHandoff, @"app.keep0", futureNow,
@@ -1767,7 +1773,7 @@ int main(void) {
                 LCUpdaterHandoffFinalMarkerScanPending(
                     futureHandoff, @"app.keep0", futureNow,
                     nil, 0, YES),
-                @"future handoff timestamp clamps to now");
+                @"near-future handoff timestamp clamps to now");
         }
         failures += LCExpect(
             LCUpdaterKeepZeroFinishedHandoffShouldDelete(0, YES) &&
@@ -2042,6 +2048,118 @@ int main(void) {
         failures += LCExpect(
             LCUpdaterConfigBackupExceedsCaps(1024, wide),
             @"config backup total over cap rejected");
+    }
+
+    // Alternate (original) bundle ID confirms a handoff on
+    // every path, not just alias recording; a nil alternate
+    // must not match ([nil caseInsensitiveCompare:] == Same).
+    {
+        NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:6000000];
+        LCUpdaterPendingHandoffSummary *alt =
+            [LCUpdaterPendingHandoffSummary
+                summaryWithPath:@"/a/alt.ipa"
+               bundleIdentifier:@"app.alt"
+                    handoffDate:t0];
+        alt.targetVersion = @"2.0";
+        alt.targetBuild = @"20";
+        LCUpdaterInstalledAppMarker *altMarker =
+            [LCUpdaterInstalledAppMarker
+                markerWithBundleIdentifier:@"app.alt.lc"
+                         installationDate:
+                             [t0 dateByAddingTimeInterval:60]
+                               bundlePath:nil
+                    installationSucceeded:YES];
+        altMarker.alternateBundleIdentifier = @"app.alt";
+        altMarker.installedVersion = @"2.0";
+        altMarker.installedBuild = @"20";
+        LCUpdaterInstalledAppMarker *noAltMarker =
+            [LCUpdaterInstalledAppMarker
+                markerWithBundleIdentifier:@"app.other"
+                         installationDate:
+                             [t0 dateByAddingTimeInterval:60]
+                               bundlePath:nil
+                    installationSucceeded:YES];
+        noAltMarker.installedVersion = @"2.0";
+        noAltMarker.installedBuild = @"20";
+        failures += LCExpect(
+            [LCUpdaterInstallHandoffFinishedPaths(
+                 @[alt], @[altMarker])
+                containsObject:@"/a/alt.ipa"] &&
+            LCUpdaterInstallHandoffFinished(
+                @"app.alt", t0, @[altMarker]) &&
+            LCUpdaterInstallHandoffFinishedPaths(
+                @[alt], @[noAltMarker]).count == 0,
+            @"alternate bundle confirms finished handoff");
+        // 2^63 recorded size: (double)INT64_MAX rounds up to
+        // it; must be treated as malformed, not cast (UB).
+        failures += LCExpect(
+            LCUpdaterRecordedSizeMatches(
+                @(9223372036854775808.0), 100),
+            @"recorded size 2^63 malformed, no UB cast");
+    }
+
+    // Structural IPA check: complete ZIP + Payload/*.app
+    // passes; truncated / PK-garbage / no-Payload fails.
+    {
+        NSData *(^makeZip)(NSString *) = ^NSData *(NSString *name) {
+            NSMutableData *zip = [NSMutableData data];
+            void (^a16)(uint16_t) = ^(uint16_t v) {
+                uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)};
+                [zip appendBytes:b length:2];
+            };
+            void (^a32)(uint32_t) = ^(uint32_t v) {
+                uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8),
+                                (uint8_t)(v >> 16),
+                                (uint8_t)(v >> 24)};
+                [zip appendBytes:b length:4];
+            };
+            NSData *nameData =
+                [name dataUsingEncoding:NSUTF8StringEncoding];
+            a32(0x04034b50); a16(20); a16(0); a16(0); a16(0);
+            a16(0); a32(0); a32(1); a32(1);
+            a16((uint16_t)nameData.length); a16(0);
+            [zip appendData:nameData];
+            [zip appendBytes:"x" length:1];
+            NSUInteger cdOffset = zip.length;
+            a32(0x02014b50); a16(20); a16(20); a16(0); a16(0);
+            a16(0); a16(0); a32(0); a32(1); a32(1);
+            a16((uint16_t)nameData.length); a16(0); a16(0);
+            a16(0); a16(0); a32(0); a32(0);
+            [zip appendData:nameData];
+            NSUInteger cdSize = zip.length - cdOffset;
+            a32(0x06054b50); a16(0); a16(0); a16(1); a16(1);
+            a32((uint32_t)cdSize); a32((uint32_t)cdOffset);
+            a16(0);
+            return zip;
+        };
+        NSString *validPath =
+            [tempRoot stringByAppendingPathComponent:@"valid.ipa"];
+        NSString *truncPath =
+            [tempRoot stringByAppendingPathComponent:@"trunc.ipa"];
+        NSString *garbagePath =
+            [tempRoot stringByAppendingPathComponent:@"garbage.ipa"];
+        NSString *noPayloadPath =
+            [tempRoot stringByAppendingPathComponent:@"plain.zip"];
+        NSData *valid =
+            makeZip(@"Payload/Test.app/Info.plist");
+        [valid writeToFile:validPath atomically:YES];
+        [[valid subdataWithRange:
+              NSMakeRange(0, valid.length / 2)]
+            writeToFile:truncPath atomically:YES];
+        [@"PK\x03\x04garbagegarbagegarbage"
+            writeToFile:garbagePath atomically:YES
+               encoding:NSUTF8StringEncoding error:nil];
+        [makeZip(@"README.txt") writeToFile:noPayloadPath
+                                 atomically:YES];
+        failures += LCExpect(
+            LCUpdaterFileLooksLikeIPAArchive(validPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(truncPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(garbagePath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(noPayloadPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(
+                [tempRoot stringByAppendingPathComponent:
+                              @"missing.ipa"]),
+            @"structural IPA check complete/truncated/garbage");
     }
 
     [fm removeItemAtPath:tempRoot error:nil];

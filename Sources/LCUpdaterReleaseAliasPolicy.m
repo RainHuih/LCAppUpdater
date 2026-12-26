@@ -1,6 +1,20 @@
 // LCAppUpdater — installed release-tag alias policy (issue #32).
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 #import "LCUpdaterReleaseAliasPolicy.h"
+#import <CommonCrypto/CommonDigest.h>
+
+/// Identity marker without plaintext: query/userinfo may
+/// carry credentials and keys persist to defaults.
+static NSString *LCUpdaterAliasHashMarker(NSString *value) {
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return [@"sha256:" stringByAppendingString:hex];
+}
 
 static const NSTimeInterval LCUpdaterReleaseAliasLifetime =
     100 * 365.25 * 24 * 60 * 60; // effectively permanent: expiry reintroduced #32
@@ -310,8 +324,9 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
             rawOwner.lowercaseString, rawRepo.lowercaseString,
             [rawRest componentsJoinedByString:@"/"]];
         if (query.length) {
-            [key appendFormat:@"?%@",
-                LCUpdaterAliasPercentNormalize(query, NO)];
+            [key appendFormat:@"?q=%@",
+                LCUpdaterAliasHashMarker(
+                    LCUpdaterAliasPercentNormalize(query, NO))];
         }
         return key;
     }
@@ -322,7 +337,8 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
         @"%@://", defaultPort ? @"https" : scheme];
     if (userinfo.length) {
         [key appendFormat:@"%@@",
-            LCUpdaterAliasPercentNormalize(userinfo, NO)];
+            LCUpdaterAliasHashMarker(
+                LCUpdaterAliasPercentNormalize(userinfo, NO))];
     }
     [key appendString:host];
     if (!defaultPort && port.length) {
@@ -333,8 +349,9 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
             [segments componentsJoinedByString:@"/"]];
     }
     if (query.length) {
-        [key appendFormat:@"?%@",
-            LCUpdaterAliasPercentNormalize(query, NO)];
+        [key appendFormat:@"?q=%@",
+            LCUpdaterAliasHashMarker(
+                LCUpdaterAliasPercentNormalize(query, NO))];
     }
     return key;
 }
@@ -1398,6 +1415,7 @@ void LCUpdaterRestoreInstalledReleaseAliasStore(
             [[NSUserDefaults standardUserDefaults]
                 removeObjectForKey:key];
         }
+        LCUpdaterPostInstalledReleaseAliasDidChange();
         return;
     }
     if (![value isKindOfClass:[NSDictionary class]]) {
@@ -1412,4 +1430,6 @@ void LCUpdaterRestoreInstalledReleaseAliasStore(
         [[NSUserDefaults standardUserDefaults] setObject:capped
                                                   forKey:key];
     }
+    // Restore must invalidate generation-keyed read caches.
+    LCUpdaterPostInstalledReleaseAliasDidChange();
 }

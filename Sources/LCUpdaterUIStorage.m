@@ -1372,13 +1372,16 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     }
     LCUpdaterStorageCategory category =
         (LCUpdaterStorageCategory)categories[index].integerValue;
-    __weak typeof(self) weakSelf = self;
+    // Strong self in the chain completion: leaving the
+    // page mid-clean must not silently skip the remaining
+    // confirmed categories. Bounded by the clean itself;
+    // no cycle (the block is not stored on self).
     [self cleanCategory:category
                eligible:frozenItems[@(category)] ?: @[]
                   roots:frozenRoots[@(category)] ?: @[]
              completion:^(int64_t freed, NSUInteger kept,
                           NSUInteger failed) {
-        [weakSelf cleanNextInCategories:categories
+        [self cleanNextInCategories:categories
                                   index:index + 1
                                   freed:totalFreed + freed
                                    kept:totalKept + kept
@@ -1711,8 +1714,14 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
     version.adjustsFontForContentSizeCategory = YES;
     version.attributedText = LCVersionTransitionText(LCUpdaterVersion, info.version, YES);
     UIButton *update = LCMakePillButton(LCLocalized(@"Update"), LCPillStylePrimary);
+    // Weak host: banner lives in the host's table header,
+    // a strong capture cycles host->header->button->host
+    // and leaks the page + its observers every visit.
+    __weak UIViewController *weakHost = host;
     [update addAction:[UIAction actionWithHandler:^(__unused UIAction *action) {
-        LCUpdaterPresentPluginUpdate(host);
+        if (weakHost) {
+            LCUpdaterPresentPluginUpdate(weakHost);
+        }
     }] forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:icon];
     [card addSubview:title];

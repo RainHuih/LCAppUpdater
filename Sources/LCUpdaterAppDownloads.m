@@ -218,6 +218,43 @@ NSString *LCUpdaterArchivePathKey(NSString *path) {
     return path.length ? path.stringByStandardizingPath : @"";
 }
 
+/// Marker bundle match accepting the alternate (original)
+/// bundle ID LiveContainer rewrote away from
+/// (doUseLCBundleId): handoffs/archives key on the original,
+/// markers observe the rewritten ID.
+static BOOL LCUpdaterMarkerMatchesBundleID(
+    LCUpdaterInstalledAppMarker *marker, NSString *bundleID) {
+    if (!bundleID.length) {
+        return NO;
+    }
+    if ([marker.bundleIdentifier
+            caseInsensitiveCompare:bundleID] == NSOrderedSame) {
+        return YES;
+    }
+    return marker.alternateBundleIdentifier.length &&
+        [marker.alternateBundleIdentifier
+            caseInsensitiveCompare:bundleID] == NSOrderedSame;
+}
+
+/// Present-but-malformed declared size/SHA (see ArchiveStore):
+/// fail closed instead of silently disabling verification.
+static BOOL LCUpdaterRequestMetadataIsMalformed(
+    NSNumber *expectedSize, NSString *expectedSHA256) {
+    if (expectedSize &&
+        !LCUpdaterNormalizedDeclaredSize(expectedSize)) {
+        return YES;
+    }
+    if ([expectedSHA256 isKindOfClass:[NSString class]]) {
+        NSString *trimmed =
+            [expectedSHA256 stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        return trimmed.length > 0 &&
+            !LCUpdaterNormalizedDeclaredSHA256(expectedSHA256)
+                 .length;
+    }
+    return expectedSHA256 != nil;
+}
+
 static NSDictionary *LCUpdaterReadPlistAtDirectoryFD(int directoryFd,
                                                      NSString *fileName,
                                                      struct stat *outStat) {
@@ -554,6 +591,11 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 /// also calls didCompleteWithError: for that cancel, which must not
 /// finalize the download — the resume-data block owns the transition.
 @property (nonatomic, assign) BOOL pausing;
+/// Cancel requested while a pause (or a cancel already in
+/// flight) owns the transition: the pause block / completion
+/// must complete as cancelled instead of resurrecting the
+/// download as Paused with its waiters never called.
+@property (nonatomic, assign) BOOL cancelRequested;
 @property (nonatomic, assign) NSTimeInterval lastSpeedSampleTime;
 @property (nonatomic, assign) int64_t lastSpeedSampleBytes;
 /// Multi-thread range state (LCUpdaterRangeDownloadPolicy).
@@ -643,10 +685,13 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
     request.sourceIsGitHub = sourceIsGitHub;
     request.sourceName = nil;
     request.sourceKey = nil;
-    // Declared size/SHA are advisory: 0, fractional or invalid values are
-    // dropped here (and again at commit) instead of poisoning the archive.
-    request.expectedSize = LCUpdaterNormalizedDeclaredSize(expectedSize);
-    request.expectedSHA256 = LCUpdaterNormalizedDeclaredSHA256(expectedSHA256);
+    // Declared size/SHA ride raw: normalizing here would make
+    // a present-but-malformed digest indistinguishable from
+    // none, silently disabling verification. The download
+    // entry points fail closed on malformed values and
+    // normalize valid ones when adopting them.
+    request.expectedSize = expectedSize;
+    request.expectedSHA256 = expectedSHA256;
     request.canonicalSourceURL = LCUpdaterCanonicalArchiveURLString(sourceURL);
     request.canonicalDownloadURL = LCUpdaterCanonicalArchiveURLString(remoteURL);
     LCUpdaterDownloadURLPolicyResult *policy =
@@ -834,6 +879,14 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
         }
         NSDate *expiry = [NSDate dateWithTimeIntervalSince1970:
             [(NSNumber *)value doubleValue]];
+        // A far-future expiry (clock skew / restored backup)
+        // would exempt the archive until that date; cap it at
+        // one exemption interval from now.
+        NSDate *expiryCap = [now dateByAddingTimeInterval:
+            LCUpdaterInFlightExemptionInterval];
+        if ([expiry compare:expiryCap] == NSOrderedDescending) {
+            expiry = expiryCap;
+        }
         _inFlightExemptionExpiries[path] =
             LCUpdaterExemptionRenewedExpiry(
                 expiry, now,
@@ -1581,6 +1634,24 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
     NSString *key = LCUpdaterArchivePathKey(destinationPath);
     NSString *fileName = key.lastPathComponent;
     NSDate *now = [NSDate date];
+    // A confirm card on screen, a pending background-download
+    // outcome, an in-flight exemption awaiting its confirm
+    // registration, or a pending alias recording all reference
+    // this exact archive: committing over it would hand those
+    // flows bytes the user never confirmed (or erase the file
+    // a notification tap is about to install). The unified
+    // exemption map is the same set prune honors; the backup
+    // and handoff reasons get their detailed handling below.
+    NSUInteger exemptReasons =
+        [self exemptArchivePathsAtDate:now][key]
+            .unsignedIntegerValue;
+    if (exemptReasons &
+        (LCUpdaterArchiveExemptionConfirm |
+         LCUpdaterArchiveExemptionPendingOutcome |
+         LCUpdaterArchiveExemptionInFlight |
+         LCUpdaterArchiveExemptionAliasPending)) {
+        return YES;
+    }
     // A designated pre-update backup is never overwritten by a
     // re-download of the same slot while its install is
     // pending; commit would also drop the index flag.
@@ -2289,6 +2360,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (!designations.count) {
         return [self clearPreUpdateBackupFlagForFileName:fileName];
     }
+    // Future designation/handoff instants (clock skew /
+    // restored backup) clamp to now at write time: expiry
+    // computations clamp their start to now on every call,
+    // so an unclamped future record stayed pending forever.
+    NSDate *writeNow = [NSDate date];
+    for (LCUpdaterBackupDesignation *record in designations) {
+        if ([record.designatedSince compare:writeNow] ==
+            NSOrderedDescending) {
+            record.designatedSince = writeNow;
+        }
+        if ([record.handoffDate compare:writeNow] ==
+            NSOrderedDescending) {
+            record.handoffDate = writeNow;
+        }
+    }
     NSDictionary<NSString *, id> *fields =
         LCUpdaterBackupIndexFieldsForDesignations(designations);
     NSMutableArray<NSString *> *removing = [NSMutableArray array];
@@ -2712,7 +2798,15 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         LCUpdaterInstallHandoff *handoff = [[LCUpdaterInstallHandoff alloc] init];
         handoff.path = key;
         handoff.bundleIdentifier = bundleIdentifier;
-        handoff.handoffDate = handoffDate;
+        // Future handoffDate (clock skew / restored backup):
+        // clamp to now ONCE and persist the corrected value
+        // (restore re-persists below). Clamping only inside
+        // age/expiry computations slides with every call, so
+        // protection never expired (global review 2026-12-26).
+        NSDate *restoreNow = [NSDate date];
+        handoff.handoffDate =
+            [handoffDate compare:restoreNow] == NSOrderedDescending
+                ? restoreNow : handoffDate;
         handoff.targetVersion = targetVersion;
         handoff.targetBuild = targetBuild;
         handoff.declaredVersion = declaredVersion;
@@ -3112,6 +3206,23 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (BOOL)reconcileInstallHandoffsOnQueueForce:(BOOL)force {
     NSDate *now = [NSDate date];
     NSString *archiveDir = [self archiveDirectory];
+    // A clock rollback after beginInstallHandoff (or a record
+    // restored before clamping existed) leaves handoffDate in
+    // the future: every age/expiry computation clamps its
+    // start to now, sliding forever, so protection never
+    // expires and markers never match. Clamp the stored
+    // instant once, here on the queue, and persist it.
+    BOOL clampedFutureHandoff = NO;
+    for (LCUpdaterInstallHandoff *handoff in _handoffs.allValues) {
+        if ([handoff.handoffDate compare:now] ==
+            NSOrderedDescending) {
+            handoff.handoffDate = now;
+            clampedFutureHandoff = YES;
+        }
+    }
+    if (clampedFutureHandoff) {
+        [self persistHandoffsOnQueue];
+    }
     // Designated pre-update backups awaiting install confirmation
     // are reconciled here too, even after their handoff record has
     // expired or been released: protection ends only on confirmed
@@ -3213,10 +3324,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                      healMarkers) {
                     if (!marker.installationSucceeded ||
                         !marker.installationDate ||
-                        [marker.bundleIdentifier
-                            caseInsensitiveCompare:
-                                item.actualBundleIdentifier] !=
-                            NSOrderedSame ||
+                        !LCUpdaterMarkerMatchesBundleID(
+                            marker,
+                            item.actualBundleIdentifier) ||
                         !LCUpdaterMarkerMatchesTargetVersion(
                             item.actualVersion, item.actualBuild,
                             marker.installedVersion,
@@ -4102,9 +4212,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                      markers) {
                     if (marker.installationSucceeded &&
                         marker.installationDate &&
-                        [marker.bundleIdentifier
-                            caseInsensitiveCompare:actualBundle] ==
-                            NSOrderedSame &&
+                        LCUpdaterMarkerMatchesBundleID(
+                            marker, actualBundle) &&
                         LCUpdaterMarkerMatchesTargetVersion(
                             actualVersion, actualBuild,
                             marker.installedVersion,
@@ -4214,7 +4323,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             recordsByFile[item.fileName] ?: @[];
         NSArray<LCUpdaterBackupDesignation *> *remaining =
             LCUpdaterBackupDesignationsByExpiring(records, now);
-        if (remaining.count != records.count) {
+        // A future designation/handoff instant never expires
+        // under the sliding clamp; write the records back so
+        // writeBackupDesignations clamps them to now once.
+        BOOL hasFutureDesignation = NO;
+        for (LCUpdaterBackupDesignation *record in remaining) {
+            if ([record.designatedSince compare:now] ==
+                    NSOrderedDescending ||
+                [record.handoffDate compare:now] ==
+                    NSOrderedDescending) {
+                hasFutureDesignation = YES;
+                break;
+            }
+        }
+        if (remaining.count != records.count ||
+            hasFutureDesignation) {
             // Expiry drops only the old unhanded records; a
             // recent or handed-off sibling keeps the flag.
             if ([self writeBackupDesignations:remaining
@@ -4230,11 +4353,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                                           path:
                               LCUpdaterArchivePathKey(item.filePath)];
                 }
-                LCUpdaterLog(@"Pre-update backup designation(s) "
-                             @"expired before handoff: %@ "
-                             @"(%lu remain)",
-                             item.fileName,
-                             (unsigned long)remaining.count);
+                if (remaining.count != records.count) {
+                    LCUpdaterLog(@"Pre-update backup designation(s) "
+                                 @"expired before handoff: %@ "
+                                 @"(%lu remain)",
+                                 item.fileName,
+                                 (unsigned long)remaining.count);
+                }
             } else {
                 remaining = records;
             }
@@ -4845,8 +4970,17 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         LCUpdaterEvaluateArchiveDownloadURL(request.remoteURL, request.sourceURL, request.sourceIsGitHub);
     LCUpdaterArchiveIdentity *identity = [self identityForRequest:request];
     NSString *key = [self provenanceKeyForIdentity:identity];
-    if (!policy.allowed || !identity.isValid || key.length == 0) {
-        NSString *messageKey = policy.allowed ? @"Archive source information is missing." : @"Download unavailable";
+    BOOL malformedMetadata = LCUpdaterRequestMetadataIsMalformed(
+        request.expectedSize, request.expectedSHA256);
+    if (!policy.allowed || !identity.isValid || key.length == 0 ||
+        malformedMetadata) {
+        // Present-but-malformed declared size/SHA fails closed
+        // here, before attach/reuse/start: normalizing it away
+        // silently disabled the verification the source
+        // claimed to carry.
+        NSString *messageKey = malformedMetadata
+            ? @"The source's declared size or SHA-256 is invalid. Not downloaded."
+            : (policy.allowed ? @"Archive source information is missing." : @"Download unavailable");
         NSString *message = LCLocalized(messageKey);
         NSError *error = LCUpdaterDownloadErrorWithKey(messageKey, nil);
         LCUpdaterAppDownload *failed = [[LCUpdaterAppDownload alloc] init];
@@ -4988,6 +5122,20 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                                expectedSize:request.expectedSize
                                              expectedSHA256:request.expectedSHA256];
     NSURL *archived = lookup.status == LCUpdaterArchiveStoreLookupReusable ? lookup.fileURL : nil;
+    if (archived &&
+        (!lookup.record.actualBundleIdentifier.length ||
+         !lookup.record.actualVersion.length) &&
+        !LCUpdaterFileLooksLikeIPAArchive(archived.path)) {
+        // Slot poisoned before structural staging checks
+        // (truncated/PK-garbage body whose recorded hash
+        // matches itself): re-download over it instead of
+        // skipping forever. Complete actual identity means a
+        // readable IPA at commit; lookup's hash check already
+        // proves those bytes unchanged.
+        LCUpdaterLog(@"Download archived copy is not a complete IPA, re-downloading: %@ %@",
+                     request.appName, request.version);
+        archived = nil;
+    }
     if (archived) {
         LCUpdaterLog(@"Download skipped (already archived): %@ %@", request.appName, request.version);
         // A stale paused/failed entry for the same URL must not sit
@@ -5026,7 +5174,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         done.state = LCUpdaterAppDownloadStateFinished;
         done.archivedFileURL = archived;
         [self noteInFlightExemptionForPath:archived.path];
-        done.receivedBytes = done.expectedBytes = request.expectedSize.longLongValue;
+        done.receivedBytes = done.expectedBytes =
+            done.expectedSize.longLongValue;
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(done, archived, nil);
@@ -5051,7 +5200,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.expectedSize = LCUpdaterNormalizedDeclaredSize(request.expectedSize);
     download.expectedSHA256 = LCUpdaterNormalizedDeclaredSHA256(request.expectedSHA256);
     download.state = LCUpdaterAppDownloadStateDownloading;
-    download.expectedBytes = request.expectedSize.longLongValue;
+    download.expectedBytes = download.expectedSize.longLongValue;
     [_downloads insertObject:download atIndex:0];
     download.provenanceKey = key;
     _byURL[key] = download;
@@ -5063,6 +5212,57 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     [self startTaskForDownload:download resumeData:nil];
     [self postChangeNotification];
     return download;
+}
+
+/// Queue-only: bytes other in-flight downloads still have to
+/// write. Free-space checks that ignore this let N concurrent
+/// downloads each pass against the same free bytes and fill
+/// the volume together; chunked/resume paths skipped the
+/// check entirely (global review 2026-12-26). Paused
+/// downloads reserve nothing: their partial bytes are already
+/// on disk (counted in free space) and resume re-gates.
+- (int64_t)reservedDownloadBytesExcluding:
+    (LCUpdaterAppDownload *)excluded {
+    int64_t reserved = 0;
+    for (LCUpdaterAppDownload *other in _downloads) {
+        if (other == excluded ||
+            other.state != LCUpdaterAppDownloadStateDownloading) {
+            continue;
+        }
+        int64_t total = other.multiTotalBytes > 0
+            ? other.multiTotalBytes
+            : (other.expectedBytes > 0
+                   ? other.expectedBytes
+                   : other.expectedSize.longLongValue);
+        int64_t remaining = total - other.receivedBytes;
+        if (remaining <= 0) {
+            continue;
+        }
+        reserved = remaining > INT64_MAX / 2 - reserved
+            ? INT64_MAX / 2 : reserved + remaining;
+    }
+    return reserved;
+}
+
+/// Queue-only free-space gate including other downloads'
+/// reservations. Unknown free space allows (existing policy:
+/// a volume that cannot report free bytes must not block
+/// every download).
+- (BOOL)freeSpaceAllowsDownload:(LCUpdaterAppDownload *)download
+                         needed:(int64_t)needed
+                         atPath:(NSString *)path {
+    if (needed <= 0) {
+        return YES;
+    }
+    int64_t freeBytes = LCUpdaterFreeDiskBytesAtPath(path);
+    if (freeBytes < 0) {
+        return YES;
+    }
+    int64_t reserved =
+        [self reservedDownloadBytesExcluding:download];
+    int64_t total = needed > INT64_MAX / 2 - reserved
+        ? INT64_MAX / 2 : needed + reserved;
+    return LCUpdaterFreeSpaceAllowsBytes(freeBytes, YES, total);
 }
 
 /// Start the URLSession task for a download. Must be called on _queue.
@@ -5105,23 +5305,47 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             download.expectedBytes = download.expectedSize.longLongValue;
         } else {
             // Paused multi-thread download: resume the missing
-            // chunks. The partial file is already preallocated
-            // at full size, so no new disk space is needed.
+            // chunks. The partial is preallocated at full size
+            // but sparse: the missing chunks still need real
+            // blocks, so gate the remaining bytes (plus other
+            // downloads' reservations) like a fresh download.
+            int64_t remaining = download.multiTotalBytes -
+                download.receivedBytes;
+            if (![self freeSpaceAllowsDownload:download
+                                        needed:remaining
+                                        atPath:[self resumeDataDirectory]]) {
+                LCUpdaterLog(@"Download range resume disk precheck failed: %@ need %lld",
+                             download.appName, remaining);
+                [self failMultiDownload:download
+                                  error:LCUpdaterDownloadErrorWithKey(
+                                      @"Not enough free space to download this app.", nil)];
+                return;
+            }
             [self startChunkWorkersForDownload:download];
             return;
         }
     }
-    if (!resumeData.length && download.expectedSize.longLongValue > 0) {
+    if (download.expectedSize.longLongValue > 0) {
         // A05: fresh download (single or range probe) needs the
-        // declared size on the archive volume. Resume-data and
-        // unknown-size downloads skip: remaining bytes unknown.
-        int64_t needed = download.expectedSize.longLongValue;
-        int64_t freeBytes =
-            LCUpdaterFreeDiskBytesAtPath([self archiveDirectory]);
-        if (!LCUpdaterFreeSpaceAllowsBytes(freeBytes, freeBytes >= 0,
-                                           needed)) {
-            LCUpdaterLog(@"Download disk precheck failed: %@ free %lld need %lld",
-                         download.appName, freeBytes, needed);
+        // declared size on the archive volume; a resume-data
+        // download needs the declared remainder. Both count
+        // other in-flight downloads' reservations, so
+        // concurrent downloads cannot each pass against the
+        // same free bytes. Unknown-size downloads gate in
+        // didWriteData once the server reveals the total.
+        int64_t needed = resumeData.length
+            ? download.expectedSize.longLongValue -
+                  download.receivedBytes
+            : download.expectedSize.longLongValue;
+        if (![self freeSpaceAllowsDownload:download
+                                    needed:needed
+                                    atPath:[self archiveDirectory]]) {
+            LCUpdaterLog(@"Download disk precheck failed: %@ need %lld",
+                         download.appName, needed);
+            if (resumeData.length) {
+                [self clearResumeDataForDownload:download];
+                download.resumeFileName = nil;
+            }
             [self completeDownload:download archivedFileURL:nil
                              error:LCUpdaterDownloadErrorWithKey(
                                  @"Not enough free space to download this app.", nil)];
@@ -5260,17 +5484,33 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // startTask precheck used. Known-insufficient space fails
     // the download: falling back to single-connection would
     // need the same bytes and fail later, less clearly.
-    int64_t freeBytes = LCUpdaterFreeDiskBytesAtPath(dir);
-    if (!LCUpdaterFreeSpaceAllowsBytes(freeBytes, freeBytes >= 0,
-                                       totalBytes)) {
-        LCUpdaterLog(@"Download range disk precheck failed: %@ free %lld need %lld", download.appName, freeBytes, totalBytes);
+    if (![self freeSpaceAllowsDownload:download
+                                needed:totalBytes
+                                atPath:dir]) {
+        LCUpdaterLog(@"Download range disk precheck failed: %@ need %lld", download.appName, totalBytes);
         [fm removeItemAtPath:path error:nil];
         [self completeDownload:download archivedFileURL:nil
                          error:LCUpdaterDownloadErrorWithKey(
                              @"Not enough free space to download this app.", nil)];
         return;
     }
-    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    // Open by fd without following symlinks: a path swap
+    // between create and open must not redirect chunk writes.
+    int partialFd = open(path.fileSystemRepresentation,
+                         O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    NSFileHandle *handle = partialFd >= 0
+        ? [[NSFileHandle alloc]
+              initWithFileDescriptor:partialFd
+                     closeOnDealloc:YES]
+        : nil;
+    if (!handle) {
+        [fm removeItemAtPath:path error:nil];
+        [self startSingleTaskForDownload:download resumeData:nil
+                           provenanceKey:[self provenanceKeyForIdentity:
+                                              [self identityForDownload:download]]
+                             redactedURL:NO];
+        return;
+    }
     @try {
         [handle truncateFileAtOffset:(unsigned long long)totalBytes];
     } @catch (NSException *exception) {
@@ -5326,8 +5566,27 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         download.multiRetryPendingChunks = [NSMutableSet set];
     }
     if (!download.multiHandle && download.multiPartialPath.length) {
-        download.multiHandle =
-            [NSFileHandle fileHandleForWritingAtPath:download.multiPartialPath];
+        // Resume reopens the partial by path: validate it is
+        // still the preallocated regular file and open the fd
+        // without following symlinks, so a partial swapped
+        // for a symlink (restore/pause window) cannot redirect
+        // chunk writes onto the link target. The fd pins the
+        // inode for every later chunk write.
+        struct stat partialStat;
+        const char *partialPath =
+            download.multiPartialPath.fileSystemRepresentation;
+        int partialFd = -1;
+        if (lstat(partialPath, &partialStat) == 0 &&
+            S_ISREG(partialStat.st_mode) &&
+            partialStat.st_size == download.multiTotalBytes) {
+            partialFd = open(partialPath,
+                             O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+        }
+        if (partialFd >= 0) {
+            download.multiHandle = [[NSFileHandle alloc]
+                initWithFileDescriptor:partialFd
+                       closeOnDealloc:YES];
+        }
     }
     if (!download.multiChunks.count || !download.multiHandle) {
         [self failMultiDownload:download
@@ -5754,6 +6013,12 @@ didReceiveResponse:(NSURLResponse *)response
         if (download.state != LCUpdaterAppDownloadStateDownloading) {
             return;
         }
+        if (download.cancelRequested) {
+            // Cancel already owns this transition; pausing now
+            // would resurrect it as Paused after the cancel
+            // completion and strand its waiters.
+            return;
+        }
         if (download.probeTask || download.multiTotalBytes > 0) {
             // Probe pause: nothing downloaded yet, resume re-probes.
             // Chunk pause: partial file + completed indices persist.
@@ -5800,6 +6065,21 @@ didReceiveResponse:(NSURLResponse *)response
                     [self clearResumeDataForDownload:download];
                     download.resumeFileName = nil;
                     [self completeDownload:download archivedFileURL:[NSURL fileURLWithPath:download.verifiedArchivePath] error:nil];
+                    return;
+                }
+                if (download.cancelRequested &&
+                    download.state ==
+                        LCUpdaterAppDownloadStateDownloading) {
+                    // Cancel arrived while the pause was in
+                    // flight: it was recorded, not acted on
+                    // (the task was already cancelling), so
+                    // complete as cancelled here instead of
+                    // resurrecting Paused with waiters stranded.
+                    [self clearResumeDataForDownload:download];
+                    download.resumeFileName = nil;
+                    [self completeDownload:download
+                         archivedFileURL:nil
+                                   error:LCUpdaterDownloadCancelledError()];
                     return;
                 }
                 if (download.state != LCUpdaterAppDownloadStateDownloading) {
@@ -5858,6 +6138,7 @@ didReceiveResponse:(NSURLResponse *)response
         download.errorMessageKey = nil;
         download.errorMessageArguments = nil;
         download.finishError = nil;
+        download.cancelRequested = NO;
         // Re-register: failed downloads left _byURL in completeDownload:,
         // and a resumed download must be findable again (a second
         // downloadApp: for the same URL attaches instead of duplicating).
@@ -5905,6 +6186,11 @@ didReceiveResponse:(NSURLResponse *)response
             return;
         }
         LCUpdaterLog(@"Download cancelled: %@ %@", download.appName, download.version);
+        // Recorded before cancelling: if a pause is in flight
+        // the task is already cancelling and didComplete will
+        // not finalize — the pause callback (or the pausing
+        // branch of didComplete) completes as cancelled.
+        download.cancelRequested = YES;
         if (download.probeTask || download.multiTotalBytes > 0) {
             [self discardMultiDownload:download];
             [self completeDownload:download archivedFileURL:nil
@@ -6303,11 +6589,9 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
              totalBytesWritten % (64LL * 1024 * 1024) < bytesWritten)) {
             int64_t remaining =
                 totalBytesExpectedToWrite - totalBytesWritten;
-            int64_t freeBytes =
-                LCUpdaterFreeDiskBytesAtPath([self archiveDirectory]);
-            if (!LCUpdaterFreeSpaceAllowsBytes(freeBytes,
-                                               freeBytes >= 0,
-                                               remaining)) {
+            if (![self freeSpaceAllowsDownload:download
+                                        needed:remaining
+                                        atPath:[self archiveDirectory]]) {
                 download.finishError = LCUpdaterDownloadErrorWithKey(
                     @"Not enough free space to download this app.", nil);
                 [downloadTask cancel];
@@ -6402,12 +6686,13 @@ didFinishDownloadingToURL:(NSURL *)location {
         download.finishError = LCUpdaterDownloadErrorWithKey(@"The download finished but no file was received.", nil);
         return NO;
     }
-    // ZIP magic: an IPA is a ZIP. This catches HTML error pages
-    // that slipped past the status check (e.g. a 200 login page).
-    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
-    NSData *magic = [handle readDataOfLength:4];
-    [handle closeFile];
-    if (magic.length < 2 || ((const char *)magic.bytes)[0] != 'P' || ((const char *)magic.bytes)[1] != 'K') {
+    // Structural IPA check (complete ZIP central directory
+    // with a Payload/*.app entry), not just PK magic: a
+    // truncated body or PK-prefixed garbage archived here
+    // poisons the provenance slot — its recorded hash
+    // matches itself, so lookup would reuse it forever.
+    // Also catches HTML error pages past the status check.
+    if (!LCUpdaterFileLooksLikeIPAArchive(path)) {
         download.finishError = LCUpdaterDownloadErrorWithKey(@"The download is not a valid IPA file (it may be a login or error page). Not saved.", nil);
         return NO;
     }
@@ -6575,6 +6860,16 @@ didCompleteWithError:(nullable NSError *)error {
                 [self clearResumeDataForDownload:download];
                 download.resumeFileName = nil;
                 [self completeDownload:download archivedFileURL:[NSURL fileURLWithPath:download.verifiedArchivePath] error:nil];
+            } else if (download.cancelRequested) {
+                // Cancel during the pause: complete now; the
+                // resume-data block later sees Cancelled and
+                // does not resurrect Paused.
+                download.pausing = NO;
+                [self clearResumeDataForDownload:download];
+                download.resumeFileName = nil;
+                [self completeDownload:download
+                     archivedFileURL:nil
+                               error:LCUpdaterDownloadCancelledError()];
             }
             return; // otherwise the resume-data block owns the transition
         }

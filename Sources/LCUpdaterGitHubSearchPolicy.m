@@ -186,16 +186,49 @@ static NSString *LCGHSearchNormalizedName(NSString *name) {
 
 #pragma mark - Queries
 
+/// Collapse every whitespace run (tabs/newlines included — a
+/// literal-space check let "a\tfork:false" through) to one
+/// space, and cap the length: GitHub rejects over-long queries
+/// outright, so an absurd name must degrade, not fail the search.
+static NSString *LCGHSearchCollapsedQueryText(NSString *text) {
+    NSArray<NSString *> *words = [text
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *word in words) {
+        if (word.length) {
+            [kept addObject:word];
+        }
+    }
+    NSString *collapsed = [kept componentsJoinedByString:@" "];
+    if (collapsed.length > 128) {
+        NSUInteger cut = 128;
+        unichar last = [collapsed characterAtIndex:cut - 1];
+        if (last >= 0xD800 && last <= 0xDBFF) {
+            cut--; // never split a surrogate pair
+        }
+        collapsed = [[collapsed substringToIndex:cut]
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+    }
+    return collapsed;
+}
+
 NSString *LCUpdaterGitHubBundleIdentifierQuery(NSString *bundleIdentifier) {
     NSString *trimmed = [LCGHSearchSafeString(bundleIdentifier)
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    // A bundle ID without a dot is not worth a phrase search, and
-    // quotes/backslashes would break out of the phrase.
+    // A bundle ID without a dot is not worth a phrase search.
+    // Whitelist the bundle-ID charset instead of blacklisting
+    // breakouts: quotes, backslashes, whitespace and ':' (a
+    // qualifier smuggled inside the phrase) all fail here.
+    NSCharacterSet *allowed = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            @"0123456789._-"];
     if (![trimmed containsString:@"."] ||
-        [trimmed containsString:@"\""] ||
-        [trimmed containsString:@"\\"] ||
-        [trimmed containsString:@" "]) {
+        [trimmed rangeOfCharacterFromSet:
+            allowed.invertedSet].location != NSNotFound) {
         return nil;
     }
     return [NSString stringWithFormat:
@@ -203,15 +236,12 @@ NSString *LCUpdaterGitHubBundleIdentifierQuery(NSString *bundleIdentifier) {
 }
 
 NSString *LCUpdaterGitHubAppNameQuery(NSString *appName) {
-    NSString *trimmed = [LCGHSearchSafeString(appName)
-        stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *trimmed = LCGHSearchSafeString(appName) ?: @"";
     trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\""
                                                  withString:@""];
     trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\\"
                                                  withString:@""];
-    trimmed = [trimmed stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    trimmed = LCGHSearchCollapsedQueryText(trimmed);
     if (LCGHSearchNormalizedName(trimmed).length < 2) {
         return nil;
     }
@@ -327,6 +357,27 @@ void LCUpdaterApplyGitHubReleasesToCandidate(
     LCUpdaterGitHubCandidate *candidate, NSArray *releases) {
     if (!candidate) {
         return;
+    }
+    // A failed/malformed fetch is not a check: nil, a
+    // non-array payload, or an array with no release objects
+    // leaves releasesChecked=NO (unknown), never "checked, no
+    // IPA" (global review 2026-12-26). An empty array is a
+    // genuine no-releases answer and does mark the check.
+    NSArray *releaseList = LCGHSearchSafeArray(releases);
+    if (!releaseList) {
+        return;
+    }
+    if (releaseList.count > 0) {
+        BOOL anyReleaseObject = NO;
+        for (id item in releaseList) {
+            if (LCGHSearchSafeDictionary(item)) {
+                anyReleaseObject = YES;
+                break;
+            }
+        }
+        if (!anyReleaseObject) {
+            return;
+        }
     }
     candidate.releasesChecked = YES;
     candidate.hasIPAAsset = NO;
@@ -565,16 +616,72 @@ NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
     return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
 }
 
+/// Keyword text safe to embed in a GitHub search query. The
+/// first tweak query embeds it unquoted (AND of terms), so a
+/// qualifier token in the keyword ("fork:true", "user:evil",
+/// "-topic:livecontainer", "stars:>1000") would override the
+/// query's own constraints, and OR/AND/NOT or parentheses
+/// would regroup it. Drop qualifier/operator tokens, strip
+/// grouping parentheses; plain terms pass through.
+static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
+    NSString *text = LCGHSearchSafeString(keyword) ?: @"";
+    text = [text stringByReplacingOccurrencesOfString:@"\""
+                                           withString:@""];
+    text = [text stringByReplacingOccurrencesOfString:@"\\"
+                                           withString:@""];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *token in [text
+             componentsSeparatedByCharactersInSet:
+                 [NSCharacterSet
+                     whitespaceAndNewlineCharacterSet]]) {
+        if (!token.length) {
+            continue;
+        }
+        NSString *word = [[token
+            stringByReplacingOccurrencesOfString:@"("
+                                      withString:@""]
+            stringByReplacingOccurrencesOfString:@")"
+                                      withString:@""];
+        if (!word.length ||
+            [word caseInsensitiveCompare:@"OR"] == NSOrderedSame ||
+            [word caseInsensitiveCompare:@"AND"] == NSOrderedSame ||
+            [word caseInsensitiveCompare:@"NOT"] == NSOrderedSame) {
+            continue;
+        }
+        // Qualifier shape: optional '-', name, ':' — the name
+        // is GitHub's qualifier charset (letters, digits,
+        // '-', '_'). A colon later in a term ("12:30") or
+        // after other punctuation is not a qualifier.
+        NSString *body = [word hasPrefix:@"-"]
+            ? [word substringFromIndex:1] : word;
+        NSRange colon = [body rangeOfString:@":"];
+        if (colon.location != NSNotFound && colon.location > 0) {
+            NSString *name =
+                [body substringToIndex:colon.location];
+            NSCharacterSet *qualifierChars = [NSCharacterSet
+                characterSetWithCharactersInString:
+                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    @"abcdefghijklmnopqrstuvwxyz0123456789-_"];
+            if ([name rangeOfCharacterFromSet:
+                    qualifierChars.invertedSet].location ==
+                NSNotFound) {
+                continue;
+            }
+        }
+        // A leading '-' is search negation, not part of a term.
+        while ([word hasPrefix:@"-"]) {
+            word = [word substringFromIndex:1];
+        }
+        if (word.length) {
+            [kept addObject:word];
+        }
+    }
+    return LCGHSearchCollapsedQueryText(
+        [kept componentsJoinedByString:@" "]);
+}
+
 NSArray<NSString *> *LCUpdaterGitHubTweakQueries(NSString *keyword) {
-    NSString *trimmed = [LCGHSearchSafeString(keyword)
-        stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\""
-                                                 withString:@""];
-    trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\\"
-                                                 withString:@""];
-    trimmed = [trimmed stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *trimmed = LCGHSearchSanitizedKeyword(keyword);
     NSString *base = @"archived:false fork:false";
     if (LCGHSearchNormalizedName(trimmed).length < 2) {
         // Browse mode: no keyword, just LiveContainer tweaks.

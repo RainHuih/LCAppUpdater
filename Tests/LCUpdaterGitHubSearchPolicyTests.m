@@ -375,6 +375,29 @@ int main(void) {
              LCUpdaterGitHubCandidateReasonLiveContainer),
             @"tweak ranking filters noise, exact first");
 
+        // Releases fetch failure (nil / malformed payload)
+        // must not record "checked, no IPA"; a genuinely
+        // empty release list does.
+        LCUpdaterGitHubCandidate *failedFetch =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"erin", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(failedFetch, nil);
+        LCUpdaterApplyGitHubReleasesToCandidate(
+            failedFetch, @[@"junk", @42]);
+        LCUpdaterGitHubCandidate *emptyReleases =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"frank", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(emptyReleases, @[]);
+        failures += LCExpect(
+            !failedFetch.releasesChecked &&
+            emptyReleases.releasesChecked &&
+            !emptyReleases.hasIPAAsset,
+            @"releases failure not recorded as checked-empty");
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;

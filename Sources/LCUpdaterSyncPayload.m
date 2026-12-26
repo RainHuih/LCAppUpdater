@@ -25,8 +25,8 @@ const NSUInteger LCUpdaterSyncMaxStringLength = 65536;
 const NSUInteger LCUpdaterSyncMaxValueDepth = 16;
 const NSUInteger LCUpdaterSyncMaxArrayLength = 10000;
 const NSUInteger LCUpdaterSyncMaxDictionaryKeys = 1000;
-const NSTimeInterval LCUpdaterSyncTombstoneRetention = 90 * 24 * 60 * 60;
-const NSTimeInterval LCUpdaterSyncMaxClockSkew = 24 * 60 * 60;
+const NSTimeInterval LCUpdaterSyncTombstoneRetention = 365 * 24 * 60 * 60; // 90d resurrected offline devices
+const NSTimeInterval LCUpdaterSyncMaxClockSkew = 60 * 60;
 const NSUInteger LCUpdaterSyncEnvelopePlaintextBudget = 720000;
 
 NSString *const LCUpdaterSyncPayloadErrorDomain = @"LCUpdaterSyncPayloadErrorDomain";
@@ -149,9 +149,36 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
         return [NSNull null];
     }
     if ([value isKindOfClass:[NSString class]]) {
-        if ([(NSString *)value length] > LCUpdaterSyncMaxStringLength) {
+        NSString *string = (NSString *)value;
+        if (string.length > LCUpdaterSyncMaxStringLength) {
             *ok = NO;
             return nil;
+        }
+        // URL-embedded credentials must not sync: userinfo or
+        // sensitive query params in any string value fail the
+        // entry closed (review 2026-12-26). Translation
+        // apiKey values are bare keys, not URLs, unaffected.
+        NSString *lower = string.lowercaseString;
+        if ([lower hasPrefix:@"http://"] ||
+            [lower hasPrefix:@"https://"]) {
+            NSURL *url = [NSURL URLWithString:string];
+            if (url.user.length || url.password.length) {
+                *ok = NO;
+                return nil;
+            }
+            for (NSString *pair in
+                 [url.query componentsSeparatedByString:@"&"]) {
+                NSString *name = [pair componentsSeparatedByString:@"="]
+                    .firstObject;
+                if (name.length && LCIsSensitiveKey(name, kind) &&
+                    !([kind isEqualToString:
+                           LCUpdaterSyncKindTranslation] &&
+                      [LCNormalizedKey(name)
+                          isEqualToString:@"apikey"])) {
+                    *ok = NO;
+                    return nil;
+                }
+            }
         }
         return value;
     }
@@ -268,17 +295,28 @@ static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
                LCIsNonEmptyString(dict[@"repo"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindTweakSource]) {
-        return [@[ @"github", @"direct", @"deb" ]
-            containsObject:dict[@"kind"] ?: @""];
+        if (![@[ @"github", @"direct", @"deb" ]
+                containsObject:dict[@"kind"] ?: @""]) {
+            return NO;
+        }
+        // {kind:"github"} alone must not wipe the stored
+        // source; a real source carries identity fields.
+        return dict.count >= 2;
     }
     if ([kind isEqualToString:LCUpdaterSyncKindDisabledSources]) {
         return LCIsNonEmptyString(dict[@"key"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindOrder]) {
-        return (!dict[@"json"] || LCIsStringArray(dict[@"json"])) &&
+        return (dict[@"json"] || dict[@"repos"]) &&
+               (!dict[@"json"] || LCIsStringArray(dict[@"json"])) &&
                (!dict[@"repos"] || LCIsStringArray(dict[@"repos"]));
     }
     if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+        // {} is not a state; clearing goes via tombstone.
+        if (!dict[@"enabled"] && !dict[@"provider"] &&
+            !dict[@"providers"]) {
+            return NO;
+        }
         if (dict[@"enabled"] &&
             ![dict[@"enabled"] isKindOfClass:[NSNumber class]]) {
             return NO;
@@ -320,12 +358,19 @@ static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
             }
         }
         id archiveKeep = dict[@"archiveKeep"];
-        return !archiveKeep ||
+        BOOL anyField = archiveKeep != nil;
+        for (NSString *field in @[
+                 @"language", @"entryMode", @"browseLayout",
+                 @"browseSort", @"sourceDetailSort",
+             ]) {
+            if (dict[field]) { anyField = YES; }
+        }
+        return anyField && (!archiveKeep ||
                ([archiveKeep isKindOfClass:[NSNumber class]] &&
-                !LCSyncPayloadIsBoolNumber((NSNumber *)archiveKeep));
+                !LCSyncPayloadIsBoolNumber((NSNumber *)archiveKeep)));
     }
-    // binding / follow / ignored: dictionary stores, any fields.
-    return YES;
+    // binding / follow / ignored: non-empty dictionary.
+    return dict.count > 0;
 }
 
 static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(

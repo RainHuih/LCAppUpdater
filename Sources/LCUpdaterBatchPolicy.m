@@ -4,6 +4,18 @@
 
 #import "LCUpdaterBatchPolicy.h"
 #import "LCUpdaterVersionOrder.h"
+#import <CommonCrypto/CommonDigest.h>
+
+static NSString *LCBatchHashMarker(NSString *value) {
+    NSData *data = [value dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return [@"sha256:" stringByAppendingString:hex];
+}
 
 NSString * const LCUpdaterSourceEntryKindKey = @"kind";
 NSString * const LCUpdaterSourceEntryValueKey = @"value";
@@ -368,8 +380,8 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
         NSString *query =
             LCBatchNormalizedQuery(components.percentEncodedQuery);
         if (query.length) {
-            return [NSString stringWithFormat:@"json:%@?%@",
-                rawKey, query];
+            return [NSString stringWithFormat:@"json:%@?q=%@",
+                rawKey, LCBatchHashMarker(query)];
         }
         return [@"json:" stringByAppendingString:rawKey];
     }
@@ -383,13 +395,14 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
     NSString *user = components.percentEncodedUser;
     NSString *password = components.percentEncodedPassword;
     if (user.length || password.length) {
-        [key appendString:
-            LCBatchNormalizedPercentEncoding(user ?: @"", NO)];
-        if (password.length) {
-            [key appendFormat:@":%@",
-                LCBatchNormalizedPercentEncoding(password, NO)];
-        }
-        [key appendString:@"@"];
+        // Hash marker, never plaintext credentials in a
+        // persisted/synced identity key.
+        NSString *userinfo = password.length
+            ? [NSString stringWithFormat:@"%@:%@",
+                  LCBatchNormalizedPercentEncoding(user ?: @"", NO),
+                  LCBatchNormalizedPercentEncoding(password, NO)]
+            : LCBatchNormalizedPercentEncoding(user ?: @"", NO);
+        [key appendFormat:@"%@@", LCBatchHashMarker(userinfo)];
     }
     [key appendString:host];
     if (LCBatchHasNonDefaultPort(components, scheme)) {
@@ -401,7 +414,7 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
     NSString *query =
         LCBatchNormalizedQuery(components.percentEncodedQuery);
     if (query.length) {
-        [key appendFormat:@"?%@", query];
+        [key appendFormat:@"?q=%@", LCBatchHashMarker(query)];
     }
     return key;
 }

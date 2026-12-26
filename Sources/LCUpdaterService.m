@@ -126,7 +126,7 @@ static const NSTimeInterval kRequestTimeout = 12.0;
 /// unlock loads alike) and the service-wide concurrent-fetch
 /// cap the bounded dispatcher and slot waits share.
 static const NSTimeInterval kSourceFetchDeadlineInterval = 45.0;
-static const NSUInteger kSourceFetchConcurrencyCap = 12;
+static const NSUInteger kSourceFetchConcurrencyCap = 6; // 64MB cap x12 = 768MB buffers (review 2026-12-26)
 
 NSString * const LCUpdaterSourceRefreshIntervalDefaultsKey = @"LCAppUpdaterSourceRefreshInterval";
 
@@ -356,7 +356,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (instancetype)init {
     self = [super init];
     if (self) {
-        NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+        // Ephemeral: no URLCache/cookie/credential storage.
+        // Token-check/search/private-repo responses must not
+        // land on disk or be stale-served (review 2026-12-26).
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.URLCache = nil;
+        config.HTTPCookieStorage = nil;
+        config.URLCredentialStorage = nil;
         config.timeoutIntervalForRequest = kRequestTimeout;
         config.timeoutIntervalForResource = 60.0;
         config.HTTPAdditionalHeaders = @{@"User-Agent": kUserAgent};
@@ -476,6 +482,11 @@ static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *suffixes = @[@"@2x.png", @"@3x.png", @".png", @"@2x~iphone.png", @""];
     for (NSString *name in candidates) {
+        // Plist-controlled names must stay inside the bundle.
+        if ([name containsString:@"/"] ||
+            [name containsString:@".."]) {
+            continue;
+        }
         for (NSString *suffix in suffixes) {
             NSString *fileName = name;
             if (suffix.length && ![name.pathExtension isEqualToString:@"png"]) {
@@ -930,7 +941,7 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
         NSMutableSet<NSString *> *keys = [[self disabledSourceKeys] mutableCopy];
         if ([keys containsObject:key]) {
             [keys removeObject:key];
-            [[self defaults] setObject:keys.allObjects forKey:kDisabledSourcesKey];
+            [[self defaults] setObject:LCUpdaterCappedKeyArray(keys, nil) forKey:kDisabledSourcesKey];
         }
     }
 }
@@ -1554,10 +1565,12 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
                                               unlockedUDID:previousUDID];
             [self removeCacheAndRedirectBaseAtURL:cache];
         }
-        for (LCSourceStatus *status in
-             self.latestSnapshot.jsonStatuses ?: @[]) {
-            status.unlockedFetch = NO;
-            status.unlockedUDIDHash = nil;
+        @synchronized (_persistLock) {
+            for (LCSourceStatus *status in
+                 self.latestSnapshot.jsonStatuses ?: @[]) {
+                status.unlockedFetch = NO;
+                status.unlockedUDIDHash = nil;
+            }
         }
     }
     NSString *storedUDID = LCSafeString(
@@ -1699,7 +1712,10 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
             });
         }
     };
-    if (!LCUpdaterURLIsHTTPS(unlockURL)) {
+    if (!LCUpdaterURLIsHTTPS(unlockURL) ||
+        !LCUpdaterIconURLAllowed(unlockURL)) {
+        // Source-controlled unlockURL: https + public host
+        // only, never LAN/loopback (review 2026-12-26).
         done(NO, LCLocalized(@"Unlock requires an HTTPS address."));
         return;
     }
@@ -2180,6 +2196,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
 }
 
 - (NSError *)addJSONSourceURLString:(NSString *)raw {
+    @synchronized (_persistLock) {
     NSString *text = [LCSafeString(raw) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (text.length == 0) {
         return [self errorWithCode:1 message:LCLocalized(@"Enter a source URL.")];
@@ -2192,6 +2209,12 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         url = LCSafeURL([@"https://" stringByAppendingString:text], nil);
     }
     if (!url) {
+        return [self errorWithCode:2 message:LCLocalized(@"That is not a valid URL.")];
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"http"] &&
+        ![scheme isEqualToString:@"https"] &&
+        ![scheme isEqualToString:@"file"]) {
         return [self errorWithCode:2 message:LCLocalized(@"That is not a valid URL.")];
     }
     NSArray<NSURL *> *existing = [self jsonSourceURLs];
@@ -2217,9 +2240,11 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     // only, so that is harmless.
     [self bumpStateGeneration];
     return nil;
+    }
 }
 
 - (void)removeJSONSourceURL:(NSURL *)url {
+    @synchronized (_persistLock) {
     if (!url) {
         return;
     }
@@ -2291,9 +2316,11 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     // and an in-flight forced refresh built with this source
     // must not resurrect it by publishing.
     [self bumpStateGeneration];
+    }
 }
 
 - (NSError *)addGitHubRepoFromInput:(NSString *)input {
+    @synchronized (_persistLock) {
     NSString *owner = nil;
     NSString *repoName = nil;
     if (![LCGitHubRepo parseInput:input owner:&owner repo:&repoName]) {
@@ -2315,6 +2342,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     // this repo must not publish over the addition.
     [self bumpStateGeneration];
     return nil;
+    }
 }
 
 /// Unified-import detection: exactly one Releases request, on a
@@ -2405,6 +2433,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
 }
 
 - (void)removeGitHubRepo:(LCGitHubRepo *)repo {
+    @synchronized (_persistLock) {
     if (!repo) {
         return;
     }
@@ -2447,9 +2476,11 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     // See removeJSONSourceURL: an in-flight build with this
     // repo must not resurrect it by publishing.
     [self bumpStateGeneration];
+    }
 }
 
 - (void)saveGitHubRepo:(LCGitHubRepo *)repo {
+    @synchronized (_persistLock) {
     if (!repo) {
         return;
     }
@@ -2473,6 +2504,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     // bump at least forces any in-flight build to rebuild
     // instead of publishing the pre-save binding.
     [self bumpStateGeneration];
+    }
 }
 
 #pragma mark - Ignored apps
@@ -3849,6 +3881,17 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:url.path error:nil];
     NSDate *date = LCSafeDate(attributes[NSFileModificationDate]);
     NSDate *now = [NSDate date];
+    if (date && [date timeIntervalSinceDate:now] > 300) {
+        // Future mtime (skew/restore): reset the file itself,
+        // not just the read value — clamping to now made the
+        // cache permanently fresh AND blocked every rewrite
+        // (mtime > fetchStart) until real time caught up.
+        NSDate *past = [NSDate distantPast];
+        [[NSFileManager defaultManager]
+            setAttributes:@{NSFileModificationDate: past}
+             ofItemAtPath:url.path error:nil];
+        return past;
+    }
     return date && [date compare:now] == NSOrderedDescending
         ? now : date;
 }
@@ -4274,7 +4317,9 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 - (NSArray<LCSourceVersion *> *)versionsFromAppResponse:(NSDictionary *)response baseURL:(NSURL *)baseURL sourceName:(NSString *)sourceName sourceURL:(NSURL *)sourceURL declaredBundleIdentifier:(NSString *)declaredBundleIdentifier {
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     NSArray *raw = LCSafeArray(response[@"versions"]);
+    NSUInteger rawSeen = 0;
     for (id item in raw ?: @[]) {
+        if (++rawSeen > 200) { break; } // hostile-source cap
         NSDictionary *dict = LCSafeDictionary(item);
         if (!dict) {
             continue;
@@ -4381,7 +4426,21 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
         // Same bundle version/build: a tweak-only bump is visible
         // only in absoluteVersion, so it breaks the tie.
-        return LCCompareVersions(b.absoluteVersion, nil, a.absoluteVersion, nil);
+        NSComparisonResult absolute =
+            LCCompareVersions(b.absoluteVersion, nil, a.absoluteVersion, nil);
+        if (absolute != NSOrderedSame) {
+            return absolute;
+        }
+        // Deterministic total order: incomparable versions
+        // (non-numeric) compared Same made sort order depend
+        // on input permutation (review 2026-12-26).
+        NSComparisonResult byVersion =
+            [b.version ?: @"" compare:a.version ?: @""];
+        if (byVersion != NSOrderedSame) {
+            return byVersion;
+        }
+        return [b.downloadURL.absoluteString ?: @""
+            compare:a.downloadURL.absoluteString ?: @""];
     }];
     // Some sources declare the size only at app level (size /
     // fileSize / downloadSize beside `versions`). It may describe
@@ -4429,7 +4488,9 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     status.payURL = payURL;
     NSMutableArray<LCSourceApp *> *apps = [NSMutableArray array];
     NSArray *rawApps = LCSafeArray(json[@"apps"]);
+    NSUInteger rawAppsSeen = 0;
     for (id item in rawApps ?: @[]) {
+        if (++rawAppsSeen > 20000) { break; } // hostile-source cap
         NSDictionary *dict = LCSafeDictionary(item);
         if (!dict) {
             continue;
@@ -4444,11 +4505,15 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             continue;
         }
         LCSourceApp *app = [[LCSourceApp alloc] init];
-        app.name = appName;
-        app.bundleIdentifier = bundle ?: @"";
+        app.name = appName.length > 512
+            ? [appName substringToIndex:512] : appName;
+        app.bundleIdentifier = bundle.length > 256
+            ? [bundle substringToIndex:256] : (bundle ?: @"");
         app.developerName = LCSafeString(dict[@"developerName"]);
         app.subtitle = LCSafeString(dict[@"subtitle"]);
-        app.appDescription = LCSafeString(dict[@"localizedDescription"]);
+        NSString *appDesc = LCSafeString(dict[@"localizedDescription"]);
+        app.appDescription = appDesc.length > 65536
+            ? [appDesc substringToIndex:65536] : appDesc;
         app.iconURL = LCSafeURL(dict[@"iconURL"], baseURL) ?: LCSafeURL(dict[@"sourceicon"], baseURL) ?: LCSafeURL(dict[@"sourceIcon"], baseURL);
         app.versions = versions;
         app.latestVersion = versions.firstObject;
@@ -4539,6 +4604,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     NSString *etag = response.allHeaderFields[@"ETag"]
         ?: response.allHeaderFields[@"Etag"];
     NSString *modified = response.allHeaderFields[@"Last-Modified"];
+    if (etag.length > 512) { etag = nil; }
+    if (modified.length > 128) { modified = nil; }
     @synchronized (_persistLock) {
         NSMutableDictionary *all = [[[self defaults]
             dictionaryForKey:@"LCAppUpdaterSourceValidators"]
@@ -4550,7 +4617,15 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             all[key] = entry;
             // Cap growth: validators for removed sources.
             while (all.count > 200) {
-                [all removeObjectForKey:all.allKeys.firstObject];
+                NSString *victim = nil;
+                for (NSString *candidate in all.allKeys) {
+                    if (![candidate isEqualToString:key]) {
+                        victim = candidate;
+                        break;
+                    }
+                }
+                if (!victim) { break; }
+                [all removeObjectForKey:victim];
             }
         } else {
             [all removeObjectForKey:key];
@@ -4632,9 +4707,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                               arguments:@[@304]];
             data = nil;
         }
-    } else if (response && response.statusCode == 200 && !error) {
-        [self storeValidatorsFromResponse:response forURL:fetchURL];
     }
+    // Validators are stored only after the payload parses
+    // AND its cache write lands (below): storing on 200
+    // pointed the validator at a bad payload while the
+    // cache kept the old one, and the next 304 then
+    // certified the stale cache as validated success.
     if (response && response.statusCode >= 400) {
         error = [self errorWithCode:response.statusCode
                          messageKey:@"HTTP %ld"
@@ -4935,12 +5013,16 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     BOOL deadlineDropped = NO;
     if (!fromCache && deadline &&
         deadline.timeIntervalSinceNow <= 0) {
-        [self writeSourceCacheData:rawDataForCache
+        if ([self writeSourceCacheData:rawDataForCache
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
                       redirectBase:baseURL
-                         forStatus:status];
+                         forStatus:status] &&
+            response.statusCode == 200) {
+            [self storeValidatorsFromResponse:response
+                                       forURL:fetchURL];
+        }
         NSError *timeoutError = [self errorWithCode:3
             messageKey:@"Source refresh timed out"
              arguments:nil];
@@ -4993,12 +5075,16 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // (possibly moved) location this fetch landed on.
         // Through the helper so the write is atomic against
         // a previous build's zombie write for this cache.
-        [self writeSourceCacheData:rawDataForCache
+        if ([self writeSourceCacheData:rawDataForCache
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
                       redirectBase:baseURL
-                         forStatus:status];
+                         forStatus:status] &&
+            response.statusCode == 200) {
+            [self storeValidatorsFromResponse:response
+                                       forURL:fetchURL];
+        }
     }
     status.usedCache = validated304 ? NO : fromCache;
     status.payloadSuccessfullyFetched = validated304 || !fromCache;
@@ -5176,9 +5262,9 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             validated304 = YES;
             error = nil;
         }
-    } else if (response.statusCode == 200 && !error && api) {
-        [self storeValidatorsFromResponse:response forURL:api];
     }
+    // Validator stored after parse+cache write below, as
+    // in the JSON path.
     if (response.statusCode >= 400) {
         NSString *messageKey = @"GitHub HTTP %ld";
         NSArray *messageArguments = @[@(response.statusCode)];
@@ -5376,12 +5462,15 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     BOOL deadlineDropped = NO;
     if (!fromCache && deadline &&
         deadline.timeIntervalSinceNow <= 0) {
-        [self writeSourceCacheData:data
+        if ([self writeSourceCacheData:data
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
                       redirectBase:nil
-                         forStatus:status];
+                         forStatus:status] &&
+            response.statusCode == 200 && api) {
+            [self storeValidatorsFromResponse:response forURL:api];
+        }
         NSError *timeoutError = [self errorWithCode:3
             messageKey:@"Source refresh timed out"
              arguments:nil];
@@ -5428,12 +5517,15 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
     }
     if (!fromCache && !validated304 && cacheURL && data.length) {
-        [self writeSourceCacheData:data
+        if ([self writeSourceCacheData:data
                              toURL:cacheURL
                           deadline:deadline
                         fetchStart:fetchStart
                       redirectBase:nil
-                         forStatus:status];
+                         forStatus:status] &&
+            response.statusCode == 200 && api) {
+            [self storeValidatorsFromResponse:response forURL:api];
+        }
     }
     status.usedCache = validated304 ? NO : fromCache;
     status.payloadSuccessfullyFetched = validated304 || !fromCache;
@@ -6295,10 +6387,25 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                         jsonBySourceKey[k] ?: @[]];
                 }
                 // Restore library order for identical ranking.
+                // Index map first: indexOfObject inside the
+                // comparator was O(C log C x L).
+                NSMutableDictionary<NSValue *, NSNumber *>
+                    *libraryIndex = [NSMutableDictionary dictionary];
+                [library enumerateObjectsUsingBlock:
+                    ^(LCSourceApp *entry, NSUInteger idx, BOOL *stop) {
+                    libraryIndex[[NSValue valueWithPointer:
+                        (__bridge void *)entry]] = @(idx);
+                }];
                 [jsonCandidates sortUsingComparator:
                     ^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
-                        NSUInteger ia = [library indexOfObject:a];
-                        NSUInteger ib = [library indexOfObject:b];
+                        NSUInteger ia = [libraryIndex[
+                            [NSValue valueWithPointer:
+                                (__bridge void *)a]]
+                            unsignedIntegerValue];
+                        NSUInteger ib = [libraryIndex[
+                            [NSValue valueWithPointer:
+                                (__bridge void *)b]]
+                            unsignedIntegerValue];
                         return ia < ib ? NSOrderedAscending
                             : ia > ib ? NSOrderedDescending
                                       : NSOrderedSame;
@@ -7464,10 +7571,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         NSData *rateData = [self fetchURL:[NSURL URLWithString:@"https://api.github.com/rate_limit"]
                                    headers:headers response:&rateResponse error:&rateError];
         NSInteger remaining = -1, limit = -1; NSDate *reset = nil;
-        if (rateData.length) {
+        if (rateData.length && rateResponse.statusCode == 200) {
             NSDictionary *rate = LCSafeDictionary(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:rateData options:0 error:nil])[@"rate"]);
-            remaining = [LCSafeNumber(rate[@"remaining"]) integerValue];
-            limit = [LCSafeNumber(rate[@"limit"]) integerValue];
+            if (rate[@"remaining"]) {
+                remaining = [LCSafeNumber(rate[@"remaining"]) integerValue];
+            }
+            if (rate[@"limit"]) {
+                limit = [LCSafeNumber(rate[@"limit"]) integerValue];
+            }
             NSTimeInterval resetEpoch = [LCSafeNumber(rate[@"reset"]) doubleValue];
             if (resetEpoch > 0) { reset = [NSDate dateWithTimeIntervalSince1970:resetEpoch]; }
         }
@@ -7476,8 +7587,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                  [self errorWithCode:401 message:LCLocalized(@"The GitHub token is invalid. Re-enter it in Settings.")]);
             return;
         }
-        if (rateError || !rateData.length) {
-            done(NO, nil, remaining, limit, reset, rateError ?: [self errorWithCode:0 message:LCLocalized(@"Unable to fetch GitHub Releases.")]);
+        if (rateError || !rateData.length ||
+            rateResponse.statusCode != 200) {
+            // 403/429/500 must not report valid (review).
+            done(NO, nil, remaining, limit, reset,
+                 rateError ?: [self errorWithCode:rateResponse.statusCode
+                     message:LCLocalized(@"Unable to fetch GitHub Releases.")]);
             return;
         }
         if (!token.length) {
@@ -7494,7 +7609,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             return;
         }
         NSString *login = LCSafeString(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:userData ?: [NSData data] options:0 error:nil])[@"login"]);
-        done(userResponse.statusCode == 200, login, remaining, limit, reset, userError);
+        NSError *userFailure = userError;
+        if (!userFailure && userResponse.statusCode != 200) {
+            userFailure = [self errorWithCode:userResponse.statusCode
+                message:LCLocalized(@"Unable to fetch GitHub Releases.")];
+        }
+        done(userResponse.statusCode == 200, login, remaining, limit, reset, userFailure);
     });
 }
 

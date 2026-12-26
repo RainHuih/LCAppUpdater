@@ -577,6 +577,14 @@ UIViewController *LCUpdaterPresentableHost(UIViewController *host) {
 static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                                             UIViewController *controller,
                                             NSUInteger attempt) {
+    // Retry budget only covers a busy presenter. A sheet
+    // whose host page is gone must not land on whatever
+    // page replaced it (global review 2026-12-26).
+    if (attempt > 0 && !host) {
+        LCUpdaterLog(@"Presentation dropped (host gone): %@",
+                     NSStringFromClass([controller class]));
+        return;
+    }
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterPresentFromHostAttempt(host, controller, attempt);
@@ -640,7 +648,11 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
         }
         // UIKit silently refused (presenter left the window
         // mid-flight): retry within the same budget instead
-        // of losing the sheet.
+        // of losing the sheet. A dismissal already running
+        // is the user closing it, not a refusal.
+        if (controller.isBeingDismissed) {
+            return;
+        }
         if (attempt < 8) {
             LCUpdaterPresentFromHostAttempt(weakHost, controller,
                                             attempt + 1);
@@ -894,6 +906,10 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     [presenter presentViewController:result animated:YES completion:^{
         if (result.presentingViewController) {
             if (onPresented) { onPresented(); }
+        } else if (result.isBeingDismissed) {
+            // User swipe-dismissed during presentation:
+            // not a refusal, never resurrect.
+            if (onDrop) { onDrop(); }
         } else if (weakPresenter.presentedViewController != result &&
                    attempt < LCUpdaterPresentResultMaxAttempt(
                                  requireVisibleTop)) {
@@ -5225,6 +5241,10 @@ static LCUpdaterFallbackCandidate *LCUpdaterNextFallbackCandidate(
 @property (nonatomic, copy, nullable) NSString *backupStatus;
 @property (nonatomic, assign) BOOL backupStatusWarning;
 @property (nonatomic, assign) BOOL backupHandedOff;
+/// Handoff fired: endFlow releases the duplicate-tap
+/// guard before the confirm is answered, so a stale
+/// second confirm must not hand off twice.
+@property (nonatomic, assign) BOOL confirmAnswered;
 /// Designation held only until the downloaded IPA's actual
 /// identity is known (declared version equalled installed):
 /// it protects the installed copy from commit pruning, but
@@ -6411,6 +6431,8 @@ static void LCUpdaterDownloadThenInstallAttempt(
                 __block NSString *actualBuild = nil;
                 void (^handoff)(NSString *) =
                     ^(NSString *actualBundleIdentifier) {
+                    if (state.confirmAnswered) { return; }
+                    state.confirmAnswered = YES;
                     NSString *handoffBundle =
                         actualBundleIdentifier.length
                             ? actualBundleIdentifier
@@ -6560,6 +6582,14 @@ static void LCUpdaterDownloadThenInstallAttempt(
         }];
         if (!state.backgrounded && controller) {
             progressAlert = LCUpdaterPresentDownloadProgressAlert(controller, download);
+            if (download.state == LCUpdaterAppDownloadStateFinished ||
+                download.state == LCUpdaterAppDownloadStateFailed ||
+                download.state == LCUpdaterAppDownloadStateCancelled) {
+                // Already terminal (cached/fast failure):
+                // completion is queued on main and dismisses,
+                // but the card must not present/retry after it.
+                [progressAlert markFinished];
+            }
         }
         progressAlert.onBackground = ^{
             state.backgrounded = YES;
@@ -6597,6 +6627,8 @@ static void LCUpdaterDownloadThenInstallAttempt(
         __block NSString *actualBuild = nil;
         void (^installArchived)(NSString *) =
             ^(NSString *actualBundleIdentifier) {
+            if (state.confirmAnswered) { return; }
+            state.confirmAnswered = YES;
             NSString *handoffBundle =
                 actualBundleIdentifier.length
                     ? actualBundleIdentifier : bundleIdentifier;
@@ -9106,11 +9138,33 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
             LCUpdaterToastShowing = NO;
         }
     }
-    if (LCUpdaterToastQueue.count >= 5 &&
-        style != LCUpdaterToastStyleWarning) {
-        LCUpdaterLog(@"Toast dropped (queue full): %@", text);
-        LCUpdaterToastAdvanceQueue();
-        return;
+    if (LCUpdaterToastQueue.count >= 5) {
+        if (style == LCUpdaterToastStyleWarning) {
+            // Warnings jump the queue but do not grow it
+            // without bound: evict the oldest non-warning,
+            // drop the new one when five warnings wait.
+            NSUInteger evict = NSNotFound;
+            for (NSUInteger i = 0;
+                 i < LCUpdaterToastQueue.count; i++) {
+                if ([LCUpdaterToastQueue[i][@"style"]
+                        integerValue] !=
+                    LCUpdaterToastStyleWarning) {
+                    evict = i;
+                    break;
+                }
+            }
+            if (evict == NSNotFound) {
+                LCUpdaterLog(@"Toast dropped (queue full): %@",
+                             text);
+                LCUpdaterToastAdvanceQueue();
+                return;
+            }
+            [LCUpdaterToastQueue removeObjectAtIndex:evict];
+        } else {
+            LCUpdaterLog(@"Toast dropped (queue full): %@", text);
+            LCUpdaterToastAdvanceQueue();
+            return;
+        }
     }
     NSDictionary *entry = @{@"host": hostView, @"text": text,
                             @"style": @(style)};

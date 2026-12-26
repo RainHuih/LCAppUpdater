@@ -2499,6 +2499,12 @@ void LCUpdaterTranslationFetchModels(
     // Capture base/key now (the key read is gated on this base's
     // host): a settings change mid-flight must not pair this key
     // with a different host.
+    // Fingerprint BEFORE and AFTER capture: base/key reads
+    // are not atomic, and a provider switch between them
+    // paired the new key with the old base (key leak to the
+    // old endpoint) while stillValid saw a self-consistent
+    // new config. Mismatch restarts the capture.
+    NSString *captureFingerprint = LCCurrentFetchFingerprint();
     NSString *base = LCUpdaterTranslationBaseURL();
     if (!base) {
         finish(nil, LCLocalized(@"No API base URL configured"));
@@ -2507,6 +2513,11 @@ void LCUpdaterTranslationFetchModels(
     NSString *apiKey = LCUpdaterTranslationAPIKeyRead();
     if (!apiKey) {
         finish(nil, LCLocalized(@"No API key configured"));
+        return;
+    }
+    if (![captureFingerprint isEqualToString:
+              LCCurrentFetchFingerprint()]) {
+        LCUpdaterTranslationFetchModels(completion);
         return;
     }
     // Provider/base/key captured: rotating/deleting the key or
@@ -2739,7 +2750,10 @@ static NSMutableDictionary<NSString *, NSString *> *LCLoadCacheFromDisk(
                 ? root[@"entries"] : root;
         // Keep string->string entries only; anything else in the
         // file (corruption, tampering) is dropped, never trusted.
+        NSUInteger entriesSeen = 0;
         for (id key in entries) {
+            // Tampered file: bound work before eviction.
+            if (++entriesSeen > 5000) { break; }
             id value = entries[key];
             if ([key isKindOfClass:[NSString class]] &&
                 [value isKindOfClass:[NSString class]] &&
@@ -2748,17 +2762,19 @@ static NSMutableDictionary<NSString *, NSString *> *LCLoadCacheFromDisk(
                 cache[key] = value;
             }
         }
+        NSMutableSet<NSString *> *orderSeen = [NSMutableSet set];
         if (entries != root) {
             for (id key in (NSArray *)root[@"order"]) {
                 if ([key isKindOfClass:[NSString class]] && cache[key] &&
-                    ![order containsObject:key]) {
+                    ![orderSeen containsObject:key]) {
+                    [orderSeen addObject:key];
                     [order addObject:key];
                 }
             }
         }
         for (NSString *key in [cache.allKeys
                  sortedArrayUsingSelector:@selector(compare:)]) {
-            if (![order containsObject:key]) {
+            if (![orderSeen containsObject:key]) {
                 [order addObject:key];
             }
         }

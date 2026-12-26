@@ -129,8 +129,9 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterStorageProtection) {
 /// Protection mask for one archive from its live state. The handoff
 /// protects only while unexpired (`handoffExpiry` after `now`; a
 /// completed or expired handoff passes nil/an old date and does not
-/// protect). A missing `now` means the handoff state is unknown and
-/// fails closed: the archive stays protected.
+/// protect). An expiry more than 24 hours out is corrupt/future-
+/// dated and does not protect. A missing `now` means the handoff
+/// state is unknown and fails closed: the archive stays protected.
 FOUNDATION_EXPORT LCUpdaterStorageProtection
 LCUpdaterStorageArchiveProtection(BOOL preUpdateBackup,
                                   NSDate * _Nullable handoffExpiry,
@@ -146,8 +147,10 @@ FOUNDATION_EXPORT NSString * _Nullable LCUpdaterStorageDuplicateGroupKey(
     NSString * _Nullable version);
 
 /// Summary for a plain category (downloaded IPAs, tweak backups,
-/// caches): eligible = unprotected. Duplicate paths count once;
-/// negative sizes clamp to 0; items without a path are ignored.
+/// caches): eligible = unprotected. Duplicate paths (any spelling)
+/// count once with protection merged — a protected listing of a
+/// path protects it however the copies are ordered; negative
+/// sizes clamp to 0; items without a path are ignored.
 FOUNDATION_EXPORT LCUpdaterStorageSummary *LCUpdaterStorageCategorySummary(
     NSArray<LCUpdaterStorageItem *> * _Nullable items);
 

@@ -896,6 +896,24 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
     // sources declare synthetic ones); filled in below before
     // the sheet is presented, nil when unreadable.
     __block NSString *actualBundleIdentifier = nil;
+    // One live confirm per archive: endFlow releases the
+    // install guard before the card is answered, so a
+    // second tap / stale notification could queue a twin
+    // card and hand the same IPA off twice.
+    static NSMutableSet<NSString *> *liveConfirmPaths;
+    if (!liveConfirmPaths) {
+        liveConfirmPaths = [NSMutableSet set];
+    }
+    if (ipaPath.length &&
+        [liveConfirmPaths containsObject:ipaPath]) {
+        LCUpdaterLog(@"Confirm dropped (already live): %@",
+                     ipaPath.lastPathComponent);
+        if (onCancel) { onCancel(); }
+        return;
+    }
+    if (ipaPath.length) {
+        [liveConfirmPaths addObject:ipaPath];
+    }
     // Pin the archive while the confirm card is queued/on
     // screen: keep-0 prune (launch/foreground/Download
     // Manager) must not delete the IPA before the user
@@ -913,13 +931,24 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
         [[LCUpdaterAppDownloadManager sharedManager]
             endConfirmPresentingForArchiveAtPath:ipaPath];
     };
+    __block BOOL confirmAnswered = NO;
     sheet.onConfirm = ^{
+        if (confirmAnswered) { return; }
+        confirmAnswered = YES;
+        if (ipaPath.length) {
+            [liveConfirmPaths removeObject:ipaPath];
+        }
         if (onConfirm) {
             onConfirm(actualBundleIdentifier);
         }
         releaseConfirmPin();
     };
     sheet.onCancel = ^{
+        if (confirmAnswered) { return; }
+        confirmAnswered = YES;
+        if (ipaPath.length) {
+            [liveConfirmPaths removeObject:ipaPath];
+        }
         if (onCancel) {
             onCancel();
         }

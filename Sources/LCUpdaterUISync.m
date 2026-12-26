@@ -771,7 +771,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 }
 
 - (void)submit {
-    if (![self formValid]) {
+    if (_busy || ![self formValid]) {
         return;
     }
     [self.view endEditing:YES];
@@ -779,6 +779,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     [self.tableView reloadData];
     NSString *current = _current;
     NSString *password = _password;
+    void (^capturedOnFinished)(BOOL, BOOL, NSDictionary *,
+                               NSString *) = _onFinished;
     __weak typeof(self) weakSelf = self;
     void (^finish)(BOOL, BOOL, NSDictionary *, NSString *) =
         ^(BOOL success, BOOL needsConfirmation, NSDictionary *counts,
@@ -786,6 +788,14 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterSyncPasswordViewController *controller = weakSelf;
             if (!controller) {
+                // Form popped while busy: the result (merge
+                // confirmation / reset outcome) must still
+                // reach the parent, not vanish with the form.
+                if (capturedOnFinished) {
+                    capturedOnFinished(success,
+                                       needsConfirmation,
+                                       counts, messageKey);
+                }
                 return;
             }
             controller->_busy = NO;
@@ -1417,6 +1427,12 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterSyncViewController *controller = weakSelf;
             if (!controller) {
+                if (needsConfirmation) {
+                    // Nobody left to confirm: drop the
+                    // pending enable instead of hanging it.
+                    [[LCUpdaterGistSync sharedSync]
+                        cancelPendingEnable];
+                }
                 return;
             }
             if (needsConfirmation) {
@@ -1505,6 +1521,7 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                 handler:^(__unused UIAlertAction *action) {
         LCUpdaterSyncViewController *controller = weakSelf;
         if (!controller) {
+            [[LCUpdaterGistSync sharedSync] cancelPendingEnable];
             return;
         }
         // Still busy from enableTapped; confirm runs under it.
@@ -1578,6 +1595,10 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                            NSDictionary *counts, NSString *messageKey) {
         LCUpdaterSyncViewController *controller = weakSelf;
         if (!controller) {
+            if (needsConfirmation) {
+                [[LCUpdaterGistSync sharedSync]
+                    cancelPendingEnable];
+            }
             return;
         }
         [controller.tableView reloadData];
@@ -1595,11 +1616,14 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
         dispatch_async(dispatch_get_main_queue(), ^{
             [controller showMessage:LCSyncMessageText(
                 messageKey,
-                mode == LCSyncPasswordModeChange
-                    ? @"Password changed."
-                    : (mode == LCSyncPasswordModeReset
-                           ? @"Password reset."
-                           : @"Cloud Sync is on.")) success:success];
+                !success
+                    ? @"Cloud Sync failed. Please try again."
+                    : (mode == LCSyncPasswordModeChange
+                           ? @"Password changed."
+                           : (mode == LCSyncPasswordModeReset
+                                  ? @"Password reset."
+                                  : @"Cloud Sync is on.")))
+                            success:success];
         });
     }];
     [self.navigationController pushViewController:form animated:YES];

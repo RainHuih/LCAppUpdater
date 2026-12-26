@@ -531,17 +531,34 @@ static NSString *LCUpdaterSanitizedBindingString(NSString *text) {
     return digest.length ? [@"invalid-url-sha256:" stringByAppendingString:digest] : @"";
 }
 
-static id LCUpdaterSanitizedBindingValue(id value) {
+/// Bounded recursion: bindings arrive from stored defaults /
+/// config import / sync restore, so nesting depth, node count
+/// and string size are attacker- or corruption-controlled. A
+/// crafted 100k-deep value must drop, not overflow the stack;
+/// the budget is shared across one whole bindings dictionary
+/// so breadth cannot multiply the work either. Legit bindings
+/// are flat scalars — every cap here is far above real shape.
+static id LCUpdaterSanitizedBindingValue(id value, NSUInteger depth,
+                                         NSUInteger *budget) {
+    if (depth > 6 || *budget == 0) {
+        return nil;
+    }
+    (*budget)--;
     if ([value isKindOfClass:[NSString class]]) {
+        if ([(NSString *)value length] > 64 * 1024) {
+            return nil;
+        }
         return LCUpdaterSanitizedBindingString((NSString *)value);
     }
     if ([value isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *out = [NSMutableDictionary dictionary];
         for (id key in (NSDictionary *)value) {
-            if (![key isKindOfClass:[NSString class]]) {
+            if (![key isKindOfClass:[NSString class]] ||
+                [(NSString *)key length] > 64 * 1024) {
                 continue;
             }
-            id sanitized = LCUpdaterSanitizedBindingValue(((NSDictionary *)value)[key]);
+            id sanitized = LCUpdaterSanitizedBindingValue(
+                ((NSDictionary *)value)[key], depth + 1, budget);
             if (sanitized) {
                 out[LCUpdaterSanitizedBindingString((NSString *)key)] = sanitized;
             }
@@ -551,7 +568,11 @@ static id LCUpdaterSanitizedBindingValue(id value) {
     if ([value isKindOfClass:[NSArray class]]) {
         NSMutableArray *out = [NSMutableArray array];
         for (id item in (NSArray *)value) {
-            id sanitized = LCUpdaterSanitizedBindingValue(item);
+            if (*budget == 0) {
+                break;
+            }
+            id sanitized = LCUpdaterSanitizedBindingValue(
+                item, depth + 1, budget);
             [out addObject:sanitized ?: [NSNull null]];
         }
         return out;
@@ -617,17 +638,27 @@ static NSString *LCUpdaterSanitizedBindingRepo(NSString *repo) {
     return text.length ? text : nil;
 }
 
-NSDictionary *LCUpdaterSanitizedAppBinding(NSDictionary *binding) {
+static NSDictionary *LCUpdaterSanitizedAppBindingWithBudget(
+    NSDictionary *binding, NSUInteger *budget) {
     if (![binding isKindOfClass:[NSDictionary class]]) {
         return nil;
     }
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     for (id key in binding) {
-        if (![key isKindOfClass:[NSString class]]) {
+        if (*budget == 0) {
+            break;
+        }
+        (*budget)--;
+        if (![key isKindOfClass:[NSString class]] ||
+            [(NSString *)key length] > 64 * 1024) {
             continue;
         }
         NSString *field = (NSString *)key;
         id value = binding[field];
+        if ([value isKindOfClass:[NSString class]] &&
+            [(NSString *)value length] > 64 * 1024) {
+            continue;
+        }
         if ([field isEqualToString:@"url"]) {
             NSString *canonical = [value isKindOfClass:[NSString class]]
                 ? LCUpdaterCanonicalArchiveURLStringFromString((NSString *)value) : nil;
@@ -645,7 +676,8 @@ NSDictionary *LCUpdaterSanitizedAppBinding(NSDictionary *binding) {
                 out[field] = repo;
             }
         } else {
-            id sanitized = LCUpdaterSanitizedBindingValue(value);
+            id sanitized = LCUpdaterSanitizedBindingValue(
+                value, 1, budget);
             if (sanitized) {
                 out[LCUpdaterSanitizedBindingString(field)] = sanitized;
             }
@@ -654,16 +686,31 @@ NSDictionary *LCUpdaterSanitizedAppBinding(NSDictionary *binding) {
     return out;
 }
 
+NSDictionary *LCUpdaterSanitizedAppBinding(NSDictionary *binding) {
+    NSUInteger budget = 10000;
+    return LCUpdaterSanitizedAppBindingWithBudget(binding,
+                                                  &budget);
+}
+
 NSDictionary *LCUpdaterSanitizedAppBindings(NSDictionary *bindings) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     if (![bindings isKindOfClass:[NSDictionary class]]) {
         return out;
     }
+    // One budget for the whole store (1000 kept bindings of
+    // flat scalars need ~10k nodes; this is 20x headroom).
+    NSUInteger budget = 200000;
     for (id key in bindings) {
-        if (![key isKindOfClass:[NSString class]]) {
+        if (budget == 0) {
+            break;
+        }
+        if (![key isKindOfClass:[NSString class]] ||
+            [(NSString *)key length] > 64 * 1024) {
             continue;
         }
-        NSDictionary *sanitized = LCUpdaterSanitizedAppBinding(bindings[key]);
+        NSDictionary *sanitized =
+            LCUpdaterSanitizedAppBindingWithBudget(bindings[key],
+                                                   &budget);
         if (sanitized) {
             NSString *bundleKey = [LCUpdaterSanitizedBindingString(
                 (NSString *)key) stringByTrimmingCharactersInSet:

@@ -322,7 +322,9 @@ LCUpdaterOrderedPreUpdateBackupCandidates(
             continue;
         }
         if (excludingPath.length &&
-            [candidate.path isEqualToString:excludingPath]) {
+            [candidate.path.stringByStandardizingPath.lowercaseString
+                isEqualToString:excludingPath
+                    .stringByStandardizingPath.lowercaseString]) {
             continue;
         }
         NSString *candidateBuild =
@@ -430,6 +432,7 @@ LCUpdaterOrderedRollbackCandidates(
     NSString *installedBuild) {
     NSMutableArray<LCUpdaterRollbackArchiveCandidate *> *eligible =
         [NSMutableArray array];
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
     for (LCUpdaterRollbackArchiveCandidate *candidate in candidates ?: @[]) {
         if (candidate.path.length == 0 || candidate.size <= 0 ||
             !LCUpdaterRollbackBundleMatches(candidate.bundleIdentifier,
@@ -439,6 +442,12 @@ LCUpdaterOrderedRollbackCandidates(
                 installedVersion, installedBuild)) {
             continue;
         }
+        NSString *pathKey =
+            candidate.path.stringByStandardizingPath.lowercaseString;
+        if ([seenPaths containsObject:pathKey]) {
+            continue;
+        }
+        [seenPaths addObject:pathKey];
         [eligible addObject:candidate];
     }
     [eligible sortUsingComparator:
@@ -598,26 +607,34 @@ BOOL LCUpdaterPreUpdateBackupDesignationExpired(NSDate *designatedSince,
         return NO;
     }
     // Future start timestamps (clock skew / restored backup)
-    // clamp to now: age 0, not expired outright, and not a
-    // negative age deferring expiry until the clock catches
-    // up with the recorded start.
-    NSDate *(^clampedStart)(NSDate *) = ^NSDate *(NSDate *date) {
-        return [date compare:now] == NSOrderedDescending
-            ? now : date;
-    };
+    // clamp to now: age 0, not expired outright. But the
+    // clamp is stateless — re-clamping on every check keeps
+    // a far-future record at age 0 until the clock reaches
+    // it, so the backup would never expire. Futurity beyond
+    // the protection window itself is corrupt, not skew,
+    // and expires at once; skew inside the window still
+    // expires one window after the recorded start.
+    BOOL (^expired)(NSDate *, NSTimeInterval) =
+        ^BOOL(NSDate *start, NSTimeInterval window) {
+            NSTimeInterval futurity =
+                [start timeIntervalSinceDate:now];
+            if (futurity > window) {
+                return YES;
+            }
+            NSDate *clamped = futurity > 0 ? now : start;
+            return [now timeIntervalSinceDate:clamped] > window;
+        };
     if (handoffDate) {
         // Handed-off but never confirmed (cancelled / signing
         // failed / abandoned): protection cannot be forever.
-        return [now timeIntervalSinceDate:clampedStart(handoffDate)] >
-            7 * 24 * 60 * 60;
+        return expired(handoffDate, 7 * 24 * 60 * 60);
     }
     if (!designatedSince) {
         // Our own designations always record the time; a flag
         // without one is malformed and must not protect forever.
         return YES;
     }
-    return [now timeIntervalSinceDate:clampedStart(designatedSince)] >
-        24 * 60 * 60;
+    return expired(designatedSince, 24 * 60 * 60);
 }
 
 
