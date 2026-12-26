@@ -2069,8 +2069,17 @@ void LCUpdaterSyncRootNavigationBar(UIViewController *controller,
     if (!LCUpdaterIsNativeEmbedded(controller)) {
         return;
     }
+    // Showing the bar for a pushed page must NOT animate:
+    // frame sampling (2026-12-26) showed the detail view's
+    // safeAreaInsets.top held at 54 for the whole push and
+    // snapping to 64 in the first frame after the transition
+    // ended, jumping pinned content 10pt (the visible
+    // jitter). Unhiding instantly puts the safe area at its
+    // final value before the transition's first frame.
+    // Hiding on pop keeps the caller's animation.
     [controller.navigationController
-        setNavigationBarHidden:appearing animated:animated];
+        setNavigationBarHidden:appearing
+                      animated:appearing ? animated : NO];
 }
 
 /// Cached floating-tab-bar discovery shared by the native-tab

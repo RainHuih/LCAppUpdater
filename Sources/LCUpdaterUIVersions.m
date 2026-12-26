@@ -1530,7 +1530,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [_transitionFrameLog addObject:[NSString stringWithFormat:
             @"f=%lu t=%.1f offsetY=%.2f adjTop=%.2f insetTop=%.2f "
             @"safeTop=%.2f headerH=%.2f headerW=%.2f boundsW=%.2f "
-            @"contentH=%.2f layouts=%lu pendingH=%@ pendingR=%@",
+            @"contentH=%.2f layouts=%lu pendingH=%@ pendingR=%@ "
+            @"navHidden=%@ navBarH=%.2f",
             (unsigned long)_transitionFrames,
             (ts - _transitionSamplerStartTs) * 1000.0,
             table.contentOffset.y,
@@ -1543,7 +1544,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             table.contentSize.height,
             (unsigned long)_transitionLayouts,
             _pendingHeaderRebuild ? @"Y" : @"N",
-            _pendingReloadData ? @"Y" : @"N"]];
+            _pendingReloadData ? @"Y" : @"N",
+            self.navigationController.navigationBarHidden
+                ? @"Y" : @"N",
+            self.navigationController.navigationBar.frame
+                .size.height]];
     }
 }
 - (void)stopTransitionFrameSampler {
