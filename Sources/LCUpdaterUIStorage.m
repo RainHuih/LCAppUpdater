@@ -788,6 +788,28 @@ static void LCUpdaterStorageDeleteItems(
     return 1 + (NSInteger)[self groups].count;
 }
 
+// Untitled sections: no default insetGrouped header
+// padding (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 8;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 2;
+}
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
@@ -978,10 +1000,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             [icon.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
                                                constant:16],
             [icon.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
-            [icon.widthAnchor constraintEqualToConstant:22],
-            [icon.heightAnchor constraintEqualToConstant:22],
+            [icon.widthAnchor constraintEqualToConstant:29],
+            [icon.heightAnchor constraintEqualToConstant:29],
             [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
-                                                constant:10],
+                                                constant:12],
             [title.centerYAnchor
                 constraintEqualToAnchor:content.centerYAnchor],
             [title.topAnchor
@@ -1011,8 +1033,11 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     UILabel *title = [cell.contentView viewWithTag:101];
     UILabel *size = [cell.contentView viewWithTag:103];
     UIImageView *chevron = [cell.contentView viewWithTag:105];
-    icon.image = [UIImage systemImageNamed:[self symbolForGroup:group]];
-    icon.tintColor = [self colorForGroup:group];
+    // Settings-style tile, same as Manage/Settings rows
+    // (global audit 2026-12-26).
+    icon.image = LCUpdaterIconTileImage(
+        [self symbolForGroup:group], [self colorForGroup:group]);
+    icon.tintColor = nil;
     title.text = [self titleForGroup:group];
     size.text = _loaded
         ? LCFormatSize(@([self totalBytesForGroup:group])) : @"…";
@@ -1023,7 +1048,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         ? CGAffineTransformMakeRotation(-M_PI_2)
         : CGAffineTransformIdentity;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.separatorInset = UIEdgeInsetsMake(0, 48, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, 57, 0, 0);
     cell.accessibilityTraits = UIAccessibilityTraitButton;
     cell.accessibilityValue = collapsed ? LCLocalized(@"Collapsed")
                                         : LCLocalized(@"Expanded");

@@ -535,6 +535,29 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     return _mode == LCSyncPasswordModeReset ? 3 : 2;
 }
 
+// Untitled sections: no default insetGrouped header
+// padding (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 8;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 2;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
     NSInteger formSection = _mode == LCSyncPasswordModeReset ? 1 : 0;
@@ -900,6 +923,29 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 //      3 password actions, 4 disable.
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 5;
+}
+
+// Untitled sections: no default insetGrouped header
+// padding (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 8;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 2;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView

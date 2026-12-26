@@ -958,7 +958,27 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // Native root search header: give the first section title
     // its own band so it cannot overlap the search row.
     if (_searchBar && section == 0) { return LCScaledValue(34); }
+    // Untitled (folder view): no default header padding.
+    if (![self tableView:tableView
+            titleForHeaderInSection:section].length) {
+        return 8;
+    }
     return UITableViewAutomaticDimension;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 2;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView; (void)section;
@@ -1133,20 +1153,16 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
-        // Reset any tile/dim state defensively (separate reuse
-        // id, so a tile should never be present; only touch
-        // layout margins when one actually is): folder rows
-        // keep their plain folder glyph, never a tweak tile.
-        if ([cell.contentView viewWithTag:0x4C43]) {
-            LCUpdaterHideCellIconTile(cell);
-        }
         cell.alpha = 1.0;
         cell.textLabel.text = folder.displayName;
         cell.textLabel.textColor = [UIColor labelColor];
         cell.detailTextLabel.text = LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]);
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.imageView.image = [UIImage systemImageNamed:@"folder.fill"];
-        cell.imageView.tintColor = [UIColor systemBlueColor];
+        // Settings-style tile (global audit 2026-12-26);
+        // folder glyph, never a tweak app tile.
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell, @"folder.fill",
+                                 [UIColor systemBlueColor]);
         cell.accessibilityLabel = folder.displayName;
         cell.accessibilityValue = cell.detailTextLabel.text;
         return cell;

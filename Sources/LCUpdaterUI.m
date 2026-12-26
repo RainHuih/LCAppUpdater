@@ -1280,7 +1280,7 @@ UIView *LCUpdaterPillRowWithControl(UIScrollView *pillScrollView,
 }
 
 
-static UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
+UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint) {
     static NSMutableDictionary<NSString *, UIImage *> *cache;
     static dispatch_once_t once;
     dispatch_once(&once, ^{

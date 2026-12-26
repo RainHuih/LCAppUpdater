@@ -2601,6 +2601,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"copy"];
         }
         BOOL bundleRow = _bundleIdentifier.length > 0 && indexPath.row == 0;
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell,
+            bundleRow ? @"doc.on.doc" : @"link",
+            [UIColor systemBlueColor]);
         cell.textLabel.textColor = [UIColor systemBlueColor];
         cell.detailTextLabel.numberOfLines = 1;
         cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;

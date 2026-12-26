@@ -247,6 +247,18 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     return 44;
 }
 
+// Untitled sections: no default insetGrouped header
+// padding (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 8;
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     return _footer;
 }
@@ -324,6 +336,19 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
  numberOfRowsInSection:(NSInteger)section {
     return 5;
 }
+// Untitled sections: no default insetGrouped header
+// padding (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 8;
+}
+
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -412,6 +437,19 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 2;
 }
+// Untitled sections: no default insetGrouped header
+// padding (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return 8;
+}
+
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return section == 0 ? 5 : 1;

@@ -938,6 +938,7 @@ void LCUpdaterHideScrollEdgeEffects(UIScrollView *scrollView);
 /// 29x29 iOS-Settings icon tile on a stock cell. Pins the
 /// imageView to 29x29: iOS 26 stock layout otherwise blows
 /// the tile up far beyond its image size (device 2026-12-25).
+UIImage *LCUpdaterIconTileImage(NSString *symbol, UIColor *tint);
 void LCUpdaterSetCellIconTile(UITableViewCell *cell,
                               NSString *symbol, UIColor *tint);
 void LCUpdaterHideCellIconTile(UITableViewCell *cell);

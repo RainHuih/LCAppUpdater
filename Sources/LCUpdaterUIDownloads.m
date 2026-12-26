@@ -825,6 +825,30 @@ void LCUpdaterInstallArchivedIPA(
     }
     return nil;
 }
+// Untitled sections keep no default header padding
+// (Settings gap mechanism, Hui 2026-12-26).
+- (UIView *)tableView:(UITableView *)tableView
+    viewForHeaderInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (UIView *)tableView:(UITableView *)tableView
+    viewForFooterInSection:(NSInteger)section {
+    (void)tableView; (void)section;
+    return nil;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForHeaderInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForHeaderInSection:section].length
+        ? UITableViewAutomaticDimension : 8;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForFooterInSection:(NSInteger)section {
+    return [self tableView:tableView
+        titleForFooterInSection:section].length
+        ? UITableViewAutomaticDimension : 2;
+}
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1 && _archives.count > 0) {
         int64_t total = [[LCUpdaterAppDownloadManager sharedManager] totalArchivedBytes];
