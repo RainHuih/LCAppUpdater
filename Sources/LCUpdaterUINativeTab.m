@@ -980,7 +980,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     BOOL modalContext = self.presentedViewController &&
         !self.presentedViewController.isBeingDismissed;
     if (LCUpdaterTabCapsuleShouldClearOnDisappear(
-            self.isBeingDismissed, self.isMovingFromParent,
+            self.isBeingDismissed, self.isMovingFromParentViewController,
             modalContext)) {
         LCUpdaterClearCapsuleTop(
             self, modalContext ? @"modal"
