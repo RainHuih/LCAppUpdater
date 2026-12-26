@@ -108,6 +108,13 @@ static CGFloat LCUpdaterPublishedHostBarOverlap = -1;
 /// never move it: resting spot only.
 static CGFloat LCUpdaterPublishedCapsuleTopWindowY = NAN;
 static __weak id LCUpdaterCapsuleTopPublisher;
+/// Window + size the top was published for, and whether
+/// the publisher is currently on screen. Host tab
+/// switches retain the value (publisherVisible=NO);
+/// another window/size makes it stale and unusable.
+static __weak UIWindow *LCUpdaterCapsuleTopWindow;
+static CGSize LCUpdaterCapsuleTopWindowSize;
+static BOOL LCUpdaterCapsuleTopPublisherVisible;
 static BOOL LCUpdaterTabCapsuleScrollHidden;
 
 void LCUpdaterRegisterTabCapsuleView(UIView *view) {
@@ -135,36 +142,105 @@ void LCUpdaterRegisterTabCapsuleView(UIView *view) {
     }
 }
 
-/// Publish / clear the capsule resting top. Called only
-/// from the owning container's layout (publish) and its
-/// disappear/dealloc (clear, publisher-checked so a
-/// sibling container's publish survives).
+/// Publish / retain / clear the capsule resting top.
+/// Publish: owning container's layout. Retain: host tab
+/// switch (value kept, toast must not move). Clear:
+/// dealloc / dismiss / remove / modal, publisher-checked
+/// so a sibling container's publish survives.
 static void LCUpdaterPublishCapsuleTopWindowY(
     id publisher, CGFloat topWindowY, CGFloat overlap,
-    CGRect containerFrameInWindow, CGRect capsuleFrame) {
-    if (!isfinite(topWindowY)) { return; }
-    BOOL changed =
+    CGRect containerFrameInWindow, CGRect capsuleFrame,
+    UIWindow *window) {
+    if (!isfinite(topWindowY) || !window) { return; }
+    CGSize size = window.bounds.size;
+    BOOL contextChanged =
+        isfinite(LCUpdaterPublishedCapsuleTopWindowY) &&
+        (LCUpdaterCapsuleTopWindow != window ||
+         fabs(LCUpdaterCapsuleTopWindowSize.width -
+              size.width) > 0.5 ||
+         fabs(LCUpdaterCapsuleTopWindowSize.height -
+              size.height) > 0.5);
+    BOOL changed = contextChanged ||
         !isfinite(LCUpdaterPublishedCapsuleTopWindowY) ||
         fabs(LCUpdaterPublishedCapsuleTopWindowY -
-             topWindowY) > 0.5;
+             topWindowY) > 0.5 ||
+        !LCUpdaterCapsuleTopPublisherVisible;
     LCUpdaterPublishedCapsuleTopWindowY = topWindowY;
     LCUpdaterCapsuleTopPublisher = publisher;
+    LCUpdaterCapsuleTopWindow = window;
+    LCUpdaterCapsuleTopWindowSize = size;
+    LCUpdaterCapsuleTopPublisherVisible = YES;
     if (changed) {
         // Audit line: overlap input vs actual capsule
         // frame — the pair whose disagreement (container
         // bottom != window bottom) caused the overlap.
         LCUpdaterLog(
             @"CapsuleTop publish top=%.1f overlap=%.1f "
-            @"containerInWindow=%@ capsuleFrame=%@",
+            @"reason=%@ containerInWindow=%@ "
+            @"capsuleFrame=%@",
             topWindowY, overlap,
+            contextChanged ? @"window-or-size-change"
+                           : @"layout",
             NSStringFromCGRect(containerFrameInWindow),
             NSStringFromCGRect(capsuleFrame));
     }
 }
-static void LCUpdaterClearCapsuleTop(id publisher) {
-    if (LCUpdaterCapsuleTopPublisher == publisher) {
+static void LCUpdaterClearCapsuleTop(id publisher,
+                                     NSString *reason) {
+    if (LCUpdaterCapsuleTopPublisher == publisher &&
+        isfinite(LCUpdaterPublishedCapsuleTopWindowY)) {
+        LCUpdaterLog(@"CapsuleTop clear reason=%@ top=%.1f",
+                     reason,
+                     LCUpdaterPublishedCapsuleTopWindowY);
         LCUpdaterPublishedCapsuleTopWindowY = NAN;
         LCUpdaterCapsuleTopPublisher = nil;
+        LCUpdaterCapsuleTopWindow = nil;
+        LCUpdaterCapsuleTopWindowSize = CGSizeZero;
+        LCUpdaterCapsuleTopPublisherVisible = NO;
+    }
+}
+static void LCUpdaterRetainCapsuleTop(id publisher) {
+    if (LCUpdaterCapsuleTopPublisher == publisher &&
+        isfinite(LCUpdaterPublishedCapsuleTopWindowY) &&
+        LCUpdaterCapsuleTopPublisherVisible) {
+        LCUpdaterCapsuleTopPublisherVisible = NO;
+        LCUpdaterLog(
+            @"CapsuleTop retain reason=host-tab-switch "
+            @"top=%.1f",
+            LCUpdaterPublishedCapsuleTopWindowY);
+    }
+}
+static LCUpdaterTabCapsuleAnchorSource
+LCUpdaterCapsuleAnchorSourceForHostView(UIView *hostView) {
+    UIWindow *window = hostView.window;
+    BOOL sameWindow = window &&
+        LCUpdaterCapsuleTopWindow == window;
+    BOOL sameSize = sameWindow &&
+        fabs(LCUpdaterCapsuleTopWindowSize.width -
+             window.bounds.size.width) <= 0.5 &&
+        fabs(LCUpdaterCapsuleTopWindowSize.height -
+             window.bounds.size.height) <= 0.5;
+    return LCUpdaterTabCapsuleAnchorDecision(
+        isfinite(LCUpdaterPublishedCapsuleTopWindowY),
+        LCUpdaterCapsuleTopPublisherVisible, sameWindow,
+        sameSize,
+        LCUpdaterRegisteredTabCapsuleViews.count > 0);
+}
+static NSString *LCUpdaterCapsuleAnchorSourceName(
+    LCUpdaterTabCapsuleAnchorSource source) {
+    switch (source) {
+        case LCUpdaterTabCapsuleAnchorSourcePublished:
+            return @"published";
+        case LCUpdaterTabCapsuleAnchorSourceRetained:
+            return @"retained";
+        case LCUpdaterTabCapsuleAnchorSourceInterim:
+            return @"interim";
+        case LCUpdaterTabCapsuleAnchorSourceStaleWindow:
+            return @"stale-window";
+        case LCUpdaterTabCapsuleAnchorSourceStaleSize:
+            return @"stale-size";
+        case LCUpdaterTabCapsuleAnchorSourceNone:
+            return @"none";
     }
 }
 
@@ -485,10 +561,12 @@ NSString *LCUpdaterTabCapsuleDiagnosticDescription(
     UIView *hostView) {
     NSMutableString *text = [NSMutableString stringWithFormat:
         @"registered=%lu overlap=%.1f publishedTop=%.1f "
-        @"hostWindow=%@",
+        @"anchor=%@ hostWindow=%@",
         (unsigned long)LCUpdaterRegisteredTabCapsuleViews.count,
         LCUpdaterPublishedHostBarOverlap,
         LCUpdaterPublishedCapsuleTopWindowY,
+        LCUpdaterCapsuleAnchorSourceName(
+            LCUpdaterCapsuleAnchorSourceForHostView(hostView)),
         hostView.window ? @"yes" : @"no"];
     for (UIView *capsule in
          LCUpdaterRegisteredTabCapsuleViews) {
@@ -533,10 +611,18 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     // the spot 16 higher. Unpublished: interim -188 until
     // first publish snaps it (refresh runs on publish).
     // No capsule registered (modal / dock): -120.
-    BOOL available =
-        LCUpdaterRegisteredTabCapsuleViews.count > 0 ||
-        isfinite(LCUpdaterPublishedCapsuleTopWindowY);
-    CGFloat topInHost = LCUpdaterPublishedCapsuleTopWindowY;
+    // Retained across host tab switches: same value, so
+    // a visible toast does not move. Stale window/size:
+    // unusable, falls back by registration.
+    LCUpdaterTabCapsuleAnchorSource source =
+        LCUpdaterCapsuleAnchorSourceForHostView(hostView);
+    BOOL usable =
+        source == LCUpdaterTabCapsuleAnchorSourcePublished ||
+        source == LCUpdaterTabCapsuleAnchorSourceRetained;
+    BOOL available = usable ||
+        LCUpdaterRegisteredTabCapsuleViews.count > 0;
+    CGFloat topInHost = usable
+        ? LCUpdaterPublishedCapsuleTopWindowY : NAN;
     if (isfinite(topInHost) && hostView.window &&
         hostView != hostView.window) {
         CGRect hostInWindow =
@@ -558,6 +644,12 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
 /// host not in a window (caller keeps its fallback).
 CGFloat LCUpdaterTabCapsuleBatchBarBottomConstantInView(
     UIView *hostView) {
+    LCUpdaterTabCapsuleAnchorSource source =
+        LCUpdaterCapsuleAnchorSourceForHostView(hostView);
+    if (source != LCUpdaterTabCapsuleAnchorSourcePublished &&
+        source != LCUpdaterTabCapsuleAnchorSourceRetained) {
+        return NAN;
+    }
     CGFloat top = LCUpdaterPublishedCapsuleTopWindowY;
     if (!isfinite(top) || !hostView.window) { return NAN; }
     CGRect hostInWindow =
@@ -879,13 +971,28 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    // Leaving: modal/no-capsule toasts must not anchor to
-    // a stale top. Sibling publish survives (checked).
-    LCUpdaterClearCapsuleTop(self);
-    LCUpdaterRefreshToastBottomConstant();
+    // Host tab switch: retain the published top and do
+    // NOT refresh — a visible toast must not move, and
+    // returning republishes the same value (Hui video
+    // 2026-12-26: clear-on-disappear dropped it to the
+    // fallback, then high on return). Only dismissal,
+    // removal, or a modal context change clears.
+    BOOL modalContext = self.presentedViewController &&
+        !self.presentedViewController.isBeingDismissed;
+    if (LCUpdaterTabCapsuleShouldClearOnDisappear(
+            self.isBeingDismissed, self.isMovingFromParent,
+            modalContext)) {
+        LCUpdaterClearCapsuleTop(
+            self, modalContext ? @"modal"
+                  : self.isBeingDismissed ? @"dismiss"
+                                          : @"remove");
+        LCUpdaterRefreshToastBottomConstant();
+    } else {
+        LCUpdaterRetainCapsuleTop(self);
+    }
 }
 - (void)dealloc {
-    LCUpdaterClearCapsuleTop(self);
+    LCUpdaterClearCapsuleTop(self, @"dealloc");
     if (LCUpdaterTabCapsuleScrollHandler == self) {
         LCUpdaterRegisterTabCapsuleScrollHandler(nil);
     }
@@ -971,7 +1078,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             CGRectGetHeight(_tabCapsuleView.bounds));
         LCUpdaterPublishCapsuleTopWindowY(
             self, topInWindow.y, overlap,
-            containerInWindow, capsuleFrame);
+            containerInWindow, capsuleFrame,
+            self.view.window);
     }
     LCUpdaterRefreshToastBottomConstant();
     // Shadow path follows the capsule size (rotation) so

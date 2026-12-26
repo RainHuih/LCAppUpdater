@@ -56,6 +56,35 @@ double LCUpdaterTabCapsuleToastBottomConstant(
         (hostHeight - safe);
 }
 
+LCUpdaterTabCapsuleAnchorSource
+LCUpdaterTabCapsuleAnchorDecision(BOOL hasPublishedTop,
+                                  BOOL publisherVisible,
+                                  BOOL sameWindow,
+                                  BOOL sameSize,
+                                  BOOL capsuleRegistered) {
+    if (hasPublishedTop) {
+        if (!sameWindow) {
+            return LCUpdaterTabCapsuleAnchorSourceStaleWindow;
+        }
+        if (!sameSize) {
+            return LCUpdaterTabCapsuleAnchorSourceStaleSize;
+        }
+        return publisherVisible
+            ? LCUpdaterTabCapsuleAnchorSourcePublished
+            : LCUpdaterTabCapsuleAnchorSourceRetained;
+    }
+    return capsuleRegistered
+        ? LCUpdaterTabCapsuleAnchorSourceInterim
+        : LCUpdaterTabCapsuleAnchorSourceNone;
+}
+
+BOOL LCUpdaterTabCapsuleShouldClearOnDisappear(
+    BOOL beingDismissed, BOOL movingFromParent,
+    BOOL modalContext) {
+    return beingDismissed || movingFromParent ||
+        modalContext;
+}
+
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
                                    BOOL batchBarVisible) {
     return navigationDepth > 1 || batchBarVisible;

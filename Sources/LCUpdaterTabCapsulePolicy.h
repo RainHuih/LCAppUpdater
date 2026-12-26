@@ -78,6 +78,39 @@ double LCUpdaterTabCapsuleToastBottomConstant(
     BOOL capsuleAvailable,
     BOOL batchBarVisible);
 
+/// Where a toast's bottom anchor came from. Retained =
+/// last published top kept across a host tab switch
+/// (same window/size); stale = published for another
+/// window/size and unusable; interim = capsule present
+/// but never published; none = no capsule (modal/dock).
+typedef NS_ENUM(NSInteger, LCUpdaterTabCapsuleAnchorSource) {
+    LCUpdaterTabCapsuleAnchorSourcePublished = 0,
+    LCUpdaterTabCapsuleAnchorSourceRetained,
+    LCUpdaterTabCapsuleAnchorSourceInterim,
+    LCUpdaterTabCapsuleAnchorSourceNone,
+    LCUpdaterTabCapsuleAnchorSourceStaleWindow,
+    LCUpdaterTabCapsuleAnchorSourceStaleSize,
+};
+
+/// Decide the anchor for one toast placement. A published
+/// top is usable only in its own window at its published
+/// size; host tab switches (publisher off screen, value
+/// retained) keep it, so a visible toast never moves and
+/// returning republishes the same value with no jump.
+LCUpdaterTabCapsuleAnchorSource
+LCUpdaterTabCapsuleAnchorDecision(BOOL hasPublishedTop,
+                                  BOOL publisherVisible,
+                                  BOOL sameWindow,
+                                  BOOL sameSize,
+                                  BOOL capsuleRegistered);
+
+/// Whether leaving the screen clears the published top.
+/// Host tab switches retain it; only dismissal, removal
+/// from the parent, or a modal context change clears.
+BOOL LCUpdaterTabCapsuleShouldClearOnDisappear(
+    BOOL beingDismissed, BOOL movingFromParent,
+    BOOL modalContext);
+
 /// The capsule hides while a detail page is pushed (nav
 /// stack deeper than the root) and while the Tweaks batch
 /// bar owns the same spot.

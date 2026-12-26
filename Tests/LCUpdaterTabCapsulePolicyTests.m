@@ -105,6 +105,43 @@ int main(void) {
                    -120),
             @"batch bar ignored without capsule");
 
+        // Anchor stability across host tab switches
+        // (Hui video 2026-12-26): published top retained
+        // while publisher off screen, same window/size;
+        // clearing on disappear moved the toast to the
+        // fallback and back. Only dismiss/remove/modal
+        // clears; another window/size is stale, unusable.
+        failures += LCExpect(
+            LCUpdaterTabCapsuleAnchorDecision(
+                YES, YES, YES, YES, YES) ==
+                    LCUpdaterTabCapsuleAnchorSourcePublished &&
+            LCUpdaterTabCapsuleAnchorDecision(
+                YES, NO, YES, YES, YES) ==
+                    LCUpdaterTabCapsuleAnchorSourceRetained &&
+            LCUpdaterTabCapsuleAnchorDecision(
+                YES, NO, NO, YES, YES) ==
+                    LCUpdaterTabCapsuleAnchorSourceStaleWindow &&
+            LCUpdaterTabCapsuleAnchorDecision(
+                YES, NO, YES, NO, YES) ==
+                    LCUpdaterTabCapsuleAnchorSourceStaleSize &&
+            LCUpdaterTabCapsuleAnchorDecision(
+                NO, NO, NO, NO, YES) ==
+                    LCUpdaterTabCapsuleAnchorSourceInterim &&
+            LCUpdaterTabCapsuleAnchorDecision(
+                NO, NO, NO, NO, NO) ==
+                    LCUpdaterTabCapsuleAnchorSourceNone,
+            @"toast anchor retained across host tab switch");
+        failures += LCExpect(
+            !LCUpdaterTabCapsuleShouldClearOnDisappear(
+                NO, NO, NO) &&
+            LCUpdaterTabCapsuleShouldClearOnDisappear(
+                YES, NO, NO) &&
+            LCUpdaterTabCapsuleShouldClearOnDisappear(
+                NO, YES, NO) &&
+            LCUpdaterTabCapsuleShouldClearOnDisappear(
+                NO, NO, YES),
+            @"disappear clears only dismiss/remove/modal");
+
         // Visibility: root pages show, pushed detail and
         // batch selection hide.
         failures += LCExpect(
