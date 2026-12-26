@@ -1284,23 +1284,19 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 
 - (void)includeTranslationToggled:(UISwitch *)toggle {
     if (!toggle.on) {
-        // Turning the layer off does not remove anything from
-        // the cloud copy: keys already synced stay there until
-        // the copy itself is deleted. Say so, with the removal
-        // path, instead of letting the switch imply deletion.
+        // Turning the layer off pushes a tombstone that
+        // removes translation settings (incl. API keys)
+        // from the cloud copy (Hui 2026-12-26).
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:LCLocalized(
                                          @"Turn Off Translation Sync?")
                              message:LCLocalized(
-                @"Translation settings already in the cloud copy, "
-                 @"including API keys, will stay there. Turning "
-                 @"this off only stops this device sending and "
-                 @"applying them. To remove them from the cloud, "
-                 @"delete the cloud copy (Disable Cloud Sync > "
-                 @"Delete Cloud Copy), then enable Cloud Sync "
-                 @"again with this off on every device; a device "
-                 @"that still includes translation will upload "
-                 @"the keys again.")
+                @"Translation settings, including API keys, "
+                 @"will be removed from the cloud copy on the "
+                 @"next sync. This device keeps its local "
+                 @"settings. A device that still includes "
+                 @"translation sync will upload the keys "
+                 @"again, so turn it off there too.")
                       preferredStyle:UIAlertControllerStyleAlert];
         __weak typeof(self) weakSelf = self;
         [alert addAction:[UIAlertAction

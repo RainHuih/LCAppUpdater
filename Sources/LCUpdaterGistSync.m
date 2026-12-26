@@ -79,6 +79,13 @@ static NSString *const kSyncGistLastErrorKey = @"LCAppUpdaterSyncLastError";
 static NSString *const kSyncGistIncludeTranslationKey =
     @"LCAppUpdaterSyncIncludeTranslation";
 static NSString *const kSyncGistIncludeUIPrefsKey = @"LCAppUpdaterSyncIncludeUIPrefs";
+/// Set when translation sync is turned off: the next sync
+/// round pushes a translation tombstone so API keys are
+/// removed from the cloud copy, not merely stopped
+/// (Hui 2026-12-26). Cleared after a successful push, or
+/// if the layer is turned back on first.
+static NSString *const kSyncGistTranslationPurgeKey =
+    @"LCAppUpdaterSyncTranslationPurgePending";
 static NSString *const kSyncGistDeviceIdKey = @"LCAppUpdaterSyncDeviceId";
 static NSString *const kSyncGistMetaKey = @"LCAppUpdaterSyncMeta";
 /// Per-kind hash snapshot captured synchronously when a layer is
@@ -539,6 +546,19 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
     }
     [[self defaults] setBool:included forKey:defaultsKey];
+    if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+        if (wasIncluded && !included &&
+            (self.enabled || self.gistId.length)) {
+            [[self defaults] setBool:YES
+                              forKey:kSyncGistTranslationPurgeKey];
+            if (self.enabled) {
+                [self scheduleAutoSync];
+            }
+        } else if (included) {
+            [[self defaults] removeObjectForKey:
+                                 kSyncGistTranslationPurgeKey];
+        }
+    }
     if (snapshotStored) {
         // Apply the snapshot to meta in serial order with sync
         // operations. If the app dies first, the persisted
@@ -1717,6 +1737,31 @@ didCompleteWithError:(NSError *_Nullable)error {
             @"deviceId" : entryDevice,
             @"deleted" : @YES,
         }];
+    }
+    // Translation purge: turning the layer off must also
+    // remove the keys already in the cloud copy. Emit a
+    // tombstone even though the kind is excluded; apply
+    // leaves excluded kinds untouched locally, so this
+    // device keeps its keys while the cloud copy loses
+    // them. Another device still including translation
+    // can re-upload on its next sync (UI warns).
+    if (![includedKinds containsObject:
+              LCUpdaterSyncKindTranslation] &&
+        [[self defaults] boolForKey:
+                             kSyncGistTranslationPurgeKey]) {
+        [entries addObject:@{
+            @"kind" : LCUpdaterSyncKindTranslation,
+            @"id" : @"translation",
+            @"updatedAt" : @(now),
+            @"deviceId" : device,
+            @"deleted" : @YES,
+        }];
+        changed = YES;
+        genuineChanged = YES;
+        if (genuineKeys) {
+            [genuineKeys addObject:LCEntryKey(
+                LCUpdaterSyncKindTranslation, @"translation")];
+        }
     }
     if (dirty) {
         *dirty = changed;
@@ -4597,6 +4642,10 @@ didCompleteWithError:(NSError *_Nullable)error {
         [self recordFailure:failure ?: kSyncGistMsgGeneric];
         return NO;
     }
+    // Push converged: a pending translation purge has
+    // landed in the cloud copy.
+    [[self defaults] removeObjectForKey:
+                         kSyncGistTranslationPurgeKey];
     // The round fetched, parsed and converged on the current
     // copy, so a pending rotation cleanup may proceed. A
     // verify-failed converge warning means the copy is still
