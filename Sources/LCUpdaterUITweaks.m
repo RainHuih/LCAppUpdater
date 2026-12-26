@@ -492,6 +492,20 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     table.backgroundColor = [UIColor systemGroupedBackgroundColor];
     table.opaque = YES;
     table.translatesAutoresizingMaskIntoConstraints = NO;
+    // Register before the data source is wired (setTableView:)
+    // and before any layout can run: viewDidLoad's native-root
+    // branch forces layoutIfNeeded for the collapser, which
+    // makes the table dequeue the empty-state cell while
+    // _visibleTweaks is still nil. Registration used to sit
+    // after that layout, so the first dequeue of @"empty"
+    // threw NSInternalInconsistencyException (Hui crash
+    // 2026-12-26, head 43deb6c).
+    [table registerClass:[LCUpdaterTweakCell class]
+        forCellReuseIdentifier:@"tweak"];
+    [table registerClass:[LCUpdaterTweakCell class]
+        forCellReuseIdentifier:@"recommended"];
+    [table registerClass:[LCUpdaterEmptyCell class]
+        forCellReuseIdentifier:@"empty"];
     [container addSubview:table];
     _tableTopConstraint =
         [table.topAnchor constraintEqualToAnchor:container.topAnchor];
@@ -683,9 +697,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _folderLongPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleFolderLongPress:)];
     _folderLongPress.delegate = self;
     [self.tableView addGestureRecognizer:_folderLongPress];
-    [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"tweak"];
-    [self.tableView registerClass:[LCUpdaterTweakCell class] forCellReuseIdentifier:@"recommended"];
-    [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
+    // Cell classes are registered in loadView, before the
+    // data source is wired and before the layoutIfNeeded
+    // above can dequeue (see loadView).
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 72;
     [self reload];

@@ -112,10 +112,8 @@ static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
 /// does not remove the control's own track material (the
 /// gray fill inside the capsule on iOS 26, and the gray
 /// track below it); only background / divider images do.
-/// Normal segments get a clear image so the capsule glass
-/// is the only surface, selected segments the gray-blue
-/// pill above. Reapplied on appearance flips because the
-/// pill image bakes the resolved color.
+/// All segments get a clear image so the capsule glass
+/// (plus our pill view) is the only surface.
 static UIImage *LCUpdaterTabCapsuleClearImage(void) {
     static UIImage *image;
     static dispatch_once_t once;
@@ -131,54 +129,27 @@ static UIImage *LCUpdaterTabCapsuleClearImage(void) {
     });
     return image;
 }
-static UIImage *LCUpdaterTabCapsulePillImage(
-    UITraitCollection *traits) {
-    // Segment height is capsule 40 less the 3pt insets.
-    CGFloat height = (CGFloat)LCUpdaterTabCapsuleHeight - 6;
-    CGSize size = CGSizeMake(height + 4, height);
-    UIColor *fill = [LCUpdaterTabCapsuleSelectedPillColor()
-        resolvedColorWithTraitCollection:traits];
-    UIGraphicsImageRendererFormat *format =
-        [[UIGraphicsImageRendererFormat alloc] init];
-    format.opaque = NO;
-    format.scale = UIScreen.mainScreen.scale;
-    UIGraphicsImageRenderer *renderer =
-        [[UIGraphicsImageRenderer alloc] initWithSize:size
-                                               format:format];
-    UIImage *image = [renderer
-        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-            [fill setFill];
-            [[UIBezierPath
-                bezierPathWithRoundedRect:
-                    CGRectMake(0, 0, size.width, size.height)
-                             cornerRadius:height / 2] fill];
-            (void)ctx;
-        }];
-    return [image
-        resizableImageWithCapInsets:UIEdgeInsetsMake(
-                                        height / 2 - 1,
-                                        height / 2,
-                                        height / 2 - 1,
-                                        height / 2)
-                       resizingMode:UIImageResizingModeStretch];
-}
 static void LCUpdaterTabCapsuleApplySwitcherAppearance(
     UISegmentedControl *switcher, UITraitCollection *traits) {
+    (void)traits;
     UIImage *clear = LCUpdaterTabCapsuleClearImage();
-    UIImage *pill = LCUpdaterTabCapsulePillImage(traits);
-    [switcher setBackgroundImage:clear
-                        forState:UIControlStateNormal
-                      barMetrics:UIBarMetricsDefault];
-    [switcher setBackgroundImage:clear
-                        forState:UIControlStateHighlighted
-                      barMetrics:UIBarMetricsDefault];
-    [switcher setBackgroundImage:pill
-                        forState:UIControlStateSelected
-                      barMetrics:UIBarMetricsDefault];
-    [switcher setBackgroundImage:pill
-                        forState:UIControlStateSelected |
-                                 UIControlStateHighlighted
-                      barMetrics:UIBarMetricsDefault];
+    // Every state clear, selected included: on iOS 26 the
+    // control ignores the selected background image and
+    // paints selectedSegmentTintColor as a square-cornered
+    // rectangle filling the segment (Hui screenshot
+    // 2026-12-26). The rounded pill is our own view behind
+    // the switcher (tabCapsulePillView), so the control
+    // itself must paint nothing.
+    const UIControlState bgStates[] = {
+        UIControlStateNormal, UIControlStateSelected,
+        UIControlStateHighlighted,
+        UIControlStateSelected | UIControlStateHighlighted,
+    };
+    for (NSUInteger i = 0; i < 4; i++) {
+        [switcher setBackgroundImage:clear
+                            forState:bgStates[i]
+                          barMetrics:UIBarMetricsDefault];
+    }
     const UIControlState states[] = {
         UIControlStateNormal, UIControlStateSelected,
         UIControlStateHighlighted,
@@ -192,10 +163,22 @@ static void LCUpdaterTabCapsuleApplySwitcherAppearance(
                            barMetrics:UIBarMetricsDefault];
         }
     }
-    // Kept in step for any path that still tints instead of
-    // drawing the background image.
-    switcher.selectedSegmentTintColor =
-        LCUpdaterTabCapsuleSelectedPillColor();
+    // No tint: it is what painted the square rectangle.
+    switcher.selectedSegmentTintColor = nil;
+}
+/// Explicit segment widths so the pill view can be framed
+/// exactly: icon slots fixed, the selected icon+label
+/// segment takes the rest of the switcher width.
+static CGFloat LCUpdaterTabCapsuleSegmentWidth(
+    NSUInteger index, NSInteger selected, NSUInteger count,
+    CGFloat switcherWidth) {
+    const CGFloat iconSlot = 50;
+    if ((NSInteger)index != selected) {
+        return iconSlot;
+    }
+    CGFloat rest = switcherWidth -
+        iconSlot * (CGFloat)(count > 0 ? count - 1 : 0);
+    return MAX(rest, iconSlot);
 }
 /// Page symbol names in makePages order (Installed /
 /// Browse / Tweaks / Settings). The tabBarItem images are
@@ -548,6 +531,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// tab bar; bottom offset is driven from
 /// viewDidLayoutSubviews off the measured bar overlap.
 @property (nonatomic, strong, nullable) UIView *tabCapsuleView;
+/// Rounded selected pill behind the switcher; the control's
+/// own selected painting is square-cornered on iOS 26.
+@property (nonatomic, strong, nullable) UIView *tabCapsulePillView;
+@property (nonatomic, assign) NSInteger tabCapsulePillIndex;
+/// Signature of the last applied segment content, so
+/// badge-driven syncs do not re-render segment images.
+@property (nonatomic, copy, nullable)
+    NSString *tabCapsuleContentSignature;
+@property (nonatomic, assign) CGSize tabCapsuleShadowSize;
 @property (nonatomic, strong, nullable)
     NSLayoutConstraint *tabCapsuleBottomConstraint;
 /// Segment titles / fallback icons for the capsule;
@@ -594,6 +586,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     _tabCapsuleSyncedIndex = -1;
+    _tabCapsulePillIndex = -1;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.view.opaque = YES;
     // Returning from background can leave stale layers from
@@ -662,36 +655,38 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     }
     // Shadow path follows the capsule size (rotation) so
     // scrolling content under the blur does not force an
-    // offscreen shadow render every frame.
+    // offscreen shadow render every frame. Rebuilt only on
+    // size change; layout passes are frequent.
     if (_tabCapsuleView &&
-        CGRectGetWidth(_tabCapsuleView.bounds) > 0) {
+        CGRectGetWidth(_tabCapsuleView.bounds) > 0 &&
+        !CGSizeEqualToSize(_tabCapsuleView.bounds.size,
+                           _tabCapsuleShadowSize)) {
+        _tabCapsuleShadowSize = _tabCapsuleView.bounds.size;
         UIBezierPath *path = [UIBezierPath
             bezierPathWithRoundedRect:_tabCapsuleView.bounds
                          cornerRadius:CGRectGetHeight(
                              _tabCapsuleView.bounds) / 2];
-        if (!_tabCapsuleView.layer.shadowPath ||
-            !CGPathEqualToPath(_tabCapsuleView.layer.shadowPath,
-                               path.CGPath)) {
-            _tabCapsuleView.layer.shadowPath = path.CGPath;
-        }
+        _tabCapsuleView.layer.shadowPath = path.CGPath;
+        // Pill geometry depends on the laid-out switcher
+        // width (narrow-screen clamp). Only on size change:
+        // layout passes during a page switch must not snap
+        // the pill mid-slide.
+        [self layoutTabCapsulePillAnimated:NO];
     }
 }
 - (void)traitCollectionDidChange:
     (UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     // Border is a CGColor snapshot and segment icons carry
-    // baked tints; refresh both (and re-resolve the dynamic
-    // selected pill) when the appearance flips.
+    // baked tints; refresh both when the appearance flips.
+    // The pill view's dynamic background color follows on
+    // its own, and the switcher paints nothing.
     if (_tabCapsuleView && previousTraitCollection &&
         [self.traitCollection
             hasDifferentColorAppearanceComparedToTraitCollection:
                 previousTraitCollection]) {
         _tabCapsuleView.layer.borderColor =
             LCUpdaterTabCapsuleBorderColor().CGColor;
-        if (_pageSwitcher) {
-            LCUpdaterTabCapsuleApplySwitcherAppearance(
-                _pageSwitcher, self.traitCollection);
-        }
         [self applyTabCapsuleSegmentContent];
     }
 }
@@ -877,15 +872,88 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// icon-only in label color. The capsule never resizes, so
 /// this only runs on selection / language / appearance
 /// change, never per scroll frame.
+/// Frame the pill over the selected segment. Widths are
+/// explicit (see LCUpdaterTabCapsuleSegmentWidth), so the
+/// frame is exact at every position; the pill insets 2pt
+/// inside its segment, radius half its height.
+- (void)layoutTabCapsulePillAnimated:(BOOL)animated {
+    if (!_tabCapsulePillView || !_pageSwitcher) {
+        return;
+    }
+    NSUInteger count =
+        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
+    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
+    if (count == 0 || selected < 0 ||
+        selected >= (NSInteger)count) {
+        _tabCapsulePillView.hidden = YES;
+        return;
+    }
+    CGFloat switcherWidth =
+        CGRectGetWidth(_pageSwitcher.bounds);
+    if (switcherWidth < 1) {
+        switcherWidth =
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+    }
+    CGFloat x = 3;
+    for (NSUInteger i = 0; i < (NSUInteger)selected; i++) {
+        x += LCUpdaterTabCapsuleSegmentWidth(
+            i, selected, count, switcherWidth);
+    }
+    CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
+        (NSUInteger)selected, selected, count, switcherWidth);
+    CGRect frame = CGRectMake(
+        x + 2, 3, MAX(width - 4, 0),
+        (CGFloat)LCUpdaterTabCapsuleHeight - 6);
+    _tabCapsulePillView.hidden = NO;
+    BOOL indexChanged = _tabCapsulePillIndex != selected;
+    _tabCapsulePillIndex = selected;
+    if (animated && indexChanged &&
+        !CGRectIsEmpty(_tabCapsulePillView.frame)) {
+        [UIView animateWithDuration:0.28
+                              delay:0
+             usingSpringWithDamping:0.85
+              initialSpringVelocity:0
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+                             self->_tabCapsulePillView.frame =
+                                 frame;
+                         }
+                         completion:nil];
+    } else {
+        _tabCapsulePillView.frame = frame;
+    }
+}
 - (void)applyTabCapsuleSegmentContent {
     if (!_pageSwitcher) {
         return;
     }
     NSInteger selected = _pageSwitcher.selectedSegmentIndex;
-    _pageSwitcher.apportionsSegmentWidthsByContent = YES;
+    // Badge syncs call this every few seconds; re-rendering
+    // the icon/composite images and resetting them forced a
+    // segmented relayout each time (periodic hitch). Only
+    // real changes (selection, titles, appearance) apply.
+    NSString *signature = [NSString stringWithFormat:
+        @"%ld|%ld|%@", (long)selected,
+        (long)self.traitCollection.userInterfaceStyle,
+        [_tabCapsuleTitles componentsJoinedByString:@"\n"]];
+    if ([signature isEqualToString:
+             _tabCapsuleContentSignature]) {
+        return;
+    }
+    _tabCapsuleContentSignature = signature;
+    NSUInteger count =
+        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
+    CGFloat switcherWidth =
+        (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+    _pageSwitcher.apportionsSegmentWidthsByContent = NO;
     for (NSInteger i = 0;
          i < (NSInteger)_pageSwitcher.numberOfSegments; i++) {
         NSUInteger index = (NSUInteger)i;
+        [_pageSwitcher
+            setWidth:LCUpdaterTabCapsuleSegmentWidth(
+                         index, selected, count, switcherWidth)
+            forSegmentAtIndex:i];
         NSString *title = index < _tabCapsuleTitles.count
             ? _tabCapsuleTitles[index] : @"";
         UIImage *fallback = index < _tabCapsuleImages.count
@@ -902,6 +970,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             [_pageSwitcher setTitle:title forSegmentAtIndex:i];
         }
     }
+    [self layoutTabCapsulePillAnimated:YES];
 }
 - (void)navigationController:
             (UINavigationController *)navigationController
@@ -2434,7 +2503,10 @@ static void *LCUpdaterPluginTabsKVOContext =
     // the host bar's gray-blue pill. Title attributes only
     // cover the no-icon fallback; segments carry images.
     switcher.backgroundColor = [UIColor clearColor];
-    switcher.apportionsSegmentWidthsByContent = YES;
+    // Explicit widths (applyTabCapsuleSegmentContent) so
+    // the pill view frames exactly over the selected
+    // segment.
+    switcher.apportionsSegmentWidthsByContent = NO;
     LCUpdaterTabCapsuleApplySwitcherAppearance(
         switcher, container.traitCollection);
     [switcher setTitleTextAttributes:@{
@@ -2511,7 +2583,21 @@ static void *LCUpdaterPluginTabsKVOContext =
     material.layer.cornerCurve = kCACornerCurveContinuous;
     material.clipsToBounds = YES;
     [capsule addSubview:material];
+    // Selected pill: our own rounded view behind the
+    // switcher (the control's selected painting is a
+    // square-cornered rectangle on iOS 26). Dynamic color
+    // follows appearance flips without re-rendering.
+    UIView *pill = [[UIView alloc] init];
+    pill.backgroundColor =
+        LCUpdaterTabCapsuleSelectedPillColor();
+    pill.layer.cornerRadius =
+        ((CGFloat)LCUpdaterTabCapsuleHeight - 6) / 2;
+    pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.userInteractionEnabled = NO;
+    pill.accessibilityElementsHidden = YES;
+    [material.contentView addSubview:pill];
     [material.contentView addSubview:switcher];
+    container.tabCapsulePillView = pill;
     container.tabCapsuleView = capsule;
     LCUpdaterRegisterTabCapsuleView(capsule);
     LCUpdaterRegisterTabCapsuleScrollHandler(container);
