@@ -9187,16 +9187,14 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
-    // Sit 24 above the tab capsule's measured resting
-    // top (fallback -188 against the safe area bottom
-    // while unmeasured, -204 while the batch bar owns
-    // the spot), or clear of the floating host bar pill
-    // at -120 when no capsule is registered at all. The
-    // old estimate overlapped the capsule on device (Hui
-    // 2026-12-26): its resting top runs higher than host
-    // bar + gap + 40 assumed. The stored constraint
-    // re-measures on container layout / batch toggles,
-    // never on scroll-hide (fixed Y).
+    // Sit 24 above the capsule top derived from the
+    // container's published layout inputs
+    // (overlap+12+40+24; measuring the capsule view
+    // returned inf on device twice), 16 more while the
+    // batch bar owns the spot, or clear of the host bar
+    // pill at -120 with no capsule registered. The
+    // stored constraint recomputes on container layout
+    // / batch toggles, never on scroll-hide (fixed Y).
     LCUpdaterCurrentToastBottomConstraint = [toast.bottomAnchor
         constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
                        constant:
@@ -9227,13 +9225,15 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         if (toast.superview != hostView) { return; }
         LCUpdaterLog(
             @"Toast frame %@ capsule %@ safeBottom %.1f "
-            @"bottomConstant %.1f host %@",
+            @"bottomConstant %.1f host %@ diag %@",
             NSStringFromCGRect(toast.frame),
             NSStringFromCGRect(
                 LCUpdaterTabCapsuleRestingRectInView(hostView)),
             hostView.safeAreaInsets.bottom,
             LCUpdaterCurrentToastBottomConstraint.constant,
-            NSStringFromCGRect(hostView.bounds));
+            NSStringFromCGRect(hostView.bounds),
+            LCUpdaterTabCapsuleDiagnosticDescription(
+                hostView));
     });
     UIAccessibilityPostNotification(
         UIAccessibilityAnnouncementNotification, text);

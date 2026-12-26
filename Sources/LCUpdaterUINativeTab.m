@@ -89,6 +89,12 @@ NSString *const
 static NSHashTable<UIView *> *LCUpdaterRegisteredTabCapsuleViews;
 static __weak UIView *LCUpdaterRegisteredTabCapsuleView;
 static BOOL LCUpdaterTabCapsuleHiddenForBatchBar;
+/// Host-bar overlap last published by a native container's
+/// layout pass — the same input that sets the capsule's
+/// bottom constraint. Toast / batch-bar placement derives
+/// from it deterministically; measuring the capsule view
+/// returned inf on device twice. -1 = unpublished yet.
+static CGFloat LCUpdaterPublishedHostBarOverlap = -1;
 static BOOL LCUpdaterTabCapsuleScrollHidden;
 
 void LCUpdaterRegisterTabCapsuleView(UIView *view) {
@@ -396,33 +402,6 @@ static UIImage *LCUpdaterTabCapsuleSelectedImage(
     return image;
 }
 
-/// Whether the capsule and hostView live in the same view
-/// hierarchy branch: the capsule's container is an ancestor
-/// of hostView (page content, batch bar host) or hostView
-/// is an ancestor of the capsule (window root). A modal
-/// sheet over the overlay shares the window but neither
-/// ancestry, so its toast / batch bar ignore the capsule
-/// floating underneath the sheet.
-static BOOL LCUpdaterTabCapsuleSharesHierarchy(UIView *capsule,
-                                               UIView *hostView) {
-    if (!capsule || !hostView || !capsule.window ||
-        capsule.window != hostView.window ||
-        !capsule.superview) {
-        return NO;
-    }
-    for (UIView *view = hostView; view; view = view.superview) {
-        if (view == capsule.superview) {
-            return YES;
-        }
-    }
-    for (UIView *view = capsule; view; view = view.superview) {
-        if (view == hostView) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
 /// Capsule rect in hostView coordinates, derived from
 /// center + bounds so the hide animation's slide transform
 /// never shifts the measured spot.
@@ -443,17 +422,43 @@ static CGRect LCUpdaterTabCapsuleRectInView(UIView *capsule,
 }
 
 CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
-    UIView *capsule =
-        LCUpdaterMeasurableTabCapsuleInView(hostView);
-    if (!capsule ||
-        !LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView)) {
+    if (!LCUpdaterRegisteredTabCapsuleViews.count ||
+        LCUpdaterPublishedHostBarOverlap < 0) {
         return 0;
     }
-    CGRect rect = LCUpdaterTabCapsuleRectInView(capsule, hostView);
-    if (CGRectIsNull(rect)) { return 0; }
-    CGFloat offset =
-        CGRectGetHeight(hostView.bounds) - CGRectGetMaxY(rect);
-    return offset > 0 ? offset : 0;
+    // Same arithmetic as the capsule's own bottom
+    // constraint (container layout), no view measurement.
+    return (CGFloat)LCUpdaterTabCapsuleBottomOffset(
+        LCUpdaterPublishedHostBarOverlap,
+        hostView.safeAreaInsets.bottom);
+}
+
+/// Diagnostic only: why capsule measurement kept
+/// returning inf. Position no longer depends on it.
+NSString *LCUpdaterTabCapsuleDiagnosticDescription(
+    UIView *hostView) {
+    NSMutableString *text = [NSMutableString stringWithFormat:
+        @"registered=%lu overlap=%.1f hostWindow=%@",
+        (unsigned long)LCUpdaterRegisteredTabCapsuleViews.count,
+        LCUpdaterPublishedHostBarOverlap,
+        hostView.window ? @"yes" : @"no"];
+    for (UIView *capsule in
+         LCUpdaterRegisteredTabCapsuleViews) {
+        [text appendFormat:
+            @" [window=%@ same=%@ superview=%@ frame=%@ "
+            @"center=%@ bounds=%@ hidden=%d alpha=%.2f]",
+            capsule.window ? @"yes" : @"no",
+            capsule.window == hostView.window
+                ? @"yes" : @"no",
+            capsule.superview
+                ? NSStringFromClass(capsule.superview.class)
+                : @"nil",
+            NSStringFromCGRect(capsule.frame),
+            NSStringFromCGPoint(capsule.center),
+            NSStringFromCGRect(capsule.bounds),
+            capsule.hidden, capsule.alpha];
+    }
+    return text;
 }
 
 /// Capsule resting rect in hostView coordinates, or
@@ -481,25 +486,15 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     // batch bar is the one exception: it replaces the
     // capsule in the same spot and stands taller, so the
     // toast raises past its top instead (policy).
-    CGRect capsuleRect =
-        LCUpdaterTabCapsuleRestingRectInView(hostView);
-    // Expected = a capsule is registered at all. Expected
-    // but unmeasured (other window, not laid out, null
-    // conversion) must take the high -188 fallback, never
-    // the -120 no-capsule spot that overlapped the
-    // capsule on device.
+    // Deterministic: container-published overlap + policy
+    // arithmetic (overlap+12+40+24). Capsule-view
+    // measurement returned inf on device twice and is
+    // diagnostic-only now.
     BOOL available =
         LCUpdaterRegisteredTabCapsuleViews.count > 0;
-    // Unmeasured reports top 0 so the policy takes the
-    // -188 fallback until layout re-measures.
-    CGFloat topFromBottom =
-        !CGRectIsNull(capsuleRect) &&
-                CGRectGetHeight(capsuleRect) >= 1
-            ? CGRectGetHeight(hostView.bounds) -
-                  CGRectGetMinY(capsuleRect)
-            : 0;
     return (CGFloat)LCUpdaterTabCapsuleToastBottomConstant(
-        topFromBottom, hostView.safeAreaInsets.bottom,
+        LCUpdaterPublishedHostBarOverlap,
+        hostView.safeAreaInsets.bottom,
         available, LCUpdaterTabCapsuleHiddenForBatchBar);
 }
 
@@ -839,6 +834,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // would relayout the incoming page under the transition.
     CGFloat overlap =
         LCUpdaterTabBarOverlapInView(self.view, _pluginTabs.view);
+    LCUpdaterPublishedHostBarOverlap = overlap;
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
     CGFloat extra = (CGFloat)LCUpdaterTabCapsuleContentExtraInset(
         overlap, safeBottom);

@@ -870,7 +870,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // the header rebuild + full reload when something
     // actually changed (63ms Hitch on tab switch to
     // Settings, Hui log 2026-12-26).
-    BOOL _settingsNeedsReload;
+    // Split dirty flags: snapshot/downloads notifications
+    // land off-window constantly and used to force a full
+    // reload + header rebuild on every switch-in (72ms
+    // Hitch 2026-12-26 despite the gate). Header only
+    // shows self-update state; downloads only its row.
+    BOOL _settingsHeaderNeedsRefresh;
+    BOOL _settingsDownloadsRowNeedsRefresh;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -891,18 +897,38 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     LCApplyCardSectionInset(self.tableView);
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSelfUpdateDidChangeNotification object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSourcesDidChangeNotification object:nil];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(selfUpdateChanged) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+    // Sources/snapshot changes touch no header state and
+    // no static row content: they must not dirty the page.
+    // (Storage/app-count rows read live on render.)
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsSummaryChanged) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     LCUpdaterSyncRootNavigationBar(self, YES, animated);
-    if (_settingsNeedsReload ||
-        !self.tableView.tableHeaderView) {
-        _settingsNeedsReload = NO;
+    if (!self.tableView.tableHeaderView) {
+        _settingsHeaderNeedsRefresh = NO;
+        _settingsDownloadsRowNeedsRefresh = NO;
         [self refreshHeaderCard];
         [self.tableView reloadData];
+    } else {
+        if (_settingsHeaderNeedsRefresh) {
+            _settingsHeaderNeedsRefresh = NO;
+            [self refreshHeaderCard];
+        }
+        if (_settingsDownloadsRowNeedsRefresh) {
+            _settingsDownloadsRowNeedsRefresh = NO;
+            NSIndexPath *path =
+                [NSIndexPath indexPathForRow:0 inSection:2];
+            if (path.section <
+                    [self.tableView numberOfSections] &&
+                path.row < [self.tableView
+                    numberOfRowsInSection:path.section]) {
+                [self.tableView
+                    reloadRowsAtIndexPaths:@[path]
+                    withRowAnimation:
+                        UITableViewRowAnimationNone];
+            }
+        }
     }
     [self refreshNotifyAuthorization];
 }
@@ -970,11 +996,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // full reload per snapshot publish was pure waste;
     // viewWillAppear refreshes on return.
     if (!self.view.window) {
-        _settingsNeedsReload = YES;
+        _settingsHeaderNeedsRefresh = YES;
         return;
     }
     [self refreshHeaderCard];
-    [self.tableView reloadData];
 }
 - (void)downloadsSummaryChanged {
     if (![NSThread isMainThread]) {
@@ -991,7 +1016,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // ticks still reload (count text), structural changes
     // always do.
     if (!self.view.window) {
-        _settingsNeedsReload = YES;
+        _settingsDownloadsRowNeedsRefresh = YES;
         return;
     }
     NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:2];

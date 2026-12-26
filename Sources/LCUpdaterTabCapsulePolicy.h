@@ -52,25 +52,28 @@ double LCUpdaterTabCapsuleContentExtraInset(double hostBarOverlap,
                                             double safeAreaBottom);
 
 /// Toast bottom constraint constant relative to the host
-/// view's safe area bottom. With a capsule in the toast's
-/// hierarchy the toast bottom sits 24 above the capsule's
-/// measured resting top (`capsuleTopFromHostBottom`: host
-/// bottom edge to capsule top edge) — measured, never
-/// estimated from host bar + gap + 40, which put the
-/// resting top too low and overlapped the capsule (Hui
-/// screenshot 2026-12-26; the container bottom need not
-/// be the window bottom). A capsule present but
-/// unmeasured (top <= 0, not laid out yet) falls back to
-/// -188 (never the no-capsule spot: a capsule is
-/// expected on screen). Only with no capsule
-/// registered at all does the toast clear the host
-/// tab bar pill at -120. While the
-/// Tweaks batch bar owns the capsule spot its top sits
-/// at least 16 above the capsule top (56 min height vs
-/// the capsule's 40, same bottom edge), so the toast
-/// raises 16 more and the fallback drops to -204.
+/// view's safe area bottom, derived deterministically
+/// from the same layout inputs that position the capsule
+/// itself — never by measuring the capsule view, which
+/// returned inf on device twice (Hui logs 2026-12-26)
+/// and dropped the toast onto fallbacks. Arithmetic:
+/// capsule bottom rests at BottomOffset(overlap, safe)
+/// above the container bottom (overlap + 12 gap), its
+/// top 40 higher, toast bottom 24 above that, expressed
+/// against the safe bottom:
+///   safe - (overlap + 12 + 40) - 24
+/// Hui device: overlap 100, safe 34 -> -142.
+/// `hostBarOverlap` < 0 means the container has not
+/// published layout inputs yet; the nominal floating-bar
+/// overlap 100 (66 bar + 34 safe) stands in until the
+/// first layout pass republishes. Only with no capsule
+/// registered at all does the toast clear the host tab
+/// bar pill at -120. While the Tweaks batch bar owns
+/// the capsule spot its top sits at least 16 above the
+/// capsule top (56 min height vs the capsule's 40, same
+/// bottom edge), so the toast raises 16 more.
 double LCUpdaterTabCapsuleToastBottomConstant(
-    double capsuleTopFromHostBottom,
+    double hostBarOverlap,
     double safeAreaBottom,
     BOOL capsuleAvailable,
     BOOL batchBarVisible);

@@ -297,10 +297,9 @@ void LCUpdaterTabCapsuleScrollViewDidScroll(
 extern NSString *const
     LCUpdaterTabCapsuleScrollVisibilityDidChangeNotification;
 /// Distance from hostView's bottom edge to the capsule's
-/// bottom edge, or 0 when no capsule shares hostView's
-/// hierarchy (modal manager, other window). Frame-based:
-/// reported even while the capsule is faded out for a
-/// detail push, so the batch bar can take its exact spot.
+/// bottom edge from container-published layout inputs
+/// (deterministic, no view measurement), or 0 when no
+/// capsule is registered / inputs unpublished.
 CGFloat LCUpdaterTabCapsuleBottomOffsetInView(
     UIView * _Nullable hostView);
 /// Capsule resting rect in hostView coordinates (model
@@ -310,18 +309,20 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(
 CGRect LCUpdaterTabCapsuleRestingRectInView(
     UIView * _Nullable hostView);
 /// Toast bottom constraint constant for a toast attaching
-/// to hostView, against its safe area bottom: 16 above
-/// the capsule's measured resting top (fallback -180
-/// while unmeasured, 16 more while the batch bar owns
-/// the spot), -100 when no capsule shares the hierarchy.
+/// to hostView, against its safe area bottom: 24 above
+/// the capsule top derived from published layout inputs
+/// (overlap+12+40+24; 16 more while the batch bar owns
+/// the spot), -120 when no capsule is registered.
+/// Diagnostic description of registered capsules (why
+/// measurement returned inf); position ignores it.
+NSString *LCUpdaterTabCapsuleDiagnosticDescription(
+    UIView * _Nullable hostView);
 CGFloat LCUpdaterToastBottomConstantForHostView(
     UIView * _Nullable hostView);
-/// Re-measure the on-screen toast's bottom constant
-/// against the capsule's resting spot. Called from the
-/// container's layout pass so a toast shown before the
-/// capsule settled still ends up clear above it; the
-/// resting spot never moves on scroll-hide, so this
-/// cannot make the toast jump while scrolling.
+/// Recompute the on-screen toast's bottom constant from
+/// published layout inputs. Called from the container's
+/// layout pass; the resting spot never moves on
+/// scroll-hide, so this cannot make the toast jump.
 void LCUpdaterRefreshToastBottomConstant(void);
 /// Posted by the Tweaks page when its batch selection bar
 /// appears / disappears; userInfo carries @"visible".
