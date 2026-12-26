@@ -1757,6 +1757,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 @property (nonatomic, weak, nullable) UITabBarController *modalTabController;
 @property (nonatomic, assign) BOOL nativeSyncInProgress;
 @property (nonatomic, assign) BOOL nativePreparedForSelection;
+@property (nonatomic, assign) BOOL hasEnteredPluginOnce;
 // Suppress depth for our own tab-list installs: the swizzled
 // setters must not re-filter a list we are installing
 // ourselves (Hide Tweaks restore / reconcile).
@@ -3073,15 +3074,20 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
 }
 
-/// Entry default is Installed (page 0), not the last-used
-/// page: the container is reused across overlay visits and
-/// dock opens, so entry edges reset it explicitly. Called
-/// only on entry (overlay selection arriving on the host
-/// Sources tab, dock tap-open). In-plugin explicit jumps
-/// (onboarding to Browse, source management to Settings,
-/// Tweaks flows) and language-change rebuilds preserve
-/// their page and never pass through here.
+/// First entry lands on Installed (page 0); re-entry
+/// preserves the last-used page. Resetting on every
+/// arrival threw away the user's place: Settings ->
+/// host Apps tab -> back to Sources landed on Installed
+/// (Hui video 2026-12-26). Called only on entry
+/// (overlay selection arriving on the host Sources tab,
+/// dock tap-open); in-plugin explicit jumps never pass
+/// through here.
 - (void)resetNativeContainerToInstalledForEntry {
+    if (_hasEnteredPluginOnce) {
+        [_nativeTabContainer syncPageSwitcher];
+        return;
+    }
+    _hasEnteredPluginOnce = YES;
     _nativeTabContainer.initialInternalIndex = 0;
     if (_nativeTabContainer.pluginTabs) {
         _nativeTabContainer.pluginTabs.selectedIndex = 0;
