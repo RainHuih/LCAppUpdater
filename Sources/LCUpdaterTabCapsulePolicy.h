@@ -5,7 +5,9 @@
 // floats in a small icon capsule above the host tab bar
 // instead of sitting at the top: permanently the compact
 // form (selected segment icon+label, the rest icon-only),
-// no expanded state and no scroll-driven resizing. These
+// no expanded state; scrolling up hides it entirely and
+// scrolling down (or reaching the top) brings it back.
+// These
 // functions pin the offsets the container, toast and Tweaks
 // batch bar share so the three never disagree about where
 // the capsule is. Kept free of UIKit so the overlap /
@@ -63,5 +65,38 @@ double LCUpdaterTabCapsuleToastBottomConstant(
 /// bar owns the same spot.
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
                                    BOOL batchBarVisible);
+
+/// Scroll-hide decision for one contentOffset change.
+/// Scrolling up (offset increasing) past the threshold
+/// hides the capsule entirely; scrolling down past it
+/// shows it again. The caller owns the accumulation state
+/// (signed points scrolled in the current direction) and
+/// passes it by pointer; direction reversals reset it, so
+/// jitter never accumulates into a flicker.
+typedef NS_ENUM(NSInteger, LCUpdaterTabCapsuleScrollAction) {
+    LCUpdaterTabCapsuleScrollActionNone = 0,
+    LCUpdaterTabCapsuleScrollActionHide,
+    LCUpdaterTabCapsuleScrollActionShow,
+};
+
+/// Points of same-direction scroll that toggle visibility.
+extern const double LCUpdaterTabCapsuleScrollThreshold;
+
+/// Decide one offset change. `delta` is the signed offset
+/// change (positive scrolling up), `offsetFromTop` the
+/// distance from the resting top (0 at top, negative in
+/// overscroll / pull-to-refresh), `scrollable` whether the
+/// content is taller than the viewport, and
+/// `beyondBottom` whether the offset is past the resting
+/// bottom (bottom overscroll bounce). Near the top and on
+/// short content the capsule always shows; bottom bounce
+/// never counts as scrolling down.
+LCUpdaterTabCapsuleScrollAction LCUpdaterTabCapsuleScrollDecision(
+    BOOL currentlyHidden,
+    double delta,
+    double offsetFromTop,
+    BOOL scrollable,
+    BOOL beyondBottom,
+    double *accumulation);
 
 NS_ASSUME_NONNULL_END

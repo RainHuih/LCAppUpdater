@@ -8,6 +8,9 @@
 NSString *const
     LCUpdaterTweaksBatchBarVisibilityDidChangeNotification =
         @"LCUpdaterTweaksBatchBarVisibilityDidChange";
+NSString *const
+    LCUpdaterTabCapsuleScrollVisibilityDidChangeNotification =
+        @"LCUpdaterTabCapsuleScrollVisibilityDidChange";
 
 /// The one live tab capsule (native container only; the
 /// modal manager keeps its own tab bar and never registers).
@@ -15,16 +18,35 @@ NSString *const
 /// container re-registers its own capsule.
 static __weak UIView *LCUpdaterRegisteredTabCapsuleView;
 static BOOL LCUpdaterTabCapsuleHiddenForBatchBar;
+static BOOL LCUpdaterTabCapsuleScrollHidden;
 
 void LCUpdaterRegisterTabCapsuleView(UIView *view) {
     LCUpdaterRegisteredTabCapsuleView = view;
     if (!view) {
         LCUpdaterTabCapsuleHiddenForBatchBar = NO;
+        LCUpdaterTabCapsuleScrollHidden = NO;
     }
 }
 
 void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden) {
     LCUpdaterTabCapsuleHiddenForBatchBar = hidden;
+}
+
+/// Scroll-hide state for toast placement: a toast raised
+/// while the capsule is scroll-hidden (or sliding away)
+/// drops to the lower pill-hugging spot instead of
+/// floating at capsule height over empty space. Changes
+/// post a notification so a toast already on screen can
+/// follow the capsule down / back up.
+void LCUpdaterSetTabCapsuleScrollHidden(BOOL hidden) {
+    if (LCUpdaterTabCapsuleScrollHidden == hidden) {
+        return;
+    }
+    LCUpdaterTabCapsuleScrollHidden = hidden;
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:
+            LCUpdaterTabCapsuleScrollVisibilityDidChangeNotification
+                      object:nil];
 }
 
 
@@ -216,10 +238,14 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
     // Visible, or faded out for the batch bar occupying
     // the same spot: either way the toast goes above it.
-    // A detail-push fade-out leaves the spot empty.
+    // A detail-push or scroll-hide fade-out leaves the
+    // spot empty, so the toast drops to the lower spot;
+    // the scroll flag flips at animation start, so a toast
+    // raised mid-slide already lands low.
     BOOL visible = capsule != nil &&
-        ((!capsule.hidden && capsule.alpha > 0.01) ||
-         LCUpdaterTabCapsuleHiddenForBatchBar) &&
+        (LCUpdaterTabCapsuleHiddenForBatchBar ||
+         (!LCUpdaterTabCapsuleScrollHidden &&
+          !capsule.hidden && capsule.alpha > 0.01)) &&
         LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView);
     CGFloat topFromBottom = 0;
     if (visible) {
@@ -378,20 +404,42 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @property (nonatomic, copy, nullable) void (^onFirstAppear)(LCUpdaterNativeTabViewController *controller);
 @property (nonatomic, assign) BOOL observingPluginTabs;
 /// Capsule visibility inputs / applied state. The capsule
-/// hides on a pushed detail page and while the Tweaks
-/// batch bar owns its spot.
+/// hides on a pushed detail page, while the Tweaks batch
+/// bar owns its spot, and while the user scrolls up
+/// (scroll down / top / page switch brings it back).
 @property (nonatomic, assign) BOOL tabCapsuleHiddenForBatchBar;
+@property (nonatomic, assign) BOOL tabCapsuleScrollHidden;
+@property (nonatomic, assign) BOOL tabCapsuleForcedHidden;
 @property (nonatomic, assign) BOOL tabCapsuleCurrentlyHidden;
 @property (nonatomic, assign) BOOL tabCapsuleVisibilityApplied;
+/// Signed same-direction scroll accumulation feeding the
+/// policy decision; reset on reversal / page switch /
+/// detail or batch transitions.
+@property (nonatomic, assign) double tabCapsuleScrollAccumulation;
+/// Selected page index last synced, so badge-driven
+/// syncPageSwitcher calls do not reset scroll state;
+/// only a real page switch does.
+@property (nonatomic, assign) NSInteger tabCapsuleSyncedIndex;
+/// Root page whose scroll views are observed, and the
+/// observed table/collection views (weak: the pages own
+/// them; observers are removed on rebind / dealloc).
+@property (nonatomic, weak, nullable)
+    UIViewController *tabCapsuleObservedRoot;
+@property (nonatomic, strong, nullable)
+    NSHashTable<UIScrollView *> *tabCapsuleObservedScrollViews;
 - (void)syncPageSwitcher;
 - (void)observePluginTabs;
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
 - (void)applyTabCapsuleSegmentContent;
+- (void)resetTabCapsuleScrollState;
+- (void)rebindTabCapsuleScrollObserversIfNeeded;
+- (void)unbindTabCapsuleScrollObservers;
 @end
 
 @implementation LCUpdaterNativeTabViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
+    _tabCapsuleSyncedIndex = -1;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.view.opaque = YES;
     // Returning from background can leave stale layers from
@@ -411,6 +459,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
              object:nil];
 }
 - (void)dealloc {
+    [self unbindTabCapsuleScrollObservers];
     if (LCUpdaterRegisteredTabCapsuleView == _tabCapsuleView) {
         LCUpdaterRegisterTabCapsuleView(nil);
     }
@@ -427,6 +476,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (!_pluginTabs) { return; }
+    // Scroll-hide observers follow the selected root page;
+    // layout is the fallback bind point when the page's
+    // table/collection was not in the hierarchy yet at
+    // page-switch time. No polling: the check is two
+    // pointer/count compares per layout pass.
+    [self rebindTabCapsuleScrollObserversIfNeeded];
     // Floating host tab bar overlays content; safe area alone
     // does not always cover it (Settings rows slid under the
     // bar in beta.11 videos). Measure the bar once and drive
@@ -495,7 +550,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         _onFirstAppear = nil;
         block(self);
     }
+    // Re-entry lands with the capsule shown, whatever the
+    // scroll state was when the overlay was left.
+    [self resetTabCapsuleScrollState];
     [self syncPageSwitcher];
+    [self rebindTabCapsuleScrollObserversIfNeeded];
     [self updateTabCapsuleVisibilityAnimated:NO];
 }
 - (void)batchBarVisibilityDidChange:(NSNotification *)note {
@@ -505,12 +564,28 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         _tabCapsuleHiddenForBatchBar);
     [self updateTabCapsuleVisibilityAnimated:YES];
 }
+/// Show the capsule and forget scroll accumulation. Page
+/// switch, re-entry, and detail/batch transitions land
+/// here so the capsule never stays scroll-hidden over a
+/// page the user just arrived at.
+- (void)resetTabCapsuleScrollState {
+    _tabCapsuleScrollAccumulation = 0;
+    if (_tabCapsuleScrollHidden) {
+        _tabCapsuleScrollHidden = NO;
+        LCUpdaterSetTabCapsuleScrollHidden(NO);
+    }
+}
 /// Fade + slide the capsule out while a detail page is
-/// pushed or the Tweaks batch bar owns its spot, restore
-/// it at the root. Depth reads the selected page only:
-/// a background page pushing programmatically must not
-/// hide the capsule over the page being read; switching
-/// to that page re-evaluates via syncPageSwitcher.
+/// pushed, the Tweaks batch bar owns its spot, or the
+/// user scrolls up; restore it at the root / on scroll
+/// down. Depth reads the selected page only: a background
+/// page pushing programmatically must not hide the
+/// capsule over the page being read; switching to that
+/// page re-evaluates via syncPageSwitcher. Entering or
+/// leaving a forced hide (detail / batch) resets the
+/// scroll state, so returning always shows the capsule.
+/// The content inset never changes with visibility, so
+/// hiding causes no layout jump.
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated {
     if (!_tabCapsuleView || !_pluginTabs) {
         return;
@@ -520,17 +595,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         [page isKindOfClass:[UINavigationController class]]
             ? [(UINavigationController *)page viewControllers].count
             : 1;
-    BOOL hide = LCUpdaterTabCapsuleShouldHide(
+    BOOL forcedHide = LCUpdaterTabCapsuleShouldHide(
         depth, _tabCapsuleHiddenForBatchBar);
+    if (_tabCapsuleVisibilityApplied &&
+        forcedHide != _tabCapsuleForcedHidden) {
+        [self resetTabCapsuleScrollState];
+    }
+    _tabCapsuleForcedHidden = forcedHide;
+    BOOL hide = forcedHide || _tabCapsuleScrollHidden;
     if (_tabCapsuleVisibilityApplied &&
         hide == _tabCapsuleCurrentlyHidden) {
         return;
     }
+    BOOL scrollDriven = hide && _tabCapsuleScrollHidden &&
+        !forcedHide;
     _tabCapsuleVisibilityApplied = YES;
     _tabCapsuleCurrentlyHidden = hide;
+    // Hidden capsule intercepts nothing and leaves the
+    // accessibility tree; showing re-enables both at
+    // animation start, at its resting spot.
     _tabCapsuleView.userInteractionEnabled = !hide;
+    _tabCapsuleView.accessibilityElementsHidden = hide;
+    // Scroll-hide slides fully away (+64 clears the host
+    // bar); detail/batch keep the shorter fade-slide.
     CGAffineTransform transform = hide
-        ? CGAffineTransformMakeTranslation(0, 16)
+        ? CGAffineTransformMakeTranslation(
+              0, scrollDriven ? 64 : 16)
         : CGAffineTransformIdentity;
     if (!animated) {
         _tabCapsuleView.alpha = hide ? 0 : 1;
@@ -541,7 +631,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (!hide) {
         _tabCapsuleView.hidden = NO;
     }
-    [UIView animateWithDuration:0.25
+    [UIView animateWithDuration:scrollDriven || !hide ? 0.3 : 0.25
+                          delay:0
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         self->_tabCapsuleView.alpha = hide ? 0 : 1;
         self->_tabCapsuleView.transform = transform;
@@ -551,6 +644,131 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             self->_tabCapsuleView.hidden = YES;
         }
     }];
+}
+#pragma mark - Capsule scroll-hide
+static void *LCUpdaterTabCapsuleScrollKVOContext =
+    &LCUpdaterTabCapsuleScrollKVOContext;
+/// Collect the root page's table/collection views (both:
+/// Installed/Browse keep list + grid in the hierarchy and
+/// toggle hidden). Pill rows and text views are plain
+/// UIScrollViews and never count.
+- (void)collectTabCapsuleScrollViewsInView:(UIView *)view
+                                      into:(NSMutableArray<UIScrollView *> *)found
+                                     depth:(NSUInteger)depth {
+    if (depth > 6 || found.count >= 4) {
+        return;
+    }
+    // Settings is a UITableViewController: the table is
+    // the root view itself, not a subview.
+    if ([view isKindOfClass:[UITableView class]] ||
+        [view isKindOfClass:[UICollectionView class]]) {
+        [found addObject:(UIScrollView *)view];
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        if ([subview isKindOfClass:[UITableView class]] ||
+            [subview isKindOfClass:[UICollectionView class]]) {
+            [found addObject:(UIScrollView *)subview];
+        } else {
+            [self collectTabCapsuleScrollViewsInView:subview
+                                                into:found
+                                               depth:depth + 1];
+        }
+    }
+}
+- (void)unbindTabCapsuleScrollObservers {
+    for (UIScrollView *scrollView in
+         _tabCapsuleObservedScrollViews) {
+        [scrollView removeObserver:self
+                        forKeyPath:@"contentOffset"
+                           context:LCUpdaterTabCapsuleScrollKVOContext];
+    }
+    _tabCapsuleObservedScrollViews = nil;
+    _tabCapsuleObservedRoot = nil;
+}
+/// Observe contentOffset on the selected root page's
+/// scroll views. Rebinds only when the root page changes
+/// or nothing was found last time (views not built yet);
+/// called from page switch, appearance, and layout.
+- (void)rebindTabCapsuleScrollObserversIfNeeded {
+    if (!_pluginTabs || !_tabCapsuleView) {
+        return;
+    }
+    UIViewController *page = _pluginTabs.selectedViewController;
+    UIViewController *root = page;
+    if ([page isKindOfClass:[UINavigationController class]]) {
+        root = [(UINavigationController *)page viewControllers].firstObject ?: page;
+    }
+    if (root == _tabCapsuleObservedRoot &&
+        _tabCapsuleObservedScrollViews.count > 0) {
+        return;
+    }
+    [self unbindTabCapsuleScrollObservers];
+    if (!root.isViewLoaded) {
+        return;
+    }
+    NSMutableArray<UIScrollView *> *found = [NSMutableArray array];
+    [self collectTabCapsuleScrollViewsInView:root.view
+                                        into:found
+                                       depth:0];
+    if (found.count == 0) {
+        return;
+    }
+    _tabCapsuleObservedRoot = root;
+    _tabCapsuleObservedScrollViews =
+        [NSHashTable weakObjectsHashTable];
+    for (UIScrollView *scrollView in found) {
+        [_tabCapsuleObservedScrollViews addObject:scrollView];
+        [scrollView addObserver:self
+                     forKeyPath:@"contentOffset"
+                        options:NSKeyValueObservingOptionNew |
+                                NSKeyValueObservingOptionOld
+                        context:LCUpdaterTabCapsuleScrollKVOContext];
+    }
+}
+- (void)tabCapsuleScrollViewDidScroll:(UIScrollView *)scrollView
+                                delta:(CGFloat)delta {
+    // Detail/batch own visibility while forced hidden;
+    // transitions reset scroll state on the way back.
+    // The hidden list/grid twin (layout toggle) and a
+    // detached page never drive visibility either.
+    if (_tabCapsuleForcedHidden || scrollView.hidden ||
+        !scrollView.window) {
+        return;
+    }
+    UIEdgeInsets inset = scrollView.adjustedContentInset;
+    CGFloat offsetFromTop =
+        scrollView.contentOffset.y + inset.top;
+    CGFloat viewportHeight =
+        CGRectGetHeight(scrollView.bounds) - inset.top - inset.bottom;
+    BOOL scrollable =
+        scrollView.contentSize.height > viewportHeight + 1;
+    CGFloat maxOffset = scrollView.contentSize.height +
+        inset.bottom - CGRectGetHeight(scrollView.bounds);
+    BOOL beyondBottom =
+        scrollView.contentOffset.y > maxOffset + 1;
+    // Programmatic offset changes (layout, inset, rotation,
+    // keyboard, scroll-to-top animation) never hide; the
+    // top / short-content show rules still apply so the
+    // capsule cannot strand hidden at the top.
+    BOOL userScrolling =
+        scrollView.isDragging || scrollView.isDecelerating;
+    if (!userScrolling && scrollable && offsetFromTop > 8) {
+        return;
+    }
+    double accumulation = _tabCapsuleScrollAccumulation;
+    LCUpdaterTabCapsuleScrollAction action =
+        LCUpdaterTabCapsuleScrollDecision(
+            _tabCapsuleScrollHidden, delta, offsetFromTop,
+            scrollable, beyondBottom, &accumulation);
+    _tabCapsuleScrollAccumulation = accumulation;
+    if (action == LCUpdaterTabCapsuleScrollActionNone) {
+        return;
+    }
+    _tabCapsuleScrollHidden =
+        action == LCUpdaterTabCapsuleScrollActionHide;
+    LCUpdaterSetTabCapsuleScrollHidden(_tabCapsuleScrollHidden);
+    [self updateTabCapsuleVisibilityAnimated:YES];
 }
 /// Apply segment content: content-sized segments, the
 /// selected one icon+label composite in accent, the rest
@@ -611,6 +829,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (index < (NSUInteger)_pageSwitcher.numberOfSegments &&
         _pageSwitcher.selectedSegmentIndex != (NSInteger)index) {
         _pageSwitcher.selectedSegmentIndex = (NSInteger)index;
+    }
+    // A real page switch shows the capsule and rebinds the
+    // scroll-hide observers to the incoming root page.
+    // Badge-driven syncs (same index) leave scroll state
+    // alone so the capsule does not pop back mid-scroll.
+    BOOL pageSwitched =
+        _tabCapsuleSyncedIndex != (NSInteger)index;
+    _tabCapsuleSyncedIndex = (NSInteger)index;
+    if (pageSwitched) {
+        [self resetTabCapsuleScrollState];
+        [self rebindTabCapsuleScrollObserversIfNeeded];
     }
     // Segment titles stay plain: a count in the title
     // ("Installed (1)") reads oddly and truncates at narrow
@@ -677,6 +906,14 @@ static void *LCUpdaterPluginTabsKVOContext =
                        context:(void *)context {
     if (context == LCUpdaterPluginTabsKVOContext) {
         [self syncPageSwitcher];
+    } else if (context == LCUpdaterTabCapsuleScrollKVOContext) {
+        UIScrollView *scrollView = (UIScrollView *)object;
+        CGPoint newOffset =
+            [change[NSKeyValueChangeNewKey] CGPointValue];
+        CGPoint oldOffset =
+            [change[NSKeyValueChangeOldKey] CGPointValue];
+        [self tabCapsuleScrollViewDidScroll:scrollView
+                                      delta:newOffset.y - oldOffset.y];
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object
                                change:change context:context];
@@ -2179,6 +2416,8 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterRegisterTabCapsuleView(capsule);
     LCUpdaterSetTabCapsuleHiddenForBatchBar(
         container.tabCapsuleHiddenForBatchBar);
+    LCUpdaterSetTabCapsuleScrollHidden(
+        container.tabCapsuleScrollHidden);
     // Detail push/pop drives capsule visibility; no other
     // code owns these navigation delegates.
     for (UIViewController *page in tabs.viewControllers) {

@@ -119,6 +119,97 @@ int main(void) {
                    LCUpdaterTabCapsuleWidth(1)),
             @"capsule geometry constants");
 
+        // Scroll-hide: 24pt of same-direction scroll toggles.
+        {
+            double acc = 0;
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    NO, 10, 200, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionNone &&
+                LCNear(acc, 10),
+                @"scroll up under threshold keeps capsule");
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    NO, 14, 214, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionHide &&
+                LCNear(acc, 0),
+                @"scroll up past threshold hides capsule");
+            // Deceleration continuing up keeps it hidden.
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, 40, 400, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionNone,
+                @"continued scroll up stays hidden");
+            acc = 0;
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, -10, 390, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionNone &&
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, -14, 376, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionShow,
+                @"scroll down past threshold shows capsule");
+        }
+        // Reversal resets accumulation; jitter never toggles.
+        {
+            double acc = 0;
+            LCUpdaterTabCapsuleScrollAction action =
+                LCUpdaterTabCapsuleScrollActionNone;
+            for (int i = 0; i < 10; i++) {
+                action = LCUpdaterTabCapsuleScrollDecision(
+                    NO, (i % 2) ? -6 : 6, 300, YES, NO, &acc);
+            }
+            failures += LCExpect(
+                action == LCUpdaterTabCapsuleScrollActionNone,
+                @"scroll jitter never hides capsule");
+            acc = 20;
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    NO, -4, 300, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionNone &&
+                LCNear(acc, -4),
+                @"direction reversal resets accumulation");
+        }
+        // Top / pull-to-refresh / short content always show.
+        {
+            double acc = 20;
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, -30, 4, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionShow &&
+                LCNear(acc, 0),
+                @"near top shows capsule");
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, -60, -80, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionShow,
+                @"pull-to-refresh shows capsule");
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    NO, 100, 0, NO, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionNone &&
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, 100, 50, NO, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionShow,
+                @"short content never hides capsule");
+        }
+        // Bottom bounce does not reshow; a real scroll down
+        // after it still does.
+        {
+            double acc = 0;
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, -50, 900, YES, YES, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionNone &&
+                LCNear(acc, 0),
+                @"bottom bounce keeps capsule hidden");
+            failures += LCExpect(
+                LCUpdaterTabCapsuleScrollDecision(
+                    YES, -24, 850, YES, NO, &acc) ==
+                    LCUpdaterTabCapsuleScrollActionShow,
+                @"scroll down after bounce shows capsule");
+        }
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;

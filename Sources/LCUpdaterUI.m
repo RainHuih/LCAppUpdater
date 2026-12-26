@@ -8935,8 +8935,48 @@ NSString *LCUpdaterSourceWarningText(
 }
 
 static UIView *LCUpdaterCurrentToast;
+static NSLayoutConstraint *LCUpdaterCurrentToastBottomConstraint;
 static NSMutableArray<NSDictionary *> *LCUpdaterToastQueue;
 static BOOL LCUpdaterToastShowing;
+
+/// The capsule scroll-hiding / showing moves a toast that
+/// is already on screen with it, so it never floats at
+/// capsule height over the empty spot (or under the
+/// returning capsule).
+static void LCUpdaterToastFollowCapsule(void) {
+    UIView *toast = LCUpdaterCurrentToast;
+    NSLayoutConstraint *constraint =
+        LCUpdaterCurrentToastBottomConstraint;
+    if (!toast || !constraint || !toast.superview) {
+        return;
+    }
+    CGFloat constant =
+        LCUpdaterToastBottomConstantForHostView(toast.superview);
+    if (fabs(constraint.constant - constant) < 0.5) {
+        return;
+    }
+    constraint.constant = constant;
+    [UIView animateWithDuration:0.3
+                          delay:0
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        [toast.superview layoutIfNeeded];
+    } completion:nil];
+}
+static void LCUpdaterToastObserveCapsule(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:
+                LCUpdaterTabCapsuleScrollVisibilityDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+            LCUpdaterToastFollowCapsule();
+        }];
+    });
+}
 
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
@@ -9124,6 +9164,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             [toast removeFromSuperview];
             if (LCUpdaterCurrentToast == toast) {
                 LCUpdaterCurrentToast = nil;
+                LCUpdaterCurrentToastBottomConstraint = nil;
             }
             LCUpdaterToastShowing = NO;
             LCUpdaterToastAdvanceQueue();
@@ -9135,6 +9176,19 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
+    LCUpdaterToastObserveCapsule();
+    // Sit just above the floating tab bar pill, or above
+    // the tab capsule while it is visible over this
+    // hierarchy. -52 (was -72, before that -88): Hui
+    // asked lower again; that hugs the pill's top edge
+    // without covering it. The capsule case is measured
+    // from its real frame, not hardcoded, and the stored
+    // constraint follows scroll-hide / show.
+    LCUpdaterCurrentToastBottomConstraint = [toast.bottomAnchor
+        constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
+                       constant:
+                           LCUpdaterToastBottomConstantForHostView(
+                               hostView)];
     [NSLayoutConstraint activateConstraints:@[
         [toast.leadingAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.leadingAnchor
@@ -9143,17 +9197,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
                                      constant:-16],
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
-        // Sit just above the floating tab bar pill, or
-        // above the tab capsule while it is visible over
-        // this hierarchy. -52 (was -72, before that -88):
-        // Hui asked lower again; that hugs the pill's top
-        // edge without covering it. The capsule case is
-        // measured from its real frame, not hardcoded.
-        [toast.bottomAnchor
-            constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
-                           constant:
-                               LCUpdaterToastBottomConstantForHostView(
-                                   hostView)],
+        LCUpdaterCurrentToastBottomConstraint,
         [toast.topAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],

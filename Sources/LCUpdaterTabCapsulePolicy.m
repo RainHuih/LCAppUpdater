@@ -56,3 +56,51 @@ BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
                                    BOOL batchBarVisible) {
     return navigationDepth > 1 || batchBarVisible;
 }
+
+const double LCUpdaterTabCapsuleScrollThreshold = 24.0;
+
+LCUpdaterTabCapsuleScrollAction LCUpdaterTabCapsuleScrollDecision(
+    BOOL currentlyHidden,
+    double delta,
+    double offsetFromTop,
+    BOOL scrollable,
+    BOOL beyondBottom,
+    double *accumulation) {
+    double accumulated = accumulation ? *accumulation : 0;
+    LCUpdaterTabCapsuleScrollAction action =
+        LCUpdaterTabCapsuleScrollActionNone;
+    if (!scrollable || offsetFromTop <= 8.0) {
+        // Short content never hides; the top (including
+        // pull-to-refresh overscroll) always shows.
+        accumulated = 0;
+        action = currentlyHidden
+            ? LCUpdaterTabCapsuleScrollActionShow
+            : LCUpdaterTabCapsuleScrollActionNone;
+    } else if (beyondBottom && delta < 0) {
+        // Bottom bounce settling back is not a scroll down;
+        // it must not reshow the capsule on its own.
+        accumulated = 0;
+    } else if (delta != 0) {
+        if ((accumulated > 0 && delta < 0) ||
+            (accumulated < 0 && delta > 0)) {
+            // Direction reversal starts a fresh run.
+            accumulated = delta;
+        } else {
+            accumulated += delta;
+        }
+        if (!currentlyHidden &&
+            accumulated >= LCUpdaterTabCapsuleScrollThreshold) {
+            accumulated = 0;
+            action = LCUpdaterTabCapsuleScrollActionHide;
+        } else if (currentlyHidden &&
+                   accumulated <=
+                       -LCUpdaterTabCapsuleScrollThreshold) {
+            accumulated = 0;
+            action = LCUpdaterTabCapsuleScrollActionShow;
+        }
+    }
+    if (accumulation) {
+        *accumulation = accumulated;
+    }
+    return action;
+}

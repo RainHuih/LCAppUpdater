@@ -282,6 +282,14 @@ void LCUpdaterRegisterTabCapsuleView(UIView * _Nullable view);
 /// placement treats that spot as occupied; a detail-push
 /// fade-out does not.
 void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden);
+/// Whether the capsule is scroll-hidden (slid away while
+/// the user scrolls up). Toast placement treats the spot
+/// as empty and drops to the settled lower position.
+void LCUpdaterSetTabCapsuleScrollHidden(BOOL hidden);
+/// Posted when the capsule scroll-hides / shows, so a
+/// toast already on screen can follow it.
+extern NSString *const
+    LCUpdaterTabCapsuleScrollVisibilityDidChangeNotification;
 /// Distance from hostView's bottom edge to the capsule's
 /// bottom edge, or 0 when no capsule shares hostView's
 /// hierarchy (modal manager, other window). Frame-based:
