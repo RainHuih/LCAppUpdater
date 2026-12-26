@@ -5,7 +5,8 @@
 #import <math.h>
 
 const double LCUpdaterTabCapsuleHeight = 52.0;
-const double LCUpdaterTabCapsuleGap = 8.0;
+const double LCUpdaterTabCapsuleGap = 12.0;
+const double LCUpdaterTabCapsuleExpandedWidth = 320.0;
 
 double LCUpdaterTabCapsuleBottomOffset(double hostBarOverlap,
                                        double safeAreaBottom) {
@@ -51,8 +52,8 @@ BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
 }
 
 const double LCUpdaterTabCapsuleMinimizeThreshold = 24.0;
-const double LCUpdaterTabCapsuleMinimizedHeight = 40.0;
-const double LCUpdaterTabCapsuleMinimizedWidth = 232.0;
+const double LCUpdaterTabCapsuleMinimizedHeight = 44.0;
+const double LCUpdaterTabCapsuleMinimizedWidth = 264.0;
 
 double LCUpdaterTabCapsuleAccumulateScrollDelta(
     double accumulated, double delta) {

@@ -27,15 +27,15 @@ int main(void) {
         int failures = 0;
 
         // Floating host bar intruding 84pt, safe bottom 34:
-        // capsule bottom rests 8 above the bar top.
+        // capsule bottom rests one 12pt gap above bar top.
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleBottomOffset(84, 34), 92),
+            LCNear(LCUpdaterTabCapsuleBottomOffset(84, 34), 96),
             @"capsule rests one gap above host bar top");
         // Content extra: bar clearance 84+12-34=62, plus
-        // capsule 52 and gap 8.
+        // capsule 52 and gap 12.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(84, 34),
-                   122),
+                   126),
             @"content inset clears capsule and host bar");
 
         // No host bar (dock / modal fallback): capsule 12
@@ -45,7 +45,7 @@ int main(void) {
             @"fallback capsule above safe area");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(0, 34),
-                   60),
+                   64),
             @"fallback inset is capsule plus gap");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleBottomOffset(0, 0), 12),
@@ -55,7 +55,7 @@ int main(void) {
         // bar clearance beyond capsule + gap.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(20, 34),
-                   60),
+                   64),
             @"covered overlap adds no bar clearance");
         // Negative measurements clamp instead of inverting.
         failures += LCExpect(
@@ -63,7 +63,7 @@ int main(void) {
             @"negative inputs clamp to fallback");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(-5, -1),
-                   60),
+                   64),
             @"negative inputs clamp inset");
 
         // Toast: capsule top 144 above the host bottom,
@@ -71,7 +71,7 @@ int main(void) {
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
                        144, 34, YES),
-                   -118),
+                   -122),
             @"toast sits above visible capsule");
         // Hidden capsule (detail push / batch bar): settled
         // pill-hugging position.
@@ -161,6 +161,16 @@ int main(void) {
             LCUpdaterTabCapsuleScrollDecision(100, NO, NO, YES)
                 == LCUpdaterTabCapsuleScrollActionExpand,
             @"short list expands minimized capsule");
+
+        // Geometry constants: expanded narrower than the
+        // host bar, minimized at the 44pt touch floor with
+        // room for the selected icon+label segment.
+        failures += LCExpect(
+            LCNear(LCUpdaterTabCapsuleExpandedWidth, 320) &&
+            LCNear(LCUpdaterTabCapsuleGap, 12) &&
+            LCNear(LCUpdaterTabCapsuleMinimizedHeight, 44) &&
+            LCNear(LCUpdaterTabCapsuleMinimizedWidth, 264),
+            @"capsule geometry constants");
 
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);

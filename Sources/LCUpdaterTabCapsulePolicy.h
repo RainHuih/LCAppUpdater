@@ -16,6 +16,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// Capsule height; the segmented control inside is 44 with
 /// 4pt insets on every side.
 extern const double LCUpdaterTabCapsuleHeight;
+/// Expanded capsule width cap (layout also keeps 16pt side
+/// margins). 320 keeps the capsule visibly narrower than
+/// the host tab bar so the two navigation layers do not
+/// read as one double bar; the longest EN title
+/// ("Installed", 13pt semibold) fits its 78pt segment.
+extern const double LCUpdaterTabCapsuleExpandedWidth;
 /// Gap between the capsule bottom and the host tab bar top,
 /// and between the toast bottom and the capsule top.
 extern const double LCUpdaterTabCapsuleGap;
@@ -60,8 +66,9 @@ BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
 /// restores it. Direction changes accumulate with
 /// hysteresis so a few points of jitter never toggles.
 extern const double LCUpdaterTabCapsuleMinimizeThreshold;
-/// Minimized capsule size (expanded is 52 high, width
-/// capped at 420 by layout).
+/// Minimized capsule size: 44 high (HIG touch floor),
+/// 264 wide so the selected segment can carry icon+label
+/// while the rest stay icon-only.
 extern const double LCUpdaterTabCapsuleMinimizedHeight;
 extern const double LCUpdaterTabCapsuleMinimizedWidth;
 

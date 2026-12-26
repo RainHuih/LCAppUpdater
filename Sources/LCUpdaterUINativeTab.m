@@ -27,6 +27,144 @@ void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden) {
     LCUpdaterTabCapsuleHiddenForBatchBar = hidden;
 }
 
+
+/// Dynamic capsule colors. Baked CGColors / rendered
+/// segment images cannot follow appearance flips on their
+/// own, so the container reapplies them from
+/// traitCollectionDidChange.
+static UIColor *LCUpdaterTabCapsuleBorderColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1 alpha:0.24]
+                : [UIColor colorWithWhite:0 alpha:0.16];
+        }];
+}
+static UIColor *LCUpdaterTabCapsuleBackdropColor(void) {
+    // Sits under the blur so scrolling text never bleeds
+    // through half-transparently in steady state.
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:0.08 alpha:0.72]
+                : [UIColor colorWithWhite:1 alpha:0.78];
+        }];
+}
+static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
+    return [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle ==
+                    UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:0.34 alpha:1]
+                : [UIColor whiteColor];
+        }];
+}
+/// Page symbol names in makePages order (Installed /
+/// Browse / Tweaks / Settings). The tabBarItem images are
+/// the fallback if a name ever stops resolving.
+static NSString *LCUpdaterTabCapsuleSymbolName(NSUInteger index,
+                                               BOOL filled) {
+    static NSArray<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = @[ @"apps.iphone", @"tray.full",
+                   @"puzzlepiece", @"gearshape" ];
+    });
+    if (index >= names.count) {
+        return nil;
+    }
+    return filled
+        ? [names[index] stringByAppendingString:@".fill"]
+        : names[index];
+}
+static UIImage *LCUpdaterTabCapsuleIconImage(
+    NSUInteger index, BOOL selected, UIImage *fallback,
+    UITraitCollection *traits) {
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:17
+                                weight:UIImageSymbolWeightSemibold];
+    UIImage *image = nil;
+    if (selected) {
+        // Filled variant where the symbol has one, outline
+        // otherwise; never a blank segment.
+        image = [UIImage
+            systemImageNamed:LCUpdaterTabCapsuleSymbolName(
+                                 index, YES)
+           withConfiguration:config];
+    }
+    if (!image) {
+        NSString *name =
+            LCUpdaterTabCapsuleSymbolName(index, NO);
+        image = name ? [UIImage systemImageNamed:name
+                               withConfiguration:config]
+                     : nil;
+    }
+    if (!image) {
+        image = fallback;
+    }
+    if (!image) {
+        return nil;
+    }
+    UIColor *tint = selected
+        ? [UIColor systemBlueColor]
+        : [[UIColor secondaryLabelColor]
+              resolvedColorWithTraitCollection:traits];
+    return [image imageWithTintColor:tint
+                       renderingMode:
+                           UIImageRenderingModeAlwaysOriginal];
+}
+/// Minimized selected segment: icon + label side by side.
+/// UISegmentedControl segments carry a title or an image,
+/// never both, so the pair is rendered into one image;
+/// drawn once per state change, not per frame.
+static UIImage *LCUpdaterTabCapsuleSelectedImage(
+    NSUInteger index, NSString *title, UIImage *fallback,
+    UITraitCollection *traits) {
+    UIImage *icon = LCUpdaterTabCapsuleIconImage(
+        index, YES, fallback, traits);
+    if (!icon || title.length == 0) {
+        return icon;
+    }
+    UIFont *font =
+        [UIFont systemFontOfSize:13
+                          weight:UIFontWeightSemibold];
+    NSDictionary *attrs = @{
+        NSFontAttributeName : font,
+        NSForegroundColorAttributeName :
+            [UIColor systemBlueColor],
+    };
+    CGSize textSize = [title sizeWithAttributes:attrs];
+    CGFloat spacing = 5;
+    CGSize size = CGSizeMake(
+        ceil(icon.size.width + spacing + textSize.width),
+        ceil(MAX(icon.size.height, textSize.height)));
+    UIGraphicsImageRendererFormat *format =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    format.opaque = NO;
+    format.scale = UIScreen.mainScreen.scale;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size
+                                               format:format];
+    UIImage *image = [renderer
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            (void)ctx;
+            [icon drawInRect:CGRectMake(
+                      0, (size.height - icon.size.height) / 2,
+                      icon.size.width, icon.size.height)];
+            [title drawAtPoint:CGPointMake(
+                        icon.size.width + spacing,
+                        (size.height - textSize.height) / 2)
+                withAttributes:attrs];
+        }];
+    image = [image imageWithRenderingMode:
+                       UIImageRenderingModeAlwaysOriginal];
+    image.accessibilityLabel = title;
+    return image;
+}
+
 /// Whether the capsule and hostView live in the same view
 /// hierarchy branch: the capsule's container is an ancestor
 /// of hostView (page content, batch bar host) or hostView
@@ -252,6 +390,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// the state itself is preserved underneath.
 @property (nonatomic, assign) BOOL tabCapsuleMinimized;
 @property (nonatomic, assign) double tabCapsuleScrollAccumulation;
+/// Content crossfade bookkeeping: a generation bump per
+/// minimize/expand so an interrupted animation's midpoint
+/// swap can never apply stale content or strand alpha.
+@property (nonatomic, assign)
+    NSUInteger tabCapsuleTransitionGeneration;
+@property (nonatomic, assign)
+    BOOL tabCapsuleContentTransitionInFlight;
+/// Last selection syncPageSwitcher saw; a change is a page
+/// switch and expands the capsule (orientation aid).
+@property (nonatomic, assign) BOOL tabCapsuleHasSyncedIndex;
+@property (nonatomic, assign) NSUInteger tabCapsuleLastSyncedIndex;
 @property (nonatomic, strong, nullable)
     NSMutableArray<UIScrollView *> *tabCapsuleObservedScrollViews;
 @property (nonatomic, weak, nullable)
@@ -270,6 +419,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
 - (void)setTabCapsuleMinimized:(BOOL)minimized
                       animated:(BOOL)animated;
+- (void)applyTabCapsuleSegmentContent;
 - (void)rebindTabCapsuleScrollObservation;
 @end
 
@@ -383,14 +533,19 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
 - (void)traitCollectionDidChange:
     (UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
-    // Hairline border is a CGColor snapshot; refresh it when
-    // the appearance flips so dark/light stays correct.
+    // Border is a CGColor snapshot and minimized segment
+    // icons carry baked tints; refresh both when the
+    // appearance flips so dark/light stays correct.
     if (_tabCapsuleView && previousTraitCollection &&
         [self.traitCollection
             hasDifferentColorAppearanceComparedToTraitCollection:
                 previousTraitCollection]) {
         _tabCapsuleView.layer.borderColor =
-            [UIColor separatorColor].CGColor;
+            LCUpdaterTabCapsuleBorderColor().CGColor;
+        if (_tabCapsuleMinimized &&
+            !_tabCapsuleContentTransitionInFlight) {
+            [self applyTabCapsuleSegmentContent];
+        }
     }
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -457,13 +612,64 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
         }
     }];
 }
-/// Expanded: h52 text segments. Minimized: h40 icon-only
-/// pill, width 232 centered. Segment content swaps with
-/// the size animation; taps keep switching pages in both
-/// states, and image accessibility labels carry the page
-/// titles so VoiceOver never loses them. Content inset
-/// stays at the expanded clearance in both states, so
-/// minimizing reveals more list instead of jumping it.
+/// Apply segment content for the current state. Expanded:
+/// equal-width text segments, selected accent semibold.
+/// Minimized: content-sized segments, selected icon+label
+/// composite, the rest heavier icon-only. Called at the
+/// crossfade midpoint (never mid-size-animation, where a
+/// hard title/image swap showed both squeezed together),
+/// on selection change while minimized, and on appearance
+/// flips (baked icon tints).
+- (void)applyTabCapsuleSegmentContent {
+    if (!_pageSwitcher) {
+        return;
+    }
+    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
+    _pageSwitcher.apportionsSegmentWidthsByContent =
+        _tabCapsuleMinimized;
+    for (NSInteger i = 0;
+         i < (NSInteger)_pageSwitcher.numberOfSegments; i++) {
+        NSUInteger index = (NSUInteger)i;
+        NSString *title = index < _tabCapsuleTitles.count
+            ? _tabCapsuleTitles[index] : @"";
+        UIImage *fallback = index < _tabCapsuleImages.count
+            ? _tabCapsuleImages[index] : nil;
+        if (!_tabCapsuleMinimized) {
+            [_pageSwitcher setTitle:title forSegmentAtIndex:i];
+        } else if (i == selected) {
+            UIImage *image = LCUpdaterTabCapsuleSelectedImage(
+                index, title, fallback, self.traitCollection);
+            if (image) {
+                [_pageSwitcher setImage:image
+                      forSegmentAtIndex:i];
+            } else {
+                [_pageSwitcher setTitle:title
+                      forSegmentAtIndex:i];
+            }
+        } else {
+            UIImage *image = LCUpdaterTabCapsuleIconImage(
+                index, NO, fallback, self.traitCollection);
+            image.accessibilityLabel = title;
+            if (image) {
+                [_pageSwitcher setImage:image
+                      forSegmentAtIndex:i];
+            } else {
+                [_pageSwitcher setTitle:title
+                      forSegmentAtIndex:i];
+            }
+        }
+    }
+}
+/// Expanded: h52, width cap 320, text segments. Minimized:
+/// h44, width 264, selected icon+label, rest icon-only.
+/// Two-phase animation: size springs while segment content
+/// crossfades through alpha 0 at the midpoint, so icon and
+/// title never coexist squeezed in a segment. A generation
+/// counter makes rapid reversals safe: only the newest
+/// transition swaps content and restores alpha. Taps keep
+/// switching pages in both states; content inset stays at
+/// the expanded clearance, so minimizing reveals more list
+/// instead of jumping it.
 - (void)setTabCapsuleMinimized:(BOOL)minimized
                       animated:(BOOL)animated {
     if (!_tabCapsuleView || !_pageSwitcher ||
@@ -472,34 +678,28 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
     }
     _tabCapsuleMinimized = minimized;
     _tabCapsuleScrollAccumulation = 0;
+    NSUInteger generation =
+        ++_tabCapsuleTransitionGeneration;
     CGFloat height = minimized
         ? (CGFloat)LCUpdaterTabCapsuleMinimizedHeight
         : (CGFloat)LCUpdaterTabCapsuleHeight;
     _tabCapsuleHeightConstraint.constant = height;
     _tabCapsuleWidthConstraint.constant = minimized
         ? (CGFloat)LCUpdaterTabCapsuleMinimizedWidth
-        : 420;
-    for (NSInteger i = 0;
-         i < (NSInteger)_pageSwitcher.numberOfSegments; i++) {
-        if (minimized &&
-            i < (NSInteger)_tabCapsuleImages.count) {
-            [_pageSwitcher setImage:_tabCapsuleImages[i]
-                  forSegmentAtIndex:i];
-        } else if (!minimized &&
-                   i < (NSInteger)_tabCapsuleTitles.count) {
-            [_pageSwitcher setTitle:_tabCapsuleTitles[i]
-                  forSegmentAtIndex:i];
-        }
-    }
+        : (CGFloat)LCUpdaterTabCapsuleExpandedWidth;
     void (^changes)(void) = ^{
         self->_tabCapsuleView.layer.cornerRadius = height / 2;
         self->_tabCapsuleBlurView.layer.cornerRadius = height / 2;
         [self.view layoutIfNeeded];
     };
     if (!animated) {
+        _tabCapsuleContentTransitionInFlight = NO;
+        [self applyTabCapsuleSegmentContent];
+        _pageSwitcher.alpha = 1;
         changes();
         return;
     }
+    _tabCapsuleContentTransitionInFlight = YES;
     [UIView animateWithDuration:0.35
                           delay:0
          usingSpringWithDamping:0.85
@@ -509,6 +709,36 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
                             UIViewAnimationOptionBeginFromCurrentState
                      animations:changes
                      completion:nil];
+    [UIView animateWithDuration:0.12
+                          delay:0
+                        options:
+                            UIViewAnimationOptionAllowUserInteraction |
+                            UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self->_pageSwitcher.alpha = 0;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        if (generation !=
+            self->_tabCapsuleTransitionGeneration) {
+            return; // superseded; newest transition owns it
+        }
+        [self applyTabCapsuleSegmentContent];
+        [UIView animateWithDuration:0.16
+                              delay:0
+                            options:
+                                UIViewAnimationOptionAllowUserInteraction |
+                                UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self->_pageSwitcher.alpha = 1;
+        } completion:^(BOOL done) {
+            (void)done;
+            if (generation ==
+                self->_tabCapsuleTransitionGeneration) {
+                self->_tabCapsuleContentTransitionInFlight = NO;
+                self->_pageSwitcher.alpha = 1;
+            }
+        }];
+    }];
 }
 /// Root page's main scroll views (table and/or collection;
 /// Browse/Installed keep both for list/grid). Bounded BFS
@@ -540,9 +770,9 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
 }
 /// Rebind contentOffset KVO to the selected root page.
 /// Called on page switch / appear; the previous page's
-/// observers come off first. State on entry: at the top
-/// always expanded, otherwise the current minimized state
-/// carries over until the user scrolls.
+/// observers come off first. Expansion on switch is
+/// syncPageSwitcher's job; rebinding never swaps segment
+/// content instantly under a running crossfade.
 - (void)rebindTabCapsuleScrollObservation {
     for (UIScrollView *scrollView in
          _tabCapsuleObservedScrollViews) {
@@ -575,15 +805,7 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
                         context:
                             LCUpdaterTabCapsuleScrollKVOContext];
         [_tabCapsuleObservedScrollViews addObject:scrollView];
-        if (!scrollView.hidden && scrollView.window &&
-            [self tabCapsuleScrollViewIsAtTop:scrollView]) {
-            [self setTabCapsuleMinimized:NO animated:NO];
-        }
     }
-}
-- (BOOL)tabCapsuleScrollViewIsAtTop:(UIScrollView *)scrollView {
-    CGFloat top = -scrollView.adjustedContentInset.top;
-    return scrollView.contentOffset.y <= top + 1;
 }
 - (void)tabCapsuleScrollViewDidScroll:
     (UIScrollView *)scrollView
@@ -651,6 +873,10 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
         return;
     }
     NSUInteger index = _pluginTabs.selectedIndex;
+    BOOL selectionChanged = _tabCapsuleHasSyncedIndex &&
+        index != _tabCapsuleLastSyncedIndex;
+    _tabCapsuleHasSyncedIndex = YES;
+    _tabCapsuleLastSyncedIndex = index;
     if (index < (NSUInteger)_pageSwitcher.numberOfSegments &&
         _pageSwitcher.selectedSegmentIndex != (NSInteger)index) {
         _pageSwitcher.selectedSegmentIndex = (NSInteger)index;
@@ -682,6 +908,7 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
             }
         }
         if (!_tabCapsuleMinimized &&
+            !_tabCapsuleContentTransitionInFlight &&
             ![[_pageSwitcher titleForSegmentAtIndex:(NSInteger)i]
                 isEqualToString:title]) {
             [_pageSwitcher setTitle:title forSegmentAtIndex:(NSInteger)i];
@@ -691,6 +918,20 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
     // the incoming page's stack depth applies instantly too
     // (no fade floating over a pushed detail page).
     [self updateTabCapsuleVisibilityAnimated:NO];
+    // Switching pages is a reorientation moment: expand so
+    // labels are readable, even if the target page is
+    // deep-scrolled; accumulation resets inside, so only a
+    // fresh upward scroll re-minimizes. Hide (detail /
+    // batch) keeps precedence: while hidden the minimized
+    // state is preserved underneath and only the selected
+    // composite refreshes.
+    if (selectionChanged && _tabCapsuleMinimized &&
+        !_tabCapsuleCurrentlyHidden) {
+        [self setTabCapsuleMinimized:NO animated:YES];
+    } else if (_tabCapsuleMinimized &&
+               !_tabCapsuleContentTransitionInFlight) {
+        [self applyTabCapsuleSegmentContent];
+    }
     [self rebindTabCapsuleScrollObservation];
 }
 - (void)pageSwitcherChanged:(UISegmentedControl *)sender {
@@ -2148,31 +2389,58 @@ static void *LCUpdaterPluginTabsKVOContext =
     UISegmentedControl *switcher =
         [[UISegmentedControl alloc] initWithItems:titles];
     switcher.translatesAutoresizingMaskIntoConstraints = NO;
+    // Accent selected segment on a white pill, secondary
+    // unselected: the capsule must not read as a second
+    // host tab bar. Fixed 13pt so "Installed" fits its
+    // segment at the 320 width cap.
+    switcher.backgroundColor =
+        [UIColor tertiarySystemFillColor];
+    switcher.selectedSegmentTintColor =
+        LCUpdaterTabCapsuleSelectedPillColor();
+    [switcher setTitleTextAttributes:@{
+        NSFontAttributeName :
+            [UIFont systemFontOfSize:13
+                              weight:UIFontWeightMedium],
+        NSForegroundColorAttributeName :
+            [UIColor secondaryLabelColor],
+    } forState:UIControlStateNormal];
+    [switcher setTitleTextAttributes:@{
+        NSFontAttributeName :
+            [UIFont systemFontOfSize:13
+                              weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName :
+            [UIColor systemBlueColor],
+    } forState:UIControlStateSelected];
     [switcher addTarget:container
                  action:@selector(pageSwitcherChanged:)
        forControlEvents:UIControlEventValueChanged];
     container.pageSwitcher = switcher;
     container.tabCapsuleTitles = titles;
     container.tabCapsuleImages = images;
-    // Capsule: outer view carries shadow + hairline, the
-    // blur clips inside it, the switcher insets 4 on every
-    // side (52 = 44 + 4 + 4). Width caps at 420 centered;
-    // on a phone the 16pt side margins bind first, which
-    // still fits Installed/Browse/Tweaks/Settings.
+    // Capsule: outer view carries shadow + hairline over a
+    // mostly-opaque backdrop, chrome-material blur clips
+    // inside it, switcher insets 4 on every side (52 = 44
+    // + 4 + 4). Width caps at 320 centered, visibly
+    // narrower than the host tab bar; EN titles fit at
+    // 13pt, side margins bind first on narrow phones.
     UIView *capsule = [[UIView alloc] init];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
+    capsule.backgroundColor =
+        LCUpdaterTabCapsuleBackdropColor();
     capsule.layer.cornerRadius =
         (CGFloat)LCUpdaterTabCapsuleHeight / 2;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
-    capsule.layer.borderColor = [UIColor separatorColor].CGColor;
+    capsule.layer.borderColor =
+        LCUpdaterTabCapsuleBorderColor().CGColor;
     capsule.layer.shadowColor = [UIColor blackColor].CGColor;
-    capsule.layer.shadowOpacity = 0.18;
-    capsule.layer.shadowRadius = 12;
-    capsule.layer.shadowOffset = CGSizeMake(0, 4);
+    capsule.layer.shadowOpacity = 0.24;
+    capsule.layer.shadowRadius = 16;
+    capsule.layer.shadowOffset = CGSizeMake(0, 6);
     UIVisualEffectView *blur = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+            effectWithStyle:
+                UIBlurEffectStyleSystemChromeMaterial]];
     blur.translatesAutoresizingMaskIntoConstraints = NO;
     blur.layer.cornerRadius =
         (CGFloat)LCUpdaterTabCapsuleHeight / 2;
@@ -2203,7 +2471,8 @@ static void *LCUpdaterPluginTabsKVOContext =
                        constant:-12];
     container.tabCapsuleBottomConstraint = capsuleBottom;
     NSLayoutConstraint *capsuleWidth = [capsule.widthAnchor
-        constraintEqualToConstant:420];
+        constraintEqualToConstant:
+            (CGFloat)LCUpdaterTabCapsuleExpandedWidth];
     capsuleWidth.priority = 999;
     container.tabCapsuleWidthConstraint = capsuleWidth;
     NSLayoutConstraint *capsuleHeight = [capsule.heightAnchor
