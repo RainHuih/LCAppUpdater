@@ -895,7 +895,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)viewDidLoad {
     [super viewDidLoad];
     if (_settingsPage != 0) {
-        NSArray<NSString *> *titles = @[@"", LCLocalized(@"Update Checks"),
+        // Subpage title matches its entry row name/scope.
+        NSArray<NSString *> *titles = @[@"",
+            LCLocalized(@"Followed & Ignored"),
             LCLocalized(@"Interface"), LCLocalized(@"Sync & Backup"),
             @"GitHub", LCLocalized(@"Diagnostics")];
         self.title = titles[MIN((NSUInteger)_settingsPage, 5)];
@@ -1262,11 +1264,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// Plan A subtraction (Hui 2026-12-26): main page 15 rows
 /// max (14 without Dev). Logical sections unchanged;
 /// entry rows are pseudo-sections 20 (followed/ignored)
-/// and 22 (GitHub). Sunk: Followed/Ignored/Release Notes
-/// -> page 1, Entry Mode -> page 2 (via Language row),
-/// Back Up/Restore -> page 3 (via Cloud Sync row),
-/// GitHub rows -> page 4, Log/Export -> page 5 (via
-/// Storage row), Fallback -> Manage page, Multi-Thread/
+/// and 22 (GitHub). Entry row name = subpage title/scope.
+/// Sunk: Followed/Ignored/Release Notes -> page 1
+/// (Followed & Ignored), Entry Mode -> page 2 (Interface,
+/// with Language), Back Up/Restore -> page 3
+/// (Sync & Backup, with Cloud Sync), GitHub rows ->
+/// page 4, Log/Export -> page 5 (Diagnostics, with
+/// Storage), Fallback -> Manage page, Multi-Thread/
 /// Keep -> Downloads page.
 - (NSIndexPath *)settingsLogicalIndexPath:(NSIndexPath *)display {
     NSInteger section = display.section, row = display.row;
@@ -1348,9 +1352,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         case 1: return LCLocalized(@"Sources");
         case 2: return LCLocalized(@"Downloads");
         case 3: return LCLocalized(@"Interface");
-        case 4: return LCLocalized(@"Sync & Backup");
-        case 5: return @"GitHub";
-        default: return LCLocalized(@"Diagnostics");
+        // Single-entry sections: the entry row already
+        // carries the name; a header would repeat it.
+        default: return nil;
     }
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -1359,10 +1363,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     return nil;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
-    return _settingsPage == 0 ? LCScaledValue(24) : 2;
+    if (_settingsPage != 0) return 2;
+    return section <= 3 ? LCScaledValue(24) : LCScaledValue(8);
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForHeaderInSection:(NSInteger)section {
-    return _settingsPage == 0 ? LCScaledValue(24) : 2;
+    if (_settingsPage != 0) return 2;
+    return section <= 3 ? LCScaledValue(24) : LCScaledValue(8);
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
@@ -1722,8 +1728,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"language"];
         }
         [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"globe" tint:[UIColor systemBlueColor]];
-        cell.textLabel.text = LCLocalized(@"Language");
+        // Main page: entry row named for the subpage it
+        // opens (Interface: Entry Mode + Language), summary
+        // is the current language. Inside, the row itself
+        // is Language.
+        BOOL entryRow = _settingsPage == 0;
+        [self setSettingsRowIcon:cell
+                          symbol:entryRow ? @"paintpalette" : @"globe"
+                            tint:[UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(
+            entryRow ? @"Interface" : @"Language");
         NSString *override = [[NSUserDefaults standardUserDefaults]
             stringForKey:LCUpdaterLanguageDefaultsKey];
         cell.detailTextLabel.text = !override.length
@@ -1744,7 +1758,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
         BOOL syncFailed = sync.enabled && sync.lastErrorText.length > 0;
         [self setSettingsRowIcon:cell symbol:@"icloud" tint:syncFailed ? [UIColor systemRedColor] : [UIColor systemBlueColor]];
-        cell.textLabel.text = LCLocalized(@"Cloud Sync");
+        // Main entry named for its subpage scope
+        // (Cloud Sync + Back Up + Restore).
+        cell.textLabel.text = LCLocalized(
+            _settingsPage == 0 ? @"Sync & Backup" : @"Cloud Sync");
         cell.detailTextLabel.text = !sync.enabled
             ? LCLocalized(@"Off")
             : (syncFailed ? LCLocalized(@"Failed")
@@ -1844,13 +1861,21 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
         }
         [self styleSettingsCell:cell];
+        // Main entry named for its subpage scope
+        // (Storage + View Log + Export Diagnostics).
+        BOOL entryRow = _settingsPage == 0 && isStorage;
         [self setSettingsRowIcon:cell
                           symbol:isLog ? @"doc.text.magnifyingglass"
-                              : (isStorage ? @"internaldrive" : @"stethoscope")
+                              : (entryRow ? @"stethoscope"
+                                  : (isStorage ? @"internaldrive"
+                                               : @"stethoscope"))
                             tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(isLog ? @"View Log"
-            : (isStorage ? @"Storage" : @"Export Diagnostics"));
-        cell.textLabel.textColor = [UIColor systemBlueColor];
+            : (entryRow ? @"Diagnostics"
+                : (isStorage ? @"Storage"
+                             : @"Export Diagnostics")));
+        cell.textLabel.textColor = entryRow
+            ? [UIColor labelColor] : [UIColor systemBlueColor];
         cell.accessoryType = (isLog || isStorage)
             ? UITableViewCellAccessoryDisclosureIndicator
             : UITableViewCellAccessoryNone;
