@@ -925,7 +925,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    LCUpdaterSyncRootNavigationBar(self, YES, animated);
+    // Only the main page is a root page (nav bar hidden);
+    // Plan A subpages reuse this class and must show the
+    // bar with title + back button (Hui 2026-12-26:
+    // Sync & Backup page had no way back).
+    LCUpdaterSyncRootNavigationBar(self, _settingsPage == 0, animated);
     if (_settingsPage != 0) {
         [self.tableView reloadData];
     } else if (!self.tableView.tableHeaderView) {
@@ -979,7 +983,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
-    LCUpdaterSyncRootNavigationBar(self, NO, animated);
+    // Main page disappearing (push subpage/detail): show
+    // the bar for the pushed page. Subpage disappearing
+    // must not touch it: on pop the main page's
+    // viewWillAppear hides it, and touching it here could
+    // land after that and leave a blank bar on main.
+    if (_settingsPage == 0) {
+        LCUpdaterSyncRootNavigationBar(self, NO, animated);
+    }
 }
 - (void)refreshNotifyAuthorization {
     __weak typeof(self) weakSelf = self;
