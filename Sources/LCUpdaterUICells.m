@@ -11,6 +11,11 @@
 @implementation LCUpdaterAppCell {
     NSLayoutConstraint *_iconWidth;
     NSLayoutConstraint *_iconHeight;
+    BOOL _installedListStyle;
+    BOOL _installedListStyleApplied;
+    NSString *_actionPillTitle;
+    LCPillStyle _actionPillStyle;
+    BOOL _actionPillStyleApplied;
 }
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
@@ -119,6 +124,9 @@
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     LCApplyIconBorder(self.iconView);
+    // Dynamic Type / appearance: drop the pill-style cache
+    // so the next configure restyles at the new metrics.
+    _actionPillStyleApplied = NO;
 }
 - (void)handleAction {
     if (self.actionHandler) {
@@ -127,11 +135,20 @@
     }
 }
 - (void)setMetaText:(NSString *)text {
-    self.metaLabel.text = text.length ? text : nil;
-    self.metaLabel.hidden = text.length == 0;
+    NSString *value = text.length ? text : nil;
+    if (self.metaLabel.text != value &&
+        ![self.metaLabel.text isEqualToString:value]) {
+        self.metaLabel.text = value;
+    }
+    BOOL hidden = text.length == 0;
+    if (self.metaLabel.hidden != hidden) {
+        self.metaLabel.hidden = hidden;
+    }
 }
 - (void)setBetaBadgeVisible:(BOOL)visible {
-    self.betaBadgeLabel.hidden = !visible;
+    if (self.betaBadgeLabel.hidden == visible) {
+        self.betaBadgeLabel.hidden = !visible;
+    }
 }
 - (void)setActionAccessibilityLabel:(NSString *)label {
     // e.g. "更新 WeChat 到 3.8.0" — distinct from the row, which opens history.
@@ -170,6 +187,16 @@
     }];
 }
 - (void)setActionTitle:(NSString *)title style:(LCPillStyle)style {
+    // Restyling rewrites title/font/colors per dequeue;
+    // most rows repeat the same pill (Install/Update).
+    if (_actionPillStyleApplied &&
+        _actionPillStyle == style &&
+        [_actionPillTitle isEqualToString:title]) {
+        return;
+    }
+    _actionPillStyleApplied = YES;
+    _actionPillStyle = style;
+    _actionPillTitle = [title copy];
     LCStylePillButton(self.actionButton, title, style);
     self.actionButton.layer.cornerRadius = 14; // 64x28 row pill
 }
@@ -230,11 +257,24 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     self.titleLabel.text = title;
     [self setBetaBadgeVisible:NO];
     self.versionLabel.attributedText = meta;
-    self.versionLabel.hidden = meta.length == 0;
-    self.subtitleLabel.text = nil;
-    self.subtitleLabel.hidden = YES;
-    self.sourceLabel.text = nil;
-    self.sourceLabel.hidden = YES;
+    // Hidden toggles inside a stack view invalidate
+    // layout; gate same-value writes on the scroll path.
+    BOOL versionHidden = meta.length == 0;
+    if (self.versionLabel.hidden != versionHidden) {
+        self.versionLabel.hidden = versionHidden;
+    }
+    if (self.subtitleLabel.text) {
+        self.subtitleLabel.text = nil;
+    }
+    if (!self.subtitleLabel.hidden) {
+        self.subtitleLabel.hidden = YES;
+    }
+    if (self.sourceLabel.text) {
+        self.sourceLabel.text = nil;
+    }
+    if (!self.sourceLabel.hidden) {
+        self.sourceLabel.hidden = YES;
+    }
     BOOL hasAction = actionTitle.length > 0;
     if (hasAction) {
         [self setActionTitle:actionTitle style:style];
@@ -254,6 +294,15 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     self.actionButton.accessibilityElementsHidden = !hasAction;
 }
 - (void)applyInstalledListStyle:(BOOL)installed {
+    // prepareForReuse calls this on every dequeue; skip
+    // the constant/font/separator writes when already in
+    // the requested style (scroll path).
+    if (_installedListStyle == installed &&
+        _installedListStyleApplied) {
+        return;
+    }
+    _installedListStyle = installed;
+    _installedListStyleApplied = YES;
     CGFloat icon = installed ? 48 : 44;
     _iconWidth.constant = icon;
     _iconHeight.constant = icon;

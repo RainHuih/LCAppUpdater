@@ -1909,14 +1909,12 @@ static BOOL LCUpdaterViewTreeHasFirstResponder(UIView *view) {
     // Pull-to-refresh spinner sits in the scroll view under the
     // opaque backdrop; fade the backdrop out while overscrolled
     // past the top so the spinner is visible, restore at rest.
-    if (offset < -8) {
-        // Floor at 0.92: fading further let header text
-        // double over the content beneath (ghosting, Hui
-        // video 2026-12-26); the spinner still reads
-        // through the slight fade at deep overscroll.
-        _backdrop.alpha = MAX(0.92, 1 + offset / 60.0);
-    } else {
-        _backdrop.alpha = 1;
+    // Same-value alpha writes every scroll event still
+    // dirty the layer tree; write only on change.
+    CGFloat backdropAlpha = offset < -8
+        ? MAX(0.92, 1 + offset / 60.0) : 1;
+    if (fabs(_backdrop.alpha - backdropAlpha) > 0.001) {
+        _backdrop.alpha = backdropAlpha;
     }
     if (scrollView != _trackedScrollView) {
         // Layout switch (table <-> collection): evaluate the new

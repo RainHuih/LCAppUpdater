@@ -3400,8 +3400,18 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // about one and a half.
     NSUInteger budget =
         _layout == LCUpdaterBrowseLayoutGrid ? 30 : 16;
+    // Time budget too: VM builds are synchronous on main,
+    // and 16-30 of them in one prefetch callback is itself
+    // a scroll hitch on the 8000-app source. Rows past the
+    // budget build lazily in cellForRow instead.
+    NSTimeInterval prefetchStart =
+        [NSDate timeIntervalSinceReferenceDate];
     for (NSIndexPath *indexPath in indexPaths) {
         if (budget-- == 0) { break; }
+        if ([NSDate timeIntervalSinceReferenceDate] -
+                prefetchStart > 0.004) {
+            break;
+        }
         NSInteger row = indexPath.row;
         if (row < 0 || row >= (NSInteger)_entries.count) {
             continue;

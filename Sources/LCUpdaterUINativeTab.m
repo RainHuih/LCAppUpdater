@@ -5128,7 +5128,14 @@ static void *LCUpdaterPluginTabsKVOContext =
         [weakSelf updateOverlayVisibility];
     }];
     timer.tolerance = 0.04;
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    // Default mode, not common: common modes fire during
+    // scroll tracking, so the 0.15s host-sync tick landed
+    // mid-fling on the main thread (8000-app scroll lag
+    // audit 2026-12-26). Overlay attach/badge backstops
+    // only matter at rest; the tick resumes the moment
+    // tracking ends.
+    [[NSRunLoop mainRunLoop] addTimer:timer
+                              forMode:NSDefaultRunLoopMode];
     _visibilityTimer = timer;
     [self updateOverlayVisibility];
 }
