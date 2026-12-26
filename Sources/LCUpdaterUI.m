@@ -8962,11 +8962,19 @@ static BOOL LCUpdaterToastShowing;
 static LCUpdaterToastStyle LCUpdaterCurrentToastStyle;
 static NSString *LCUpdaterCurrentToastText;
 static NSUInteger LCUpdaterToastGeneration;
+// In-flight (blocked-host retry) toast: not on screen yet,
+// so Current* are still nil; tracked separately so dedupe
+// and progress preemption cover the retry window too
+// (Antigravity review 2026-12-26).
+static NSString *LCUpdaterPendingToastText;
+static LCUpdaterToastStyle LCUpdaterPendingToastStyle;
+static NSUInteger LCUpdaterPendingToastGeneration;
 static void LCUpdaterFinishCurrentToast(void);
 
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
-                                      NSUInteger attempt);
+                                      NSUInteger attempt,
+                                      NSUInteger generation);
 void LCUpdaterRefreshToastBottomConstant(void) {
     UIView *toast = LCUpdaterCurrentToast;
     if (!toast || !toast.superview ||
@@ -8987,9 +8995,13 @@ static void LCUpdaterToastAdvanceQueue(void) {
     NSDictionary *next = LCUpdaterToastQueue.firstObject;
     [LCUpdaterToastQueue removeObjectAtIndex:0];
     LCUpdaterToastShowing = YES;
+    LCUpdaterPendingToastText = next[@"text"];
+    LCUpdaterPendingToastStyle =
+        (LCUpdaterToastStyle)[next[@"style"] integerValue];
+    NSUInteger generation = ++LCUpdaterPendingToastGeneration;
     LCUpdaterShowToastAttempt(next[@"host"], next[@"text"],
-                              (LCUpdaterToastStyle)[next[@"style"] integerValue],
-                              0);
+                              LCUpdaterPendingToastStyle,
+                              0, generation);
 }
 
 /// View a toast may attach to right now, or nil when it
@@ -9060,15 +9072,11 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     if (!LCUpdaterToastQueue) {
         LCUpdaterToastQueue = [NSMutableArray array];
     }
-    if (LCUpdaterToastQueue.count >= 5 &&
-        style != LCUpdaterToastStyleWarning) {
-        LCUpdaterLog(@"Toast dropped (queue full): %@", text);
-        return;
-    }
-    // Dedupe: the same message already on screen or queued
-    // (double-tap check, repeated copy) adds nothing but
-    // queue latency for whatever follows it.
-    if ([text isEqualToString:LCUpdaterCurrentToastText]) {
+    // Dedupe first: the same message on screen, in the
+    // blocked-host retry window, or queued adds nothing
+    // but queue latency for whatever follows it.
+    if ([text isEqualToString:LCUpdaterCurrentToastText] ||
+        [text isEqualToString:LCUpdaterPendingToastText]) {
         return;
     }
     for (NSDictionary *queued in LCUpdaterToastQueue) {
@@ -9088,6 +9096,23 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
             }
         }
         LCUpdaterToastQueue = kept;
+        // Same for a progress toast still retrying against
+        // a blocked host: cancel it so the result is not
+        // stuck behind its retry budget.
+        if (LCUpdaterPendingToastText &&
+            !LCUpdaterCurrentToast &&
+            LCUpdaterPendingToastStyle ==
+                LCUpdaterToastStyleInfo) {
+            LCUpdaterPendingToastGeneration++;
+            LCUpdaterPendingToastText = nil;
+            LCUpdaterToastShowing = NO;
+        }
+    }
+    if (LCUpdaterToastQueue.count >= 5 &&
+        style != LCUpdaterToastStyleWarning) {
+        LCUpdaterLog(@"Toast dropped (queue full): %@", text);
+        LCUpdaterToastAdvanceQueue();
+        return;
     }
     NSDictionary *entry = @{@"host": hostView, @"text": text,
                             @"style": @(style)};
@@ -9290,7 +9315,11 @@ static void LCUpdaterFinishCurrentToast(void) {
 
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
-                                      NSUInteger attempt) {
+                                      NSUInteger attempt,
+                                      NSUInteger generation) {
+    if (generation != LCUpdaterPendingToastGeneration) {
+        return; // cancelled while retrying (stale progress)
+    }
     UIView *attachView = LCUpdaterToastHostView(hostView);
     if (!attachView) {
         // Blocked (modal/picker/dismissing/no window): wait
@@ -9302,10 +9331,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                          (int64_t)(0.25 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterShowToastAttempt(hostView, text, style,
-                                          attempt + 1);
+                                          attempt + 1, generation);
             });
         } else {
             LCUpdaterLog(@"Toast dropped (host blocked): %@", text);
+            LCUpdaterPendingToastText = nil;
             LCUpdaterToastShowing = NO;
             LCUpdaterToastAdvanceQueue();
         }
@@ -9392,6 +9422,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
+    LCUpdaterPendingToastText = nil;
     LCUpdaterCurrentToastStyle = style;
     LCUpdaterCurrentToastText = text;
     NSUInteger generation = ++LCUpdaterToastGeneration;

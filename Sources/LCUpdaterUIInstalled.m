@@ -2427,6 +2427,13 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
                                      NSString *symbol,
                                      UIColor *tint,
                                      UIColor *titleColor) {
+    // Settings-style icon tile (Hui 2026-12-26: detail /
+    // Manage pages should match Settings, plain glyphs
+    // were the leftover). Status rows pass
+    // secondaryLabelColor; a tile needs a saturated fill.
+    // Shared style first: it would otherwise clobber the
+    // 13pt detail font below back to 12pt.
+    LCUpdaterStyleSettingsCell(cell);
     cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
     cell.textLabel.adjustsFontForContentSizeCategory = YES;
     cell.textLabel.textColor = titleColor ?: [UIColor labelColor];
@@ -2434,11 +2441,6 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
     cell.detailTextLabel.numberOfLines = 2;
-    // Settings-style icon tile (Hui 2026-12-26: detail /
-    // Manage pages should match Settings, plain glyphs
-    // were the leftover). Status rows pass
-    // secondaryLabelColor; a tile needs a saturated fill.
-    LCUpdaterStyleSettingsCell(cell);
     if (symbol.length) {
         UIColor *tileTint = tint ?: [UIColor systemBlueColor];
         if (tileTint == [UIColor secondaryLabelColor]) {
