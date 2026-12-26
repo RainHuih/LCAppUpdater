@@ -163,8 +163,22 @@ static NSTimeInterval LCUpdaterFallbackLastAttachTime = 0;
     dispatch_once(&once, ^{ instance = [[LCUpdaterTabBarFallback alloc] init]; });
     return instance;
 }
+/// Long-press is a fallback entry only: when the Sources
+/// Overlay attached successfully it must not open the modal
+/// sheet (duplicate entry, Hui 2026-12-26).
++ (BOOL)longPressShouldOpen {
+    if ([[LCUpdaterUI sharedUI] sourcesOverlayAttached]) {
+        LCUpdaterLog(@"long-press suppressed: overlay attached");
+        return NO;
+    }
+    LCUpdaterLog(@"long-press fallback: overlay not attached");
+    return YES;
+}
 + (void)handleLongPress:(UILongPressGestureRecognizer *)hold {
     if (hold.state != UIGestureRecognizerStateBegan || !LCUpdaterIsHostUI()) {
+        return;
+    }
+    if (![self longPressShouldOpen]) {
         return;
     }
     [[LCUpdaterUI sharedUI] presentManager];
@@ -182,6 +196,9 @@ static NSTimeInterval LCUpdaterFallbackLastAttachTime = 0;
     CGPoint point = [hold locationInView:view];
     CGFloat band = LCUpdaterFallbackBandHeight + view.safeAreaInsets.bottom;
     if (point.y < CGRectGetHeight(view.bounds) - band) {
+        return;
+    }
+    if (![self longPressShouldOpen]) {
         return;
     }
     [[LCUpdaterUI sharedUI] presentManager];

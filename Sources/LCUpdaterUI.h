@@ -14,6 +14,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES when the overlay is not attached and the dock /
 /// long-press fallback is the visible entry (Settings notice).
 - (BOOL)entryFallbackActive;
+/// YES when the Sources Overlay is attached (primary entry
+/// live). Long-press fallback must not open the modal sheet
+/// then; it is only for attach failure / no Sources page.
+- (BOOL)sourcesOverlayAttached;
 - (void)updateBadgeWithSnapshot:(nullable LCUpdaterSnapshot *)snapshot;
 - (void)presentManager;
 /// Close from a plugin root page: dismiss the fallback sheet,

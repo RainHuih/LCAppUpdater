@@ -4451,6 +4451,10 @@ static void *LCUpdaterPluginTabsKVOContext =
         !_sourcesOverlayAttached;
 }
 
+- (BOOL)sourcesOverlayAttached {
+    return _sourcesOverlayAttached;
+}
+
 - (UIViewController *)nativeDockRootViewController {
     UIWindowScene *scene = LCUpdaterActiveScene();
     UIViewController *fallback = nil;
