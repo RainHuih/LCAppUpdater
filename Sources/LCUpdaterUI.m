@@ -9187,9 +9187,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
-    // Sit 36 above the tab capsule's measured resting
-    // top (fallback -200 against the safe area bottom
-    // while unmeasured, -216 while the batch bar owns
+    // Sit 24 above the tab capsule's measured resting
+    // top (fallback -188 against the safe area bottom
+    // while unmeasured, -204 while the batch bar owns
     // the spot), or clear of the floating host bar pill
     // at -120 when no capsule is registered at all. The
     // old estimate overlapped the capsule on device (Hui

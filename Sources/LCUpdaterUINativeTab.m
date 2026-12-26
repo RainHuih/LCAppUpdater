@@ -485,13 +485,13 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
         LCUpdaterTabCapsuleRestingRectInView(hostView);
     // Expected = a capsule is registered at all. Expected
     // but unmeasured (other window, not laid out, null
-    // conversion) must take the high -200 fallback, never
+    // conversion) must take the high -188 fallback, never
     // the -120 no-capsule spot that overlapped the
     // capsule on device.
     BOOL available =
         LCUpdaterRegisteredTabCapsuleViews.count > 0;
     // Unmeasured reports top 0 so the policy takes the
-    // -200 fallback until layout re-measures.
+    // -188 fallback until layout re-measures.
     CGFloat topFromBottom =
         !CGRectIsNull(capsuleRect) &&
                 CGRectGetHeight(capsuleRect) >= 1

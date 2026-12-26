@@ -50,22 +50,22 @@ double LCUpdaterTabCapsuleToastBottomConstant(
     }
     // Batch bar top is at least 16 above the capsule top
     // (see header); extra raises past it, keeping the
-    // same 36 gap above the batch bar top.
+    // same 24 gap above the batch bar top.
     double extra = batchBarVisible ? 16.0 : 0;
     if (capsuleTopFromHostBottom <= 0) {
         // Capsule registered but not laid out yet: fall
-        // back high (-200) rather than guessing a lower
+        // back high (-188) rather than guessing a lower
         // spot; the container's layout pass re-measures
         // the on-screen toast once the capsule settles.
-        return -200.0 - extra;
+        return -188.0 - extra;
     }
-    // Toast bottom 36 above the measured capsule resting
+    // Toast bottom 24 above the measured capsule resting
     // top, expressed against the safe area bottom the
     // constraint anchors to. The bottom edge is anchored,
     // so a taller toast grows upward and never eats into
     // this gap.
     return fmax(0, safeAreaBottom) -
-        capsuleTopFromHostBottom - 36.0 - extra;
+        capsuleTopFromHostBottom - 24.0 - extra;
 }
 
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
