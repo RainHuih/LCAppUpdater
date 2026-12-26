@@ -579,7 +579,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
             (NSInteger)MAX(_snapshot.jsonStatuses.count, 1) &&
         [self.tableView numberOfRowsInSection:3] ==
             (NSInteger)MAX(_snapshot.gitHubStatuses.count, 1) &&
-        [self.tableView numberOfRowsInSection:1] == 2;
+        [self.tableView numberOfRowsInSection:1] == 3;
     if (countsMatch && newKeys.count > 0 &&
         [newKeys isEqualToArray:oldKeys] && rows.count) {
         [self.tableView beginUpdates];
@@ -619,7 +619,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         return [[LCUpdaterService sharedService] gitHubToken].length ? 5 : 6;
     }
     if (section == 1) {
-        return 2; // Copy Source List, Import from Clipboard
+        return 3; // Copy, Import, Fallback Source switch
     }
     if (section == 2) {
         NSUInteger count = _snapshot.jsonStatuses.count;
@@ -688,6 +688,28 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         NSArray *tile = tiles[MIN((NSUInteger)indexPath.row,
                                   tiles.count - 1)];
         LCUpdaterSetCellIconTile(cell, tile[0], tile[1]);
+        return cell;
+    }
+    if (indexPath.section == 1 && indexPath.row == 2) {
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"fallbacksource"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleSubtitle
+              reuseIdentifier:@"fallbacksource"];
+        }
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell, @"arrow.left.arrow.right",
+                                 [UIColor systemBlueColor]);
+        cell.textLabel.text = LCLocalized(@"Fallback Source");
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.on = LCUpdaterFallbackSourceEnabled();
+        toggle.accessibilityLabel = LCLocalized(@"Fallback Source");
+        [toggle addTarget:self
+                   action:@selector(fallbackSourceToggled:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
     if (indexPath.section == 1) {
@@ -926,6 +948,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
             return [UIMenu menuWithTitle:@"" children:@[copy, share]];
         }];
 }
+- (void)fallbackSourceToggled:(UISwitch *)toggle {
+    LCUpdaterSetFallbackSourceEnabled(toggle.on);
+}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 0) {
@@ -934,7 +959,7 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     if (indexPath.section == 1) {
         if (indexPath.row == 0) {
             LCUpdaterCopySourceListToClipboard(self);
-        } else {
+        } else if (indexPath.row == 1) {
             LCUpdaterImportSourcesFromClipboard(self);
         }
         return;

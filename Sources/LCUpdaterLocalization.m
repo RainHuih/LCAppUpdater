@@ -804,6 +804,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Follow": @"关注",
             @"Unfollow": @"取消关注",
             @"Followed Apps": @"已关注应用",
+            @"Followed & Ignored": @"关注与忽略",
+            @"Token saved": @"Token 已保存",
             @"Followed apps: %lu": @"已关注应用：%lu",
             @"No Followed Apps": @"没有已关注应用",
             @"Unfollow All": @"全部取消关注",

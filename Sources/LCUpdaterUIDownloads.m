@@ -796,8 +796,10 @@ void LCUpdaterInstallArchivedIPA(
     return nil;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    // 0: in progress, 1: archived, 2: clear all (only when archives exist).
-    return _archives.count > 0 ? 3 : 2;
+    // 0 in progress, 1 archived, 2 clear all (archives
+    // only), last: download settings (multi-thread/keep,
+    // sunk from Settings Plan A).
+    return _archives.count > 0 ? 4 : 3;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
@@ -805,6 +807,9 @@ void LCUpdaterInstallArchivedIPA(
     }
     if (section == 1) {
         return MAX(1, (NSInteger)_archives.count);
+    }
+    if (section == (NSInteger)[self numberOfSectionsInTableView:tableView] - 1) {
+        return 2;
     }
     return 1;
 }
@@ -814,6 +819,9 @@ void LCUpdaterInstallArchivedIPA(
     }
     if (section == 1) {
         return LCLocalized(@"Downloaded");
+    }
+    if (section == (NSInteger)[self numberOfSectionsInTableView:tableView] - 1) {
+        return LCLocalized(@"Downloads");
     }
     return nil;
 }
@@ -832,6 +840,47 @@ void LCUpdaterInstallArchivedIPA(
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section ==
+        (NSInteger)[self numberOfSectionsInTableView:tableView] - 1) {
+        BOOL multi = indexPath.row == 0;
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:
+                multi ? @"multithread" : @"archivekeep"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:multi ? UITableViewCellStyleSubtitle
+                                    : UITableViewCellStyleValue1
+              reuseIdentifier:multi ? @"multithread" : @"archivekeep"];
+        }
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell,
+            multi ? @"arrow.triangle.branch"
+                  : @"tray.and.arrow.down",
+            [UIColor systemBlueColor]);
+        if (multi) {
+            cell.textLabel.text =
+                LCLocalized(@"Multi-Thread Download");
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = LCUpdaterMultiThreadDownloadEnabled();
+            toggle.accessibilityLabel =
+                LCLocalized(@"Multi-Thread Download");
+            [toggle addTarget:self
+                       action:@selector(multiThreadDownloadToggled:)
+             forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            cell.textLabel.text = LCLocalized(@"Keep IPAs");
+            NSUInteger keep = LCUpdaterAppArchiveKeepCount();
+            cell.detailTextLabel.text = keep == 0
+                ? LCLocalized(@"Delete All")
+                : [NSString stringWithFormat:@"%lu",
+                      (unsigned long)keep];
+            cell.accessoryType =
+                UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
     if (indexPath.section == 0) {
         if (_downloads.count == 0) {
             LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
@@ -1077,9 +1126,39 @@ void LCUpdaterInstallArchivedIPA(
     }
     LCUpdaterPresentAlertFromController(self, alert);
 }
+- (void)multiThreadDownloadToggled:(UISwitch *)toggle {
+    LCUpdaterSetMultiThreadDownloadEnabled(toggle.on);
+}
+- (void)pickArchiveKeepCount {
+    NSUInteger current = LCUpdaterAppArchiveKeepCount();
+    NSMutableArray<NSString *> *labels = [NSMutableArray array];
+    for (NSUInteger value = 0; value <= 3; value++) {
+        [labels addObject:value == 0
+            ? LCLocalized(@"None")
+            : (value == 1 ? LCLocalized(@"1 IPA")
+                          : LCLocalizedFormat(@"%lu IPAs",
+                                              (unsigned long)value))];
+    }
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterPushChoiceSelected(self, LCLocalized(@"Keep IPAs"),
+        labels, (NSInteger)MIN(current, 3), ^(NSInteger index) {
+            [[NSUserDefaults standardUserDefaults]
+                setObject:@(index)
+                   forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
+            [[LCUpdaterAppDownloadManager sharedManager]
+                pruneArchivesNow];
+            [weakSelf.tableView reloadData];
+        });
+}
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 2) {
+    NSInteger settingsSection =
+        (NSInteger)[self numberOfSectionsInTableView:tableView] - 1;
+    if (indexPath.section == settingsSection) {
+        if (indexPath.row == 1) { [self pickArchiveKeepCount]; }
+        return;
+    }
+    if (indexPath.section == 2 && _archives.count > 0) {
         [self confirmClearAll];
     }
 }
