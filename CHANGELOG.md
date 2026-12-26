@@ -6,6 +6,31 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## 2.1-beta.10
+
+- EN: Performance: large sources (~8,000 apps) sort and
+  filter off the main thread, match/claims indexes build
+  outside the global lock, snapshot signatures precomputed,
+  lazy cell view-models, and detail-page header appears with
+  the page (no late header, no 10pt jump). UI: toast
+  feedback (opaque, above the tab bar; failures that need
+  action stay modal), Manage source rows get icon tiles and
+  Batch Import/Export moves up, Storage selection totals
+  stay consistent and tapping responds instantly, Tweaks
+  first row no longer hides under the search bar, search
+  bars align across Installed/Browse/Tweaks, detail header
+  circular action icons, five-column grid.
+- 中文：性能：大源（约 8000 个 app）排序与过滤移出
+  主线程，match/claims 索引锁外构建，snapshot 签名
+  预计算，cell 懒 view-model；详情页 header 随页面
+  一起到位（不再晚到、不再跳 10pt）。界面：toast
+  反馈（不透明、位于 tab bar 上方；需要处理的失败
+  仍用弹窗），Manage 源行加图标砖、Batch
+  Import/Export 上移，Storage 勾选合计一致且点击
+  即时响应，Tweaks 第一行不再被搜索框遮住，
+  Installed/Browse/Tweaks 搜索框对齐，详情 header
+  圆形动作图标，五列网格。
+
 ## 2.1-beta.9
 
 - EN: Private dev channel for the maintainer (owner-only row,
