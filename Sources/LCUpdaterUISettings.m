@@ -896,6 +896,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [self.tableView reloadData];
     [self refreshNotifyAuthorization];
 }
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView == self.tableView) {
+        LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
+    }
+}
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     LCUpdaterSyncRootNavigationBar(self, NO, animated);

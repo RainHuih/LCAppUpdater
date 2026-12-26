@@ -2868,6 +2868,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (scrollView != _tableView && scrollView != _collectionView) {
         return;
     }
+    LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
     // Cheap check only: this runs per scroll event, and
     // normalizing the query allocated a trimmed/lowercased
     // string every time. A whitespace-only query keeps the

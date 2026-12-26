@@ -286,6 +286,12 @@ void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden);
 /// the user scrolls up). Toast placement treats the spot
 /// as empty and drops to the settled lower position.
 void LCUpdaterSetTabCapsuleScrollHidden(BOOL hidden);
+/// Root pages forward every scrollViewDidScroll here; the
+/// live native container turns it into capsule scroll-hide
+/// / show. Pages outside the container (modal manager)
+/// forward too and are ignored by the handler.
+void LCUpdaterTabCapsuleScrollViewDidScroll(
+    UIScrollView *scrollView);
 /// Posted when the capsule scroll-hides / shows, so a
 /// toast already on screen can follow it.
 extern NSString *const

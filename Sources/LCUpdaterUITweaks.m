@@ -686,6 +686,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // bulk check that finished elsewhere shows up on appear.
     [self reload];
 }
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView == _tweaksTableView) {
+        LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
+    }
+}
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     if (!_folder.length) {

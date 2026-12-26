@@ -953,6 +953,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     if (scrollView != _tableView && scrollView != _collectionView) {
         return;
     }
+    LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
     if (_search.isActive || _embeddedSearchBar.isFirstResponder ||
         _searchBar.text.length > 0) {
         [_topCollapser expandAnimated:YES];
