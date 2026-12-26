@@ -213,13 +213,21 @@ static void LCUpdaterRetainCapsuleTop(id publisher) {
 static LCUpdaterTabCapsuleAnchorSource
 LCUpdaterCapsuleAnchorSourceForHostView(UIView *hostView) {
     UIWindow *window = hostView.window;
-    BOOL sameWindow = window &&
+    // A nil host window proves nothing: on device the
+    // toast host reports window=nil while the toast is on
+    // screen (log 2026-12-26 20:23, anchor=stale-window,
+    // bottomConstant -188, gap 87 instead of 24). Only a
+    // host proven to sit in another window/size makes
+    // the published top stale; unknown keeps it, which
+    // is what placed the toast at -125 before the retain
+    // change added this check.
+    BOOL sameWindow = !window ||
         LCUpdaterCapsuleTopWindow == window;
-    BOOL sameSize = sameWindow &&
+    BOOL sameSize = !window || (sameWindow &&
         fabs(LCUpdaterCapsuleTopWindowSize.width -
              window.bounds.size.width) <= 0.5 &&
         fabs(LCUpdaterCapsuleTopWindowSize.height -
-             window.bounds.size.height) <= 0.5;
+             window.bounds.size.height) <= 0.5);
     return LCUpdaterTabCapsuleAnchorDecision(
         isfinite(LCUpdaterPublishedCapsuleTopWindowY),
         LCUpdaterCapsuleTopPublisherVisible, sameWindow,
