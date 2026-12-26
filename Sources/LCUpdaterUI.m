@@ -9361,14 +9361,15 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             : style == LCUpdaterToastStyleInfo
                 ? @"info.circle.fill"
                 : @"exclamationmark.triangle.fill"];
-    config.imagePadding = 8;
+    config.imagePadding = 6;
     config.preferredSymbolConfigurationForImage =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:18
+            configurationWithPointSize:15
                                weight:UIImageSymbolWeightSemibold];
     config.title = LCUpdaterToastDisplayText(text);
     config.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
+    // Smaller pill (Hui 2026-12-26: too conspicuous).
+    config.contentInsets = NSDirectionalEdgeInsetsMake(7, 12, 7, 12);
     // Opaque dark capsule, white text, style shown by the
     // icon tint only. The old translucent tinted
     // wash let underlying text bleed through (Hui
@@ -9377,25 +9378,25 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     config.imageColorTransformer =
         ^UIColor *(__unused UIColor *color) { return tint; };
     toast.configuration = config;
-    toast.titleLabel.font = LCScaledFont(13, UIFontWeightSemibold);
+    toast.titleLabel.font = LCScaledFont(12, UIFontWeightSemibold);
     // Compact hug-content toast (Hui 2026-12-26): cap the
     // width and the label's wrap width so short text stays
     // a small pill instead of stretching near full-width;
     // long text wraps to at most two lines (full text stays
     // in the accessibility label).
     toast.titleLabel.numberOfLines = 2;
-    CGFloat toastMaxWidth = MIN(340.0,
+    CGFloat toastMaxWidth = MIN(300.0,
         CGRectGetWidth(hostView.bounds) > 48
-            ? CGRectGetWidth(hostView.bounds) - 48 : 340.0);
+            ? CGRectGetWidth(hostView.bounds) - 48 : 300.0);
     toast.titleLabel.preferredMaxLayoutWidth =
-        toastMaxWidth - 28 - 18 - 8;
+        toastMaxWidth - 24 - 15 - 6;
     toast.backgroundColor = [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             return traits.userInterfaceStyle == UIUserInterfaceStyleDark
                 ? [UIColor colorWithWhite:0.22 alpha:1]
                 : [UIColor colorWithWhite:0.12 alpha:1];
         }];
-    toast.layer.cornerRadius = 16;
+    toast.layer.cornerRadius = 13;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
     // No colored border: the icon carries the style color.
     // Hairline only, so the dark pill still separates from
@@ -9404,9 +9405,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.layer.borderColor =
         [UIColor colorWithWhite:1 alpha:0.12].CGColor;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
-    toast.layer.shadowOpacity = 0.35;
-    toast.layer.shadowRadius = 16;
-    toast.layer.shadowOffset = CGSizeMake(0, 6);
+    toast.layer.shadowOpacity = 0.22;
+    toast.layer.shadowRadius = 10;
+    toast.layer.shadowOffset = CGSizeMake(0, 4);
     toast.accessibilityLabel = text;
     toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
     void (^finish)(void) = ^{
