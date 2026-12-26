@@ -49,3 +49,37 @@ BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
                                    BOOL batchBarVisible) {
     return navigationDepth > 1 || batchBarVisible;
 }
+
+const double LCUpdaterTabCapsuleMinimizeThreshold = 24.0;
+const double LCUpdaterTabCapsuleMinimizedHeight = 40.0;
+const double LCUpdaterTabCapsuleMinimizedWidth = 232.0;
+
+double LCUpdaterTabCapsuleAccumulateScrollDelta(
+    double accumulated, double delta) {
+    if ((accumulated > 0 && delta < 0) ||
+        (accumulated < 0 && delta > 0)) {
+        return delta;
+    }
+    return accumulated + delta;
+}
+
+LCUpdaterTabCapsuleScrollAction
+LCUpdaterTabCapsuleScrollDecision(double accumulatedDelta,
+                                  BOOL atTop,
+                                  BOOL scrollable,
+                                  BOOL minimized) {
+    if (atTop || !scrollable) {
+        return minimized
+            ? LCUpdaterTabCapsuleScrollActionExpand
+            : LCUpdaterTabCapsuleScrollActionNone;
+    }
+    if (!minimized &&
+        accumulatedDelta >= LCUpdaterTabCapsuleMinimizeThreshold) {
+        return LCUpdaterTabCapsuleScrollActionMinimize;
+    }
+    if (minimized &&
+        accumulatedDelta <= -LCUpdaterTabCapsuleMinimizeThreshold) {
+        return LCUpdaterTabCapsuleScrollActionExpand;
+    }
+    return LCUpdaterTabCapsuleScrollActionNone;
+}

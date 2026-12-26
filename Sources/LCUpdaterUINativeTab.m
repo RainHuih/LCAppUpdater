@@ -233,7 +233,29 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// viewDidLayoutSubviews off the measured bar overlap.
 @property (nonatomic, strong, nullable) UIView *tabCapsuleView;
 @property (nonatomic, strong, nullable)
+    UIVisualEffectView *tabCapsuleBlurView;
+@property (nonatomic, strong, nullable)
     NSLayoutConstraint *tabCapsuleBottomConstraint;
+@property (nonatomic, strong, nullable)
+    NSLayoutConstraint *tabCapsuleWidthConstraint;
+@property (nonatomic, strong, nullable)
+    NSLayoutConstraint *tabCapsuleHeightConstraint;
+/// Segment titles / icons for the expanded / minimized
+/// capsule; accessibility labels keep the titles in both.
+@property (nonatomic, copy, nullable)
+    NSArray<NSString *> *tabCapsuleTitles;
+@property (nonatomic, copy, nullable)
+    NSArray<UIImage *> *tabCapsuleImages;
+/// Scroll-minimize state: upward scroll shrinks the
+/// capsule to an icon pill, downward / top restores it.
+/// Hide (detail push / batch bar) overrides minimize;
+/// the state itself is preserved underneath.
+@property (nonatomic, assign) BOOL tabCapsuleMinimized;
+@property (nonatomic, assign) double tabCapsuleScrollAccumulation;
+@property (nonatomic, strong, nullable)
+    NSMutableArray<UIScrollView *> *tabCapsuleObservedScrollViews;
+@property (nonatomic, weak, nullable)
+    UIViewController *tabCapsuleBoundRoot;
 @property (nonatomic, assign) NSUInteger initialInternalIndex;
 @property (nonatomic, copy, nullable) void (^onFirstAppear)(LCUpdaterNativeTabViewController *controller);
 @property (nonatomic, assign) BOOL observingPluginTabs;
@@ -246,7 +268,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)syncPageSwitcher;
 - (void)observePluginTabs;
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
+- (void)setTabCapsuleMinimized:(BOOL)minimized
+                      animated:(BOOL)animated;
+- (void)rebindTabCapsuleScrollObservation;
 @end
+
+static void *LCUpdaterTabCapsuleScrollKVOContext =
+    &LCUpdaterTabCapsuleScrollKVOContext;
 
 @implementation LCUpdaterNativeTabViewController
 - (void)viewDidLoad {
@@ -272,6 +300,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 - (void)dealloc {
     if (LCUpdaterRegisteredTabCapsuleView == _tabCapsuleView) {
         LCUpdaterRegisterTabCapsuleView(nil);
+    }
+    for (UIScrollView *scrollView in
+         _tabCapsuleObservedScrollViews) {
+        [scrollView removeObserver:self
+                        forKeyPath:@"contentOffset"
+                           context:
+                               LCUpdaterTabCapsuleScrollKVOContext];
     }
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (_observingPluginTabs) {
@@ -314,6 +349,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             _tabCapsuleBottomConstraint.constant = constant;
         }
     }
+    // Scroll observation binds to the selected root; if a
+    // programmatic page switch outran the KVO rebind (root
+    // view not loaded yet), catch up here once it lands.
+    if (_tabCapsuleView) {
+        UIViewController *page =
+            _pluginTabs.selectedViewController;
+        UIViewController *root = page;
+        if ([page isKindOfClass:[UINavigationController class]]) {
+            root = [(UINavigationController *)page viewControllers]
+                       .firstObject ?: page;
+        }
+        if (root != _tabCapsuleBoundRoot && root.isViewLoaded) {
+            [self rebindTabCapsuleScrollObservation];
+        }
+    }
     // Shadow path follows the capsule size (rotation) so
     // scrolling content under the blur does not force an
     // offscreen shadow render every frame.
@@ -321,8 +371,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         CGRectGetWidth(_tabCapsuleView.bounds) > 0) {
         UIBezierPath *path = [UIBezierPath
             bezierPathWithRoundedRect:_tabCapsuleView.bounds
-                         cornerRadius:
-                             (CGFloat)LCUpdaterTabCapsuleHeight / 2];
+                         cornerRadius:CGRectGetHeight(
+                             _tabCapsuleView.bounds) / 2];
         if (!_tabCapsuleView.layer.shadowPath ||
             !CGPathEqualToPath(_tabCapsuleView.layer.shadowPath,
                                path.CGPath)) {
@@ -407,6 +457,175 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         }
     }];
 }
+/// Expanded: h52 text segments. Minimized: h40 icon-only
+/// pill, width 232 centered. Segment content swaps with
+/// the size animation; taps keep switching pages in both
+/// states, and image accessibility labels carry the page
+/// titles so VoiceOver never loses them. Content inset
+/// stays at the expanded clearance in both states, so
+/// minimizing reveals more list instead of jumping it.
+- (void)setTabCapsuleMinimized:(BOOL)minimized
+                      animated:(BOOL)animated {
+    if (!_tabCapsuleView || !_pageSwitcher ||
+        minimized == _tabCapsuleMinimized) {
+        return;
+    }
+    _tabCapsuleMinimized = minimized;
+    _tabCapsuleScrollAccumulation = 0;
+    CGFloat height = minimized
+        ? (CGFloat)LCUpdaterTabCapsuleMinimizedHeight
+        : (CGFloat)LCUpdaterTabCapsuleHeight;
+    _tabCapsuleHeightConstraint.constant = height;
+    _tabCapsuleWidthConstraint.constant = minimized
+        ? (CGFloat)LCUpdaterTabCapsuleMinimizedWidth
+        : 420;
+    for (NSInteger i = 0;
+         i < _pageSwitcher.numberOfSegments; i++) {
+        if (minimized &&
+            i < (NSInteger)_tabCapsuleImages.count) {
+            [_pageSwitcher setImage:_tabCapsuleImages[i]
+                  forSegmentAtIndex:i];
+        } else if (!minimized &&
+                   i < (NSInteger)_tabCapsuleTitles.count) {
+            [_pageSwitcher setTitle:_tabCapsuleTitles[i]
+                  forSegmentAtIndex:i];
+        }
+    }
+    void (^changes)(void) = ^{
+        self->_tabCapsuleView.layer.cornerRadius = height / 2;
+        self->_tabCapsuleBlurView.layer.cornerRadius = height / 2;
+        [self.view layoutIfNeeded];
+    };
+    if (!animated) {
+        changes();
+        return;
+    }
+    [UIView animateWithDuration:0.35
+                          delay:0
+         usingSpringWithDamping:0.85
+          initialSpringVelocity:0
+                        options:
+                            UIViewAnimationOptionAllowUserInteraction |
+                            UIViewAnimationOptionBeginFromCurrentState
+                     animations:changes
+                     completion:nil];
+}
+/// Root page's main scroll views (table and/or collection;
+/// Browse/Installed keep both for list/grid). Bounded BFS
+/// over the root view only — detail pages never bind.
+- (NSArray<UIScrollView *> *)tabCapsuleScrollViewsForRoot:
+    (UIViewController *)root {
+    NSMutableArray<UIScrollView *> *found =
+        [NSMutableArray array];
+    if (!root.isViewLoaded) {
+        return found;
+    }
+    NSMutableArray<UIView *> *frontier =
+        [NSMutableArray arrayWithObject:root.view];
+    // Depth 2: the main lists sit at the root or one
+    // wrapper down; deeper tables belong to cells.
+    for (NSUInteger depth = 0; depth <= 2 && frontier.count;
+         depth++) {
+        NSMutableArray<UIView *> *next = [NSMutableArray array];
+        for (UIView *view in frontier) {
+            if ([view isKindOfClass:[UITableView class]] ||
+                [view isKindOfClass:[UICollectionView class]]) {
+                [found addObject:(UIScrollView *)view];
+            }
+            [next addObjectsFromArray:view.subviews];
+        }
+        frontier = next;
+    }
+    return found;
+}
+/// Rebind contentOffset KVO to the selected root page.
+/// Called on page switch / appear; the previous page's
+/// observers come off first. State on entry: at the top
+/// always expanded, otherwise the current minimized state
+/// carries over until the user scrolls.
+- (void)rebindTabCapsuleScrollObservation {
+    for (UIScrollView *scrollView in
+         _tabCapsuleObservedScrollViews) {
+        [scrollView removeObserver:self
+                        forKeyPath:@"contentOffset"
+                           context:
+                               LCUpdaterTabCapsuleScrollKVOContext];
+    }
+    _tabCapsuleObservedScrollViews = [NSMutableArray array];
+    _tabCapsuleScrollAccumulation = 0;
+    if (!_pluginTabs || !_tabCapsuleView) {
+        return;
+    }
+    UIViewController *page = _pluginTabs.selectedViewController;
+    UIViewController *root = page;
+    if ([page isKindOfClass:[UINavigationController class]]) {
+        root = [(UINavigationController *)page viewControllers]
+                   .firstObject ?: page;
+    }
+    // Only mark bound once the root view exists; a switch
+    // KVO can fire before the incoming page is installed,
+    // and viewDidLayoutSubviews retries until it lands.
+    _tabCapsuleBoundRoot = root.isViewLoaded ? root : nil;
+    for (UIScrollView *scrollView in
+         [self tabCapsuleScrollViewsForRoot:root]) {
+        [scrollView addObserver:self
+                     forKeyPath:@"contentOffset"
+                        options:NSKeyValueObservingOptionOld |
+                                NSKeyValueObservingOptionNew
+                        context:
+                            LCUpdaterTabCapsuleScrollKVOContext];
+        [_tabCapsuleObservedScrollViews addObject:scrollView];
+        if (!scrollView.hidden && scrollView.window &&
+            [self tabCapsuleScrollViewIsAtTop:scrollView]) {
+            [self setTabCapsuleMinimized:NO animated:NO];
+        }
+    }
+}
+- (BOOL)tabCapsuleScrollViewIsAtTop:(UIScrollView *)scrollView {
+    CGFloat top = -scrollView.adjustedContentInset.top;
+    return scrollView.contentOffset.y <= top + 1;
+}
+- (void)tabCapsuleScrollViewDidScroll:
+    (UIScrollView *)scrollView
+                               delta:(CGFloat)delta {
+    // Hide overrides minimize: detail / batch scrolling
+    // must not change the state the root returns to.
+    if (_tabCapsuleCurrentlyHidden || scrollView.hidden ||
+        scrollView.alpha <= 0.01 || !scrollView.window) {
+        return;
+    }
+    CGFloat top = -scrollView.adjustedContentInset.top;
+    CGFloat maxOffset = scrollView.contentSize.height +
+        scrollView.adjustedContentInset.bottom -
+        CGRectGetHeight(scrollView.bounds);
+    BOOL scrollable = maxOffset > top + 1;
+    BOOL atTop = scrollView.contentOffset.y <= top + 1;
+    // Programmatic offset moves (layout toggle sync,
+    // rotation, inset changes) are not scroll intent;
+    // landing at the top still expands either way.
+    if (!atTop && !scrollView.isTracking &&
+        !scrollView.isDragging && !scrollView.isDecelerating) {
+        return;
+    }
+    // Bottom bounce overscroll is not direction intent.
+    if (scrollable && scrollView.contentOffset.y > maxOffset + 1) {
+        return;
+    }
+    _tabCapsuleScrollAccumulation =
+        LCUpdaterTabCapsuleAccumulateScrollDelta(
+            _tabCapsuleScrollAccumulation, delta);
+    LCUpdaterTabCapsuleScrollAction action =
+        LCUpdaterTabCapsuleScrollDecision(
+            _tabCapsuleScrollAccumulation, atTop, scrollable,
+            _tabCapsuleMinimized);
+    if (action == LCUpdaterTabCapsuleScrollActionMinimize) {
+        [self setTabCapsuleMinimized:YES animated:YES];
+    } else if (action == LCUpdaterTabCapsuleScrollActionExpand) {
+        [self setTabCapsuleMinimized:NO animated:YES];
+    } else if (atTop) {
+        _tabCapsuleScrollAccumulation = 0;
+    }
+}
 - (void)navigationController:
             (UINavigationController *)navigationController
       willShowViewController:(__unused UIViewController *)viewController
@@ -449,7 +668,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             page = [(UINavigationController *)page viewControllers].firstObject ?: page;
         }
         NSString *title = page.tabBarItem.title ?: @"";
-        if (![[_pageSwitcher titleForSegmentAtIndex:(NSInteger)i]
+        // Keep the stored titles current (language switch)
+        // without clobbering the minimized icon segments;
+        // expanding reapplies them.
+        if (i < _tabCapsuleTitles.count &&
+            ![_tabCapsuleTitles[i] isEqualToString:title]) {
+            NSMutableArray<NSString *> *titles =
+                [_tabCapsuleTitles mutableCopy];
+            titles[i] = title;
+            _tabCapsuleTitles = titles;
+            if (i < _tabCapsuleImages.count) {
+                _tabCapsuleImages[i].accessibilityLabel = title;
+            }
+        }
+        if (!_tabCapsuleMinimized &&
+            ![[_pageSwitcher titleForSegmentAtIndex:(NSInteger)i]
                 isEqualToString:title]) {
             [_pageSwitcher setTitle:title forSegmentAtIndex:(NSInteger)i];
         }
@@ -458,6 +691,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // the incoming page's stack depth applies instantly too
     // (no fade floating over a pushed detail page).
     [self updateTabCapsuleVisibilityAnimated:NO];
+    [self rebindTabCapsuleScrollObservation];
 }
 - (void)pageSwitcherChanged:(UISegmentedControl *)sender {
     if (!_pluginTabs ||
@@ -489,6 +723,13 @@ static void *LCUpdaterPluginTabsKVOContext =
                        context:(void *)context {
     if (context == LCUpdaterPluginTabsKVOContext) {
         [self syncPageSwitcher];
+    } else if (context == LCUpdaterTabCapsuleScrollKVOContext) {
+        CGPoint oldOffset =
+            [change[NSKeyValueChangeOldKey] CGPointValue];
+        CGPoint newOffset =
+            [change[NSKeyValueChangeNewKey] CGPointValue];
+        [self tabCapsuleScrollViewDidScroll:(UIScrollView *)object
+                                      delta:newOffset.y - oldOffset.y];
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object
                                change:change context:context];
@@ -1888,12 +2129,21 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     container.pluginTabs = tabs;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
+    NSMutableArray<UIImage *> *images = [NSMutableArray array];
     for (UIViewController *page in tabs.viewControllers) {
         UIViewController *root = page;
         if ([page isKindOfClass:[UINavigationController class]]) {
             root = [(UINavigationController *)page viewControllers].firstObject ?: page;
         }
-        [titles addObject:root.tabBarItem.title ?: @""];
+        NSString *title = root.tabBarItem.title ?: @"";
+        [titles addObject:title];
+        // Minimized capsule swaps titles for these icons;
+        // the image carries the title as its accessibility
+        // label so VoiceOver reads the page name either way.
+        UIImage *image = root.tabBarItem.image
+            ?: [UIImage systemImageNamed:@"circle"];
+        image.accessibilityLabel = title;
+        [images addObject:image];
     }
     UISegmentedControl *switcher =
         [[UISegmentedControl alloc] initWithItems:titles];
@@ -1902,6 +2152,8 @@ static void *LCUpdaterPluginTabsKVOContext =
                  action:@selector(pageSwitcherChanged:)
        forControlEvents:UIControlEventValueChanged];
     container.pageSwitcher = switcher;
+    container.tabCapsuleTitles = titles;
+    container.tabCapsuleImages = images;
     // Capsule: outer view carries shadow + hairline, the
     // blur clips inside it, the switcher insets 4 on every
     // side (52 = 44 + 4 + 4). Width caps at 420 centered;
@@ -1929,6 +2181,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     [capsule addSubview:blur];
     [blur.contentView addSubview:switcher];
     container.tabCapsuleView = capsule;
+    container.tabCapsuleBlurView = blur;
     LCUpdaterRegisterTabCapsuleView(capsule);
     LCUpdaterSetTabCapsuleHiddenForBatchBar(
         container.tabCapsuleHiddenForBatchBar);
@@ -1952,6 +2205,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     NSLayoutConstraint *capsuleWidth = [capsule.widthAnchor
         constraintEqualToConstant:420];
     capsuleWidth.priority = 999;
+    container.tabCapsuleWidthConstraint = capsuleWidth;
+    NSLayoutConstraint *capsuleHeight = [capsule.heightAnchor
+        constraintEqualToConstant:
+            (CGFloat)LCUpdaterTabCapsuleHeight];
+    container.tabCapsuleHeightConstraint = capsuleHeight;
     [NSLayoutConstraint activateConstraints:@[
         [tabs.view.topAnchor
             constraintEqualToAnchor:container.view.topAnchor],
@@ -1972,9 +2230,7 @@ static void *LCUpdaterPluginTabsKVOContext =
                 container.view.trailingAnchor
                                      constant:-16],
         capsuleWidth,
-        [capsule.heightAnchor
-            constraintEqualToConstant:
-                (CGFloat)LCUpdaterTabCapsuleHeight],
+        capsuleHeight,
         capsuleBottom,
         [blur.topAnchor constraintEqualToAnchor:capsule.topAnchor],
         [blur.leadingAnchor

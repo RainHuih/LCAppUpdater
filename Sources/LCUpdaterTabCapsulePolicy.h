@@ -55,4 +55,39 @@ double LCUpdaterTabCapsuleToastBottomConstant(
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
                                    BOOL batchBarVisible);
 
+/// Scroll-minimize: upward scroll shrinks the capsule to
+/// an icon-only pill, downward scroll or reaching the top
+/// restores it. Direction changes accumulate with
+/// hysteresis so a few points of jitter never toggles.
+extern const double LCUpdaterTabCapsuleMinimizeThreshold;
+/// Minimized capsule size (expanded is 52 high, width
+/// capped at 420 by layout).
+extern const double LCUpdaterTabCapsuleMinimizedHeight;
+extern const double LCUpdaterTabCapsuleMinimizedWidth;
+
+typedef NS_ENUM(NSInteger, LCUpdaterTabCapsuleScrollAction) {
+    LCUpdaterTabCapsuleScrollActionNone = 0,
+    LCUpdaterTabCapsuleScrollActionMinimize,
+    LCUpdaterTabCapsuleScrollActionExpand,
+};
+
+/// Fold one contentOffset delta (positive = scrolling up,
+/// content moving up) into the running accumulation. A
+/// direction reversal restarts from the new delta instead
+/// of cancelling through zero, so a deliberate reverse
+/// scroll reaches the threshold promptly.
+double LCUpdaterTabCapsuleAccumulateScrollDelta(
+    double accumulated, double delta);
+
+/// Decide from the accumulated delta. At/above the top
+/// (resting, pull-refresh, bounce) always expands and
+/// never minimizes; a list too short to scroll never
+/// minimizes. Crossing +threshold minimizes, crossing
+/// -threshold expands, anything else keeps the state.
+LCUpdaterTabCapsuleScrollAction
+LCUpdaterTabCapsuleScrollDecision(double accumulatedDelta,
+                                  BOOL atTop,
+                                  BOOL scrollable,
+                                  BOOL minimized);
+
 NS_ASSUME_NONNULL_END

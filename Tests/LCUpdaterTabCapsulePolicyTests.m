@@ -107,6 +107,61 @@ int main(void) {
             LCUpdaterTabCapsuleShouldHide(3, YES),
             @"detail plus batch hides capsule");
 
+        // Scroll-minimize accumulation: same direction
+        // adds, reversal restarts from the new delta.
+        failures += LCExpect(
+            LCNear(LCUpdaterTabCapsuleAccumulateScrollDelta(
+                       10, 5),
+                   15),
+            @"scroll delta accumulates upward");
+        failures += LCExpect(
+            LCNear(LCUpdaterTabCapsuleAccumulateScrollDelta(
+                       10, -3),
+                   -3),
+            @"scroll reversal restarts accumulation");
+        failures += LCExpect(
+            LCNear(LCUpdaterTabCapsuleAccumulateScrollDelta(
+                       -10, 4),
+                   4),
+            @"scroll reversal restarts downward too");
+
+        // Decision: threshold crossing toggles, jitter
+        // inside the band keeps the state.
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(24, NO, YES, NO)
+                == LCUpdaterTabCapsuleScrollActionMinimize,
+            @"upward threshold minimizes");
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(23, NO, YES, NO)
+                == LCUpdaterTabCapsuleScrollActionNone,
+            @"below threshold keeps expanded");
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(-24, NO, YES, YES)
+                == LCUpdaterTabCapsuleScrollActionExpand,
+            @"downward threshold expands");
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(-10, NO, YES, YES)
+                == LCUpdaterTabCapsuleScrollActionNone,
+            @"below threshold keeps minimized");
+        // Top always expands, never minimizes (pull-refresh
+        // and bounce included); short lists never minimize.
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(100, YES, YES, YES)
+                == LCUpdaterTabCapsuleScrollActionExpand,
+            @"top expands minimized capsule");
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(100, YES, YES, NO)
+                == LCUpdaterTabCapsuleScrollActionNone,
+            @"top never minimizes");
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(100, NO, NO, NO)
+                == LCUpdaterTabCapsuleScrollActionNone,
+            @"short list never minimizes");
+        failures += LCExpect(
+            LCUpdaterTabCapsuleScrollDecision(100, NO, NO, YES)
+                == LCUpdaterTabCapsuleScrollActionExpand,
+            @"short list expands minimized capsule");
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;
