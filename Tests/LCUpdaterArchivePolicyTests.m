@@ -2082,12 +2082,12 @@ int main(void) {
         noAltMarker.installedVersion = @"2.0";
         noAltMarker.installedBuild = @"20";
         failures += LCExpect(
-            [LCUpdaterInstallHandoffFinishedPaths(
+            [LCUpdaterFinishedHandoffPaths(
                  @[alt], @[altMarker])
                 containsObject:@"/a/alt.ipa"] &&
             LCUpdaterInstallHandoffFinished(
                 @"app.alt", t0, @[altMarker]) &&
-            LCUpdaterInstallHandoffFinishedPaths(
+            LCUpdaterFinishedHandoffPaths(
                 @[alt], @[noAltMarker]).count == 0,
             @"alternate bundle confirms finished handoff");
         // 2^63 recorded size: (double)INT64_MAX rounds up to
