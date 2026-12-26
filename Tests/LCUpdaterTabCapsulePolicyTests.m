@@ -32,10 +32,10 @@ int main(void) {
             LCNear(LCUpdaterTabCapsuleBottomOffset(84, 34), 96),
             @"capsule rests one gap above host bar top");
         // Content extra: bar clearance 84+12-34=62, plus
-        // capsule 44 and gap 12.
+        // capsule 40 and gap 12.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(84, 34),
-                   118),
+                   114),
             @"content inset clears capsule and host bar");
 
         // No host bar (dock / modal fallback): capsule 12
@@ -45,7 +45,7 @@ int main(void) {
             @"fallback capsule above safe area");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(0, 34),
-                   56),
+                   52),
             @"fallback inset is capsule plus gap");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleBottomOffset(0, 0), 12),
@@ -55,7 +55,7 @@ int main(void) {
         // bar clearance beyond capsule + gap.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(20, 34),
-                   56),
+                   52),
             @"covered overlap adds no bar clearance");
         // Negative measurements clamp instead of inverting.
         failures += LCExpect(
@@ -63,7 +63,7 @@ int main(void) {
             @"negative inputs clamp to fallback");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleContentExtraInset(-5, -1),
-                   56),
+                   52),
             @"negative inputs clamp inset");
 
         // Toast: capsule top 144 above the host bottom,
@@ -107,11 +107,12 @@ int main(void) {
             LCUpdaterTabCapsuleShouldHide(3, YES),
             @"detail plus batch hides capsule");
 
-        // Geometry: 44pt touch floor, 12pt gap, width from
+        // Geometry: 40pt visual height (hit area expands to
+        // the 44pt touch floor), 12pt gap, width from
         // segment count (264 for four pages, narrower for
         // three, clamped below one).
         failures += LCExpect(
-            LCNear(LCUpdaterTabCapsuleHeight, 44) &&
+            LCNear(LCUpdaterTabCapsuleHeight, 40) &&
             LCNear(LCUpdaterTabCapsuleGap, 12) &&
             LCNear(LCUpdaterTabCapsuleWidth(4), 264) &&
             LCNear(LCUpdaterTabCapsuleWidth(3), 216) &&

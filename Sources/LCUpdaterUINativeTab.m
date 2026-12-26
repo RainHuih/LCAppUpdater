@@ -93,17 +93,109 @@ static UIColor *LCUpdaterTabCapsuleBorderColor(void) {
                 : [UIColor colorWithWhite:0 alpha:0.10];
         }];
 }
-/// Selected pill over glass / chrome material: translucent
-/// white so it reads as a raised lens on the capsule, not
-/// an opaque chip.
+/// Selected pill over glass / chrome material, matching
+/// the host tab bar: light gray-blue translucent, slightly
+/// darker than the bright glass in light mode and slightly
+/// lighter in dark mode. The old translucent-white pill
+/// read as an opaque plastic chip against the glass.
 static UIColor *LCUpdaterTabCapsuleSelectedPillColor(void) {
     return [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             return traits.userInterfaceStyle ==
                     UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1 alpha:0.22]
-                : [UIColor colorWithWhite:1 alpha:0.85];
+                ? [UIColor colorWithWhite:1 alpha:0.20]
+                : [[UIColor systemBlueColor]
+                      colorWithAlphaComponent:0.13];
         }];
+}
+/// Segmented-control track removal. backgroundColor clear
+/// does not remove the control's own track material (the
+/// gray fill inside the capsule on iOS 26, and the gray
+/// track below it); only background / divider images do.
+/// Normal segments get a clear image so the capsule glass
+/// is the only surface, selected segments the gray-blue
+/// pill above. Reapplied on appearance flips because the
+/// pill image bakes the resolved color.
+static UIImage *LCUpdaterTabCapsuleClearImage(void) {
+    static UIImage *image;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc]
+                initWithSize:CGSizeMake(1, 1)];
+        image = [renderer
+            imageWithActions:^(
+                UIGraphicsImageRendererContext *ctx) {
+                (void)ctx;
+            }];
+    });
+    return image;
+}
+static UIImage *LCUpdaterTabCapsulePillImage(
+    UITraitCollection *traits) {
+    // Segment height is capsule 40 less the 3pt insets.
+    CGFloat height = (CGFloat)LCUpdaterTabCapsuleHeight - 6;
+    CGSize size = CGSizeMake(height + 4, height);
+    UIColor *fill = [LCUpdaterTabCapsuleSelectedPillColor()
+        resolvedColorWithTraitCollection:traits];
+    UIGraphicsImageRendererFormat *format =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    format.opaque = NO;
+    format.scale = UIScreen.mainScreen.scale;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size
+                                               format:format];
+    UIImage *image = [renderer
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [fill setFill];
+            [[UIBezierPath
+                bezierPathWithRoundedRect:
+                    CGRectMake(0, 0, size.width, size.height)
+                             cornerRadius:height / 2] fill];
+            (void)ctx;
+        }];
+    return [image
+        resizableImageWithCapInsets:UIEdgeInsetsMake(
+                                        height / 2 - 1,
+                                        height / 2,
+                                        height / 2 - 1,
+                                        height / 2)
+                       resizingMode:UIImageResizingModeStretch];
+}
+static void LCUpdaterTabCapsuleApplySwitcherAppearance(
+    UISegmentedControl *switcher, UITraitCollection *traits) {
+    UIImage *clear = LCUpdaterTabCapsuleClearImage();
+    UIImage *pill = LCUpdaterTabCapsulePillImage(traits);
+    [switcher setBackgroundImage:clear
+                        forState:UIControlStateNormal
+                      barMetrics:UIBarMetricsDefault];
+    [switcher setBackgroundImage:clear
+                        forState:UIControlStateHighlighted
+                      barMetrics:UIBarMetricsDefault];
+    [switcher setBackgroundImage:pill
+                        forState:UIControlStateSelected
+                      barMetrics:UIBarMetricsDefault];
+    [switcher setBackgroundImage:pill
+                        forState:UIControlStateSelected |
+                                 UIControlStateHighlighted
+                      barMetrics:UIBarMetricsDefault];
+    const UIControlState states[] = {
+        UIControlStateNormal, UIControlStateSelected,
+        UIControlStateHighlighted,
+        UIControlStateSelected | UIControlStateHighlighted,
+    };
+    for (NSUInteger left = 0; left < 4; left++) {
+        for (NSUInteger right = 0; right < 4; right++) {
+            [switcher setDividerImage:clear
+                  forLeftSegmentState:states[left]
+                    rightSegmentState:states[right]
+                           barMetrics:UIBarMetricsDefault];
+        }
+    }
+    // Kept in step for any path that still tints instead of
+    // drawing the background image.
+    switcher.selectedSegmentTintColor =
+        LCUpdaterTabCapsuleSelectedPillColor();
 }
 /// Page symbol names in makePages order (Installed /
 /// Browse / Tweaks / Settings). The tabBarItem images are
@@ -128,17 +220,16 @@ static UIImage *LCUpdaterTabCapsuleIconImage(
     UITraitCollection *traits) {
     UIImageSymbolConfiguration *config =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:17
+            configurationWithPointSize:19
                                 weight:UIImageSymbolWeightSemibold];
-    UIImage *image = nil;
-    if (selected) {
-        // Filled variant where the symbol has one, outline
-        // otherwise; never a blank segment.
-        image = [UIImage
-            systemImageNamed:LCUpdaterTabCapsuleSymbolName(
-                                 index, YES)
-           withConfiguration:config];
-    }
+    // Filled variants in both states, like the host tab
+    // bar's solid glyphs; the thin outline icons read as a
+    // different, weaker control next to it. Outline is the
+    // fallback where a symbol has no fill variant.
+    UIImage *image = [UIImage
+        systemImageNamed:LCUpdaterTabCapsuleSymbolName(
+                             index, YES)
+       withConfiguration:config];
     if (!image) {
         NSString *name =
             LCUpdaterTabCapsuleSymbolName(index, NO);
@@ -285,6 +376,42 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     return (CGFloat)LCUpdaterTabCapsuleToastBottomConstant(
         topFromBottom, hostView.safeAreaInsets.bottom, visible);
 }
+
+/// Capsule container with an expanded hit area: the
+/// visual height is 40, below the 44pt touch floor, so
+/// touches up to 4pt outside the bounds still land on the
+/// segmented control (clamped into it), keeping the tap
+/// feel of the old 44-high capsule. The 12pt gap to the
+/// host tab bar absorbs the downward expansion.
+@interface LCUpdaterTabCapsuleView : UIView
+@property (nonatomic, weak, nullable) UIView *hitTargetView;
+@end
+
+@implementation LCUpdaterTabCapsuleView
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)event;
+    return CGRectContainsPoint(
+        CGRectInset(self.bounds, -4, -4), point);
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.userInteractionEnabled ||
+        self.alpha < 0.01 ||
+        ![self pointInside:point withEvent:event]) {
+        return nil;
+    }
+    UIView *target = self.hitTargetView;
+    if (!target) {
+        return [super hitTest:point withEvent:event];
+    }
+    CGPoint clamped = [self convertPoint:point toView:target];
+    CGRect bounds = CGRectInset(target.bounds, 1, 1);
+    clamped.x = MIN(MAX(clamped.x, CGRectGetMinX(bounds)),
+                    CGRectGetMaxX(bounds));
+    clamped.y = MIN(MAX(clamped.y, CGRectGetMinY(bounds)),
+                    CGRectGetMaxY(bounds));
+    return [target hitTest:clamped withEvent:event] ?: target;
+}
+@end
 
 #pragma mark - Sources Overlay entry
 
@@ -561,8 +688,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 previousTraitCollection]) {
         _tabCapsuleView.layer.borderColor =
             LCUpdaterTabCapsuleBorderColor().CGColor;
-        _pageSwitcher.selectedSegmentTintColor =
-            LCUpdaterTabCapsuleSelectedPillColor();
+        if (_pageSwitcher) {
+            LCUpdaterTabCapsuleApplySwitcherAppearance(
+                _pageSwitcher, self.traitCollection);
+        }
         [self applyTabCapsuleSegmentContent];
     }
 }
@@ -2296,15 +2425,18 @@ static void *LCUpdaterPluginTabsKVOContext =
     UISegmentedControl *switcher =
         [[UISegmentedControl alloc] initWithItems:titles];
     switcher.translatesAutoresizingMaskIntoConstraints = NO;
-    // Transparent track: the capsule material is the only
-    // surface (an opaque track inside the capsule read as
-    // a double ring). Accent selected segment on a
-    // translucent white pill. Title attributes only cover
-    // the no-icon fallback; segments normally carry images.
+    // No track of its own: the capsule glass is the only
+    // surface. backgroundColor clear alone left the
+    // control's gray track material inside the glass (a
+    // double surface next to the host tab bar's clear
+    // glass), so the track and dividers are cleared with
+    // background images and the selected segment carries
+    // the host bar's gray-blue pill. Title attributes only
+    // cover the no-icon fallback; segments carry images.
     switcher.backgroundColor = [UIColor clearColor];
     switcher.apportionsSegmentWidthsByContent = YES;
-    switcher.selectedSegmentTintColor =
-        LCUpdaterTabCapsuleSelectedPillColor();
+    LCUpdaterTabCapsuleApplySwitcherAppearance(
+        switcher, container.traitCollection);
     [switcher setTitleTextAttributes:@{
         NSFontAttributeName :
             [UIFont systemFontOfSize:13
@@ -2330,20 +2462,25 @@ static void *LCUpdaterPluginTabsKVOContext =
     // iOS 26+ (resolved dynamically like the dock button:
     // the CI SDK predates UIGlassEffect), chrome material
     // with a subtle hairline below that. No opaque base
-    // and no tint: a single glass surface, switcher insets
-    // 3 on every side of the 44-high capsule. Width comes
-    // from the segment count (264 for four pages), centered
-    // and visibly narrower than the host tab bar.
-    UIView *capsule = [[UIView alloc] init];
+    // and no tint: a single glass surface like the host
+    // tab bar's, switcher insets 3 on every side of the
+    // 40-high capsule (hit area expands to the touch
+    // floor). Width comes from the segment count (264 for
+    // four pages), centered and visibly narrower than the
+    // host tab bar. Soft diffuse shadow, matching the
+    // host bar's float.
+    LCUpdaterTabCapsuleView *capsule =
+        [[LCUpdaterTabCapsuleView alloc] init];
+    capsule.hitTargetView = switcher;
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
     capsule.backgroundColor = [UIColor clearColor];
     capsule.layer.cornerRadius =
         (CGFloat)LCUpdaterTabCapsuleHeight / 2;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.shadowColor = [UIColor blackColor].CGColor;
-    capsule.layer.shadowOpacity = 0.18;
-    capsule.layer.shadowRadius = 12;
-    capsule.layer.shadowOffset = CGSizeMake(0, 4);
+    capsule.layer.shadowOpacity = 0.12;
+    capsule.layer.shadowRadius = 16;
+    capsule.layer.shadowOffset = CGSizeMake(0, 6);
     UIVisualEffectView *material = nil;
     if (@available(iOS 26.0, *)) {
         Class glassClass = NSClassFromString(@"UIGlassEffect");

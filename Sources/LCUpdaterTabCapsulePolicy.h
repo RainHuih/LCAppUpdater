@@ -18,8 +18,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Capsule height: 44, the HIG touch floor. The segmented
-/// control inside insets 3pt on every side.
+/// Capsule visual height: 40, slimmer than the host tab
+/// bar so the two bars keep their hierarchy. The hit area
+/// expands past the visual bounds to stay at the 44pt
+/// touch floor; the segmented control inside insets 3pt
+/// on every side.
 extern const double LCUpdaterTabCapsuleHeight;
 /// Gap between the capsule bottom and the host tab bar top,
 /// and between the toast bottom and the capsule top.
@@ -44,7 +47,7 @@ double LCUpdaterTabCapsuleBottomOffset(double hostBarOverlap,
 /// the last row rests clear of both the capsule and the
 /// host bar: the pre-capsule overlap clearance (bar top
 /// +12, less whatever the safe area already covers) plus
-/// capsule height and one gap (44 + 12 = 56).
+/// capsule height and one gap (40 + 12 = 52).
 double LCUpdaterTabCapsuleContentExtraInset(double hostBarOverlap,
                                             double safeAreaBottom);
 

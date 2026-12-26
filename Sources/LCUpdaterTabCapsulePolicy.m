@@ -4,7 +4,7 @@
 #import "LCUpdaterTabCapsulePolicy.h"
 #import <math.h>
 
-const double LCUpdaterTabCapsuleHeight = 44.0;
+const double LCUpdaterTabCapsuleHeight = 40.0;
 const double LCUpdaterTabCapsuleGap = 12.0;
 
 double LCUpdaterTabCapsuleWidth(NSUInteger segmentCount) {
