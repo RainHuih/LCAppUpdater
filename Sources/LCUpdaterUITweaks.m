@@ -1316,9 +1316,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// the (floating, iOS 26) tab bar and ends up underneath it, so
 /// batch actions live in our own bar pinned above the tab bar.
 - (void)showBatchBar {
-    [self removeBatchBar];
+    // Replacing an existing bar must not flash the tab
+    // capsule back in between: only the final state posts.
+    [self removeBatchBarNotifyingCapsule:NO];
     UIView *host = ((UIViewController *)LCUpdaterPluginContainer(self)).view ?: self.navigationController.view;
     if (!host) {
+        [self postBatchBarVisibility:NO];
         return;
     }
     UIView *bar = [[UIView alloc] init];
@@ -1354,18 +1357,34 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     [host addSubview:bar];
     _batchBar = bar;
     // Modal sheet: plugin tab bar visible, bar sits above it.
-    // Native container: no inner bar; host safe area (fed by
-    // the native container's overlap inset) is the bottom.
+    // Native container: the floating tab capsule owns the
+    // spot above the host bar; the batch bar takes its exact
+    // place while the capsule fades out. The host safe area
+    // already includes capsule clearance, so anchoring there
+    // would stack the bar a capsule-height too high.
     UITabBar *tabBar = [LCUpdaterPluginContainer(self)
         isKindOfClass:[UITabBarController class]]
         ? ((UITabBarController *)LCUpdaterPluginContainer(self)).tabBar
         : nil;
-    NSLayoutYAxisAnchor *bottomAnchor =
-        (tabBar && !tabBar.hidden) ? tabBar.topAnchor : host.safeAreaLayoutGuide.bottomAnchor;
+    CGFloat capsuleOffset = tabBar
+        ? 0
+        : LCUpdaterTabCapsuleBottomOffsetInView(host);
+    NSLayoutYAxisAnchor *bottomAnchor;
+    CGFloat bottomConstant;
+    if (tabBar && !tabBar.hidden) {
+        bottomAnchor = tabBar.topAnchor;
+        bottomConstant = -10;
+    } else if (capsuleOffset > 0) {
+        bottomAnchor = host.bottomAnchor;
+        bottomConstant = -capsuleOffset;
+    } else {
+        bottomAnchor = host.safeAreaLayoutGuide.bottomAnchor;
+        bottomConstant = -10;
+    }
     [NSLayoutConstraint activateConstraints:@[
         [bar.leadingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.leadingAnchor constant:16],
         [bar.trailingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.trailingAnchor constant:-16],
-        [bar.bottomAnchor constraintEqualToAnchor:bottomAnchor constant:-10],
+        [bar.bottomAnchor constraintEqualToAnchor:bottomAnchor constant:bottomConstant],
         [stack.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
         [stack.topAnchor constraintEqualToAnchor:bar.topAnchor constant:6],
@@ -1373,6 +1392,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     ]];
     [host bringSubviewToFront:bar];
     [self updateBatchBarInset];
+    [self postBatchBarVisibility:YES];
+}
+- (void)postBatchBarVisibility:(BOOL)visible {
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:
+            LCUpdaterTweaksBatchBarVisibilityDidChangeNotification
+                      object:self
+                    userInfo:@{@"visible" : @(visible)}];
 }
 /// Keep the last rows reachable above the floating bar. The inset
 /// follows the bar's measured height (it grows at large Dynamic
@@ -1463,6 +1490,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
 }
 - (void)removeBatchBar {
+    [self removeBatchBarNotifyingCapsule:YES];
+}
+- (void)removeBatchBarNotifyingCapsule:(BOOL)notify {
+    BOOL hadBar = _batchBar != nil;
     [_batchBar removeFromSuperview];
     _batchBar = nil;
     _batchEnableButton = nil;
@@ -1470,6 +1501,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _batchCountLabel = nil;
     _batchBarContentInset = 0;
     [self applyBottomContentInset];
+    if (notify && hadBar) {
+        [self postBatchBarVisibility:NO];
+    }
 }
 - (void)beginBatchSelect {
     if (self.isEditing || _backingUp || ![self hasSelectableTweaks]) {

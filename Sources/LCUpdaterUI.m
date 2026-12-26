@@ -9143,13 +9143,17 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
                                      constant:-16],
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
-        // Sit just above the floating tab bar pill.
-        // -52 (was -72, before that -88): Hui asked lower
-        // again; this hugs the pill's top edge without
-        // covering it.
+        // Sit just above the floating tab bar pill, or
+        // above the tab capsule while it is visible over
+        // this hierarchy. -52 (was -72, before that -88):
+        // Hui asked lower again; that hugs the pill's top
+        // edge without covering it. The capsule case is
+        // measured from its real frame, not hardcoded.
         [toast.bottomAnchor
             constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
-                           constant:-52],
+                           constant:
+                               LCUpdaterToastBottomConstantForHostView(
+                                   hostView)],
         [toast.topAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],

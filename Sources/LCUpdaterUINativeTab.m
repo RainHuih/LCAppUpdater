@@ -3,6 +3,101 @@
 
 #import "LCUpdaterUIInternal.h"
 
+#pragma mark - Floating tab capsule registry
+
+NSString *const
+    LCUpdaterTweaksBatchBarVisibilityDidChangeNotification =
+        @"LCUpdaterTweaksBatchBarVisibilityDidChange";
+
+/// The one live tab capsule (native container only; the
+/// modal manager keeps its own tab bar and never registers).
+/// Weak: the container owns the view, and a rebuilt
+/// container re-registers its own capsule.
+static __weak UIView *LCUpdaterRegisteredTabCapsuleView;
+static BOOL LCUpdaterTabCapsuleHiddenForBatchBar;
+
+void LCUpdaterRegisterTabCapsuleView(UIView *view) {
+    LCUpdaterRegisteredTabCapsuleView = view;
+    if (!view) {
+        LCUpdaterTabCapsuleHiddenForBatchBar = NO;
+    }
+}
+
+void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden) {
+    LCUpdaterTabCapsuleHiddenForBatchBar = hidden;
+}
+
+/// Whether the capsule and hostView live in the same view
+/// hierarchy branch: the capsule's container is an ancestor
+/// of hostView (page content, batch bar host) or hostView
+/// is an ancestor of the capsule (window root). A modal
+/// sheet over the overlay shares the window but neither
+/// ancestry, so its toast / batch bar ignore the capsule
+/// floating underneath the sheet.
+static BOOL LCUpdaterTabCapsuleSharesHierarchy(UIView *capsule,
+                                               UIView *hostView) {
+    if (!capsule || !hostView || !capsule.window ||
+        capsule.window != hostView.window ||
+        !capsule.superview) {
+        return NO;
+    }
+    for (UIView *view = hostView; view; view = view.superview) {
+        if (view == capsule.superview) {
+            return YES;
+        }
+    }
+    for (UIView *view = capsule; view; view = view.superview) {
+        if (view == hostView) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Capsule rect in hostView coordinates, derived from
+/// center + bounds so the hide animation's slide transform
+/// never shifts the measured spot.
+static CGRect LCUpdaterTabCapsuleRectInView(UIView *capsule,
+                                            UIView *hostView) {
+    CGRect rect = CGRectMake(
+        capsule.center.x - CGRectGetWidth(capsule.bounds) / 2,
+        capsule.center.y - CGRectGetHeight(capsule.bounds) / 2,
+        CGRectGetWidth(capsule.bounds),
+        CGRectGetHeight(capsule.bounds));
+    return [capsule.superview convertRect:rect toView:hostView];
+}
+
+CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
+    UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
+    if (!LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView)) {
+        return 0;
+    }
+    CGRect rect = LCUpdaterTabCapsuleRectInView(capsule, hostView);
+    CGFloat offset =
+        CGRectGetHeight(hostView.bounds) - CGRectGetMaxY(rect);
+    return offset > 0 ? offset : 0;
+}
+
+CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
+    UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
+    // Visible, or faded out for the batch bar occupying
+    // the same spot: either way the toast goes above it.
+    // A detail-push fade-out leaves the spot empty.
+    BOOL visible = capsule != nil &&
+        ((!capsule.hidden && capsule.alpha > 0.01) ||
+         LCUpdaterTabCapsuleHiddenForBatchBar) &&
+        LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView);
+    CGFloat topFromBottom = 0;
+    if (visible) {
+        CGRect rect =
+            LCUpdaterTabCapsuleRectInView(capsule, hostView);
+        topFromBottom =
+            CGRectGetHeight(hostView.bounds) - CGRectGetMinY(rect);
+    }
+    return (CGFloat)LCUpdaterTabCapsuleToastBottomConstant(
+        topFromBottom, hostView.safeAreaInsets.bottom, visible);
+}
+
 #pragma mark - Sources Overlay entry
 
 /// One host tab filtered out by Hide Tweaks, retained so
@@ -129,14 +224,28 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 @end
 
-@interface LCUpdaterNativeTabViewController : UIViewController
+@interface LCUpdaterNativeTabViewController
+    : UIViewController <UINavigationControllerDelegate>
 @property (nonatomic, strong, nullable) LCUpdaterPageContainerViewController *pluginTabs;
 @property (nonatomic, strong, nullable) UISegmentedControl *pageSwitcher;
+/// Floating capsule wrapping pageSwitcher above the host
+/// tab bar; bottom offset is driven from
+/// viewDidLayoutSubviews off the measured bar overlap.
+@property (nonatomic, strong, nullable) UIView *tabCapsuleView;
+@property (nonatomic, strong, nullable)
+    NSLayoutConstraint *tabCapsuleBottomConstraint;
 @property (nonatomic, assign) NSUInteger initialInternalIndex;
 @property (nonatomic, copy, nullable) void (^onFirstAppear)(LCUpdaterNativeTabViewController *controller);
 @property (nonatomic, assign) BOOL observingPluginTabs;
+/// Capsule visibility inputs / applied state. The capsule
+/// hides on a pushed detail page and while the Tweaks
+/// batch bar owns its spot.
+@property (nonatomic, assign) BOOL tabCapsuleHiddenForBatchBar;
+@property (nonatomic, assign) BOOL tabCapsuleCurrentlyHidden;
+@property (nonatomic, assign) BOOL tabCapsuleVisibilityApplied;
 - (void)syncPageSwitcher;
 - (void)observePluginTabs;
+- (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
 @end
 
 @implementation LCUpdaterNativeTabViewController
@@ -154,8 +263,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         addObserver:self selector:@selector(forceRedraw)
                name:UIApplicationDidBecomeActiveNotification
              object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(batchBarVisibilityDidChange:)
+               name:LCUpdaterTweaksBatchBarVisibilityDidChangeNotification
+             object:nil];
 }
 - (void)dealloc {
+    if (LCUpdaterRegisteredTabCapsuleView == _tabCapsuleView) {
+        LCUpdaterRegisterTabCapsuleView(nil);
+    }
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     if (_observingPluginTabs) {
         [_pluginTabs removeObserver:self
@@ -171,19 +288,59 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     if (!_pluginTabs) { return; }
     // Floating host tab bar overlays content; safe area alone
     // does not always cover it (Settings rows slid under the
-    // bar in beta.11 videos). Measure the bar and feed the
-    // uncovered overlap as bottom additional safe area.
+    // bar in beta.11 videos). Measure the bar once and drive
+    // both bottom consumers from it, single writer: the
+    // capsule rests one gap above the bar top, and the page
+    // container's bottom additional safe area clears the
+    // capsule plus the bar so the last row stays reachable.
+    // The inset stays constant while the capsule is faded
+    // out (detail push / batch bar): shrinking it mid-push
+    // would relayout the incoming page under the transition.
     CGFloat overlap =
         LCUpdaterTabBarOverlapInView(self.view, _pluginTabs.view);
-    // +12 so the last row rests clear of the floating bar,
-    // not flush under its top edge (overlay screenshot).
-    CGFloat extra = overlap > 0
-        ? MAX(0, overlap + 12 - self.view.safeAreaInsets.bottom)
-        : 0;
+    CGFloat safeBottom = self.view.safeAreaInsets.bottom;
+    CGFloat extra = (CGFloat)LCUpdaterTabCapsuleContentExtraInset(
+        overlap, safeBottom);
     if (fabs(_pluginTabs.additionalSafeAreaInsets.bottom - extra) > 0.5) {
         UIEdgeInsets insets = _pluginTabs.additionalSafeAreaInsets;
         insets.bottom = extra;
         _pluginTabs.additionalSafeAreaInsets = insets;
+    }
+    if (_tabCapsuleBottomConstraint) {
+        CGFloat constant =
+            -(CGFloat)LCUpdaterTabCapsuleBottomOffset(overlap,
+                                                      safeBottom);
+        if (fabs(_tabCapsuleBottomConstraint.constant - constant) > 0.5) {
+            _tabCapsuleBottomConstraint.constant = constant;
+        }
+    }
+    // Shadow path follows the capsule size (rotation) so
+    // scrolling content under the blur does not force an
+    // offscreen shadow render every frame.
+    if (_tabCapsuleView &&
+        CGRectGetWidth(_tabCapsuleView.bounds) > 0) {
+        UIBezierPath *path = [UIBezierPath
+            bezierPathWithRoundedRect:_tabCapsuleView.bounds
+                         cornerRadius:
+                             (CGFloat)LCUpdaterTabCapsuleHeight / 2];
+        if (!_tabCapsuleView.layer.shadowPath ||
+            !CGPathEqualToPath(_tabCapsuleView.layer.shadowPath,
+                               path.CGPath)) {
+            _tabCapsuleView.layer.shadowPath = path.CGPath;
+        }
+    }
+}
+- (void)traitCollectionDidChange:
+    (UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    // Hairline border is a CGColor snapshot; refresh it when
+    // the appearance flips so dark/light stays correct.
+    if (_tabCapsuleView && previousTraitCollection &&
+        [self.traitCollection
+            hasDifferentColorAppearanceComparedToTraitCollection:
+                previousTraitCollection]) {
+        _tabCapsuleView.layer.borderColor =
+            [UIColor separatorColor].CGColor;
     }
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -194,6 +351,81 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         block(self);
     }
     [self syncPageSwitcher];
+    [self updateTabCapsuleVisibilityAnimated:NO];
+}
+- (void)batchBarVisibilityDidChange:(NSNotification *)note {
+    _tabCapsuleHiddenForBatchBar =
+        [note.userInfo[@"visible"] boolValue];
+    LCUpdaterSetTabCapsuleHiddenForBatchBar(
+        _tabCapsuleHiddenForBatchBar);
+    [self updateTabCapsuleVisibilityAnimated:YES];
+}
+/// Fade + slide the capsule out while a detail page is
+/// pushed or the Tweaks batch bar owns its spot, restore
+/// it at the root. Depth reads the selected page only:
+/// a background page pushing programmatically must not
+/// hide the capsule over the page being read; switching
+/// to that page re-evaluates via syncPageSwitcher.
+- (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated {
+    if (!_tabCapsuleView || !_pluginTabs) {
+        return;
+    }
+    UIViewController *page = _pluginTabs.selectedViewController;
+    NSUInteger depth =
+        [page isKindOfClass:[UINavigationController class]]
+            ? [(UINavigationController *)page viewControllers].count
+            : 1;
+    BOOL hide = LCUpdaterTabCapsuleShouldHide(
+        depth, _tabCapsuleHiddenForBatchBar);
+    if (_tabCapsuleVisibilityApplied &&
+        hide == _tabCapsuleCurrentlyHidden) {
+        return;
+    }
+    _tabCapsuleVisibilityApplied = YES;
+    _tabCapsuleCurrentlyHidden = hide;
+    _tabCapsuleView.userInteractionEnabled = !hide;
+    CGAffineTransform transform = hide
+        ? CGAffineTransformMakeTranslation(0, 16)
+        : CGAffineTransformIdentity;
+    if (!animated) {
+        _tabCapsuleView.alpha = hide ? 0 : 1;
+        _tabCapsuleView.transform = transform;
+        _tabCapsuleView.hidden = hide;
+        return;
+    }
+    if (!hide) {
+        _tabCapsuleView.hidden = NO;
+    }
+    [UIView animateWithDuration:0.25
+                     animations:^{
+        self->_tabCapsuleView.alpha = hide ? 0 : 1;
+        self->_tabCapsuleView.transform = transform;
+    } completion:^(BOOL finished) {
+        if (finished && hide &&
+            self->_tabCapsuleCurrentlyHidden) {
+            self->_tabCapsuleView.hidden = YES;
+        }
+    }];
+}
+- (void)navigationController:
+            (UINavigationController *)navigationController
+      willShowViewController:(__unused UIViewController *)viewController
+                    animated:(BOOL)animated {
+    if (navigationController ==
+        _pluginTabs.selectedViewController) {
+        [self updateTabCapsuleVisibilityAnimated:animated];
+    }
+}
+- (void)navigationController:
+            (UINavigationController *)navigationController
+       didShowViewController:(__unused UIViewController *)viewController
+                    animated:(__unused BOOL)animated {
+    // Settles interactive pop cancel: willShow fired for
+    // the root, then the gesture cancelled back to detail.
+    if (navigationController ==
+        _pluginTabs.selectedViewController) {
+        [self updateTabCapsuleVisibilityAnimated:YES];
+    }
 }
 - (void)syncPageSwitcher {
     if (!_pageSwitcher || !_pluginTabs) {
@@ -222,6 +454,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             [_pageSwitcher setTitle:title forSegmentAtIndex:(NSInteger)i];
         }
     }
+    // Page switch lands instantly, so the capsule state for
+    // the incoming page's stack depth applies instantly too
+    // (no fade floating over a pushed detail page).
+    [self updateTabCapsuleVisibilityAnimated:NO];
 }
 - (void)pageSwitcherChanged:(UISegmentedControl *)sender {
     if (!_pluginTabs ||
@@ -1637,8 +1873,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     // Native mode: plain page container, no inner tab bar
     // controller at all (beta.13; nested hidden-bar tab
     // controller ghosted stale pages). Four pages switch via
-    // a top segmented control; content pins to the container
-    // bottom (host safe area excludes the native tab bar).
+    // a segmented control floating in a capsule above the
+    // host tab bar (thumb reach; the top switcher was out of
+    // reach and read as a second navigation layer). Content
+    // pins to the container edges; the bottom additional
+    // safe area clears capsule + host bar.
     LCUpdaterPageContainerViewController *tabs =
         [[LCUpdaterPageContainerViewController alloc] init];
     tabs.restorationIdentifier = @"LCUpdaterRoot";
@@ -1663,26 +1902,99 @@ static void *LCUpdaterPluginTabsKVOContext =
                  action:@selector(pageSwitcherChanged:)
        forControlEvents:UIControlEventValueChanged];
     container.pageSwitcher = switcher;
+    // Capsule: outer view carries shadow + hairline, the
+    // blur clips inside it, the switcher insets 4 on every
+    // side (52 = 44 + 4 + 4). Width caps at 420 centered;
+    // on a phone the 16pt side margins bind first, which
+    // still fits Installed/Browse/Tweaks/Settings.
+    UIView *capsule = [[UIView alloc] init];
+    capsule.translatesAutoresizingMaskIntoConstraints = NO;
+    capsule.layer.cornerRadius =
+        (CGFloat)LCUpdaterTabCapsuleHeight / 2;
+    capsule.layer.cornerCurve = kCACornerCurveContinuous;
+    capsule.layer.borderWidth = 1.0 / UIScreen.mainScreen.scale;
+    capsule.layer.borderColor = [UIColor separatorColor].CGColor;
+    capsule.layer.shadowColor = [UIColor blackColor].CGColor;
+    capsule.layer.shadowOpacity = 0.18;
+    capsule.layer.shadowRadius = 12;
+    capsule.layer.shadowOffset = CGSizeMake(0, 4);
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    blur.translatesAutoresizingMaskIntoConstraints = NO;
+    blur.layer.cornerRadius =
+        (CGFloat)LCUpdaterTabCapsuleHeight / 2;
+    blur.layer.cornerCurve = kCACornerCurveContinuous;
+    blur.clipsToBounds = YES;
+    [capsule addSubview:blur];
+    [blur.contentView addSubview:switcher];
+    container.tabCapsuleView = capsule;
+    LCUpdaterRegisterTabCapsuleView(capsule);
+    LCUpdaterSetTabCapsuleHiddenForBatchBar(
+        container.tabCapsuleHiddenForBatchBar);
+    // Detail push/pop drives capsule visibility; no other
+    // code owns these navigation delegates.
+    for (UIViewController *page in tabs.viewControllers) {
+        if ([page isKindOfClass:[UINavigationController class]]) {
+            [(UINavigationController *)page setDelegate:container];
+        }
+    }
     // Tweaks "+" lives beside its search field (beta.15, like
     // Browse), not in the switcher row.
     [container addChildViewController:tabs];
     tabs.view.translatesAutoresizingMaskIntoConstraints = NO;
     [container.view addSubview:tabs.view];
-    [container.view addSubview:switcher];
-    UILayoutGuide *safe = container.view.safeAreaLayoutGuide;
+    [container.view addSubview:capsule];
+    NSLayoutConstraint *capsuleBottom = [capsule.bottomAnchor
+        constraintEqualToAnchor:container.view.bottomAnchor
+                       constant:-12];
+    container.tabCapsuleBottomConstraint = capsuleBottom;
+    NSLayoutConstraint *capsuleWidth = [capsule.widthAnchor
+        constraintEqualToConstant:420];
+    capsuleWidth.priority = 999;
     [NSLayoutConstraint activateConstraints:@[
-        [switcher.topAnchor constraintEqualToAnchor:safe.topAnchor
-                                            constant:8],
-        [switcher.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor
-                                                constant:16],
-        [switcher.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor
-                                                 constant:-16],
-        [switcher.heightAnchor constraintEqualToConstant:36],
-        [tabs.view.topAnchor constraintEqualToAnchor:switcher.bottomAnchor
-                                            constant:8],
-        [tabs.view.leadingAnchor constraintEqualToAnchor:container.view.leadingAnchor],
-        [tabs.view.trailingAnchor constraintEqualToAnchor:container.view.trailingAnchor],
-        [tabs.view.bottomAnchor constraintEqualToAnchor:container.view.bottomAnchor],
+        [tabs.view.topAnchor
+            constraintEqualToAnchor:container.view.topAnchor],
+        [tabs.view.leadingAnchor
+            constraintEqualToAnchor:container.view.leadingAnchor],
+        [tabs.view.trailingAnchor
+            constraintEqualToAnchor:container.view.trailingAnchor],
+        [tabs.view.bottomAnchor
+            constraintEqualToAnchor:container.view.bottomAnchor],
+        [capsule.centerXAnchor
+            constraintEqualToAnchor:container.view.centerXAnchor],
+        [capsule.leadingAnchor
+            constraintGreaterThanOrEqualToAnchor:
+                container.view.leadingAnchor
+                                        constant:16],
+        [capsule.trailingAnchor
+            constraintLessThanOrEqualToAnchor:
+                container.view.trailingAnchor
+                                     constant:-16],
+        capsuleWidth,
+        [capsule.heightAnchor
+            constraintEqualToConstant:
+                (CGFloat)LCUpdaterTabCapsuleHeight],
+        capsuleBottom,
+        [blur.topAnchor constraintEqualToAnchor:capsule.topAnchor],
+        [blur.leadingAnchor
+            constraintEqualToAnchor:capsule.leadingAnchor],
+        [blur.trailingAnchor
+            constraintEqualToAnchor:capsule.trailingAnchor],
+        [blur.bottomAnchor
+            constraintEqualToAnchor:capsule.bottomAnchor],
+        [switcher.topAnchor
+            constraintEqualToAnchor:blur.contentView.topAnchor
+                           constant:4],
+        [switcher.leadingAnchor
+            constraintEqualToAnchor:blur.contentView.leadingAnchor
+                           constant:4],
+        [switcher.trailingAnchor
+            constraintEqualToAnchor:blur.contentView.trailingAnchor
+                           constant:-4],
+        [switcher.bottomAnchor
+            constraintEqualToAnchor:blur.contentView.bottomAnchor
+                           constant:-4],
     ]];
     [tabs didMoveToParentViewController:container];
     [container observePluginTabs];

@@ -20,6 +20,7 @@
 #import "LCUpdaterGistSync.h"
 #import "LCUpdaterRangeDownloadPolicy.h"
 #import "LCUpdaterBadgePolicy.h"
+#import "LCUpdaterTabCapsulePolicy.h"
 #import "LCUpdaterFollowPolicy.h"
 #import "LCUpdaterIPAInfo.h"
 #import "LCUpdaterLocalization.h"
@@ -270,6 +271,35 @@ void LCUpdaterSyncRootNavigationBar(UIViewController * _Nullable controller, BOO
 CGFloat LCUpdaterTabBarOverlapInView(UIView * _Nullable hostView,
                                      UIView * _Nullable excludedSubtree);
 void LCUpdaterForceRedrawView(UIView * _Nullable view);
+/// Floating tab capsule (page switcher above the host tab
+/// bar). The native container registers its capsule view so
+/// the toast and the Tweaks batch bar can measure the real
+/// capsule frame instead of hardcoding offsets; geometry
+/// decisions live in LCUpdaterTabCapsulePolicy.
+void LCUpdaterRegisterTabCapsuleView(UIView * _Nullable view);
+/// Whether the capsule is currently faded out for the
+/// Tweaks batch bar (which occupies its spot). Toast
+/// placement treats that spot as occupied; a detail-push
+/// fade-out does not.
+void LCUpdaterSetTabCapsuleHiddenForBatchBar(BOOL hidden);
+/// Distance from hostView's bottom edge to the capsule's
+/// bottom edge, or 0 when no capsule shares hostView's
+/// hierarchy (modal manager, other window). Frame-based:
+/// reported even while the capsule is faded out for a
+/// detail push, so the batch bar can take its exact spot.
+CGFloat LCUpdaterTabCapsuleBottomOffsetInView(
+    UIView * _Nullable hostView);
+/// Toast bottom constraint constant for a toast attaching
+/// to hostView: above the capsule while it is visible in
+/// the same hierarchy, the settled -52 otherwise.
+CGFloat LCUpdaterToastBottomConstantForHostView(
+    UIView * _Nullable hostView);
+/// Posted by the Tweaks page when its batch selection bar
+/// appears / disappears; userInfo carries @"visible".
+/// The native container hides the tab capsule while the
+/// batch bar owns the same spot.
+extern NSString *const
+    LCUpdaterTweaksBatchBarVisibilityDidChangeNotification;
 UIButton *LCUpdaterMakePlusButton(NSString *label);
 /// Plus button sized/styled to sit inside LCUpdaterGroupedIconCapsule.
 UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label);
