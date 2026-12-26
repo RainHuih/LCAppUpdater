@@ -1318,16 +1318,16 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         [_selected removeAllObjects];
         NSMutableString *message = [NSMutableString stringWithFormat:
             @"%@", LCLocalizedFormat(
-                @"Freed %@.", LCFormatSize(@(totalFreed)) ?: @"0")];
+                @"Freed %@", LCFormatSize(@(totalFreed)) ?: @"0")];
         if (totalKept > 0) {
-            [message appendFormat:@"\n%@",
-                LCLocalizedFormat(@"%lu protected items were kept.",
+            [message appendFormat:@" · %@",
+                LCLocalizedFormat(@"%lu kept",
                                   (unsigned long)totalKept)];
         }
         if (totalFailed > 0) {
-            [message appendFormat:@"\n%@",
+            [message appendFormat:@" · %@",
                 LCLocalizedFormat(
-                    @"%lu items could not be deleted.",
+                    @"%lu not deleted",
                     (unsigned long)totalFailed)];
         }
         LCUpdaterShowToastOnController(self, message,

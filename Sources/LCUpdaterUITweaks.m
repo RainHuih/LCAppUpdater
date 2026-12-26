@@ -1773,9 +1773,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             controller->_backingUp = NO;
             controller->_menuItem.enabled = !controller.isEditing;
             NSString *message = failed
-                ? LCLocalizedFormat(@"Backed up tweaks: %lu. Failed: %lu",
+                ? LCLocalizedFormat(@"Backed up %lu · failed %lu",
                                     (unsigned long)count, (unsigned long)failed)
-                : LCLocalizedFormat(@"Backed up tweaks: %lu", (unsigned long)count);
+                : LCLocalizedFormat(@"Backed up %lu", (unsigned long)count);
             LCUpdaterShowToastOnController(controller, message,
                 failed ? LCUpdaterToastStyleWarning
                        : LCUpdaterToastStyleSuccess);

@@ -8933,18 +8933,25 @@ NSString *LCUpdaterSourceWarningText(
         displayMap ?: LCUpdaterSourceDisplayMap(snapshot);
     NSString *firstName =
         LCUpdaterDisplayIdentityForStatus(first, map).wideDisplayName;
+    // Toast-short (Hui 2026-12-26): name + state only, the
+    // stale-results detail stays on the source detail page.
+    // Long names middle-truncate so the state stays visible.
     if (warningCount == 1 && firstName.length) {
-        return LCLocalizedFormat(
-            @"%@ failed to load or is using cache; results may be stale",
-            firstName);
+        NSString *name = firstName;
+        if (name.length > 16) {
+            NSRange head = [name rangeOfComposedCharacterSequencesForRange:
+                NSMakeRange(0, 8)];
+            NSRange tail = [name rangeOfComposedCharacterSequencesForRange:
+                NSMakeRange(name.length - 7, 7)];
+            name = [NSString stringWithFormat:@"%@…%@",
+                [name substringWithRange:head],
+                [name substringWithRange:tail]];
+        }
+        return first.usedCache
+            ? LCLocalizedFormat(@"%@ · using cache", name)
+            : LCLocalizedFormat(@"%@ · load failed", name);
     }
-    if (firstName.length) {
-        return LCLocalizedFormat(
-            @"Sources failed or cached: %lu (%@ and others); results may be stale",
-            (unsigned long)warningCount, firstName);
-    }
-    return LCLocalizedFormat(
-        @"Sources failed or cached: %lu; results may be stale",
+    return LCLocalizedFormat(@"%lu sources failed · cache",
         (unsigned long)warningCount);
 }
 
@@ -9072,6 +9079,155 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     LCUpdaterToastAdvanceQueue();
 }
 
+
+/// Toast copy compression (Hui 2026-12-26): long sentences
+/// truncate mid-word in the 340pt pill. Map known long
+/// messages to noun+state shorts at presentation only —
+/// modal/status/log keep the full text, and the toast's
+/// accessibility label keeps the original. Keys are the
+/// English source strings; comparison goes through
+/// LCLocalized so both languages match.
+static NSString *LCUpdaterToastDisplayText(NSString *text) {
+    static NSDictionary<NSString *, NSString *> *exact;
+    static NSArray<NSArray<NSString *> *> *formats;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exact = @{
+            @"Checking for Updates…": @"Checking…",
+            @"Another operation is in progress. Please try again later.":
+                @"Busy, try later",
+            @"Enter an https API base URL without credentials, query, or fragment. The previous setting was kept.":
+                @"Invalid API URL",
+            @"Allow notifications for LiveContainer in system Settings to receive update alerts.":
+                @"Notifications off",
+            @"This GitHub repository is no longer in the source list. Go back and refresh.":
+                @"Repo removed · refresh",
+            @"That UDID does not look valid. Check it and try again.":
+                @"Invalid UDID",
+            @"Unlocked. Refresh the source to download.":
+                @"Unlocked",
+            @"There is no log to export yet.": @"No log yet",
+            @"This tweak's update source changed. Please check for updates again.":
+                @"Source changed · recheck",
+            @"Invalid repository name. Enter owner/repo or a GitHub repository URL.":
+                @"Invalid repo name",
+            @"Configure a GitHub token first (Settings > GitHub > Edit), then enable Cloud Sync.":
+                @"Token needed first",
+            @"Configure a token first, then verify the connection.":
+                @"Token needed first",
+            @"GitHub returned incomplete account information. Please try again later.":
+                @"Account info incomplete",
+            @"The token belongs to a different account than the configured one. Check the account or token.":
+                @"Token account mismatch",
+            @"Takes effect the next time the app launches.":
+                @"Next launch",
+            @"Language applies the next time the plugin is opened.":
+                @"Language: next open",
+            @"A GitHub token is required for Cloud Sync.":
+                @"Token needed for sync",
+            @"The GitHub token was rejected. Check the token in Settings.":
+                @"Token rejected",
+            @"The GitHub token cannot access Gists. Give the token the Gist permission and try again.":
+                @"Token lacks Gist access",
+            @"GitHub rate limit reached. Cloud Sync will retry later.":
+                @"Rate limited · retry later",
+            @"Cloud Sync could not reach GitHub. Check the connection and try again.":
+                @"Sync: no connection",
+            @"The sync password is wrong, or the cloud copy was changed on another device.":
+                @"Wrong sync password",
+            @"The sync password is too weak.": @"Password too weak",
+            @"There is no cloud merge waiting for confirmation. Enable Cloud Sync again.":
+                @"No merge pending",
+            @"The cloud copy is not valid sync data.":
+                @"Cloud copy invalid",
+            @"The sync data is too large.": @"Sync data too large",
+            @"Another device's clock is far ahead. Its timestamps were limited during sync.":
+                @"Clock skew limited",
+            @"The sync key is unavailable on this device. Enable Cloud Sync again with your password.":
+                @"Sync key unavailable",
+            @"Some synced settings could not be applied on this device.":
+                @"Some settings not applied",
+            @"Cloud Sync is off, but the cloud copy could not be deleted.":
+                @"Off · cloud copy kept",
+            @"Cloud Sync failed. Please try again.": @"Sync failed",
+            @"The sync data has too many entries. Cloud Sync stopped so entries are not deleted.":
+                @"Too many sync entries",
+            @"The cloud copy is in a public Gist. Cloud Sync only uses a private Gist; delete the public copy or reset Cloud Sync.":
+                @"Public Gist copy found",
+            @"Multiple cloud sync copies were found. The most recently updated private copy is used.":
+                @"Multiple sync copies",
+            @"The sync key could not be saved in the Keychain. It is kept in memory only, so you will need your password after restarting the app.":
+                @"Key in memory only",
+            @"Cloud Sync is off, but the saved sync key could not be removed from the Keychain.":
+                @"Off · key kept",
+            @"The cloud copy was not found for this GitHub account. Check the token account, then enable Cloud Sync again to create a new copy.":
+                @"Cloud copy not found",
+            @"Settings changed during sync and will be pushed on the next sync.":
+                @"Changes push next sync",
+            @"Some changes on this device were overwritten by newer changes from another device during sync.":
+                @"Newer changes won",
+            @"The cloud copy could not be verified after pushing. Cloud Sync will check again on the next sync.":
+                @"Sync verify pending",
+            @"The new cloud copy is in use, but an older cloud copy could not be deleted and may still open with the old password. Delete the older LCAppUpdater sync Gist in GitHub, or change the password again.":
+                @"Old cloud copy remains",
+        };
+        formats = @[
+            @[@"No repository matching %@ was found on GitHub.",
+              @"No match: %@"],
+            @[@"Connected, current account: %@", @"Connected: %@"],
+            @[@"The cloud copy contains sync entries this version cannot read (%@). Cloud Sync stopped so they are not deleted.",
+              @"Unreadable sync entries"],
+            @[@"A local sync entry cannot be synced (%@) and also exists in the cloud copy. Cloud Sync stopped so neither copy is overwritten.",
+              @"Sync entry conflict"],
+            @[@"A local sync entry cannot be synced and was left out (%@). It stays on this device only.",
+              @"Entry left out of sync"],
+            @[@"The sync data is too large. Largest: %@. Remove some synced items and try again.",
+              @"Sync data too large"],
+        ];
+    });
+    for (NSString *key in exact) {
+        if ([text isEqualToString:LCLocalized(key)]) {
+            return LCLocalized(exact[key]);
+        }
+    }
+    for (NSArray<NSString *> *pair in formats) {
+        NSString *format = LCLocalized(pair[0]);
+        NSRange slot = [format rangeOfString:@"%@"];
+        if (slot.location == NSNotFound) { continue; }
+        NSString *head = [format substringToIndex:slot.location];
+        NSString *tail = [format substringFromIndex:
+            slot.location + slot.length];
+        if (head.length && [text hasPrefix:head] &&
+            (!tail.length || [text hasSuffix:tail]) &&
+            text.length >= head.length + tail.length) {
+            NSString *detail = [text substringWithRange:NSMakeRange(
+                head.length,
+                text.length - head.length - tail.length)];
+            if (detail.length > 14) {
+                NSRange cut = [detail
+                    rangeOfComposedCharacterSequencesForRange:
+                        NSMakeRange(0, 14)];
+                detail = [[detail substringWithRange:cut]
+                    stringByAppendingString:@"…"];
+            }
+            return LCLocalizedFormat(pair[1], detail);
+        }
+    }
+    // "Title: <long message>" success combos: compress the
+    // message half when it is a known long string.
+    NSRange colon = [text rangeOfString:@": "];
+    if (colon.location != NSNotFound && colon.location < 24) {
+        NSString *rest = [text substringFromIndex:
+            colon.location + colon.length];
+        NSString *shortRest = LCUpdaterToastDisplayText(rest);
+        if (![shortRest isEqualToString:rest]) {
+            return [NSString stringWithFormat:@"%@ · %@",
+                [text substringToIndex:colon.location], shortRest];
+        }
+    }
+    return text;
+}
+
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
                                       NSUInteger attempt) {
@@ -9122,7 +9278,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         [UIImageSymbolConfiguration
             configurationWithPointSize:18
                                weight:UIImageSymbolWeightSemibold];
-    config.title = text;
+    config.title = LCUpdaterToastDisplayText(text);
     config.titleLineBreakMode = NSLineBreakByTruncatingTail;
     config.contentInsets = NSDirectionalEdgeInsetsMake(10, 14, 10, 14);
     // Opaque dark capsule, white text, style shown by the

@@ -2850,8 +2850,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     [UIPasteboard generalPasteboard].string = text;
     NSString *shown = text;
-    if (text.length > 60) {
-        NSRange cut = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 60)];
+    if (text.length > 18) {
+        NSRange cut = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 18)];
         shown = [[text substringToIndex:cut.length] stringByAppendingString:@"…"];
     }
     LCUpdaterShowToastOnController(self,

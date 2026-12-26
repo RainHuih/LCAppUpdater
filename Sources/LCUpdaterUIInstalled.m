@@ -1603,11 +1603,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         LCUpdaterNotifyHaptic(YES);
         LCUpdaterRefreshAfterSourceChange();
         LCUpdaterShowToastOnController(controller,
-            [NSString stringWithFormat:@"%@, %@",
-                LCLocalizedFormat(@"Apps linked: %lu",
-                    (unsigned long)plan.links.count),
-                LCLocalizedFormat(@"Ambiguous (skipped): %lu",
-                    (unsigned long)plan.ambiguousCount)],
+            LCLocalizedFormat(@"Linked %lu · skipped %lu",
+                (unsigned long)plan.links.count,
+                (unsigned long)plan.ambiguousCount),
             LCUpdaterToastStyleSuccess);
     }];
     confirm.enabled = plan.links.count > 0;
