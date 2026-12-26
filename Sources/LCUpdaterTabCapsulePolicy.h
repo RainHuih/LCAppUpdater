@@ -52,28 +52,28 @@ double LCUpdaterTabCapsuleContentExtraInset(double hostBarOverlap,
                                             double safeAreaBottom);
 
 /// Toast bottom constraint constant relative to the host
-/// view's safe area bottom, derived deterministically
-/// from the same layout inputs that position the capsule
-/// itself — never by measuring the capsule view, which
-/// returned inf on device twice (Hui logs 2026-12-26)
-/// and dropped the toast onto fallbacks. Arithmetic:
-/// capsule bottom rests at BottomOffset(overlap, safe)
-/// above the container bottom (overlap + 12 gap), its
-/// top 40 higher, toast bottom 24 above that, expressed
-/// against the safe bottom:
-///   safe - (overlap + 12 + 40) - 24
-/// Hui device: overlap 100, safe 34 -> -142.
-/// `hostBarOverlap` < 0 means the container has not
-/// published layout inputs yet; the nominal floating-bar
-/// overlap 100 (66 bar + 34 safe) stands in until the
-/// first layout pass republishes. Only with no capsule
-/// registered at all does the toast clear the host tab
-/// bar pill at -120. While the Tweaks batch bar owns
-/// the capsule spot its top sits at least 16 above the
-/// capsule top (56 min height vs the capsule's 40, same
-/// bottom edge), so the toast raises 16 more.
+/// view's safe area bottom, anchored directly to the
+/// capsule resting top the owning container published in
+/// WINDOW coordinates from its own layout pass. No
+/// overlap arithmetic: the container's bottom edge is not
+/// the window's bottom edge (overlay sheet), so deriving
+/// the top from overlap+12+40 assumed a full-height
+/// container and overlapped the capsule on device
+/// (Hui 2026-12-26, -142). Toast bottom sits exactly 24
+/// above the published top (16 more while the batch bar
+/// owns the spot, its top standing 16 higher):
+///   constant = (capsuleTop - 24 - extra)
+///              - (hostHeight - safeAreaBottom)
+/// Concrete: top 700, host 852, safe 34 -> -142;
+/// top 666 (sheet container) -> -176, no overlap.
+/// `capsuleTop` NaN = container has not published yet:
+/// interim -188 (high, never overlapping) until the
+/// first publish snaps a visible toast into place.
+/// No capsule registered at all (modal / dock): -120,
+/// clear of the floating host bar pill.
 double LCUpdaterTabCapsuleToastBottomConstant(
-    double hostBarOverlap,
+    double capsuleTopWindowY,
+    double hostHeight,
     double safeAreaBottom,
     BOOL capsuleAvailable,
     BOOL batchBarVisible);

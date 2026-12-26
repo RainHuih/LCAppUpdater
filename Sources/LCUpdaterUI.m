@@ -9187,12 +9187,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.alpha = 0;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
-    // Sit 24 above the capsule top derived from the
-    // container's published layout inputs
-    // (overlap+12+40+24; measuring the capsule view
-    // returned inf on device twice), 16 more while the
-    // batch bar owns the spot, or clear of the host bar
-    // pill at -120 with no capsule registered. The
+    // Sit exactly 24 above the capsule resting top the
+    // owning container published in window coordinates
+    // (16 more while the batch bar owns the spot),
+    // interim -188 before first publish, or clear of
+    // the host bar pill at -120 with no capsule. The
     // stored constraint recomputes on container layout
     // / batch toggles, never on scroll-hide (fixed Y).
     LCUpdaterCurrentToastBottomConstraint = [toast.bottomAnchor

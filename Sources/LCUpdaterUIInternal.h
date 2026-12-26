@@ -309,18 +309,24 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(
 CGRect LCUpdaterTabCapsuleRestingRectInView(
     UIView * _Nullable hostView);
 /// Toast bottom constraint constant for a toast attaching
-/// to hostView, against its safe area bottom: 24 above
-/// the capsule top derived from published layout inputs
-/// (overlap+12+40+24; 16 more while the batch bar owns
-/// the spot), -120 when no capsule is registered.
+/// to hostView, against its safe area bottom: exactly 24
+/// above the capsule resting top the owning container
+/// published in window coordinates (16 more while the
+/// batch bar owns the spot), interim -188 before first
+/// publish, -120 when no capsule is registered.
+/// Batch-bar bottom constant against host.bottomAnchor
+/// landing its bottom on the capsule resting bottom
+/// (publishedTop + 40), NaN when unpublished.
 /// Diagnostic description of registered capsules (why
 /// measurement returned inf); position ignores it.
 NSString *LCUpdaterTabCapsuleDiagnosticDescription(
     UIView * _Nullable hostView);
 CGFloat LCUpdaterToastBottomConstantForHostView(
     UIView * _Nullable hostView);
+CGFloat LCUpdaterTabCapsuleBatchBarBottomConstantInView(
+    UIView * _Nullable hostView);
 /// Recompute the on-screen toast's bottom constant from
-/// published layout inputs. Called from the container's
+/// the published capsule top. Called from the container's
 /// layout pass; the resting spot never moves on
 /// scroll-hide, so this cannot make the toast jump.
 void LCUpdaterRefreshToastBottomConstant(void);

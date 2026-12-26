@@ -91,10 +91,23 @@ static __weak UIView *LCUpdaterRegisteredTabCapsuleView;
 static BOOL LCUpdaterTabCapsuleHiddenForBatchBar;
 /// Host-bar overlap last published by a native container's
 /// layout pass — the same input that sets the capsule's
-/// bottom constraint. Toast / batch-bar placement derives
-/// from it deterministically; measuring the capsule view
-/// returned inf on device twice. -1 = unpublished yet.
+/// bottom constraint. Kept for content inset / batch-bar
+/// fallback / diagnostics. -1 = unpublished yet.
 static CGFloat LCUpdaterPublishedHostBarOverlap = -1;
+/// Capsule resting top in WINDOW coordinates, published
+/// by the owning container from its own viewDidLayoutSubviews
+/// (it knows the capsule bottom constraint and its own
+/// frame; conversion starts from the container view
+/// itself, never from the capsule view — measuring that
+/// returned inf on device, and overlap arithmetic assumed
+/// the container bottom is the window bottom, which the
+/// overlay sheet falsified: toast overlapped at -142,
+/// Hui 2026-12-26). Toast bottom = this - 24 exactly.
+/// NaN = unpublished; toast holds interim -188 and snaps
+/// on first publish. Scroll-hide transform / hidden flag
+/// never move it: resting spot only.
+static CGFloat LCUpdaterPublishedCapsuleTopWindowY = NAN;
+static __weak id LCUpdaterCapsuleTopPublisher;
 static BOOL LCUpdaterTabCapsuleScrollHidden;
 
 void LCUpdaterRegisterTabCapsuleView(UIView *view) {
@@ -119,6 +132,39 @@ void LCUpdaterRegisterTabCapsuleView(UIView *view) {
             LCUpdaterTabCapsuleHiddenForBatchBar = NO;
             LCUpdaterTabCapsuleScrollHidden = NO;
         }
+    }
+}
+
+/// Publish / clear the capsule resting top. Called only
+/// from the owning container's layout (publish) and its
+/// disappear/dealloc (clear, publisher-checked so a
+/// sibling container's publish survives).
+static void LCUpdaterPublishCapsuleTopWindowY(
+    id publisher, CGFloat topWindowY, CGFloat overlap,
+    CGRect containerFrameInWindow, CGRect capsuleFrame) {
+    if (!isfinite(topWindowY)) { return; }
+    BOOL changed =
+        !isfinite(LCUpdaterPublishedCapsuleTopWindowY) ||
+        fabs(LCUpdaterPublishedCapsuleTopWindowY -
+             topWindowY) > 0.5;
+    LCUpdaterPublishedCapsuleTopWindowY = topWindowY;
+    LCUpdaterCapsuleTopPublisher = publisher;
+    if (changed) {
+        // Audit line: overlap input vs actual capsule
+        // frame — the pair whose disagreement (container
+        // bottom != window bottom) caused the overlap.
+        LCUpdaterLog(
+            @"CapsuleTop publish top=%.1f overlap=%.1f "
+            @"containerInWindow=%@ capsuleFrame=%@",
+            topWindowY, overlap,
+            NSStringFromCGRect(containerFrameInWindow),
+            NSStringFromCGRect(capsuleFrame));
+    }
+}
+static void LCUpdaterClearCapsuleTop(id publisher) {
+    if (LCUpdaterCapsuleTopPublisher == publisher) {
+        LCUpdaterPublishedCapsuleTopWindowY = NAN;
+        LCUpdaterCapsuleTopPublisher = nil;
     }
 }
 
@@ -438,9 +484,11 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
 NSString *LCUpdaterTabCapsuleDiagnosticDescription(
     UIView *hostView) {
     NSMutableString *text = [NSMutableString stringWithFormat:
-        @"registered=%lu overlap=%.1f hostWindow=%@",
+        @"registered=%lu overlap=%.1f publishedTop=%.1f "
+        @"hostWindow=%@",
         (unsigned long)LCUpdaterRegisteredTabCapsuleViews.count,
         LCUpdaterPublishedHostBarOverlap,
+        LCUpdaterPublishedCapsuleTopWindowY,
         hostView.window ? @"yes" : @"no"];
     for (UIView *capsule in
          LCUpdaterRegisteredTabCapsuleViews) {
@@ -478,24 +526,51 @@ CGRect LCUpdaterTabCapsuleRestingRectInView(UIView *hostView) {
 }
 
 CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
-    // Fixed Y (Hui 2026-12-26): the toast always sits
-    // above the capsule's RESTING spot, whether the
-    // capsule is currently shown, scroll-hidden, or faded
-    // for a detail push. Following capsule visibility
-    // made the toast jump up/down while scrolling. The
-    // batch bar is the one exception: it replaces the
-    // capsule in the same spot and stands taller, so the
-    // toast raises past its top instead (policy).
-    // Deterministic: container-published overlap + policy
-    // arithmetic (overlap+12+40+24). Capsule-view
-    // measurement returned inf on device twice and is
-    // diagnostic-only now.
+    // Fixed Y (Hui 2026-12-26): toast bottom sits exactly
+    // 24 above the capsule RESTING top the owning
+    // container published in window coordinates, shown /
+    // scroll-hidden / detail-faded alike. Batch bar owns
+    // the spot 16 higher. Unpublished: interim -188 until
+    // first publish snaps it (refresh runs on publish).
+    // No capsule registered (modal / dock): -120.
     BOOL available =
-        LCUpdaterRegisteredTabCapsuleViews.count > 0;
+        LCUpdaterRegisteredTabCapsuleViews.count > 0 ||
+        isfinite(LCUpdaterPublishedCapsuleTopWindowY);
+    CGFloat topInHost = LCUpdaterPublishedCapsuleTopWindowY;
+    if (isfinite(topInHost) && hostView.window &&
+        hostView != hostView.window) {
+        CGRect hostInWindow =
+            [hostView convertRect:hostView.bounds
+                           toView:hostView.window];
+        if (isfinite(hostInWindow.origin.y)) {
+            topInHost -= hostInWindow.origin.y;
+        }
+    }
     return (CGFloat)LCUpdaterTabCapsuleToastBottomConstant(
-        LCUpdaterPublishedHostBarOverlap,
+        topInHost, CGRectGetHeight(hostView.bounds),
         hostView.safeAreaInsets.bottom,
         available, LCUpdaterTabCapsuleHiddenForBatchBar);
+}
+
+/// Batch-bar bottom constant against host.bottomAnchor so
+/// the bar's bottom edge lands on the capsule's resting
+/// bottom (publishedTop + 40), or NaN when unpublished /
+/// host not in a window (caller keeps its fallback).
+CGFloat LCUpdaterTabCapsuleBatchBarBottomConstantInView(
+    UIView *hostView) {
+    CGFloat top = LCUpdaterPublishedCapsuleTopWindowY;
+    if (!isfinite(top) || !hostView.window) { return NAN; }
+    CGRect hostInWindow =
+        [hostView convertRect:hostView.bounds
+                       toView:hostView.window];
+    if (!isfinite(hostInWindow.origin.y) ||
+        !isfinite(hostInWindow.size.height)) {
+        return NAN;
+    }
+    CGFloat hostBottomWindowY =
+        hostInWindow.origin.y + hostInWindow.size.height;
+    return (top + (CGFloat)LCUpdaterTabCapsuleHeight) -
+        hostBottomWindowY;
 }
 
 /// Capsule container with an expanded hit area: the
@@ -802,7 +877,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                name:LCUpdaterTweaksBatchBarVisibilityDidChangeNotification
              object:nil];
 }
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // Leaving: modal/no-capsule toasts must not anchor to
+    // a stale top. Sibling publish survives (checked).
+    LCUpdaterClearCapsuleTop(self);
+    LCUpdaterRefreshToastBottomConstant();
+}
 - (void)dealloc {
+    LCUpdaterClearCapsuleTop(self);
     if (LCUpdaterTabCapsuleScrollHandler == self) {
         LCUpdaterRegisterTabCapsuleScrollHandler(nil);
     }
@@ -851,10 +934,44 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             _tabCapsuleBottomConstraint.constant = constant;
         }
     }
-    // A toast shown before the capsule settled keeps its
-    // bottom edge clear above the resting spot.
     if (_tabCapsuleView) {
         LCUpdaterRegisterTabCapsuleView(_tabCapsuleView);
+    }
+    // Publish the capsule resting top in window
+    // coordinates from THIS container's own geometry:
+    // bottom constraint constant (negative offset from
+    // container bottom) + capsule height gives the top
+    // in container coordinates; converting a point of
+    // self.view (not the capsule view, whose conversion
+    // returned inf on device) yields window Y. Only
+    // while in a window and visible, so a hidden sibling
+    // container never overwrites the on-screen publish.
+    // Scroll-hide transform/hidden do not enter: resting
+    // spot. A toast shown before first publish snaps
+    // from interim -188 via the refresh below.
+    if (_tabCapsuleView && _tabCapsuleBottomConstraint &&
+        self.view.window && !self.view.hidden &&
+        self.view.alpha > 0.01) {
+        CGFloat topInContainer =
+            CGRectGetHeight(self.view.bounds) +
+            _tabCapsuleBottomConstraint.constant -
+            (CGFloat)LCUpdaterTabCapsuleHeight;
+        CGPoint topInWindow = [self.view
+            convertPoint:CGPointMake(0, topInContainer)
+                  toView:nil];
+        CGRect containerInWindow =
+            [self.view convertRect:self.view.bounds
+                            toView:nil];
+        CGRect capsuleFrame = CGRectMake(
+            _tabCapsuleView.center.x -
+                CGRectGetWidth(_tabCapsuleView.bounds) / 2,
+            _tabCapsuleView.center.y -
+                CGRectGetHeight(_tabCapsuleView.bounds) / 2,
+            CGRectGetWidth(_tabCapsuleView.bounds),
+            CGRectGetHeight(_tabCapsuleView.bounds));
+        LCUpdaterPublishCapsuleTopWindowY(
+            self, topInWindow.y, overlap,
+            containerInWindow, capsuleFrame);
     }
     LCUpdaterRefreshToastBottomConstant();
     // Shadow path follows the capsule size (rotation) so

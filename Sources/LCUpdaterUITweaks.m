@@ -1453,11 +1453,21 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     CGFloat capsuleOffset = tabBar
         ? 0
         : LCUpdaterTabCapsuleBottomOffsetInView(host);
+    // Preferred: bottom edge on the capsule resting
+    // bottom from the container-published window top
+    // (same anchor the toast uses, +40). The offset
+    // fallback assumed host bottom == container bottom.
+    CGFloat publishedConstant = tabBar
+        ? NAN
+        : LCUpdaterTabCapsuleBatchBarBottomConstantInView(host);
     NSLayoutYAxisAnchor *bottomAnchor;
     CGFloat bottomConstant;
     if (tabBar && !tabBar.hidden) {
         bottomAnchor = tabBar.topAnchor;
         bottomConstant = -10;
+    } else if (isfinite(publishedConstant)) {
+        bottomAnchor = host.bottomAnchor;
+        bottomConstant = publishedConstant;
     } else if (capsuleOffset > 0) {
         bottomAnchor = host.bottomAnchor;
         bottomConstant = -capsuleOffset;

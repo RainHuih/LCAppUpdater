@@ -36,36 +36,24 @@ double LCUpdaterTabCapsuleContentExtraInset(double hostBarOverlap,
 }
 
 double LCUpdaterTabCapsuleToastBottomConstant(
-    double hostBarOverlap,
+    double capsuleTopWindowY,
+    double hostHeight,
     double safeAreaBottom,
     BOOL capsuleAvailable,
     BOOL batchBarVisible) {
     if (!capsuleAvailable) {
-        // No capsule in this hierarchy (modal sheet, dock):
-        // clear the floating host bar pill itself. -76
-        // still grazed it; -120 keeps a visible gap. A
-        // batch bar under a sheet is not in this hierarchy
-        // either, so it does not raise the toast here.
         return -120.0;
     }
-    // Batch bar top is at least 16 above the capsule top
-    // (see header); extra raises past it, keeping the
-    // same 24 gap above the batch bar top.
+    if (!isfinite(capsuleTopWindowY) ||
+        !isfinite(hostHeight) || hostHeight <= 0) {
+        // Registered but unpublished: interim high spot,
+        // snapped to publishedTop-24 on first publish.
+        return -188.0;
+    }
     double extra = batchBarVisible ? 16.0 : 0;
-    // Unpublished layout inputs (no container layout yet):
-    // nominal floating-bar overlap until first publish.
-    double overlap = hostBarOverlap < 0 ? 100.0
-                                        : hostBarOverlap;
     double safe = fmax(0, safeAreaBottom);
-    // Capsule top from host bottom = bottom offset
-    // (overlap + 12, or safe + 12 without a bar) + 40.
-    // Toast bottom 24 above it, against the safe bottom
-    // the constraint anchors to; bottom-anchored, so a
-    // taller toast grows upward, never into the gap.
-    double capsuleTopFromHostBottom =
-        LCUpdaterTabCapsuleBottomOffset(overlap, safe) +
-        LCUpdaterTabCapsuleHeight;
-    return safe - capsuleTopFromHostBottom - 24.0 - extra;
+    return (capsuleTopWindowY - 24.0 - extra) -
+        (hostHeight - safe);
 }
 
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,

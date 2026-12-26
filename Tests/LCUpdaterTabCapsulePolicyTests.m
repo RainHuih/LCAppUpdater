@@ -66,47 +66,42 @@ int main(void) {
                    52),
             @"negative inputs clamp inset");
 
-        // Toast: deterministic from layout inputs.
-        // Hui device: overlap 100, safe 34 ->
-        // 34 - (100+12+40) - 24 = -142. Overlap 84 ->
-        // 34 - 136 - 24 = -126. No bar: capsule bottom
-        // safe+12, top safe+52 -> -76 either safe value.
+        // Toast: anchored to the container-published
+        // capsule resting top in window coordinates.
+        // Host 852, safe 34 -> safe-guide bottom y=818.
+        // Top 700: bottom 676, constant -142.
+        // Top 666 (overlay-sheet container, the device
+        // overlap case): bottom 642, constant -176.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       100, 34, YES, NO),
+                       700, 852, 34, YES, NO),
                    -142) &&
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       84, 34, YES, NO),
-                   -126) &&
-            LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       0, 34, YES, NO),
-                   -76),
-            @"toast derives from capsule layout inputs");
-        // Unpublished inputs (overlap < 0): nominal 100.
+                       666, 852, 34, YES, NO),
+                   -176),
+            @"toast bottom is published capsule top minus 24");
+        // Unpublished (NaN top): interim -188, snapped on
+        // first publish; never the overlapping spot.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       -1, 34, YES, NO),
-                   -142),
-            @"toast nominal overlap before first layout");
-        // No capsule in the hierarchy (modal / dock):
-        // clear of the floating host bar pill at -120.
+                       NAN, 852, 34, YES, NO),
+                   -188),
+            @"toast interim high before first publish");
+        // No capsule (modal / dock): -120.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       100, 34, NO, NO),
+                       700, 852, 34, NO, NO),
                    -120),
             @"toast clears host bar without capsule");
-        // Batch bar owns the spot: top 16 above capsule
-        // top, toast raises 16 more (-142-16 = -158).
+        // Batch bar owns the spot: 16 more (-142-16).
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       100, 34, YES, YES),
+                       700, 852, 34, YES, YES),
                    -158),
             @"toast clears batch bar top");
-        // Batch bar under a sheet (no capsule here) does
-        // not raise the sheet's toast.
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
-                       100, 34, NO, YES),
+                       700, 852, 34, NO, YES),
                    -120),
             @"batch bar ignored without capsule");
 
