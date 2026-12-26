@@ -755,6 +755,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             _tabCapsuleBottomConstraint.constant = constant;
         }
     }
+    // A toast shown before the capsule settled keeps its
+    // bottom edge clear above the resting spot.
+    LCUpdaterRefreshToastBottomConstant();
     // Shadow path follows the capsule size (rotation) so
     // scrolling content under the blur does not force an
     // offscreen shadow render every frame. Rebuilt only on

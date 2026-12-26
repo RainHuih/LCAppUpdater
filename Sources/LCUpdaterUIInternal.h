@@ -308,6 +308,13 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(
 /// the same hierarchy, the settled -52 otherwise.
 CGFloat LCUpdaterToastBottomConstantForHostView(
     UIView * _Nullable hostView);
+/// Re-measure the on-screen toast's bottom constant
+/// against the capsule's resting spot. Called from the
+/// container's layout pass so a toast shown before the
+/// capsule settled still ends up clear above it; the
+/// resting spot never moves on scroll-hide, so this
+/// cannot make the toast jump while scrolling.
+void LCUpdaterRefreshToastBottomConstant(void);
 /// Posted by the Tweaks page when its batch selection bar
 /// appears / disappears; userInfo carries @"visible".
 /// The native container hides the tab capsule while the

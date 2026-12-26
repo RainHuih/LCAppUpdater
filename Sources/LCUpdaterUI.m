@@ -8956,6 +8956,19 @@ static BOOL LCUpdaterToastShowing;
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
                                       NSUInteger attempt);
+void LCUpdaterRefreshToastBottomConstant(void) {
+    UIView *toast = LCUpdaterCurrentToast;
+    if (!toast || !toast.superview ||
+        !LCUpdaterCurrentToastBottomConstraint) {
+        return;
+    }
+    CGFloat constant =
+        LCUpdaterToastBottomConstantForHostView(toast.superview);
+    if (fabs(LCUpdaterCurrentToastBottomConstraint.constant -
+             constant) > 0.5) {
+        LCUpdaterCurrentToastBottomConstraint.constant = constant;
+    }
+}
 static void LCUpdaterToastAdvanceQueue(void) {
     if (LCUpdaterToastShowing || !LCUpdaterToastQueue.count) {
         return;
@@ -9105,11 +9118,15 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                 ? @"info.circle.fill"
                 : @"exclamationmark.triangle.fill"];
     config.imagePadding = 8;
+    config.preferredSymbolConfigurationForImage =
+        [UIImageSymbolConfiguration
+            configurationWithPointSize:20
+                               weight:UIImageSymbolWeightSemibold];
     config.title = text;
-    config.titleLineBreakMode = NSLineBreakByWordWrapping;
+    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
     config.contentInsets = NSDirectionalEdgeInsetsMake(12, 16, 12, 16);
     // Opaque dark capsule, white text, style shown by the
-    // icon tint + border only. The old translucent tinted
+    // icon tint only. The old translucent tinted
     // wash let underlying text bleed through (Hui
     // 2026-12-25 screenshot) and read as near-invisible.
     config.baseForegroundColor = [UIColor whiteColor];
@@ -9117,18 +9134,31 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         ^UIColor *(__unused UIColor *color) { return tint; };
     toast.configuration = config;
     toast.titleLabel.font = LCScaledFont(14, UIFontWeightSemibold);
-    toast.titleLabel.numberOfLines = 0;
+    // Compact hug-content toast (Hui 2026-12-26): cap the
+    // width and the label's wrap width so short text stays
+    // a small pill instead of stretching near full-width;
+    // long text wraps to at most two lines (full text stays
+    // in the accessibility label).
+    toast.titleLabel.numberOfLines = 2;
+    CGFloat toastMaxWidth = MIN(340.0,
+        CGRectGetWidth(hostView.bounds) > 48
+            ? CGRectGetWidth(hostView.bounds) - 48 : 340.0);
+    toast.titleLabel.preferredMaxLayoutWidth =
+        toastMaxWidth - 32 - 20 - 8;
     toast.backgroundColor = [UIColor colorWithDynamicProvider:
         ^UIColor *(UITraitCollection *traits) {
             return traits.userInterfaceStyle == UIUserInterfaceStyleDark
                 ? [UIColor colorWithWhite:0.22 alpha:1]
                 : [UIColor colorWithWhite:0.12 alpha:1];
         }];
-    toast.layer.cornerRadius = 16;
+    toast.layer.cornerRadius = 18;
     toast.layer.cornerCurve = kCACornerCurveContinuous;
-    toast.layer.borderWidth = 1;
+    // No colored border: the icon carries the style color.
+    // Hairline only, so the dark pill still separates from
+    // dark content underneath.
+    toast.layer.borderWidth = 0.5;
     toast.layer.borderColor =
-        [tint colorWithAlphaComponent:0.9].CGColor;
+        [UIColor colorWithWhite:1 alpha:0.12].CGColor;
     toast.layer.shadowColor = [UIColor blackColor].CGColor;
     toast.layer.shadowOpacity = 0.35;
     toast.layer.shadowRadius = 16;
@@ -9172,10 +9202,12 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     [NSLayoutConstraint activateConstraints:@[
         [toast.leadingAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.leadingAnchor
-                                        constant:16],
+                                        constant:24],
         [toast.trailingAnchor
             constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
-                                     constant:-16],
+                                     constant:-24],
+        [toast.widthAnchor
+            constraintLessThanOrEqualToConstant:toastMaxWidth],
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
         LCUpdaterCurrentToastBottomConstraint,
         [toast.topAnchor

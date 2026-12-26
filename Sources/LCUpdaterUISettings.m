@@ -2209,8 +2209,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         controller->_statusMessage = LCLocalizedFormat(@"Version %@ is up to date.", LCUpdaterVersion);
         [controller refreshHeaderCard];
         [controller.tableView reloadData];
+        // Short toast: the full version (a long dev string)
+        // already sits in the Settings header card.
         LCUpdaterShowToastOnController(controller,
-            controller->_statusMessage,
+            LCLocalized(@"Up to date"),
             LCUpdaterToastStyleSuccess);
     }];
 }

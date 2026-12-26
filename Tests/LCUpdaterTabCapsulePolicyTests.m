@@ -72,12 +72,12 @@ int main(void) {
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
                        144, 34, YES),
-                   -128),
+                   -144),
             @"toast sits above visible capsule");
         failures += LCExpect(
             LCNear(LCUpdaterTabCapsuleToastBottomConstant(
                        200, 34, YES),
-                   -178),
+                   -182),
             @"toast follows a higher capsule top");
         // Hidden capsule (detail push / batch bar): clear
         // of the floating host bar.
@@ -95,7 +95,7 @@ int main(void) {
         // the toast overlap bar or capsule.
         failures += LCExpect(
             LCUpdaterTabCapsuleToastBottomConstant(10, 34, YES)
-                <= -128,
+                <= -144,
             @"toast constant floored above capsule");
 
         // Visibility: root pages show, pushed detail and

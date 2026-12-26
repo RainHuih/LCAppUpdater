@@ -44,14 +44,16 @@ double LCUpdaterTabCapsuleToastBottomConstant(
         // the safe bottom): -52 overlapped its top edge.
         return -76.0;
     }
-    // Toast bottom one gap above the capsule top, expressed
-    // against the safe area bottom the constraint anchors to.
+    // Toast bottom 16 above the capsule top, expressed
+    // against the safe area bottom the constraint anchors
+    // to. The bottom edge is anchored, so a taller toast
+    // grows upward and never eats into this gap.
     double constant = fmax(0, safeAreaBottom) -
-        capsuleTopFromHostBottom - LCUpdaterTabCapsuleGap;
+        capsuleTopFromHostBottom - 16.0;
     // Floor the raise: even a mis-measured capsule top must
     // keep the toast above host bar + capsule + gap
-    // (76 + 40 + 12), never overlapping either.
-    return fmin(-128.0, constant);
+    // (76 + 40 + 16, plus margin), never overlapping either.
+    return fmin(-144.0, constant);
 }
 
 BOOL LCUpdaterTabCapsuleShouldHide(NSUInteger navigationDepth,
