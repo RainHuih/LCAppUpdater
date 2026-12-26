@@ -480,7 +480,7 @@ static void *LCUpdaterTabCapsuleScrollKVOContext =
         ? (CGFloat)LCUpdaterTabCapsuleMinimizedWidth
         : 420;
     for (NSInteger i = 0;
-         i < _pageSwitcher.numberOfSegments; i++) {
+         i < (NSInteger)_pageSwitcher.numberOfSegments; i++) {
         if (minimized &&
             i < (NSInteger)_tabCapsuleImages.count) {
             [_pageSwitcher setImage:_tabCapsuleImages[i]
