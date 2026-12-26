@@ -369,6 +369,15 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
                         bundleIdentifier:(nullable NSString *)bundleIdentifier
                               completion:(void (^)(NSArray<LCUpdaterGitHubCandidate *> *candidates, NSError * _Nullable error))completion;
 
+/// Tweak search: exact owner/repo input fetches that repo
+/// directly (kept even if fork/archived); otherwise bounded
+/// topic/LiveContainer/general queries, merged, filtered and
+/// ranked by LCUpdaterRankGitHubTweakCandidates, with a
+/// Releases tweak-asset check on the shortlist. Empty input
+/// browses LiveContainer tweaks. Completion on main queue.
+- (void)searchGitHubTweakCandidatesForInput:(nullable NSString *)input
+                                 completion:(void (^)(NSArray<LCUpdaterGitHubCandidate *> *candidates, NSError * _Nullable error))completion;
+
 /// Dismiss-aware install is handled by the UI. This posts
 /// `InstallAppNotification` and/or opens `livecontainer://install?url=…`.
 - (void)triggerInstallOfURL:(NSURL *)downloadURL preferURLScheme:(BOOL)preferURLScheme;

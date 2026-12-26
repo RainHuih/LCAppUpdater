@@ -7724,6 +7724,165 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     });
 }
 
+/// Bounded Releases check (4 concurrent) recording IPA/tweak
+/// assets on each candidate. Synchronous; call off-main.
+/// A failed check leaves releasesChecked=NO (unknown).
+- (void)checkReleasesForCandidates:
+    (NSArray<LCUpdaterGitHubCandidate *> *)candidates {
+    dispatch_semaphore_t slots = dispatch_semaphore_create(4);
+    dispatch_group_t group = dispatch_group_create();
+    for (LCUpdaterGitHubCandidate *candidate in candidates) {
+        dispatch_group_async(group,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_wait(slots, DISPATCH_TIME_FOREVER);
+            if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+                dispatch_semaphore_signal(slots);
+                return;
+            }
+            NSString *path = [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@/%@/releases?per_page=%lu",
+                [candidate.owner
+                    stringByAddingPercentEncodingWithAllowedCharacters:
+                        [NSCharacterSet URLPathAllowedCharacterSet]],
+                [candidate.repo
+                    stringByAddingPercentEncodingWithAllowedCharacters:
+                        [NSCharacterSet URLPathAllowedCharacterSet]],
+                (unsigned long)LCUpdaterRepoImportWindowReleases];
+            NSHTTPURLResponse *response = nil;
+            NSError *fetchError = nil;
+            NSData *data = [self fetchURL:[NSURL URLWithString:path]
+                                  headers:[self gitHubAPIHeaders]
+                                 response:&response
+                                    error:&fetchError];
+            if (response.statusCode == 200 && data.length) {
+                NSArray *releases = LCSafeArray(
+                    [NSJSONSerialization JSONObjectWithData:data
+                                                    options:0
+                                                      error:nil]);
+                if (releases) {
+                    LCUpdaterApplyGitHubReleasesToCandidate(
+                        candidate, releases);
+                }
+            } else if (response.statusCode == 429 ||
+                       (response.statusCode == 403 &&
+                        [LCUpdaterSelfUpdate
+                            responseIndicatesGitHubRateLimit:response
+                                                        data:data])) {
+                [LCUpdaterSelfUpdate noteGitHubRateLimited];
+            }
+            dispatch_semaphore_signal(slots);
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+}
+
+- (void)searchGitHubTweakCandidatesForInput:(NSString *)input
+                                 completion:(void (^)(
+    NSArray<LCUpdaterGitHubCandidate *> *, NSError *))completion {
+    void (^done)(NSArray<LCUpdaterGitHubCandidate *> *, NSError *) =
+        ^(NSArray<LCUpdaterGitHubCandidate *> *candidates,
+          NSError *error) {
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(candidates ?: @[], error);
+                });
+            }
+        };
+    NSString *exact = LCUpdaterGitHubExactRepoFromInput(input);
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if ([LCUpdaterSelfUpdate isGitHubRateLimited]) {
+            done(@[], [self errorWithCode:429
+                message:[LCUpdaterSelfUpdate
+                    gitHubRateLimitMessage]]);
+            return;
+        }
+        NSDate *now = [NSDate date];
+        if (exact) {
+            NSArray<NSString *> *parts =
+                [exact componentsSeparatedByString:@"/"];
+            NSString *path = [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@/%@",
+                [parts[0]
+                    stringByAddingPercentEncodingWithAllowedCharacters:
+                        [NSCharacterSet URLPathAllowedCharacterSet]],
+                [parts[1]
+                    stringByAddingPercentEncodingWithAllowedCharacters:
+                        [NSCharacterSet URLPathAllowedCharacterSet]]];
+            NSHTTPURLResponse *response = nil;
+            NSError *fetchError = nil;
+            NSData *data = [self fetchURL:[NSURL URLWithString:path]
+                                  headers:[self gitHubAPIHeaders]
+                                 response:&response
+                                    error:&fetchError];
+            if (response.statusCode == 404) {
+                done(@[], nil);
+                return;
+            }
+            if (response.statusCode >= 400 || !data.length) {
+                done(@[], [self gitHubSearchErrorForResponse:response
+                                                         data:data
+                                                   fetchError:fetchError]);
+                return;
+            }
+            id json = [NSJSONSerialization JSONObjectWithData:data
+                                                      options:0
+                                                        error:nil];
+            LCUpdaterGitHubCandidate *candidate =
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    json, LCUpdaterGitHubMatchViaExactRepo);
+            if (!candidate) {
+                done(@[], nil);
+                return;
+            }
+            [self checkReleasesForCandidates:@[candidate]];
+            done(LCUpdaterRankGitHubTweakCandidates(
+                     @[candidate], nil, now, 1),
+                 nil);
+            return;
+        }
+        NSArray<NSString *> *queries =
+            LCUpdaterGitHubTweakQueries(input);
+        NSMutableArray<LCUpdaterGitHubCandidate *> *found =
+            [NSMutableArray array];
+        NSError *firstError = nil;
+        BOOL searched = NO;
+        for (NSUInteger i = 0; i < queries.count; i++) {
+            if (firstError.code == 429 || firstError.code == 401) {
+                break;
+            }
+            NSError *error = nil;
+            NSArray *results = [self
+                gitHubSearchCandidatesForQuery:queries[i]
+                                    matchedVia:i == 0
+                                        ? LCUpdaterGitHubMatchViaTopic
+                                        : LCUpdaterGitHubMatchViaAppName
+                                         error:&error];
+            if (results) {
+                searched = YES;
+                [found addObjectsFromArray:results];
+            } else {
+                firstError = firstError ?: error;
+            }
+        }
+        if (!searched) {
+            done(@[], firstError);
+            return;
+        }
+        NSArray<LCUpdaterGitHubCandidate *> *merged =
+            LCUpdaterMergeGitHubCandidates(found);
+        NSArray<LCUpdaterGitHubCandidate *> *shortlist =
+            LCUpdaterRankGitHubTweakCandidates(merged, input, now, 10);
+        [self checkReleasesForCandidates:shortlist];
+        NSArray<LCUpdaterGitHubCandidate *> *ranked =
+            LCUpdaterRankGitHubTweakCandidates(shortlist, input,
+                                               now, 10);
+        LCUpdaterLog(@"GitHub tweak search: %lu candidates",
+                     (unsigned long)ranked.count);
+        done(ranked, nil);
+    });
+}
+
 - (void)triggerInstallOfURL:(NSURL *)downloadURL preferURLScheme:(BOOL)preferURLScheme {
     if (![downloadURL isKindOfClass:[NSURL class]]) {
         return;

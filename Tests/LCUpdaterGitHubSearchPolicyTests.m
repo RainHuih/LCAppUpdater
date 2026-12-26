@@ -319,6 +319,62 @@ int main(void) {
             !malformed.isArchived && !malformed.hasIPAAsset,
             @"A04 malformed bool/int metadata rejected");
 
+        // Tweak search: exact input, bounded qualified
+        // queries, fork/archived/stale filtering, exact kept.
+        failures += LCExpect(
+            [LCUpdaterGitHubExactRepoFromInput(@"alice/MyTweak")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"https://github.com/alice/MyTweak.git")
+                isEqualToString:@"alice/MyTweak"] &&
+            LCUpdaterGitHubExactRepoFromInput(@"grid layout") == nil &&
+            LCUpdaterGitHubExactRepoFromInput(@"a/b/c") == nil &&
+            LCUpdaterGitHubExactRepoFromInput(nil) == nil,
+            @"tweak exact repo input parsing");
+        NSArray *tweakQueries =
+            LCUpdaterGitHubTweakQueries(@"grid");
+        failures += LCExpect(
+            tweakQueries.count == 3 &&
+            [tweakQueries[0] containsString:@"topic:livecontainer"] &&
+            [tweakQueries[0] containsString:@"fork:false"] &&
+            LCUpdaterGitHubTweakQueries(@"").count == 2,
+            @"tweak queries qualified and bounded");
+        LCUpdaterGitHubCandidate *lcTweak =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"alice", @"LCGrid", @"LiveContainer grid",
+                       50, @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaTopic);
+        LCUpdaterApplyGitHubReleasesToCandidate(lcTweak, @[
+            @{@"tag_name": @"v1", @"draft": @NO,
+              @"assets": @[@{@"name": @"LCGrid.dylib"}]}]);
+        LCUpdaterGitHubCandidate *forkTweak =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"bob", @"LCGrid", @"LiveContainer grid",
+                       500, @"2025-12-01T00:00:00Z", YES, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterGitHubCandidate *staleTweak =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"carol", @"oldgrid", @"grid tweak",
+                       0, @"2020-01-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterGitHubCandidate *exactFork =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"dave", @"myfork", @"mine",
+                       0, @"2020-01-01T00:00:00Z", YES, YES),
+                LCUpdaterGitHubMatchViaExactRepo);
+        NSArray *tweakRanked = LCUpdaterRankGitHubTweakCandidates(
+            @[forkTweak, staleTweak, lcTweak, exactFork],
+            @"grid", now, 10);
+        failures += LCExpect(
+            tweakRanked.count == 2 &&
+            tweakRanked[0] == exactFork &&
+            tweakRanked[1] == lcTweak &&
+            (lcTweak.reasons &
+             LCUpdaterGitHubCandidateReasonHasTweak) &&
+            (lcTweak.reasons &
+             LCUpdaterGitHubCandidateReasonLiveContainer),
+            @"tweak ranking filters noise, exact first");
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;

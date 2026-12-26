@@ -17,6 +17,10 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterGitHubMatchVia) {
     LCUpdaterGitHubMatchViaNone = 0,
     LCUpdaterGitHubMatchViaBundleIdentifier = 1 << 0,
     LCUpdaterGitHubMatchViaAppName = 1 << 1,
+    /// Tweak search: topic:livecontainer query.
+    LCUpdaterGitHubMatchViaTopic = 1 << 2,
+    /// Tweak search: user typed this exact owner/repo.
+    LCUpdaterGitHubMatchViaExactRepo = 1 << 3,
 };
 
 /// Why a candidate scored the way it did. The UI localizes these;
@@ -48,6 +52,10 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterGitHubCandidateReason) {
     /// repo can be imported as a tweak instead of bound as an
     /// app source (Issue #30 unified import).
     LCUpdaterGitHubCandidateReasonHasTweak = 1 << 11,
+    /// Name/description/topics mention LiveContainer.
+    LCUpdaterGitHubCandidateReasonLiveContainer = 1 << 12,
+    /// User typed this exact owner/repo (tweak search).
+    LCUpdaterGitHubCandidateReasonExactRepo = 1 << 13,
 };
 
 /// One repository candidate for binding an unmatched app.
@@ -127,6 +135,28 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterRankGitHubCandidates(
     NSString *_Nullable bundleIdentifier,
     NSDate *now,
     NSInteger minimumScore,
+    NSUInteger limit);
+
+/// Tweak search input that is exactly owner/repo or a
+/// github.com repo URL: normalized "owner/repo", else nil.
+NSString *_Nullable LCUpdaterGitHubExactRepoFromInput(
+    NSString *_Nullable input);
+
+/// Bounded tweak-search queries for a keyword (empty keyword
+/// = browse LiveContainer tweaks). At most 3 queries:
+/// topic-qualified, LiveContainer-qualified phrase, and a
+/// general tweak query. All exclude forks/archived server-side.
+NSArray<NSString *> *LCUpdaterGitHubTweakQueries(
+    NSString *_Nullable keyword);
+
+/// Tweak ranking: drops archived/forks and stale zero-star
+/// noise (exact-repo matches always kept), scores tweak
+/// asset / LiveContainer mention / keyword match / stars /
+/// recency, best-first, capped at `limit`.
+NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterRankGitHubTweakCandidates(
+    NSArray<LCUpdaterGitHubCandidate *> *candidates,
+    NSString *_Nullable keyword,
+    NSDate *now,
     NSUInteger limit);
 
 NS_ASSUME_NONNULL_END

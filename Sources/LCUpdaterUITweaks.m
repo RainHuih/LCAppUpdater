@@ -2651,20 +2651,52 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
-/// Search GitHub row: the existing repository-search service
-/// (built for binding unmatched apps; there is no tweak
-/// search UI) with the query prefilled as "LiveContainer
-/// tweak" through its app-name parameter, which phrase-quotes
-/// it across repo name/description. Results are the service's
-/// ranked candidates; picking one goes through the same
-/// conflict card and unified GitHub import as a recommended
-/// Install, so app/tweak routing stays the import flow's call.
+/// Search GitHub row: prompt for a keyword (or exact
+/// owner/repo; empty browses), then the tweak-specific
+/// search service (topic/LiveContainer-qualified queries,
+/// fork/archived/stale filtered, tweak-asset ranked).
+/// Curated recommended repos are filtered out (already
+/// listed above). Picking one goes through the same
+/// conflict card and unified GitHub import as a
+/// recommended Install.
 - (void)searchGitHubForRecommendedTweaks {
     if (_searchingGitHubTweaks) {
         return;
     }
+    UIAlertController *prompt = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Search GitHub")
+                         message:LCLocalized(
+            @"Keyword, owner/repo, or leave empty to browse")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:
+        ^(UITextField *textField) {
+        textField.placeholder = @"LiveContainer tweak";
+        textField.autocapitalizationType =
+            UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [prompt addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Cancel")
+                  style:UIAlertActionStyleCancel
+                handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [prompt addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Search GitHub")
+                  style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+        NSString *input = [prompt.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [weakSelf runGitHubTweakSearchWithInput:input];
+    }]];
+    LCUpdaterPresentFromHost(self, prompt);
+}
+- (void)runGitHubTweakSearchWithInput:(NSString *)input {
+    if (_searchingGitHubTweaks) {
+        return;
+    }
     _searchingGitHubTweaks = YES;
-    NSString *query = @"LiveContainer tweak";
     UIViewController *wait = LCUpdaterMakeWaitingCard(
         LCLocalized(@"Search GitHub"), LCLocalized(@"Searching GitHub…"));
     if (!LCUpdaterBeginWaitingOperation(@"tweak-search-github", wait)) {
@@ -2675,16 +2707,32 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     __weak typeof(self) weakSelf = self;
     LCUpdaterPresentWaitingAlert(self, wait, ^{
         [[LCUpdaterService sharedService]
-            searchGitHubCandidatesForAppName:query
-                        bundleIdentifier:nil
-                              completion:^(NSArray<LCUpdaterGitHubCandidate *> *candidates,
-                                           NSError *error) {
+            searchGitHubTweakCandidatesForInput:input
+                                     completion:^(
+                NSArray<LCUpdaterGitHubCandidate *> *found,
+                NSError *error) {
             LCUpdaterTweaksViewController *controller = weakSelf;
             if (!controller) {
                 LCUpdaterDismissWaitingAlert(wait, nil);
                 return;
             }
             controller->_searchingGitHubTweaks = NO;
+            // Dedupe against the curated list above.
+            NSMutableSet<NSString *> *curated =
+                [NSMutableSet set];
+            for (NSDictionary *entry in
+                 LCUpdaterRecommendedTweaks()) {
+                [curated addObject:
+                    [entry[@"repo"] lowercaseString]];
+            }
+            NSMutableArray<LCUpdaterGitHubCandidate *> *candidates =
+                [NSMutableArray array];
+            for (LCUpdaterGitHubCandidate *candidate in found) {
+                if (![curated containsObject:
+                        candidate.fullName.lowercaseString]) {
+                    [candidates addObject:candidate];
+                }
+            }
             LCUpdaterDismissWaitingAlert(wait, ^{
                 if (error) {
                     UIAlertController *alert = [UIAlertController
@@ -2699,10 +2747,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 }
                 if (candidates.count == 0) {
                     LCUpdaterShowToastOnController(controller,
-                        LCLocalizedFormat(@"No repository matching %@ was found on GitHub.", query),
+                        LCLocalized(@"No tweak found. Paste owner/repo or check Recommended."),
                         LCUpdaterToastStyleInfo);
                     return;
                 }
+                NSDateFormatter *formatter =
+                    [[NSDateFormatter alloc] init];
+                formatter.dateStyle = NSDateFormatterMediumStyle;
+                formatter.timeStyle = NSDateFormatterNoStyle;
                 NSMutableArray<NSString *> *titles =
                     [NSMutableArray array];
                 for (LCUpdaterGitHubCandidate *candidate in candidates) {
@@ -2711,10 +2763,23 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                     if (candidate.repoDescription.length) {
                         [lines addObject:candidate.repoDescription];
                     }
+                    NSMutableArray<NSString *> *meta =
+                        [NSMutableArray array];
+                    [meta addObject:[NSString stringWithFormat:
+                        @"★ %ld", (long)candidate.stars]];
+                    if (candidate.pushedAt) {
+                        [meta addObject:LCLocalizedFormat(
+                            @"Updated %@",
+                            [formatter stringFromDate:
+                                candidate.pushedAt])];
+                    }
                     if (candidate.reasons &
                         LCUpdaterGitHubCandidateReasonHasTweak) {
-                        [lines addObject:LCLocalized(@"Tweak in Releases")];
+                        [meta addObject:
+                            LCLocalized(@"Tweak in Releases")];
                     }
+                    [lines addObject:
+                        [meta componentsJoinedByString:@" · "]];
                     [titles addObject:[lines componentsJoinedByString:@"\n"]];
                 }
                 LCUpdaterPushChoiceWhenFree(controller,

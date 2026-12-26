@@ -532,3 +532,217 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterRankGitHubCandidates(
     }
     return ranked;
 }
+
+#pragma mark - Tweak search
+
+NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
+    NSString *text = [LCGHSearchSafeString(input)
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!text.length) {
+        return nil;
+    }
+    // Strip a github.com URL down to owner/repo.
+    NSString *lower = text.lowercaseString;
+    for (NSString *prefix in @[@"https://github.com/",
+                               @"http://github.com/",
+                               @"github.com/"]) {
+        if ([lower hasPrefix:prefix]) {
+            text = [text substringFromIndex:prefix.length];
+            break;
+        }
+    }
+    if ([text hasSuffix:@".git"]) {
+        text = [text substringToIndex:text.length - 4];
+    }
+    NSArray<NSString *> *parts =
+        [text componentsSeparatedByString:@"/"];
+    if (parts.count != 2 ||
+        !LCGHSearchValidRepoComponent(parts[0]) ||
+        !LCGHSearchValidRepoComponent(parts[1])) {
+        return nil;
+    }
+    return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
+}
+
+NSArray<NSString *> *LCUpdaterGitHubTweakQueries(NSString *keyword) {
+    NSString *trimmed = [LCGHSearchSafeString(keyword)
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\""
+                                                 withString:@""];
+    trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\\"
+                                                 withString:@""];
+    trimmed = [trimmed stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *base = @"archived:false fork:false";
+    if (LCGHSearchNormalizedName(trimmed).length < 2) {
+        // Browse mode: no keyword, just LiveContainer tweaks.
+        return @[
+            [NSString stringWithFormat:
+                @"topic:livecontainer %@", base],
+            [NSString stringWithFormat:
+                @"\"LiveContainer tweak\" in:name,description %@",
+                base],
+        ];
+    }
+    return @[
+        [NSString stringWithFormat:
+            @"topic:livecontainer %@ in:name,description %@",
+            trimmed, base],
+        [NSString stringWithFormat:
+            @"\"%@\" livecontainer in:name,description %@",
+            trimmed, base],
+        [NSString stringWithFormat:
+            @"\"%@\" tweak in:name,description stars:>=3 %@",
+            trimmed, base],
+    ];
+}
+
+static void LCGHScoreTweakCandidate(
+    LCUpdaterGitHubCandidate *candidate, NSString *keyword,
+    NSDate *now) {
+    double score = 0;
+    LCUpdaterGitHubCandidateReason reasons =
+        LCUpdaterGitHubCandidateReasonNone;
+    if (candidate.matchedVia & LCUpdaterGitHubMatchViaExactRepo) {
+        score += 50;
+        reasons |= LCUpdaterGitHubCandidateReasonExactRepo;
+    }
+    if (candidate.matchedVia & LCUpdaterGitHubMatchViaTopic) {
+        score += 15;
+        reasons |= LCUpdaterGitHubCandidateReasonLiveContainer;
+    }
+    NSString *description = candidate.repoDescription ?: @"";
+    BOOL mentionsLC =
+        [candidate.repo rangeOfString:@"livecontainer"
+                              options:NSCaseInsensitiveSearch].location !=
+            NSNotFound ||
+        [description rangeOfString:@"livecontainer"
+                           options:NSCaseInsensitiveSearch].location !=
+            NSNotFound;
+    if (!mentionsLC) {
+        for (NSString *topic in candidate.topics ?: @[]) {
+            if ([topic caseInsensitiveCompare:@"livecontainer"] ==
+                NSOrderedSame) {
+                mentionsLC = YES;
+                break;
+            }
+        }
+    }
+    if (mentionsLC) {
+        score += 20;
+        reasons |= LCUpdaterGitHubCandidateReasonLiveContainer;
+    }
+    NSString *wanted = LCGHSearchNormalizedName(keyword);
+    NSString *repoName = LCGHSearchNormalizedName(candidate.repo);
+    if (wanted.length && repoName.length) {
+        if ([repoName isEqualToString:wanted]) {
+            score += 30;
+            reasons |= LCUpdaterGitHubCandidateReasonExactName;
+        } else if (MIN(wanted.length, repoName.length) >= 3 &&
+                   ([repoName containsString:wanted] ||
+                    [wanted containsString:repoName])) {
+            score += 18;
+            reasons |= LCUpdaterGitHubCandidateReasonSimilarName;
+        } else if (LCGHSearchContainsName(description, keyword)) {
+            score += 8;
+            reasons |=
+                LCUpdaterGitHubCandidateReasonNameInDescription;
+        }
+    }
+    if (candidate.releasesChecked) {
+        if (candidate.hasTweakAsset) {
+            // Installable beats merely topical.
+            score += 30;
+            reasons |= LCUpdaterGitHubCandidateReasonHasTweak;
+        } else if (!candidate.hasIPAAsset) {
+            score -= 10;
+            reasons |= LCUpdaterGitHubCandidateReasonNoIPA;
+        }
+    }
+    if (candidate.stars > 0) {
+        score += MIN(12.0, log10((double)candidate.stars + 1.0) * 3.0);
+    }
+    NSDate *reference = now ?: [NSDate date];
+    if (candidate.pushedAt) {
+        NSTimeInterval age =
+            [reference timeIntervalSinceDate:candidate.pushedAt];
+        const NSTimeInterval day = 24 * 60 * 60;
+        if (age <= 90 * day) {
+            score += 8;
+            reasons |=
+                LCUpdaterGitHubCandidateReasonRecentlyUpdated;
+        } else if (age <= 365 * day) {
+            score += 5;
+            reasons |=
+                LCUpdaterGitHubCandidateReasonRecentlyUpdated;
+        } else if (age <= 2 * 365 * day) {
+            score += 2;
+        }
+    }
+    if (candidate.isFork) {
+        reasons |= LCUpdaterGitHubCandidateReasonFork;
+    }
+    if (candidate.isArchived) {
+        reasons |= LCUpdaterGitHubCandidateReasonArchived;
+    }
+    candidate.score = (NSInteger)lround(MIN(100.0, MAX(0.0, score)));
+    candidate.reasons = reasons;
+}
+
+NSArray<LCUpdaterGitHubCandidate *> *
+LCUpdaterRankGitHubTweakCandidates(
+    NSArray<LCUpdaterGitHubCandidate *> *candidates,
+    NSString *keyword, NSDate *now, NSUInteger limit) {
+    NSDate *reference = now ?: [NSDate date];
+    NSMutableArray<LCUpdaterGitHubCandidate *> *ranked =
+        [NSMutableArray array];
+    for (LCUpdaterGitHubCandidate *candidate in candidates ?: @[]) {
+        if (![candidate isKindOfClass:
+                [LCUpdaterGitHubCandidate class]]) {
+            continue;
+        }
+        BOOL exact = (candidate.matchedVia &
+                      LCUpdaterGitHubMatchViaExactRepo) != 0;
+        if (!exact && (candidate.isArchived || candidate.isFork)) {
+            continue;
+        }
+        if (!exact && candidate.stars < 3 && candidate.pushedAt &&
+            [reference timeIntervalSinceDate:candidate.pushedAt] >
+                2.0 * 365 * 24 * 60 * 60) {
+            // Stale and unstarred: noise, not a tweak anyone
+            // maintains. Unknown pushedAt is kept (unknown
+            // is not stale).
+            continue;
+        }
+        LCGHScoreTweakCandidate(candidate, keyword, reference);
+        [ranked addObject:candidate];
+    }
+    [ranked sortUsingComparator:^NSComparisonResult(
+        LCUpdaterGitHubCandidate *a, LCUpdaterGitHubCandidate *b) {
+        BOOL aExact = (a.matchedVia &
+                       LCUpdaterGitHubMatchViaExactRepo) != 0;
+        BOOL bExact = (b.matchedVia &
+                       LCUpdaterGitHubMatchViaExactRepo) != 0;
+        if (aExact != bExact) {
+            return aExact ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if (a.score != b.score) {
+            return a.score > b.score ? NSOrderedAscending
+                                     : NSOrderedDescending;
+        }
+        if (a.stars != b.stars) {
+            return a.stars > b.stars ? NSOrderedAscending
+                                     : NSOrderedDescending;
+        }
+        NSDate *aDate = a.pushedAt ?: [NSDate distantPast];
+        NSDate *bDate = b.pushedAt ?: [NSDate distantPast];
+        return [bDate compare:aDate];
+    }];
+    if (limit > 0 && ranked.count > limit) {
+        [ranked removeObjectsInRange:
+            NSMakeRange(limit, ranked.count - limit)];
+    }
+    return ranked;
+}
