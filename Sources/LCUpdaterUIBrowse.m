@@ -521,6 +521,9 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     UILabel *_errorLabel;
     UIButton *_errorRetryButton;
     LCUpdaterSortLayoutControl *_sortLayoutControl;
+    UIActivityIndicatorView *_sortSpinner;
+    BOOL _sortFeedbackPending;
+    NSUInteger _sortFeedbackGeneration;
     UITableView *_tableView;
     UICollectionView *_collectionView;
     UIRefreshControl *_tableRefresh;
@@ -742,6 +745,19 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         LCLocalized(@"Opens source filter options");
 
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
+    _sortSpinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:
+            UIActivityIndicatorViewStyleMedium];
+    _sortSpinner.hidesWhenStopped = YES;
+    _sortSpinner.userInteractionEnabled = NO;
+    _sortSpinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [_sortLayoutControl addSubview:_sortSpinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [_sortSpinner.centerXAnchor
+            constraintEqualToAnchor:_sortLayoutControl.centerXAnchor],
+        [_sortSpinner.centerYAnchor
+            constraintEqualToAnchor:_sortLayoutControl.centerYAnchor],
+    ]];
 
     [_sourceMenuButton.heightAnchor constraintEqualToConstant:32].active = YES;
     [_sourceMenuButton.widthAnchor constraintEqualToConstant:36].active = YES;
@@ -1139,6 +1155,21 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     LCUpdaterSaveBrowseSort(_preferenceStorage, sort);
     LCUpdaterLightHaptic();
     _scrollToTopOnNextReload = YES;
+    // Large lists recompute async; without feedback the old
+    // order sits ~0.5s looking like the tap did nothing.
+    // Dim + spinner until the compute lands (generation-
+    // guarded clear in applyComputedFilter). Small lists
+    // apply synchronously in applyFilter, no feedback.
+    NSUInteger totalApps = 0;
+    for (LCSourceStatus *status in _sources) {
+        totalApps += status.apps.count;
+    }
+    if (totalApps >= 1500) {
+        _sortFeedbackPending = YES;
+        _tableView.alpha = 0.6;
+        _collectionView.alpha = 0.6;
+        [_sortSpinner startAnimating];
+    }
     [UIView performWithoutAnimation:^{
         [self refreshControlMenus];
         [self applyFilter];
@@ -2418,6 +2449,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             sort:sort snapshot:snapshot metricsKey:metricsKey];
         [self applyComputedFilter:computed query:query
             focusedInstallKey:focusedInstallKey];
+        [self clearSortFeedback];
         return;
     }
     // No main-thread claims prewarm: building the match index
@@ -2429,6 +2461,21 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // waits on the lock instead of paying the whole build.
     NSUInteger generation = __atomic_add_fetch(
         &_applyFilterGeneration, 1, __ATOMIC_RELAXED);
+    if (_sortFeedbackPending) {
+        _sortFeedbackPending = NO;
+        _sortFeedbackGeneration = generation;
+        // Safety: never strand the dim if the compute is
+        // lost; a newer sort re-arms with its generation.
+        __weak typeof(self) weakFeedback = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(3.0 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            LCUpdaterBrowseViewController *c = weakFeedback;
+            if (c && c->_sortFeedbackGeneration == generation) {
+                [c clearSortFeedback];
+            }
+        });
+    }
     __weak typeof(self) weakSelf = self;
     static dispatch_queue_t filterQueue;
     static dispatch_once_t once;
@@ -2617,6 +2664,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     };
 }
 
+- (void)clearSortFeedback {
+    _sortFeedbackPending = NO;
+    _sortFeedbackGeneration = 0;
+    _tableView.alpha = 1.0;
+    _collectionView.alpha = 1.0;
+    [_sortSpinner stopAnimating];
+}
+
 - (void)applyComputedFilter:(NSDictionary *)computed
     query:(NSString *)query
     focusedInstallKey:(NSString *)focusedInstallKey {
@@ -2664,6 +2719,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _pendingComputedFilter = nil;
     _pendingComputedQuery = nil;
     _pendingComputedFocusedKey = nil;
+    // Sort feedback clears when this apply (or a newer one
+    // superseding it) lands; stale computes never reach
+    // here, so they cannot clear it early.
+    if (_sortFeedbackGeneration &&
+        _applyFilterGeneration >= _sortFeedbackGeneration) {
+        [self clearSortFeedback];
+    }
     NSTimeInterval applyStart =
         [NSDate timeIntervalSinceReferenceDate];
     _entries = computed[@"entries"];
