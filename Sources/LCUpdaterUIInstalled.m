@@ -412,13 +412,28 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [_topCollapser expandAnimated:NO];
     LCUpdaterBrowseLayout layout = LCUpdaterLoadBrowseLayout(_preferenceStorage);
     if (layout != _layout) {
+        // Layout changed on Browse while this page was
+        // covered. reloadContent swaps the surface
+        // synchronously (no async compute here, unlike
+        // Browse); wrap it animation-free and scroll to
+        // top like the on-page menu change, so no stale
+        // layout/offset frame paints on tab switch.
         _layout = layout;
-        [self refreshControlMenus];
-        [_collectionView.collectionViewLayout invalidateLayout];
-        _lastReloadedItemKeys = nil;
-        _lastReloadedItemContentKeys = nil;
-        _lastReloadedSectionKinds = nil;
-        [self reloadContent];
+        _scrollToTopOnNextReload = YES;
+        [UIView performWithoutAnimation:^{
+            [self refreshControlMenus];
+            [_collectionView.collectionViewLayout
+                invalidateLayout];
+            _lastReloadedItemKeys = nil;
+            _lastReloadedItemContentKeys = nil;
+            _lastReloadedSectionKinds = nil;
+            [self reloadContent];
+            if (!_tableView.hidden) {
+                [_tableView layoutIfNeeded];
+            } else {
+                [_collectionView layoutIfNeeded];
+            }
+        }];
     }
     [self ensureContentLoaded];
 }

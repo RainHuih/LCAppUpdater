@@ -874,24 +874,45 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         BOOL layoutChanged = layout != _layout;
         _layout = layout;
         _sort = sort;
-        [self refreshControlMenus];
-        if (layoutChanged) {
-            [self updateGridItemSize];
-            [self rebuildSourceMenu];
-            [_collectionView.collectionViewLayout invalidateLayout];
-            _lastReloadedEntryKeys = nil;
-            _lastReloadedEntryContentKeys = nil;
-        }
+        // Layout/sort changed on the sibling page (or via
+        // backup restore) while this page was covered. Swap
+        // the visible surface to the new layout NOW, with
+        // the current entries: applyFilter computes async
+        // for large lists and applyComputedFilter only
+        // swaps table/collection visibility when it lands,
+        // so without this the page first painted the OLD
+        // layout for ~0.5s, then flipped (Hui video
+        // 2026-12-26). Entries do not depend on layout, so
+        // the incoming surface is already correct; the
+        // async apply then reloads the same layout.
+        // Scroll to top like the on-page menu change.
+        _scrollToTopOnNextReload = YES;
+        [UIView performWithoutAnimation:^{
+            [self refreshControlMenus];
+            if (layoutChanged) {
+                [self updateGridItemSize];
+                [self rebuildSourceMenu];
+                [_collectionView.collectionViewLayout
+                    invalidateLayout];
+                _lastReloadedEntryKeys = nil;
+                _lastReloadedEntryContentKeys = nil;
+                [self updateContentVisibility];
+                // Incoming surface may have skipped its
+                // reloadData while hidden; catch it up to
+                // the current entries before first display.
+                [self flushPendingSurfaceReloadForLayout:layout];
+            }
+            _tableView.contentOffset = CGPointMake(
+                0, -_tableView.adjustedContentInset.top);
+            _collectionView.contentOffset = CGPointMake(
+                0, -_collectionView.adjustedContentInset.top);
+            if (!_tableView.hidden) {
+                [_tableView layoutIfNeeded];
+            } else {
+                [_collectionView layoutIfNeeded];
+            }
+        }];
         [self applyFilter];
-        if (layoutChanged) {
-            // Surface becoming visible may have skipped its
-            // reloadData while hidden. Synchronous applyFilter
-            // already full-reloaded it (no-op here); async
-            // compute has not swapped visibility yet, so catch
-            // the incoming surface up to the current entries
-            // before it can be laid out.
-            [self flushPendingSurfaceReloadForLayout:layout];
-        }
     }
     // Language / state-generation check: VMs bake in
     // localized strings and binding/alias attribution, so
