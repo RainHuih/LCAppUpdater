@@ -229,6 +229,11 @@ extern const CGFloat kCurrentBadgeHeight;
 NSString * _Nullable LCFormatDate(NSDate * _Nullable date);
 NSString * _Nullable LCFormatDateTime(NSDate * _Nullable date);
 NSString * _Nullable LCFormatSize(NSNumber * _Nullable size);
+/// Last Storage grand total (bytes), cached by the Storage
+/// page after a scan so the Settings Diagnostics entry can
+/// show a size without scanning disk on render.
+static NSString * const LCUpdaterStorageTotalBytesDefaultsKey =
+    @"LCUpdaterStorageTotalBytes";
 UIButton *LCMakePillButton(NSString *title, LCPillStyle style);
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius);
 UIButton *LCMakeCTAButton(NSString *title);

@@ -647,6 +647,7 @@ static void LCUpdaterStorageDeleteItems(
                         controller->_summaries = summaries;
                         controller->_roots = roots;
                         controller->_loaded = YES;
+                        [controller cacheStorageTotal];
                         [controller.tableView reloadData];
                         [controller updateCleanButton];
                     }
@@ -654,6 +655,12 @@ static void LCUpdaterStorageDeleteItems(
             });
         }];
     }];
+}
+
+- (void)cacheStorageTotal {
+    [[NSUserDefaults standardUserDefaults]
+        setObject:@([self grandTotalBytes])
+           forKey:LCUpdaterStorageTotalBytesDefaultsKey];
 }
 
 - (int64_t)grandTotalBytes {
@@ -760,6 +767,7 @@ static void LCUpdaterStorageDeleteItems(
         _summaries = summaries;
         _roots = roots;
         _loaded = YES;
+        [self cacheStorageTotal];
     }
     [self.tableView reloadData];
     [self updateCleanButton];

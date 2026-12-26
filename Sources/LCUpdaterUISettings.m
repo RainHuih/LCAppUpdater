@@ -953,7 +953,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self tableView:self.tableView
                 numberOfRowsInSection:0] - 1;
         for (NSArray<NSNumber *> *pair in @[
-                 @[@(lastUpdateRow), @0], @[@1, @3], @[@0, @4],
+                 @[@(lastUpdateRow), @0], @[@0, @1], @[@0, @2],
+                 @[@0, @3], @[@1, @3], @[@0, @4],
                  @[@0, @5], @[@0, @6]]) {
             [entries addObject:[NSIndexPath
                 indexPathForRow:pair[0].integerValue
@@ -1350,10 +1351,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     switch (section) {
         case 0: return LCLocalized(@"Update Checks");
         case 1: return LCLocalized(@"Sources");
-        case 2: return LCLocalized(@"Downloads");
-        case 3: return LCLocalized(@"Interface");
-        // Single-entry sections: the entry row already
-        // carries the name; a header would repeat it.
+        // Entry sections: rows already carry their names
+        // (Download Manager / Translation / Interface /
+        // Sync & Backup / GitHub / Diagnostics); a header
+        // would repeat the entry name.
         default: return nil;
     }
 }
@@ -1364,11 +1365,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return 2;
-    return section <= 3 ? LCScaledValue(24) : LCScaledValue(8);
+    return section <= 1 ? LCScaledValue(24) : LCScaledValue(8);
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForHeaderInSection:(NSInteger)section {
     if (_settingsPage != 0) return 2;
-    return section <= 3 ? LCScaledValue(24) : LCScaledValue(8);
+    return section <= 1 ? LCScaledValue(24) : LCScaledValue(8);
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForFooterInSection:(NSInteger)section {
     return [self tableView:tableView titleForFooterInSection:section].length ? UITableViewAutomaticDimension : 2;
@@ -1854,16 +1855,32 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Row 2: storage cleanup page (sizes by category).
         BOOL isLog = (indexPath.row == 0);
         BOOL isStorage = (indexPath.row == 2);
+        // Main entry named for its subpage scope
+        // (Storage + View Log + Export Diagnostics),
+        // summary = last scanned storage size (cached;
+        // nil until Storage page first scans).
+        BOOL entryRow = _settingsPage == 0 && isStorage;
         NSString *identifier = isLog ? @"log"
-            : (isStorage ? @"storage" : @"diagnostics");
+            : (entryRow ? @"diagnosticsentry"
+                : (isStorage ? @"storage" : @"diagnostics"));
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
+            cell = [[UITableViewCell alloc]
+                initWithStyle:entryRow
+                    ? UITableViewCellStyleValue1
+                    : UITableViewCellStyleDefault
+              reuseIdentifier:identifier];
         }
         [self styleSettingsCell:cell];
-        // Main entry named for its subpage scope
-        // (Storage + View Log + Export Diagnostics).
-        BOOL entryRow = _settingsPage == 0 && isStorage;
+        if (entryRow) {
+            NSNumber *total = [[NSUserDefaults
+                standardUserDefaults]
+                objectForKey:
+                    LCUpdaterStorageTotalBytesDefaultsKey];
+            cell.detailTextLabel.text = [total
+                isKindOfClass:[NSNumber class]]
+                ? LCFormatSize(total) : nil;
+        }
         [self setSettingsRowIcon:cell
                           symbol:isLog ? @"doc.text.magnifyingglass"
                               : (entryRow ? @"stethoscope"
