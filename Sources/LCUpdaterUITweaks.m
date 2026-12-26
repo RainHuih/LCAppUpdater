@@ -446,7 +446,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSSet<NSString *> *_installedRecommendedRepos;
     BOOL _searchingGitHubTweaks;
     UITableView *_tweaksTableView;
-    UIView *_searchHeader;
+    NSLayoutConstraint *_tableTopConstraint;
+    LCUpdaterTopBarCollapser *_topCollapser;
     CGFloat _baseBottomInset;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
@@ -492,8 +493,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     table.opaque = YES;
     table.translatesAutoresizingMaskIntoConstraints = NO;
     [container addSubview:table];
+    _tableTopConstraint =
+        [table.topAnchor constraintEqualToAnchor:container.topAnchor];
     [NSLayoutConstraint activateConstraints:@[
-        [table.topAnchor constraintEqualToAnchor:container.topAnchor],
+        _tableTopConstraint,
         [table.leadingAnchor
             constraintEqualToAnchor:container.leadingAnchor],
         [table.trailingAnchor
@@ -619,41 +622,51 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                                                    forAxis:UILayoutConstraintAxisHorizontal];
         [_searchBar setContentHuggingPriority:UILayoutPriorityDefaultLow
                                       forAxis:UILayoutConstraintAxisHorizontal];
-        // Same anchor as Browse/Installed: overlay row pinned
-        // to safeArea top + 2, height 52, leading/trailing to
-        // the container (self.view is the container, not the
-        // table — see loadView). The old tableHeaderView
-        // placement rode the table's adjustedContentInset, so
-        // its Y never matched the other tabs (Hui video
-        // 2026-12-25).
-        UIView *header = [[UIView alloc] init];
-        header.backgroundColor = [UIColor systemGroupedBackgroundColor];
-        header.opaque = YES;
-        header.translatesAutoresizingMaskIntoConstraints = NO;
-        [header addSubview:searchRow];
-        [self.view addSubview:header];
-        _searchHeader = header;
+        // Same structure as Browse/Installed: overlay search
+        // row in a top stack pinned to safeArea top + 2,
+        // height 52, leading/trailing to the container
+        // (self.view is the container, not the table — see
+        // loadView), collapsed on scroll up by the shared
+        // LCUpdaterTopBarCollapser. The previous fixed header
+        // view only matched the other tabs' position (Hui
+        // video 2026-12-25); it never collapsed, so the
+        // search row stayed while Browse's hid (Hui
+        // 2026-12-26). The collapser's solid backdrop replaces
+        // the old opaque header background.
+        [searchRow.heightAnchor constraintEqualToConstant:52].active = YES;
+        UIStackView *topStack = [[UIStackView alloc]
+            initWithArrangedSubviews:@[searchRow]];
+        topStack.axis = UILayoutConstraintAxisVertical;
+        topStack.spacing = 3;
+        topStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:topStack];
+        _topCollapser = [[LCUpdaterTopBarCollapser alloc]
+            initWithStack:topStack hostView:self.view
+            collapsibleSearchRow:searchRow];
         UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+        // Table top moves to the safe area like
+        // Browse/Installed: the collapser's top inset
+        // (expanded header + 4) is measured from there, and
+        // the resting first row lands at the same absolute Y
+        // as the old safeTop + 56 inset from the view top.
+        // Folder/modal pages keep the container-top anchor
+        // and automatic inset adjustment.
+        _tableTopConstraint.active = NO;
         [NSLayoutConstraint activateConstraints:@[
-            [header.topAnchor constraintEqualToAnchor:safe.topAnchor
-                                             constant:2],
-            [header.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-            [header.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-            [header.heightAnchor constraintEqualToConstant:52],
-            [searchRow.topAnchor constraintEqualToAnchor:header.topAnchor],
-            [searchRow.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
-            [searchRow.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
-            [searchRow.bottomAnchor constraintEqualToAnchor:header.bottomAnchor],
+            [topStack.topAnchor constraintEqualToAnchor:safe.topAnchor
+                                               constant:2],
+            [topStack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [topStack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [self.tableView.topAnchor constraintEqualToAnchor:safe.topAnchor],
         ]];
-        // Own the top inset like the Browse/Installed
-        // collapser (Never + explicit value): automatic
-        // adjustment under-inset this table on tab switch
-        // and the search header covered the first row
-        // (Hui video 2026-12-25). Value is applied in
-        // viewDidLayoutSubviews, where safe area is real.
-        self.tableView.contentInsetAdjustmentBehavior =
-            UIScrollViewContentInsetAdjustmentNever;
-        [self.view bringSubviewToFront:header];
+        // Registered after layout so the header height (and
+        // thus the content inset) is known before first
+        // display, mirroring Browse/Installed. Registration
+        // also switches the table to Never inset adjustment
+        // with the collapser owning the top inset.
+        [self.view bringSubviewToFront:topStack];
+        [self.view layoutIfNeeded];
+        [_topCollapser registerScrollView:self.tableView];
     }
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
@@ -682,14 +695,41 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     if (!_folder.length) {
         LCUpdaterSyncRootNavigationBar(self, YES, animated);
     }
+    [_topCollapser expandAnimated:NO];
     // The results cache is shared with the other Tweaks controllers; a
     // bulk check that finished elsewhere shows up on appear.
     [self reload];
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
-    if (scrollView == _tweaksTableView) {
-        LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
+    if (scrollView != _tweaksTableView) {
+        return;
     }
+    LCUpdaterTabCapsuleScrollViewDidScroll(scrollView);
+    // Mirror Browse/Installed: never collapse the search
+    // row away while searching (first responder or a live
+    // query); the collapser also guards first responder.
+    if (_searchBar.isFirstResponder ||
+        _searchBar.text.length > 0) {
+        [_topCollapser expandAnimated:YES];
+        return;
+    }
+    [_topCollapser handleScrollView:scrollView];
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
+                  willDecelerate:(BOOL)decelerate {
+    if (scrollView != _tweaksTableView) {
+        return;
+    }
+    [_topCollapser scrollViewDidEndDragging:scrollView
+                             willDecelerate:decelerate
+                                   velocity:[scrollView.panGestureRecognizer
+                                       velocityInView:scrollView]];
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    if (scrollView != _tweaksTableView) {
+        return;
+    }
+    [_topCollapser scrollViewDidEndDecelerating:scrollView];
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -1455,39 +1495,22 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    if (_searchHeader) {
-        // Header bottom (safeTop+54) + 2 gap, same landing
-        // as Browse/Installed. Pin to top when resting at
-        // or above it so a tab switch never leaves the
-        // first row under the search header; a genuinely
-        // scrolled position is preserved.
-        // Never-adjustment also drops the automatic bottom
-        // safe area; restore it (plus floating tab overlap)
-        // as the base the batch/keyboard insets compete with.
+    if (_topCollapser) {
+        // Collapser first: it owns the top inset and writes
+        // its own bottom inset, which the Tweaks bottom
+        // writer below then supersedes with the
+        // base/batch-bar/keyboard maximum (the batch bar
+        // height is unknown to the collapser). Never
+        // adjustment also drops the automatic bottom safe
+        // area; restore it (plus floating tab overlap) as
+        // the base the batch/keyboard insets compete with.
+        [_topCollapser refreshMetrics];
         CGFloat baseBottom = self.view.safeAreaInsets.bottom +
             LCUpdaterTabBarOverlapInView(self.view, nil);
         if (fabs(baseBottom - _baseBottomInset) > 0.5) {
             _baseBottomInset = baseBottom;
-            [self applyBottomContentInset];
         }
-        CGFloat top = self.view.safeAreaInsets.top + 56;
-        UIEdgeInsets inset = self.tableView.contentInset;
-        if (!self.tableView.refreshControl.isRefreshing &&
-            fabs(inset.top - top) > 0.5) {
-            BOOL restingAtTop =
-                self.tableView.contentOffset.y <= -inset.top + 1;
-            inset.top = top;
-            self.tableView.contentInset = inset;
-            UIEdgeInsets indicator =
-                self.tableView.verticalScrollIndicatorInsets;
-            indicator.top = top;
-            self.tableView.verticalScrollIndicatorInsets =
-                indicator;
-            if (restingAtTop) {
-                self.tableView.contentOffset = CGPointMake(
-                    self.tableView.contentOffset.x, -top);
-            }
-        }
+        [self applyBottomContentInset];
     }
     // Rotation / Dynamic Type while selecting: bar height changes.
     if (_batchBar) {
