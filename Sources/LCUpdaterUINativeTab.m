@@ -404,23 +404,25 @@ CGFloat LCUpdaterTabCapsuleBottomOffsetInView(UIView *hostView) {
 
 CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
     UIView *capsule = LCUpdaterRegisteredTabCapsuleView;
-    // Visible, or faded out for the batch bar occupying
-    // the same spot: either way the toast goes above it.
-    // A detail-push or scroll-hide fade-out leaves the
-    // spot empty, so the toast drops to the lower spot;
-    // the scroll flag flips at animation start, so a toast
-    // raised mid-slide already lands low.
-    BOOL visible = capsule != nil &&
-        (LCUpdaterTabCapsuleHiddenForBatchBar ||
-         (!LCUpdaterTabCapsuleScrollHidden &&
-          !capsule.hidden && capsule.alpha > 0.01)) &&
+    // Fixed Y (Hui 2026-12-26): the toast always sits
+    // above the capsule's RESTING spot, whether the
+    // capsule is currently shown, scroll-hidden, faded
+    // for a detail push, or replaced by the batch bar.
+    // Following capsule visibility made the toast jump
+    // up/down while scrolling. Resting geometry comes
+    // from the model center (hide is a transform, so the
+    // frame's center never moves).
+    BOOL visible = capsule != nil && capsule.superview &&
+        capsule.window == hostView.window &&
         LCUpdaterTabCapsuleSharesHierarchy(capsule, hostView);
     CGFloat topFromBottom = 0;
     if (visible) {
-        CGRect rect =
-            LCUpdaterTabCapsuleRectInView(capsule, hostView);
+        CGPoint center = [capsule.superview
+            convertPoint:capsule.center toView:hostView];
+        CGFloat top = center.y -
+            CGRectGetHeight(capsule.bounds) / 2;
         topFromBottom =
-            CGRectGetHeight(hostView.bounds) - CGRectGetMinY(rect);
+            CGRectGetHeight(hostView.bounds) - top;
     }
     return (CGFloat)LCUpdaterTabCapsuleToastBottomConstant(
         topFromBottom, hostView.safeAreaInsets.bottom, visible);
