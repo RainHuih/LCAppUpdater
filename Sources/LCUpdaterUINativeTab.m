@@ -21,7 +21,7 @@ static void LCUpdaterInstallHitchWatchdog(void) {
                 kCFRunLoopBeforeSources |
                     kCFRunLoopBeforeWaiting,
                 YES, 0,
-                ^(CFRunLoopObserverRef obs,
+                ^(CFRunLoopObserverRef __unused obs,
                   CFRunLoopActivity activity) {
                     CFTimeInterval now =
                         CACurrentMediaTime();
