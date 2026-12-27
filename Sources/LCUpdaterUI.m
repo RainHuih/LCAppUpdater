@@ -12268,6 +12268,49 @@ static UIViewController *LCUpdaterToastTopPresentedController(
     }
     return top == root ? nil : top;
 }
+/// UIMenu / context-menu / popover presentations are not
+/// sheets: their presented view is the small menu frame
+/// (top-anchored for the sort/filter buttons), so the
+/// sheet-Y formula (sheet bottom minus button clearance)
+/// teleported the toast to the top of the menu for as
+/// long as it stayed open (device video 2026-12-27).
+/// The private class names all carry Menu/Popover; the
+/// frame check is the belt to that suspenders — a real
+/// sheet a toast must clear reaches the lower half of
+/// the window.
+static BOOL LCUpdaterToastIsMenuController(
+        UIViewController *controller) {
+    if (!controller) {
+        return NO;
+    }
+    NSString *name = NSStringFromClass([controller class]);
+    if ([name containsString:@"Menu"] ||
+        [name containsString:@"Popover"]) {
+        return YES;
+    }
+    // Public API: a popover's content controller is a
+    // plain business VC whose name says nothing.
+    if ([controller.presentationController
+            isKindOfClass:
+                [UIPopoverPresentationController class]]) {
+        return YES;
+    }
+    if (!controller.isViewLoaded) {
+        // Reading .view here would force loadView early;
+        // an unloaded presented controller has no frame
+        // to judge and the callers gate on view.window.
+        return NO;
+    }
+    UIView *view = controller.view;
+    UIWindow *window = view.window;
+    if (!window) {
+        return NO;
+    }
+    CGRect frame = [view convertRect:view.bounds
+                              toView:window];
+    return CGRectGetMaxY(frame) <
+        CGRectGetHeight(window.bounds) * 0.5;
+}
 /// Controllers a toast must never float over: card alert /
 /// waiting / download / confirm cards and system pickers.
 /// One list for the attach check and the covered-toast
@@ -12322,6 +12365,35 @@ static BOOL LCUpdaterToastBlockedByController(
     }
     return NO;
 }
+/// The sheet whose bottom buttons the toast must clear:
+/// the topmost presented controller that is a real sheet,
+/// walking DOWN past menus/popovers/search/root. Taking
+/// only the chain top dropped the real sheet when a menu
+/// opened over it, and the toast fell back to the capsule
+/// anchor over that sheet's buttons (agy review
+/// 2026-12-27). Nil when nothing sheet-like is up.
+static UIViewController *LCUpdaterToastEffectiveSheetController(
+        UIWindow *window) {
+    UIViewController *controller =
+        LCUpdaterToastTopPresentedController(window);
+    while (controller) {
+        if (!controller.isBeingDismissed &&
+            !LCUpdaterToastIsMenuController(controller) &&
+            ![controller isKindOfClass:
+                [UISearchController class]] &&
+            ![controller.restorationIdentifier
+                isEqualToString:@"LCUpdaterRoot"] &&
+            controller.isViewLoaded &&
+            controller.view.window) {
+            return controller;
+        }
+        controller = controller.presentingViewController;
+        if (controller == window.rootViewController) {
+            return nil;
+        }
+    }
+    return nil;
+}
 void LCUpdaterRefreshToastBottomConstant(void) {
     UIView *toast = LCUpdaterCurrentToast;
     if (!toast || !toast.superview ||
@@ -12350,13 +12422,9 @@ void LCUpdaterRefreshToastBottomConstant(void) {
         LCUpdaterFinishCurrentToast();
         return;
     }
-    UIView *sheetView = topPresented &&
-        !topPresented.isBeingDismissed &&
-        ![topPresented isKindOfClass:[UISearchController class]] &&
-        ![topPresented.restorationIdentifier
-            isEqualToString:@"LCUpdaterRoot"] &&
-        topPresented.view.window
-        ? topPresented.view : nil;
+    UIViewController *sheetController =
+        LCUpdaterToastEffectiveSheetController(toast.window);
+    UIView *sheetView = sheetController.view;
     LCUpdaterCurrentToastSheetView = sheetView;
     if (toast.superview.subviews.lastObject != toast) {
         [toast.superview bringSubviewToFront:toast];
@@ -12408,6 +12476,20 @@ void LCUpdaterRefreshToastBottomConstant(void) {
     }
     if (fabs(LCUpdaterCurrentToastBottomConstraint.constant -
              constant) > 0.5) {
+        // One line per Y change: the menu-teleport bug
+        // (2026-12-27) had no numbers to show which
+        // presented controller drove the constant.
+        LCUpdaterLog(@"Toast Y %.1f -> %.1f top=%@ sheet=%@",
+            LCUpdaterCurrentToastBottomConstraint.constant,
+            constant,
+            topPresented
+                ? NSStringFromClass([topPresented class])
+                : @"(none)",
+            sheetView
+                ? NSStringFromCGRect([sheetView
+                      convertRect:sheetView.bounds
+                           toView:toast.superview])
+                : @"(none)");
         LCUpdaterCurrentToastBottomConstraint.constant = constant;
     }
     // Rotation / resize: max width was captured at show
@@ -12470,6 +12552,7 @@ static void LCUpdaterToastScheduleCoverRecheck(
             BOOL gated = NO;
             CGRect sheetFrame = CGRectZero;
             if (top && top.view.window && toast.superview &&
+                !LCUpdaterToastIsMenuController(top) &&
                 ![top isKindOfClass:[UISearchController class]] &&
                 ![top.restorationIdentifier
                     isEqualToString:@"LCUpdaterRoot"]) {
@@ -12564,6 +12647,13 @@ static UIView *LCUpdaterToastHostView(UIView *hostView) {
         if (presented.isBeingDismissed ||
             LCUpdaterToastBlockedByController(presented)) {
             return nil;
+        }
+        if (LCUpdaterToastIsMenuController(presented)) {
+            // Menu over the page: attach to the page/window
+            // as usual, never into the menu's own view.
+            // (After the blocked check: a small centered
+            // alert also fails the frame test.)
+            break;
         }
         top = presented;
     }
@@ -13432,13 +13522,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // / batch toggles, never on scroll-hide (fixed Y).
     // Generic sheet up (not the manager root): clear its
     // bottom-button row instead of the capsule behind it.
-    UIViewController *topPresented =
-        LCUpdaterToastTopPresentedController(hostView.window);
-    UIView *sheetView = topPresented &&
-        ![topPresented isKindOfClass:[UISearchController class]] &&
-        ![topPresented.restorationIdentifier
-            isEqualToString:@"LCUpdaterRoot"]
-        ? topPresented.view : nil;
+    UIView *sheetView =
+        LCUpdaterToastEffectiveSheetController(hostView.window)
+            .view;
     LCUpdaterCurrentToastSheetView = sheetView;
     CGFloat bottomConstant = sheetView
         ? LCUpdaterToastSheetBottomConstant(sheetView, hostView)
