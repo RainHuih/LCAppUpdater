@@ -4008,7 +4008,7 @@ static void LCMarkdownCompletePending(
     NSMutableDictionary *all = LCMarkdownPendingPlaceholders();
     NSArray<NSMutableAttributedString *> *placeholders = nil;
     @synchronized (all) {
-        placeholders = all[key].allObjects;
+        placeholders = [(NSHashTable *)all[key] allObjects];
         [all removeObjectForKey:key];
     }
     if (!parsed) {

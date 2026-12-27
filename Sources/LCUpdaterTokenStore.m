@@ -440,7 +440,7 @@ static NSString *LCUDIDRead(NSString *account,
 static void LCUDIDWrite(NSString *account,
                         NSString *legacyKey,
                         NSString *value,
-                        NSString **cache,
+                        __strong NSString **cache,
                         BOOL *loaded) {
     NSString *trimmed = [value
         stringByTrimmingCharactersInSet:
