@@ -1611,8 +1611,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                 badge.text = badgeText;
                 [badge sizeToFit];
             }
-            CGFloat bw = MAX(CGRectGetWidth(badge.bounds) + 8,
-                             16);
+            CGFloat bw = MAX([badgeText
+                sizeWithAttributes:@{NSFontAttributeName :
+                    badge.font}].width + 8, 16);
             CGFloat bh = 16;
             // Icon center: slot center unselected; selected
             // composite is icon+label centered as a pair.
