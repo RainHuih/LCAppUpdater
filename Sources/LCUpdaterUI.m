@@ -2507,6 +2507,17 @@ static BOOL LCUpdaterViewTreeHasFirstResponder(UIView *view) {
     // the whole header stack with a fresh NSMutableArray per
     // event. The search field is the only text input in the
     // header, so walk just its row, allocation-free.
+    // Backdrop fade first: pull-to-refresh while the search
+    // keyboard is up still needs the spinner visible; the
+    // first-responder early return below used to skip it.
+    {
+        CGFloat fadeOffset = [self offsetOf:scrollView];
+        CGFloat backdropAlpha = fadeOffset < -8
+            ? MAX(0, 1 + fadeOffset / 60.0) : 1;
+        if (fabs(_backdrop.alpha - backdropAlpha) > 0.001) {
+            _backdrop.alpha = backdropAlpha;
+        }
+    }
     if (_searchRow &&
         LCUpdaterViewTreeHasFirstResponder(_searchRow)) {
         _lastOffset = [self offsetOf:scrollView];
@@ -9982,6 +9993,12 @@ static void LCUpdaterApplyMarkdownText(UITextView *textView,
                     object:nil
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
+        if (!weakText) {
+            [[NSNotificationCenter defaultCenter]
+                removeObserver:token];
+            token = nil;
+            return;
+        }
         if (![note.object isEqual:key]) {
             return;
         }

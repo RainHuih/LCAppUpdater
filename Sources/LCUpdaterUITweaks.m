@@ -356,9 +356,14 @@ static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
     self.detailLabel.text = nil;
     self.detailLabel.textColor = [UIColor secondaryLabelColor];
     self.detailLabel.numberOfLines = 1;
-    self.actionButton.hidden = NO;
+    // Hidden until configure: unhiding here flashed the
+    // previous row's Update pill / switch for a frame when
+    // reloadData landed inside the refresh-control or
+    // keyboard animation transaction (video 2026-12-27).
+    // Every configure path sets both explicitly.
+    self.actionButton.hidden = YES;
     self.actionButton.enabled = YES;
-    self.enableSwitch.hidden = NO;
+    self.enableSwitch.hidden = YES;
     self.enableSwitch.enabled = YES;
     self.selectionStyle = UITableViewCellSelectionStyleDefault;
     self.accessoryType = UITableViewCellAccessoryNone;
@@ -411,14 +416,12 @@ LCUpdaterRecommendedTweaks(void) {
 }
 
 /// Lowercase owner/repo set of recommended tweaks already
-/// installed. Identity is the saved GitHub binding only,
-/// on an ENABLED copy: a same-named file (another author's
-/// LCGridLayout.dylib, a renamed download) used to read as
-/// Installed and disable the Install pill for the real
-/// repo, and a disabled bound copy did the same with no
-/// way to enable it from here. An unbound/disabled copy
-/// now keeps Install live; the import duplicate card
-/// offers enable/replace/check-update for it instead.
+/// installed. Identity is the saved GitHub binding only:
+/// a same-named file (another author's LCGridLayout.dylib,
+/// a renamed download) must not read as Installed and
+/// disable the Install pill for the real repo. Enabled
+/// state does not matter — a disabled bound copy is still
+/// installed (Hui 2026-12-27), so it shows Installed too.
 static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
     NSArray<LCUpdaterTweakItem *> *items) {
     NSMutableSet<NSString *> *installed = [NSMutableSet set];
@@ -428,7 +431,7 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
         NSString *repo = entry[@"repo"];
         for (LCUpdaterTweakItem *item in items) {
             if (item.isFolder || item.isTweakLoader ||
-                item.isSelfPlugin || !item.isEnabled) {
+                item.isSelfPlugin) {
                 continue;
             }
             LCUpdaterTweakSource *source =
@@ -1671,6 +1674,19 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [self.view layoutIfNeeded];
         [_topCollapser registerScrollView:self.tableView];
     }
+    // Keyboard must be dismissible: drag scrolls it away
+    // (was None, so only the search key resigned and the
+    // keyboard trapped the list). Tap on empty table area
+    // resigns too; row taps keep their navigation.
+    self.tableView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    UITapGestureRecognizer *blankTap =
+        [[UITapGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(handleBlankTap:)];
+    blankTap.cancelsTouchesInView = NO;
+    blankTap.delegate = self;
+    [self.tableView addGestureRecognizer:blankTap];
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(manualReload) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
@@ -2136,7 +2152,29 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // finishing, viewWillAppear) drops the table's
     // selection; restore it from the batch set instead of
     // silently losing the user's picks.
-    [self reloadDataPreservingBatchSelection];
+    // No-animation publish: reloadData + endRefreshing
+    // inside the refresh bounce / keyboard animation
+    // transaction animated cell frames and hidden flags,
+    // leaving overlapping ghost cells and a flashing
+    // Update pill (video 2026-12-27). Clamp the offset
+    // after layout so a shrunk content size (keyboard
+    // inset + fewer rows) cannot leave the list parked
+    // past its end, then snap back on the next scroll.
+    [UIView performWithoutAnimation:^{
+        [self reloadDataPreservingBatchSelection];
+        [self.tableView layoutIfNeeded];
+        CGFloat minY = -self.tableView.adjustedContentInset.top;
+        CGFloat maxY = MAX(minY,
+            self.tableView.contentSize.height +
+            self.tableView.adjustedContentInset.bottom -
+            CGRectGetHeight(self.tableView.bounds));
+        CGPoint offset = self.tableView.contentOffset;
+        offset.y = MIN(MAX(offset.y, minY), maxY);
+        if (fabs(offset.y - self.tableView.contentOffset.y) > 0.5 &&
+            !_refresh.isRefreshing) {
+            self.tableView.contentOffset = offset;
+        }
+    }];
     [_refresh endRefreshing];
     [self refreshSelectActionAvailability];
 }
@@ -2375,6 +2413,29 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [controller applySearchFilter];
         [controller reloadDataPreservingBatchSelection];
     });
+}
+- (void)handleBlankTap:(UITapGestureRecognizer *)tap {
+    if (!_searchBar.isFirstResponder) {
+        return;
+    }
+    CGPoint point = [tap locationInView:self.tableView];
+    if (![self.tableView indexPathForRowAtPoint:point]) {
+        [_searchBar resignFirstResponder];
+    }
+}
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
+    [searchBar setShowsCancelButton:YES animated:YES];
+}
+- (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
+    [searchBar setShowsCancelButton:NO animated:YES];
+}
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    _searchGeneration++;
+    searchBar.text = nil;
+    _searchQuery = nil;
+    [self applySearchFilter];
+    [self reloadDataPreservingBatchSelection];
+    [searchBar resignFirstResponder];
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     // Flush any pending debounced filter now.
@@ -2942,6 +3003,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         (UIGestureRecognizer *)otherGestureRecognizer {
     // Only pair our folder press with another long-press (the
     // context-menu interaction's); never with pan/selection.
+    // The blank-area tap pairs with everything: it only
+    // resigns the keyboard and never consumes the touch.
+    if ([gestureRecognizer isKindOfClass:
+             [UITapGestureRecognizer class]]) {
+        return YES;
+    }
     return gestureRecognizer == _folderLongPress &&
         [otherGestureRecognizer isKindOfClass:
             [UILongPressGestureRecognizer class]];
@@ -3197,7 +3264,25 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         overlap = 0;
     }
     _keyboardBottomInset = overlap;
-    [self applyBottomContentInset];
+    // Ride the keyboard's own animation: an instant inset
+    // write while scrolled made the list jump a keyboard
+    // height in one frame, then clamp back.
+    NSTimeInterval duration =
+        [note.userInfo[UIKeyboardAnimationDurationUserInfoKey]
+            doubleValue];
+    UIViewAnimationCurve curve =
+        [note.userInfo[UIKeyboardAnimationCurveUserInfoKey]
+            integerValue];
+    if (duration > 0 && self.view.window) {
+        [UIView animateWithDuration:duration delay:0
+            options:(UIViewAnimationOptions)(curve << 16) |
+                UIViewAnimationOptionBeginFromCurrentState
+            animations:^{
+                [self applyBottomContentInset];
+            } completion:nil];
+    } else {
+        [self applyBottomContentInset];
+    }
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
