@@ -213,6 +213,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// same URL while one is in flight attaches to the running download.
 - (LCUpdaterAppDownload *)downloadApp:(LCUpdaterAppDownloadRequest *)request
                            completion:(void (^)(LCUpdaterAppDownload *download, NSURL * _Nullable archivedFileURL, NSError * _Nullable error))completion;
+/// Async form: never waits on the manager queue (a busy
+/// SHA/prune froze the tap). onStarted (main queue, before
+/// any completion) receives the tracked download.
+- (void)downloadAppAsync:(LCUpdaterAppDownloadRequest *)request
+               onStarted:(nullable void (^)(LCUpdaterAppDownload *download))onStarted
+              completion:(void (^)(LCUpdaterAppDownload *download, NSURL * _Nullable archivedFileURL, NSError * _Nullable error))completion;
 - (void)pauseDownload:(LCUpdaterAppDownload *)download;
 - (void)resumeDownload:(LCUpdaterAppDownload *)download;
 - (void)cancelDownload:(LCUpdaterAppDownload *)download;
@@ -323,6 +329,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
                           assetKey:(nullable NSString *)assetKey
                         backupPath:(nullable NSString *)backupPath
                  backupDesignation:(nullable NSString *)backupDesignation;
+/// Async handoff: same record, completion (main queue)
+/// after it is persisted. Callers that trigger the install
+/// must do so from completion, never before it.
+- (void)beginInstallHandoffForPath:(NSString *)path
+                  bundleIdentifier:(nullable NSString *)bundleIdentifier
+                     targetVersion:(nullable NSString *)targetVersion
+                       targetBuild:(nullable NSString *)targetBuild
+                         sourceKey:(nullable NSString *)sourceKey
+                          assetKey:(nullable NSString *)assetKey
+                        backupPath:(nullable NSString *)backupPath
+                 backupDesignation:(nullable NSString *)backupDesignation
+                        completion:(nullable void (^)(void))completion;
 /// Reconcile pending handoffs against LiveContainer's installed-app metadata.
 /// Safe to call repeatedly; runs off the main thread.
 - (void)reconcileInstallHandoffs;

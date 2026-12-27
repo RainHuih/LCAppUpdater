@@ -428,6 +428,10 @@ static const NSTimeInterval kNotificationDebounceInterval = 3.0;
 static const NSUInteger kNotificationDebounceMaxWaits = 10;
 
 static void LCUpdaterEvaluateUpdateNotificationNow(void);
+@class LCUpdaterFollowSelectionContext;
+static LCUpdaterFollowSelectionContext *
+LCUpdaterFollowSelectionContextForSnapshot(
+    LCUpdaterSnapshot *snapshot);
 
 /// Background task held across the debounce + evaluation, so
 /// backgrounding the app mid-debounce does not lose the alert.
@@ -477,6 +481,21 @@ static void LCUpdaterBeginNotificationBackgroundTask(void) {
 
 static void LCUpdaterArmNotificationDebounce(void) {
     LCUpdaterBeginNotificationBackgroundTask();
+    // Prebuild selection index + binding pairs off-main during
+    // the 3s debounce: first evaluation otherwise built both
+    // (8879 entries) on the main queue in one frame.
+    LCUpdaterSnapshot *prebuildSnapshot =
+        [LCUpdaterService sharedService].latestSnapshot;
+    if (prebuildSnapshot) {
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                (void)LCUpdaterFollowSelectionContextForSnapshot(
+                    prebuildSnapshot);
+                (void)[[LCUpdaterService sharedService]
+                    followBindingPairsForSnapshot:
+                        prebuildSnapshot];
+            });
+    }
     [kNotificationDebounceTimer invalidate];
     kNotificationDebounceTimer = [NSTimer
         timerWithTimeInterval:kNotificationDebounceInterval

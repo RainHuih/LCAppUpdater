@@ -431,7 +431,7 @@ static void LCUpdaterStorageDeleteItems(
 - (void)refreshActiveDownloadFlag {
     _hasActiveDownload = NO;
     for (LCUpdaterAppDownload *download in
-         [[LCUpdaterAppDownloadManager sharedManager] allDownloads]) {
+         [[LCUpdaterAppDownloadManager sharedManager] allDownloadsCached]) {
         if (download.state == LCUpdaterAppDownloadStateDownloading) {
             _hasActiveDownload = YES;
             break;

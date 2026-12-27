@@ -18,29 +18,51 @@ static BOOL LCUpdaterStringContainsQuery(NSString *value, NSString *query) {
             NSNotFound;
 }
 
+/// Incremental FNV mixers: reloadContent's identity/
+/// content keys used to build O(N) formatted strings on
+/// the main thread per publish/search frame (plus a
+/// canonical source-key derivation per item for the
+/// display identity). Hashing fields in place allocates
+/// nothing; the display identity is covered by the
+/// snapshot display signature mixed into the metrics
+/// header (another source appearing/renaming moves the
+/// sealed signature, width/layout already ride metrics).
+static uint64_t LCUpdaterMixString(uint64_t hash, NSString *value) {
+    hash ^= (uint64_t)value.length;
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)[value hash];
+    hash *= 1099511628211ULL;
+    return hash;
+}
+static uint64_t LCUpdaterMixUInt(uint64_t hash, uint64_t value) {
+    hash ^= value + 0x9e3779b97f4a7c15ULL;
+    hash *= 1099511628211ULL;
+    return hash;
+}
+
 /// Compact hash of every version's target-relevant fields.
 /// Content keys keyed only latestVersion, but resolution may
 /// target a non-latest version (prerelease/compat/channel),
 /// so a correction to that version deduped the repaint away.
-/// Hashing keeps the key small on many-version apps.
 static NSUInteger LCUpdaterVersionsTargetHash(
     NSArray<LCSourceVersion *> *versions) {
-    NSUInteger hash = 1469598103934665603ULL;
+    uint64_t hash = 1469598103934665603ULL;
+    hash = LCUpdaterMixUInt(hash, versions.count);
     for (LCSourceVersion *version in versions ?: @[]) {
-        NSString *fields = [NSString stringWithFormat:
-            @"%@|%@|%@|%@|%@|%d|%@|%@;",
-            version.version ?: @"", version.buildVersion ?: @"",
-            version.displayVersion ?: @"",
-            version.downloadURL.absoluteString ?: @"",
-            version.size ?: version.displaySize ?: @"",
-            version.prerelease, version.releaseDate ?: @"",
-            version.assetSHA256 ?: @""];
-        for (NSUInteger i = 0; i < fields.length; i++) {
-            hash ^= [fields characterAtIndex:i];
-            hash *= 1099511628211ULL;
-        }
+        hash = LCUpdaterMixString(hash, version.version);
+        hash = LCUpdaterMixString(hash, version.buildVersion);
+        hash = LCUpdaterMixString(hash, version.displayVersion);
+        hash = LCUpdaterMixString(hash,
+            version.downloadURL.absoluteString);
+        hash = LCUpdaterMixUInt(hash,
+            (version.size ?: version.displaySize)
+                .unsignedLongLongValue);
+        hash = LCUpdaterMixUInt(hash, version.prerelease ? 1 : 0);
+        hash = LCUpdaterMixUInt(hash, (uint64_t)
+            [version.releaseDate timeIntervalSinceReferenceDate]);
+        hash = LCUpdaterMixString(hash, version.assetSHA256);
     }
-    return hash;
+    return (NSUInteger)hash;
 }
 
 static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query) {
@@ -119,115 +141,91 @@ void LCUpdaterApplySearchSuggestions(UISearchController *search) {
 /// Detail header gear and long-press context menu open the Manage page.
 /// C08 diffing key (see Browse): stable identity per item,
 /// occurrence-suffixed for duplicates.
-static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
-    NSMutableArray<NSString *> *keys =
-        [NSMutableArray arrayWithCapacity:items.count];
+static uint64_t LCUpdaterInstalledItemKeysHash(NSArray *items) {
+    uint64_t hash = 1469598103934665603ULL;
+    hash = LCUpdaterMixUInt(hash, items.count);
+    // Occurrence suffix for duplicates, as a running
+    // per-identity count mixed in order (no key strings).
     NSMutableDictionary<NSString *, NSNumber *> *seen =
         [NSMutableDictionary dictionary];
-    for (id item in items) {
+    for (id item in items ?: @[]) {
         LCInstalledApp *installed = [item isKindOfClass:
             [LCAppUpdateMatch class]]
             ? ((LCAppUpdateMatch *)item).installed
             : (LCInstalledApp *)item;
-        NSString *base = [NSString stringWithFormat:@"%@|%@|%@|%@",
-            NSStringFromClass([item class]),
-            installed.bundlePath ?: @"",
-            installed.bundleIdentifier ?: @"",
-            installed.folderName ?: @""];
+        // Dictionary key is the one unavoidable string;
+        // bundlePath is already a string, reuse it when
+        // present instead of formatting a composite.
+        NSString *base = installed.bundlePath.length
+            ? installed.bundlePath
+            : [NSString stringWithFormat:@"%@|%@",
+                installed.bundleIdentifier ?: @"",
+                installed.folderName ?: @""];
         NSUInteger n = seen[base].unsignedIntegerValue;
         seen[base] = @(n + 1);
-        [keys addObject:[NSString stringWithFormat:@"%@#%lu", base,
-            (unsigned long)n]];
+        hash = LCUpdaterMixUInt(hash,
+            [item isKindOfClass:[LCAppUpdateMatch class]] ? 1 : 0);
+        hash = LCUpdaterMixString(hash, installed.bundlePath);
+        hash = LCUpdaterMixString(hash,
+            installed.bundleIdentifier);
+        hash = LCUpdaterMixString(hash, installed.folderName);
+        hash = LCUpdaterMixUInt(hash, n);
     }
-    return keys;
+    return hash;
 }
 
 /// Content counterpart (see Browse): rendered name/versions/
 /// icon/state. Identity+content unchanged -> skip reload.
-static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
-    NSArray *items, NSString *metrics,
-    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap) {
-    NSMutableArray<NSString *> *keys =
-        [NSMutableArray arrayWithCapacity:items.count + 1];
-    [keys addObject:metrics ?: @""];
-    for (id item in items) {
+static uint64_t LCUpdaterInstalledContentKeysHash(
+    NSArray *items, NSString *metrics) {
+    uint64_t hash = 1469598103934665603ULL;
+    hash = LCUpdaterMixString(hash, metrics);
+    hash = LCUpdaterMixUInt(hash, items.count);
+    for (id item in items ?: @[]) {
         LCAppUpdateMatch *match = [item isKindOfClass:
             [LCAppUpdateMatch class]] ? item : nil;
         LCInstalledApp *installed = match
             ? match.installed : (LCInstalledApp *)item;
         LCSourceApp *source = match.sourceApp;
-        [keys addObject:[NSString stringWithFormat:
-            @"%@|%@|%@|%@|%d|%d|%d|%d|%d|%@|%@|%@|%lu",
-            installed.displayName ?: @"",
-            installed.version ?: @"",
-            installed.buildVersion ?: @"",
-            installed.remark ?: @"",
-            installed.isHidden, installed.isLocked,
-            match.hasUpdate, match.ignored, match.bound,
-            source.name ?: @"",
-            source.latestVersion.displayVersion ?: @"",
-            source.iconURL.absoluteString ?: @"",
-            (unsigned long)match.allVersions.count]];
-        // Target build/prerelease/link render in the row
-        // and decide the action; include them so a
-        // same-display-version correction cannot dedupe.
-        // Size/date/developer and installed-icon presence
-        // render too (meta line / icon precedence).
-        keys[keys.count - 1] = [keys.lastObject
-            stringByAppendingFormat:@"|%@|%d|%@|%@|%@|%@|%@|%d",
-            source.latestVersion.buildVersion ?: @"",
-            source.latestVersion.prerelease,
-            source.latestVersion.downloadURL.absoluteString
-                ?: @"",
-            source.sourceName ?: @"",
-            source.latestVersion.size ?:
-                source.latestVersion.displaySize ?: @"",
-            source.latestVersion.releaseDate ?: @"",
-            source.developerName ?: @"",
-            installed.icon != nil];
-        // Resolved display identity (collision marker / wide /
-        // accessible label), not just source.sourceName: another
-        // source appearing can rewrite this row's source label
-        // with every raw field unchanged.
-        LCUpdaterSourceDisplayIdentity *identity = source
-            ? LCUpdaterDisplayIdentityForSourceApp(source, displayMap)
-            : nil;
-        keys[keys.count - 1] = [keys.lastObject
-            stringByAppendingFormat:@"|%@|%@|%@",
-            identity.wideDisplayName ?: @"",
-            identity.accessibleLabel ?: @"",
-            identity.marker ?: @""];
+        hash = LCUpdaterMixString(hash, installed.displayName);
+        hash = LCUpdaterMixString(hash, installed.version);
+        hash = LCUpdaterMixString(hash, installed.buildVersion);
+        hash = LCUpdaterMixString(hash, installed.remark);
+        hash = LCUpdaterMixUInt(hash,
+            (installed.isHidden ? 1 : 0) |
+            (installed.isLocked ? 2 : 0) |
+            (match.hasUpdate ? 4 : 0) |
+            (match.ignored ? 8 : 0) |
+            (match.bound ? 16 : 0) |
+            (installed.icon != nil ? 32 : 0) |
+            (source.latestVersion.prerelease ? 64 : 0));
+        hash = LCUpdaterMixString(hash, source.name);
+        hash = LCUpdaterMixString(hash,
+            source.latestVersion.displayVersion);
+        hash = LCUpdaterMixString(hash,
+            source.latestVersion.buildVersion);
+        hash = LCUpdaterMixString(hash,
+            source.latestVersion.downloadURL.absoluteString);
+        hash = LCUpdaterMixString(hash, source.sourceName);
+        hash = LCUpdaterMixString(hash, source.developerName);
+        hash = LCUpdaterMixString(hash,
+            source.iconURL.absoluteString);
+        hash = LCUpdaterMixUInt(hash, match.allVersions.count);
+        hash = LCUpdaterMixUInt(hash,
+            (source.latestVersion.size ?:
+                source.latestVersion.displaySize)
+                .unsignedLongLongValue);
+        hash = LCUpdaterMixUInt(hash, (uint64_t)
+            [source.latestVersion.releaseDate
+                timeIntervalSinceReferenceDate]);
         // All versions, not just latest: the resolution
         // target (rendered version/size/pill) may be any of
         // them, and the aggregate allVersions may differ
         // from the representative source's own list.
-        keys[keys.count - 1] = [keys.lastObject
-            stringByAppendingFormat:@"|%lu|%lu",
-            (unsigned long)LCUpdaterVersionsTargetHash(
-                source.versions),
-            (unsigned long)LCUpdaterVersionsTargetHash(
-                match.allVersions)];
-    }
-    return keys;
-}
-
-/// 64-bit FNV-1a over a key list (count + per-key length
-/// mixed in, so splits cannot alias). reloadContent used
-/// to retain both surfaces' full key arrays and
-/// isEqualToArray: them on every publish — O(N) long-string
-/// compares at 8,000 apps. One hash per surface instead;
-/// building the keys stays O(N) but compare/store is O(1).
-static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
-    uint64_t hash = 1469598103934665603ULL;
-    hash ^= (uint64_t)keys.count;
-    hash *= 1099511628211ULL;
-    for (NSString *key in keys ?: @[]) {
-        hash ^= (uint64_t)key.length;
-        hash *= 1099511628211ULL;
-        for (NSUInteger i = 0; i < key.length; i++) {
-            hash ^= (uint64_t)[key characterAtIndex:i];
-            hash *= 1099511628211ULL;
-        }
+        hash = LCUpdaterMixUInt(hash,
+            LCUpdaterVersionsTargetHash(source.versions));
+        hash = LCUpdaterMixUInt(hash,
+            LCUpdaterVersionsTargetHash(match.allVersions));
     }
     return hash;
 }
@@ -286,11 +284,11 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     // per item pointer, stamped by snapshot/displayMap/state/
     // language/category/width. cellForRow rebuilt resolution
     // strings + meta + accessibility text on every dequeue.
-    NSMutableDictionary<NSString *, NSDictionary *> *_rowModelCache;
+    NSMutableDictionary<NSValue *, NSDictionary *> *_rowModelCache;
     NSString *_rowModelStamp;
     // Grid counterpart: cellForItem rebuilt resolution +
     // meta/accessibility strings on every dequeue.
-    NSMutableDictionary<NSString *, NSDictionary *> *_gridModelCache;
+    NSMutableDictionary<NSValue *, NSDictionary *> *_gridModelCache;
     NSString *_gridModelStamp;
     BOOL _scrollToTopOnNextReload;
     NSUInteger _searchGeneration;
@@ -314,6 +312,18 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     BOOL _snapshotApplyScheduled;
     BOOL _applyingPendingSnapshot;
     NSDate *_lastSnapshotApplyAt;
+    NSString *_lastWarningHeaderSignature;
+    // Async search rebuild token + hashes precomputed
+    // off-main for the exact items/metrics they describe.
+    NSUInteger _rebuildItemsToken;
+    NSArray *_precomputedHashItems;
+    NSString *_precomputedHashMetrics;
+    uint64_t _precomputedItemKeysHash;
+    uint64_t _precomputedContentKeysHash;
+    // Row-model stamp cache: rebuilt once per reloadContent
+    // instead of per cell (string format + defaults read).
+    NSString *_cachedRowModelStamp;
+    BOOL _rowModelStampDirty;
 }
 - (void)loadView {
     self.view = [[LCUpdaterExpandedHitRootView alloc] initWithFrame:UIScreen.mainScreen.bounds];
@@ -520,6 +530,7 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    _rowModelStampDirty = YES;
     LCUpdaterSyncRootNavigationBar(self, YES, animated);
     [_topCollapser expandAnimated:NO];
     LCUpdaterBrowseLayout layout = LCUpdaterLoadBrowseLayout(_preferenceStorage);
@@ -644,12 +655,40 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     // transition flush now that the page has settled.
     [self flushPendingSnapshotApply];
 }
+/// Fixed itemSize (Browse parity): every grid item is
+/// the same size, so the per-item delegate made flow
+/// layout ask per item on every invalidate/reload.
+/// Columns always from Grid: the collection only ever
+/// renders the grid. Height follows Dynamic Type, so
+/// metrics changes re-run this too.
+- (void)updateGridItemSize {
+    CGFloat width = self.view.bounds.size.width;
+    if (width < 1.0 || !_collectionView) {
+        return;
+    }
+    UICollectionViewFlowLayout *flow =
+        (UICollectionViewFlowLayout *)
+            _collectionView.collectionViewLayout;
+    CGFloat available = width - 32;
+    NSUInteger columns =
+        LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
+    CGFloat spacing = 10 * (CGFloat)(columns - 1);
+    CGFloat itemWidth =
+        floor((available - spacing) / (CGFloat)columns);
+    CGSize size = CGSizeMake(MAX(itemWidth, 1),
+        LCUpdaterGridCellHeight(MAX(itemWidth, 1)));
+    if (!CGSizeEqualToSize(flow.itemSize, size)) {
+        flow.itemSize = size;
+    }
+}
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [_topCollapser refreshMetrics];
     CGFloat width = self.view.bounds.size.width;
     if (width >= 1.0 && fabs(width - _lastLayoutWidth) > 0.5) {
         _lastLayoutWidth = width;
+        _rowModelStampDirty = YES;
+        [self updateGridItemSize];
         [self refreshWarningHeader];
         [self refreshFilterMenu];
         [_collectionView.collectionViewLayout invalidateLayout];
@@ -666,12 +705,14 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
             self.traitCollection.legibilityWeight;
     }
     if (categoryChanged || boldChanged) {
+        [self updateGridItemSize];
         [self refreshWarningHeader];
         [self reloadContent];
     }
 }
 - (void)contentSizeCategoryDidChange:(__unused NSNotification *)note {
     if (self.isViewLoaded) {
+        [self updateGridItemSize];
         [self refreshWarningHeader];
         [self reloadContent];
     }
@@ -995,18 +1036,29 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
         ? ((LCAppUpdateMatch *)item).installed.displayName
         : ((LCInstalledApp *)item).displayName;
 }
-- (void)rebuildItems {
-    NSString *query = LCUpdaterNormalizeBrowseQuery(_searchBar.text).lowercaseString;
+/// Pure rebuild compute over captured inputs (filter +
+/// group + optional name sort): runs on the main thread
+/// for snapshot/filter/sort applies and off-main for
+/// large-list search, where the full sort inside the
+/// search frame froze typing/scrolling.
+- (NSDictionary *)computeRebuildWithSnapshot:
+        (LCUpdaterSnapshot *)snapshot
+                                       query:(NSString *)rawQuery
+                                      filter:
+    (LCUpdaterInstalledFilter)filter
+                                  sortByName:(BOOL)sortByName {
+    NSString *query =
+        LCUpdaterNormalizeBrowseQuery(rawQuery).lowercaseString;
     NSMutableArray *updates = [NSMutableArray array];
     NSMutableArray *latest = [NSMutableArray array];
     NSMutableArray *unmatched = [NSMutableArray array];
-    for (LCAppUpdateMatch *match in _snapshot.updates) {
+    for (LCAppUpdateMatch *match in snapshot.updates) {
         if (LCUpdaterMatchMatchesQuery(match, query)) { [updates addObject:match]; }
     }
-    for (LCAppUpdateMatch *match in _snapshot.upToDate) {
+    for (LCAppUpdateMatch *match in snapshot.upToDate) {
         if (LCUpdaterMatchMatchesQuery(match, query)) { [latest addObject:match]; }
     }
-    for (LCInstalledApp *app in _snapshot.unmatchedApps) {
+    for (LCInstalledApp *app in snapshot.unmatchedApps) {
         BOOL matches = LCUpdaterStringContainsQuery(app.displayName, query) ||
                        LCUpdaterStringContainsQuery(app.bundleIdentifier, query) ||
                        LCUpdaterStringContainsQuery(app.remark, query);
@@ -1018,30 +1070,32 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
             visibleUpdates++;
         }
     }
-    _counts[LCUpdaterInstalledFilterAll] = updates.count + latest.count + unmatched.count;
-    _counts[LCUpdaterInstalledFilterUpdates] = visibleUpdates;
-    _counts[LCUpdaterInstalledFilterLatest] = latest.count;
-    _counts[LCUpdaterInstalledFilterUnmatched] = unmatched.count;
+    NSArray<NSNumber *> *counts = @[
+        @(updates.count + latest.count + unmatched.count),
+        @(visibleUpdates), @(latest.count), @(unmatched.count)];
     // Grouping composes with filter/search/sort: the query
     // already narrowed each group above, the filter picks
     // which groups show, and name sort orders within a
-    // group (never across groups, or updates would sink
-    // back into the alphabetical mix). Empty groups are
-    // omitted, so an isolating filter shows exactly one
-    // section and search never leaves an empty header.
-    // Ignored updates stay in the Updates group under All
-    // (their status reads "Ignored"); the Updates filter
-    // keeps excluding them, as before.
+    // group (never across groups). Empty groups omitted.
+    // Ignored updates stay in Updates under All; the
+    // Updates filter keeps excluding them, as before.
     NSMutableArray *visibleUpdateItems = [NSMutableArray array];
     for (LCAppUpdateMatch *match in updates) {
         if (!match.ignored) {
             [visibleUpdateItems addObject:match];
         }
     }
-    if (_sortByName) {
+    if (sortByName) {
         NSComparator byName = ^NSComparisonResult(id a, id b) {
-            return [[self nameOfItem:a]
-                localizedStandardCompare:[self nameOfItem:b]];
+            NSString *nameA = [a isKindOfClass:
+                [LCAppUpdateMatch class]]
+                ? ((LCAppUpdateMatch *)a).installed.displayName
+                : ((LCInstalledApp *)a).displayName;
+            NSString *nameB = [b isKindOfClass:
+                [LCAppUpdateMatch class]]
+                ? ((LCAppUpdateMatch *)b).installed.displayName
+                : ((LCInstalledApp *)b).displayName;
+            return [nameA localizedStandardCompare:nameB];
         };
         [updates sortUsingComparator:byName];
         [visibleUpdateItems sortUsingComparator:byName];
@@ -1057,7 +1111,7 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
                 [kinds addObject:@(kind)];
             }
         };
-    switch (_filter) {
+    switch (filter) {
         case LCUpdaterInstalledFilterUpdates:
             addSection(visibleUpdateItems,
                        LCUpdaterInstalledSectionUpdates);
@@ -1079,10 +1133,82 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     for (NSArray *section in sections) {
         [items addObjectsFromArray:section];
     }
-    _sections = sections;
-    _sectionKinds = kinds;
-    _items = items;
+    return @{@"sections": sections, @"kinds": kinds,
+             @"items": items, @"counts": counts};
+}
+- (void)installRebuild:(NSDictionary *)computed {
+    _sections = computed[@"sections"];
+    _sectionKinds = computed[@"kinds"];
+    _items = computed[@"items"];
+    NSArray<NSNumber *> *counts = computed[@"counts"];
+    for (NSUInteger i = 0; i < 4 && i < counts.count; i++) {
+        _counts[i] = counts[i].unsignedIntegerValue;
+    }
     [self refreshFilterMenu];
+}
+- (void)rebuildItems {
+    // Synchronous path supersedes any async search rebuild.
+    _rebuildItemsToken++;
+    _precomputedHashItems = nil;
+    [self installRebuild:[self computeRebuildWithSnapshot:_snapshot
+        query:_searchBar.text filter:_filter
+        sortByName:_sortByName]];
+}
+/// Search rebuild: large lists compute (filter/group/sort
+/// + reload hashes) off-main and land token-validated;
+/// small lists keep the exact synchronous behavior.
+- (void)rebuildItemsForSearchAndReload {
+    NSUInteger total = _snapshot.updates.count +
+        _snapshot.upToDate.count +
+        _snapshot.unmatchedApps.count;
+    if (total < 1500) {
+        [self rebuildItems];
+        [self reloadContent];
+        return;
+    }
+    NSUInteger token = ++_rebuildItemsToken;
+    LCUpdaterSnapshot *snapshot = _snapshot;
+    NSString *query = [_searchBar.text copy];
+    LCUpdaterInstalledFilter filter = _filter;
+    BOOL sortByName = _sortByName;
+    NSString *metrics = [self contentMetricsKey];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterInstalledViewController *queued = weakSelf;
+        if (!queued || queued->_rebuildItemsToken != token) {
+            return;
+        }
+        NSDictionary *computed =
+            [queued computeRebuildWithSnapshot:snapshot
+                query:query filter:filter sortByName:sortByName];
+        NSArray *items = computed[@"items"];
+        uint64_t itemHash = LCUpdaterInstalledItemKeysHash(items);
+        uint64_t contentHash =
+            LCUpdaterInstalledContentKeysHash(items, metrics);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterInstalledViewController *controller =
+                weakSelf;
+            // Landing validation: token + every captured
+            // input still current, or a newer search/
+            // snapshot/filter owns the list now.
+            if (!controller ||
+                controller->_rebuildItemsToken != token ||
+                controller->_snapshot != snapshot ||
+                controller->_filter != filter ||
+                controller->_sortByName != sortByName ||
+                ![controller->_searchBar.text ?: @""
+                    isEqualToString:query ?: @""]) {
+                return;
+            }
+            [controller installRebuild:computed];
+            controller->_precomputedHashItems = controller->_items;
+            controller->_precomputedHashMetrics = metrics;
+            controller->_precomputedItemKeysHash = itemHash;
+            controller->_precomputedContentKeysHash = contentHash;
+            [controller reloadContent];
+        });
+    });
 }
 
 /// Table row -> item through the section model; nil for
@@ -1191,7 +1317,44 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     [self prefetchItemsAtIndexPaths:indexPaths isTable:NO];
 }
 
+/// Content-key header inputs (Browse parity): metrics,
+/// state generation (bindings/ignored/aliases drive
+/// resolution + pill with identical item data), language,
+/// layout + viewport (display-map labels measured per
+/// surface/width), filter/query, empty-state kind, and
+/// the snapshot display signature (covers the resolved
+/// display identities the per-item hash no longer
+/// re-derives).
+- (NSString *)contentMetricsKey {
+    NSString *metricsKey =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (@available(iOS 13.0, *)) {
+        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
+            (long)self.traitCollection.legibilityWeight];
+    }
+    metricsKey = [metricsKey stringByAppendingFormat:
+        @"|%lu|%@|%@|%ld|%.0f|%ld|%@|%@",
+        (unsigned long)[[LCUpdaterService sharedService]
+            stateGeneration],
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @"",
+        (long)_layout, self.view.bounds.size.width,
+        (long)_filter,
+        LCUpdaterNormalizeBrowseQuery(_searchBar.text),
+        _lastDisplaySignature ?: @""];
+    if (_items.count == 0) {
+        metricsKey = [metricsKey stringByAppendingFormat:@"|E%@",
+            !_snapshot ? @"reading"
+                : (_snapshot.installedApps.count == 0
+                       ? @"none" : @"nomatch")];
+    }
+    return metricsKey;
+}
 - (void)reloadContent {
+    // Stamp inputs may have moved since the last reload;
+    // row/grid models rebuild once against the fresh stamp.
+    _rowModelStampDirty = YES;
     if (_items.count == 0) {
         [_topCollapser expandAnimated:NO];
     }
@@ -1200,46 +1363,21 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     _collectionView.hidden = showTable;
     // C08: same identity/order -> visible cells only; otherwise
     // full reload (filter/sort/insert/delete/empty-state).
-    NSArray<NSString *> *itemKeys = LCUpdaterInstalledItemKeys(_items);
-    NSString *metricsKey =
-        self.traitCollection.preferredContentSizeCategory ?: @"";
-    if (@available(iOS 13.0, *)) {
-        metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
-            (long)self.traitCollection.legibilityWeight];
+    // Hashes are incremental (no key strings); the async
+    // search path precomputes them off-main for this exact
+    // items array + metrics.
+    NSString *metricsKey = [self contentMetricsKey];
+    uint64_t itemKeysHash;
+    uint64_t contentKeysHash;
+    if (_precomputedHashItems == _items &&
+        [_precomputedHashMetrics isEqualToString:metricsKey]) {
+        itemKeysHash = _precomputedItemKeysHash;
+        contentKeysHash = _precomputedContentKeysHash;
+    } else {
+        itemKeysHash = LCUpdaterInstalledItemKeysHash(_items);
+        contentKeysHash =
+            LCUpdaterInstalledContentKeysHash(_items, metricsKey);
     }
-    // Content-key header inputs beyond metrics (Browse
-    // parity): state generation (bindings / ignored /
-    // aliases drive resolution + Manage/Update pill with
-    // identical item data), language (localized pill /
-    // status), layout + viewport (display-map source
-    // labels are measured per surface/width).
-    metricsKey = [metricsKey stringByAppendingFormat:
-        @"|%lu|%@|%@|%ld|%.0f",
-        (unsigned long)[[LCUpdaterService sharedService]
-            stateGeneration],
-        [[NSUserDefaults standardUserDefaults]
-            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
-        LCUpdaterUILocale().localeIdentifier ?: @"",
-        (long)_layout, self.view.bounds.size.width];
-    metricsKey = [metricsKey stringByAppendingFormat:@"|%ld|%@",
-        (long)_filter,
-        LCUpdaterNormalizeBrowseQuery(_searchBar.text)];
-    // Empty-state discriminator: with zero items the content
-    // keys are just this header, and Reading (no snapshot) ->
-    // No Installed Apps / No matching apps changed nothing in
-    // it, so the reload-skip stranded the Reading cell. Key
-    // the exact empty state cellForRow renders.
-    if (_items.count == 0) {
-        metricsKey = [metricsKey stringByAppendingFormat:@"|E%@",
-            !_snapshot ? @"reading"
-                : (_snapshot.installedApps.count == 0
-                       ? @"none" : @"nomatch")];
-    }
-    NSArray<NSString *> *itemContentKeys =
-        LCUpdaterInstalledItemContentKeys(_items, metricsKey, _displayMap);
-    uint64_t itemKeysHash = LCUpdaterInstalledKeysHash(itemKeys);
-    uint64_t contentKeysHash =
-        LCUpdaterInstalledKeysHash(itemContentKeys);
     uint64_t sectionKindsHash = 1469598103934665603ULL;
     for (NSNumber *kind in _sectionKinds ?: @[]) {
         sectionKindsHash ^= (uint64_t)(kind.integerValue + 1);
@@ -1440,6 +1578,21 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
 }
 - (void)refreshWarningHeader {
     [self scheduleSourceWarningToast];
+    // Same-value skip (Browse parity): every apply tore
+    // the header down and rebuilt it unchanged.
+    NSString *signature = [NSString stringWithFormat:
+        @"%.0f|%@|%@|%ld|%d", self.view.bounds.size.width,
+        LCUpdaterSourceWarningText(_snapshot, nil) ?: @"",
+        self.traitCollection.preferredContentSizeCategory ?: @"",
+        (long)self.traitCollection.legibilityWeight,
+        LCUpdaterUsesEnglish()];
+    if ([signature isEqualToString:
+            _lastWarningHeaderSignature] &&
+        (_headerContainer.hidden ||
+         _headerContainer.subviews.count)) {
+        return;
+    }
+    _lastWarningHeaderSignature = signature;
     for (UIView *subview in [_headerContainer.subviews copy]) {
         [subview removeFromSuperview];
     }
@@ -1941,8 +2094,7 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
 - (void)applySearchQueryChange {
     NSUInteger generation = ++_searchGeneration;
     if (LCUpdaterNormalizeBrowseQuery(_searchBar.text).length == 0) {
-        [self rebuildItems];
-        [self reloadContent];
+        [self rebuildItemsForSearchAndReload];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -1951,8 +2103,7 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
                    dispatch_get_main_queue(), ^{
         LCUpdaterInstalledViewController *controller = weakSelf;
         if (controller && controller->_searchGeneration == generation) {
-            [controller rebuildItems];
-            [controller reloadContent];
+            [controller rebuildItemsForSearchAndReload];
         }
     });
 }
@@ -2297,8 +2448,16 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
 }
 
 /// Shared stamp for the table/grid row-model caches.
+/// Cached: rebuilding it (format + defaults/language
+/// reads) ran on every cell dequeue. Invalidated by
+/// reloadContent, width change, and appearance -- every
+/// path that can move its inputs; scroll hits are O(1).
 - (NSString *)rowModelStamp {
-    return [NSString stringWithFormat:
+    if (!_rowModelStampDirty && _cachedRowModelStamp) {
+        return _cachedRowModelStamp;
+    }
+    _rowModelStampDirty = NO;
+    _cachedRowModelStamp = [NSString stringWithFormat:
         @"%p|%p|%lu|%@|%@|%@|%.0f",
         _snapshot, _displayMap,
         (unsigned long)[[LCUpdaterService sharedService]
@@ -2308,6 +2467,7 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
         LCUpdaterUILocale().localeIdentifier ?: @"",
         self.traitCollection.preferredContentSizeCategory ?: @"",
         self.view.bounds.size.width];
+    return _cachedRowModelStamp;
 }
 
 /// Cached table row model (see _rowModelCache): everything
@@ -2324,11 +2484,16 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
         _rowModelStamp = stamp;
         _rowModelCache = [NSMutableDictionary dictionary];
     }
-    NSString *key = [NSString stringWithFormat:@"%p|%d|%d|%@",
-        item, match.ignored, match.hasUpdate,
-        installed.version ?: @""];
+    // Identity key + validation fields in the model:
+    // formatting a key string per dequeue was allocation
+    // churn on the scroll path.
+    NSValue *key = [NSValue valueWithNonretainedObject:item];
     NSDictionary *cached = _rowModelCache[key];
-    if (cached) {
+    if (cached &&
+        [cached[@"ignored"] boolValue] == match.ignored &&
+        [cached[@"hasUpdate"] boolValue] == match.hasUpdate &&
+        [cached[@"version"] isEqualToString:
+            installed.version ?: @""]) {
         return cached;
     }
     LCUpdaterTargetResolution *resolution =
@@ -2382,6 +2547,9 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
         [accessibleParts addObject:identity.accessibleLabel];
     }
     NSDictionary *model = @{
+        @"ignored": @(match.ignored),
+        @"hasUpdate": @(match.hasUpdate),
+        @"version": installed.version ?: @"",
         @"meta": meta ?: [NSNull null],
         @"actionTitle": canUpdate ? LCLocalized(@"Update")
                                   : LCLocalized(@"Manage"),
@@ -2482,11 +2650,13 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
         _gridModelStamp = stamp;
         _gridModelCache = [NSMutableDictionary dictionary];
     }
-    NSString *key = [NSString stringWithFormat:@"%p|%d|%d|%@",
-        item, match.ignored, match.hasUpdate,
-        installed.version ?: @""];
+    NSValue *key = [NSValue valueWithNonretainedObject:item];
     NSDictionary *cached = _gridModelCache[key];
-    if (cached) {
+    if (cached &&
+        [cached[@"ignored"] boolValue] == match.ignored &&
+        [cached[@"hasUpdate"] boolValue] == match.hasUpdate &&
+        [cached[@"version"] isEqualToString:
+            installed.version ?: @""]) {
         return cached;
     }
     NSString *status = [self statusTextOfItem:item];
@@ -2519,6 +2689,9 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
                                                       installed)
             : (installed.version ?: @"?");
     NSDictionary *model = @{
+        @"ignored": @(match.ignored),
+        @"hasUpdate": @(match.hasUpdate),
+        @"version": installed.version ?: @"",
         @"meta": gridMeta ?: [NSNull null],
         @"metaColor": gridMetaColor ?: [NSNull null],
         @"updateBadge": @(gridUpdate),
@@ -2585,19 +2758,6 @@ static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
     (void)point;
     if (indexPath.item >= (NSInteger)_items.count) { return nil; }
     return [self manageContextMenuForItem:_items[indexPath.item]];
-}
-- (CGSize)collectionView:(UICollectionView *)collectionView
-                  layout:(UICollectionViewLayout *)layout
-  sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    CGFloat available = collectionView.bounds.size.width - 32;
-    // Collection only ever displays the grid; sizing by
-    // _layout cached 1-column huge cards while List was
-    // active (hidden collection still reloads), which then
-    // flashed on switching to Grid.
-    NSUInteger columns = LCUpdaterBrowseColumnCount(LCUpdaterBrowseLayoutGrid);
-    CGFloat spacing = 10 * (CGFloat)(columns - 1);
-    CGFloat width = floor((available - spacing) / (CGFloat)columns);
-    return CGSizeMake(MAX(width, 1), LCUpdaterGridCellHeight(width));
 }
 @end
 
@@ -2847,6 +3007,18 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     /// toggle — every path that can change its inputs while
     /// this page is alive (snapshot arrivals rebuild).
     NSArray<NSNumber *> *_cachedActionRows;
+    /// Signature of the last applied Manage model: an
+    /// identical re-broadcast/return appearance dedupes
+    /// instead of rebuilding sections + header + reload +
+    /// archive rescan per snapshot.
+    NSString *_lastManageApplySignature;
+    /// Description markdown render cache (text identity +
+    /// category): cell config re-parsed the full text on
+    /// every dequeue.
+    NSString *_descriptionCacheText;
+    NSString *_descriptionCacheCategory;
+    NSAttributedString *_descriptionCacheAttributed;
+    NSString *_descriptionCacheBounded;
 }
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
@@ -3100,8 +3272,18 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         preReloaded = YES;
     }
     if (header) {
+        NSString *descBefore =
+            _descriptionTranslator.displayDescription;
+        BOOL toggleBefore = _descriptionTranslator.showsToggle;
         [self refreshHeader];
-        if (!preReloaded || ![self tableCountsMatchModel]) {
+        BOOL translatorMoved =
+            (descBefore !=
+                 _descriptionTranslator.displayDescription &&
+             ![descBefore isEqualToString:
+                 _descriptionTranslator.displayDescription]) ||
+            toggleBefore != _descriptionTranslator.showsToggle;
+        if (!preReloaded || translatorMoved ||
+            ![self tableCountsMatchModel]) {
             [self.tableView reloadData];
         }
     } else if (reloadData && !preReloaded) {
@@ -3150,6 +3332,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     // reload republishes originals. No auto re-translate is
     // armed by the clear (manual toggle still works).
     [_descriptionTranslator clearCachedTranslation];
+    _descriptionCacheText = nil;
+    _descriptionCacheAttributed = nil;
+    _descriptionCacheBounded = nil;
     _archivedIPAsCache = nil;
     _archivedSizeIndex = nil;
     _archivedIPAsLoaded = NO;
@@ -3203,7 +3388,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return;
     }
     for (LCUpdaterAppDownload *download in
-         [[LCUpdaterAppDownloadManager sharedManager] allDownloads]) {
+         [[LCUpdaterAppDownloadManager sharedManager] allDownloadsCached]) {
         if (download.state == LCUpdaterAppDownloadStateDownloading) {
             return;
         }
@@ -3322,6 +3507,42 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         snapshot = latest;
     }
     BOOL sameSnapshot = snapshot && snapshot == _snapshot;
+    _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:_app.bundleIdentifier];
+    // Dedupe: signature over everything this page renders
+    // or acts on -- snapshot display signature + state
+    // generation, app/match identity fields, binding,
+    // rollback/archive state, translator display, and
+    // header metrics. Equal = skip the display-map
+    // rebuild, installed/match scans, section rebuild,
+    // header, reload, and archive rescan entirely.
+    NSString *applySignature = snapshot
+        ? [NSString stringWithFormat:
+            @"%@|%lu|%@|%@|%@|%d|%d|%d|%@|%@|%@|%d|%@|%@|%@|%d|%.0f|%@|%d",
+            snapshot.displaySignature ?: @"",
+            (unsigned long)snapshot.stateGeneration,
+            _app.bundleIdentifier ?: @"", _app.version ?: @"",
+            _app.buildVersion ?: @"", _app.isShared,
+            _match.hasUpdate, _match.ignored,
+            _match.sourceApp.name ?: @"",
+            _match.sourceApp.latestVersion.displayVersion ?: @"",
+            [_binding description] ?: @"",
+            _archivedIPAsLoaded,
+            _rollbackArchive.filePath ?: @"",
+            _rollbackArchive.version ?: @"",
+            _descriptionTranslator.displayDescription ?: @"",
+            _descriptionTranslator.showsToggle,
+            self.tableView.bounds.size.width,
+            self.traitCollection
+                .preferredContentSizeCategory ?: @"",
+            LCUpdaterUsesEnglish()]
+        : nil;
+    if (_hasPainted && applySignature.length &&
+        snapshot.displaySignature.length &&
+        [applySignature isEqualToString:
+            _lastManageApplySignature]) {
+        [self logManageTiming:@"apply-dedupe"];
+        return;
+    }
     if (snapshot) {
         // Reuse the presenting page's map for the snapshot it
         // was built from; only a genuinely new snapshot needs
@@ -3369,7 +3590,6 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             }
         }
     }
-    _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:_app.bundleIdentifier];
     // Archive state survives snapshot applies (downloads
     // changes rescan via scheduleArchiveLookup); clearing it
     // here forced a directory rescan per apply. Kick the
@@ -3377,9 +3597,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     // or the app identity changed under a new snapshot.
     if (!_archivedIPAsLoaded && !_archiveLookupInFlight) {
         [self scheduleArchiveLookup];
-    } else if (!sameSnapshot && _hasPainted) {
-        [self scheduleArchiveLookup];
     }
+    // Loaded archive state is not rescanned per apply:
+    // downloadsChanged owns archive mutations.
     [self rebuildSections];
     // reloadData -> header -> reloadData (#38), deduped
     // like the flush: post-header reload only when no
@@ -3389,10 +3609,20 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         [self.tableView reloadData];
         preReloaded = YES;
     }
+    NSString *descBefore =
+        _descriptionTranslator.displayDescription;
+    BOOL toggleBefore = _descriptionTranslator.showsToggle;
     [self refreshHeader];
-    if (!preReloaded || ![self tableCountsMatchModel]) {
+    BOOL translatorMoved =
+        (descBefore != _descriptionTranslator.displayDescription &&
+         ![descBefore isEqualToString:
+             _descriptionTranslator.displayDescription]) ||
+        toggleBefore != _descriptionTranslator.showsToggle;
+    if (!preReloaded || translatorMoved ||
+        ![self tableCountsMatchModel]) {
         [self.tableView reloadData];
     }
+    _lastManageApplySignature = applySignature;
     _hasPainted = YES;
     [self logManageTiming:@"applySnapshotModel"];
 }
@@ -3940,19 +4170,44 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             cell.textLabel.textColor = [UIColor labelColor];
             cell.textLabel.adjustsFontForContentSizeCategory = YES;
             NSString *displayDescription = _descriptionTranslator.displayDescription;
-            NSAttributedString *notes = LCDescriptionAttributedString(displayDescription);
+            // Markdown render cached by text identity +
+            // category: full-text parse per dequeue was
+            // the description cell's scroll cost.
+            NSString *category = UIApplication.sharedApplication
+                .preferredContentSizeCategory ?: @"";
+            if (_descriptionCacheText != displayDescription ||
+                ![_descriptionCacheCategory
+                    isEqualToString:category]) {
+                _descriptionCacheText = displayDescription;
+                _descriptionCacheCategory = category;
+                _descriptionCacheAttributed =
+                    LCDescriptionAttributedString(displayDescription);
+                _descriptionCacheBounded = nil;
+            }
+            NSAttributedString *notes =
+                _descriptionCacheAttributed;
             if (notes.length) {
-                cell.textLabel.attributedText = notes;
+                if (cell.textLabel.attributedText != notes) {
+                    cell.textLabel.attributedText = notes;
+                }
             } else {
                 // Bounded like the Versions page: the plain
                 // fallback must not hand UIKit an unbounded
                 // source-metadata string to lay out (#38).
-                NSString *bounded = LCUpdaterBoundedTextPrefix(
-                    displayDescription, 30000, 20000, @"…", NULL);
-                cell.textLabel.text = [bounded
-                    stringByTrimmingCharactersInSet:
-                        [NSCharacterSet
-                            whitespaceAndNewlineCharacterSet]];
+                if (!_descriptionCacheBounded) {
+                    _descriptionCacheBounded =
+                        [LCUpdaterBoundedTextPrefix(
+                            displayDescription, 30000, 20000,
+                            @"…", NULL)
+                            stringByTrimmingCharactersInSet:
+                                [NSCharacterSet
+                                    whitespaceAndNewlineCharacterSet]];
+                }
+                if (![cell.textLabel.text isEqualToString:
+                        _descriptionCacheBounded]) {
+                    cell.textLabel.text =
+                        _descriptionCacheBounded;
+                }
             }
             cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;

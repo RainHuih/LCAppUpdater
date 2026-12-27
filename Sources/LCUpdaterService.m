@@ -24,6 +24,7 @@
 #import <UIKit/UIKit.h>
 #import <errno.h>
 #import <ImageIO/ImageIO.h>
+#import <objc/runtime.h>
 
 NSString * const LCUpdaterSnapshotDidRefreshNotification =
     @"LCUpdaterSnapshotDidRefresh";
@@ -4566,6 +4567,27 @@ static NSString *LCStripQueryMarker(NSString *text) {
     if (!snapshot) {
         return @[];
     }
+    // Cache per snapshot: notification evaluation called this
+    // once per follow on the main queue, rebuilding the full
+    // bound-source index (8879 canonicalizations) every time.
+    // Validated by generation/counts/signature + bindings hash
+    // (bindings can change without a new snapshot).
+    NSDictionary *bindingsForCache =
+        [self sanitizedStoredAppBindings];
+    NSString *pairsFingerprint = [NSString stringWithFormat:
+        @"%lu|%lu|%lu|%@|%lu",
+        (unsigned long)snapshot.stateGeneration,
+        (unsigned long)snapshot.library.count,
+        (unsigned long)snapshot.installedApps.count,
+        snapshot.displaySignature ?: @"",
+        (unsigned long)bindingsForCache.description.hash];
+    static const char kPairsKey;
+    NSDictionary *cachedPairs =
+        objc_getAssociatedObject(snapshot, &kPairsKey);
+    if ([cachedPairs[@"fingerprint"]
+            isEqualToString:pairsFingerprint]) {
+        return cachedPairs[@"pairs"] ?: @[];
+    }
     NSArray<LCSourceApp *> *library = snapshot.library ?: @[];
     // Resolve every stored binding, not only bound matches:
     // after X is uninstalled no match remains, but its
@@ -4578,7 +4600,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         [NSMutableArray array];
     NSDictionary *boundIndex =
         [self boundSourceIndexForLibrary:library];
-    NSDictionary *bindings = [self sanitizedStoredAppBindings];
+    NSDictionary *bindings = bindingsForCache;
     NSArray<NSString *> *bindingKeys =
         [bindings.allKeys sortedArrayUsingSelector:
             @selector(compare:)];
@@ -4613,8 +4635,14 @@ static NSString *LCStripQueryMarker(NSString *text) {
             [libraryKeys addObject:app.bundleIdentifier];
         }
     }
-    return LCUpdaterFollowBindingPairs(resolved, installedKeys,
-                                       libraryKeys);
+    NSArray<NSArray<NSString *> *> *pairs =
+        LCUpdaterFollowBindingPairs(resolved, installedKeys,
+                                    libraryKeys);
+    objc_setAssociatedObject(snapshot, &kPairsKey,
+        @{@"fingerprint": pairsFingerprint,
+          @"pairs": pairs ?: @[]},
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return pairs;
 }
 
 - (NSArray<NSString *> *)followEquivalentBundleKeysForBundleIdentifier:

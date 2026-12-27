@@ -142,6 +142,8 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @property (nonatomic, assign) NSUInteger archiveCacheGeneration;
 @property (nonatomic, assign) BOOL archiveRefreshNotifyPending;
 @property (nonatomic, copy, nullable) NSString *archiveCacheSignature;
+@property (nonatomic, strong, nullable) NSDate *lastProgressPostDate;
+@property (nonatomic, assign) BOOL progressPostScheduled;
 @property (nonatomic, assign) BOOL backgroundTaskSyncScheduled;
 @property (nonatomic, assign) BOOL backgroundTaskSyncAgain;
 @property (nonatomic, assign) int64_t pendingMultiWriteBytes;
@@ -159,7 +161,7 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<void (^)(LCUpdaterAppDownload *, NSURL * _Nullable, NSError * _Nullable)> *> *waitersByURL;
 /// standardized path -> install handoff state (queue-only).
 @property (nonatomic, strong) NSMutableDictionary<NSString *, LCUpdaterInstallHandoff *> *handoffs;
-/// standardized path -> confirm-card pin count (queue-only),
+/// standardized path -> confirm-card pin count (cacheLock-guarded),
 /// with a backstop expiry per path so a leaked pin cannot
 /// exempt an archive forever.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *confirmPresentingCounts;

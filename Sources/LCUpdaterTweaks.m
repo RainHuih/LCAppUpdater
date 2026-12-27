@@ -693,6 +693,10 @@ static void LCTweakTryPatchRPath(NSString *path) {
     // Keys with a backup copy running right now (one at a
     // time per tweak, even inside an install claim).
     NSMutableSet<NSString *> *_backupInFlightKeys;
+    NSUInteger _badgeCacheGeneration;
+    NSUInteger _badgeCachedCount;
+    NSUInteger _badgeCachedGeneration;
+    NSDate *_badgeCachedAt;
     BOOL _journalRecoveryDone;
     BOOL _residueSweepDone;
     NSLock *_journalRecoveryLock;
@@ -1288,6 +1292,7 @@ static const void *kLCTweakItemIdentityKey = &kLCTweakItemIdentityKey;
         [[self mutableSharedUpdateResults] removeObjectForKey:key];
     }
     [[self sharedStateLock] unlock];
+    _badgeCacheGeneration++;
     if (notify && keys.count) {
         [[NSNotificationCenter defaultCenter]
             postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
@@ -1313,6 +1318,7 @@ static const void *kLCTweakItemIdentityKey = &kLCTweakItemIdentityKey;
     [[self sharedStateLock] lock];
     [self mutableSharedUpdateResults][relativePath] = info;
     [[self sharedStateLock] unlock];
+    _badgeCacheGeneration++;
     if (notify) {
         [[NSNotificationCenter defaultCenter]
             postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
@@ -2976,9 +2982,22 @@ static NSNumber *LCTweakContentLength(NSString *value) {
 }
 
 - (NSUInteger)availableTweakUpdateCount {
-    // One set for badge and notifications, disabled tweaks and
-    // restored identifiers included consistently.
-    return [self availableTweakUpdateIdentifiers].count;
+    // Cached 3s + generation: badge recomputed on every
+    // snapshot publish (partial every 2s) with a full
+    // prune+scan each time. Store/discard bump generation;
+    // enable/disable/delete flows discard results, so they
+    // invalidate too. TTL bounds any missed path.
+    if (_badgeCachedAt &&
+        _badgeCachedGeneration == _badgeCacheGeneration &&
+        -[_badgeCachedAt timeIntervalSinceNow] < 3.0) {
+        return _badgeCachedCount;
+    }
+    NSUInteger count =
+        [self availableTweakUpdateIdentifiers].count;
+    _badgeCachedCount = count;
+    _badgeCachedGeneration = _badgeCacheGeneration;
+    _badgeCachedAt = [NSDate date];
+    return count;
 }
 
 - (NSArray<NSString *> *)availableTweakUpdateIdentifiers {
@@ -3073,73 +3092,85 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         [self restorePersistedTweakCheckResultIfNeeded];
         return;
     }
-    NSMutableArray<LCUpdaterTweakItem *> *all = [NSMutableArray array];
-    for (LCUpdaterTweakItem *item in [self scanRootItems]) {
-        if (item.isFolder) {
-            [all addObjectsFromArray:[self scanFolderItems:item.relativePath]];
-        } else {
-            [all addObject:item];
-        }
-    }
-    // Disabled tweaks are not checked in the background: their
-    // updates neither count nor notify until re-enabled.
-    NSMutableArray<LCUpdaterTweakItem *> *checkable = [NSMutableArray array];
-    for (LCUpdaterTweakItem *item in all) {
-        if (item.isEnabled && !item.isFramework && !item.isTweakLoader &&
-            !item.isSelfPlugin &&
-            [self sourceForRelativePath:item.relativePath]) {
-            [checkable addObject:item];
-        }
-    }
-    if (checkable.count == 0) {
-        // Nothing checkable is an authoritative empty, not a
-        // failure. Do not burn the throttle window either: a source
-        // may be bound a minute later.
-        _backgroundTweakCheckSucceeded = YES;
-        _restoredTweakUpdateIdentifiers = nil;
-        _restoredTweakCheckResultLoaded = YES;
-        [self persistTweakCheckResultSucceeded:YES identifiers:@[]];
-        return;
-    }
+    // Entry scan off-main: root+folder scan + source lookup
+    // per item ran on the caller's (main) thread.
     _backgroundTweakCheckRunning = YES;
-    LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLegTweaks);
-    __weak typeof(self) weakSelf = self;
-    [self checkAllUpdatesForItems:checkable preserveCachedResultsOnFailure:YES completion:^(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *results, NSDictionary<NSString *, NSError *> *errors) {
-        LCUpdaterTweakManager *manager = weakSelf;
-        if (!manager) {
+    __weak typeof(self) entryWeakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        LCUpdaterTweakManager *self = entryWeakSelf;
+        if (!self) {
             return;
         }
-        manager->_backgroundTweakCheckRunning = NO;
-        // Succeeded means every checkable tweak answered; any error
-        // makes the resulting set partial, never authoritative.
-        manager->_backgroundTweakCheckSucceeded = errors.count == 0;
-        manager->_restoredTweakUpdateIdentifiers = nil;
-        manager->_restoredTweakCheckResultLoaded = YES;
-        if (errors.count && !results.count) {
-            // Every checkable tweak failed (offline, rate limit):
-            // backdate the attempt stamp so the next automatic
-            // attempt is one retry delay later, not a full interval.
-            LCUpdaterAutoCheckMarkFailed(LCUpdaterAutoCheckLegTweaks);
+        NSMutableArray<LCUpdaterTweakItem *> *all = [NSMutableArray array];
+        for (LCUpdaterTweakItem *item in [self scanRootItems]) {
+            if (item.isFolder) {
+                [all addObjectsFromArray:[self scanFolderItems:item.relativePath]];
+            } else {
+                [all addObject:item];
+            }
         }
-        // The tweak may have been deleted, renamed, or re-sourced
-        // while the check ran; storing its result would leave a
-        // ghost badge count with no row to act on. The store/drop
-        // decision is policy (tested); this only applies it.
-        NSArray<NSString *> *storeKeys = LCUpdaterBadgeMergeStoreKeys(
-            [manager badgePolicyEntriesForResults:results]);
-        [manager storeUpdateResults:results forKeys:storeKeys];
-        // Sources deleted/renamed/re-identified since their result was
-        // cached must not keep contributing to the badge.
-        [manager pruneStaleUpdateResults];
-        NSArray<NSString *> *identifiers =
-            [manager availableTweakUpdateIdentifiersPruningStale:NO];
-        [manager persistTweakCheckResultSucceeded:
-                     manager->_backgroundTweakCheckSucceeded
-            identifiers:identifiers];
-        LCUpdaterLog(@"Background tweak update check: %lu available",
-                     (unsigned long)identifiers.count);
-        LCUpdaterEvaluateUpdateNotification();
-    }];
+        // Disabled tweaks are not checked in the background: their
+        // updates neither count nor notify until re-enabled.
+        NSMutableArray<LCUpdaterTweakItem *> *checkable = [NSMutableArray array];
+        for (LCUpdaterTweakItem *item in all) {
+            if (item.isEnabled && !item.isFramework && !item.isTweakLoader &&
+                !item.isSelfPlugin &&
+                [self sourceForRelativePath:item.relativePath]) {
+                [checkable addObject:item];
+            }
+        }
+        if (checkable.count == 0) {
+            // Nothing checkable is an authoritative empty, not a
+            // failure. Do not burn the throttle window either: a source
+            // may be bound a minute later.
+            _backgroundTweakCheckSucceeded = YES;
+            _restoredTweakUpdateIdentifiers = nil;
+            _restoredTweakCheckResultLoaded = YES;
+            [self persistTweakCheckResultSucceeded:YES identifiers:@[]];
+            _backgroundTweakCheckRunning = NO;
+            return;
+        }
+        _backgroundTweakCheckRunning = YES;
+        LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLegTweaks);
+        __weak typeof(self) weakSelf = self;
+        [self checkAllUpdatesForItems:checkable preserveCachedResultsOnFailure:YES completion:^(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *results, NSDictionary<NSString *, NSError *> *errors) {
+            LCUpdaterTweakManager *manager = weakSelf;
+            if (!manager) {
+                return;
+            }
+            manager->_backgroundTweakCheckRunning = NO;
+            // Succeeded means every checkable tweak answered; any error
+            // makes the resulting set partial, never authoritative.
+            manager->_backgroundTweakCheckSucceeded = errors.count == 0;
+            manager->_restoredTweakUpdateIdentifiers = nil;
+            manager->_restoredTweakCheckResultLoaded = YES;
+            if (errors.count && !results.count) {
+                // Every checkable tweak failed (offline, rate limit):
+                // backdate the attempt stamp so the next automatic
+                // attempt is one retry delay later, not a full interval.
+                LCUpdaterAutoCheckMarkFailed(LCUpdaterAutoCheckLegTweaks);
+            }
+            // The tweak may have been deleted, renamed, or re-sourced
+            // while the check ran; storing its result would leave a
+            // ghost badge count with no row to act on. The store/drop
+            // decision is policy (tested); this only applies it.
+            NSArray<NSString *> *storeKeys = LCUpdaterBadgeMergeStoreKeys(
+                [manager badgePolicyEntriesForResults:results]);
+            [manager storeUpdateResults:results forKeys:storeKeys];
+            // Sources deleted/renamed/re-identified since their result was
+            // cached must not keep contributing to the badge.
+            [manager pruneStaleUpdateResults];
+            NSArray<NSString *> *identifiers =
+                [manager availableTweakUpdateIdentifiersPruningStale:NO];
+            [manager persistTweakCheckResultSucceeded:
+                         manager->_backgroundTweakCheckSucceeded
+                identifiers:identifiers];
+            LCUpdaterLog(@"Background tweak update check: %lu available",
+                         (unsigned long)identifiers.count);
+            LCUpdaterEvaluateUpdateNotification();
+        }];
+        });
 }
 
 // ---------------------------------------------------------------------------

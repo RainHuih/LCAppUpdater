@@ -381,18 +381,23 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
 - (void)beginConfirmPresentingForArchiveAtPath:(NSString *)path {
     if (!path.length) { return; }
     NSString *key = LCUpdaterArchivePathKey(path);
-    dispatch_sync(self.queue, ^{
-        NSUInteger count =
-            self.confirmPresentingCounts[key].unsignedIntegerValue;
-        self.confirmPresentingCounts[key] = @(count + 1);
-        // Backstop expiry: a leaked pin (programmatic dismiss
-        // without a handler) must not exempt forever.
-        self.confirmPresentingExpiries[key] =
-            [NSDate dateWithTimeIntervalSinceNow:
-                LCUpdaterConfirmPinInterval];
-        // Confirm pin takes over from the in-flight exemption:
-        // cancelling the confirm must not leave a stale
-        // exemption keeping the archive at keep 0.
+    // Pin recorded synchronously under cacheLock (prune reads
+    // it under the same lock), so no queue wait on the tap
+    // and no prune can slip between pin and protection.
+    [self.cacheLock lock];
+    NSUInteger count =
+        self.confirmPresentingCounts[key].unsignedIntegerValue;
+    self.confirmPresentingCounts[key] = @(count + 1);
+    // Backstop expiry: a leaked pin (programmatic dismiss
+    // without a handler) must not exempt forever.
+    self.confirmPresentingExpiries[key] =
+        [NSDate dateWithTimeIntervalSinceNow:
+            LCUpdaterConfirmPinInterval];
+    [self.cacheLock unlock];
+    // Confirm pin takes over from the in-flight exemption:
+    // cancelling the confirm must not leave a stale
+    // exemption keeping the archive at keep 0.
+    dispatch_async(self.queue, ^{
         [self removeInFlightExemptionForPath:key];
     });
 }
@@ -400,18 +405,18 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
 - (void)endConfirmPresentingForArchiveAtPath:(NSString *)path {
     if (!path.length) { return; }
     NSString *key = LCUpdaterArchivePathKey(path);
-    __block BOOL released = NO;
-    dispatch_sync(self.queue, ^{
-        NSUInteger count =
-            self.confirmPresentingCounts[key].unsignedIntegerValue;
-        if (count <= 1) {
-            [self.confirmPresentingCounts removeObjectForKey:key];
-            [self.confirmPresentingExpiries removeObjectForKey:key];
-            released = count == 1;
-        } else {
-            self.confirmPresentingCounts[key] = @(count - 1);
-        }
-    });
+    BOOL released = NO;
+    [self.cacheLock lock];
+    NSUInteger count =
+        self.confirmPresentingCounts[key].unsignedIntegerValue;
+    if (count <= 1) {
+        [self.confirmPresentingCounts removeObjectForKey:key];
+        [self.confirmPresentingExpiries removeObjectForKey:key];
+        released = count == 1;
+    } else {
+        self.confirmPresentingCounts[key] = @(count - 1);
+    }
+    [self.cacheLock unlock];
     // Last pin gone (cancelled confirm, or handoff took over):
     // at keep 0 the archive is deletable now unless another
     // exemption holds it — prune instead of stranding it until

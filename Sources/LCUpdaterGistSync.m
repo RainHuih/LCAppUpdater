@@ -2299,6 +2299,21 @@ didCompleteWithError:(NSError *_Nullable)error {
             [defaults dictionaryForKey:LCUpdaterTweakSourcesDefaultsKey]);
         NSMutableDictionary *result = [NSMutableDictionary dictionary];
         NSMutableSet<NSString *> *syncedPaths = [NSMutableSet set];
+        // Case-insensitive indexes: per-entry linear scans
+        // over current/syncedPaths were O(n^2) at 10000 entries
+        // on the main queue.
+        NSMutableDictionary<NSString *, NSDictionary *>
+            *currentByLower = [NSMutableDictionary dictionary];
+        for (NSString *candidate in current) {
+            NSString *lower = candidate.lowercaseString;
+            if (!currentByLower[lower]) {
+                currentByLower[lower] =
+                    LCSyncSafeDictionary(current[candidate])
+                        ?: @{};
+            }
+        }
+        NSMutableSet<NSString *> *syncedLower =
+            [NSMutableSet set];
         for (NSDictionary *entry in
              liveByKind[LCUpdaterSyncKindTweakSource] ?: @[]) {
             NSDictionary *value = LCSyncSafeDictionary(entry[@"value"]);
@@ -2312,12 +2327,9 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSMutableDictionary *source = [value mutableCopy];
             NSDictionary *local = LCSyncSafeDictionary(current[path]);
             if (!local) {
-                for (NSString *candidate in current) {
-                    if ([candidate caseInsensitiveCompare:path] ==
-                        NSOrderedSame) {
-                        local = LCSyncSafeDictionary(current[candidate]);
-                        break;
-                    }
+                local = currentByLower[path.lowercaseString];
+                if (local.count == 0) {
+                    local = nil;
                 }
             }
             for (NSString *field in @[
@@ -2338,19 +2350,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             result[path] = source;
             [syncedPaths addObject:path];
+            [syncedLower addObject:path.lowercaseString];
         }
         for (NSString *path in current) {
             NSString *key = LCEntryKey(LCUpdaterSyncKindTweakSource, path);
-            BOOL synced = [syncedPaths containsObject:path];
-            if (!synced) {
-                for (NSString *syncedPath in syncedPaths) {
-                    if ([syncedPath caseInsensitiveCompare:path] ==
-                        NSOrderedSame) {
-                        synced = YES;
-                        break;
-                    }
-                }
-            }
+            BOOL synced = [syncedPaths containsObject:path] ||
+                [syncedLower containsObject:path.lowercaseString];
             if (!synced && ![liveKeys containsObject:key] &&
                 ![tombstoneKeys containsObject:key]) {
                 result[path] = current[path];
@@ -2406,11 +2411,14 @@ didCompleteWithError:(NSError *_Nullable)error {
     // Disabled sources.
     {
         NSMutableArray<NSString *> *keys = [NSMutableArray array];
+        NSMutableSet<NSString *> *keySet = [NSMutableSet set];
         for (NSDictionary *entry in
              liveByKind[LCUpdaterSyncKindDisabledSources] ?: @[]) {
             NSString *disabledKey = LCSyncSafeString(
                 LCSyncSafeDictionary(entry[@"value"])[@"key"]);
-            if (disabledKey.length && ![keys containsObject:disabledKey]) {
+            if (disabledKey.length &&
+                ![keySet containsObject:disabledKey]) {
+                [keySet addObject:disabledKey];
                 [keys addObject:disabledKey];
             }
         }
@@ -2427,7 +2435,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                        LCSHA256Hex(disabledKey));
             if (![liveKeys containsObject:key] &&
                 ![tombstoneKeys containsObject:key] &&
-                ![result containsObject:disabledKey]) {
+                ![keySet containsObject:disabledKey]) {
+                [keySet addObject:disabledKey];
                 [result addObject:disabledKey];
             }
         }

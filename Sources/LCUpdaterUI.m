@@ -2701,25 +2701,65 @@ void LCUpdaterForceRedrawView(UIView *view) {
     }
     lastRedrawnView = view;
     lastRedrawAt = now;
-    // Iterative walk, dirty-marking only. The old recursion
-    // called layoutIfNeeded at EVERY node after its subtree,
-    // so one foreground return ran O(depth) full-tree layout
-    // passes synchronously; setNeedsLayout lets the next
-    // runloop pass lay out once, before the frame is shown.
+    // Layout once from the root (it propagates); display
+    // only where content is actually drawn by the view.
+    // The old walk marked EVERY node + layer needsDisplay,
+    // so the first foreground frame re-rasterized the whole
+    // tree (all label text included). Ghosting came from
+    // stale layers over transparent regions: the opaque
+    // correction below plus the root display pass cover it;
+    // UIKit text controls keep their layer contents.
+    [view setNeedsLayout];
+    [view setNeedsDisplay];
+    [view.layer setNeedsDisplay];
+    static NSMutableDictionary<NSNumber *, NSNumber *>
+        *drawsCustomContent;
+    static dispatch_once_t drawsOnce;
+    dispatch_once(&drawsOnce, ^{
+        drawsCustomContent = [NSMutableDictionary dictionary];
+    });
     NSMutableArray<UIView *> *stack =
         [NSMutableArray arrayWithObject:view];
-    while (stack.count) {
+    NSUInteger budget = 4000;
+    while (stack.count && budget > 0) {
         UIView *node = stack.lastObject;
         [stack removeLastObject];
+        budget--;
         BOOL opaque = node.backgroundColor != nil &&
             CGColorGetAlpha(node.backgroundColor.CGColor) >= 0.999;
         if (node.opaque != opaque) {
             node.opaque = opaque;
         }
-        [node setNeedsLayout];
-        [node setNeedsDisplay];
-        [node.layer setNeedsDisplay];
-        [stack addObjectsFromArray:node.subviews];
+        if (node != view) {
+            NSNumber *classKey =
+                @((uintptr_t)[node class]);
+            NSNumber *custom = drawsCustomContent[classKey];
+            if (!custom) {
+                BOOL draws =
+                    class_getMethodImplementation(
+                        [node class], @selector(drawRect:)) !=
+                    class_getMethodImplementation(
+                        [UIView class], @selector(drawRect:)) &&
+                    ![node isKindOfClass:[UILabel class]] &&
+                    ![node isKindOfClass:[UIButton class]] &&
+                    ![node isKindOfClass:[UITextField class]] &&
+                    ![node isKindOfClass:[UITextView class]] &&
+                    ![node isKindOfClass:
+                        [UISegmentedControl class]];
+                custom = @(draws);
+                drawsCustomContent[classKey] = custom;
+            }
+            if (custom.boolValue) {
+                [node setNeedsDisplay];
+            }
+        }
+        // Hidden / faded / empty subtrees cannot ghost.
+        for (UIView *sub in node.subviews) {
+            if (!sub.hidden && sub.alpha > 0.01 &&
+                !CGRectIsEmpty(sub.bounds)) {
+                [stack addObject:sub];
+            }
+        }
     }
 }
 
@@ -3654,12 +3694,81 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
     return [out copy];
 }
 
-NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
-    // Whole-build guard (#38): the per-line parse @try covers
-    // the Foundation parser, but attribute enumeration /
-    // font-descriptor work on untrusted translated notes can
-    // throw too. Any exception degrades to the caller's
-    // plain-text fallback, never a host crash.
+/// Posted on the main queue when a background Markdown
+/// parse lands in the cache below; object is the cache
+/// key. Surfaces that can refresh (full-notes page)
+/// re-ask and get the parsed string.
+static NSString * const LCMarkdownDidRenderNotification =
+    @"LCUpdaterMarkdownDidRender";
+/// Past this, a main-thread cache miss parses in the
+/// background and returns a plain-text placeholder:
+/// line-by-line parsing of a 20-60k body hitched sheet
+/// presentation / cell reload. Small text (confirm
+/// excerpts cap at 2000) stays synchronous.
+static const NSUInteger LCMarkdownAsyncMinLength = 4000;
+
+static NSCache<NSString *, NSAttributedString *> *
+LCMarkdownRenderCache(void) {
+    static NSCache<NSString *, NSAttributedString *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 12;
+        cache.totalCostLimit = 262144;
+    });
+    return cache;
+}
+static NSString *LCMarkdownRenderKey(NSString *notes,
+                                     CGFloat maxFontSize,
+                                     UIColor *textColor,
+                                     BOOL highlightKeywords) {
+    // Stable color token: -description may embed an
+    // address, which would make every key unique (cache
+    // never hits, ready observer never matches).
+    NSString *colorKey = textColor == [UIColor labelColor]
+        ? @"label" : (textColor.description ?: @"");
+    return [NSString stringWithFormat:@"%@|%.1f|%d|%@|%@",
+        LCSHA256Hex(notes ?: @""),
+        maxFontSize, highlightKeywords ? 1 : 0,
+        colorKey,
+        UIApplication.sharedApplication
+            .preferredContentSizeCategory ?: @""];
+}
+static NSAttributedString *LCMarkdownPlainPlaceholder(
+        NSString *notes, CGFloat maxFontSize,
+        UIColor *textColor) {
+    NSString *text = [notes
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet
+                whitespaceAndNewlineCharacterSet]];
+    if (!text.length) {
+        return nil;
+    }
+    NSMutableParagraphStyle *style =
+        [[NSMutableParagraphStyle alloc] init];
+    style.lineSpacing = 3.0;
+    style.paragraphSpacing = 6.0;
+    return [[NSAttributedString alloc]
+        initWithString:text
+            attributes:@{
+                NSFontAttributeName: LCScaledFont(
+                    maxFontSize > 0 ? maxFontSize : 14.0,
+                    UIFontWeightRegular),
+                NSForegroundColorAttributeName:
+                    textColor ?: [UIColor labelColor],
+                NSParagraphStyleAttributeName: style,
+            }];
+}
+
+/// Synchronous parse with the whole-build guard (#38):
+/// the per-line parse @try covers the Foundation parser,
+/// but attribute enumeration / font-descriptor work on
+/// untrusted translated notes can throw too. Any
+/// exception degrades to the caller's plain-text
+/// fallback, never a host crash.
+static NSAttributedString *LCMarkdownParseSync(
+        NSString *notes, CGFloat maxFontSize,
+        UIColor *textColor, BOOL highlightKeywords) {
     @try {
         return LCMarkdownAttributedStringInternal(
             notes, maxFontSize, textColor, highlightKeywords);
@@ -3668,7 +3777,78 @@ NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontS
     }
 }
 
-static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL markdown) {
+static NSAttributedString *LCMarkdownAttributedStringPending(
+        NSString *notes, CGFloat maxFontSize,
+        UIColor *textColor, BOOL highlightKeywords,
+        BOOL *outPending) {
+    if (outPending) {
+        *outPending = NO;
+    }
+    if (notes.length <= LCMarkdownAsyncMinLength ||
+        notes.length > LCMarkdownMaxParseLength ||
+        ![NSThread isMainThread]) {
+        return LCMarkdownParseSync(notes, maxFontSize,
+                                   textColor,
+                                   highlightKeywords);
+    }
+    NSString *key = LCMarkdownRenderKey(
+        notes, maxFontSize, textColor, highlightKeywords);
+    NSAttributedString *cached =
+        [LCMarkdownRenderCache() objectForKey:key];
+    if (cached) {
+        return cached;
+    }
+    static NSMutableSet<NSString *> *inFlight;
+    static dispatch_once_t inFlightOnce;
+    dispatch_once(&inFlightOnce, ^{
+        inFlight = [NSMutableSet set];
+    });
+    BOOL schedule = NO;
+    @synchronized (inFlight) {
+        if (![inFlight containsObject:key]) {
+            [inFlight addObject:key];
+            schedule = YES;
+        }
+    }
+    if (schedule) {
+        dispatch_async(dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+            NSAttributedString *parsed = LCMarkdownParseSync(
+                notes, maxFontSize, textColor,
+                highlightKeywords);
+            if (parsed) {
+                [LCMarkdownRenderCache() setObject:parsed
+                                            forKey:key
+                                              cost:parsed.length];
+            }
+            @synchronized (inFlight) {
+                [inFlight removeObject:key];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:
+                        LCMarkdownDidRenderNotification
+                                  object:key];
+            });
+        });
+    }
+    if (outPending) {
+        *outPending = YES;
+    }
+    return LCMarkdownPlainPlaceholder(notes, maxFontSize,
+                                      textColor);
+}
+
+NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
+    return LCMarkdownAttributedStringPending(
+        notes, maxFontSize, textColor, highlightKeywords,
+        NULL);
+}
+
+static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL markdown, BOOL *outPending) {
+    if (outPending) {
+        *outPending = NO;
+    }
     // Full notes: the row collapses to 3 lines with Expand, so
     // the text itself must not be pre-truncated (a 480-char cap
     // made expanded/translated notes incomplete). Generous cap
@@ -3678,7 +3858,7 @@ static NSAttributedString *LCNotesAttributedStringUncached(NSString *notes, BOOL
     if (text.length == 0) {
         return nil;
     }
-    NSAttributedString *parsed = LCMarkdownAttributedString(text, 14.0, [UIColor labelColor], markdown);
+    NSAttributedString *parsed = LCMarkdownAttributedStringPending(text, 14.0, [UIColor labelColor], markdown, outPending);
     if (parsed) {
         return parsed;
     }
@@ -3724,7 +3904,7 @@ static NSString *LCAttributedCacheKey(NSString *text) {
 /// sit resident through a memory warning.
 NSAttributedString *LCNotesAttributedString(NSString *notes) {
     if (!notes.length) {
-        return LCNotesAttributedStringUncached(notes, YES);
+        return LCNotesAttributedStringUncached(notes, YES, NULL);
     }
     static NSCache<NSString *, NSAttributedString *> *cache;
     static dispatch_once_t once;
@@ -3738,9 +3918,13 @@ NSAttributedString *LCNotesAttributedString(NSString *notes) {
     if (cached) {
         return cached;
     }
+    BOOL pending = NO;
     NSAttributedString *rendered =
-        LCNotesAttributedStringUncached(notes, YES);
-    if (rendered) {
+        LCNotesAttributedStringUncached(notes, YES, &pending);
+    // Never cache the plain placeholder: the next reload
+    // after the background parse must re-ask and pick up
+    // the rendered string from the Markdown cache.
+    if (rendered && !pending) {
         [cache setObject:rendered forKey:key
                     cost:rendered.length];
     }
@@ -3757,7 +3941,7 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
     // on every reload/scroll pass, and re-parsing up to 20k chars
     // each time was main-thread churn during transitions (#38).
     if (!description.length) {
-        return LCNotesAttributedStringUncached(description, NO);
+        return LCNotesAttributedStringUncached(description, NO, NULL);
     }
     static NSCache<NSString *, NSAttributedString *> *cache;
     static dispatch_once_t once;
@@ -3771,9 +3955,10 @@ NSAttributedString *LCDescriptionAttributedString(NSString *description) {
     if (cached) {
         return cached;
     }
+    BOOL pending = NO;
     NSAttributedString *rendered =
-        LCNotesAttributedStringUncached(description, NO);
-    if (rendered) {
+        LCNotesAttributedStringUncached(description, NO, &pending);
+    if (rendered && !pending) {
         [cache setObject:rendered forKey:key
                     cost:rendered.length];
     }
@@ -3994,8 +4179,13 @@ static UIImage *LCFallbackAppIcon(void) {
 }
 
 void LCApplyIconBorder(UIImageView *view) {
-    view.layer.borderWidth = 0.5;
-    view.layer.borderColor = [UIColor separatorColor].CGColor;
+    if (view.layer.borderWidth != 0.5) {
+        view.layer.borderWidth = 0.5;
+    }
+    CGColorRef border = [UIColor separatorColor].CGColor;
+    if (!CGColorEqualToColor(view.layer.borderColor, border)) {
+        view.layer.borderColor = border;
+    }
 }
 
 UIImageView *LCMakeAppIconView(void) {
@@ -4011,16 +4201,27 @@ UIImageView *LCMakeAppIconView(void) {
 }
 
 void LCApplyIcon(UIImageView *view, UIImage *icon) {
-    if (icon) {
-        view.image = icon;
-        view.tintColor = nil;
-        view.contentMode = UIViewContentModeScaleAspectFill;
-        view.backgroundColor = [UIColor tertiarySystemFillColor];
-    } else {
-        view.image = LCFallbackAppIcon();
-        view.tintColor = [UIColor tertiaryLabelColor];
-        view.contentMode = UIViewContentModeScaleAspectFit;
-        view.backgroundColor = [UIColor tertiarySystemFillColor];
+    // Same-value gates: cell configure calls this per
+    // dequeue even when the icon is already showing; each
+    // write dirties the layer / re-rasterizes the tile.
+    UIImage *image = icon ?: LCFallbackAppIcon();
+    if (view.image != image) {
+        view.image = image;
+    }
+    UIColor *tint = icon ? nil : [UIColor tertiaryLabelColor];
+    if (view.tintColor != tint &&
+        ![view.tintColor isEqual:tint]) {
+        view.tintColor = tint;
+    }
+    UIViewContentMode mode = icon
+        ? UIViewContentModeScaleAspectFill
+        : UIViewContentModeScaleAspectFit;
+    if (view.contentMode != mode) {
+        view.contentMode = mode;
+    }
+    UIColor *background = [UIColor tertiarySystemFillColor];
+    if (![view.backgroundColor isEqual:background]) {
+        view.backgroundColor = background;
     }
     LCApplyIconBorder(view);
 }
@@ -4965,21 +5166,21 @@ LCUpdaterConflictDescriptorForItem(LCUpdaterTweakItem *item) {
 /// prewarmed off-main at container load (NativeTab
 /// viewDidLoad calls with no candidates). The cold build
 /// scans root + every folder and resolves each item's
-/// source; paying it synchronously on the enable tap
-/// hitched. Validation is exact for the filesystem half:
-/// root + every discovered folder's mtime must match
+/// source. Once cached, the enable tap serves the cache
+/// as-is (it may lag one toggle) and a single-flight
+/// background refresh validates root + folder mtimes
 /// (enable/disable/import/delete/rename all move a
-/// directory mtime), so a toggle right after another
-/// never reads a stale enabled set. The 15s age cap
-/// bounds the registry half (a source saved with no file
-/// change). Builds run outside the lock: a main-thread
-/// caller never waits behind a background prewarm, it
-/// just builds its own copy.
+/// directory mtime) and rebuilds on any move or past
+/// the 15s registry bound — the tap itself never stats
+/// or scans. Only a cold main-thread caller with no
+/// cache scans synchronously, rather than answering
+/// "no conflicts" and skipping the warning.
 static NSArray<LCUpdaterTweakConflictDescriptor *>
     *LCUpdaterConflictCachedAll;
 static NSDictionary<NSString *, id> *LCUpdaterConflictCachedMtimes;
 static NSString *LCUpdaterConflictCachedRoot;
 static NSTimeInterval LCUpdaterConflictCachedAt;
+static BOOL LCUpdaterConflictRefreshInFlight;
 
 static NSDictionary<NSString *, id> *
 LCUpdaterConflictMtimes(NSString *root, NSSet<NSString *> *folders) {
@@ -5004,34 +5205,11 @@ LCUpdaterConflictMtimes(NSString *root, NSSet<NSString *> *folders) {
     return mtimes;
 }
 
+/// Full disk scan + publish. Runs on the caller's thread:
+/// background prewarm/refresh, or a cold main-thread caller
+/// with no cache to fall back on.
 static NSArray<LCUpdaterTweakConflictDescriptor *> *
-LCUpdaterConflictAllDescriptors(void) {
-    NSString *root =
-        [[LCUpdaterTweakManager sharedManager] tweaksRootPath];
-    NSArray<LCUpdaterTweakConflictDescriptor *> *cached;
-    NSDictionary<NSString *, id> *cachedMtimes;
-    NSString *cachedRoot;
-    NSTimeInterval cachedAt;
-    @synchronized ([LCUpdaterTweakManager class]) {
-        cached = LCUpdaterConflictCachedAll;
-        cachedMtimes = LCUpdaterConflictCachedMtimes;
-        cachedRoot = LCUpdaterConflictCachedRoot;
-        cachedAt = LCUpdaterConflictCachedAt;
-    }
-    if (cached && [cachedRoot isEqualToString:root ?: @""] &&
-        [NSDate timeIntervalSinceReferenceDate] - cachedAt < 15.0) {
-        NSMutableSet<NSString *> *folders = [NSMutableSet set];
-        for (NSString *path in cachedMtimes) {
-            if (![path isEqualToString:root]) {
-                [folders addObject:
-                    [path substringFromIndex:root.length + 1]];
-            }
-        }
-        if ([LCUpdaterConflictMtimes(root, folders)
-                isEqualToDictionary:cachedMtimes]) {
-            return cached;
-        }
-    }
+LCUpdaterConflictRebuildDescriptors(NSString *root) {
     NSMutableArray<LCUpdaterTweakConflictDescriptor *> *all =
         [NSMutableArray array];
     NSMutableSet<NSString *> *folders = [NSMutableSet set];
@@ -5064,6 +5242,103 @@ LCUpdaterConflictAllDescriptors(void) {
             [NSDate timeIntervalSinceReferenceDate];
     }
     return all;
+}
+
+/// Single-flight background refresh: validate mtimes off
+/// the tap path and rebuild only when they moved or the
+/// 15s registry bound expired.
+static void LCUpdaterConflictScheduleRefresh(void) {
+    @synchronized ([LCUpdaterTweakManager class]) {
+        if (LCUpdaterConflictRefreshInFlight) {
+            return;
+        }
+        LCUpdaterConflictRefreshInFlight = YES;
+    }
+    dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            NSString *root = [[LCUpdaterTweakManager
+                sharedManager] tweaksRootPath];
+            NSDictionary<NSString *, id> *cachedMtimes;
+            NSString *cachedRoot;
+            NSTimeInterval cachedAt;
+            @synchronized ([LCUpdaterTweakManager class]) {
+                cachedMtimes = LCUpdaterConflictCachedMtimes;
+                cachedRoot = LCUpdaterConflictCachedRoot;
+                cachedAt = LCUpdaterConflictCachedAt;
+            }
+            BOOL stale = ![cachedRoot
+                    isEqualToString:root ?: @""] ||
+                [NSDate timeIntervalSinceReferenceDate] -
+                    cachedAt >= 15.0;
+            if (!stale && cachedMtimes) {
+                NSMutableSet<NSString *> *folders =
+                    [NSMutableSet set];
+                for (NSString *path in cachedMtimes) {
+                    if (![path isEqualToString:root] &&
+                        path.length > root.length + 1) {
+                        [folders addObject:[path
+                            substringFromIndex:
+                                root.length + 1]];
+                    }
+                }
+                stale = ![LCUpdaterConflictMtimes(
+                        root, folders)
+                    isEqualToDictionary:cachedMtimes];
+            }
+            if (stale) {
+                LCUpdaterConflictRebuildDescriptors(root);
+            } else {
+                // Validated: restart the 15s bound so taps
+                // do not schedule a validation every time.
+                @synchronized ([LCUpdaterTweakManager class]) {
+                    LCUpdaterConflictCachedAt =
+                        [NSDate timeIntervalSinceReferenceDate];
+                }
+            }
+        } @finally {
+            @synchronized ([LCUpdaterTweakManager class]) {
+                LCUpdaterConflictRefreshInFlight = NO;
+            }
+        }
+    });
+}
+
+static NSArray<LCUpdaterTweakConflictDescriptor *> *
+LCUpdaterConflictAllDescriptors(void) {
+    NSString *root =
+        [[LCUpdaterTweakManager sharedManager] tweaksRootPath];
+    NSArray<LCUpdaterTweakConflictDescriptor *> *cached;
+    NSString *cachedRoot;
+    NSTimeInterval cachedAt;
+    @synchronized ([LCUpdaterTweakManager class]) {
+        cached = LCUpdaterConflictCachedAll;
+        cachedRoot = LCUpdaterConflictCachedRoot;
+        cachedAt = LCUpdaterConflictCachedAt;
+    }
+    if (cached && [cachedRoot isEqualToString:root ?: @""]) {
+        // Tap path never scans disk: serve the cache (it may
+        // lag one toggle until the refresh lands) and let
+        // the background validate mtimes / rebuild. The old
+        // form statted every folder on each tap and, past
+        // the 15s bound or on any mtime move, rescanned the
+        // whole tree synchronously on the enable tap.
+        if ([NSDate timeIntervalSinceReferenceDate] -
+                cachedAt >= 5.0) {
+            LCUpdaterConflictScheduleRefresh();
+        }
+        return cached;
+    }
+    if ([NSThread isMainThread] && cached) {
+        // Root moved (container change): stale-root data
+        // must not answer; rebuild below.
+    } else if (![NSThread isMainThread]) {
+        return LCUpdaterConflictRebuildDescriptors(root);
+    }
+    // Cold main-thread caller (prewarm has not landed):
+    // no cache to serve, and answering "no conflicts"
+    // would silently skip the warning, so scan once.
+    return LCUpdaterConflictRebuildDescriptors(root);
 }
 
 /// Conflicts for enabling `items` against every enabled tweak
@@ -5534,8 +5809,23 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         // (20pt stack margins); the 340 button-row cap lives
         // inside the stack and does not change its height
         // (row height >= LCScaledValue(48), wrapping titles grow it).
-        NSString *fittingKey = LCUpdaterFittingCacheKey(
-            @[_stack], width, self.traitCollection);
+        // Height-only key: title/version/detail/percent are
+        // single-line, so their text (bytes/speed ticking at
+        // 4/s) cannot change the fitted height; including it
+        // (the generic key) missed every timer tick and
+        // re-ran full text layout. Width, Dynamic Type,
+        // hidden flags and font sizes are what move height.
+        NSString *fittingKey = [NSString stringWithFormat:
+            @"%.1f|%@|%d%d%d|%.1f/%.1f/%.1f",
+            width,
+            self.traitCollection
+                .preferredContentSizeCategory ?: @"",
+            _titleLabel.hidden ? 1 : 0,
+            _versionLabel.hidden ? 1 : 0,
+            _detailLabel.hidden ? 1 : 0,
+            _titleLabel.font.pointSize,
+            _versionLabel.font.pointSize,
+            _detailLabel.font.pointSize];
         CGFloat total;
         if ([fittingKey isEqualToString:_fittingCacheKey]) {
             total = _fittingCacheTotal;
@@ -6071,6 +6361,66 @@ static NSString *LCUpdaterAliasAssetKeyForVersion(
     return LCUpdaterCanonicalArchiveURLString(url);
 }
 
+/// Library apps by normalized bundle key, cached per
+/// snapshot (weak key: the index dies with it; capped at
+/// 4 snapshots). Shared by download fallback and the
+/// self-plugin check: both used to linearly scan all
+/// ~8000 library apps on the calling (main) thread.
+/// First build for a snapshot still scans on the caller;
+/// the match-index background build prewarms it (see
+/// LCUpdaterMatchIndexScheduleBuild), so the common
+/// detail/fallback path only reads the bucket.
+static NSDictionary<NSString *, NSArray<LCSourceApp *> *> *
+LCUpdaterLibraryAppsByBundleKey(LCUpdaterSnapshot *snapshot) {
+    if (!snapshot) {
+        return @{};
+    }
+    static NSMapTable<LCUpdaterSnapshot *,
+        NSDictionary<NSString *, NSArray<LCSourceApp *> *> *>
+        *libraryIndexBySnapshot;
+    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *index;
+    @synchronized ([LCUpdaterSnapshot class]) {
+        if (!libraryIndexBySnapshot) {
+            libraryIndexBySnapshot = [NSMapTable
+                mapTableWithKeyOptions:NSPointerFunctionsWeakMemory
+                          valueOptions:NSPointerFunctionsStrongMemory];
+        }
+        index = [libraryIndexBySnapshot objectForKey:snapshot];
+    }
+    if (index) {
+        return index;
+    }
+    NSMutableDictionary<NSString *,
+        NSMutableArray<LCSourceApp *> *> *built =
+        [NSMutableDictionary dictionary];
+    for (LCSourceApp *app in snapshot.library ?: @[]) {
+        NSString *key =
+            LCUpdaterFollowBundleKey(app.bundleIdentifier);
+        if (!key) { continue; }
+        NSMutableArray<LCSourceApp *> *bucket = built[key];
+        if (!bucket) {
+            bucket = [NSMutableArray array];
+            built[key] = bucket;
+        }
+        [bucket addObject:app];
+    }
+    index = built;
+    @synchronized ([LCUpdaterSnapshot class]) {
+        NSDictionary<NSString *, NSArray<LCSourceApp *> *>
+            *raced = [libraryIndexBySnapshot
+                objectForKey:snapshot];
+        if (raced) {
+            return raced;
+        }
+        if (libraryIndexBySnapshot.count >= 4) {
+            [libraryIndexBySnapshot removeAllObjects];
+        }
+        [libraryIndexBySnapshot setObject:index
+                                   forKey:snapshot];
+    }
+    return index;
+}
+
 /// Next fallback listing for a failed download, or nil. Candidates
 /// come from the CURRENT snapshot's library at failure time (not
 /// captured when the download started), so a source disabled, or
@@ -6110,18 +6460,16 @@ static LCUpdaterFallbackCandidate *LCUpdaterNextFallbackCandidate(
         }
     }
     NSString *targetBundle =
-        LCTrimmedBundleIdentifier(bundleIdentifier).lowercaseString;
+        LCUpdaterFollowBundleKey(bundleIdentifier);
     NSMutableArray<LCUpdaterFallbackCandidate *> *entries =
         [NSMutableArray array];
-    for (LCSourceApp *app in snapshot.library) {
-        // Pre-filter by bundle ID so download-policy evaluation
-        // only runs for listings of this app; the policy re-checks
-        // every rule, this is purely to keep it cheap.
-        if (!targetBundle.length ||
-            ![LCTrimmedBundleIdentifier(app.bundleIdentifier).lowercaseString
-                isEqualToString:targetBundle]) {
-            continue;
-        }
+    // Bucket only (library order preserved): the old form
+    // walked all ~8000 listings on the failure path,
+    // trimming/lowercasing every bundle ID. The bucket key
+    // is the same trim+lowercase the filter applied.
+    for (LCSourceApp *app in
+             LCUpdaterLibraryAppsByBundleKey(snapshot)
+                 [targetBundle] ?: @[]) {
         NSString *sourceKey = LCUpdaterTargetSourceKeyForSourceApp(app);
         for (LCSourceVersion *candidate in app.versions ?: @[]) {
             LCUpdaterDownloadURLPolicyResult *policy = candidate.downloadURL
@@ -7321,7 +7669,47 @@ static void LCUpdaterDownloadThenInstallAttempt(
             return;
         }
         __block LCUpdaterDownloadProgressViewController *progressAlert = nil;
-        LCUpdaterAppDownload *download = [manager downloadApp:request completion:^(LCUpdaterAppDownload *finished, NSURL *fileURL, NSError *error) {
+        [manager downloadAppAsync:request onStarted:^(LCUpdaterAppDownload *download) {
+            if (!state.backgrounded && controller) {
+                progressAlert = LCUpdaterPresentDownloadProgressAlert(controller, download);
+                if (download.state == LCUpdaterAppDownloadStateFinished ||
+                    download.state == LCUpdaterAppDownloadStateFailed ||
+                    download.state == LCUpdaterAppDownloadStateCancelled) {
+                    // Already terminal (cached/fast failure):
+                    // completion is queued on main and dismisses,
+                    // but the card must not present/retry after it.
+                    [progressAlert markFinished];
+                }
+            }
+            progressAlert.onBackground = ^{
+                state.backgrounded = YES;
+                // Permission only on this opt-in tap, and only when
+                // undetermined (follow-alert pattern); denied still
+                // backgrounds — Downloads/confirm remain in-app.
+                LCUpdaterUpdateNotificationAuthorization(
+                    ^(__unused BOOL authorized, BOOL determined) {
+                    if (!determined) {
+                        LCUpdaterRequestUpdateNotificationPermission(
+                            ^(__unused BOOL granted) {});
+                    }
+                });
+            };
+            // Pause/Cancel abandons this flow now (a paused download's
+            // completion may not fire until a later resume): release
+            // the guard so the app can be tapped again.
+            void (^originalPause)(void) = progressAlert.onPause;
+            progressAlert.onPause = ^{
+                endFlow();
+                LCUpdaterReleaseFlowBackup(state);
+                if (originalPause) { originalPause(); }
+            };
+            void (^originalCancel)(void) = progressAlert.onCancel;
+            progressAlert.onCancel = ^{
+                endFlow();
+                LCUpdaterReleaseFlowBackup(state);
+                if (originalCancel) { originalCancel(); }
+            };
+        } completion:^(LCUpdaterAppDownload *finished, NSURL *fileURL, NSError *error) {
             // The completion fires exactly once. Only a user Pause/
             // Cancel abandons the install step (the archive stays on
             // the Downloads page); an alert that never presented
@@ -7542,45 +7930,6 @@ static void LCUpdaterDownloadThenInstallAttempt(
                 });
             }];
         }];
-        if (!state.backgrounded && controller) {
-            progressAlert = LCUpdaterPresentDownloadProgressAlert(controller, download);
-            if (download.state == LCUpdaterAppDownloadStateFinished ||
-                download.state == LCUpdaterAppDownloadStateFailed ||
-                download.state == LCUpdaterAppDownloadStateCancelled) {
-                // Already terminal (cached/fast failure):
-                // completion is queued on main and dismisses,
-                // but the card must not present/retry after it.
-                [progressAlert markFinished];
-            }
-        }
-        progressAlert.onBackground = ^{
-            state.backgrounded = YES;
-            // Permission only on this opt-in tap, and only when
-            // undetermined (follow-alert pattern); denied still
-            // backgrounds — Downloads/confirm remain in-app.
-            LCUpdaterUpdateNotificationAuthorization(
-                ^(__unused BOOL authorized, BOOL determined) {
-                if (!determined) {
-                    LCUpdaterRequestUpdateNotificationPermission(
-                        ^(__unused BOOL granted) {});
-                }
-            });
-        };
-        // Pause/Cancel abandons this flow now (a paused download's
-        // completion may not fire until a later resume): release
-        // the guard so the app can be tapped again.
-        void (^originalPause)(void) = progressAlert.onPause;
-        progressAlert.onPause = ^{
-            endFlow();
-            LCUpdaterReleaseFlowBackup(state);
-            if (originalPause) { originalPause(); }
-        };
-        void (^originalCancel)(void) = progressAlert.onCancel;
-        progressAlert.onCancel = ^{
-            endFlow();
-            LCUpdaterReleaseFlowBackup(state);
-            if (originalCancel) { originalCancel(); }
-        };
     };
     [manager lookupReusableArchiveForRequest:request completion:^(NSURL *archived, __unused BOOL contentConflict, __unused NSError *lookupError) {
         // Actual internal version/build from the identity
@@ -8352,6 +8701,57 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
 /// weak nav covers the presented lifetime.
 static __weak UINavigationController *LCUpdaterFullNotesNav;
 static BOOL LCUpdaterFullNotesPresenting;
+/// Show Markdown in the full-notes text view. A large
+/// body parses in the background (plain placeholder
+/// first); when it lands, swap it in — but only if the
+/// view still shows that placeholder (a translation
+/// toggle meanwhile must not be overwritten).
+static void LCUpdaterApplyMarkdownText(UITextView *textView,
+                                       NSString *plain) {
+    BOOL pending = NO;
+    NSAttributedString *parsed =
+        LCMarkdownAttributedStringPending(
+            plain, 0, [UIColor labelColor], YES, &pending);
+    if (parsed) {
+        textView.attributedText = parsed;
+    } else {
+        textView.text = plain;
+    }
+    if (!pending) {
+        return;
+    }
+    NSString *key = LCMarkdownRenderKey(
+        plain, 0, [UIColor labelColor], YES);
+    NSString *placeholder = [plain
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet
+                whitespaceAndNewlineCharacterSet]];
+    __weak UITextView *weakText = textView;
+    __block id token = nil;
+    token = [[NSNotificationCenter defaultCenter]
+        addObserverForName:LCMarkdownDidRenderNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        if (![note.object isEqual:key]) {
+            return;
+        }
+        [[NSNotificationCenter defaultCenter]
+            removeObserver:token];
+        token = nil;
+        UITextView *view = weakText;
+        if (!view ||
+            ![view.text isEqualToString:placeholder]) {
+            return;
+        }
+        NSAttributedString *rendered =
+            LCMarkdownAttributedString(
+                plain, 0, [UIColor labelColor], YES);
+        if (rendered) {
+            view.attributedText = rendered;
+        }
+    }];
+}
 void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString *notes, BOOL markdown) {
     if (![NSThread isMainThread]) {
         __weak UIViewController *weakHost = host;
@@ -8396,12 +8796,9 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
     if (markdown) {
         // Past LCMarkdownMaxParseLength this is nil and the
         // full notes show as plain text, never truncated.
-        NSAttributedString *parsed = LCMarkdownAttributedString(plain, 0, [UIColor labelColor], YES);
-        if (parsed) {
-            textView.attributedText = parsed;
-        } else {
-            textView.text = plain;
-        }
+        // Large bodies show a plain placeholder while the
+        // background parse runs, then swap in place.
+        LCUpdaterApplyMarkdownText(textView, plain);
     } else {
         textView.text = plain;
     }
@@ -8433,13 +8830,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
             }
             text = LCUpdaterBoundedTextPrefix(
                 text, 120000, 60000, @"\n\n…", NULL);
-            NSAttributedString *parsed =
-                LCMarkdownAttributedString(text, 0, [UIColor labelColor], YES);
-            if (parsed) {
-                weakText.attributedText = parsed;
-            } else {
-                weakText.text = text;
-            }
+            LCUpdaterApplyMarkdownText(weakText, text);
         };
         UIBarButtonItem *translateItem = [[UIBarButtonItem alloc]
             initWithTitle:LCLocalized(@"Translate")
@@ -8755,52 +9146,8 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
     if (!bundleKeys.count || !snapshot.library.count) {
         return NO;
     }
-    // Library apps by normalized bundle key, cached per
-    // snapshot (weak key: the index dies with it; capped
-    // at 4 snapshots). Detail/installed pages asked this
-    // 2-3x per open and each ask linearly scanned all
-    // ~8000 library apps; now only the first ask per
-    // snapshot pays the index build, later asks evaluate
-    // just the apps declaring a target bundle. Identity
-    // evaluation itself is unchanged and still exact.
-    static NSMapTable<LCUpdaterSnapshot *,
-        NSDictionary<NSString *, NSArray<LCSourceApp *> *> *>
-        *libraryIndexBySnapshot;
-    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *index;
-    @synchronized ([LCUpdaterSnapshot class]) {
-        if (!libraryIndexBySnapshot) {
-            libraryIndexBySnapshot = [NSMapTable
-                mapTableWithKeyOptions:NSPointerFunctionsWeakMemory
-                          valueOptions:NSPointerFunctionsStrongMemory];
-        }
-        index = [libraryIndexBySnapshot objectForKey:snapshot];
-    }
-    if (!index) {
-        NSMutableDictionary<NSString *,
-            NSMutableArray<LCSourceApp *> *> *built =
-            [NSMutableDictionary dictionary];
-        for (LCSourceApp *app in snapshot.library) {
-            NSString *key =
-                LCUpdaterFollowBundleKey(app.bundleIdentifier);
-            if (!key) { continue; }
-            NSMutableArray<LCSourceApp *> *bucket = built[key];
-            if (!bucket) {
-                bucket = [NSMutableArray array];
-                built[key] = bucket;
-            }
-            [bucket addObject:app];
-        }
-        index = built;
-        @synchronized ([LCUpdaterSnapshot class]) {
-            if (libraryIndexBySnapshot.count >= 4 &&
-                ![libraryIndexBySnapshot
-                    objectForKey:snapshot]) {
-                [libraryIndexBySnapshot removeAllObjects];
-            }
-            [libraryIndexBySnapshot setObject:index
-                                       forKey:snapshot];
-        }
-    }
+    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *index =
+        LCUpdaterLibraryAppsByBundleKey(snapshot);
     // Exact old gate on the (tiny) bucket: untrimmed
     // case-insensitive equality with a target spelling,
     // on top of the normalized-key bucket hit.
@@ -9048,6 +9395,15 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
 @property (nonatomic, strong)
     NSDictionary<NSString *, NSArray<NSDictionary *> *>
         *claimsBySourceKey;
+/// Same claims sub-bucketed by sourceKey + normalized
+/// bundle: a JSON source key is shared by every listing
+/// from that source, so the source bucket alone made
+/// each cell resolve linearly scan every bound claim
+/// from the source. Identity semantics unchanged (the
+/// sub-bucket scan applies the same match test).
+@property (nonatomic, strong)
+    NSDictionary<NSString *, NSArray<NSDictionary *> *>
+        *claimsBySourceKeyAndBundle;
 /// Exact-object claims (bound/winner listing pointer -> claim),
 /// preserving SameListing's pointer-identity shortcut for a
 /// listing whose source key is empty and so has no bucket.
@@ -9404,6 +9760,17 @@ LCUpdaterMatchIndexDegradedEntry(LCUpdaterSnapshot *snapshot) {
     return entry;
 }
 
+/// Background index+claims build with ready notification
+/// (defined with the scheduled-build registry below).
+static void LCUpdaterMatchIndexScheduleBuild(
+    LCUpdaterSnapshot *snapshot);
+/// First-build size gates for the async path: below
+/// these a synchronous build is cheaper than a degraded
+/// pass + reload, and small-library callers keep exact
+/// synchronous semantics.
+static const NSUInteger kLCUpdaterMatchIndexAsyncMinLibrary = 512;
+static const NSUInteger kLCUpdaterClaimsAsyncMinBound = 32;
+
 static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
     LCUpdaterSnapshot *snapshot) {
     if (!snapshot) {
@@ -9413,6 +9780,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
     while (YES) {
         LCUpdaterMatchBuildState *build = nil;
         LCUpdaterMatchBuildState *waitFor = nil;
+        BOOL scheduleAsync = NO;
         @synchronized (LCUpdaterMatchIndexLockToken()) {
             LCUpdaterMatchIndexEntry *cached =
                 LCUpdaterMatchIndexEntryForSnapshot(snapshot);
@@ -9421,14 +9789,31 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
             }
             waitFor = LCUpdaterMatchIndexBuilds[key];
             if (!waitFor) {
-                build = [[LCUpdaterMatchBuildState alloc]
-                    initWithSnapshot:snapshot];
-                if (!LCUpdaterMatchIndexBuilds) {
-                    LCUpdaterMatchIndexBuilds =
-                        [NSMutableDictionary dictionary];
+                if ([NSThread isMainThread] &&
+                    snapshot.library.count >
+                        kLCUpdaterMatchIndexAsyncMinLibrary) {
+                    // First caller on the main thread used
+                    // to build the whole 8000-app index
+                    // synchronously (the wait-timeout degrade
+                    // only helped later callers). Degrade
+                    // this pass; the background build
+                    // publishes and the ready notification
+                    // drives the correcting reload.
+                    scheduleAsync = YES;
+                } else {
+                    build = [[LCUpdaterMatchBuildState alloc]
+                        initWithSnapshot:snapshot];
+                    if (!LCUpdaterMatchIndexBuilds) {
+                        LCUpdaterMatchIndexBuilds =
+                            [NSMutableDictionary dictionary];
+                    }
+                    LCUpdaterMatchIndexBuilds[key] = build;
                 }
-                LCUpdaterMatchIndexBuilds[key] = build;
             }
+        }
+        if (scheduleAsync) {
+            LCUpdaterMatchIndexScheduleBuild(snapshot);
+            return LCUpdaterMatchIndexDegradedEntry(snapshot);
         }
         if (waitFor) {
             if (waitFor.builderThread ==
@@ -9538,9 +9923,18 @@ BOOL LCUpdaterSourceAppsSameListing(LCSourceApp *a,
 /// stay in match order within each bucket, so the first
 /// claiming match for a listing is the one the linear scan
 /// returned.
+static NSString *LCUpdaterClaimsBucketKey(
+        NSString *sourceKey, NSString *bundleIdentifier) {
+    return [NSString stringWithFormat:@"%@\n%@",
+        sourceKey ?: @"",
+        LCTrimmedBundleIdentifier(bundleIdentifier)
+            .lowercaseString ?: @""];
+}
 static void LCUpdaterClaimsAdd(
     NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
         *claims,
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
+        *claimsByBundle,
     NSMapTable<LCSourceApp *, NSDictionary *> *byListing,
     LCAppUpdateMatch *match, NSUInteger order, LCSourceApp *listing) {
     if (!listing) {
@@ -9566,6 +9960,15 @@ static void LCUpdaterClaimsAdd(
         claims[sourceKey] = bucket;
     }
     [bucket addObject:claim];
+    NSString *bucketKey = LCUpdaterClaimsBucketKey(
+        sourceKey, listing.bundleIdentifier);
+    NSMutableArray<NSDictionary *> *subBucket =
+        claimsByBundle[bucketKey];
+    if (!subBucket) {
+        subBucket = [NSMutableArray array];
+        claimsByBundle[bucketKey] = subBucket;
+    }
+    [subBucket addObject:claim];
 }
 
 /// Build claims for an entry into fresh dictionaries,
@@ -9580,6 +9983,8 @@ static void LCUpdaterClaimsBuild(
     NSMutableDictionary<NSString *, NSDictionary *> *winnerCache,
     NSUInteger aliasGeneration,
     NSDictionary<NSString *, NSArray<NSDictionary *> *> **outClaims,
+    NSDictionary<NSString *, NSArray<NSDictionary *> *>
+        **outClaimsByBundle,
     NSMapTable<LCSourceApp *, NSDictionary *> **outByListing) {
     // Resolution caches surviving claims rebuilds: the state
     // generation also bumps for changes that cannot move
@@ -9602,6 +10007,8 @@ static void LCUpdaterClaimsBuild(
     }
     NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
         *claims = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
+        *claimsByBundle = [NSMutableDictionary dictionary];
     NSMapTable<LCSourceApp *, NSDictionary *> *byListing =
         [NSMapTable weakToStrongObjectsMapTable];
     // Bindings once for the whole build: per-match
@@ -9642,7 +10049,7 @@ static void LCUpdaterClaimsBuild(
                 @"app": bound ?: [NSNull null],
             };
         }
-        LCUpdaterClaimsAdd(claims, byListing, match, order, bound);
+        LCUpdaterClaimsAdd(claims, claimsByBundle, byListing, match, order, bound);
         // Alias-derived match: the single freshest proven
         // origin wins — most-recent GitHub alias vs freshest
         // JSON exact-asset evidence across the whole library,
@@ -9750,7 +10157,7 @@ static void LCUpdaterClaimsBuild(
              LCUpdaterAttributionPrefersAlias(
                  binding, winnerSourceKey, winnerAt));
         if (winnerClaims && winnerApp != bound) {
-            LCUpdaterClaimsAdd(claims, byListing, match, order, winnerApp);
+            LCUpdaterClaimsAdd(claims, claimsByBundle, byListing, match, order, winnerApp);
         }
     }
     // Device evidence for the deferred cross-snapshot
@@ -9764,6 +10171,7 @@ static void LCUpdaterClaimsBuild(
         ([NSDate timeIntervalSinceReferenceDate] -
             claimsStart) * 1000.0);
     *outClaims = claims;
+    *outClaimsByBundle = claimsByBundle;
     *outByListing = byListing;
 }
 
@@ -9790,6 +10198,7 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
             [[LCUpdaterService sharedService] stateGeneration];
         LCUpdaterMatchBuildState *build = nil;
         LCUpdaterMatchBuildState *waitFor = nil;
+        BOOL scheduleAsync = NO;
         @synchronized (LCUpdaterMatchIndexLockToken()) {
             // >=, not ==: the generation is monotonic and
             // captured outside the lock, so the entry may
@@ -9800,14 +10209,29 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
             }
             waitFor = LCUpdaterClaimsBuilds[key];
             if (!waitFor) {
-                build = [[LCUpdaterMatchBuildState alloc]
-                    initWithSnapshot:snapshot];
-                if (!LCUpdaterClaimsBuilds) {
-                    LCUpdaterClaimsBuilds =
-                        [NSMutableDictionary dictionary];
+                if ([NSThread isMainThread] &&
+                    entry.boundMatches.count >
+                        kLCUpdaterClaimsAsyncMinBound) {
+                    // Same first-caller hitch as the index
+                    // layer: serve the entry as-is (stale or
+                    // claim-less this pass) and build claims
+                    // in the background; ready notification
+                    // drives the correcting reload.
+                    scheduleAsync = YES;
+                } else {
+                    build = [[LCUpdaterMatchBuildState alloc]
+                        initWithSnapshot:snapshot];
+                    if (!LCUpdaterClaimsBuilds) {
+                        LCUpdaterClaimsBuilds =
+                            [NSMutableDictionary dictionary];
+                    }
+                    LCUpdaterClaimsBuilds[key] = build;
                 }
-                LCUpdaterClaimsBuilds[key] = build;
             }
+        }
+        if (scheduleAsync) {
+            LCUpdaterMatchIndexScheduleBuild(snapshot);
+            return entry;
         }
         if (waitFor) {
             if (waitFor.builderThread ==
@@ -9836,15 +10260,19 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
                     entry.cacheAliasGeneration;
                 NSDictionary<NSString *,
                              NSArray<NSDictionary *> *> *claims = nil;
+                NSDictionary<NSString *,
+                             NSArray<NSDictionary *> *>
+                    *claimsByBundle = nil;
                 NSMapTable<LCSourceApp *, NSDictionary *>
                     *byListing = nil;
                 LCUpdaterClaimsBuild(
                     snapshot, copy, copy.boundCache,
                     copy.winnerCache,
                     LCUpdaterInstalledReleaseAliasGeneration(),
-                    &claims, &byListing);
+                    &claims, &claimsByBundle, &byListing);
                 copy.claimsGeneration = generation;
                 copy.claimsBySourceKey = claims;
+                copy.claimsBySourceKeyAndBundle = claimsByBundle;
                 copy.claimsByListing = byListing;
                 return copy;
             }
@@ -9887,16 +10315,20 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
         @try {
             NSDictionary<NSString *,
                          NSArray<NSDictionary *> *> *claims = nil;
+            NSDictionary<NSString *,
+                         NSArray<NSDictionary *> *>
+                *claimsByBundle = nil;
             NSMapTable<LCSourceApp *, NSDictionary *>
                 *byListing = nil;
             LCUpdaterClaimsBuild(
                 snapshot, entry, entry.boundCache,
                 entry.winnerCache,
                 LCUpdaterInstalledReleaseAliasGeneration(),
-                &claims, &byListing);
+                &claims, &claimsByBundle, &byListing);
             @synchronized (LCUpdaterMatchIndexLockToken()) {
                 entry.claimsGeneration = generation;
                 entry.claimsBySourceKey = claims;
+                entry.claimsBySourceKeyAndBundle = claimsByBundle;
                 entry.claimsByListing = byListing;
             }
         } @finally {
@@ -9942,7 +10374,16 @@ static void LCUpdaterResolveSourceAppWithEntry(
         // and claim are immutable and scanned outside it.
         pointerClaim = [entry.claimsByListing objectForKey:app];
         if (sourceKey.length) {
-            bucket = entry.claimsBySourceKey[sourceKey];
+            // Sub-bucket by normalized bundle when present
+            // (identity requires bundle equality, so no
+            // matching claim lives outside it); fall back
+            // to the source bucket for entries built
+            // before the sub-index existed.
+            bucket = entry.claimsBySourceKeyAndBundle
+                ? entry.claimsBySourceKeyAndBundle[
+                      LCUpdaterClaimsBucketKey(
+                          sourceKey, app.bundleIdentifier)]
+                : entry.claimsBySourceKey[sourceKey];
         }
     }
     LCAppUpdateMatch *match = nil;
@@ -10017,6 +10458,64 @@ NSString * const LCUpdaterMatchIndexDidBecomeReadyNotification =
 /// so its address cannot be recycled under a live key.
 static NSMutableSet<NSString *> *LCUpdaterMatchIndexScheduled;
 
+/// Single-flight background index+claims build. Also
+/// prewarms the library-by-bundle index so detail /
+/// fallback first use does not scan on the main thread.
+/// Posts the ready notification once an index is
+/// published; if the build degraded (another builder
+/// still running), no post — the next caller reschedules
+/// instead of reload-looping on a not-ready index.
+static void LCUpdaterMatchIndexScheduleBuild(
+        LCUpdaterSnapshot *snapshot) {
+    if (!snapshot) {
+        return;
+    }
+    NSUInteger generation =
+        [[LCUpdaterService sharedService] stateGeneration];
+    NSString *key = [NSString stringWithFormat:@"%p:%lu",
+        (void *)snapshot, (unsigned long)generation];
+    BOOL schedule = NO;
+    @synchronized (LCUpdaterMatchIndexLockToken()) {
+        if (!LCUpdaterMatchIndexScheduled) {
+            LCUpdaterMatchIndexScheduled = [NSMutableSet set];
+        }
+        if (![LCUpdaterMatchIndexScheduled containsObject:key]) {
+            [LCUpdaterMatchIndexScheduled addObject:key];
+            schedule = YES;
+        }
+    }
+    if (!schedule) {
+        return;
+    }
+    dispatch_async(
+        dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            LCUpdaterClaimsEnsure(snapshot);
+            (void)LCUpdaterLibraryAppsByBundleKey(snapshot);
+        } @finally {
+            @synchronized (LCUpdaterMatchIndexLockToken()) {
+                [LCUpdaterMatchIndexScheduled
+                    removeObject:key];
+            }
+        }
+        BOOL ready = NO;
+        @synchronized (LCUpdaterMatchIndexLockToken()) {
+            ready = LCUpdaterMatchIndexEntryForSnapshot(
+                        snapshot).candidates != nil;
+        }
+        if (!ready) {
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:
+                    LCUpdaterMatchIndexDidBecomeReadyNotification
+                              object:snapshot];
+        });
+    });
+}
+
 LCUpdaterMatchLookupState
 LCUpdaterMatchAndInstalledForSourceAppIfReady(
     LCUpdaterSnapshot *snapshot, LCSourceApp *app,
@@ -10045,38 +10544,7 @@ LCUpdaterMatchAndInstalledForSourceAppIfReady(
             entry, app, outMatch, outInstalled);
         return LCUpdaterMatchLookupStateReady;
     }
-    NSString *key = [NSString stringWithFormat:@"%p:%lu",
-        (void *)snapshot, (unsigned long)generation];
-    BOOL schedule = NO;
-    @synchronized (LCUpdaterMatchIndexLockToken()) {
-        if (!LCUpdaterMatchIndexScheduled) {
-            LCUpdaterMatchIndexScheduled = [NSMutableSet set];
-        }
-        if (![LCUpdaterMatchIndexScheduled containsObject:key]) {
-            [LCUpdaterMatchIndexScheduled addObject:key];
-            schedule = YES;
-        }
-    }
-    if (schedule) {
-        dispatch_async(
-            dispatch_get_global_queue(
-                QOS_CLASS_USER_INITIATED, 0), ^{
-            @try {
-                LCUpdaterClaimsEnsure(snapshot);
-            } @finally {
-                @synchronized (LCUpdaterMatchIndexLockToken()) {
-                    [LCUpdaterMatchIndexScheduled
-                        removeObject:key];
-                }
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSNotificationCenter defaultCenter]
-                    postNotificationName:
-                        LCUpdaterMatchIndexDidBecomeReadyNotification
-                                  object:snapshot];
-            });
-        });
-    }
+    LCUpdaterMatchIndexScheduleBuild(snapshot);
     return LCUpdaterMatchLookupStatePending;
 }
 
@@ -10190,6 +10658,31 @@ NSString *LCUpdaterSourceWarningText(
 @property (nonatomic, weak) UIView *view;
 @end
 @implementation LCUpdaterWeakViewHolder
+@end
+
+/// Toast button: explicit shadowPath, refreshed in
+/// layoutSubviews when bounds change. Without a path the
+/// compositor derives the shadow from the alpha mask on
+/// every frame content moves under the toast.
+@interface LCUpdaterToastButton : UIButton
+@end
+@implementation LCUpdaterToastButton
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGSize size = self.bounds.size;
+    if (size.width <= 0 || size.height <= 0) {
+        return;
+    }
+    CGPathRef path = self.layer.shadowPath;
+    if (!path ||
+        !CGSizeEqualToSize(
+            CGPathGetBoundingBox(path).size, size)) {
+        self.layer.shadowPath = [UIBezierPath
+            bezierPathWithRoundedRect:self.bounds
+                         cornerRadius:self.layer.cornerRadius]
+            .CGPath;
+    }
+}
 @end
 
 static UIView *LCUpdaterCurrentToast;
@@ -10892,7 +11385,8 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // ran against the original host, so window attachment
     // cannot land over a card alert / picker.
     hostView = attachView.window ?: attachView;
-    UIButton *toast = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *toast =
+        [LCUpdaterToastButton buttonWithType:UIButtonTypeSystem];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
     UIColor *tint = style == LCUpdaterToastStyleSuccess
         ? [UIColor systemGreenColor]

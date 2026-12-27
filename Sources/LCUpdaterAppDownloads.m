@@ -1078,13 +1078,26 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     }
     // Confirm card on screen/queued, with a backstop expiry
     // so a leaked pin cannot exempt the archive forever.
-    for (NSString *path in _confirmPresentingCounts.allKeys) {
-        NSDate *expiry = _confirmPresentingExpiries[path];
+    [_cacheLock lock];
+    NSDictionary *pinCounts = [_confirmPresentingCounts copy];
+    NSDictionary *pinExpiries = [_confirmPresentingExpiries copy];
+    [_cacheLock unlock];
+    for (NSString *path in pinCounts.allKeys) {
+        NSDate *expiry = pinExpiries[path];
         if (expiry) {
             addExpiry(path, expiry);
             if ([expiry timeIntervalSinceDate:now] <= 0) {
-                [_confirmPresentingCounts removeObjectForKey:path];
-                [_confirmPresentingExpiries removeObjectForKey:path];
+                [_cacheLock lock];
+                // Only drop if still the expired pin (a fresh
+                // pin may have replaced it meanwhile).
+                if ([_confirmPresentingExpiries[path]
+                        isEqualToDate:expiry]) {
+                    [_confirmPresentingCounts
+                        removeObjectForKey:path];
+                    [_confirmPresentingExpiries
+                        removeObjectForKey:path];
+                }
+                [_cacheLock unlock];
                 LCUpdaterLog(@"Confirm pin expired (leaked pin?): %@",
                              path.lastPathComponent);
                 continue;
@@ -2965,7 +2978,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 
 - (void)relocalizeDownloadErrorMessages {
-    dispatch_sync(_queue, ^{
+    // Async: language switch tap must not wait out a busy
+    // manager queue (SHA/prune) just to re-render strings;
+    // the change post below re-renders observers.
+    dispatch_async(_queue, ^{
         for (LCUpdaterAppDownload *download in self->_downloads) {
             if (!download.errorMessage.length) {
                 continue;
@@ -2984,6 +3000,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                           download.errorMessageArguments)
                     : LCLocalized(@"Unknown Error");
         }
+        [self postChangeNotification];
     });
 }
 
@@ -3225,7 +3242,53 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                           assetKey:(nullable NSString *)assetKey
                         backupPath:(nullable NSString *)backupPath
                  backupDesignation:(nullable NSString *)backupDesignation {
+    [self beginInstallHandoffForPath:path
+                    bundleIdentifier:bundleIdentifier
+                       targetVersion:targetVersion
+                         targetBuild:targetBuild
+                           sourceKey:sourceKey
+                            assetKey:assetKey
+                          backupPath:backupPath
+                   backupDesignation:backupDesignation
+                          completion:nil
+                               async:NO];
+}
+
+- (void)beginInstallHandoffForPath:(NSString *)path
+                  bundleIdentifier:(nullable NSString *)bundleIdentifier
+                     targetVersion:(nullable NSString *)targetVersion
+                       targetBuild:(nullable NSString *)targetBuild
+                         sourceKey:(nullable NSString *)sourceKey
+                          assetKey:(nullable NSString *)assetKey
+                        backupPath:(nullable NSString *)backupPath
+                 backupDesignation:(nullable NSString *)backupDesignation
+                        completion:(void (^)(void))completion {
+    [self beginInstallHandoffForPath:path
+                    bundleIdentifier:bundleIdentifier
+                       targetVersion:targetVersion
+                         targetBuild:targetBuild
+                           sourceKey:sourceKey
+                            assetKey:assetKey
+                          backupPath:backupPath
+                   backupDesignation:backupDesignation
+                          completion:completion
+                               async:YES];
+}
+
+- (void)beginInstallHandoffForPath:(NSString *)path
+                  bundleIdentifier:(nullable NSString *)bundleIdentifier
+                     targetVersion:(nullable NSString *)targetVersion
+                       targetBuild:(nullable NSString *)targetBuild
+                         sourceKey:(nullable NSString *)sourceKey
+                          assetKey:(nullable NSString *)assetKey
+                        backupPath:(nullable NSString *)backupPath
+                 backupDesignation:(nullable NSString *)backupDesignation
+                        completion:(void (^)(void))completion
+                             async:(BOOL)async {
     if (!path.length) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
         return;
     }
     NSString *key = LCUpdaterArchivePathKey(path);
@@ -3434,12 +3497,20 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             LCUpdaterReconcileTimerInterval;
         [self syncReconcileTimerForPending:YES];
     };
+    void (^recordAndComplete)(void) = ^{
+        recordHandoff();
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+    };
     if (dispatch_get_specific(
             &LCUpdaterAppDownloadsQueueSpecificKey) ==
         (__bridge void *)self) {
-        recordHandoff();
+        recordAndComplete();
+    } else if (async) {
+        dispatch_async(_queue, recordAndComplete);
     } else {
-        dispatch_sync(_queue, recordHandoff);
+        dispatch_sync(_queue, recordAndComplete);
     }
 }
 
@@ -5189,13 +5260,46 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         [self syncDownloadBackgroundTask];
     });
 }
-/// Throttled progress notification (at most ~4/second per download).
+/// Throttled progress notification: globally at most
+/// ~4/second across ALL downloads (per-download throttling
+/// let N parallel downloads post 4N/sec, each fanning out
+/// to every observer). A suppressed post schedules one
+/// trailing post so the final progress still lands.
 - (void)postProgressNotificationForDownload:(LCUpdaterAppDownload *)download {
     NSDate *now = [NSDate date];
-    if (download.lastProgressNote && [now timeIntervalSinceDate:download.lastProgressNote] < 0.25) {
+    download.lastProgressNote = now;
+    [_cacheLock lock];
+    NSTimeInterval since = _lastProgressPostDate
+        ? [now timeIntervalSinceDate:_lastProgressPostDate]
+        : 1.0;
+    if (since < 0.25) {
+        BOOL schedule = !_progressPostScheduled;
+        _progressPostScheduled = YES;
+        [_cacheLock unlock];
+        if (schedule) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)((0.25 - since) * NSEC_PER_SEC)),
+                _queue, ^{
+                    LCUpdaterAppDownloadManager *strongSelf =
+                        weakSelf;
+                    if (!strongSelf) {
+                        return;
+                    }
+                    [strongSelf->_cacheLock lock];
+                    strongSelf->_progressPostScheduled = NO;
+                    strongSelf->_lastProgressPostDate =
+                        [NSDate date];
+                    [strongSelf->_cacheLock unlock];
+                    [strongSelf
+                        postChangeNotificationProgressOnly:YES];
+                });
+        }
         return;
     }
-    download.lastProgressNote = now;
+    _lastProgressPostDate = now;
+    [_cacheLock unlock];
     [self postChangeNotificationProgressOnly:YES];
 }
 
@@ -5295,6 +5399,51 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         result = [self downloadAppOnQueue:request completion:completion];
     });
     return result;
+}
+
+- (void)downloadAppAsync:(LCUpdaterAppDownloadRequest *)request
+               onStarted:(void (^)(LCUpdaterAppDownload *))onStarted
+              completion:(void (^)(LCUpdaterAppDownload *, NSURL *,
+                                    NSError *))completion {
+    // Gate on main: the core may dispatch its completion
+    // before returning the started object (cached archive /
+    // fast failure), so hold a completion that lands before
+    // onStarted has run.
+    __block BOOL startedDelivered = !onStarted;
+    __block void (^pendingCompletion)(void) = nil;
+    void (^wrapped)(LCUpdaterAppDownload *, NSURL *,
+                     NSError *) =
+        ^(LCUpdaterAppDownload *download, NSURL *fileURL,
+          NSError *error) {
+            void (^deliver)(void) = ^{
+                if (completion) {
+                    completion(download, fileURL, error);
+                }
+            };
+            if (startedDelivered) {
+                deliver();
+            } else {
+                pendingCompletion = deliver;
+            }
+        };
+    dispatch_async(_queue, ^{
+        LCUpdaterAppDownload *started =
+            [self downloadAppOnQueue:request
+                          completion:wrapped];
+        if (onStarted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (started) {
+                    onStarted(started);
+                }
+                startedDelivered = YES;
+                void (^pending)(void) = pendingCompletion;
+                pendingCompletion = nil;
+                if (pending) {
+                    pending();
+                }
+            });
+        }
+    });
 }
 
 /// Queue-private core of downloadApp:. Must be called on _queue (the
