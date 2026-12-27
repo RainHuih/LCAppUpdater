@@ -2,6 +2,7 @@
 
 #import "LCUpdaterHostAppsPolicy.h"
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 @implementation LCUpdaterHostAppRecord
 @end
@@ -50,6 +51,50 @@ static id LCUpdaterHostField(id element, NSArray<NSString *> *aliases,
         }
     }
     return nil;
+}
+
+/// Read `isHidden`/`hidden` without assuming its return type.
+/// Host models commonly expose a BOOL property; sending it through
+/// an id-returning objc_msgSend cast reinterprets 0/1 as a pointer.
+/// Dictionaries carry NSNumber, while model objects are dispatched
+/// according to the method signature (BOOL/char vs object).
+static BOOL LCUpdaterHostHiddenField(id element, BOOL *found) {
+    *found = NO;
+    for (NSString *alias in @[@"isHidden", @"hidden"]) {
+        @try {
+            if ([element isKindOfClass:[NSDictionary class]]) {
+                id value = [(NSDictionary *)element objectForKey:alias];
+                if ([value isKindOfClass:[NSNumber class]]) {
+                    *found = YES;
+                    return [value boolValue];
+                }
+                continue;
+            }
+            SEL sel = NSSelectorFromString(alias);
+            if (![element respondsToSelector:sel]) {
+                continue;
+            }
+            Method method = class_getInstanceMethod([element class], sel);
+            const char *types = method ? method_getTypeEncoding(method) : NULL;
+            if (!types) {
+                continue;
+            }
+            if (types[0] == 'B' || types[0] == 'c') {
+                *found = YES;
+                return ((BOOL (*)(id, SEL))objc_msgSend)(element, sel);
+            }
+            if (types[0] == '@') {
+                id value = ((id (*)(id, SEL))objc_msgSend)(element, sel);
+                if ([value isKindOfClass:[NSNumber class]]) {
+                    *found = YES;
+                    return [value boolValue];
+                }
+            }
+        } @catch (__unused NSException *exception) {
+            *found = NO;
+        }
+    }
+    return NO;
 }
 
 static void LCUpdaterHostBump(NSMutableDictionary *stats, NSString *key) {
@@ -126,10 +171,10 @@ LCUpdaterHostAppRecordsFromValue(id value, BOOL defaultHidden,
             @[@"version", @"appVersion",
               @"CFBundleShortVersionString"],
             nil));
-        id hidden = LCUpdaterHostField(
-            element, @[@"isHidden", @"hidden"], nil);
-        if ([hidden isKindOfClass:[NSNumber class]]) {
-            record.hidden = [hidden boolValue];
+        BOOL hasHiddenValue = NO;
+        BOOL hidden = LCUpdaterHostHiddenField(element, &hasHiddenValue);
+        if (hasHiddenValue) {
+            record.hidden = hidden;
             record.hasHiddenValue = YES;
         } else {
             record.hidden = defaultHidden;
