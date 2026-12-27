@@ -1685,10 +1685,12 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             // Encoded separators/dot-segments must not smuggle
             // the path out of the bound repo after the prefix
             // check (…/download/%2e%2e%2fOtherRepo/…).
+            NSURLComponents *candidateComponents =
+                [NSURLComponents componentsWithURL:candidate
+                            resolvingAgainstBaseURL:NO];
             NSString *encodedPath =
-                [[NSURLComponents componentsWithURL:candidate
-                            resolvingAgainstBaseURL:NO]
-                    .percentEncodedPath.lowercaseString] ?: @"";
+                candidateComponents.percentEncodedPath
+                    .lowercaseString ?: @"";
             if ([encodedPath containsString:@"%2f"] ||
                 [encodedPath containsString:@"%5c"] ||
                 [encodedPath containsString:@"%2e"] ||
