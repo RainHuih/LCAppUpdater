@@ -1176,6 +1176,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // Official tab only: a SwiftUI host can put the view in
+    // a window without forwarding viewWillAppear, which
+    // left the tab blank (pages embed on first appear).
+    if (_officialHostTab && self.view.window &&
+        !_pluginTabs && _onFirstAppear) {
+        void (^block)(LCUpdaterNativeTabViewController *) =
+            _onFirstAppear;
+        _onFirstAppear = nil;
+        block(self);
+    }
     if (!_pluginTabs) { return; }
     // Floating host tab bar overlays content; safe area alone
     // does not always cover it (Settings rows slid under the
@@ -1313,21 +1323,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         _tabCapsuleView.layer.borderColor =
             LCUpdaterTabCapsuleBorderColor().CGColor;
         [self applyTabCapsuleSegmentContent];
-    }
-}
-- (void)didMoveToWindow {
-    [super didMoveToWindow];
-    // Official tab only: a SwiftUI host can put the view in
-    // a window without forwarding viewWillAppear, which
-    // left the tab blank (pages embed on first appear).
-    // Overlay/dock containers keep lazy embed: their view
-    // can sit in a window while another host tab shows.
-    if (_officialHostTab && self.view.window &&
-        !_pluginTabs && _onFirstAppear) {
-        void (^block)(LCUpdaterNativeTabViewController *) =
-            _onFirstAppear;
-        _onFirstAppear = nil;
-        block(self);
     }
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -4980,8 +4975,8 @@ static void *LCUpdaterPluginTabsKVOContext =
               (unsigned long)_lastBadgeTotal]
         : nil;
     if (!_officialBadgeApplied ||
-        ![_officialBadgeAppliedValue isEqualToString:value] &&
-            (_officialBadgeAppliedValue || value)) {
+        (![_officialBadgeAppliedValue isEqualToString:value] &&
+         (_officialBadgeAppliedValue || value))) {
         Class helper = objc_getClass("LCUITweakHelper");
         SEL sel = NSSelectorFromString(@"setBadge:forTab:");
         @try {
