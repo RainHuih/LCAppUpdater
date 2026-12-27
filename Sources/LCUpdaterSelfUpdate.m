@@ -2608,17 +2608,51 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     struct stat patchedInfo;
     memset(&patchedInfo, 0, sizeof(patchedInfo));
     NSString *patchedSHA = LCSHA256HexOfFileAtPath(temporary);
+    BOOL patchedLstat = lstat(
+        temporary.fileSystemRepresentation,
+        &patchedInfo) == 0;
+    NSData *patchedData = [NSData
+        dataWithContentsOfFile:temporary
+                       options:NSDataReadingMappedIfSafe
+                         error:nil];
+    BOOL patchedMachO = LCUpdaterDataIsMachODylib(patchedData);
     BOOL patchedVerified = patchedSHA.length &&
-        lstat(temporary.fileSystemRepresentation,
-              &patchedInfo) == 0 &&
+        patchedLstat &&
         S_ISREG(patchedInfo.st_mode) &&
         patchedInfo.st_nlink == 1 &&
         patchedInfo.st_dev == temporaryInfo.st_dev &&
         patchedInfo.st_ino == temporaryInfo.st_ino &&
-        LCUpdaterDataIsMachODylib([NSData
-            dataWithContentsOfFile:temporary
-                           options:NSDataReadingMappedIfSafe
-                             error:nil]);
+        patchedMachO;
+    if (!patchedVerified) {
+        // Breakdown, not just the stage name: rpath-verify
+        // failed on device 2026-12-27 with no numbers to
+        // show which sub-check tripped.
+        uint32_t ncmds = 0, sizeofcmds = 0;
+        if (patchedData.length >= 32) {
+            memcpy(&ncmds,
+                   (const unsigned char *)patchedData.bytes + 16,
+                   4);
+            memcpy(&sizeofcmds,
+                   (const unsigned char *)patchedData.bytes + 20,
+                   4);
+        }
+        LCUpdaterLog(
+            @"Replace rpath-verify detail: sha %@ lstat %d "
+            @"reg %d nlink %d sameInode %d macho %d "
+            @"size %lld->%lld dataLen %lu ncmds %u "
+            @"sizeofcmds %u mode %o",
+            patchedSHA.length ? @"yes" : @"no", patchedLstat,
+            patchedLstat && S_ISREG(patchedInfo.st_mode),
+            (int)patchedInfo.st_nlink,
+            patchedInfo.st_dev == temporaryInfo.st_dev &&
+                patchedInfo.st_ino == temporaryInfo.st_ino,
+            patchedMachO,
+            (long long)temporaryInfo.st_size,
+            (long long)patchedInfo.st_size,
+            (unsigned long)patchedData.length,
+            ncmds, sizeofcmds,
+            (unsigned)(patchedInfo.st_mode & 0777));
+    }
     // Destination must still be the claimed inode, and the
     // staged file + its directory durable, immediately
     // before the rename that publishes it. Sync failure
