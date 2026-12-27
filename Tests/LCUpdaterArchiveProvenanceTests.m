@@ -1463,7 +1463,8 @@ int main(void) {
                 initWithArchiveDirectory:archiveDir
                                  storage:fixStorage
                          indexDefaultsKey:@"fixIndex"];
-        [fixStore putIndexEntry:(NSDictionary *)nil];
+        NSDictionary *nilEntry = nil;
+        [fixStore putIndexEntry:nilEntry];
         [fixStore putIndexEntry:@{@"appName": @"NoFile"}];
         [fixStore putIndexEntry:@{
             @"file": @"Case.ipa",
