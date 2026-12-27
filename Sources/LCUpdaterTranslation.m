@@ -1564,6 +1564,44 @@ static BOOL LCAttemptFallbackKeyMigration(NSDictionary *snapshot,
         [LCConfigCaptureLock() unlock];
         return NO;
     }
+    // Write success is not read success: an item can land
+    // in the Keychain yet read back as another value or
+    // not at all (accessibility class the host cannot
+    // read, duplicate items, locked keychain). Deleting
+    // the plaintext copy on write status alone lost the
+    // key in exactly that state (CI #1080: fallback
+    // rotation read fine, post-batch read came back
+    // wrong). Verify the readback is this fallback value
+    // before flipping the marker; on any mismatch the
+    // fallback stays authoritative and migration retries
+    // on the next memo-miss read.
+    {
+        NSMutableDictionary *readQuery = [query mutableCopy];
+        readQuery[(__bridge id)kSecReturnData] = @YES;
+        readQuery[(__bridge id)kSecMatchLimit] =
+            (__bridge id)kSecMatchLimitOne;
+        CFTypeRef result = NULL;
+        OSStatus readStatus = SecItemCopyMatching(
+            (__bridge CFDictionaryRef)readQuery, &result);
+        NSString *readback = nil;
+        if (readStatus == errSecSuccess && result) {
+            NSData *data = CFBridgingRelease(result);
+            readback = LCTrimmed([[NSString alloc]
+                initWithData:data
+                    encoding:NSUTF8StringEncoding]);
+        } else if (result) {
+            CFRelease(result);
+        }
+        if (![readback isEqualToString:fallback] ||
+            !stillFallback()) {
+            LCUpdaterLog(
+                @"Translation key migration readback mismatch "
+                @"(status %d); fallback stays authoritative",
+                (int)readStatus);
+            [LCConfigCaptureLock() unlock];
+            return NO;
+        }
+    }
     [defaults setObject:@"keychain"
                  forKey:LCKeyStoreKeyForProvider(provider)];
     [defaults removeObjectForKey:LCFallbackKeyForProvider(provider)];

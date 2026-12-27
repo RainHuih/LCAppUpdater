@@ -1393,8 +1393,25 @@ int main(void) {
                   isEqualToString:@"stale-fallback"],
               "after batch, custom key still reads custom");
         LCUpdaterTranslationSetProvider(@"deepseek");
-        CHECK([LCUpdaterTranslationAPIKeyRead()
-                  isEqualToString:@"rotated-key"],
+        NSString *afterBatchKey = LCUpdaterTranslationAPIKeyRead();
+        if (![afterBatchKey isEqualToString:@"rotated-key"]) {
+            fprintf(stderr,
+                    "after-batch state: key=%s fallback=%s "
+                    "marker=%s bound=%s provider=%s\n",
+                    afterBatchKey.UTF8String ?: "(nil)",
+                    [defaults stringForKey:
+                        @"LCAppUpdaterTranslationAPIKey.deepseek"]
+                        .UTF8String ?: "(nil)",
+                    [defaults stringForKey:
+                        @"LCAppUpdaterTranslationKeyStore.deepseek"]
+                        .UTF8String ?: "(nil)",
+                    [defaults stringForKey:
+                        @"LCAppUpdaterTranslationKeyHost.deepseek"]
+                        .UTF8String ?: "(nil)",
+                    LCUpdaterTranslationProvider().UTF8String
+                        ?: "(nil)");
+        }
+        CHECK([afterBatchKey isEqualToString:@"rotated-key"],
               "after batch, deepseek key reads deepseek");
 
         // --- Needs-translation heuristic ---
