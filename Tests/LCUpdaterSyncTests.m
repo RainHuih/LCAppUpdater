@@ -1916,7 +1916,7 @@ static void TestSyncHardening20261227(void) {
     CHECK([clean[@"value"][@"author"] isEqualToString:@"kept"] &&
               [clean[@"value"][@"path"] isEqualToString:@"kept"],
           "innocent keys kept beside credential keys");
-    CHECK(clean[@"value"].count == 2,
+    CHECK([(NSDictionary *)clean[@"value"] count] == 2,
           "credential-carrying keys stripped");
 
     // Password Unicode normalization: composed and decomposed
