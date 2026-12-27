@@ -1778,6 +1778,182 @@ static void TestGistSyncEngineDecisions(void) {
 }
 
 
+static void TestSyncHardening20261227(void) {
+    // Gist identity: exact id/description/sole file/private.
+    NSDictionary *gist = @{
+        @"id" : @"abc",
+        @"description" : @"LCAppUpdater Cloud Sync",
+        @"public" : @NO,
+        @"files" : @{@"sync.json" : @{@"content" : @"{}"}},
+    };
+    CHECK(LCUpdaterGistSyncGistIdentityMatches(
+              gist, @"abc", @"LCAppUpdater Cloud Sync",
+              @"sync.json", NO),
+          "exact private gist identity matches");
+    NSMutableDictionary *mutated = [gist mutableCopy];
+    mutated[@"id"] = @"other";
+    CHECK(!LCUpdaterGistSyncGistIdentityMatches(
+              mutated, @"abc", @"LCAppUpdater Cloud Sync",
+              @"sync.json", NO),
+          "id mismatch rejected");
+    mutated = [gist mutableCopy];
+    mutated[@"description"] = @"renamed";
+    CHECK(!LCUpdaterGistSyncGistIdentityMatches(
+              mutated, @"abc", @"LCAppUpdater Cloud Sync",
+              @"sync.json", NO),
+          "description mismatch rejected");
+    mutated = [gist mutableCopy];
+    mutated[@"files"] = @{
+        @"sync.json" : @{@"content" : @"{}"},
+        @"extra.txt" : @{@"content" : @"x"},
+    };
+    CHECK(!LCUpdaterGistSyncGistIdentityMatches(
+              mutated, @"abc", @"LCAppUpdater Cloud Sync",
+              @"sync.json", NO),
+          "extra file rejected");
+    mutated = [gist mutableCopy];
+    mutated[@"public"] = @YES;
+    CHECK(!LCUpdaterGistSyncGistIdentityMatches(
+              mutated, @"abc", @"LCAppUpdater Cloud Sync",
+              @"sync.json", NO),
+          "public rejected without allowPublic");
+    CHECK(LCUpdaterGistSyncGistIdentityMatches(
+              mutated, @"abc", @"LCAppUpdater Cloud Sync",
+              @"sync.json", YES),
+          "public exact matches only with allowPublic");
+
+    // Purge marker binds to its purge stamp.
+    CHECK(LCUpdaterGistSyncPurgeCopyStillPurged(YES, 100, 100),
+          "live stamp at purge stamp still purged");
+    CHECK(!LCUpdaterGistSyncPurgeCopyStillPurged(YES, 100, 101),
+          "key re-uploaded after purge revokes still-purged");
+    CHECK(!LCUpdaterGistSyncPurgeCopyStillPurged(NO, 100, 50),
+          "invalidated marker not still purged");
+    CHECK(!LCUpdaterGistSyncPurgeCopyStillPurged(YES, 0, 0),
+          "legacy marker without purge stamp not still purged");
+
+    // Cleanup completion proof.
+    CHECK(LCUpdaterGistSyncCleanupComplete(NO, YES, 0, 0, 0),
+          "cleanup complete when all proven");
+    CHECK(!LCUpdaterGistSyncCleanupComplete(YES, YES, 0, 0, 0),
+          "truncated listing not complete");
+    CHECK(!LCUpdaterGistSyncCleanupComplete(NO, NO, 0, 0, 0),
+          "keep unlisted not complete");
+    CHECK(!LCUpdaterGistSyncCleanupComplete(NO, YES, 1, 0, 0),
+          "unproven expected id not complete");
+    CHECK(!LCUpdaterGistSyncCleanupComplete(NO, YES, 0, 1, 0),
+          "unmerged duplicate not complete");
+    CHECK(!LCUpdaterGistSyncCleanupComplete(NO, YES, 0, 0, 1),
+          "failed delete not complete");
+
+    // Account provenance.
+    CHECK(LCUpdaterGistSyncAccountProvenanceFor(0, 7) ==
+              LCUpdaterGistSyncAccountUnknown,
+          "unrecorded account unknown");
+    CHECK(LCUpdaterGistSyncAccountProvenanceFor(7, 0) ==
+              LCUpdaterGistSyncAccountUnknown,
+          "unfetched account unknown");
+    CHECK(LCUpdaterGistSyncAccountProvenanceFor(7, 7) ==
+              LCUpdaterGistSyncAccountSame,
+          "same account proven");
+    CHECK(LCUpdaterGistSyncAccountProvenanceFor(7, 8) ==
+              LCUpdaterGistSyncAccountDifferent,
+          "different account proven");
+
+    // Future provider / enum preservation decisions.
+    NSArray *known = @[ @"deepseek", @"openai", @"qwen", @"custom" ];
+    CHECK(!LCUpdaterSyncTranslationValueHasUnknownProvider(
+              @{@"provider" : @"openai",
+                @"providers" : @{@"openai" : @{}}},
+              known),
+          "known provider not unknown");
+    CHECK(LCUpdaterSyncTranslationValueHasUnknownProvider(
+              @{@"provider" : @"futureai"}, known),
+          "unknown selected provider detected");
+    CHECK(LCUpdaterSyncTranslationValueHasUnknownProvider(
+              @{@"provider" : @"openai",
+                @"providers" : @{@"futureai" : @{}}},
+              known),
+          "unknown providers entry detected");
+    CHECK(!LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+              @{@"entryMode" : @"nativeTab",
+                @"browseLayout" : @"grid3",
+                @"browseSort" : @"recent"}),
+          "legacy enums known");
+    CHECK(LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+              @{@"entryMode" : @"hologram"}),
+          "future entryMode detected");
+    CHECK(LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+              @{@"browseLayout" : @"masonry9"}),
+          "future browseLayout detected");
+
+    // Future fields graft without resurrecting known fields.
+    NSDictionary *grafted = LCUpdaterSyncValueByPreservingUnknownFields(
+        @{@"provider" : @"openai"},
+        @{@"provider" : @"futureai", @"futureField" : @42},
+        [NSSet setWithObject:@"provider"]);
+    CHECK([grafted[@"provider"] isEqualToString:@"openai"] &&
+              [grafted[@"futureField"] isEqual:@42],
+          "future field preserved, known field not overwritten");
+
+    // Dictionary keys carrying credentials are stripped;
+    // innocent keys survive.
+    NSDictionary *dirty = @{
+        @"kind" : @"source",
+        @"id" : @"s1",
+        @"updatedAt" : @(kSyncTestNow - 100),
+        @"deviceId" : @"device-a",
+        @"value" : @{
+            @"author" : @"kept",
+            @"path" : @"kept",
+            @"https://user:pass@example.com/x" : @"strip",
+            @"sk-1234567890abcdef" : @"strip",
+            @"api%4bey" : @"strip",
+        },
+    };
+    NSDictionary *clean = LCUpdaterSyncSanitizedEntry(dirty);
+    CHECK(clean != nil, "key-credential entry sanitizes");
+    CHECK([clean[@"value"][@"author"] isEqualToString:@"kept"] &&
+              [clean[@"value"][@"path"] isEqualToString:@"kept"],
+          "innocent keys kept beside credential keys");
+    CHECK(clean[@"value"].count == 2,
+          "credential-carrying keys stripped");
+
+    // Password Unicode normalization: composed and decomposed
+    // spellings assess, derive and decrypt identically.
+    NSString *composed = @"caf\u00e9 caf\u00e9 caf\u00e9 Tr7!x";
+    NSString *decomposed = @"cafe\u0301 cafe\u0301 cafe\u0301 Tr7!x";
+    CHECK([LCUpdaterSyncNormalizedPassword(decomposed)
+              isEqualToString:composed],
+          "decomposed password normalizes to composed");
+    CHECK(LCUpdaterSyncAssessPassword(composed).score ==
+              LCUpdaterSyncAssessPassword(decomposed).score,
+          "assess identical across spellings");
+    NSData *salt = [@"0123456789abcdef"
+        dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *keyComposed = LCUpdaterSyncDeriveKeyData(
+        composed, salt, LCUpdaterSyncMinPBKDF2Iterations, NULL);
+    NSData *keyDecomposed = LCUpdaterSyncDeriveKeyData(
+        decomposed, salt, LCUpdaterSyncMinPBKDF2Iterations, NULL);
+    CHECK(keyComposed && [keyComposed isEqualToData:keyDecomposed],
+          "derive identical across spellings");
+    NSData *keyExact = LCUpdaterSyncDeriveKeyDataExact(
+        decomposed, salt, LCUpdaterSyncMinPBKDF2Iterations, NULL);
+    CHECK(keyExact && ![keyExact isEqualToData:keyComposed],
+          "exact derive differs for legacy envelopes");
+    NSData *plain = [@"hello" dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *envelope = LCUpdaterSyncEncryptDataWithIterations(
+        plain, composed, @"device-a",
+        [NSDate dateWithTimeIntervalSince1970:kSyncTestNow],
+        LCUpdaterSyncMinPBKDF2Iterations, NULL);
+    CHECK(envelope != nil, "unicode password encrypts");
+    NSData *opened = LCUpdaterSyncDecryptEnvelope(
+        envelope, decomposed, NULL);
+    CHECK([opened isEqualToData:plain],
+          "decomposed spelling decrypts composed envelope");
+}
+
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -1792,6 +1968,7 @@ int main(void) {
         TestReviewFixes20261227();
         TestReviewFixesRound2();
         TestGistSyncEngineDecisions();
+        TestSyncHardening20261227();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

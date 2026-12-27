@@ -1061,6 +1061,14 @@ int main(void) {
             @"LCAppUpdaterTranslationKeyHost.deepseek",
             @"LCAppUpdaterTranslationKeyStore.custom",
             @"LCAppUpdaterTranslationKeyStore.deepseek",
+            @"LCAppUpdaterTranslationAPIKey",
+            @"LCAppUpdaterTranslationEnabled",
+            @"LCAppUpdaterTranslationAPIKey.openai",
+            @"LCAppUpdaterTranslationKeyHost.openai",
+            @"LCAppUpdaterTranslationKeyStore.openai",
+            @"LCAppUpdaterTranslationAPIKey.qwen",
+            @"LCAppUpdaterTranslationKeyHost.qwen",
+            @"LCAppUpdaterTranslationKeyStore.qwen",
         ];
         NSMutableDictionary<NSString *, id> *snapshot =
             [NSMutableDictionary dictionary];
@@ -1748,6 +1756,47 @@ int main(void) {
                   isEqualToString:
                       LCUpdaterTranslationConfigFingerprint()],
               "config fingerprint is a stable digest");
+
+        // Sync snapshot: a legacy single-account key must not
+        // count as every provider's stored key (that made the
+        // snapshot permanently incomplete), and an unknown
+        // selected provider must report incomplete instead of
+        // being collected as custom.
+        for (NSString *provider in
+             @[ @"deepseek", @"openai", @"qwen", @"custom" ]) {
+            [defaults removeObjectForKey:
+                [@"LCAppUpdaterTranslationAPIKey."
+                    stringByAppendingString:provider]];
+            [defaults removeObjectForKey:
+                [@"LCAppUpdaterTranslationKeyHost."
+                    stringByAppendingString:provider]];
+            [defaults removeObjectForKey:
+                [@"LCAppUpdaterTranslationKeyStore."
+                    stringByAppendingString:provider]];
+        }
+        [defaults setObject:@"legacy-key"
+                     forKey:@"LCAppUpdaterTranslationAPIKey"];
+        [defaults setObject:@"deepseek"
+                     forKey:@"LCAppUpdaterTranslationProvider"];
+        NSDictionary *syncSnapshot =
+            LCUpdaterTranslationSyncSnapshot();
+        NSUInteger storedCount = 0;
+        for (NSString *provider in
+             syncSnapshot[@"providers"]) {
+            if ([syncSnapshot[@"providers"][provider][@"hasStored"]
+                    boolValue]) {
+                storedCount++;
+            }
+        }
+        CHECK(storedCount < 4,
+              "legacy key does not mark every provider stored");
+        [defaults setObject:@"futureai"
+                     forKey:@"LCAppUpdaterTranslationProvider"];
+        CHECK([LCUpdaterTranslationSyncSnapshot()[@"incomplete"]
+                  boolValue],
+              "unknown selected provider snapshot incomplete");
+        [defaults removeObjectForKey:
+            @"LCAppUpdaterTranslationAPIKey"];
 
         // Restore every defaults key touched above.
         for (NSString *key in touchedKeys) {

@@ -661,6 +661,35 @@ int main(void) {
         Check(LCUpdaterUDIDIsValid(
                   @" 01234567-89abcdef01234567 "),
               @"UDID whitespace trimmed");
+        // ';'-separated items are items too (PHP separator):
+        // a stale ;udid= must be replaced, a ;udid= in an
+        // http URL must not travel cleartext, and a
+        // ;code= original must not redirect cross-host.
+        Check([LCUpdaterURLByAppendingUDID(
+                   [NSURL URLWithString:
+                       @"https://h/appstore?a=1;udid=OLD"],
+                   @"NEW").absoluteString
+                  isEqualToString:
+                      @"https://h/appstore?a=1&udid=NEW"],
+              @"semicolon udid replaced");
+        Check([LCUpdaterSafeFetchURLForConfiguredSourceURL(
+                   [NSURL URLWithString:
+                       @"http://example.com/appstore?a=1;udid=ABC"])
+                  .scheme isEqualToString:@"https"],
+              @"semicolon udid upgrades to https");
+        Check([LCUpdaterSafeFetchURLForConfiguredSourceURL(
+                   [NSURL URLWithString:
+                       @"http://user@example.com/appstore?a=1;udid=ABC"])
+                  .absoluteString
+                  isEqualToString:
+                      @"http://user@example.com/appstore?a=1"],
+              @"semicolon udid stripped without https variant");
+        Check(!LCUpdaterUnlockRedirectIsAllowed(
+                  [NSURL URLWithString:
+                      @"https://h/unlock?a=1;code=C"],
+                  [NSURL URLWithString:
+                      @"https://other.example/unlock?a=1;code=C"]),
+              @"semicolon code cross-host redirect refused");
         Check(!LCUpdaterUDIDIsValid(@"0123456789abcdef"),
               @"short UDID refused");
         Check(!LCUpdaterUDIDIsValid(

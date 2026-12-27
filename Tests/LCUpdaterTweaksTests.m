@@ -106,8 +106,18 @@ int main(void) {
               "IPv6 loopback/ULA/link-local/mapped judged");
         CHECK(Contains(host, @"@\".local\"") &&
               Contains(host, @"@\"localhost\"") &&
-              Contains(host, @"![host containsString:@\".\"]"),
-              "localhost/intranet/single-label names are local");
+              Contains(host, @"@\".home.arpa\""),
+              "localhost/mDNS/home.arpa names are local");
+        // Unreserved suffixes and single-label hosts can
+        // resolve off-LAN via public DNS/search domains:
+        // plain HTTP to them is public, not local.
+        CHECK(!Contains(host, @"@\".home\"") &&
+              !Contains(host, @"@\".corp\"") &&
+              !Contains(host, @"@\".lan\"") &&
+              !Contains(host, @"@\".intranet\"") &&
+              !Contains(host, @"@\".private\"") &&
+              !Contains(host, @"![host containsString"),
+              "single-label/.home/.corp/.lan/.intranet/.private not local");
         CHECK(Contains(host, @"parts.count != 4") &&
               Contains(host, @"hasPrefix:@\"0\"") &&
               Contains(host, @"hasPrefix:@\"0x\""),
@@ -212,6 +222,26 @@ int main(void) {
         // New .deb imports still install every member.
         CHECK(Contains(tweaks, @"plan.extractedPaths = extracted;"),
               "new .deb import keeps every member");
+
+        // --- Journal rollback parent recreation -----------
+        CHECK(Contains(tweaks,
+                  @"LCTweakEnsureParentDirectory(root, parent)") &&
+              Contains(tweaks, @"mkdir(cumulative.fileSystemRepresentation"),
+              "journal rollback recreates deleted parent chain");
+        // --- Badge generation + check-failure cache -------
+        NSString *badge = Slice(tweaks,
+            @"- (NSUInteger)availableTweakUpdateCount {",
+            @"- (NSArray<NSString *> *)availableTweakUpdateIdentifiers {");
+        CHECK(Contains(badge, @"NSUInteger generation = _badgeCacheGeneration;") &&
+              Contains(badge, @"if (_badgeCacheGeneration == generation)"),
+              "badge count caches only same-generation result");
+        NSString *checkDone = Slice(tweaks,
+            @"preserveCachedResultOnFailure:(BOOL)preserve\n"
+            @"                completion:(void (^)(LCUpdaterTweakUpdateInfo *, NSError *))completion {",
+            @"    if (!item || item.isFolder) {");
+        CHECK(!Contains(checkDone,
+                  @"discardCachedUpdateResultsForRelativePath:item.relativePath"),
+              "failed check preserves cached update result");
 
         if (failures) {
             fprintf(stderr, "%d Tweaks test(s) failed\n", failures);

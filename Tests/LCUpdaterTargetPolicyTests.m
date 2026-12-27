@@ -158,6 +158,32 @@ int main(void) {
     failures += LCCheck(ranked.state == LCUpdaterTargetStateInstall &&
                         [ranked.targetCandidate.version isEqualToString:@"1.0"],
                         @"allowed downloadable target ranks ahead of higher rejected target");
+    // Installed 1.0, downloadable 1.0 in one source, locked
+    // 2.0 in another: must not report Current and hide 2.0.
+    LCUpdaterTargetSource *currentDownloadable =
+        LCSource(@"https://a.example/apps.json", @"https://a.example/apps.json",
+                 @[LCCandidate(@"1.0", nil, LCDate(1),
+                               @"https://cdn.example/1.0.ipa", NO)]);
+    LCUpdaterTargetSource *lockedHigher =
+        LCSource(@"https://b.example/apps.json", @"https://b.example/apps.json",
+                 @[LCCandidate(@"2.0", nil, LCDate(2),
+                               @"file:///tmp/locked.ipa", NO)]);
+    LCUpdaterTargetResolution *hidden =
+        LCAggregate(@[currentDownloadable, lockedHigher], @"1.0", nil);
+    failures += LCCheck(hidden.state ==
+                            LCUpdaterTargetStateDownloadUnavailable &&
+                        [hidden.targetCandidate.version
+                            isEqualToString:@"2.0"] &&
+                        !hidden.hasAllowedDownload,
+                        @"locked higher version is not hidden behind Current");
+    // But a downloadable real update still wins over the
+    // locked higher version (installed 0.9 -> 1.0).
+    LCUpdaterTargetResolution *progress =
+        LCAggregate(@[currentDownloadable, lockedHigher], @"0.9", nil);
+    failures += LCCheck(progress.state == LCUpdaterTargetStateUpdate &&
+                        [progress.targetCandidate.version
+                            isEqualToString:@"1.0"],
+                        @"downloadable update still beats locked higher");
     LCUpdaterTargetSource *rejectedOnly =
         LCSource(@"https://rejected.example/apps.json", @"https://rejected.example/apps.json",
                  @[LCCandidate(@"9.0", nil, LCDate(9), nil, YES)]);

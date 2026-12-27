@@ -301,6 +301,59 @@ int main(void) {
               !Contains(downloads,
                   @"validator = usableETag.length"),
               "range resume requires strong ETag");
+        // Download BLOCKING batch: pause/cancel during
+        // stage/verify, strict completed indices, identity
+        // gate, path-credential canonicalization.
+        CHECK(Contains(downloads, @"download.pauseRequested = YES") &&
+              Contains(downloads, @"Staged download parked paused") &&
+              Contains(downloads, @"pause parks staged file") &&
+              !Contains(downloads, @"pause ignored during verification") &&
+              !Contains(downloads, @"cancel ignored during verification"),
+              "pause parks staged, cancel intercepts verify");
+        CHECK(Contains(downloads, @"Download cancel intercepts verification") &&
+              Ordered(downloads, @"if (download.cancelRequested) {\n        // Cancel during stage/verify",
+                      @"if (download.pauseRequested || download.pausing)"),
+              "verify checks cancel before pause park");
+        CHECK(Contains(downloads, @"LCUpdaterRangeCompletedChunkIndices(") &&
+              Contains(downloads, @"LCUpdaterRangeStrictInteger("),
+              "restore multi strict integers");
+        CHECK(Contains(downloads, @"LCUpdaterActualIdentityMatchesDeclared(") &&
+              Contains(downloads, @"Download identity mismatch"),
+              "commit/reuse actual identity gate");
+        NSString *provenance =
+            ReadSource(@"LCUpdaterArchiveProvenance.m");
+        CHECK(Contains(provenance, @"LCUpdaterRedactCanonicalPath") &&
+              Contains(provenance, @"__lc_path_sha256=") &&
+              Contains(downloads, @"__lc_path_sha256="),
+              "canonical path credential redaction wired");
+        // MAJOR perf/safety batch contracts.
+        CHECK(Contains(urlPolicy, @"3 * NSEC_PER_SEC") &&
+              Contains(urlPolicy, @"LCUpdaterURLHostResolvesOnlyPublicUncached"),
+              "DNS check timed and cached");
+        CHECK(Contains(downloads, @"Resume paths are NOT exempt") &&
+              Contains(downloads, @"parked paused"),
+              "resume DNS check not skipped");
+        CHECK(Contains(downloads, @"config.URLCache = nil") &&
+              Contains(downloads, @"config.HTTPCookieStorage = nil") &&
+              Contains(downloads, @"timeoutIntervalForResource"),
+              "session cache/cookie/timeout pinned");
+        CHECK(Contains(downloads, @"multiCompletedChunks.count % 4 == 0"),
+              "chunk journal throttled");
+        CHECK(Contains(store, @"cachedIndexEntries") &&
+              Contains(store, @"archive index cap: dropped") &&
+              Contains(store, @"commit rolled back"),
+              "index cache, cap log, commit rollback");
+        CHECK(Contains(prune, @"removeArchiveIndexForFileNames:deletedIndexNames") &&
+              Contains(prune, @"markersByBundle") &&
+              Contains(prune, @"duplicateCleanGeneration"),
+              "prune batch index, marker index, duplicate cancel");
+        CHECK(Contains(archivePolicy, @"foundInfoPlist && foundExecutable") &&
+              Contains(archivePolicy, @"entries > 262144") &&
+              Contains(archivePolicy, @"newestPerGroup"),
+              "IPA structure, entry cap, retention semantics");
+        CHECK(Contains(ReadSource(@"LCUpdaterDeb.m"), @"isize"),
+              "deb gunzip ISIZE preallocation");
+
         NSString *deb = ReadSource(@"LCUpdaterDeb.m");
         CHECK(Contains(deb, @"LCDebIdentityFromMembers") &&
               Contains(deb, @"debian-binary") &&

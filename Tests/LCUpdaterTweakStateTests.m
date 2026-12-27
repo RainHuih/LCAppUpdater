@@ -567,6 +567,24 @@ int main(void) {
                              isEqualToString:@"backup-v4-bytes"],
                          @"same-second collision backups prune to and resolve the newest three");
 
+    // Planted shadow entries must not hide real backups:
+    // an invalid-stamp future file is not a backup, and a
+    // newer symlink is skipped for the newest regular one.
+    LCWriteText([orderDir stringByAppendingPathComponent:
+                    @"99999999-999999.dylib"], @"planted");
+    LCWriteText([orderDir stringByAppendingPathComponent:
+                    @"20991231-235959evil.dylib"], @"planted");
+    [fm createSymbolicLinkAtPath:
+            [orderDir stringByAppendingPathComponent:
+                @"20991231-235959.dylib"]
+             withDestinationPath:backupSource1 error:nil];
+    NSString *shadowLatest =
+        LCUpdaterTweakLatestBackupPath(opsRoot,
+                                       @"App/CollisionOrder.dylib");
+    failures += LCExpect(
+        [shadowLatest.lastPathComponent isEqualToString:order4],
+        @"planted invalid/symlink backups do not shadow latest");
+
     NSString *danglingDir = [opsRoot stringByAppendingPathComponent:@"App/Dangling.dylib"];
     [fm createDirectoryAtPath:danglingDir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *danglingTarget = [tempRoot stringByAppendingPathComponent:@"OutsideDanglingTarget.dylib"];
