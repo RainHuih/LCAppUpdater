@@ -4,13 +4,14 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterFileHashPolicy.h"
 #import <fcntl.h>
 #import <unistd.h>
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { NSLog(@"FAIL: %s", name); failures++; } \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s\n", name); failures++; } \
     else { NSLog(@"PASS: %s", name); } \
 } while (0)
 

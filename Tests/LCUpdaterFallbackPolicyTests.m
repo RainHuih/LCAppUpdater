@@ -7,6 +7,7 @@
 // deterministic ranking (exact build, then SHA-256).
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterFallbackPolicy.h"
 
 static int LCFail(NSString *name) {

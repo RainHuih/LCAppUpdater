@@ -1,11 +1,12 @@
 // LCAppUpdater — multi-threaded Range download policy tests.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterRangeDownloadPolicy.h"
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { failures++; NSLog(@"FAIL: %s", name); } \
+    if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n", name); } \
 } while (0)
 
 int main(void) {
@@ -193,10 +194,10 @@ int main(void) {
         CHECK(!LCUpdaterRangeValidatorsMatch(
                   @"\"abc\"", nil, nil, nil),
               "validator chunk etag missing rejected");
-        CHECK(LCUpdaterRangeValidatorsMatch(
+        CHECK(!LCUpdaterRangeValidatorsMatch(
                   nil, @"Wed, 24 Dec 2026 00:00:00 GMT", nil,
                   @"Wed, 24 Dec 2026 00:00:00 GMT"),
-              "validator last-modified match");
+              "validator last-modified alone never matches");
         CHECK(!LCUpdaterRangeValidatorsMatch(
                   nil, @"Wed, 24 Dec 2026 00:00:00 GMT", nil,
                   @"Wed, 24 Dec 2026 01:00:00 GMT"),
@@ -234,11 +235,12 @@ int main(void) {
         CHECK(!LCUpdaterRangeValidatorsMatch(
                   @"W/\"abc\"", nil, @"W/\"abc\"", nil),
               "validator weak etag alone never matches");
-        // Weak ETag + Last-Modified: LM is the validator.
-        CHECK(LCUpdaterRangeValidatorsMatch(
+        // Weak ETag + Last-Modified: still no strong
+        // validator, never matches.
+        CHECK(!LCUpdaterRangeValidatorsMatch(
                   @"W/\"abc\"", @"Wed, 24 Dec 2026 00:00:00 GMT",
                   @"W/\"xyz\"", @"Wed, 24 Dec 2026 00:00:00 GMT"),
-              "validator weak etag falls through to last-modified");
+              "validator weak etag plus last-modified never matches");
         CHECK(!LCUpdaterRangeValidatorsMatch(
                   @"W/\"abc\"", @"Wed, 24 Dec 2026 00:00:00 GMT",
                   @"W/\"abc\"", @"Wed, 24 Dec 2026 01:00:00 GMT"),
@@ -299,10 +301,10 @@ int main(void) {
         CHECK(LCUpdaterRangeValidatorsMatch(
                   @" \"abc\" ", nil, @"\"abc\"", nil),
               "validator padded etag matches");
-        CHECK(LCUpdaterRangeValidatorsMatch(
+        CHECK(!LCUpdaterRangeValidatorsMatch(
                   nil, @" Wed, 24 Dec 2026 00:00:00 GMT ", nil,
                   @"Wed, 24 Dec 2026 00:00:00 GMT"),
-              "validator padded last-modified matches");
+              "validator padded last-modified alone rejected");
         CHECK(!LCUpdaterRangeValidatorsMatch(
                   nil, (NSString *)@42, nil, (NSString *)@42),
               "validator non-string last-modified rejected");

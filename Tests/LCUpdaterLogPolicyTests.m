@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterLogPolicy.h"
 
 static int LCPass(NSString *name) {
@@ -9,7 +10,7 @@ static int LCPass(NSString *name) {
     return 0;
 }
 static int LCFail(NSString *name) {
-    NSLog(@"FAIL %@", name);
+    fprintf(stderr, "FAIL: %s\n", name.UTF8String);
     return 1;
 }
 #define CHECK(cond, name) failures += (cond) ? LCPass(name) : LCFail(name)

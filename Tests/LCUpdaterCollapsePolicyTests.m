@@ -6,6 +6,7 @@
 // decision (progress/velocity/short-content/restore precedence).
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterCollapsePolicy.h"
 
 static int LCFail(NSString *name) {

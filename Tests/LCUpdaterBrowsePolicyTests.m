@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterBrowsePolicy.h"
 
 @interface LCBrowseMemoryStorage : NSObject <LCUpdaterPreferenceStorage>

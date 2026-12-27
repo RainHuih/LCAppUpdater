@@ -8,6 +8,7 @@
 // the secrets it was handed for removal.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterDiagnosticsPolicy.h"
 
 static int failures = 0;

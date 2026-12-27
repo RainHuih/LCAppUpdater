@@ -8,6 +8,7 @@
 // links, or caller-excluded ranges (rendered link/code runs).
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterChangelogHighlightPolicy.h"
 
 static int LCFail(NSString *name) {

@@ -1,9 +1,10 @@
 // LCAppUpdater — .deb extraction tests (D06).
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterDeb.h"
 #import <zlib.h>
 static int failures = 0;
-#define CHECK(c) do { if (!(c)) { failures++; NSLog(@"FAIL %d %s", __LINE__, #c); } } while (0)
+#define CHECK(c) do { if (!(c)) { failures++; fprintf(stderr, "FAIL: line %d %s\n", __LINE__, #c); } } while (0)
 
 // One ar member with a caller-supplied raw size field (nil =
 // the true size, left-justified as ar writes it).
@@ -25,8 +26,31 @@ static void AppendArMember(NSMutableData *deb, NSString *name,
     if (data.length % 2) { [deb appendBytes:"\n" length:1]; }
 }
 
+static void AppendTarEntry(NSMutableData *tar, NSString *name,
+                           char typeflag, NSData *data,
+                           NSString *rawSizeField);
+
+// Valid identity members every real .deb carries:
+// debian-binary "2.0" + control.tar with Package/Version/
+// Architecture. Extraction refuses a package without them.
+static void AppendIdentityMembers(NSMutableData *deb) {
+    AppendArMember(deb, @"debian-binary/",
+                   [@"2.0\n" dataUsingEncoding:
+                       NSUTF8StringEncoding], nil);
+    NSMutableData *controlTar = [NSMutableData data];
+    AppendTarEntry(controlTar, @"./control", '0',
+                   [@"Package: com.example.foo\n"
+                    @"Version: 1.2.3\n"
+                    @"Architecture: iphoneos-arm64\n"
+                       dataUsingEncoding:NSUTF8StringEncoding],
+                   nil);
+    [controlTar appendData:[NSMutableData dataWithLength:1024]];
+    AppendArMember(deb, @"control.tar/", controlTar, nil);
+}
+
 static NSMutableData *DebWithTar(NSData *tar) {
     NSMutableData *deb = [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+    AppendIdentityMembers(deb);
     AppendArMember(deb, @"data.tar/", tar, nil);
     return deb;
 }
@@ -88,6 +112,7 @@ static NSData *GzipMember(NSData *data) {
 
 static NSMutableData *DebWithGzip(NSData *gzip) {
     NSMutableData *deb = [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+    AppendIdentityMembers(deb);
     AppendArMember(deb, @"data.tar.gz/", gzip, nil);
     return deb;
 }
@@ -200,6 +225,7 @@ int main(void) {
         {
             NSMutableData *deb =
                 [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendIdentityMembers(deb);
             AppendArMember(deb, @"//",
                            [@"data.tar/\n" dataUsingEncoding:
                                NSUTF8StringEncoding], nil);
@@ -292,6 +318,70 @@ int main(void) {
                                             &error) == nil &&
                   error.code == LCUpdaterDebErrorCorruptArchive);
         }
+        // Identity: proven package/version/architecture.
+        {
+            error = nil;
+            LCUpdaterDebIdentity *identity =
+                LCUpdaterDebReadIdentity(
+                    DebWithTar(TarWithDylib(@"Foo.dylib", '0')),
+                    &error);
+            CHECK(identity != nil);
+            CHECK([identity.package
+                isEqualToString:@"com.example.foo"]);
+            CHECK([identity.version isEqualToString:@"1.2.3"]);
+            CHECK([identity.architecture
+                isEqualToString:@"iphoneos-arm64"]);
+        }
+        // No identity members: a bare ar+tar is not a .deb.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil);
+            CHECK(LCUpdaterDebReadIdentity(deb, &error) == nil);
+        }
+        // Duplicate data member: ambiguous payload, refused.
+        {
+            NSMutableData *deb = DebWithTar(
+                TarWithDylib(@"Foo.dylib", '0'));
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Bar.dylib", '0'), nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        // Wrong architecture: identity not loadable here.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"debian-binary/",
+                           [@"2.0\n" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            NSMutableData *controlTar = [NSMutableData data];
+            AppendTarEntry(controlTar, @"./control", '0',
+                           [@"Package: com.example.foo\n"
+                            @"Version: 1.0\n"
+                            @"Architecture: amd64\n"
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding],
+                           nil);
+            [controlTar appendData:
+                [NSMutableData dataWithLength:1024]];
+            AppendArMember(deb, @"control.tar/", controlTar, nil);
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil);
+        }
+        // Symlink/hardlink .dylib entries are refused.
+        CHECK(LCUpdaterDebExtractDylibs(
+                  DebWithTar(TarWithDylib(@"Foo.dylib", '2')),
+                  &error) == nil);
+        CHECK(LCUpdaterDebExtractDylibs(
+                  DebWithTar(TarWithDylib(@"Foo.dylib", '1')),
+                  &error) == nil);
         if (failures) { NSLog(@"%d failures", failures); return 1; }
         NSLog(@"Deb tests passed");
     }

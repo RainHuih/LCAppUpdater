@@ -4,6 +4,7 @@
 // and reroute eligibility for compact controls.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterHitPolicy.h"
 
 static int LCFail(NSString *name) {

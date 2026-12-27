@@ -3,6 +3,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterBatchPolicy.h"
 
 static int LCFail(NSString *name) {

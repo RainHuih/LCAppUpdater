@@ -5,6 +5,7 @@
 // "Search GitHub" choice list relies on.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterGitHubSearchPolicy.h"
 
 static int LCFail(NSString *name) {

@@ -1,12 +1,13 @@
 // LCAppUpdater — host tests for Follow / priority-alert policy.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterFollowPolicy.h"
 #import "LCUpdaterVersionOrder.h"
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { NSLog(@"FAIL: %s", name); failures++; } \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s\n", name); failures++; } \
     else { NSLog(@"PASS: %s", name); } \
 } while (0)
 

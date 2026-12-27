@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterDownloadURLPolicy.h"
 
 static int LCFail(NSString *name) {
@@ -427,12 +428,14 @@ int main(void) {
          @"https://[::1]/admin", NO},
         {@"https://cdn.example.com/app.ipa",
          @"https://2130706433/admin", NO},
-        // https -> http downgrade cross-host: refused even
-        // to a public host; same-host keeps old semantics.
+        // https -> http downgrade: refused cross-host and
+        // same-host alike (cleartext hop can be swapped).
         {@"https://cdn.example.com/app.ipa",
          @"http://mirror.example.com/app.ipa", NO},
         {@"https://cdn.example.com/app.ipa",
-         @"http://cdn.example.com/app.ipa", YES},
+         @"http://cdn.example.com/app.ipa", NO},
+        {@"https://192.168.1.10/app.ipa",
+         @"http://192.168.1.10/app.ipa", NO},
         // Public cross-host https and http->https: allowed.
         {@"https://example.com/app.ipa",
          @"https://cdn.example.com/app.ipa", YES},
