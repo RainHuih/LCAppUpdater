@@ -99,7 +99,7 @@ static BOOL LCTweakURLIsWeb(NSURL *url) {
 /// URL imports): plain http is refused for public hosts — a
 /// network attacker could swap the dylib in transit — and is
 /// allowed only for a provably local host (LAN / private /
-/// loopback / link-local / intranet name), where the save-source
+/// loopback / link-local / reserved-local name), where the save-source
 /// editor's existing "Insecure HTTP Source" confirmation is the
 /// consent step and every fetch is logged as local-network
 /// cleartext. A public name that merely resolves to a LAN
@@ -185,20 +185,22 @@ static BOOL LCTweakHostIsLocal(NSString *rawHost) {
     if ([host hasPrefix:@"0x"]) {
         return NO; // hex inet_aton form
     }
-    // Names: localhost, mDNS/intranet suffixes, and
-    // single-label hosts (router/NAS names) are local.
+    // Names: only suffixes that are reserved for local
+    // use and cannot resolve on the public DNS —
+    // localhost (RFC 6761), .local mDNS (RFC 6762),
+    // home.arpa (RFC 8375), .internal (ICANN-reserved
+    // for private use). Single-label hosts and
+    // .home/.corp/.lan/.intranet/.private are NOT local:
+    // nothing reserves them, a public resolver/search
+    // domain can resolve them off-LAN, and plain HTTP to
+    // them would ship a swappable payload. Use the LAN
+    // IP, a .local name, or https for those.
     return [host isEqualToString:@"localhost"] ||
         [host isEqualToString:@"home.arpa"] ||
         [host hasSuffix:@".localhost"] ||
         [host hasSuffix:@".local"] ||
         [host hasSuffix:@".internal"] ||
-        [host hasSuffix:@".home.arpa"] ||
-        [host hasSuffix:@".home"] ||
-        [host hasSuffix:@".corp"] ||
-        [host hasSuffix:@".intranet"] ||
-        [host hasSuffix:@".private"] ||
-        [host hasSuffix:@".lan"] ||
-        ![host containsString:@"."];
+        [host hasSuffix:@".home.arpa"];
 }
 
 static BOOL LCTweakURLIsPublicHTTP(NSURL *url) {
@@ -289,6 +291,81 @@ static BOOL LCTweakPathHasNoSymlinkComponents(NSString *root,
         }
     }
     return components.count > 0;
+}
+
+/// Journal rollback only: ensure root/relativeParent
+/// exists as real directories, recreating components the
+/// failed install (or the user) deleted. Without this a
+/// deleted parent folder failed the symlink walk forever:
+/// the snapshot could never restore, the created file
+/// could never be removed, and the journal retried (and
+/// blocked) on every launch. Each component is judged
+/// before it is created and re-judged after: an existing
+/// symlink/file component is refused, never followed or
+/// replaced; a missing one is mkdir'd singly (no
+/// intermediate-directory creation through an unchecked
+/// chain). The root itself may be a symlink (app-group
+/// alias) but must exist as a directory; a missing root
+/// is recreated the same way, component by component
+/// from its parent.
+static BOOL LCTweakEnsureParentDirectory(NSString *root,
+                                         NSString *relativeParent) {
+    if (!root.length) {
+        return NO;
+    }
+    struct stat rootStat;
+    if (lstat(root.fileSystemRepresentation, &rootStat) != 0) {
+        if (errno != ENOENT) {
+            return NO;
+        }
+        NSString *parent = root.stringByDeletingLastPathComponent;
+        if (!parent.length ||
+            [parent isEqualToString:root] ||
+            !LCTweakEnsureParentDirectory(parent, @"") ||
+            mkdir(root.fileSystemRepresentation, 0755) != 0) {
+            return NO;
+        }
+        if (lstat(root.fileSystemRepresentation, &rootStat) != 0) {
+            return NO;
+        }
+    }
+    // stat (follow) for the root only: it may be an alias.
+    struct stat followed;
+    if (stat(root.fileSystemRepresentation, &followed) != 0 ||
+        !S_ISDIR(followed.st_mode)) {
+        return NO;
+    }
+    if (!relativeParent.length) {
+        return YES;
+    }
+    NSString *cumulative = root;
+    for (NSString *component in
+         [relativeParent componentsSeparatedByString:@"/"]) {
+        if (!component.length ||
+            [component isEqualToString:@"."] ||
+            [component isEqualToString:@".."]) {
+            return NO;
+        }
+        cumulative = [cumulative
+            stringByAppendingPathComponent:component];
+        struct stat componentStat;
+        if (lstat(cumulative.fileSystemRepresentation,
+                  &componentStat) != 0) {
+            if (errno != ENOENT ||
+                mkdir(cumulative.fileSystemRepresentation,
+                      0755) != 0 ||
+                lstat(cumulative.fileSystemRepresentation,
+                      &componentStat) != 0) {
+                return NO;
+            }
+        }
+        if (S_ISLNK(componentStat.st_mode) ||
+            !S_ISDIR(componentStat.st_mode)) {
+            return NO;
+        }
+    }
+    return LCTweakPathHasNoSymlinkComponents(root,
+                                             relativeParent);
 }
 
 /// Rest of `key` after `prefix` when key equals prefix or sits
@@ -1450,8 +1527,8 @@ static const void *kLCTweakItemIdentityKey = &kLCTweakItemIdentityKey;
         }
         [[self mutableSharedUpdateResults] removeObjectForKey:key];
     }
-    [[self sharedStateLock] unlock];
     _badgeCacheGeneration++;
+    [[self sharedStateLock] unlock];
     if (notify && keys.count) {
         [[NSNotificationCenter defaultCenter]
             postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
@@ -1476,8 +1553,8 @@ static const void *kLCTweakItemIdentityKey = &kLCTweakItemIdentityKey;
     [self discardCachedUpdateResultsForRelativePath:relativePath notify:NO];
     [[self sharedStateLock] lock];
     [self mutableSharedUpdateResults][relativePath] = info;
-    [[self sharedStateLock] unlock];
     _badgeCacheGeneration++;
+    [[self sharedStateLock] unlock];
     if (notify) {
         [[NSNotificationCenter defaultCenter]
             postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
@@ -2783,10 +2860,14 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     [self checkUpdateForItem:item preserveCachedResultOnFailure:NO completion:completion];
 }
 
-/// preserveCachedResultOnFailure (background badge checks, 1.5.21): a
-/// failed recheck (offline, rate limit, 5xx) must not erase a previously
-/// confirmed update from the badge. Manual checks keep the old
-/// clear-on-failure behaviour.
+/// A failed recheck (offline, rate limit, 5xx) must not
+/// erase a previously confirmed update — background or
+/// manual: the cached result is fingerprint-checked at
+/// install and pruned when its source changes, so keeping
+/// it cannot install a stale payload, while discarding it
+/// on a transient failure dropped the badge and deleted
+/// the extraction. preserveCachedResultOnFailure is kept
+/// for call-site compatibility; failure always preserves.
 - (void)checkUpdateForItem:(LCUpdaterTweakItem *)item
     preserveCachedResultOnFailure:(BOOL)preserve
                 completion:(void (^)(LCUpdaterTweakUpdateInfo *, NSError *))completion {
@@ -2797,10 +2878,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         if (info) {
             info.sourceFingerprint = [LCUpdaterTweakManager fingerprintForSource:source];
         }
+        (void)preserve;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if ((!info || error) && !preserve) {
-                [self discardCachedUpdateResultsForRelativePath:item.relativePath];
-            }
             if (completion) {
                 completion(info, error);
             }
@@ -3162,16 +3241,30 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     // prune+scan each time. Store/discard bump generation;
     // enable/disable/delete flows discard results, so they
     // invalidate too. TTL bounds any missed path.
-    if (_badgeCachedAt &&
-        _badgeCachedGeneration == _badgeCacheGeneration &&
-        -[_badgeCachedAt timeIntervalSinceNow] < 3.0) {
-        return _badgeCachedCount;
+    // Cache fields under the shared lock, and only cache
+    // a count computed against the generation captured
+    // before computing: a store/discard landing mid-scan
+    // bumped the generation, and stamping the stale
+    // count with the new generation served it as fresh.
+    [[self sharedStateLock] lock];
+    NSUInteger generation = _badgeCacheGeneration;
+    BOOL fresh = _badgeCachedAt &&
+        _badgeCachedGeneration == generation &&
+        -[_badgeCachedAt timeIntervalSinceNow] < 3.0;
+    NSUInteger cached = _badgeCachedCount;
+    [[self sharedStateLock] unlock];
+    if (fresh) {
+        return cached;
     }
     NSUInteger count =
         [self availableTweakUpdateIdentifiers].count;
-    _badgeCachedCount = count;
-    _badgeCachedGeneration = _badgeCacheGeneration;
-    _badgeCachedAt = [NSDate date];
+    [[self sharedStateLock] lock];
+    if (_badgeCacheGeneration == generation) {
+        _badgeCachedCount = count;
+        _badgeCachedGeneration = generation;
+        _badgeCachedAt = [NSDate date];
+    }
+    [[self sharedStateLock] unlock];
     return count;
 }
 
@@ -3530,9 +3623,7 @@ static void LCTweakFsyncPath(NSString *path) {
         if (!relativePath.length || !root.length ||
             !LCTweakRelativePathIsSafe(relativePath) ||
             LCTweakNameIsLoaderOrSelf(relativePath) ||
-            [self isSelfPluginRelativePath:relativePath] ||
-            (parent.length &&
-             !LCTweakPathHasNoSymlinkComponents(root, parent))) {
+            [self isSelfPluginRelativePath:relativePath]) {
             restored = NO;
             continue;
         }
@@ -3541,6 +3632,24 @@ static void LCTweakFsyncPath(NSString *path) {
         struct stat destStat;
         BOOL exists = lstat(destination.fileSystemRepresentation,
                             &destStat) == 0;
+        if ([snapshot isKindOfClass:[NSNull class]] &&
+            !exists) {
+            // Created file (or its whole parent folder) is
+            // already gone: nothing to remove, and no empty
+            // parent is recreated just to delete from it.
+            // A parent that still exists must pass the
+            // symlink walk before any removal below.
+            continue;
+        }
+        // Recreate a deleted parent chain (symlink-checked
+        // component by component) so a snapshot can land
+        // again instead of the journal sticking forever.
+        if (!LCTweakEnsureParentDirectory(root, parent)) {
+            restored = NO;
+            continue;
+        }
+        exists = lstat(destination.fileSystemRepresentation,
+                       &destStat) == 0;
         if ([snapshot isKindOfClass:[NSNull class]]) {
             // Created by the failed install: remove it. A
             // symlink planted there meanwhile is removed as a

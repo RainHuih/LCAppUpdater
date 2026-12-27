@@ -1431,10 +1431,25 @@ static NSUInteger LCUpdaterBrowseKeysHash(
             }
             return;
         }
-        strongSelf->_warningToastOffWindowRetries = 0;
-        strongSelf->_lastWarningToastText = [current copy];
-        strongSelf->_lastWarningToastAt = [NSDate date];
-        LCUpdaterShowToast(strongSelf.view, current);
+        // Bookkeeping only once actually shown: recording
+        // before the toast queued/blocked/dropped marked
+        // an unseen warning as warned (same text then
+        // suppressed for the page's lifetime). Dropped:
+        // retry, bounded like the off-window path.
+        NSString *shownText = [current copy];
+        LCUpdaterShowToastStyledWithOperation(
+            strongSelf.view, current, LCUpdaterToastStyleWarning,
+            nil, ^(BOOL shown) {
+            typeof(self) page = weakSelf;
+            if (!page) { return; }
+            if (shown) {
+                page->_warningToastOffWindowRetries = 0;
+                page->_lastWarningToastText = shownText;
+                page->_lastWarningToastAt = [NSDate date];
+            } else if (++page->_warningToastOffWindowRetries <= 20) {
+                [page scheduleSourceWarningToast];
+            }
+        });
     });
 }
 - (void)refreshWarningHeader {
@@ -2073,8 +2088,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
-        LCUpdaterShowToastOnController(controller,
-            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
+        LCUpdaterShowRefreshResultToast(controller, snapshot);
     }];
 }
 

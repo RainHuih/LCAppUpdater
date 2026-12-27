@@ -151,9 +151,12 @@ BOOL LCUpdaterTranslationAPIKeyHasStored(void);
 ///   providers: {provider: {apiKey?, model?, hasStored}}}
 /// apiKey follows the same origin gate as
 /// LCUpdaterTranslationAPIKeyRead for that provider;
-/// hasStored mirrors StoredState != None for that provider;
-/// incomplete mirrors the sync collect rule (a stored but
-/// unreadable key). Model/baseURL are the raw stored
+/// hasStored is per-provider storage only (legacy
+/// single-account storage has no provider binding and does
+/// not count for any provider, or the snapshot would be
+/// permanently incomplete); incomplete mirrors the sync
+/// collect rule (a stored but unreadable key, or a selected
+/// provider this build does not know). Model/baseURL are the raw stored
 /// strings, exactly as sync collect read them.
 NSDictionary *LCUpdaterTranslationSyncSnapshot(void);
 

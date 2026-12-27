@@ -792,14 +792,48 @@ typedef NS_ENUM(NSInteger, LCUpdaterToastStyle) {
     LCUpdaterToastStyleWarning = 0,
     LCUpdaterToastStyleSuccess,
     LCUpdaterToastStyleInfo,
-    /// Progress ("Checking…"): purged/preempted by any
-    /// result toast. Info is a result and is never purged.
+    /// Progress ("Checking…"): purged/preempted only by a
+    /// result toast bound to the same operation (see
+    /// operationID below). Info is a result, never purged.
     LCUpdaterToastStyleProgress,
 };
+/// Exactly-once toast outcome (main queue): YES once the
+/// toast is actually on screen (a dedupe hit on the
+/// showing toast counts), NO when it is dropped unseen
+/// (queue full / stale TTL / blocked host / purged
+/// progress / no host). Callers that keep "already
+/// warned" bookkeeping must record only on YES.
+typedef void (^LCUpdaterToastOutcome)(BOOL shown);
 void LCUpdaterShowToast(UIView * _Nonnull hostView, NSString * _Nonnull text);
 void LCUpdaterShowToastStyled(UIView * _Nonnull hostView,
                               NSString * _Nonnull text,
                               LCUpdaterToastStyle style);
+/// Full form. operationID binds a Progress toast to its
+/// operation: only a result carrying the same ID (or
+/// LCUpdaterToastEndProgress with that ID) purges/preempts
+/// it — an unrelated "Saved" must not kill "Checking…",
+/// and a check result must not kill another check's
+/// progress. nil operationID keeps the legacy pairing
+/// (nil result ends nil progress only).
+void LCUpdaterShowToastStyledWithOperation(
+    UIView * _Nonnull hostView, NSString * _Nonnull text,
+    LCUpdaterToastStyle style,
+    NSString * _Nullable operationID,
+    LCUpdaterToastOutcome _Nullable outcome);
+void LCUpdaterShowToastOnControllerWithOperation(
+    UIViewController * _Nonnull controller,
+    NSString * _Nonnull text, LCUpdaterToastStyle style,
+    NSString * _Nullable operationID);
+/// End one operation's progress toast without a result
+/// toast (the result is a card/modal, or the page is gone).
+void LCUpdaterToastEndProgress(NSString * _Nullable operationID);
+/// Manual-refresh result: success only when the settled
+/// snapshot has no failed/cached source; otherwise the
+/// source-warning text (warning style), or "Refresh
+/// failed" when there is no snapshot at all.
+void LCUpdaterShowRefreshResultToast(
+    UIViewController * _Nonnull controller,
+    LCUpdaterSnapshot * _Nullable snapshot);
 /// Toast on the controller's navigation view when present
 /// (survives a pop), else its own view. Pure-notification
 /// feedback only; decisions stay on card alerts.

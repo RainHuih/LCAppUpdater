@@ -3535,20 +3535,72 @@ NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL e
 /// below this; only the full-notes page can reach it.
 static const NSUInteger LCMarkdownMaxParseLength = 60000;
 
-/// README/notes often embed raw HTML (centered logo divs,
-/// h1/p/b/i, badge imgs) and GitHub alerts (> [!CAUTION]).
-/// The inline Markdown parser shows those verbatim, so each
-/// non-code line is normalized first: HTML becomes Markdown
-/// equivalents, blockquotes lose the ">" and render indented,
-/// alerts become an emoji heading. Only known tags are
-/// touched, so "a < b" and autolinks survive.
+/// CRLF / CR / Unicode line separators become LF once, up
+/// front: the line splitter and every per-line check below
+/// (blank line, rule, heading, fence) assume LF only, and a
+/// trailing \r otherwise survives whitespace trimming and
+/// defeats them. The placeholder and the render key use
+/// the same normalization, so a CRLF body and its LF twin
+/// share one cache entry and one placeholder text.
+static NSString *LCMarkdownNormalizeNewlines(NSString *text) {
+    if (!text.length) {
+        return text;
+    }
+    // U+0085 cannot be written as a \u escape in a
+    // string literal (control character), hence unichar.
+    unichar nelChar = 0x0085;
+    NSString *nel = [NSString stringWithCharacters:&nelChar
+                                            length:1];
+    if ([text rangeOfString:@"\r"].location == NSNotFound &&
+        [text rangeOfString:@"\u2028"].location == NSNotFound &&
+        [text rangeOfString:@"\u2029"].location == NSNotFound &&
+        [text rangeOfString:nel].location == NSNotFound) {
+        return text;
+    }
+    text = [text stringByReplacingOccurrencesOfString:@"\r\n"
+                                           withString:@"\n"];
+    text = [text stringByReplacingOccurrencesOfString:@"\r"
+                                           withString:@"\n"];
+    text = [text stringByReplacingOccurrencesOfString:@"\u2028"
+                                           withString:@"\n"];
+    text = [text stringByReplacingOccurrencesOfString:@"\u2029"
+                                           withString:@"\n"];
+    return [text stringByReplacingOccurrencesOfString:nel
+                                           withString:@"\n"];
+}
+
+/// Compiled-pattern cache. Every pattern below is a fixed
+/// literal from this file,
+/// so the cache stays tiny; without it each line of a
+/// 60k body recompiled ~20 patterns. Dot matches line
+/// separators so the whole-text pass can span lines; the
+/// per-line patterns never see a newline. NSCache is
+/// thread-safe (background parses share it) and may evict
+/// under memory pressure, which only costs a recompile.
+static NSRegularExpression *LCMarkdownRegex(NSString *pattern) {
+    static NSCache<NSString *, NSRegularExpression *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 64;
+    });
+    NSRegularExpression *regex = [cache objectForKey:pattern];
+    if (!regex) {
+        regex = [NSRegularExpression
+            regularExpressionWithPattern:pattern
+            options:NSRegularExpressionCaseInsensitive |
+                    NSRegularExpressionDotMatchesLineSeparators
+            error:nil];
+        if (regex) {
+            [cache setObject:regex forKey:pattern];
+        }
+    }
+    return regex;
+}
 static NSString *LCMarkdownRegexReplace(NSString *text,
                                         NSString *pattern,
                                         NSString *template) {
-    NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:pattern
-        options:NSRegularExpressionCaseInsensitive
-        error:nil];
+    NSRegularExpression *regex = LCMarkdownRegex(pattern);
     if (!regex) {
         return text;
     }
@@ -3556,6 +3608,431 @@ static NSString *LCMarkdownRegexReplace(NSString *text,
         options:0 range:NSMakeRange(0, text.length)
         withTemplate:template];
 }
+/// Replace with a block, for captures that need reshaping
+/// (whitespace collapse) a template cannot express.
+static NSString *LCMarkdownRegexReplaceBlock(
+        NSString *text, NSString *pattern,
+        NSString *(^replacement)(NSTextCheckingResult *match,
+                                 NSString *source)) {
+    NSRegularExpression *regex = LCMarkdownRegex(pattern);
+    if (!regex) {
+        return text;
+    }
+    NSArray<NSTextCheckingResult *> *matches =
+        [regex matchesInString:text options:0
+                         range:NSMakeRange(0, text.length)];
+    if (!matches.count) {
+        return text;
+    }
+    NSMutableString *out =
+        [NSMutableString stringWithCapacity:text.length];
+    NSUInteger cursor = 0;
+    for (NSTextCheckingResult *match in matches) {
+        [out appendString:[text substringWithRange:
+            NSMakeRange(cursor,
+                        match.range.location - cursor)]];
+        [out appendString:replacement(match, text) ?: @""];
+        cursor = NSMaxRange(match.range);
+    }
+    [out appendString:[text substringFromIndex:cursor]];
+    return out;
+}
+static NSString *LCMarkdownCollapseWhitespace(NSString *text) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in [text
+            componentsSeparatedByCharactersInSet:
+                [NSCharacterSet
+                    whitespaceAndNewlineCharacterSet]]) {
+        if (part.length) {
+            [parts addObject:part];
+        }
+    }
+    return [parts componentsJoinedByString:@" "];
+}
+static NSString *LCMarkdownCapture(NSTextCheckingResult *match,
+                                   NSString *source,
+                                   NSUInteger index) {
+    if (index >= (NSUInteger)match.numberOfRanges) {
+        return nil;
+    }
+    NSRange range = [match rangeAtIndex:index];
+    return range.location == NSNotFound
+        ? nil : [source substringWithRange:range];
+}
+
+/// HTML entities, decoded in one left-to-right pass after
+/// tag stripping (so &lt;div&gt; stays literal text).
+/// One pass matters: &amp;lt; must become the literal
+/// "&lt;", never "<" — the old per-entity string replaces
+/// ran in dictionary order and could double-decode.
+/// Named: the common set release notes actually use
+/// (full HTML5 has ~2,200 names; unknown ones stay
+/// literal). Numeric decimal/hex always decode, with
+/// the HTML C1 remap (&#150; is an en dash, not a
+/// control) and U+FFFD for zero/surrogate/out-of-range.
+/// A semicolon is required, as in CommonMark, so a URL
+/// query like ?a=1&copy=2 is left alone.
+static NSDictionary<NSString *, NSString *> *
+LCMarkdownNamedEntities(void) {
+    static NSDictionary *entities;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        entities = @{
+            @"amp": @"&", @"AMP": @"&",
+            @"lt": @"<", @"LT": @"<",
+            @"gt": @">", @"GT": @">",
+            @"quot": @"\"", @"QUOT": @"\"",
+            @"apos": @"'",
+            @"nbsp": @" ", @"ensp": @" ", @"emsp": @" ",
+            @"thinsp": @" ", @"shy": @"",
+            @"zwnj": @"\u200C", @"zwj": @"\u200D",
+            @"lrm": @"\u200E", @"rlm": @"\u200F",
+            @"Tab": @" ", @"NewLine": @" ",
+            @"copy": @"\u00A9", @"COPY": @"\u00A9",
+            @"reg": @"\u00AE", @"REG": @"\u00AE",
+            @"trade": @"\u2122", @"hellip": @"\u2026",
+            @"mdash": @"\u2014", @"ndash": @"\u2013",
+            @"lsquo": @"\u2018", @"rsquo": @"\u2019",
+            @"sbquo": @"\u201A", @"ldquo": @"\u201C",
+            @"rdquo": @"\u201D", @"bdquo": @"\u201E",
+            @"laquo": @"\u00AB", @"raquo": @"\u00BB",
+            @"middot": @"\u00B7", @"bull": @"\u2022",
+            @"dagger": @"\u2020", @"Dagger": @"\u2021",
+            @"permil": @"\u2030", @"prime": @"\u2032",
+            @"Prime": @"\u2033",
+            @"larr": @"\u2190", @"uarr": @"\u2191",
+            @"rarr": @"\u2192", @"darr": @"\u2193",
+            @"harr": @"\u2194",
+            @"minus": @"\u2212", @"times": @"\u00D7",
+            @"divide": @"\u00F7", @"plusmn": @"\u00B1",
+            @"deg": @"\u00B0", @"micro": @"\u00B5",
+            @"para": @"\u00B6", @"sect": @"\u00A7",
+            @"euro": @"\u20AC", @"pound": @"\u00A3",
+            @"yen": @"\u00A5", @"cent": @"\u00A2",
+            @"curren": @"\u00A4",
+            @"sup1": @"\u00B9", @"sup2": @"\u00B2",
+            @"sup3": @"\u00B3", @"frac14": @"\u00BC",
+            @"frac12": @"\u00BD", @"frac34": @"\u00BE",
+            @"iexcl": @"\u00A1", @"iquest": @"\u00BF",
+            @"szlig": @"\u00DF", @"agrave": @"\u00E0",
+            @"eacute": @"\u00E9", @"Eacute": @"\u00C9",
+            @"ccedil": @"\u00E7", @"ntilde": @"\u00F1",
+            @"auml": @"\u00E4", @"Auml": @"\u00C4",
+            @"ouml": @"\u00F6", @"Ouml": @"\u00D6",
+            @"uuml": @"\u00FC", @"Uuml": @"\u00DC",
+            @"aring": @"\u00E5", @"oslash": @"\u00F8",
+            @"aelig": @"\u00E6", @"oelig": @"\u0153",
+            @"scaron": @"\u0161", @"yuml": @"\u00FF",
+            @"alpha": @"\u03B1", @"beta": @"\u03B2",
+            @"gamma": @"\u03B3", @"delta": @"\u03B4",
+            @"epsilon": @"\u03B5", @"lambda": @"\u03BB",
+            @"mu": @"\u03BC", @"pi": @"\u03C0",
+            @"sigma": @"\u03C3", @"tau": @"\u03C4",
+            @"phi": @"\u03C6", @"omega": @"\u03C9",
+            @"Delta": @"\u0394", @"Lambda": @"\u039B",
+            @"Pi": @"\u03A0", @"Sigma": @"\u03A3",
+            @"Phi": @"\u03A6", @"Omega": @"\u03A9",
+            @"le": @"\u2264", @"ge": @"\u2265",
+            @"ne": @"\u2260", @"approx": @"\u2248",
+            @"infin": @"\u221E", @"radic": @"\u221A",
+            @"sum": @"\u2211", @"prod": @"\u220F",
+            @"int": @"\u222B", @"part": @"\u2202",
+            @"nabla": @"\u2207", @"isin": @"\u2208",
+            @"notin": @"\u2209", @"cap": @"\u2229",
+            @"cup": @"\u222A", @"sub": @"\u2282",
+            @"sup": @"\u2283", @"sube": @"\u2286",
+            @"supe": @"\u2287", @"oplus": @"\u2295",
+            @"otimes": @"\u2297", @"perp": @"\u22A5",
+            @"sdot": @"\u22C5",
+            @"check": @"\u2713", @"cross": @"\u2717",
+            @"starf": @"\u2605", @"star": @"\u2606",
+            @"hearts": @"\u2665", @"spades": @"\u2660",
+            @"clubs": @"\u2663", @"diams": @"\u2666",
+            @"loz": @"\u25CA",
+            @"sol": @"/", @"bsol": @"\\", @"colon": @":",
+            @"semi": @";", @"comma": @",", @"period": @".",
+            @"quest": @"?", @"excl": @"!", @"commat": @"@",
+            @"num": @"#", @"dollar": @"$", @"percnt": @"%",
+            @"ast": @"*", @"plus": @"+", @"equals": @"=",
+            @"lpar": @"(", @"rpar": @")", @"lsqb": @"[",
+            @"rsqb": @"]", @"lcub": @"{", @"rcub": @"}",
+            @"vert": @"|", @"Hat": @"^", @"lowbar": @"_",
+            @"grave": @"`", @"tilde": @"\u02DC",
+        };
+    });
+    return entities;
+}
+static NSString *LCMarkdownDecodeNumericEntity(NSString *body) {
+    // body is "#123" or "#x1F600" (semicolon stripped).
+    BOOL hex = body.length > 1 &&
+        ([body characterAtIndex:1] == 'x' ||
+         [body characterAtIndex:1] == 'X');
+    NSUInteger start = hex ? 2 : 1;
+    if (start >= body.length) {
+        return nil;
+    }
+    unsigned long long value = 0;
+    for (NSUInteger i = start; i < body.length; i++) {
+        unichar c = [body characterAtIndex:i];
+        NSUInteger digit;
+        if (c >= '0' && c <= '9') {
+            digit = c - '0';
+        } else if (hex && c >= 'a' && c <= 'f') {
+            digit = c - 'a' + 10;
+        } else if (hex && c >= 'A' && c <= 'F') {
+            digit = c - 'A' + 10;
+        } else {
+            return nil;
+        }
+        value = value * (hex ? 16 : 10) + digit;
+        if (value > 0x10FFFF) {
+            value = 0x110000; // clamp: still invalid below
+        }
+    }
+    // HTML numeric-reference remap for C1 controls.
+    static const unichar c1[32] = {
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026,
+        0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
+        0x0152, 0x008D, 0x017D, 0x008F, 0x0090, 0x2018,
+        0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D,
+        0x017E, 0x0178,
+    };
+    if (value >= 0x80 && value <= 0x9F) {
+        value = c1[value - 0x80];
+    }
+    if (value == 0 || value > 0x10FFFF ||
+        (value >= 0xD800 && value <= 0xDFFF)) {
+        return @"\uFFFD";
+    }
+    if (value <= 0xFFFF) {
+        unichar c = (unichar)value;
+        return [NSString stringWithCharacters:&c length:1];
+    }
+    unsigned long long v = value - 0x10000;
+    unichar pair[2] = {
+        (unichar)(0xD800 + (v >> 10)),
+        (unichar)(0xDC00 + (v & 0x3FF)),
+    };
+    return [NSString stringWithCharacters:pair length:2];
+}
+static NSString *LCMarkdownDecodeEntities(NSString *text) {
+    if ([text rangeOfString:@"&"].location == NSNotFound) {
+        return text;
+    }
+    NSDictionary<NSString *, NSString *> *named =
+        LCMarkdownNamedEntities();
+    NSMutableString *out =
+        [NSMutableString stringWithCapacity:text.length];
+    NSUInteger cursor = 0;
+    while (cursor < text.length) {
+        NSRange amp = [text rangeOfString:@"&" options:0
+            range:NSMakeRange(cursor, text.length - cursor)];
+        if (amp.location == NSNotFound) {
+            break;
+        }
+        [out appendString:[text substringWithRange:
+            NSMakeRange(cursor, amp.location - cursor)]];
+        // Longest body we accept: "&#x10FFFF" / a named
+        // entity. A ';' farther away is not an entity.
+        NSUInteger limit = MIN(text.length, amp.location + 34);
+        NSRange semi = amp.location + 1 < limit
+            ? [text rangeOfString:@";" options:0
+                  range:NSMakeRange(amp.location + 1,
+                                    limit - amp.location - 1)]
+            : NSMakeRange(NSNotFound, 0);
+        NSString *decoded = nil;
+        if (semi.location != NSNotFound &&
+            semi.location > amp.location + 1) {
+            NSString *body = [text substringWithRange:
+                NSMakeRange(amp.location + 1,
+                            semi.location - amp.location - 1)];
+            BOOL valid = YES;
+            for (NSUInteger i = 0; i < body.length; i++) {
+                unichar c = [body characterAtIndex:i];
+                BOOL ok = (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') ||
+                          (c == '#' && i == 0);
+                if (!ok) {
+                    valid = NO;
+                    break;
+                }
+            }
+            if (valid) {
+                decoded = [body hasPrefix:@"#"]
+                    ? LCMarkdownDecodeNumericEntity(body)
+                    : named[body];
+            }
+        }
+        if (decoded) {
+            [out appendString:decoded];
+            cursor = semi.location + 1;
+        } else {
+            [out appendString:@"&"];
+            cursor = amp.location + 1;
+        }
+    }
+    [out appendString:[text substringFromIndex:cursor]];
+    return out;
+}
+
+/// A fence line is a run of 3+ backticks/tildes whose
+/// remainder (info string) contains no more of the fence
+/// character, so a one-line ```code``` span does not open
+/// a block.
+static BOOL LCMarkdownLineIsCodeFence(NSString *trimmedLine) {
+    if (trimmedLine.length < 3) {
+        return NO;
+    }
+    unichar fenceChar = [trimmedLine characterAtIndex:0];
+    if (fenceChar != '`' && fenceChar != '~') {
+        return NO;
+    }
+    NSUInteger run = 0;
+    while (run < trimmedLine.length &&
+           [trimmedLine characterAtIndex:run] == fenceChar) {
+        run++;
+    }
+    NSString *rest = [trimmedLine substringFromIndex:run];
+    NSString *fence = [NSString stringWithCharacters:&fenceChar
+                                              length:1];
+    return run >= 3 &&
+        [rest rangeOfString:fence].location == NSNotFound;
+}
+
+/// Whole-text HTML pass for constructs that span lines —
+/// comments, script/style/svg blocks, img tags, h1-h6 —
+/// which the per-line pass below can never match. Runs
+/// on non-code segments only (fenced code stays verbatim,
+/// examples of the very tags being stripped included).
+/// script/style/svg content is dropped, not kept as
+/// text: it is code/CSS/path data, never prose. hr is a
+/// paragraph break. An unterminated comment/block/tag
+/// runs to the end of its segment, as in HTML. Only
+/// these plus the known tags in the per-line pass are
+/// touched, so "a < b", autolinks and unknown/custom
+/// tags survive verbatim.
+static NSString *LCMarkdownPreprocessHTMLSegment(NSString *text) {
+    if ([text rangeOfString:@"<"].location == NSNotFound) {
+        return text;
+    }
+    // Comments, including the abrupt <!--> / <!---> forms.
+    text = LCMarkdownRegexReplace(text,
+        @"<!--(?:>|->|.*?(?:--!>|-->|\\z))", @"");
+    // Self-closing script/style/svg, then whole blocks.
+    // Tag/alt/heading lengths are bounded so a body full
+    // of unterminated tags cannot make a pattern rescan
+    // to the end from every '<' (quadratic on 60k).
+    text = LCMarkdownRegexReplace(text,
+        @"<(?:script|style|svg)\\b[^>]{0,4000}/>", @"");
+    text = LCMarkdownRegexReplace(text,
+        @"<(script|style|svg)\\b[^>]{0,4000}>"
+         ".*?(?:</\\1\\s*>|\\z)",
+        @"");
+    // Images: alt only, whitespace-collapsed (the tag and
+    // the alt may both span lines). [\s/]alt so data-alt
+    // does not count as alt.
+    text = LCMarkdownRegexReplaceBlock(text,
+        @"(?:<img\\b[^>]{0,4000}?[\\s/]alt\\s*=\\s*"
+         "\"([^\"]{0,2000})\"[^>]{0,4000}>"
+         "|<img\\b[^>]{0,4000}?[\\s/]alt\\s*=\\s*"
+         "'([^']{0,2000})'[^>]{0,4000}>"
+         "|<img\\b[^>]{0,4000}?[\\s/]alt\\s*=\\s*"
+         "([^\\s>]{1,2000})[^>]{0,4000}>"
+         "|<img\\b[^>]{0,8000}>)",
+        ^NSString *(NSTextCheckingResult *match,
+                    NSString *source) {
+            NSString *alt = LCMarkdownCapture(match, source, 1) ?:
+                LCMarkdownCapture(match, source, 2);
+            if (!alt) {
+                alt = LCMarkdownCapture(match, source, 3);
+                // Unquoted alt=foo/> captures the slash.
+                if ([alt hasSuffix:@"/"]) {
+                    alt = [alt substringToIndex:alt.length - 1];
+                }
+            }
+            return LCMarkdownCollapseWhitespace(alt ?: @"");
+        });
+    // Whole-line h1-h6 becomes a Markdown heading, even
+    // when the tag or its content spans lines.
+    text = LCMarkdownRegexReplaceBlock(text,
+        @"(^|\\n)[ \\t]*<h([1-6])\\b[^>]{0,1000}>"
+         "(.{0,2000}?)</h\\2>[ \\t]*(?=\\n|\\z)",
+        ^NSString *(NSTextCheckingResult *match,
+                    NSString *source) {
+            NSString *content = LCMarkdownCollapseWhitespace(
+                LCMarkdownCapture(match, source, 3) ?: @"");
+            if (!content.length) {
+                return @"\n";
+            }
+            NSInteger level =
+                [LCMarkdownCapture(match, source, 2) integerValue];
+            NSString *hashes = [@"" stringByPaddingToLength:level
+                withString:@"#" startingAtIndex:0];
+            BOOL atStart =
+                !LCMarkdownCapture(match, source, 1).length;
+            return [NSString stringWithFormat:@"%@%@ %@\n",
+                atStart ? @"" : @"\n\n", hashes, content];
+        });
+    // Remaining (inline) h1-h6 becomes bold.
+    text = LCMarkdownRegexReplaceBlock(text,
+        @"<h([1-6])\\b[^>]{0,1000}>(.{0,2000}?)</h\\1>",
+        ^NSString *(NSTextCheckingResult *match,
+                    NSString *source) {
+            NSString *content = LCMarkdownCollapseWhitespace(
+                LCMarkdownCapture(match, source, 2) ?: @"");
+            return content.length
+                ? [NSString stringWithFormat:@"**%@**", content]
+                : @"";
+        });
+    text = LCMarkdownRegexReplace(text,
+        @"<hr\\b[^>]{0,1000}>", @"\n\n");
+    // Unterminated opening tag at the segment end.
+    text = LCMarkdownRegexReplace(text,
+        @"<(?:script|style|svg|img|h[1-6])\\b[^>]{0,4000}\\z",
+        @"");
+    return text;
+}
+static NSString *LCMarkdownPreprocessMultilineHTML(NSString *text) {
+    if ([text rangeOfString:@"<"].location == NSNotFound) {
+        return text;
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableArray<NSString *> *segment = [NSMutableArray array];
+    BOOL inCodeFence = NO;
+    void (^flushSegment)(void) = ^{
+        if (segment.count) {
+            [out addObject:LCMarkdownPreprocessHTMLSegment(
+                [segment componentsJoinedByString:@"\n"])];
+            [segment removeAllObjects];
+        }
+    };
+    for (NSString *line in
+         [text componentsSeparatedByString:@"\n"]) {
+        NSString *trimmed = [line stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (LCMarkdownLineIsCodeFence(trimmed)) {
+            flushSegment();
+            [out addObject:line];
+            inCodeFence = !inCodeFence;
+        } else if (inCodeFence) {
+            [out addObject:line];
+        } else {
+            [segment addObject:line];
+        }
+    }
+    flushSegment();
+    return [out componentsJoinedByString:@"\n"];
+}
+
+/// README/notes often embed raw HTML (centered logo divs,
+/// h1/p/b/i, badge imgs) and GitHub alerts (> [!CAUTION]).
+/// The inline Markdown parser shows those verbatim, so
+/// each non-code line is normalized first (multi-line
+/// constructs already handled above): HTML becomes
+/// Markdown equivalents, blockquotes lose the ">" and
+/// render indented, alerts become an emoji heading.
 static NSString *LCMarkdownPreprocessLine(NSString *line,
                                           BOOL *isQuote,
                                           BOOL *isAlert) {
@@ -3564,20 +4041,18 @@ static NSString *LCMarkdownPreprocessLine(NSString *line,
     NSString *text = line;
     // Blockquote: strip nested "> " markers.
     NSString *trimmed = [text stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceCharacterSet]];
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     while ([trimmed hasPrefix:@">"]) {
         *isQuote = YES;
         trimmed = [[trimmed substringFromIndex:1]
             stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceCharacterSet]];
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     }
     if (*isQuote) {
         text = trimmed;
         // GitHub alert: [!CAUTION] etc. -> emoji heading.
-        NSRegularExpression *alert = [NSRegularExpression
-            regularExpressionWithPattern:
-                @"^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]\\s*(.*)$"
-            options:NSRegularExpressionCaseInsensitive error:nil];
+        NSRegularExpression *alert = LCMarkdownRegex(
+            @"^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]\\s*(.*)$");
         NSTextCheckingResult *match = [alert
             firstMatchInString:text options:0
             range:NSMakeRange(0, text.length)];
@@ -3586,6 +4061,13 @@ static NSString *LCMarkdownPreprocessLine(NSString *line,
                 [match rangeAtIndex:1]] uppercaseString];
             NSString *rest = [text substringWithRange:
                 [match rangeAtIndex:2]];
+            if (rest.length) {
+                // The alert tail gets the same tag/entity
+                // normalization as any other line.
+                BOOL dummyQuote = NO, dummyAlert = NO;
+                rest = LCMarkdownPreprocessLine(rest, &dummyQuote,
+                                                &dummyAlert);
+            }
             NSDictionary *icons = @{
                 @"NOTE": @"ℹ️", @"TIP": @"💡",
                 @"IMPORTANT": @"❗", @"WARNING": @"⚠️",
@@ -3603,73 +4085,45 @@ static NSString *LCMarkdownPreprocessLine(NSString *line,
             return text;
         }
     }
-    if ([text rangeOfString:@"<"].location == NSNotFound &&
+    BOOL hasTag =
+        [text rangeOfString:@"<"].location != NSNotFound;
+    if (!hasTag &&
         [text rangeOfString:@"!["].location == NSNotFound &&
         [text rangeOfString:@"&"].location == NSNotFound) {
         return text;
     }
-    // HTML comments and badge/logo images: keep alt text.
-    text = LCMarkdownRegexReplace(text, @"<!--.*?-->", @"");
-    text = LCMarkdownRegexReplace(text,
-        @"<img\\b[^>]*?\\balt\\s*=\\s*\"([^\"]*)\"[^>]*>",
-        @"$1");
-    text = LCMarkdownRegexReplace(text,
-        @"<img\\b[^>]*?\\balt\\s*=\\s*'([^']*)'[^>]*>",
-        @"$1");
-    text = LCMarkdownRegexReplace(text, @"<img\\b[^>]*>", @"");
+    if (hasTag) {
+        text = LCMarkdownRegexReplace(text,
+            @"<(?:b|strong)\\b[^>]*>(.*?)</(?:b|strong)>",
+            @"**$1**");
+        text = LCMarkdownRegexReplace(text,
+            @"<(?:i|em)\\b[^>]*>(.*?)</(?:i|em)>", @"*$1*");
+        text = LCMarkdownRegexReplace(text,
+            @"<code\\b[^>]*>(.*?)</code>", @"`$1`");
+        text = LCMarkdownRegexReplace(text,
+            @"<summary\\b[^>]*>(.*?)</summary>", @"**$1**");
+        text = LCMarkdownRegexReplace(text, @"<br\\s*/?>", @" ");
+        text = LCMarkdownRegexReplace(text, @"<li\\b[^>]*>", @"• ");
+        text = LCMarkdownRegexReplace(text,
+            @"</(?:p|div|section|article|header|footer|li|tr|"
+             "details|blockquote|pre|table|ul|ol)>", @" ");
+        // Remaining known tags (a/div/p/span/..., plus
+        // orphan hr/script/style/svg closers) keep inner
+        // text. Unknown tags stay verbatim by design.
+        text = LCMarkdownRegexReplace(text,
+            @"</?(?:h[1-6]|b|strong|i|em|code|a|div|p|span|section|article|header|footer|"
+             "main|nav|ul|ol|li|table|thead|tbody|tr|td|th|"
+             "details|summary|blockquote|pre|sub|sup|small|"
+             "font|center|picture|source|kbd|mark|u|s|del|ins|"
+             "hr|script|style|svg)"
+             "\\b[^>]*>", @"");
+    }
     // Markdown images: alt only (attachments are stripped).
     text = LCMarkdownRegexReplace(text,
         @"!\\[([^\\]]*)\\]\\([^)]*\\)", @"$1");
-    // Headings: whole-line h1-h6 becomes a Markdown heading,
-    // inline ones become bold.
-    for (NSInteger level = 1; level <= 6; level++) {
-        NSString *hashes = [@"" stringByPaddingToLength:level
-            withString:@"#" startingAtIndex:0];
-        text = LCMarkdownRegexReplace(text,
-            [NSString stringWithFormat:
-                @"^\\s*<h%ld\\b[^>]*>(.*?)</h%ld>\\s*$",
-                (long)level, (long)level],
-            [hashes stringByAppendingString:@" $1"]);
-        text = LCMarkdownRegexReplace(text,
-            [NSString stringWithFormat:
-                @"<h%ld\\b[^>]*>(.*?)</h%ld>",
-                (long)level, (long)level],
-            @"**$1**");
-    }
-    text = LCMarkdownRegexReplace(text,
-        @"<(?:b|strong)\\b[^>]*>(.*?)</(?:b|strong)>",
-        @"**$1**");
-    text = LCMarkdownRegexReplace(text,
-        @"<(?:i|em)\\b[^>]*>(.*?)</(?:i|em)>", @"*$1*");
-    text = LCMarkdownRegexReplace(text,
-        @"<code\\b[^>]*>(.*?)</code>", @"`$1`");
-    text = LCMarkdownRegexReplace(text,
-        @"<summary\\b[^>]*>(.*?)</summary>", @"**$1**");
-    text = LCMarkdownRegexReplace(text, @"<br\\s*/?>", @" ");
-    text = LCMarkdownRegexReplace(text, @"<li\\b[^>]*>", @"• ");
-    text = LCMarkdownRegexReplace(text,
-        @"</(?:p|div|section|article|header|footer|li|tr|"
-         "details|blockquote|pre|table|ul|ol)>", @" ");
-    // Remaining known tags (a/div/p/span/...) keep inner text.
-    text = LCMarkdownRegexReplace(text,
-        @"</?(?:h[1-6]|b|strong|i|em|code|a|div|p|span|section|article|header|footer|"
-         "main|nav|ul|ol|li|table|thead|tbody|tr|td|th|"
-         "details|summary|blockquote|pre|sub|sup|small|"
-         "font|center|picture|source|kbd|mark|u|s|del|ins)"
-         "\\b[^>]*>", @"");
-    // Entities (after tag stripping so &lt; stays literal text
-    // the parser then shows as <).
-    NSDictionary *entities = @{
-        @"&nbsp;": @" ", @"&quot;": @"\"", @"&#39;": @"'",
-        @"&apos;": @"'", @"&lt;": @"<", @"&gt;": @">",
-        @"&amp;": @"&",
-    };
-    for (NSString *entity in entities) {
-        text = [text stringByReplacingOccurrencesOfString:entity
-            withString:entities[entity]];
-    }
+    text = LCMarkdownDecodeEntities(text);
     return [text stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceCharacterSet]];
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
@@ -3682,6 +4136,7 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
     // cumulatively bounded (highlightBudget below), so long
     // notes render in full and simply stop highlighting past
     // the scan bound.
+    notes = LCMarkdownNormalizeNewlines(notes);
     if (notes.length > LCMarkdownMaxParseLength) {
         return nil;
     }
@@ -3689,6 +4144,9 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
     if (text.length == 0) {
         return nil;
     }
+    // Multi-line HTML (comment/img/h1/script/style/svg/hr)
+    // before the line split; fenced code stays verbatim.
+    text = LCMarkdownPreprocessMultilineHTML(text);
     NSAttributedStringMarkdownParsingOptions *options = [[NSAttributedStringMarkdownParsingOptions alloc] init];
     options.interpretedSyntax = NSAttributedStringMarkdownInterpretedSyntaxInlineOnlyPreservingWhitespace;
     NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
@@ -3707,7 +4165,7 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
     for (NSString *rawLine in lines) {
         NSString *line = rawLine;
         NSString *trimmedLine = [line stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceCharacterSet]];
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         // Preview cells: drop a leading bare language/section label
         // ("简体中文") and collapse runs of blank lines (1.5.21).
         if (firstLine && maxFontSize > 0 &&
@@ -3723,27 +4181,11 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
         }
         BOOL afterBlank = previousBlank;
         previousBlank = NO;
-        // Fenced code block (``` / ~~~): rendering is unchanged,
-        // but keywords inside code are never highlighted. A fence
-        // line is a run of 3+ backticks/tildes whose remainder
-        // (info string) contains no more of the fence character,
-        // so a one-line ```code``` span does not open a block.
-        BOOL isCodeFenceLine = NO;
-        if (trimmedLine.length >= 3) {
-            unichar fenceChar = [trimmedLine characterAtIndex:0];
-            if (fenceChar == '`' || fenceChar == '~') {
-                NSUInteger run = 0;
-                while (run < trimmedLine.length &&
-                       [trimmedLine characterAtIndex:run] == fenceChar) {
-                    run++;
-                }
-                NSString *rest = [trimmedLine substringFromIndex:run];
-                NSString *fence = [NSString stringWithCharacters:&fenceChar
-                                                          length:1];
-                isCodeFenceLine = run >= 3 &&
-                    [rest rangeOfString:fence].location == NSNotFound;
-            }
-        }
+        // Fenced code block (``` / ~~~): rendering is
+        // unchanged, but keywords inside code are never
+        // highlighted and HTML there stays verbatim.
+        BOOL isCodeFenceLine =
+            LCMarkdownLineIsCodeFence(trimmedLine);
         BOOL lineIsCode = inCodeFence || isCodeFenceLine;
         if (isCodeFenceLine) {
             inCodeFence = !inCodeFence;
@@ -4177,8 +4619,9 @@ static void LCMarkdownRefreshVisibleRows(
 /// placeholder for the key, notify, refresh rows.
 /// A nil parse leaves placeholders plain (final) and
 /// posts nothing — notifying would make observers
-/// re-ask, miss the cache, and re-schedule the same
-/// failing parse forever.
+/// re-ask and miss the cache. The failure itself is
+/// recorded in LCMarkdownFinishParse, so a re-ask gets
+/// the plain placeholder without re-parsing.
 static void LCMarkdownCompletePending(
         NSString *key, NSAttributedString *parsed) {
     NSMutableDictionary *all = LCMarkdownPendingPlaceholders();
@@ -4229,7 +4672,7 @@ static NSString *LCMarkdownRenderKey(NSString *notes,
     NSString *colorKey = textColor == [UIColor labelColor]
         ? @"label" : (textColor.description ?: @"");
     return [NSString stringWithFormat:@"%@|%.1f|%d|%@|%@",
-        LCSHA256Hex(notes ?: @""),
+        LCSHA256Hex(LCMarkdownNormalizeNewlines(notes) ?: @""),
         maxFontSize, highlightKeywords ? 1 : 0,
         colorKey,
         UIApplication.sharedApplication
@@ -4238,7 +4681,7 @@ static NSString *LCMarkdownRenderKey(NSString *notes,
 static NSMutableAttributedString *LCMarkdownPlainPlaceholder(
         NSString *notes, CGFloat maxFontSize,
         UIColor *textColor) {
-    NSString *text = [notes
+    NSString *text = [LCMarkdownNormalizeNewlines(notes)
         stringByTrimmingCharactersInSet:
             [NSCharacterSet
                 whitespaceAndNewlineCharacterSet]];
@@ -4280,6 +4723,86 @@ static NSAttributedString *LCMarkdownParseSync(
     }
 }
 
+/// Background-parse admission control. At most 2 parses
+/// run at once (each is up to 60k of regex + attributed
+/// string work; the global queue alone ran as many as
+/// distinct large bodies were asked for), at most 32
+/// more queue — newest first, so the body just scrolled
+/// to beats stale queued ones — and a key whose parse
+/// returned nil is remembered (bounded FIFO) instead of
+/// being re-parsed on every reload: nil is deterministic
+/// for a key (empty after stripping, or an exception on
+/// the same input), so retrying only burns CPU and
+/// re-registers placeholders that never swap. Past the
+/// queue cap the caller gets the plain placeholder as a
+/// final answer for that call (outPending NO, so no
+/// observer waits on a notification that will not come);
+/// a later re-ask, once capacity frees, parses normally.
+static const NSUInteger LCMarkdownMaxConcurrentParses = 2;
+static const NSUInteger LCMarkdownMaxQueuedParses = 32;
+static const NSUInteger LCMarkdownMaxFailedKeys = 32;
+static NSObject *LCMarkdownParseStateLock;
+static NSMutableSet<NSString *> *LCMarkdownInFlightKeys;
+static NSMutableOrderedSet<NSString *> *LCMarkdownFailedKeys;
+static NSMutableArray<dispatch_block_t> *LCMarkdownQueuedJobs;
+static NSUInteger LCMarkdownActiveParses;
+static void LCMarkdownEnsureParseState(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        LCMarkdownParseStateLock = [[NSObject alloc] init];
+        LCMarkdownInFlightKeys = [NSMutableSet set];
+        LCMarkdownFailedKeys = [NSMutableOrderedSet orderedSet];
+        LCMarkdownQueuedJobs = [NSMutableArray array];
+    });
+}
+/// Background thread: record the outcome, free the slot,
+/// start queued jobs, then land the result on the main
+/// queue. Failure is recorded here, under the same lock
+/// that drops the in-flight key, so a re-ask racing the
+/// main-queue completion sees the failure (or the cache)
+/// and never schedules a duplicate parse.
+static void LCMarkdownFinishParse(NSString *key,
+                                  NSAttributedString *parsed) {
+    if (parsed) {
+        [LCMarkdownRenderCache() setObject:parsed
+                                    forKey:key
+                                      cost:parsed.length];
+    }
+    LCMarkdownEnsureParseState();
+    NSMutableArray<dispatch_block_t> *toStart =
+        [NSMutableArray array];
+    @synchronized (LCMarkdownParseStateLock) {
+        if (parsed) {
+            [LCMarkdownFailedKeys removeObject:key];
+        } else {
+            [LCMarkdownFailedKeys addObject:key];
+            while (LCMarkdownFailedKeys.count >
+                   LCMarkdownMaxFailedKeys) {
+                [LCMarkdownFailedKeys removeObjectAtIndex:0];
+            }
+        }
+        [LCMarkdownInFlightKeys removeObject:key];
+        if (LCMarkdownActiveParses > 0) {
+            LCMarkdownActiveParses--;
+        }
+        while (LCMarkdownActiveParses <
+                   LCMarkdownMaxConcurrentParses &&
+               LCMarkdownQueuedJobs.count) {
+            dispatch_block_t job = LCMarkdownQueuedJobs.lastObject;
+            [LCMarkdownQueuedJobs removeLastObject];
+            LCMarkdownActiveParses++;
+            [toStart addObject:job];
+        }
+    }
+    for (dispatch_block_t job in toStart) {
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), job);
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCMarkdownCompletePending(key, parsed);
+    });
+}
+
 static NSAttributedString *LCMarkdownAttributedStringPending(
         NSString *notes, CGFloat maxFontSize,
         UIColor *textColor, BOOL highlightKeywords,
@@ -4287,6 +4810,7 @@ static NSAttributedString *LCMarkdownAttributedStringPending(
     if (outPending) {
         *outPending = NO;
     }
+    notes = LCMarkdownNormalizeNewlines(notes);
     if (notes.length <= LCMarkdownAsyncMinLength ||
         notes.length > LCMarkdownMaxParseLength ||
         ![NSThread isMainThread]) {
@@ -4301,43 +4825,73 @@ static NSAttributedString *LCMarkdownAttributedStringPending(
     if (cached) {
         return cached;
     }
-    static NSMutableSet<NSString *> *inFlight;
-    static dispatch_once_t inFlightOnce;
-    dispatch_once(&inFlightOnce, ^{
-        inFlight = [NSMutableSet set];
-    });
-    BOOL schedule = NO;
-    @synchronized (inFlight) {
-        if (![inFlight containsObject:key]) {
-            [inFlight addObject:key];
-            schedule = YES;
+    NSMutableAttributedString *placeholder =
+        LCMarkdownPlainPlaceholder(notes, maxFontSize,
+                                   textColor);
+    if (!placeholder) {
+        // Whitespace-only body: nothing to parse and
+        // nothing to swap in. Final nil — scheduling a
+        // parse here left outPending YES with a nil
+        // placeholder, so every reload re-asked and
+        // full-notes observers waited forever.
+        return nil;
+    }
+    LCMarkdownEnsureParseState();
+    dispatch_block_t job = ^{
+        NSAttributedString *parsed = LCMarkdownParseSync(
+            notes, maxFontSize, textColor,
+            highlightKeywords);
+        LCMarkdownFinishParse(key, parsed);
+    };
+    NSAttributedString *racedCache = nil;
+    BOOL failed = NO;
+    BOOL overloaded = NO;
+    dispatch_block_t jobToStart = nil;
+    @synchronized (LCMarkdownParseStateLock) {
+        // A parse may have landed between the cache check
+        // above and this lock.
+        racedCache = [LCMarkdownRenderCache() objectForKey:key];
+        if (!racedCache) {
+            if ([LCMarkdownFailedKeys containsObject:key]) {
+                failed = YES;
+            } else if ([LCMarkdownInFlightKeys
+                           containsObject:key]) {
+                // Already running or queued: this
+                // placeholder swaps when it lands.
+            } else if (LCMarkdownInFlightKeys.count >=
+                       LCMarkdownMaxConcurrentParses +
+                           LCMarkdownMaxQueuedParses) {
+                overloaded = YES;
+            } else {
+                [LCMarkdownInFlightKeys addObject:key];
+                if (LCMarkdownActiveParses <
+                    LCMarkdownMaxConcurrentParses) {
+                    LCMarkdownActiveParses++;
+                    jobToStart = job;
+                } else {
+                    [LCMarkdownQueuedJobs addObject:job];
+                }
+            }
         }
     }
-    if (schedule) {
+    if (racedCache) {
+        return racedCache;
+    }
+    if (failed || overloaded) {
+        // Plain text is the final answer for this call:
+        // immutable copy (nobody will swap it in place),
+        // outPending stays NO. Failed keys are not
+        // retried; overloaded ones retry on a later
+        // re-ask that finds capacity.
+        return [placeholder copy];
+    }
+    if (jobToStart) {
         dispatch_async(dispatch_get_global_queue(
-                QOS_CLASS_USER_INITIATED, 0), ^{
-            NSAttributedString *parsed = LCMarkdownParseSync(
-                notes, maxFontSize, textColor,
-                highlightKeywords);
-            if (parsed) {
-                [LCMarkdownRenderCache() setObject:parsed
-                                            forKey:key
-                                              cost:parsed.length];
-            }
-            @synchronized (inFlight) {
-                [inFlight removeObject:key];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LCMarkdownCompletePending(key, parsed);
-            });
-        });
+            QOS_CLASS_USER_INITIATED, 0), jobToStart);
     }
     if (outPending) {
         *outPending = YES;
     }
-    NSMutableAttributedString *placeholder =
-        LCMarkdownPlainPlaceholder(notes, maxFontSize,
-                                   textColor);
     LCMarkdownRegisterPlaceholder(key, placeholder);
     return placeholder;
 }
@@ -6855,14 +7409,40 @@ LCUpdaterPresentDownloadProgressAlert(UIViewController *host,
         [[LCUpdaterDownloadProgressViewController alloc] init];
     card.download = download;
     card.onPause = ^{
-        [[LCUpdaterAppDownloadManager sharedManager] pauseDownload:download];
-        LCUpdaterShowToastGlobal(LCLocalized(@"Download paused"),
-                                 LCUpdaterToastStyleInfo);
+        // Verifying downloads ignore pause/cancel (the
+        // archive lands anyway): report the outcome, not
+        // the tap. IgnoredState (already terminal) is
+        // silent — the completion reports itself.
+        [[LCUpdaterAppDownloadManager sharedManager]
+            pauseDownload:download
+               completion:^(LCUpdaterDownloadControlOutcome outcome) {
+            if (outcome == LCUpdaterDownloadControlApplied) {
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"Download paused"),
+                    LCUpdaterToastStyleInfo);
+            } else if (outcome ==
+                       LCUpdaterDownloadControlIgnoredVerifying) {
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"Verifying download…"),
+                    LCUpdaterToastStyleInfo);
+            }
+        }];
     };
     card.onCancel = ^{
-        [[LCUpdaterAppDownloadManager sharedManager] cancelDownload:download];
-        LCUpdaterShowToastGlobal(LCLocalized(@"Download cancelled"),
-                                 LCUpdaterToastStyleInfo);
+        [[LCUpdaterAppDownloadManager sharedManager]
+            cancelDownload:download
+                completion:^(LCUpdaterDownloadControlOutcome outcome) {
+            if (outcome == LCUpdaterDownloadControlApplied) {
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"Download cancelled"),
+                    LCUpdaterToastStyleInfo);
+            } else if (outcome ==
+                       LCUpdaterDownloadControlIgnoredVerifying) {
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"Verifying download…"),
+                    LCUpdaterToastStyleInfo);
+            }
+        }];
     };
     if (download.state == LCUpdaterAppDownloadStateFinished ||
         download.state == LCUpdaterAppDownloadStateFailed ||
@@ -8392,9 +8972,11 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     });
                     return;
                 }
-                LCUpdaterShowToastGlobal(
-                    LCLocalized(@"Download complete"),
-                    LCUpdaterToastStyleSuccess);
+                // "Download complete" toast likewise waits
+                // for the identity verdict below: a strict
+                // mismatch deletes the archive and falls
+                // back, a blocked verdict notifies failure —
+                // neither may be preceded by a success toast.
                 // Success notification is posted only after the
                 // IPA identity check below: a strict bundle
                 // mismatch deletes the archive and falls back, and
@@ -8514,6 +9096,12 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                 LCUpdaterDeclaredSizeMismatch(
                                     LCUpdaterNormalizedDeclaredSize(version.size),
                                     info.fileSize);
+                            if (verdict !=
+                                    LCUpdaterIPAIdentityBlocked) {
+                                LCUpdaterShowToastGlobal(
+                                    LCLocalized(@"Download complete"),
+                                    LCUpdaterToastStyleSuccess);
+                            }
                             endFlow();
                             // No-confirmation path: a clean IPA
                             // hands off directly; any mismatch
@@ -9382,7 +9970,8 @@ static void LCUpdaterApplyMarkdownText(UITextView *textView,
     }
     NSString *key = LCMarkdownRenderKey(
         plain, 0, [UIColor labelColor], YES);
-    NSString *placeholder = [plain
+    NSString *placeholder =
+        [LCMarkdownNormalizeNewlines(plain)
         stringByTrimmingCharactersInSet:
             [NSCharacterSet
                 whitespaceAndNewlineCharacterSet]];
@@ -11365,10 +11954,13 @@ static UIView *LCUpdaterCurrentToast;
 static __weak UIView *LCUpdaterCurrentToastSheetView;
 static NSLayoutConstraint *LCUpdaterCurrentToastBottomConstraint;
 static NSLayoutConstraint *LCUpdaterCurrentToastWidthConstraint;
-static NSMutableArray<NSDictionary *> *LCUpdaterToastQueue;
+static NSMutableArray<NSMutableDictionary *> *LCUpdaterToastQueue;
 static BOOL LCUpdaterToastShowing;
 static LCUpdaterToastStyle LCUpdaterCurrentToastStyle;
 static NSString *LCUpdaterCurrentToastText;
+/// Operation the showing toast is bound to (Progress
+/// pairing); nil for unbound toasts.
+static NSString *LCUpdaterCurrentToastOperation;
 static NSUInteger LCUpdaterToastGeneration;
 // In-flight (blocked-host retry) toast: not on screen yet,
 // so Current* are still nil; tracked separately so dedupe
@@ -11376,15 +11968,50 @@ static NSUInteger LCUpdaterToastGeneration;
 // (Antigravity review 2026-12-26).
 static NSString *LCUpdaterPendingToastText;
 static LCUpdaterToastStyle LCUpdaterPendingToastStyle;
+static NSString *LCUpdaterPendingToastOperation;
+static NSMutableArray<LCUpdaterToastOutcome> *LCUpdaterPendingToastOutcomes;
+/// TTL deadline of the pending toast: blocked-host retries
+/// must not outlive it and surface stale.
+static NSTimeInterval LCUpdaterPendingToastDeadline;
 static NSUInteger LCUpdaterPendingToastGeneration;
 static NSTimeInterval LCUpdaterCurrentToastDeadline;
-static CGFloat LCUpdaterToastKeyboardHeight;
+/// Last keyboard frame in screen coordinates; seeded from
+/// the keyboard window at first registration (a keyboard
+/// already open before the first toast fires no
+/// notification for it).
+static CGRect LCUpdaterToastKeyboardFrame;
+static BOOL LCUpdaterToastKeyboardKnown;
 static void LCUpdaterFinishCurrentToast(void);
 
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
                                       NSUInteger attempt,
                                       NSUInteger generation);
+/// Fire every outcome once with `shown`, then empty the
+/// list. Main queue only (all toast state is).
+static void LCUpdaterToastFireOutcomes(
+        NSMutableArray<LCUpdaterToastOutcome> *outcomes,
+        BOOL shown) {
+    if (!outcomes.count) { return; }
+    NSArray<LCUpdaterToastOutcome> *fire = [outcomes copy];
+    [outcomes removeAllObjects];
+    for (LCUpdaterToastOutcome outcome in fire) {
+        outcome(shown);
+    }
+}
+/// Queue-wait TTL by style: progress goes stale fast;
+/// warnings stay true until the next snapshot, so they
+/// get longer than a result behind a full queue.
+static NSTimeInterval LCUpdaterToastTTL(LCUpdaterToastStyle style) {
+    switch (style) {
+        case LCUpdaterToastStyleProgress: return 6;
+        case LCUpdaterToastStyleWarning: return 30;
+        default: return 12;
+    }
+}
+static BOOL LCUpdaterToastSameOperation(NSString *a, NSString *b) {
+    return a == b || [a isEqualToString:b];
+}
 static CGFloat LCUpdaterToastSheetBottomConstant(UIView *sheetView,
                                                  UIView *window);
 /// Topmost presented controller in the window, or nil
@@ -11495,15 +12122,46 @@ void LCUpdaterRefreshToastBottomConstant(void) {
         ? LCUpdaterToastSheetBottomConstant(sheetView,
                                             toast.superview)
         : LCUpdaterToastBottomConstantForHostView(toast.superview);
-    if (LCUpdaterToastKeyboardHeight > 0) {
-        // Docked keyboard: sit 16 above its top edge.
+    if (LCUpdaterToastKeyboardKnown &&
+        !CGRectIsEmpty(LCUpdaterToastKeyboardFrame) &&
+        toast.window) {
+        // Keyboard frame is in screen coordinates; convert
+        // into the host (window) instead of assuming the
+        // window spans the screen (split view / Stage
+        // Manager pushed the toast off the top). Only a
+        // docked keyboard lifts the toast: full-width-ish
+        // and reaching the window's bottom edge. A floating
+        // keyboard must not shove it up.
+        CGRect kb = [toast.superview
+            convertRect:LCUpdaterToastKeyboardFrame
+            fromCoordinateSpace:UIScreen.mainScreen.coordinateSpace];
+        CGRect bounds = toast.superview.bounds;
+        BOOL docked = CGRectGetWidth(kb) >=
+                CGRectGetWidth(bounds) * 0.8 &&
+            CGRectGetMaxY(kb) >= CGRectGetHeight(bounds) - 2 &&
+            CGRectGetMinY(kb) < CGRectGetHeight(bounds) &&
+            CGRectGetHeight(kb) > 0;
+        if (docked) {
+            CGFloat safeBottomY = CGRectGetHeight(bounds) -
+                toast.superview.safeAreaInsets.bottom;
+            CGFloat keyboardConstant =
+                CGRectGetMinY(kb) - 16 - safeBottomY;
+            constant = MIN(constant, keyboardConstant);
+        }
+    }
+    {
+        // Never push the toast off the top (tall keyboard /
+        // small window): its bottom stays low enough that
+        // the whole pill is below the safe-area top. Height
+        // is estimated before first layout.
         CGFloat safeBottomY =
             CGRectGetHeight(toast.superview.bounds) -
             toast.superview.safeAreaInsets.bottom;
-        CGFloat keyboardConstant =
-            CGRectGetHeight(toast.superview.bounds) -
-            LCUpdaterToastKeyboardHeight - 16 - safeBottomY;
-        constant = MIN(constant, keyboardConstant);
+        CGFloat height = MAX(CGRectGetHeight(toast.bounds), 32);
+        CGFloat minConstant =
+            toast.superview.safeAreaInsets.top + 16 + height -
+            safeBottomY;
+        constant = MAX(constant, minConstant);
     }
     if (fabs(LCUpdaterCurrentToastBottomConstraint.constant -
              constant) > 0.5) {
@@ -11605,25 +12263,31 @@ static void LCUpdaterToastAdvanceQueue(void) {
     if (LCUpdaterToastShowing || !LCUpdaterToastQueue.count) {
         return;
     }
-    NSDictionary *next = nil;
+    NSMutableDictionary *next = nil;
     NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
     while (LCUpdaterToastQueue.count) {
-        NSDictionary *candidate = LCUpdaterToastQueue.firstObject;
+        NSMutableDictionary *candidate =
+            LCUpdaterToastQueue.firstObject;
         [LCUpdaterToastQueue removeObjectAtIndex:0];
-        NSTimeInterval ttl =
-            [candidate[@"style"] integerValue] ==
-                LCUpdaterToastStyleProgress ? 6 : 12;
+        NSTimeInterval ttl = LCUpdaterToastTTL(
+            (LCUpdaterToastStyle)[candidate[@"style"] integerValue]);
         if (now - [candidate[@"enqueuedAt"] doubleValue] <= ttl) {
             next = candidate; break;
         }
         LCUpdaterLog(@"Toast dropped (stale): %@",
                      candidate[@"text"]);
+        LCUpdaterToastFireOutcomes(candidate[@"outcomes"], NO);
     }
     if (!next) { return; }
     LCUpdaterToastShowing = YES;
     LCUpdaterPendingToastText = next[@"text"];
     LCUpdaterPendingToastStyle =
         (LCUpdaterToastStyle)[next[@"style"] integerValue];
+    LCUpdaterPendingToastOperation = next[@"operation"];
+    LCUpdaterPendingToastOutcomes = next[@"outcomes"];
+    LCUpdaterPendingToastDeadline =
+        [next[@"enqueuedAt"] doubleValue] +
+        LCUpdaterToastTTL(LCUpdaterPendingToastStyle);
     NSUInteger generation = ++LCUpdaterPendingToastGeneration;
     LCUpdaterWeakViewHolder *hostHolder = next[@"host"];
     LCUpdaterShowToastAttempt(hostHolder.view, next[@"text"],
@@ -11723,20 +12387,49 @@ void LCUpdaterShowToast(UIView *hostView, NSString *text) {
 void LCUpdaterShowToastOnController(UIViewController *controller,
                                     NSString *text,
                                     LCUpdaterToastStyle style) {
+    LCUpdaterShowToastOnControllerWithOperation(controller, text,
+                                                style, nil);
+}
+void LCUpdaterShowToastOnControllerWithOperation(
+        UIViewController *controller, NSString *text,
+        LCUpdaterToastStyle style, NSString *operationID) {
     if (!controller) { return; }
     if (![NSThread isMainThread]) {
         // Resolving navigationController/view is UIKit work;
         // callers include background completions.
         __weak UIViewController *weakController = controller;
         dispatch_async(dispatch_get_main_queue(), ^{
-            LCUpdaterShowToastOnController(weakController, text,
-                                           style);
+            LCUpdaterShowToastOnControllerWithOperation(
+                weakController, text, style, operationID);
         });
         return;
     }
     UIView *host = controller.navigationController.view
         ?: controller.view;
-    LCUpdaterShowToastStyled(host, text, style);
+    LCUpdaterShowToastStyledWithOperation(host, text, style,
+                                          operationID, nil);
+}
+void LCUpdaterShowRefreshResultToast(
+        UIViewController *controller,
+        LCUpdaterSnapshot *snapshot) {
+    if (!controller) { return; }
+    NSString *warning = snapshot
+        ? LCUpdaterSourceWarningText(snapshot, nil) : nil;
+    if (!snapshot) {
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Refresh failed"),
+            LCUpdaterToastStyleWarning);
+    } else if (warning.length) {
+        // Some source failed / served cache: "Refreshed"
+        // success claimed a clean refresh that did not
+        // happen. Same text the source-warning toast uses,
+        // so the two dedupe into one.
+        LCUpdaterShowToastOnController(controller, warning,
+                                       LCUpdaterToastStyleWarning);
+    } else {
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
+    }
 }
 void LCUpdaterShowToastGlobal(NSString *text,
                               LCUpdaterToastStyle style) {
@@ -11751,53 +12444,99 @@ void LCUpdaterShowToastGlobal(NSString *text,
         LCUpdaterShowToastStyled(host, text, style);
     }
 }
-/// A result drops still-queued progress toasts: "Checking…"
-/// after "Up to date" is stale news. Same for a progress
-/// toast still retrying against a blocked host: cancel it
-/// so the result is not stuck behind its retry budget.
-static void LCUpdaterToastPurgeQueuedProgress(void) {
-    NSMutableArray<NSDictionary *> *kept =
+/// A result drops its own operation's still-queued
+/// progress toast: "Checking…" after "Up to date" is
+/// stale news. Same for that progress toast still
+/// retrying against a blocked host: cancel it so the
+/// result is not stuck behind its retry budget. Other
+/// operations' progress is untouched.
+static void LCUpdaterToastPurgeQueuedProgress(NSString *operationID) {
+    NSMutableArray<NSMutableDictionary *> *kept =
         [NSMutableArray array];
-    for (NSDictionary *queued in LCUpdaterToastQueue) {
-        if ([queued[@"style"] integerValue] !=
-                LCUpdaterToastStyleProgress) {
+    for (NSMutableDictionary *queued in LCUpdaterToastQueue) {
+        if ([queued[@"style"] integerValue] ==
+                LCUpdaterToastStyleProgress &&
+            LCUpdaterToastSameOperation(queued[@"operation"],
+                                        operationID)) {
+            LCUpdaterToastFireOutcomes(queued[@"outcomes"], NO);
+        } else {
             [kept addObject:queued];
         }
     }
     LCUpdaterToastQueue = kept;
     if (LCUpdaterPendingToastText &&
         !LCUpdaterCurrentToast &&
-        LCUpdaterPendingToastStyle == LCUpdaterToastStyleProgress) {
+        LCUpdaterPendingToastStyle == LCUpdaterToastStyleProgress &&
+        LCUpdaterToastSameOperation(LCUpdaterPendingToastOperation,
+                                    operationID)) {
         LCUpdaterPendingToastGeneration++;
         LCUpdaterPendingToastText = nil;
+        LCUpdaterPendingToastOperation = nil;
+        LCUpdaterToastFireOutcomes(LCUpdaterPendingToastOutcomes, NO);
+        LCUpdaterPendingToastOutcomes = nil;
         LCUpdaterToastShowing = NO;
     }
 }
 
-/// A result preempts a showing progress (Info) toast
-/// instead of queueing behind its full duration: the
-/// update check finishing just after "Checking…" appeared
-/// made "Up to date" arrive seconds late (Hui 2026-12-26,
-/// toast always half a beat slow). Finishing advances the
-/// queue. Returns YES when it preempted.
-static BOOL LCUpdaterToastPreemptShowingProgress(void) {
+/// A result preempts its own operation's showing progress
+/// toast instead of queueing behind its full duration:
+/// the update check finishing just after "Checking…"
+/// appeared made "Up to date" arrive seconds late (Hui
+/// 2026-12-26, toast always half a beat slow). Finishing
+/// advances the queue. Returns YES when it preempted.
+static BOOL LCUpdaterToastPreemptShowingProgress(
+        NSString *operationID) {
     if (LCUpdaterToastShowing && LCUpdaterCurrentToast &&
-        LCUpdaterCurrentToastStyle == LCUpdaterToastStyleProgress) {
+        LCUpdaterCurrentToastStyle == LCUpdaterToastStyleProgress &&
+        LCUpdaterToastSameOperation(LCUpdaterCurrentToastOperation,
+                                    operationID)) {
         LCUpdaterFinishCurrentToast();
         return YES;
     }
     return NO;
 }
+void LCUpdaterToastEndProgress(NSString *operationID) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterToastEndProgress(operationID);
+        });
+        return;
+    }
+    if (!LCUpdaterToastQueue) {
+        LCUpdaterToastQueue = [NSMutableArray array];
+    }
+    LCUpdaterToastPurgeQueuedProgress(operationID);
+    if (!LCUpdaterToastPreemptShowingProgress(operationID)) {
+        LCUpdaterToastAdvanceQueue();
+    }
+}
 
 void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
                               LCUpdaterToastStyle style) {
-    if (!hostView || !text.length) { return; }
+    LCUpdaterShowToastStyledWithOperation(hostView, text, style,
+                                          nil, nil);
+}
+void LCUpdaterShowToastStyledWithOperation(
+        UIView *hostView, NSString *text,
+        LCUpdaterToastStyle style, NSString *operationID,
+        LCUpdaterToastOutcome outcome) {
+    if (!hostView || !text.length) {
+        if (outcome) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                outcome(NO);
+            });
+        }
+        return;
+    }
     if (!NSThread.isMainThread) {
         __weak UIView *weakHost = hostView;
         dispatch_async(dispatch_get_main_queue(), ^{
             UIView *strongHost = weakHost;
             if (strongHost) {
-                LCUpdaterShowToastStyled(strongHost, text, style);
+                LCUpdaterShowToastStyledWithOperation(
+                    strongHost, text, style, operationID, outcome);
+            } else if (outcome) {
+                outcome(NO);
             }
         });
         return;
@@ -11816,82 +12555,133 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
             UIKeyboardWillChangeFrameNotification
             object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(NSNotification *note) {
-                CGRect frame = [note.userInfo[
+                LCUpdaterToastKeyboardFrame = [note.userInfo[
                     UIKeyboardFrameEndUserInfoKey] CGRectValue];
-                CGFloat screenH =
-                    UIScreen.mainScreen.bounds.size.height;
-                LCUpdaterToastKeyboardHeight =
-                    frame.origin.y >= screenH ? 0
-                        : MAX(0, screenH - frame.origin.y);
+                LCUpdaterToastKeyboardKnown = YES;
                 LCUpdaterRefreshToastBottomConstant();
             }];
         [center addObserverForName:
             UIKeyboardWillHideNotification
             object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(__unused NSNotification *note) {
-                LCUpdaterToastKeyboardHeight = 0;
+                LCUpdaterToastKeyboardFrame = CGRectZero;
+                LCUpdaterToastKeyboardKnown = YES;
                 LCUpdaterRefreshToastBottomConstant();
             }];
+        // Seed: a keyboard already open before the first
+        // toast fired its notifications before this observer
+        // existed, so the first toast landed under it. The
+        // keyboard lives in its own window; read its frame
+        // once (class-name check only, no private calls).
+        // Later changes arrive via the notifications above.
+        for (UIScene *scene in
+             UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) {
+                continue;
+            }
+            for (UIWindow *window in
+                 ((UIWindowScene *)scene).windows) {
+                NSString *name = NSStringFromClass(window.class);
+                if (!window.hidden && window.alpha > 0 &&
+                    [name containsString:@"Keyboard"] &&
+                    CGRectGetHeight(window.frame) > 0 &&
+                    CGRectGetHeight(window.frame) <
+                        UIScreen.mainScreen.bounds.size.height *
+                            0.75) {
+                    LCUpdaterToastKeyboardFrame = window.frame;
+                    LCUpdaterToastKeyboardKnown = YES;
+                }
+            }
+        }
     });
+    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
     // Dedupe first: the same message on screen, in the
     // blocked-host retry window, or queued adds nothing
     // but queue latency for whatever follows it.
     // Style is part of the identity: the same words as a
     // warning must not be swallowed by a showing/queued
     // info toast (it preempts it below instead).
-    BOOL dedupeHit =
-        ([text isEqualToString:LCUpdaterCurrentToastText] &&
-         style == LCUpdaterCurrentToastStyle) ||
-        ([text isEqualToString:LCUpdaterPendingToastText] &&
-         style == LCUpdaterPendingToastStyle);
-    if (!dedupeHit) {
-        for (NSDictionary *queued in LCUpdaterToastQueue) {
+    // Operation is part of the identity too: two checks'
+    // "Checking…" must not merge, or the first result
+    // would leave the second operation with no progress
+    // (and its result nothing to preempt).
+    BOOL dedupeCurrent =
+        [text isEqualToString:LCUpdaterCurrentToastText] &&
+        style == LCUpdaterCurrentToastStyle &&
+        LCUpdaterToastSameOperation(LCUpdaterCurrentToastOperation,
+                                    operationID);
+    BOOL dedupePending = !dedupeCurrent &&
+        [text isEqualToString:LCUpdaterPendingToastText] &&
+        style == LCUpdaterPendingToastStyle &&
+        LCUpdaterToastSameOperation(LCUpdaterPendingToastOperation,
+                                    operationID);
+    NSMutableDictionary *dedupeQueued = nil;
+    if (!dedupeCurrent && !dedupePending) {
+        for (NSMutableDictionary *queued in LCUpdaterToastQueue) {
             if ([text isEqualToString:queued[@"text"]] &&
                 style == (LCUpdaterToastStyle)
-                    [queued[@"style"] integerValue]) {
-                dedupeHit = YES;
+                    [queued[@"style"] integerValue] &&
+                LCUpdaterToastSameOperation(queued[@"operation"],
+                                            operationID)) {
+                dedupeQueued = queued;
                 break;
             }
         }
     }
-    if (dedupeHit) {
-        // The duplicate adds nothing, but a non-Info result
-        // still purges queued progress toasts and preempts
-        // a showing one: returning here used to leave
-        // "Checking…" on screen / queued ahead of the
+    if (dedupeCurrent || dedupePending || dedupeQueued) {
+        // The duplicate adds nothing, but a result still
+        // purges its operation's queued progress toasts and
+        // preempts a showing one: returning here used to
+        // leave "Checking…" on screen / queued ahead of the
         // already-queued result it was stale against.
-        // Renew: a repeated event extends the showing
-        // toast instead of being silently swallowed.
-        if ([text isEqualToString:LCUpdaterCurrentToastText] &&
-            style == LCUpdaterCurrentToastStyle) {
+        // Renew, never shorten: a repeated event extends
+        // the showing toast (the old flat now+2.5 cut a
+        // 7 s warning repeated early down to 2.5 s), and
+        // refreshes the queued/pending TTL so the repeat
+        // is not dropped as stale.
+        if (dedupeCurrent) {
+            NSTimeInterval renew = style ==
+                    LCUpdaterToastStyleWarning ? 3.5 : 2.5;
             LCUpdaterCurrentToastDeadline =
-                NSDate.timeIntervalSinceReferenceDate + 2.5;
+                MAX(LCUpdaterCurrentToastDeadline, now + renew);
+            if (outcome) { outcome(YES); }
+        } else if (dedupePending) {
+            LCUpdaterPendingToastDeadline =
+                MAX(LCUpdaterPendingToastDeadline,
+                    now + LCUpdaterToastTTL(style));
+            if (outcome) {
+                if (!LCUpdaterPendingToastOutcomes) {
+                    LCUpdaterPendingToastOutcomes =
+                        [NSMutableArray array];
+                }
+                [LCUpdaterPendingToastOutcomes addObject:outcome];
+            }
+        } else {
+            dedupeQueued[@"enqueuedAt"] = @(now);
+            if (outcome) {
+                [dedupeQueued[@"outcomes"] addObject:outcome];
+            }
         }
         if (style != LCUpdaterToastStyleProgress) {
-            LCUpdaterToastPurgeQueuedProgress();
+            LCUpdaterToastPurgeQueuedProgress(operationID);
             // Move the queued duplicate to the head so
             // preempting progress shows it next, not an
-            // older queued toast.
-            for (NSUInteger i = 0;
-                 i < LCUpdaterToastQueue.count; i++) {
-                NSDictionary *q = LCUpdaterToastQueue[i];
-                if ([text isEqualToString:q[@"text"]] &&
-                    style == (LCUpdaterToastStyle)
-                        [q[@"style"] integerValue]) {
-                    [LCUpdaterToastQueue removeObjectAtIndex:i];
-                    [LCUpdaterToastQueue insertObject:q
-                                              atIndex:0];
-                    break;
-                }
+            // older queued toast. (Purge may have removed
+            // it only if it was progress; it is not.)
+            if (dedupeQueued &&
+                [LCUpdaterToastQueue containsObject:dedupeQueued]) {
+                [LCUpdaterToastQueue removeObject:dedupeQueued];
+                [LCUpdaterToastQueue insertObject:dedupeQueued
+                                          atIndex:0];
             }
-            if (!LCUpdaterToastPreemptShowingProgress()) {
+            if (!LCUpdaterToastPreemptShowingProgress(operationID)) {
                 LCUpdaterToastAdvanceQueue();
             }
         }
         return;
     }
     if (style != LCUpdaterToastStyleProgress) {
-        LCUpdaterToastPurgeQueuedProgress();
+        LCUpdaterToastPurgeQueuedProgress(operationID);
     }
     if (LCUpdaterToastQueue.count >= 5) {
         if (style == LCUpdaterToastStyleWarning) {
@@ -11911,12 +12701,16 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
             if (evict == NSNotFound) {
                 LCUpdaterLog(@"Toast dropped (queue full): %@",
                              text);
+                if (outcome) { outcome(NO); }
                 LCUpdaterToastAdvanceQueue();
                 return;
             }
+            LCUpdaterToastFireOutcomes(
+                LCUpdaterToastQueue[evict][@"outcomes"], NO);
             [LCUpdaterToastQueue removeObjectAtIndex:evict];
         } else {
             LCUpdaterLog(@"Toast dropped (queue full): %@", text);
+            if (outcome) { outcome(NO); }
             LCUpdaterToastAdvanceQueue();
             return;
         }
@@ -11924,9 +12718,14 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     LCUpdaterWeakViewHolder *hostHolder =
         [[LCUpdaterWeakViewHolder alloc] init];
     hostHolder.view = hostView;
-    NSDictionary *entry = @{@"host": hostHolder, @"text": text,
-        @"style": @(style),
-        @"enqueuedAt": @(NSDate.timeIntervalSinceReferenceDate)};
+    NSMutableArray<LCUpdaterToastOutcome> *outcomes =
+        [NSMutableArray array];
+    if (outcome) { [outcomes addObject:outcome]; }
+    NSMutableDictionary *entry = [@{
+        @"host": hostHolder, @"text": text,
+        @"style": @(style), @"enqueuedAt": @(now),
+        @"outcomes": outcomes} mutableCopy];
+    if (operationID) { entry[@"operation"] = operationID; }
     if (style == LCUpdaterToastStyleWarning) {
         NSUInteger insertAt = LCUpdaterToastQueue.count;
         for (NSUInteger i = 0; i < LCUpdaterToastQueue.count; i++) {
@@ -11940,15 +12739,17 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     } else if (style != LCUpdaterToastStyleProgress &&
                LCUpdaterToastShowing &&
                LCUpdaterCurrentToastStyle ==
-                   LCUpdaterToastStyleProgress) {
-        // Result preempts progress: it must be next, not
-        // behind older queued toasts.
+                   LCUpdaterToastStyleProgress &&
+               LCUpdaterToastSameOperation(
+                   LCUpdaterCurrentToastOperation, operationID)) {
+        // Result preempts its operation's progress: it must
+        // be next, not behind older queued toasts.
         [LCUpdaterToastQueue insertObject:entry atIndex:0];
     } else {
         [LCUpdaterToastQueue addObject:entry];
     }
     if (style != LCUpdaterToastStyleProgress &&
-        LCUpdaterToastPreemptShowingProgress()) {
+        LCUpdaterToastPreemptShowingProgress(operationID)) {
         return;
     }
     LCUpdaterToastAdvanceQueue();
@@ -12116,6 +12917,7 @@ static void LCUpdaterFinishCurrentToast(void) {
     LCUpdaterCurrentToastWidthConstraint = nil;
     LCUpdaterCurrentToastSheetView = nil;
     LCUpdaterCurrentToastText = nil;
+    LCUpdaterCurrentToastOperation = nil;
     LCUpdaterToastShowing = NO;
     // The queue advances at fade-out start, so the fading
     // toast overlaps the next one: it must not intercept
@@ -12129,12 +12931,46 @@ static void LCUpdaterFinishCurrentToast(void) {
     LCUpdaterToastAdvanceQueue();
 }
 
+/// Expiry timer: re-checks the deadline every round, so a
+/// dedupe renewal landing during an extension extends
+/// again instead of being cut by the extension's timer.
+static void LCUpdaterToastScheduleExpiry(NSUInteger generation,
+                                         NSTimeInterval delay) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (generation != LCUpdaterToastGeneration ||
+            !LCUpdaterCurrentToast) {
+            return;
+        }
+        NSTimeInterval remaining = LCUpdaterCurrentToastDeadline -
+            NSDate.timeIntervalSinceReferenceDate;
+        if (remaining > 0.05) {
+            LCUpdaterToastScheduleExpiry(generation, remaining);
+        } else {
+            LCUpdaterFinishCurrentToast();
+        }
+    });
+}
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
                                       NSUInteger attempt,
                                       NSUInteger generation) {
     if (generation != LCUpdaterPendingToastGeneration) {
         return; // cancelled while retrying (stale progress)
+    }
+    if (NSDate.timeIntervalSinceReferenceDate >
+            LCUpdaterPendingToastDeadline) {
+        // Blocked past its TTL: showing it now would
+        // surface stale news and jam the queue behind it.
+        LCUpdaterLog(@"Toast dropped (blocked past TTL): %@", text);
+        LCUpdaterPendingToastText = nil;
+        LCUpdaterPendingToastOperation = nil;
+        LCUpdaterToastFireOutcomes(LCUpdaterPendingToastOutcomes, NO);
+        LCUpdaterPendingToastOutcomes = nil;
+        LCUpdaterToastShowing = NO;
+        LCUpdaterToastAdvanceQueue();
+        return;
     }
     UIView *attachView = nil;
     if (hostView.window) {
@@ -12151,6 +12987,10 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         if (!fallback) {
             LCUpdaterLog(@"Toast dropped (host gone): %@", text);
             LCUpdaterPendingToastText = nil;
+            LCUpdaterPendingToastOperation = nil;
+            LCUpdaterToastFireOutcomes(
+                LCUpdaterPendingToastOutcomes, NO);
+            LCUpdaterPendingToastOutcomes = nil;
             LCUpdaterToastShowing = NO;
             LCUpdaterToastAdvanceQueue();
             return;
@@ -12165,10 +13005,13 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         // host cannot jam the queue forever. Weak host:
         // if the page dies mid-retry the next attempt
         // rehosts/drops instead of retaining it.
-        if (attempt < 32) {
+        NSTimeInterval remaining = LCUpdaterPendingToastDeadline -
+            NSDate.timeIntervalSinceReferenceDate;
+        if (attempt < 128 && remaining > 0) {
             __weak UIView *weakHost = hostView;
+            NSTimeInterval delay = MIN(0.25, remaining);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.25 * NSEC_PER_SEC)),
+                                         (int64_t)(delay * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterShowToastAttempt(weakHost, text, style,
                                           attempt + 1, generation);
@@ -12176,6 +13019,10 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         } else {
             LCUpdaterLog(@"Toast dropped (host blocked): %@", text);
             LCUpdaterPendingToastText = nil;
+            LCUpdaterPendingToastOperation = nil;
+            LCUpdaterToastFireOutcomes(
+                LCUpdaterPendingToastOutcomes, NO);
+            LCUpdaterPendingToastOutcomes = nil;
             LCUpdaterToastShowing = NO;
             LCUpdaterToastAdvanceQueue();
         }
@@ -12293,6 +13140,10 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     LCUpdaterPendingToastText = nil;
     LCUpdaterCurrentToastStyle = style;
     LCUpdaterCurrentToastText = text;
+    LCUpdaterCurrentToastOperation = LCUpdaterPendingToastOperation;
+    LCUpdaterPendingToastOperation = nil;
+    LCUpdaterToastFireOutcomes(LCUpdaterPendingToastOutcomes, YES);
+    LCUpdaterPendingToastOutcomes = nil;
     NSUInteger toastGeneration = ++LCUpdaterToastGeneration;
     // Sit exactly 24 above the capsule resting top the
     // owning container published in window coordinates
@@ -12331,10 +13182,12 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         widthConstraint,
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
         bottomConstraint,
-        [toast.topAnchor
-            constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
-                                        constant:16],
     ]];
+    NSLayoutConstraint *topConstraint = [toast.topAnchor
+        constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
+                                    constant:16];
+    topConstraint.priority = 999;
+    topConstraint.active = YES;
     [UIView animateWithDuration:0.18 animations:^{ toast.alpha = 1; }
         completion:^(__unused BOOL done) {
             if (LCUpdaterCurrentToast == toast) {
@@ -12372,29 +13225,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         : MIN(4.0, 2.2 + text.length / 40.0);
     LCUpdaterCurrentToastDeadline =
         NSDate.timeIntervalSinceReferenceDate + toastDuration;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(toastDuration * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (toastGeneration != LCUpdaterToastGeneration) {
-            return;
-        }
-        NSTimeInterval remaining =
-            LCUpdaterCurrentToastDeadline -
-            NSDate.timeIntervalSinceReferenceDate;
-        if (remaining > 0.05) {
-            // Dedupe renewed it: wait out the extension.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(remaining * NSEC_PER_SEC)),
-                dispatch_get_main_queue(), ^{
-                    if (toastGeneration ==
-                        LCUpdaterToastGeneration) {
-                        finish();
-                    }
-                });
-        } else {
-            finish();
-        }
-    });
+    LCUpdaterToastScheduleExpiry(toastGeneration, toastDuration);
     LCUpdaterRefreshToastBottomConstant();
 }
 

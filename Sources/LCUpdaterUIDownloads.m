@@ -1065,28 +1065,54 @@ static NSString *LCDownloadsDisplaySignature(
     NSArray<LCUpdaterAppDownload *> *downloads,
     NSArray<LCUpdaterArchivedIPA *> *archives,
     int64_t totalBytes, LCUpdaterSnapshot *snapshot) {
+    // Snapshot content identity, not its pointer: a freed
+    // snapshot's address can be reused by the next one,
+    // which made dedupe skip the reload for a changed
+    // library (stale icons / installed / rollback labels).
     NSMutableString *signature = [NSMutableString stringWithFormat:
-        @"%p|%lld|%lu|%d|%d", snapshot, totalBytes,
+        @"%@|%lu|%lld|%lu|%d|%d",
+        snapshot.displaySignature ?: @"",
+        (unsigned long)snapshot.stateGeneration, totalBytes,
         (unsigned long)LCUpdaterAppArchiveKeepCount(),
         LCUpdaterMultiThreadDownloadEnabled(),
         LCUpdaterUsesEnglish()];
     for (LCUpdaterAppDownload *download in downloads) {
-        [signature appendFormat:@"|D%@:%@:%ld:%@:%@",
+        // Every field the row renders or its handlers act
+        // on, except live progress/received/speed (tick
+        // path): source/URL/expected-size/error-key changes
+        // used to dedupe into a stale row.
+        [signature appendFormat:
+            @"|D%@:%@:%ld:%@:%@:%@:%@:%lld:%@:%@",
             download.appName ?: @"", download.version ?: @"",
             (long)download.state, download.bundleIdentifier ?: @"",
-            download.errorMessage ?: @""];
+            download.errorMessage ?: @"",
+            download.errorMessageKey ?: @"",
+            download.sourceName ?: @"",
+            download.expectedBytes,
+            download.remoteURL.absoluteString ?: @"",
+            download.archivedFileURL.absoluteString ?: @""];
     }
     for (LCUpdaterArchivedIPA *archived in archives) {
+        // filePath + inode/mtime identity and the build /
+        // backup-for fields the rollback label reads: a
+        // same-name/size/date file swapped in place, or a
+        // build-only change, used to dedupe into the old
+        // row (and its Install/Roll Back action).
         [signature appendFormat:
-            @"|A%@:%@:%@:%@:%@:%@:%@:%lld:%f:%d:%@",
+            @"|A%@:%@:%@:%@:%@:%@:%@:%@:%lld:%f:%d:%@:%@:%llu:%lld:%lld",
             archived.fileName ?: @"", archived.appName ?: @"",
             archived.version ?: @"", archived.actualVersion ?: @"",
             archived.actualBuild ?: @"",
+            archived.buildVersion ?: @"",
             archived.bundleIdentifier ?: @"",
             archived.actualBundleIdentifier ?: @"",
             archived.size,
             archived.modifiedDate.timeIntervalSinceReferenceDate,
-            archived.preUpdateBackup, archived.sourceLabel ?: @""];
+            archived.preUpdateBackup, archived.sourceLabel ?: @"",
+            archived.preUpdateBackupForVersion ?: @"",
+            archived.fileInode, archived.fileMtimeSec,
+            archived.fileMtimeNsec];
+        [signature appendFormat:@":%@", archived.filePath ?: @""];
     }
     return signature;
 }
@@ -1227,27 +1253,54 @@ static NSString *LCDownloadsDisplaySignature(
         LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
         BOOL pausing =
             download.state == LCUpdaterAppDownloadStateDownloading;
+        // Outcome, not tap: verifying ignores pause, a
+        // superseded/terminal row ignores resume — neither
+        // may toast paused/resumed.
+        void (^report)(LCUpdaterDownloadControlOutcome) =
+            ^(LCUpdaterDownloadControlOutcome outcome) {
+            LCUpdaterDownloadsViewController *page = weakSelf;
+            if (!page) { return; }
+            if (outcome == LCUpdaterDownloadControlApplied) {
+                LCUpdaterShowToastOnController(page,
+                    LCLocalized(pausing ? @"Download paused"
+                                        : @"Download resumed"),
+                    LCUpdaterToastStyleInfo);
+            } else if (outcome ==
+                       LCUpdaterDownloadControlIgnoredVerifying) {
+                LCUpdaterShowToastOnController(page,
+                    LCLocalized(@"Verifying download…"),
+                    LCUpdaterToastStyleInfo);
+            }
+            [page reloadFromManager];
+        };
         if (pausing) {
-            [manager pauseDownload:download];
+            [manager pauseDownload:download completion:report];
         } else {
-            [manager resumeDownload:download];
+            [manager resumeDownload:download completion:report];
         }
-        LCUpdaterShowToastOnController(controller,
-            LCLocalized(pausing ? @"Download paused"
-                                : @"Download resumed"),
-            LCUpdaterToastStyleInfo);
-        [controller reloadFromManager];
     };
     cell.secondaryHandler = ^{
         LCUpdaterDownloadsViewController *controller = weakSelf;
         if (!controller) {
             return;
         }
-        [[LCUpdaterAppDownloadManager sharedManager] cancelDownload:download];
-        LCUpdaterShowToastOnController(controller,
-            LCLocalized(@"Download cancelled"),
-            LCUpdaterToastStyleInfo);
-        [controller reloadFromManager];
+        [[LCUpdaterAppDownloadManager sharedManager]
+            cancelDownload:download
+                completion:^(LCUpdaterDownloadControlOutcome outcome) {
+            LCUpdaterDownloadsViewController *page = weakSelf;
+            if (!page) { return; }
+            if (outcome == LCUpdaterDownloadControlApplied) {
+                LCUpdaterShowToastOnController(page,
+                    LCLocalized(@"Download cancelled"),
+                    LCUpdaterToastStyleInfo);
+            } else if (outcome ==
+                       LCUpdaterDownloadControlIgnoredVerifying) {
+                LCUpdaterShowToastOnController(page,
+                    LCLocalized(@"Verifying download…"),
+                    LCUpdaterToastStyleInfo);
+            }
+            [page reloadFromManager];
+        }];
     };
 }
 - (void)downloadsDidChange:(NSNotification *)note {

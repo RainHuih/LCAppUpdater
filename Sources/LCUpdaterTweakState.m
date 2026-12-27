@@ -1370,7 +1370,32 @@ static BOOL LCTweakNameIsBackupCandidate(NSString *name) {
             return NO;
         }
     }
-    return YES;
+    // A real backup stamp is a valid date/time and the
+    // suffix is one the writer produces ("", "-N",
+    // "-migrated[-M]"). Anything else (99999999-999999,
+    // "...evil.dylib") is not a backup: counting it let a
+    // planted future-dated file shadow every real backup
+    // as "latest" for rollback.
+    int month = [[name substringWithRange:NSMakeRange(4, 2)]
+        intValue];
+    int day = [[name substringWithRange:NSMakeRange(6, 2)]
+        intValue];
+    int hour = [[name substringWithRange:NSMakeRange(9, 2)]
+        intValue];
+    int minute = [[name substringWithRange:NSMakeRange(11, 2)]
+        intValue];
+    int second = [[name substringWithRange:NSMakeRange(13, 2)]
+        intValue];
+    if (month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour > 23 || minute > 59 || second > 60) {
+        return NO;
+    }
+    const char *entryName = name.fileSystemRepresentation;
+    size_t entryLength = entryName ? strlen(entryName) : 0;
+    LCTweakBackupNameRank rank;
+    return entryLength >= 21 &&
+        LCTweakParseBackupSuffix(entryName + 15,
+                                 entryLength - 21, &rank);
 }
 
 /// Collects timestamp-named .dylib entries in a validated backup directory.
@@ -1493,18 +1518,24 @@ static NSString *LCTweakNewestBackupName(int directoryFd,
     if (!scanOK || !all || all.count == 0) {
         return nil;
     }
-    NSString *candidate = all.lastObject;
-    struct stat entryStat;
-    memset(&entryStat, 0, sizeof(entryStat));
-    if (fstatat(directoryFd, candidate.fileSystemRepresentation, &entryStat,
-                AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISREG(entryStat.st_mode)) {
-        return nil;
+    // Newest REGULAR backup: a symlink/directory with a
+    // newer stamp must not shadow the real backups
+    // behind it into "no usable backup".
+    for (NSString *candidate in all.reverseObjectEnumerator) {
+        struct stat entryStat;
+        memset(&entryStat, 0, sizeof(entryStat));
+        if (fstatat(directoryFd,
+                    candidate.fileSystemRepresentation,
+                    &entryStat, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(entryStat.st_mode)) {
+            continue;
+        }
+        if (outExpectedStat) {
+            *outExpectedStat = entryStat;
+        }
+        return candidate;
     }
-    if (outExpectedStat) {
-        *outExpectedStat = entryStat;
-    }
-    return candidate;
+    return nil;
 }
 
 static NSString *LCTweakCanonicalBackupPath(const char *canonicalRoot,

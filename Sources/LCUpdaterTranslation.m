@@ -1688,8 +1688,6 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
         NSString *storedBase = LCTrimmed(storedBaseRaw);
         NSString *provider = LCProviderFromStoredValues(
             savedProvider, storedBase);
-        NSString *legacyFallback =
-            LCTrimmed([defaults stringForKey:kFallbackKey]);
         NSMutableDictionary<NSString *, NSDictionary *> *captured =
             [NSMutableDictionary dictionary];
         for (NSString *candidate in
@@ -1731,9 +1729,19 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
         // Keychain reads against the capture, lock-free.
         NSMutableDictionary *providers =
             [NSMutableDictionary dictionary];
-        BOOL incomplete = NO;
-        BOOL legacyKeychainExists =
-            LCKeychainItemExists(kKeychainAccount);
+        // Legacy single-account storage is deliberately not
+        // counted here: it has no provider/origin binding, so
+        // it is not any provider's stored key. Counting it for
+        // every provider made the snapshot permanently
+        // incomplete (nothing uploaded, nothing applied) on
+        // any install carrying a legacy item. It stays visible
+        // via StoredState and is cleaned by key writes/clears.
+        // A selected provider this build does not know is
+        // incomplete instead: collecting it as "custom" would
+        // push a degraded blob over the future provider.
+        BOOL incomplete = savedProvider.length > 0 &&
+            ![LCUpdaterTranslationProviders()
+                containsObject:savedProvider.lowercaseString];
         for (NSString *candidate in
              LCUpdaterTranslationProviders()) {
             NSDictionary *entry = captured[candidate];
@@ -1741,8 +1749,6 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
                 LCUpdaterTranslationAPIKeyReadUncached(entry);
             BOOL hasStored = apiKey.length > 0 ||
                 entry[@"fallback"] != nil ||
-                legacyFallback.length > 0 ||
-                legacyKeychainExists ||
                 LCKeychainItemExists(
                     LCKeychainAccountForProvider(candidate));
             if (!apiKey.length && hasStored) {

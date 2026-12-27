@@ -964,8 +964,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
-        LCUpdaterShowToastOnController(controller,
-            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
+        LCUpdaterShowRefreshResultToast(controller, snapshot);
     }];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -2412,8 +2411,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
-        LCUpdaterShowToastOnController(controller,
-            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
+        LCUpdaterShowRefreshResultToast(controller, snapshot);
     }];
 }
 // Per-source retry: reloads only this source and merges it into the snapshot,
@@ -2438,11 +2436,14 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                  snapshot.gitHubStatuses ?: @[]]) {
             if ([controller statusMatches:st]) { now = st; break; }
         }
-        BOOL ok = now && !now.errorMessage.length;
+        // Cache-served is not a clean refresh either.
+        BOOL ok = now && !now.errorMessage.length && !now.usedCache;
         LCUpdaterNotifyHaptic(ok);
         LCUpdaterShowToastOnController(controller,
             ok ? LCLocalized(@"Refreshed")
-               : (now.errorMessage ?: LCLocalized(@"Refreshed")),
+               : (now.errorMessage.length ? now.errorMessage
+                   : (LCUpdaterSourceWarningText(snapshot, nil)
+                      ?: LCLocalized(@"Refresh failed"))),
             ok ? LCUpdaterToastStyleSuccess
                : LCUpdaterToastStyleWarning);
     }];

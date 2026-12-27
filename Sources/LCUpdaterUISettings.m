@@ -680,8 +680,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (indexPath.section == 0 && indexPath.row == 0) {
         // Master switch, default off: while off there is no
-        // auto-translation and no Translate entry anywhere;
-        // provider/key/model below stay editable and retained.
+        // auto-translation and no Translate entry anywhere,
+        // and the provider/key/base/model rows below are
+        // disabled (values retained) so a disabled feature
+        // cannot fire model fetches or key edits.
         LCUpdaterSetCellIconTile(cell, @"character.bubble",
                                  [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"Enable Translation");
@@ -722,9 +724,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             // Placeholder until the off-main probe lands;
             // it reloads this row on arrival.
             cell.detailTextLabel.text = nil;
-            return cell;
-        }
-        switch ((LCUpdaterTranslationStoredKeyState)
+        } else switch ((LCUpdaterTranslationStoredKeyState)
                     _cachedAPIKeyStoredState.integerValue) {
             case LCUpdaterTranslationStoredKeyStateUsable:
                 cell.detailTextLabel.text = LCLocalized(@"Saved");
@@ -770,6 +770,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ? UITableViewCellSelectionStyleNone
             : UITableViewCellSelectionStyleDefault;
     }
+    if (indexPath.section == 0 && indexPath.row > 0 &&
+        !LCUpdaterTranslationEnabled()) {
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.textColor =
+            [UIColor tertiaryLabelColor];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
     return cell;
 }
 
@@ -805,7 +813,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// Fetch /models with the saved key and let the user pick; falls
 /// back to manual entry when the list cannot be loaded.
 - (void)pickModel {
-    if (_fetchingModels) {
+    if (_fetchingModels || !LCUpdaterTranslationEnabled()) {
         return;
     }
     // Key read off-main (Keychain); _fetchingModels guards
@@ -871,6 +879,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         controller->_fetchingModels = NO;
         [controller.tableView reloadData];
+        if (!LCUpdaterTranslationEnabled()) {
+            // Switched off mid-fetch: do not present the
+            // picker for a disabled feature.
+            return;
+        }
         if (![LCUpdaterTranslationProvider() isEqualToString:providerAtStart] ||
             ![LCUpdaterTranslationBaseURL() ?: @""
                 isEqualToString:baseAtStart ?: @""]) {
@@ -1152,6 +1165,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.row == 0) {
         return; // Enable Translation switch row
+    }
+    if (!LCUpdaterTranslationEnabled()) {
+        return; // dependent rows disabled while switch is off
     }
     if (indexPath.row == 1) {
         NSArray<NSString *> *providers = LCUpdaterTranslationProviders();
@@ -3223,14 +3239,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                    dispatch_get_main_queue(), ^{
         LCUpdaterTokenViewController *controller = weakSelf;
         if (controller && controller->_checkingUpdate) {
-            LCUpdaterShowToastOnController(controller,
+            LCUpdaterShowToastOnControllerWithOperation(controller,
                 LCLocalized(@"Checking for Updates…"),
-                LCUpdaterToastStyleProgress);
+                LCUpdaterToastStyleProgress,
+                @"plugin-update-check");
         }
     });
     [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:YES completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
         LCUpdaterTokenViewController *controller = weakSelf;
         if (!controller) {
+            LCUpdaterToastEndProgress(@"plugin-update-check");
             return;
         }
         controller->_checkingUpdate = NO;
@@ -3242,10 +3260,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [controller.tableView reloadData];
             // Header status already shows the failure;
             // toast the reason instead of a duplicate card.
-            LCUpdaterShowToastOnController(controller,
+            LCUpdaterShowToastOnControllerWithOperation(controller,
                 LCUpdaterLocalizedErrorMessage(error) ?:
                     LCLocalized(@"Update Check Failed"),
-                LCUpdaterToastStyleWarning);
+                LCUpdaterToastStyleWarning,
+                @"plugin-update-check");
             return;
         }
         controller->_lastCheckFailed = NO;
@@ -3256,6 +3275,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 : LCLocalizedFormat(@"Version %@ is available.", info.version);
             [controller refreshHeaderCard];
             [controller.tableView reloadData];
+            LCUpdaterToastEndProgress(@"plugin-update-check");
             LCUpdaterPresentPluginUpdate(controller);
             return;
         }
@@ -3265,9 +3285,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [controller.tableView reloadData];
         // Short toast: the full version (a long dev string)
         // already sits in the Settings header card.
-        LCUpdaterShowToastOnController(controller,
+        LCUpdaterShowToastOnControllerWithOperation(controller,
             LCLocalized(@"Up to date"),
-            LCUpdaterToastStyleSuccess);
+            LCUpdaterToastStyleSuccess,
+            @"plugin-update-check");
     }];
 }
 /// Diagnostics bundle: preview what is included first (card sheet,

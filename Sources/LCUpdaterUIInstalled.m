@@ -1589,10 +1589,25 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
             }
             return;
         }
-        strongSelf->_warningToastOffWindowRetries = 0;
-        strongSelf->_lastWarningToastText = [current copy];
-        strongSelf->_lastWarningToastAt = [NSDate date];
-        LCUpdaterShowToast(strongSelf.view, current);
+        // Bookkeeping only once actually shown: recording
+        // before the toast queued/blocked/dropped marked
+        // an unseen warning as warned (same text then
+        // suppressed for the page's lifetime). Dropped:
+        // retry, bounded like the off-window path.
+        NSString *shownText = [current copy];
+        LCUpdaterShowToastStyledWithOperation(
+            strongSelf.view, current, LCUpdaterToastStyleWarning,
+            nil, ^(BOOL shown) {
+            typeof(self) page = weakSelf;
+            if (!page) { return; }
+            if (shown) {
+                page->_warningToastOffWindowRetries = 0;
+                page->_lastWarningToastText = shownText;
+                page->_lastWarningToastAt = [NSDate date];
+            } else if (++page->_warningToastOffWindowRetries <= 20) {
+                [page scheduleSourceWarningToast];
+            }
+        });
     });
 }
 - (void)refreshWarningHeader {
@@ -2205,8 +2220,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
-        LCUpdaterShowToastOnController(controller,
-            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
+        LCUpdaterShowRefreshResultToast(controller, snapshot);
     }];
 }
 #pragma mark - Item presentation
@@ -2986,6 +3000,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *_displayMap;
     NSMutableArray<NSNumber *> *_sections;
     BOOL _searchingGitHub;
+    /// Bind-picker scan/present in flight: double-tapping
+    /// the row stacked two scans and two pickers/alerts.
+    BOOL _bindPickerInFlight;
     LCUpdaterDescriptionTranslator *_descriptionTranslator;
     /// Archived previous version for one-tap rollback, refreshed
     /// with the snapshot and on archive changes. Nil hides the row
@@ -4526,6 +4543,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 /// candidate → confirm; several → pick; none → manual entry of a GitHub
 /// repo or JSON source URL.
 - (void)showBindPickerForApp:(LCInstalledApp *)app indexPath:(NSIndexPath *)indexPath {
+    if (_bindPickerInFlight || !app) {
+        return;
+    }
+    _bindPickerInFlight = YES;
     [self showBindPickerForApp:app indexPath:indexPath
                        attempt:0 coveredRetries:0];
 }
@@ -4550,6 +4571,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     NSMutableArray<LCSourceApp *> *candidates = [NSMutableArray array];
     for (LCSourceApp *sourceApp in library) {
         BOOL sameID = sourceApp.bundleIdentifier.length &&
+            app.bundleIdentifier.length &&
             [sourceApp.bundleIdentifier caseInsensitiveCompare:app.bundleIdentifier] == NSOrderedSame;
         BOOL sameName = wantedName.length && [LCBindNormalizedName(sourceApp.name) isEqualToString:wantedName];
         // Name-matched listings with no declared bundle are
@@ -4592,7 +4614,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         LCUpdaterInstalledManageViewController *controller = weakSelf;
-        if (!controller || !controller.view.window) {
+        if (!controller) {
+            return;
+        }
+        if (!controller.view.window) {
+            controller->_bindPickerInFlight = NO;
             return;
         }
         if (!LCUpdaterHostIsVisibleTop(controller) ||
@@ -4602,6 +4628,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             // alone let the picker push/present over the
             // covering page. Wait bounded (~9s) for the
             // page to surface, then drop the stale intent.
+            if (coveredRetries >= 20) {
+                controller->_bindPickerInFlight = NO;
+            }
             if (coveredRetries < 20) {
                 // Poll visibility only; rescan once the
                 // page surfaces, not per poll.
@@ -4625,6 +4654,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                               coveredRetries:0];
             return;
         }
+        // Terminal presentation: release the guard first so
+        // a later tap (after this picker/alert resolves)
+        // can start a fresh scan.
+        controller->_bindPickerInFlight = NO;
         if (candidates.count == 0 && !hasBinding) {
             [controller showManualBindEntryForApp:app];
             return;
@@ -4640,8 +4673,13 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             ^(NSInteger index) {
             LCUpdaterInstalledManageViewController *host = weakSelf;
             if (!host) return;
-            if (index >= (NSInteger)candidates.count) [host showManualBindEntryForApp:app];
-            else [host confirmBindApp:app toSourceApp:candidates[(NSUInteger)index]];
+            if (index == (NSInteger)candidates.count) {
+                [host showManualBindEntryForApp:app];
+            } else if (index >= 0 &&
+                       index < (NSInteger)candidates.count) {
+                [host confirmBindApp:app
+                         toSourceApp:candidates[(NSUInteger)index]];
+            }
         });
     });
     });
@@ -4656,7 +4694,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                    dispatch_get_main_queue(), ^{
         LCUpdaterInstalledManageViewController *controller =
             weakSelf;
-        if (!controller || !controller.view.window) {
+        if (!controller) {
+            return;
+        }
+        if (!controller.view.window) {
+            controller->_bindPickerInFlight = NO;
             return;
         }
         if (!LCUpdaterHostIsVisibleTop(controller) ||
@@ -4667,6 +4709,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                                           attempt:attempt
                                    coveredRetries:
                                        coveredRetries + 1];
+            } else {
+                controller->_bindPickerInFlight = NO;
             }
             return;
         }
