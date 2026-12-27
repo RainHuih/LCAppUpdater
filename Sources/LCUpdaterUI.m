@@ -3095,10 +3095,22 @@ NSString *LCFormatDateTime(NSDate *date) {
 /// (hours:minutes, no seconds) stay untouched for release dates.
 static NSString *LCFormatRefreshDateTime(NSDate *date) {
     if (!date) { return nil; }
+    // Cached per locale+zone like LCDateFormatterForStyle:
+    // alloc + dateFormatFromTemplate per call is the slow
+    // part. Main-thread only, like every caller.
+    static NSDateFormatter *fmt;
+    static NSString *fmtKey;
     NSLocale *locale = LCUpdaterUILocale();
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.locale = locale;
-    fmt.dateFormat = [NSDateFormatter dateFormatFromTemplate:@"MMM d HH:mm:ss" options:0 locale:locale];
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+        locale.localeIdentifier, NSTimeZone.localTimeZone.name];
+    if (!fmt || ![fmtKey isEqualToString:key]) {
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = locale;
+        fmt.dateFormat = [NSDateFormatter
+            dateFormatFromTemplate:@"MMM d HH:mm:ss"
+                           options:0 locale:locale];
+        fmtKey = key;
+    }
     return [fmt stringFromDate:date];
 }
 
@@ -4489,6 +4501,7 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
 }
 
 - (void)deliverImage:(UIImage *)image toBlocks:(NSArray *)blocks {
+    if (!blocks.count) { return; }
     dispatch_async(dispatch_get_main_queue(), ^{
         for (void (^block)(UIImage *) in blocks) {
             block(image);
@@ -4639,9 +4652,17 @@ static const NSUInteger kIconNegativeCacheMaxEntries = 512;
                     [self recordIconFailureForKey:key];
                 }
                 if (thumbnailData.length) {
-                    [thumbnailData
-                        writeToFile:[self diskPathForKey:key]
-                         atomically:YES];
+                    // Atomic write+rename on the serial IO
+                    // (_pruneQueue) queue, not _queue: admission
+                    // and cache hits must not queue behind disk.
+                    // FIFO there also orders this write before
+                    // any later stat of the same key.
+                    NSString *writePath =
+                        [self diskPathForKey:key];
+                    dispatch_async(self->_pruneQueue, ^{
+                        [thumbnailData writeToFile:writePath
+                                        atomically:YES];
+                    });
                     // Prune enumerates+stats the cache; it runs
                     // coalesced on its own queue (see
                     // schedulePruneDiskCache), requested every
@@ -4809,17 +4830,40 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
         }
         self->_pending[key] = waiters;
         NSString *diskPath = [self diskPathForKey:key];
-        NSDictionary *attrs = [[NSFileManager defaultManager]
-            attributesOfItemAtPath:diskPath error:nil];
-        unsigned long long diskSize =
-            [attrs[NSFileSize] unsignedLongLongValue];
-        if (diskSize > kIconMaxBodyBytes) {
-            // Oversized legacy entry: drop it instead of
-            // re-stating it on every display.
-            [[NSFileManager defaultManager]
-                removeItemAtPath:diskPath error:nil];
-            diskSize = 0;
-        }
+        // Stat (and oversized-entry removal) on the serial
+        // IO queue, not _queue; pending is already registered
+        // so repeat displays coalesce while this runs, and
+        // FIFO orders it after any queued write of this key.
+        dispatch_async(self->_pruneQueue, ^{
+            NSDictionary *attrs = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:diskPath error:nil];
+            unsigned long long diskSize =
+                [attrs[NSFileSize] unsignedLongLongValue];
+            if (diskSize > kIconMaxBodyBytes) {
+                // Oversized legacy entry: drop it instead of
+                // re-stating it on every display.
+                [[NSFileManager defaultManager]
+                    removeItemAtPath:diskPath error:nil];
+                diskSize = 0;
+            }
+            dispatch_async(self->_queue, ^{
+                if (!self->_pending[key]) {
+                    return;
+                }
+                [self continueIconLoadForKey:key
+                                         url:url
+                                    diskPath:diskPath
+                                    diskSize:diskSize];
+            });
+        });
+    });
+}
+
+/// Disk-check continuation. _queue only.
+- (void)continueIconLoadForKey:(NSString *)key
+                           url:(NSURL *)url
+                      diskPath:(NSString *)diskPath
+                      diskSize:(unsigned long long)diskSize {
         if (diskSize > 0) {
             // Read + decode under decode admission (cap +
             // LIFO), not on _queue (which admits downloads)
@@ -4854,9 +4898,13 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
                     }
                     // Corrupt legacy entry: drop it instead
                     // of re-decoding it on every display,
-                    // then fetch over the network.
-                    [[NSFileManager defaultManager]
-                        removeItemAtPath:diskPath error:nil];
+                    // then fetch over the network. Removal
+                    // on the IO queue, ordered before any
+                    // rewrite of this key.
+                    dispatch_async(self->_pruneQueue, ^{
+                        [[NSFileManager defaultManager]
+                            removeItemAtPath:diskPath error:nil];
+                    });
                     [self queueOrStartIconDownloadForKey:key
                                                      url:url];
                 });
@@ -4868,7 +4916,6 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
             return;
         }
         [self queueOrStartIconDownloadForKey:key url:url];
-    });
 }
 
 #pragma mark - NSURLSessionDataDelegate (icon downloads)
@@ -7015,7 +7062,27 @@ static void LCUpdaterSweepExpiredPendingOutcomes(void) {
     if (discarded) { LCUpdaterReconcileAfterPendingDiscard(); }
 }
 /// Reconstruct an outcome after process death from its record.
+static void LCUpdaterPresentPersistedPendingOutcomeSync(
+    NSDictionary *record);
+/// Archive/installed re-checks scan on the manager queue
+/// (dispatch_sync) and disk: off-main with exact semantics,
+/// UI hops back to main inside. The caller's transfer pin
+/// stays held until the sync body has queued the confirm
+/// (which takes its own pin) or the failure card.
 static void LCUpdaterPresentPersistedPendingOutcome(
+    NSDictionary *record) {
+    NSString *archivePath = record[@"archivePath"];
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterPresentPersistedPendingOutcomeSync(record);
+        if ([archivePath isKindOfClass:[NSString class]] &&
+            archivePath.length) {
+            [[LCUpdaterAppDownloadManager sharedManager]
+                endConfirmPresentingForArchiveAtPath:archivePath];
+        }
+    });
+}
+static void LCUpdaterPresentPersistedPendingOutcomeSync(
     NSDictionary *record) {
     NSString *appName = record[@"appName"];
     // Display version (absoluteVersion/asset suffix) for the
@@ -7030,7 +7097,7 @@ static void LCUpdaterPresentPersistedPendingOutcome(
     NSString *bundleIdentifier = record[@"bundleIdentifier"];
     NSString *archivePath = record[@"archivePath"];
     BOOL success = [record[@"success"] boolValue];
-    UIViewController *host = LCUpdaterHostTopViewController();
+    __block UIViewController *host = nil;
     if (success && [archivePath isKindOfClass:[NSString class]] &&
         [[NSFileManager defaultManager] fileExistsAtPath:archivePath]) {
         // Reconstructed confirm: declared version/build (not
@@ -7208,7 +7275,12 @@ static void LCUpdaterPresentPersistedPendingOutcome(
             declaredVersion.length ? declaredVersion : version,
             declaredBuild,
             &pollVersion, &pollBuild);
-        LCUpdaterConfirmInstallQueued(host, YES, appName,
+        // Queue on main synchronously (from the global
+        // queue): the confirm takes its own archive pin
+        // inside, before the caller ends the transfer pin.
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            host = LCUpdaterHostTopViewController();
+            LCUpdaterConfirmInstallQueued(host, YES, appName,
             fromVersion,
             version, nil, nil,
             LCLocalized(@"Install"), nil, nil, archivePath,
@@ -7246,6 +7318,7 @@ static void LCUpdaterPresentPersistedPendingOutcome(
                     LCUpdaterReleasePersistedBackup(record);
                 }
             });
+        });
         return;
     }
     NSString *message = record[@"message"];
@@ -7256,6 +7329,8 @@ static void LCUpdaterPresentPersistedPendingOutcome(
             : LCLocalized(@"Download Failed");
     }
     LCUpdaterReleasePersistedBackup(record);
+    dispatch_sync(dispatch_get_main_queue(), ^{
+    host = LCUpdaterHostTopViewController();
     UIAlertController *card = [UIAlertController
         alertControllerWithTitle:success
             ? LCLocalized(@"Download Failed")
@@ -7267,6 +7342,7 @@ static void LCUpdaterPresentPersistedPendingOutcome(
         actionWithTitle:LCLocalized(@"OK")
                   style:UIAlertActionStyleDefault handler:nil]];
     LCUpdaterPresentResult(host, card);
+    });
 }
 static NSMutableDictionary<NSString *, NSArray *> *
 LCUpdaterPendingDownloadOutcomes(void) {
@@ -7328,12 +7404,9 @@ LCUpdaterPendingDownloadOutcomes(void) {
                 !LCUpdaterPendingDownloadOutcomeExpired(
                     [record[@"createdAt"] doubleValue],
                     [NSDate date].timeIntervalSince1970)) {
+                // Pin ownership transfers to the async
+                // presenter; it ends the pin after queueing.
                 LCUpdaterPresentPersistedPendingOutcome(record);
-                if (tapArchivePath.length) {
-                    [[LCUpdaterAppDownloadManager sharedManager]
-                        endConfirmPresentingForArchiveAtPath:
-                            tapArchivePath];
-                }
                 return;
             }
             if (tapArchivePath.length) {
@@ -7819,10 +7892,18 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     // the top host) instead of being dropped.
                     // Re-read the installed version now: this
                     // presentation may be up to 24h after the
-                    // flow captured fromVersion (#32).
-                    LCUpdaterRefreshFlowInstalledState(
-                        state, bundleIdentifier,
-                        actualVersion, actualBuild, fileURL.path);
+                    // flow captured fromVersion (#32). The
+                    // re-check scans archives on the manager
+                    // queue (dispatch_sync): off-main, exact
+                    // result, then present on main.
+                    dispatch_async(dispatch_get_global_queue(
+                                       QOS_CLASS_USER_INITIATED, 0), ^{
+                        LCUpdaterRefreshFlowInstalledState(
+                            state, bundleIdentifier,
+                            actualVersion, actualBuild,
+                            fileURL.path);
+                        dispatch_async(
+                            dispatch_get_main_queue(), ^{
                     LCUpdaterConfirmInstallQueued(
                         LCUpdaterHostTopViewController() ?: weakHost,
                         YES, appName, state.fromVersion,
@@ -7836,18 +7917,24 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                             }, ^{
                         LCUpdaterReleaseFlowBackup(state);
                     });
+                        });
+                    });
                 };
                 LCUpdaterDismissWaitingAlert(alert, ^{
                     dispatch_async(dispatch_get_global_queue(
                                        QOS_CLASS_USER_INITIATED, 0), ^{
                         LCUpdaterIPAInfo *info =
                             LCUpdaterReadIPAInfo(fileURL.path);
+                        // Backup re-check scans archives
+                        // (dispatch_sync manager queue): run
+                        // it here off-main, exact semantics,
+                        // main only reads the settled state.
+                        LCUpdaterApplyPostDownloadBackup(
+                            state, info, bundleIdentifier,
+                            fileURL.path);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             actualVersion = info.version;
                             actualBuild = info.buildVersion;
-                            LCUpdaterApplyPostDownloadBackup(
-                                state, info, bundleIdentifier,
-                                fileURL.path);
                             if (handleBundleMismatch(fileURL.path,
                                                      info)) {
                                 return;
@@ -7971,9 +8058,13 @@ static void LCUpdaterDownloadThenInstallAttempt(
         void (^presentArchivedConfirm)(void) = ^{
             // Re-read the installed version at presentation
             // (background outcome may be up to 24h old, #32).
-            LCUpdaterRefreshFlowInstalledState(
-                state, bundleIdentifier,
-                actualVersion, actualBuild, archived.path);
+            // Archive scan off-main (exact), present on main.
+            dispatch_async(dispatch_get_global_queue(
+                               QOS_CLASS_USER_INITIATED, 0), ^{
+                LCUpdaterRefreshFlowInstalledState(
+                    state, bundleIdentifier,
+                    actualVersion, actualBuild, archived.path);
+                dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterConfirmInstallQueued(
                 LCUpdaterHostTopViewController() ?: weakHost,
                 YES, appName, state.fromVersion,
@@ -7986,6 +8077,8 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                         installArchived(actualBundleIdentifier);
                                     }, ^{
                 LCUpdaterReleaseFlowBackup(state);
+            });
+                });
             });
         };
         void (^proceed)(void) = ^{
@@ -8003,12 +8096,16 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                        QOS_CLASS_USER_INITIATED, 0), ^{
                         LCUpdaterIPAInfo *info =
                             LCUpdaterReadIPAInfo(archived.path);
+                        // Backup re-check scans archives
+                        // (dispatch_sync manager queue): run
+                        // it here off-main, exact semantics,
+                        // main only reads the settled state.
+                        LCUpdaterApplyPostDownloadBackup(
+                            state, info, bundleIdentifier,
+                            archived.path);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             actualVersion = info.version;
                             actualBuild = info.buildVersion;
-                            LCUpdaterApplyPostDownloadBackup(
-                                state, info, bundleIdentifier,
-                                archived.path);
                             if (handleBundleMismatch(archived.path,
                                                      info)) {
                                 return;

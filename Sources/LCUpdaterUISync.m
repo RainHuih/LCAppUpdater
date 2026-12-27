@@ -50,12 +50,22 @@ static NSString *LCSyncDeviceLabel(void) {
 /// medium-style LCFormatDateTime wrapped to two lines once the
 /// device label was appended.
 static NSString *LCSyncShortDateTime(NSDate *date) {
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.locale = LCUpdaterUILocale();
-    fmt.dateFormat = [NSDateFormatter
-        dateFormatFromTemplate:@"MMM d j:mm"
-                       options:0
-                        locale:fmt.locale];
+    // Cached per locale+zone (main-thread cell path):
+    // alloc + dateFormatFromTemplate per configure is slow.
+    static NSDateFormatter *fmt;
+    static NSString *fmtKey;
+    NSLocale *locale = LCUpdaterUILocale();
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+        locale.localeIdentifier, NSTimeZone.localTimeZone.name];
+    if (!fmt || ![fmtKey isEqualToString:key]) {
+        fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = locale;
+        fmt.dateFormat = [NSDateFormatter
+            dateFormatFromTemplate:@"MMM d j:mm"
+                           options:0
+                            locale:locale];
+        fmtKey = key;
+    }
     return [fmt stringFromDate:date];
 }
 

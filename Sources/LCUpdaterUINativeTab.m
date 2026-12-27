@@ -2233,7 +2233,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         [weakSelf badgePollTick];
     }];
     timer.tolerance = 0.5;
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSDefaultRunLoopMode];
     _badgePollTimer = timer;
 }
 

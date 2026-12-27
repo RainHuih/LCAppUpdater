@@ -72,6 +72,19 @@ static NSData *LCUpdaterLogLineData(NSString *line) {
     return result;
 }
 
+/// Cached append handle + tracked size. Log queue only:
+/// every access below runs there, so no locking. Closed
+/// before trim-rewrite and clear (both replace/remove the
+/// file; writing through a stale handle would land in an
+/// unlinked inode), reopened lazily on the next append.
+static NSFileHandle *LCUpdaterLogHandle;
+static unsigned long long LCUpdaterLogHandleSize;
+static void LCUpdaterLogCloseHandle(void) {
+    [LCUpdaterLogHandle closeFile];
+    LCUpdaterLogHandle = nil;
+    LCUpdaterLogHandleSize = 0;
+}
+
 void LCUpdaterLog(NSString *format, ...) {
     if (!format.length) {
         return;
@@ -100,26 +113,37 @@ void LCUpdaterLog(NSString *format, ...) {
         // queue and any synchronous contents read behind it.
         // Only a line that would cross the cap pays the
         // read+trim+rewrite.
-        NSFileHandle *handle =
-            [NSFileHandle fileHandleForWritingAtPath:url.path];
-        unsigned long long size = 0;
-        if (handle) {
-            @try {
-                size = [handle seekToEndOfFile];
-            } @catch (__unused NSException *exception) {
-                size = LCUpdaterLogMaxBytes;
+        if (!LCUpdaterLogHandle) {
+            if (![[NSFileManager defaultManager]
+                    fileExistsAtPath:url.path]) {
+                [[NSFileManager defaultManager]
+                    createFileAtPath:url.path
+                            contents:nil attributes:nil];
+            }
+            LCUpdaterLogHandle =
+                [NSFileHandle fileHandleForWritingAtPath:url.path];
+            LCUpdaterLogHandleSize = 0;
+            if (LCUpdaterLogHandle) {
+                @try {
+                    LCUpdaterLogHandleSize =
+                        [LCUpdaterLogHandle seekToEndOfFile];
+                } @catch (__unused NSException *exception) {
+                    LCUpdaterLogHandleSize = LCUpdaterLogMaxBytes;
+                }
             }
         }
-        if (handle && size + lineData.length <= LCUpdaterLogMaxBytes) {
+        if (LCUpdaterLogHandle &&
+            LCUpdaterLogHandleSize + lineData.length <=
+                LCUpdaterLogMaxBytes) {
             @try {
-                [handle writeData:lineData];
-                [handle closeFile];
+                [LCUpdaterLogHandle writeData:lineData];
+                LCUpdaterLogHandleSize += lineData.length;
                 return;
             } @catch (__unused NSException *exception) {
                 // Fall through to the rewrite path.
             }
         }
-        [handle closeFile];
+        LCUpdaterLogCloseHandle();
         NSData *existing = LCUpdaterLogDataAfterTrimming(
             [NSData dataWithContentsOfURL:url],
             lineData.length,
@@ -158,6 +182,7 @@ void LCUpdaterLogClear(void) {
     // log. Off-queue removal let a queued append rewrite the
     // cleared lines back.
     dispatch_sync(LCUpdaterLogQueue(), ^{
+        LCUpdaterLogCloseHandle();
         [[NSFileManager defaultManager]
             removeItemAtURL:LCUpdaterLogFileURL() error:nil];
     });
@@ -187,6 +212,7 @@ void LCUpdaterLogContentsAsync(
 
 void LCUpdaterLogClearAsync(void (^ _Nullable completion)(void)) {
     dispatch_async(LCUpdaterLogQueue(), ^{
+        LCUpdaterLogCloseHandle();
         [[NSFileManager defaultManager]
             removeItemAtURL:LCUpdaterLogFileURL() error:nil];
         if (completion) {
