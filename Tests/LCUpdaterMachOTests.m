@@ -37,6 +37,11 @@ static NSMutableData *LCThinMachO(uint32_t cputype, uint32_t filetype) {
     LCWriteU32(data, 0, kMHMagic64);
     LCWriteU32(data, 4, cputype);
     LCWriteU32(data, 12, filetype);
+    // One LC_SEGMENT_64 load command (72 bytes).
+    LCWriteU32(data, 16, 1);
+    LCWriteU32(data, 20, 72);
+    LCWriteU32(data, 32, 0x19);
+    LCWriteU32(data, 36, 72);
     return data;
 }
 
@@ -61,22 +66,25 @@ static NSMutableData *LCFatMachO(uint32_t cputype, uint32_t filetype, BOOL break
 /// same slice bytes (skipped by the sniffer).
 static NSMutableData *LCFatMachOWithArchCount(uint32_t archCount) {
     NSUInteger headerSize = 8 + (NSUInteger)archCount * 20;
-    NSUInteger sliceOffset = (headerSize + 4095) / 4096 * 4096;
+    NSUInteger firstSlice = (headerSize + 4095) / 4096 * 4096;
     NSUInteger sliceSize = 512;
-    NSMutableData *data = [NSMutableData dataWithLength:sliceOffset + sliceSize];
+    NSUInteger total = firstSlice + (NSUInteger)archCount * 4096;
+    NSMutableData *data = [NSMutableData dataWithLength:total];
     LCWriteU32BE(data, 0, kFatMagic);
     LCWriteU32BE(data, 4, archCount);
     for (uint32_t i = 0; i < archCount; i++) {
         NSUInteger base = 8 + (NSUInteger)i * 20;
+        NSUInteger sliceOffset = firstSlice + (NSUInteger)i * 4096;
         LCWriteU32BE(data, base, i == 0 ? kCPUTypeARM64 : kCPUTypeX8664);
         LCWriteU32BE(data, base + 4, 0);
         LCWriteU32BE(data, base + 8, (uint32_t)sliceOffset);
         LCWriteU32BE(data, base + 12, (uint32_t)sliceSize);
         LCWriteU32BE(data, base + 16, 12);
+        NSMutableData *slice = LCThinMachO(
+            i == 0 ? kCPUTypeARM64 : kCPUTypeX8664, kMHDylib);
+        [data replaceBytesInRange:NSMakeRange(sliceOffset, slice.length)
+                        withBytes:slice.bytes length:slice.length];
     }
-    NSMutableData *slice = LCThinMachO(kCPUTypeARM64, kMHDylib);
-    [data replaceBytesInRange:NSMakeRange(sliceOffset, slice.length)
-                    withBytes:slice.bytes length:slice.length];
     return data;
 }
 
@@ -377,6 +385,61 @@ int main(void) {
         failures += LCFail(@"fat 65 archs rejected");
     } else {
         failures += LCPass(@"fat 65 archs rejected");
+    }
+    {
+        // Header alone (no load commands) is not a dylib.
+        NSMutableData *bare = LCThinMachO(kCPUTypeARM64, kMHDylib);
+        LCWriteU32(bare, 16, 0);
+        LCWriteU32(bare, 20, 0);
+        if (LCUpdaterDataIsMachODylib(bare)) {
+            failures += LCFail(@"thin header without load commands rejected");
+        } else {
+            failures += LCPass(@"thin header without load commands rejected");
+        }
+        // Unaligned / overrunning cmdsize chain rejected.
+        NSMutableData *badChain = LCThinMachO(kCPUTypeARM64, kMHDylib);
+        LCWriteU32(badChain, 36, 76);
+        if (LCUpdaterDataIsMachODylib(badChain)) {
+            failures += LCFail(@"cmdsize not ending at sizeofcmds rejected");
+        } else {
+            failures += LCPass(@"cmdsize not ending at sizeofcmds rejected");
+        }
+        // Overlapping fat slices rejected even with a valid
+        // arm64 slice among them.
+        NSMutableData *overlap = LCFatMachOWithArchCount(2);
+        LCWriteU32BE(overlap, 8 + 20 + 8, 4096);
+        if (LCUpdaterDataIsMachODylib(overlap)) {
+            failures += LCFail(@"overlapping fat slices rejected");
+        } else {
+            failures += LCPass(@"overlapping fat slices rejected");
+        }
+        // fat64, both storages: BE (lipo) and LE (cigam64,
+        // low word first).
+        for (int le = 0; le < 2; le++) {
+            NSMutableData *fat64 = [NSMutableData dataWithLength:4096 + 512];
+            void (^write)(NSUInteger, uint32_t) = ^(NSUInteger off, uint32_t v) {
+                if (le) { LCWriteU32(fat64, off, v); }
+                else { LCWriteU32BE(fat64, off, v); }
+            };
+            write(0, 0xcafebabf);
+            write(4, 1);
+            write(8, kCPUTypeARM64);
+            write(12, 0);
+            // u64 word order follows storage: BE high
+            // word first, LE low word first.
+            write(16, le ? 4096 : 0); write(20, le ? 0 : 4096);
+            write(24, le ? 512 : 0);  write(28, le ? 0 : 512);
+            write(32, 12);                    // align
+            write(36, 0);                     // reserved
+            NSMutableData *slice = LCThinMachO(kCPUTypeARM64, kMHDylib);
+            [fat64 replaceBytesInRange:NSMakeRange(4096, slice.length)
+                             withBytes:slice.bytes length:slice.length];
+            if (!LCUpdaterDataIsMachODylib(fat64)) {
+                failures += LCFail(le ? @"fat64 LE dylib" : @"fat64 BE dylib");
+            } else {
+                failures += LCPass(le ? @"fat64 LE dylib" : @"fat64 BE dylib");
+            }
+        }
     }
     {
         NSMutableData *huge = LCThinMachO(kCPUTypeARM64, kMHDylib);

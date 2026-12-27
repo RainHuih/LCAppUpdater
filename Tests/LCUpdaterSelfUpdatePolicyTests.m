@@ -92,6 +92,76 @@ int main(void) {
         CHECK(LCUpdaterAssetSHA256FromDigest(@42) == nil,
               "digest number rejected");
 
+        // Redirect origin confinement
+        CHECK(LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"http://192.168.1.5:8080/a.dylib"],
+                  [NSURL URLWithString:@"http://192.168.1.5:8080/b.dylib"]),
+              "http local same host/port redirect allowed");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"http://192.168.1.5/a.dylib"],
+                  [NSURL URLWithString:@"https://evil.example/a.dylib"]),
+              "http local cross-host https redirect refused");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"http://nas.local/a.dylib"],
+                  [NSURL URLWithString:@"http://192.168.1.9/a.dylib"]),
+              "http local cross-host http redirect refused");
+        CHECK(LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"http://nas.local/a.dylib"],
+                  [NSURL URLWithString:@"https://nas.local/a.dylib"]),
+              "http same-host https upgrade allowed");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"http://nas.local:8080/a.dylib"],
+                  [NSURL URLWithString:@"http://nas.local:9090/a.dylib"]),
+              "http same-host port change refused");
+        CHECK(LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"https://api.github.com/repos/o/r/releases/assets/1"],
+                  [NSURL URLWithString:@"https://objects.githubusercontent.com/x?sig=y"]),
+              "github api to asset host allowed");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"https://api.github.com/repos/o/r"],
+                  [NSURL URLWithString:@"https://evil.example/x"]),
+              "github api off-github refused");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"https://api.github.com/repos/o/r"],
+                  [NSURL URLWithString:@"https://api.github.com.evil.example/x"]),
+              "github lookalike refused");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"https://cdn.example/a.dylib"],
+                  [NSURL URLWithString:@"http://cdn.example/a.dylib"]),
+              "https downgrade refused");
+        CHECK(LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"https://cdn.example/a.dylib"],
+                  [NSURL URLWithString:@"https://mirror.example/a.dylib"]),
+              "https cross-host CDN allowed");
+        CHECK(!LCUpdaterSelfRedirectOriginAllowed(
+                  [NSURL URLWithString:@"https://cdn.example/a.dylib"],
+                  [NSURL URLWithString:@"https://user@mirror.example/a.dylib"]),
+              "redirect userinfo refused");
+
+        // Strict self file name / root
+        CHECK(LCUpdaterSelfUpdateDylibNameAllowed(
+                  @"LCAppUpdater.dylib"), "self exact name");
+        CHECK(LCUpdaterSelfUpdateDylibNameAllowed(
+                  @"LCAppUpdater (1).dylib"), "self duplicate name");
+        CHECK(!LCUpdaterSelfUpdateDylibNameAllowed(
+                  @"LCAppUpdaterEvil.dylib"), "self prefix name refused");
+        CHECK(!LCUpdaterSelfUpdateDylibNameAllowed(
+                  @"LCAppUpdater (1) copy.dylib"),
+              "self non-duplicate suffix refused");
+        CHECK(!LCUpdaterSelfUpdateDylibNameAllowed(
+                  @"LCAppUpdater ().dylib"), "self empty suffix refused");
+        CHECK(LCUpdaterSelfUpdatePathIsUnderRoot(
+                  @"/var/mobile/Containers/Data/Application/UUID/Documents/Tweaks/LCAppUpdater.dylib",
+                  @"/var/mobile/Containers/Data/Application/UUID/Documents/Tweaks"),
+              "path under host tweaks root");
+        CHECK(!LCUpdaterSelfUpdatePathIsUnderRoot(
+                  @"/var/mobile/Containers/Data/Application/GUEST/Documents/Tweaks/LCAppUpdater.dylib",
+                  @"/var/mobile/Containers/Data/Application/UUID/Documents/Tweaks"),
+              "guest tweaks path not under host root");
+        CHECK(!LCUpdaterSelfUpdatePathIsUnderRoot(
+                  @"/a/TweaksEvil/LCAppUpdater.dylib", @"/a/Tweaks"),
+              "root prefix needs component boundary");
+
         if (failures) {
             NSLog(@"%d self-update policy test(s) failed", failures);
             return 1;

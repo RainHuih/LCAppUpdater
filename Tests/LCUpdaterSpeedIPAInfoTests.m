@@ -3,12 +3,13 @@
 #import "LCUpdaterDownloadSpeedPolicy.h"
 #import "LCUpdaterIPAInfo.h"
 #include <math.h>
+#import <zlib.h>
 static int fails=0;
 #define CHECK(c) do{if(!(c)){fprintf(stderr, "FAIL: %s\n", #c);fails++;}}while(0)
 // Build a minimal stored-method zip with one entry.
 static NSData *MakeZip(NSString *name, NSData *data){
  NSMutableData *out=[NSMutableData data];
- uint32_t crc=0; // parser does not verify crc
+ uint32_t crc=(uint32_t)crc32(crc32(0L,Z_NULL,0),data.bytes,(uInt)data.length);
  struct __attribute__((packed)){uint32_t sig;uint16_t ver,flags,method,time,date;uint32_t crc,comp,uncomp;uint16_t nl,el;} lh={0x04034b50,20,0,0,0,0,crc,(uint32_t)data.length,(uint32_t)data.length,(uint16_t)name.length,0};
  [out appendBytes:&lh length:sizeof(lh)];[out appendData:[name dataUsingEncoding:NSUTF8StringEncoding]];[out appendData:data];
  NSUInteger cdOffset=out.length;
@@ -51,6 +52,11 @@ int main(void){@autoreleasepool{
  CHECK(LCUpdaterReadIPAInfo(path)==nil);
  [@"not a zip" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
  CHECK(LCUpdaterReadIPAInfo(path)==nil);
+ // CRC mismatch (corrupted stored plist) is malformed.
+ { NSMutableData *bad=[MakeZip(@"Payload/Example.app/Info.plist",pd) mutableCopy];
+   uint8_t *bytes=bad.mutableBytes; bytes[30+29+pd.length-1]^=0xFF; // last plist byte
+   [bad writeToFile:path atomically:YES];
+   CHECK(LCUpdaterReadIPAInfo(path)==nil); }
  // B4 identity verdicts.
  LCUpdaterIPAInfo *ident=[[LCUpdaterIPAInfo alloc]init];
  ident.bundleIdentifier=@"com.example.app"; ident.version=@"1.2.3"; ident.buildVersion=@"45";

@@ -317,6 +317,43 @@ int main(void) {
                   206, @"bytes 0-0/33554432", hugeChunk, 32 * MB),
               "chunk crafted geometry invalid");
 
+        // Persisted completed indices: strict integers only.
+        // 2.5 / "2.5" / -0.5 truncating into 2 / 0 would count
+        // a zero-filled chunk complete and finish with a hole.
+        NSSet<NSNumber *> *done =
+            LCUpdaterRangeCompletedChunkIndices(@[@0, @2], 4);
+        CHECK(done.count == 2 && [done containsObject:@2],
+              "completed indices valid");
+        CHECK(LCUpdaterRangeCompletedChunkIndices(@[], 4).count == 0,
+              "completed indices empty valid");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@2.5], 4),
+              "completed 2.5 rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@"2.5"], 4),
+              "completed string rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@"2"], 4),
+              "completed numeric string rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@-0.5], 4),
+              "completed -0.5 rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@-1], 4),
+              "completed negative rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@4], 4),
+              "completed out of range rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@1, @1.0], 4),
+              "completed duplicate rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@YES], 4),
+              "completed bool rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(@[@0, @1, @2, @3, @0], 4),
+              "completed over-count rejected");
+        CHECK(!LCUpdaterRangeCompletedChunkIndices(nil, 4) &&
+              !LCUpdaterRangeCompletedChunkIndices(@[@0], 0),
+              "completed nil/zero-plan rejected");
+        int64_t strict = 7;
+        CHECK(LCUpdaterRangeStrictInteger(@8388608, &strict) &&
+              strict == 8388608 &&
+              !LCUpdaterRangeStrictInteger(@8388608.5, &strict) &&
+              strict == 8388608,
+              "strict integer integral only, out untouched on fail");
+
         if (failures) {
             NSLog(@"%d range download policy test(s) failed", failures);
             return 1;
