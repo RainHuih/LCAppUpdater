@@ -337,21 +337,24 @@ static void TestCrypto(void) {
 
 static void TestMerge(void) {
     NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kSyncTestNow];
-    NSDictionary *localOld = Entry(@"source", @"s1", kSyncTestNow - 200, @"device-a",
-                                   @{@"url" : @"https://old.example"});
-    NSDictionary *remoteNew = Entry(@"source", @"s1", kSyncTestNow - 100, @"device-b",
-                                    @{@"url" : @"https://new.example"});
+    NSDictionary *localOld = Entry(
+        @"source", @"s1", kSyncTestNow - 200, @"device-a",
+        @{@"url" : @"https://example.com/feed.json", @"name" : @"old"});
+    NSDictionary *remoteNew = Entry(
+        @"source", @"s1", kSyncTestNow - 100, @"device-b",
+        @{@"url" : @"https://example.com/feed.json", @"name" : @"new"});
+    NSString *sourceID = LCUpdaterSyncSanitizedEntry(localOld)[@"id"];
     LCUpdaterSyncMergeResult *result =
         LCUpdaterSyncMergeEntries(@[ localOld ], @[ remoteNew ], now);
-    NSDictionary *winner = FindEntry(result.entries, @"source", @"s1");
-    CHECK([winner[@"value"][@"url"] isEqualToString:@"https://new.example"],
+    NSDictionary *winner = FindEntry(result.entries, @"source", sourceID);
+    CHECK([winner[@"value"][@"name"] isEqualToString:@"new"],
           "newer remote wins LWW");
     CHECK(!result.clockClamped && result.droppedEntryCount == 0,
           "clean merge flags");
 
     result = LCUpdaterSyncMergeEntries(@[ remoteNew ], @[ localOld ], now);
-    winner = FindEntry(result.entries, @"source", @"s1");
-    CHECK([winner[@"value"][@"url"] isEqualToString:@"https://new.example"],
+    winner = FindEntry(result.entries, @"source", sourceID);
+    CHECK([winner[@"value"][@"name"] isEqualToString:@"new"],
           "older remote loses LWW");
 
     // Same timestamp: greater deviceId wins from either side.
@@ -383,17 +386,18 @@ static void TestMerge(void) {
     // Tombstones.
     NSDictionary *live = Entry(@"source", @"s2", kSyncTestNow - 200, @"device-a",
                                @{@"url" : @"https://x.example"});
+    NSString *liveID = LCUpdaterSyncSanitizedEntry(live)[@"id"];
     NSDictionary *deletedNewer =
-        Tombstone(@"source", @"s2", kSyncTestNow - 100, @"device-b");
+        Tombstone(@"source", liveID, kSyncTestNow - 100, @"device-b");
     result = LCUpdaterSyncMergeEntries(@[ live ], @[ deletedNewer ], now);
-    winner = FindEntry(result.entries, @"source", @"s2");
+    winner = FindEntry(result.entries, @"source", liveID);
     CHECK([winner[@"deleted"] boolValue] && winner[@"value"] == nil,
           "newer tombstone wins and carries no value");
 
     NSDictionary *deletedOlder =
-        Tombstone(@"source", @"s2", kSyncTestNow - 300, @"device-b");
+        Tombstone(@"source", liveID, kSyncTestNow - 300, @"device-b");
     result = LCUpdaterSyncMergeEntries(@[ live ], @[ deletedOlder ], now);
-    winner = FindEntry(result.entries, @"source", @"s2");
+    winner = FindEntry(result.entries, @"source", liveID);
     CHECK(winner[@"deleted"] == nil && winner[@"value"] != nil,
           "older tombstone loses to live entry");
 
@@ -402,12 +406,16 @@ static void TestMerge(void) {
     NSDictionary *liveTie = Entry(@"source", @"s2", kSyncTestNow - 100,
                                   @"device-z", @{@"url" : @"https://x.example"});
     NSDictionary *deletedTie =
-        Tombstone(@"source", @"s2", kSyncTestNow - 100, @"device-a");
+        Tombstone(@"source", liveID, kSyncTestNow - 100, @"device-a");
     result = LCUpdaterSyncMergeEntries(@[ liveTie ], @[ deletedTie ], now);
-    CHECK([FindEntry(result.entries, @"source", @"s2")[@"deleted"] boolValue],
+    CHECK(result.entries.count == 1 &&
+              [FindEntry(result.entries, @"source", liveID)[@"deleted"]
+                  boolValue],
           "same-second tombstone beats live");
     result = LCUpdaterSyncMergeEntries(@[ deletedTie ], @[ liveTie ], now);
-    CHECK([FindEntry(result.entries, @"source", @"s2")[@"deleted"] boolValue],
+    CHECK(result.entries.count == 1 &&
+              [FindEntry(result.entries, @"source", liveID)[@"deleted"]
+                  boolValue],
           "same-second tombstone wins from either side");
 
     // Singleton kinds dedupe to the fixed id.
@@ -426,10 +434,11 @@ static void TestMerge(void) {
           "singleton translation dedupes to fixed id");
 
     long long day = 24 * 60 * 60;
-    NSDictionary *expiredTombstone =
-        Tombstone(@"source", @"s3", kSyncTestNow - 366 * day, @"device-b");
     NSDictionary *ancientLive = Entry(@"source", @"s3", kSyncTestNow - 400 * day,
                                       @"device-a", @{@"url" : @"https://y.example"});
+    NSDictionary *expiredTombstone = Tombstone(
+        @"source", LCUpdaterSyncSanitizedEntry(ancientLive)[@"id"],
+        kSyncTestNow - 366 * day, @"device-b");
     result = LCUpdaterSyncMergeEntries(@[ ancientLive ], @[ expiredTombstone ], now);
     CHECK(result.entries.count == 0 && result.prunedTombstoneCount == 1,
           "expired tombstone pruned without resurrecting older live entry");
@@ -784,7 +793,8 @@ static void TestPayloadDictionary(void) {
     LCUpdaterSyncMergeResult *parsed =
         LCUpdaterSyncParsePayloadDictionary(payload, now, &error);
     CHECK(parsed != nil && parsed.entries.count == 2, "payload parses back");
-    CHECK(FindEntry(parsed.entries, @"source", @"s1") != nil &&
+    CHECK(FindEntry(parsed.entries, @"source",
+                    LCUpdaterSyncSanitizedEntry(entries[0])[@"id"]) != nil &&
               FindEntry(parsed.entries, @"source", @"s2") != nil,
           "parsed entries present");
 
@@ -883,23 +893,28 @@ static void TestEntriesEqualAndConflictLoss(void) {
     // Local edit to s1 lost to a newer remote value; repo edit won;
     // a non-genuine (stale) local entry overwritten by remote is a
     // normal update, not a conflict loss.
-    NSDictionary *remoteS1 = Entry(@"source", @"s1", kSyncTestNow + 10,
-                                   @"device-b",
-                                   @{@"url" : @"https://example.com/b.json"});
+    NSDictionary *remoteS1 = Entry(
+        @"source", @"s1", kSyncTestNow + 10, @"device-b",
+        @{@"url" : @"https://example.com/a.json", @"name" : @"renamed"});
     NSDictionary *stale = Entry(@"follow", @"com.example.app",
                                 kSyncTestNow - 100, @"device-a",
                                 @{@"name" : @"Old"});
     NSDictionary *remoteStale = Entry(@"follow", @"com.example.app",
                                       kSyncTestNow, @"device-b",
                                       @{@"name" : @"New"});
-    NSSet *genuine = [NSSet setWithArray:@[ @"source\ns1", @"repo\no/r" ]];
+    NSSet *genuine = [NSSet setWithArray:@[
+        [@"source\n" stringByAppendingString:
+            LCUpdaterSyncSanitizedEntry(a)[@"id"]],
+        @"repo\no/r",
+    ]];
     NSUInteger losses = LCUpdaterSyncConflictLossCount(
         @[ a, b, stale ], @[ remoteS1, b, remoteStale ], genuine);
     CHECK(losses == 1, "only genuine local loss counts");
     CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[ aNewer ], genuine) == 0,
           "same value re-stamped is not a loss");
-    NSDictionary *tomb = Tombstone(@"source", @"s1", kSyncTestNow + 10,
-                                   @"device-b");
+    NSDictionary *tomb = Tombstone(
+        @"source", LCUpdaterSyncSanitizedEntry(a)[@"id"],
+        kSyncTestNow + 10, @"device-b");
     CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[ tomb ], genuine) == 1,
           "genuine edit deleted remotely is a loss");
     CHECK(LCUpdaterSyncConflictLossCount(@[ a ], @[], genuine) == 1,
@@ -1434,9 +1449,11 @@ static void TestReviewFixes20261227(void) {
     LCUpdaterSyncMergeResult *result = LCUpdaterSyncMergeEntries(
         @[ invalid ], nil,
         [NSDate dateWithTimeIntervalSince1970:kSyncTestNow]);
+    NSString *droppedKey = result.droppedLocalKeys.firstObject;
     NSString *canonical =
-        result.droppedLocalValueCanonicalJSONs[@"source\ns1"];
-    CHECK([result.droppedLocalKeys containsObject:@"source\ns1"],
+        result.droppedLocalValueCanonicalJSONs[droppedKey ?: @""];
+    CHECK(droppedKey.length == 71 &&
+              [droppedKey hasPrefix:@"source\n"],
           "dropped local key recorded for quarantine");
     CHECK(canonical != nil &&
               [canonical rangeOfString:@"user:pass@example.com"]
@@ -1987,7 +2004,9 @@ static void TestSyncMajorMinor20261227(void) {
     LCUpdaterSyncMergeResult *tweakMerge =
         LCUpdaterSyncMergeEntries(
             @[Entry(@"tweakSource", @"Example.COM/Repo", kSyncTestNow,
-                    @"dev-a", @{@"url" : @"https://example.com/repo"})],
+                    @"dev-a",
+                    @{@"kind" : @"direct",
+                      @"url" : @"https://example.com/repo"})],
             @[], [NSDate dateWithTimeIntervalSince1970:kSyncTestNow]);
     CHECK(FindEntry(tweakMerge.entries, @"tweakSource",
                     @"example.com/repo") != nil,
