@@ -189,6 +189,16 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// Enable/disable = rename adding/removing ".disabled". NO for TweakLoader.
 - (BOOL)setItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled error:(NSError **)error;
 - (BOOL)deleteItem:(LCUpdaterTweakItem *)item error:(NSError **)error;
+/// Confirmed self disable/delete (UIAddOns copy): caller
+/// must have warned that the Update tab disappears on
+/// restart. Plain variants above still refuse self.
+- (BOOL)setItem:(LCUpdaterTweakItem *)item
+        enabled:(BOOL)enabled
+      allowSelf:(BOOL)allowSelf
+          error:(NSError **)error;
+- (BOOL)deleteItem:(LCUpdaterTweakItem *)item
+         allowSelf:(BOOL)allowSelf
+             error:(NSError **)error;
 /// Renames a tweak/framework/folder. For files the new name must keep the
 /// same suffix (.dylib/.framework); the enabled state is preserved and any
 /// registered source moves to the new path. Returns the new item or nil.

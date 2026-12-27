@@ -24,6 +24,18 @@ BOOL LCUpdaterSelectHostTab(void);
 /// our official tab). NO when unavailable.
 BOOL LCUpdaterSelectHostAppsTab(void);
 
+/// YES when the new-LC host tab API exists (helper class
+/// present), regardless of registration outcome. Gates
+/// new-LC-only settings rows.
+BOOL LCUpdaterHostTabAPIPresent(void);
+
+/// Opt-in: hide the host Sources/Tweaks tabs (new LC).
+/// Persisted by us; applied by merging sources/tweaks
+/// into the host's LCHiddenTabs defaults array. Takes
+/// effect on LiveContainer restart.
+BOOL LCUpdaterHideHostTabsEnabled(void);
+void LCUpdaterSetHideHostTabsEnabled(BOOL enabled);
+
 /// Active foreground window scene, or nil.
 UIWindowScene * _Nullable LCUpdaterActiveScene(void);
 

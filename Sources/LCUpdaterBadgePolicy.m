@@ -26,10 +26,24 @@ BOOL LCUpdaterBadgeKeyIsSelfPlugin(NSString *relativePath,
     if (![relativePath isKindOfClass:[NSString class]]) {
         return NO;
     }
+    // Either load location is us: legacy Tweaks root or
+    // UIAddOns (new LC). With both copies on disk the
+    // non-loaded one must not double-count either.
+    NSString *lower = relativePath.lowercaseString;
+    if ([lower hasSuffix:@".disabled"]) {
+        lower = [lower substringToIndex:
+            lower.length - @".disabled".length];
+    }
+    if ([lower isEqualToString:kSelfDylibName] ||
+        [lower isEqualToString:
+            [@"uiaddons/" stringByAppendingString:
+                kSelfDylibName]]) {
+        return YES;
+    }
     if ([ownRelativePath isKindOfClass:[NSString class]] &&
         ownRelativePath.length) {
-        // Case-insensitive, like the unresolved branch below
-        // and LCUpdaterTweakPathByStrippingDisabled: a cached
+        // Case-insensitive, like the branch above and
+        // LCUpdaterTweakPathByStrippingDisabled: a cached
         // key whose spelling drifted in case (including a
         // ".DISABLED" suffix) still names this plugin, and
         // counting it double-counts the self-update in the
@@ -40,12 +54,7 @@ BOOL LCUpdaterBadgeKeyIsSelfPlugin(NSString *relativePath,
                 [ownRelativePath stringByAppendingString:
                     @".disabled"]] == NSOrderedSame;
     }
-    if ([relativePath containsString:@"/"]) {
-        return NO;
-    }
-    NSString *base = relativePath.lowercaseString;
-    return [base isEqualToString:kSelfDylibName] ||
-        [base isEqualToString:[kSelfDylibName stringByAppendingString:@".disabled"]];
+    return NO;
 }
 
 BOOL LCUpdaterIsSelfPluginRelativePath(NSString *relativePath,

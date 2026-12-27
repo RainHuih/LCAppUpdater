@@ -3,6 +3,45 @@
 
 #import "LCUpdaterUIInternal.h"
 
+/// Our own copy inside UIAddOns (new LC load location).
+/// Only this copy may be disabled/deleted from here,
+/// after a confirmation: the Update tab disappears on
+/// restart. The legacy root copy stays locked.
+static BOOL LCUpdaterItemIsUIAddOnsSelf(
+    LCUpdaterTweakItem *item) {
+    return item.isSelfPlugin &&
+        [item.relativePath.lowercaseString
+            hasPrefix:@"uiaddons/"];
+}
+
+static void LCUpdaterConfirmDisableSelf(
+    UIViewController *host, void (^confirm)(void),
+    void (^cancel)(void)) {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:
+            LCLocalized(@"Disable LCAppUpdater?")
+        message:LCLocalized(
+            @"This is LCAppUpdater itself. After "
+            @"restarting LiveContainer its Update tab "
+            @"will disappear. Re-enable it in "
+            @"LiveContainer's plugin manager to get "
+            @"it back.")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Cancel")
+        style:UIAlertActionStyleCancel
+        handler:^(__unused UIAlertAction *action) {
+            if (cancel) cancel();
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Disable")
+        style:UIAlertActionStyleDestructive
+        handler:^(__unused UIAlertAction *action) {
+            if (confirm) confirm();
+        }]];
+    LCUpdaterPresentFromHost(host, alert);
+}
+
 #pragma mark - Tweak row display
 
 /// YES when `text` is dotted digits only ("1.0.49") with at
@@ -2934,10 +2973,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     cell.enableSwitch.accessibilityLabel = item.fileName;
     // Batch selection owns the row: the switch / update button must
     // not fire underneath a selection tap.
-    // Self plugin cannot be toggled (setItem always errors):
-    // show its state, never offer the tap.
+    // Root self copy cannot be toggled; the UIAddOns
+    // copy can, with a confirmation on disable.
     cell.enableSwitch.enabled =
-        !tableView.isEditing && !item.isSelfPlugin &&
+        !tableView.isEditing &&
+        (!item.isSelfPlugin ||
+         LCUpdaterItemIsUIAddOnsSelf(item)) &&
         ![_toggleInFlightPaths containsObject:
               item.relativePath ?: @""];
     LCUpdaterTweakUpdateInfo *info = model ? model.info
@@ -3839,6 +3880,20 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     });
 }
 - (void)toggleItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled {
+    if (!enabled && LCUpdaterItemIsUIAddOnsSelf(item)) {
+        __weak typeof(self) weakSelf = self;
+        LCUpdaterConfirmDisableSelf(self, ^{
+            [weakSelf toggleItemConfirmed:item
+                                  enabled:NO];
+        }, ^{
+            [weakSelf.tableView reloadData];
+        });
+        return;
+    }
+    [self toggleItemConfirmed:item enabled:enabled];
+}
+- (void)toggleItemConfirmed:(LCUpdaterTweakItem *)item
+                    enabled:(BOOL)enabled {
     if (!_toggleInFlightPaths) {
         _toggleInFlightPaths = [NSMutableSet set];
     }
@@ -3886,7 +3941,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
             BOOL ok = [[LCUpdaterTweakManager sharedManager]
-                setItem:item enabled:enabled error:&error];
+                setItem:item enabled:enabled
+                allowSelf:LCUpdaterItemIsUIAddOnsSelf(item)
+                error:&error];
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) return;
@@ -6643,7 +6700,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [rows addObject:@(LCUpdaterTweakManageInfoType)];
         return rows;
     }
-    if (!_item.isTweakLoader && !_item.isSelfPlugin) {
+    if (!_item.isTweakLoader &&
+        (!_item.isSelfPlugin ||
+         LCUpdaterItemIsUIAddOnsSelf(_item))) {
         [rows addObject:@(LCUpdaterTweakManageInfoEnableSwitch)];
     }
     if (!_item.isTweakLoader && !_item.isFramework) {
@@ -7227,10 +7286,24 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 
 - (void)enableSwitchChanged:(UISwitch *)toggle {
-    BOOL enabled = toggle.isOn;
+    if (!toggle.isOn &&
+        LCUpdaterItemIsUIAddOnsSelf(_item)) {
+        __weak typeof(self) weakSelf = self;
+        LCUpdaterConfirmDisableSelf(self, ^{
+            [weakSelf enableSwitchConfirmed:NO];
+        }, ^{
+            [weakSelf.tableView reloadData];
+        });
+        return;
+    }
+    [self enableSwitchConfirmed:toggle.isOn];
+}
+- (void)enableSwitchConfirmed:(BOOL)enabled {
     LCUpdaterTweakItem *item = _item;
     if (_toggleInFlight || !item || item.isFolder ||
-        item.isTweakLoader || item.isSelfPlugin ||
+        item.isTweakLoader ||
+        (item.isSelfPlugin &&
+         !LCUpdaterItemIsUIAddOnsSelf(item)) ||
         item.isEnabled == enabled) {
         [self.tableView reloadData];
         return;
@@ -7263,7 +7336,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
             BOOL ok = [[LCUpdaterTweakManager sharedManager]
-                setItem:item enabled:enabled error:&error];
+                setItem:item enabled:enabled
+                allowSelf:LCUpdaterItemIsUIAddOnsSelf(item)
+                error:&error];
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCUpdaterTweakManageViewController *controller =
                     weakSelf;
@@ -8069,10 +8144,16 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 - (void)deleteCurrentItem {
     LCUpdaterTweakItem *item = _item;
     void (^onChange)(void) = _onChange;
-    NSString *message = item.isFolder
+    BOOL uiAddOnsSelf = LCUpdaterItemIsUIAddOnsSelf(item);
+    NSString *message = uiAddOnsSelf
+        ? LCLocalized(@"This is LCAppUpdater itself. After restarting LiveContainer its Update tab will disappear. You will need to import it again to get it back.")
+        : item.isFolder
         ? LCLocalized(@"This will delete the whole folder and the tweaks inside it.")
         : LCLocalized(@"This will delete the tweak from the Tweaks folder.");
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalizedFormat(@"Delete %@?", item.displayName)
+    NSString *title = uiAddOnsSelf
+        ? LCLocalized(@"Delete LCAppUpdater?")
+        : LCLocalizedFormat(@"Delete %@?", item.displayName);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
@@ -8091,7 +8172,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
             BOOL deleted = [[LCUpdaterTweakManager sharedManager]
-                deleteItem:item error:&error];
+                deleteItem:item
+                allowSelf:LCUpdaterItemIsUIAddOnsSelf(item)
+                error:&error];
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCUpdaterEndWaitingOperation(guardHolder);
                 LCUpdaterTweakManageViewController *controller =

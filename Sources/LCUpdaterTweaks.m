@@ -16,6 +16,7 @@
 #import "LCUpdaterRepoImportPolicy.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterStoragePolicy.h"
+#import "LCUpdaterUIAddOnsPolicy.h"
 #import <arpa/inet.h>
 #import <dlfcn.h>
 #import <errno.h>
@@ -1023,6 +1024,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
 - (BOOL)discardJournal:(NSDictionary *)journal;
 - (BOOL)deleteItem:(LCUpdaterTweakItem *)item
     claimOperation:(BOOL)claim
+         allowSelf:(BOOL)allowSelf
              error:(NSError **)error;
 - (BOOL)updateInfo:(LCUpdaterTweakUpdateInfo *)info
     matchesCurrentSourceForRelativePath:(NSString *)relativePath;
@@ -1952,15 +1954,12 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         if ([fileName hasPrefix:@"."]) {
             continue;
         }
-        // LiveContainer 3.8.17 plugin manager (#39):
-        // Tweaks/UIAddOns is host-managed plugin storage,
-        // not a user tweak folder. Listing it here would
-        // let enable/disable/rename act on host plugins
-        // (including this one) behind the host's back.
-        if (prefix.length == 0 &&
-            [fileName isEqualToString:@"UIAddOns"]) {
-            continue;
-        }
+        // Tweaks/UIAddOns (host plugin storage, #39) is
+        // listed as a folder like any other (Hui
+        // 2026-12-27): users can see/toggle host plugins
+        // here. Our own copy inside is marked self, so
+        // update checks/badge never double-count it and
+        // disable/delete warn before acting.
         NSString *fullPath = [directory stringByAppendingPathComponent:fileName];
         NSString *relativePath = prefix.length
             ? [prefix stringByAppendingFormat:@"/%@", fileName]
@@ -2105,18 +2104,12 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                                           [self ownRelativePath])) {
         return YES;
     }
-    // The policy helper compares against the running dylib's
-    // exact spelling when it is known, so a case-only variant
-    // of the plugin's own name slipped past it. The plugin is
-    // a top-level dylib: any top-level lcappupdater.dylib
-    // (enabled or disabled, any case) is itself.
-    if (!relativePath.length ||
-        [relativePath containsString:@"/"]) {
-        return NO;
-    }
-    NSString *base = relativePath.lowercaseString;
-    return [base isEqualToString:@"lcappupdater.dylib"] ||
-        [base isEqualToString:@"lcappupdater.dylib.disabled"];
+    // Either load location is itself: legacy root copy
+    // or UIAddOns copy (new LC), any case, enabled or
+    // disabled. Both on disk: both marked self, so
+    // checks/badge count the plugin once (self-update).
+    return LCUpdaterRelativePathIsSelfPluginCopy(
+        relativePath);
 }
 
 /// #34: the plugin's own row binds the official repo by
@@ -2368,6 +2361,14 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 // ---------------------------------------------------------------------------
 
 - (BOOL)setItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled error:(NSError **)error {
+    return [self setItem:item enabled:enabled
+               allowSelf:NO error:error];
+}
+
+- (BOOL)setItem:(LCUpdaterTweakItem *)item
+        enabled:(BOOL)enabled
+      allowSelf:(BOOL)allowSelf
+          error:(NSError **)error {
     if (!item) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"Unknown Error"));
@@ -2381,8 +2382,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         return NO;
     }
-    if (item.isSelfPlugin ||
-        [self isSelfPluginRelativePath:item.relativePath]) {
+    if (!allowSelf && (item.isSelfPlugin ||
+        [self isSelfPluginRelativePath:item.relativePath])) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"LCAppUpdater cannot disable itself."));
         }
@@ -2459,11 +2460,20 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 }
 
 - (BOOL)deleteItem:(LCUpdaterTweakItem *)item error:(NSError **)error {
-    return [self deleteItem:item claimOperation:YES error:error];
+    return [self deleteItem:item claimOperation:YES
+                  allowSelf:NO error:error];
+}
+
+- (BOOL)deleteItem:(LCUpdaterTweakItem *)item
+         allowSelf:(BOOL)allowSelf
+             error:(NSError **)error {
+    return [self deleteItem:item claimOperation:YES
+                  allowSelf:allowSelf error:error];
 }
 
 - (BOOL)deleteItem:(LCUpdaterTweakItem *)item
     claimOperation:(BOOL)claim
+         allowSelf:(BOOL)allowSelf
              error:(NSError **)error {
     if (!item) {
         if (error) {
@@ -2478,10 +2488,18 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         return NO;
     }
-    if (item.isSelfPlugin ||
-        [self isSelfPluginRelativePath:item.relativePath]) {
+    if (!allowSelf && (item.isSelfPlugin ||
+        [self isSelfPluginRelativePath:item.relativePath])) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"LCAppUpdater cannot delete itself."));
+        }
+        return NO;
+    }
+    if (item.isFolder &&
+        [item.relativePath.lowercaseString
+            isEqualToString:@"uiaddons"]) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"The UIAddOns folder is LiveContainer's plugin storage and cannot be renamed or deleted."));
         }
         return NO;
     }
@@ -2638,6 +2656,15 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         [self isSelfPluginRelativePath:item.relativePath]) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"LCAppUpdater cannot rename itself."));
+        }
+        return nil;
+    }
+    if ((item.isFolder &&
+         [item.relativePath.lowercaseString
+             isEqualToString:@"uiaddons"]) ||
+        [clean.lowercaseString isEqualToString:@"uiaddons"]) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"The UIAddOns folder is LiveContainer's plugin storage and cannot be renamed or deleted."));
         }
         return nil;
     }
@@ -7196,6 +7223,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 NSError *oneError = nil;
                 if (![self deleteItem:conflict
                        claimOperation:NO
+                            allowSelf:NO
                                 error:&oneError] && !deleteError) {
                     deleteError = oneError;
                 }

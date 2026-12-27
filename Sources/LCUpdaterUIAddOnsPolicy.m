@@ -24,6 +24,49 @@ BOOL LCUpdaterHostTabSuppressesOverlay(BOOL helperPresent,
     return helperPresent && tabRegistered;
 }
 
+NSArray<NSString *> *LCUpdaterHiddenTabsByApplying(
+    BOOL hideSourcesAndTweaks, NSArray *existing) {
+    NSMutableArray<NSString *> *result =
+        [NSMutableArray array];
+    for (id entry in existing ?: @[]) {
+        if (![entry isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *tabID = entry;
+        if (!hideSourcesAndTweaks &&
+            ([tabID isEqualToString:@"sources"] ||
+             [tabID isEqualToString:@"tweaks"])) {
+            continue;
+        }
+        if (![result containsObject:tabID]) {
+            [result addObject:tabID];
+        }
+    }
+    if (hideSourcesAndTweaks) {
+        for (NSString *tabID in @[@"sources", @"tweaks"]) {
+            if (![result containsObject:tabID]) {
+                [result addObject:tabID];
+            }
+        }
+    }
+    return [result copy];
+}
+
+BOOL LCUpdaterRelativePathIsSelfPluginCopy(
+    NSString *relativePath) {
+    if (!relativePath.length) {
+        return NO;
+    }
+    NSString *lower = relativePath.lowercaseString;
+    if ([lower hasSuffix:@".disabled"]) {
+        lower = [lower substringToIndex:
+            lower.length - @".disabled".length];
+    }
+    return [lower isEqualToString:@"lcappupdater.dylib"] ||
+        [lower isEqualToString:
+            @"uiaddons/lcappupdater.dylib"];
+}
+
 BOOL LCUpdaterPathIsInUIAddOns(NSString *path,
                               NSString *tweaksRoot) {
     if (!path.length || !tweaksRoot.length) {

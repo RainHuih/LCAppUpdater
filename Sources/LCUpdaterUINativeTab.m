@@ -2051,6 +2051,11 @@ static void *LCUpdaterPluginTabsKVOContext =
 /// remove — our badge propagated onto rebuilt objects.
 @property (nonatomic, copy, nullable)
     NSString *sourcesBadgeAppliedValue;
+// Badge-only overlay for the official host tab (new LC
+// has no badge API): a red label pinned over the Update
+// tab item's frame in the host window.
+@property (nonatomic, strong, nullable) UILabel *hostTabBadge;
+@property (nonatomic, assign) NSTimeInterval lastHostBadgeSync;
 - (LCUpdaterNativeTabViewController *)makeNativeTabContainer;
 - (void)syncNativeTab;
 - (void)syncNativeDock;
@@ -2058,6 +2063,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (void)detachSourcesOverlay;
 - (void)clearSourcesOverlayBadge;
 - (void)applySourcesOverlayBadge;
+- (void)syncHostTabBadge;
 - (NSUInteger)sourcesOverlayIndexForHost:(UITabBarController * _Nullable)host;
 - (NSInteger)sourcesOverlaySelectedIndexForHost:(UITabBarController * _Nullable)host;
 - (void)selectHostTabAwayFromSources;
@@ -4505,6 +4511,137 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self restoreSourcesOverlayNavBar];
 }
 
+/// Badge-only overlay on the official Update tab (new
+/// LC): the host tab API has no badge, so pin a small
+/// red label over the tab item's frame. Count is the
+/// same _lastBadgeTotal as the internal capsule badge.
+/// The item is located by title across representations;
+/// its frame comes from the tab bar's button subviews
+/// sorted by x. Any miss (tab hidden by the user, order
+/// changed mid-rebuild, sheet up, count zero) hides the
+/// label — never guess a position.
+- (void)syncHostTabBadge {
+    if (!LCUpdaterHostTabRegistered() ||
+        _lastBadgeTotal == 0) {
+        _hostTabBadge.hidden = YES;
+        return;
+    }
+    UITabBarController *host = _hostTabBarController;
+    if (!host || !host.view.window) {
+        host = [self findNativeHostTabBarController];
+        if (host) {
+            _hostTabBarController = host;
+        }
+    }
+    UITabBar *tabBar = host.tabBar;
+    UIWindow *window = tabBar.window;
+    if (!host || !window || tabBar.hidden ||
+        tabBar.alpha < 0.01 ||
+        window.rootViewController.presentedViewController) {
+        _hostTabBadge.hidden = YES;
+        return;
+    }
+    // Locate our tab index by title.
+    NSString *wanted = LCLocalized(@"Update");
+    NSUInteger index = NSNotFound;
+    NSUInteger count = 0;
+    NSArray *tabs = [self nativeTabsOfHost:host];
+    if (tabs.count) {
+        count = tabs.count;
+        for (NSUInteger i = 0; i < tabs.count; i++) {
+            NSString *title =
+                [self nativeTabTitleOfTab:tabs[i]];
+            if ([title isEqualToString:wanted] ||
+                [title isEqualToString:@"Update"]) {
+                index = i;
+                break;
+            }
+        }
+    }
+    if (index == NSNotFound && tabBar.items.count) {
+        count = tabBar.items.count;
+        for (NSUInteger i = 0;
+             i < tabBar.items.count; i++) {
+            NSString *title = tabBar.items[i].title;
+            if ([title isEqualToString:wanted] ||
+                [title isEqualToString:@"Update"]) {
+                index = i;
+                break;
+            }
+        }
+    }
+    if (index == NSNotFound || count == 0) {
+        _hostTabBadge.hidden = YES;
+        return;
+    }
+    // Item frames: tab bar button subviews by x. Count
+    // must match the tab count or positions are a guess.
+    NSMutableArray<UIView *> *buttons =
+        [NSMutableArray array];
+    for (UIView *sub in tabBar.subviews) {
+        if ([sub isKindOfClass:[UIControl class]] &&
+            !sub.hidden && sub.alpha > 0.01 &&
+            sub.bounds.size.width > 0) {
+            [buttons addObject:sub];
+        }
+    }
+    [buttons sortUsingComparator:
+        ^NSComparisonResult(UIView *a, UIView *b) {
+            if (a.frame.origin.x < b.frame.origin.x)
+                return NSOrderedAscending;
+            if (a.frame.origin.x > b.frame.origin.x)
+                return NSOrderedDescending;
+            return NSOrderedSame;
+        }];
+    if (buttons.count != count || index >= buttons.count) {
+        _hostTabBadge.hidden = YES;
+        return;
+    }
+    CGRect itemFrame = [buttons[index]
+        convertRect:buttons[index].bounds toView:window];
+    if (CGRectIsEmpty(itemFrame) ||
+        !CGRectIntersectsRect(itemFrame, window.bounds)) {
+        _hostTabBadge.hidden = YES;
+        return;
+    }
+    if (!_hostTabBadge) {
+        UILabel *badge = [[UILabel alloc] init];
+        badge.backgroundColor = [UIColor systemRedColor];
+        badge.textColor = [UIColor whiteColor];
+        badge.font = [UIFont systemFontOfSize:11
+                                       weight:UIFontWeightSemibold];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.clipsToBounds = YES;
+        badge.userInteractionEnabled = NO;
+        badge.accessibilityElementsHidden = YES;
+        _hostTabBadge = badge;
+    }
+    NSString *text = _lastBadgeTotal > 99
+        ? @"99+"
+        : [NSString stringWithFormat:@"%lu",
+              (unsigned long)_lastBadgeTotal];
+    if (![_hostTabBadge.text isEqualToString:text]) {
+        _hostTabBadge.text = text;
+    }
+    CGFloat height = 16;
+    CGFloat width = MAX(height,
+        [_hostTabBadge sizeThatFits:
+            CGSizeMake(60, height)].width + 8);
+    _hostTabBadge.layer.cornerRadius = height / 2;
+    // Top-right of the item's icon area: item center
+    // shifted right, near the tab bar's top edge.
+    _hostTabBadge.frame = CGRectMake(
+        CGRectGetMidX(itemFrame) + 6,
+        CGRectGetMinY(itemFrame) + 2,
+        width, height);
+    if (_hostTabBadge.superview != window) {
+        [_hostTabBadge removeFromSuperview];
+        [window addSubview:_hostTabBadge];
+    }
+    [window bringSubviewToFront:_hostTabBadge];
+    _hostTabBadge.hidden = NO;
+}
+
 /// Badge on the native Sources tab: tab-bar item and/or
 /// UITab, whichever the host exposes. Original values are
 /// saved per identity and restored on clear, so a host
@@ -5914,7 +6051,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         // New LC: official Update tab is the entry.
         // No overlay discovery/capsule (double entry,
         // device-verified); download outcome cards are
-        // not overlay UI and still register.
+        // not overlay UI and still register. The timer
+        // only drives the badge-only label over the
+        // Update tab item (no badge API upstream).
+        [self startVisibilityTimer];
+        [self syncHostTabBadge];
         LCUpdaterRegisterPendingDownloadOutcomes();
         return;
     }
@@ -5964,6 +6105,9 @@ static void *LCUpdaterPluginTabsKVOContext =
 
 - (void)updateOverlayVisibility {
     if (LCUpdaterHostTabRegistered()) {
+        // Badge-only: follow tab order/rotation/hiding
+        // at tick rate; frame math only, host cached.
+        [self syncHostTabBadge];
         return;
     }
     // Never run host-tree sync inside a plugin nav
@@ -6053,6 +6197,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         return;
     }
     if (LCUpdaterHostTabRegistered()) {
+        if (!_visibilityTimer) {
+            [self installOverlay];
+        } else {
+            [self syncHostTabBadge];
+        }
         return;
     }
     if (!_visibilityTimer) {
@@ -6143,8 +6292,13 @@ static void *LCUpdaterPluginTabsKVOContext =
         ? [NSString stringWithFormat:@"%lu", (unsigned long)total] : nil;
     _lastBadgeTotal = total;
     // Badge rides the native Sources tab item (dock badge
-    // below covers the fallback).
-    [self applySourcesOverlayBadge];
+    // below covers the fallback). New LC: badge-only
+    // label over the official Update tab instead.
+    if (LCUpdaterHostTabRegistered()) {
+        [self syncHostTabBadge];
+    } else {
+        [self applySourcesOverlayBadge];
+    }
     if (_nativeTabContainer) {
         if (![_nativeTabContainer.tabBarItem.badgeValue
                 isEqualToString:totalBadge] &&

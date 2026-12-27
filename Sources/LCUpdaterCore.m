@@ -594,6 +594,57 @@ BOOL LCUpdaterSelectHostAppsTab(void) {
     return LCAppUpdaterSelectHostTabNamed(@"apps");
 }
 
+BOOL LCUpdaterHostTabAPIPresent(void) {
+    Class helper = objc_getClass("LCUITweakHelper");
+    return helper && [helper respondsToSelector:
+        NSSelectorFromString(
+            @"registerTabBarItem:tag:tabBarText:"
+            @"tabBarSystemImage:")];
+}
+
+// Hide host Sources/Tweaks tabs (Hui opt-in switch).
+// No official API: LCTabLayout persists hidden ids in
+// UserDefaults LCHiddenTabs and SharedModel reads it at
+// launch, after our constructor. Merge only our two
+// ids; the user's other hidden tabs stay untouched.
+// Turning the switch off removes exactly those two
+// (a Sources/Tweaks the user hid in host settings
+// themselves comes back — the settings footer says so).
+static NSString * const LCUpdaterHideHostTabsKey =
+    @"LCAppUpdaterHideHostTabs";
+static NSString * const LCUpdaterHostHiddenTabsKey =
+    @"LCHiddenTabs";
+
+BOOL LCUpdaterHideHostTabsEnabled(void) {
+    return [[NSUserDefaults standardUserDefaults]
+        boolForKey:LCUpdaterHideHostTabsKey];
+}
+
+static void LCAppUpdaterApplyHideHostTabs(void) {
+    if (!LCUpdaterHostTabAPIPresent()) {
+        return;
+    }
+    BOOL hide = LCUpdaterHideHostTabsEnabled();
+    NSUserDefaults *defaults =
+        [NSUserDefaults standardUserDefaults];
+    NSArray *existing =
+        [defaults arrayForKey:LCUpdaterHostHiddenTabsKey];
+    NSArray<NSString *> *merged =
+        LCUpdaterHiddenTabsByApplying(hide, existing);
+    if (![merged isEqualToArray:existing ?: @[]]) {
+        [defaults setObject:merged
+                     forKey:LCUpdaterHostHiddenTabsKey];
+        LCUpdaterLog(@"Host tabs hide=%d LCHiddenTabs=%@",
+                     hide, merged);
+    }
+}
+
+void LCUpdaterSetHideHostTabsEnabled(BOOL enabled) {
+    [[NSUserDefaults standardUserDefaults]
+        setBool:enabled forKey:LCUpdaterHideHostTabsKey];
+    LCAppUpdaterApplyHideHostTabs();
+}
+
 static void LCAppUpdaterRegisterHostTab(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -667,6 +718,9 @@ static void LCAppUpdaterAttemptStart(void) {
         LCUpdaterClearStaleEntrySelection();
         LCUpdaterRemoveLegacyEntryApp();
         LCAppUpdaterMigrateToUIAddOns();
+        // Before the host builds its tab layout: our
+        // switch wins over a host-settings change back.
+        LCAppUpdaterApplyHideHostTabs();
         LCAppUpdaterRegisterHostTab();
     }
     dispatch_async(dispatch_get_main_queue(), ^{

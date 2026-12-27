@@ -556,6 +556,20 @@ int main(void) {
             LCUpdaterIsSelfPluginRelativePath(
                 @"lcappupdater.dylib", @"LCAppUpdater.dylib"),
             @"badge self exclusion ignores case");
+        // Both load locations are self: root copy key
+        // with UIAddOns own path (and vice versa) must
+        // not double-count.
+        failures += LCExpect(
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"LCAppUpdater.dylib",
+                @"UIAddOns/LCAppUpdater.dylib") &&
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"UIAddOns/LCAppUpdater.dylib.disabled",
+                @"LCAppUpdater.dylib") &&
+            !LCUpdaterBadgeKeyIsSelfPlugin(
+                @"UIAddOns/Other.dylib",
+                @"UIAddOns/LCAppUpdater.dylib"),
+            @"badge self exclusion covers both copies");
 
         if (failures) {
             fprintf(stderr, "badge policy tests failed: %d\n", failures);

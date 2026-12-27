@@ -2149,7 +2149,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return [NSIndexPath indexPathForRow:row inSection:section];
     }
     if (_settingsPage == 2) {
-        section = (row == 0) ? 11 : 13;
+        // Language / Entry Mode / [Hide host tabs, new LC]
+        section = (row == 0) ? 11 : (row == 1) ? 13 : 15;
         return [NSIndexPath indexPathForRow:0 inSection:section];
     }
     if (_settingsPage == 3) {
@@ -2217,7 +2218,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
         return 2 + ((info.isNewer && info.notes.length) ? 1 : 0);
     }
-    if (_settingsPage == 2) return 2;
+    if (_settingsPage == 2)
+        return LCUpdaterHostTabAPIPresent() ? 3 : 2;
     if (_settingsPage == 3) return 3;
     if (_settingsPage == 4) return 6;
     if (_settingsPage == 5) return 3;
@@ -2243,6 +2245,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (_settingsPage == 4 && _rateLimitText.length)
         return _rateLimitText;
+    if (_settingsPage == 2 && LCUpdaterHostTabAPIPresent())
+        return LCLocalized(@"Hiding the Sources and Tweaks tabs takes effect after restarting LiveContainer. Turning this off shows them again, even if you hid them in LiveContainer settings.");
     return nil;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
@@ -2558,6 +2562,22 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
+    if (indexPath.section == 15) {
+        // New LC only (row exists only then): opt-in hide
+        // of the host Sources/Tweaks tabs.
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"hidehosttabs"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"hidehosttabs"];
+        }
+        [self styleSettingsCell:cell];
+        [self setSettingsRowIcon:cell symbol:@"eye.slash" tint:[UIColor systemBlueColor]];
+        cell.textLabel.text = LCLocalized(@"Hide Sources & Tweaks Tabs");
+        LCSettingsSwitchInCell(cell, nil, self,
+            @selector(hideHostTabsToggled:),
+            LCUpdaterHideHostTabsEnabled(),
+            LCLocalized(@"Hide Sources & Tweaks Tabs"));
+        return cell;
+    }
     if (indexPath.section == 13) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"entrymode"];
         if (!cell) {
@@ -2850,6 +2870,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 3 && indexPath.row == 2) {
         // Multi-thread toggle row: the switch handles it.
+        return;
+    }
+    if (indexPath.section == 15) {
+        // Hide-host-tabs toggle row: switch handles it.
         return;
     }
     if (indexPath.section == 13) {
@@ -3275,6 +3299,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     LCUpdaterLightHaptic();
     LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
                                    LCUpdaterToastStyleSuccess);
+}
+- (void)hideHostTabsToggled:(UISwitch *)toggle {
+    LCUpdaterSetHideHostTabsEnabled(toggle.on);
+    LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(@"Restart LiveContainer to take effect."),
+        LCUpdaterToastStyleSuccess);
 }
 - (void)betaChannelToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults] setBool:toggle.on
