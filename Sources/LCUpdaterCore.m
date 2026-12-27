@@ -752,6 +752,109 @@ BOOL LCUpdaterHideHostTabsEnabled(void) {
         boolForKey:LCUpdaterHideHostTabsKey];
 }
 
+
+/// Native-path attempt: LCTabLayout is a Swift struct cached
+/// in SharedModel at init; writing defaults after that init
+/// leaves the live layout stale (and a host persist can
+/// overwrite our key). Reach DataManager.shared.model via
+/// runtime class lookup and try to mutate tabLayout through
+/// KVC/selectors. Every step is guarded and logged; failure
+/// leaves the defaults write (next cold launch) as fallback.
+/// Upstream verified 2026-12-27: LCTabLayout persists
+/// UserDefaults.standard "LCHiddenTabs" (same suite/key we
+/// write); ids are "sources"/"tweaks".
+static void LCAppUpdaterApplyHideHostTabsNative(BOOL hide) {
+    @try {
+        Class dataManager = nil;
+        unsigned int count = 0;
+        Class *classes = objc_copyClassList(&count);
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *name =
+                NSStringFromClass(classes[i]);
+            if ([name hasSuffix:@".DataManager"] ||
+                [name isEqualToString:@"DataManager"]) {
+                dataManager = classes[i];
+                break;
+            }
+        }
+        if (classes) {
+            free(classes);
+        }
+        if (!dataManager) {
+            LCUpdaterLog(@"HiddenTabs native: DataManager "
+                         @"class not found");
+            return;
+        }
+        id shared = nil;
+        for (NSString *name in @[@"shared", @"sharedInstance"]) {
+            SEL sel = NSSelectorFromString(name);
+            if ([dataManager respondsToSelector:sel]) {
+                shared = ((id (*)(id, SEL))objc_msgSend)(
+                    dataManager, sel);
+                break;
+            }
+        }
+        id model = nil;
+        if (shared) {
+            @try {
+                model = [shared valueForKey:@"model"];
+            } @catch (__unused NSException *e) {
+            }
+        }
+        if (!model) {
+            LCUpdaterLog(@"HiddenTabs native: model "
+                         @"unavailable shared=%@", shared);
+            return;
+        }
+        id layout = nil;
+        @try {
+            layout = [model valueForKey:@"tabLayout"];
+        } @catch (__unused NSException *e) {
+        }
+        LCUpdaterLog(@"HiddenTabs native: model=%@ "
+                     @"layout=%@ layoutClass=%@",
+                     NSStringFromClass([model class]), layout,
+                     layout ? NSStringFromClass([layout class])
+                            : @"(null)");
+        if (!layout) {
+            return;
+        }
+        // Swift struct boxed by KVC: try mutating selector
+        // spellings, then write the value back so @Published
+        // fires and the host persists Array(hidden) itself.
+        BOOL mutated = NO;
+        for (NSString *tabID in @[@"sources", @"tweaks"]) {
+            for (NSString *name in
+                 @[@"setVisible:for:", @"setVisible:forID:",
+                   @"setVisible:forId:"]) {
+                SEL sel = NSSelectorFromString(name);
+                if ([layout respondsToSelector:sel]) {
+                    ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+                        layout, sel, !hide, tabID);
+                    mutated = YES;
+                    break;
+                }
+            }
+        }
+        if (mutated) {
+            @try {
+                [model setValue:layout forKey:@"tabLayout"];
+                LCUpdaterLog(@"HiddenTabs native: layout "
+                             @"mutated hide=%d", hide);
+            } @catch (NSException *e) {
+                LCUpdaterLog(@"HiddenTabs native: setValue "
+                             @"failed %@", e.reason);
+            }
+        } else {
+            LCUpdaterLog(@"HiddenTabs native: no setVisible "
+                         @"selector on layout");
+        }
+    } @catch (NSException *e) {
+        LCUpdaterLog(@"HiddenTabs native: exception %@",
+                     e.reason);
+    }
+}
+
 static void LCAppUpdaterApplyHideHostTabs(void) {
     // No HostTabAPIPresent gate: at constructor time the
     // Swift helper class may not be registered yet, and
@@ -780,6 +883,32 @@ static void LCAppUpdaterApplyHideHostTabs(void) {
         [defaults setObject:merged
                      forKey:LCUpdaterHostHiddenTabsKey];
         [defaults synchronize];
+    }
+    // Read-back verification against the native suite/key
+    // (UserDefaults.standard / LCHiddenTabs, upstream
+    // LCTabLayout). A mismatch means another writer (host
+    // layout persist) clobbered us; log it, re-assert once.
+    NSArray<NSString *> *readback =
+        [defaults stringArrayForKey:LCUpdaterHostHiddenTabsKey];
+    BOOL ok = hide
+        ? ([readback containsObject:@"sources"] &&
+           [readback containsObject:@"tweaks"])
+        : (![readback containsObject:@"sources"] &&
+           ![readback containsObject:@"tweaks"]);
+    LCUpdaterLog(@"HiddenTabs readback=%@ ok=%d",
+                 readback ?: @[], ok);
+    if (!ok) {
+        [defaults setObject:merged
+                     forKey:LCUpdaterHostHiddenTabsKey];
+        [defaults synchronize];
+        LCUpdaterLog(@"HiddenTabs re-asserted readback=%@",
+                     [defaults stringArrayForKey:
+                         LCUpdaterHostHiddenTabsKey] ?: @[]);
+    }
+    static NSInteger lastNativeHide = -1;
+    if (lastNativeHide != (NSInteger)hide) {
+        lastNativeHide = (NSInteger)hide;
+        LCAppUpdaterApplyHideHostTabsNative(hide);
     }
 }
 
