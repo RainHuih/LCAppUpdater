@@ -8081,26 +8081,42 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (_searchingGitHub || _item.isSelfPlugin) {
         return;
     }
+    // Default search is the file name (Hui 2026-12-28):
+    // run it immediately, no prompt / Search tap. The
+    // results list offers a re-search row with the name
+    // prefilled for editing.
+    NSString *name = [_item.displayName
+        stringByDeletingPathExtension];
+    [self runGitHubSearchToBindWithInput:
+        name.length ? name : _item.displayName];
+}
+- (void)promptGitHubSearchToBind {
+    if (_searchingGitHub || _item.isSelfPlugin) {
+        return;
+    }
     UIAlertController *prompt = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Search GitHub")
         message:LCLocalized(
             @"Keyword, owner/repo, or leave empty to browse")
         preferredStyle:UIAlertControllerStyleAlert];
+    NSString *fallbackInput = [_item.displayName
+        stringByDeletingPathExtension];
     [prompt addTextFieldWithConfigurationHandler:
         ^(UITextField *textField) {
-        textField.placeholder = _item.displayName;
+        textField.text = fallbackInput;
+        textField.placeholder = fallbackInput;
         textField.autocapitalizationType =
             UITextAutocapitalizationTypeNone;
         textField.autocorrectionType = UITextAutocorrectionTypeNo;
         textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.returnKeyType = UIReturnKeySearch;
     }];
     [prompt addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"Cancel")
                   style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    NSString *fallbackInput = _item.displayName;
     [prompt addAction:[UIAlertAction
-        actionWithTitle:LCLocalized(@"Search GitHub")
+        actionWithTitle:LCLocalized(@"Search")
                   style:UIAlertActionStyleDefault
                 handler:^(__unused UIAlertAction *action) {
         NSString *input = [prompt.textFields.firstObject.text
@@ -8145,6 +8161,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                     LCUpdaterShowToastOnController(controller,
                         LCLocalized(@"No tweak found. Paste owner/repo or check Recommended."),
                         LCUpdaterToastStyleInfo);
+                    [controller promptGitHubSearchToBind];
                     return;
                 }
                 NSMutableArray<NSString *> *titles =
@@ -8160,11 +8177,16 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                     [titles addObject:
                         [lines componentsJoinedByString:@"\n"]];
                 }
+                [titles addObject:LCLocalized(
+                    @"Search with a different keyword…")];
                 LCUpdaterPushChoiceWhenFree(controller,
                     LCLocalized(@"Search GitHub"), titles,
                     ^(NSInteger index) {
                     LCUpdaterTweakManageViewController *host = weakSelf;
-                    if (host && index >= 0 &&
+                    if (!host) { return; }
+                    if (index == (NSInteger)candidates.count) {
+                        [host promptGitHubSearchToBind];
+                    } else if (index >= 0 &&
                         index < (NSInteger)candidates.count) {
                         [host openSourceEditorWithPresetRepo:
                             candidates[(NSUInteger)index].fullName];

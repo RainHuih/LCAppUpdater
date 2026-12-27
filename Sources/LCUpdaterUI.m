@@ -210,6 +210,8 @@ static NSString *LCUpdaterFittingCacheKey(
     return key;
 }
 
+@interface LCUpdaterCardAlertController () <UITextFieldDelegate>
+@end
 @implementation LCUpdaterCardAlertController {
     NSMutableArray<LCUpdaterCardAction *> *_actions;
     NSMutableArray<UITextField *> *_textFields;
@@ -250,7 +252,13 @@ static NSString *LCUpdaterFittingCacheKey(
     field.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
     field.adjustsFontForContentSizeCategory = YES;
     field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.returnKeyType = UIReturnKeySearch;
+    field.delegate = self;
     if (handler) { handler(field); }
+    // Handler may restyle but never strand the field
+    // without a return action (Hui 2026-12-28: Search
+    // sheet had no visible button / search key).
+    if (!field.delegate) { field.delegate = self; }
     [_textFields addObject:field];
 }
 - (UIButton *)buttonForAction:(LCUpdaterCardAction *)action {
@@ -288,6 +296,24 @@ static NSString *LCUpdaterFittingCacheKey(
      forControlEvents:UIControlEventTouchUpInside];
     button.tag = [self.actions indexOfObject:action];
     return button;
+}
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    LCUpdaterCardAction *target = self.preferredAction;
+    if (!target) {
+        for (LCUpdaterCardAction *action in self.actions) {
+            if (action.style != UIAlertActionStyleCancel &&
+                action.enabled) { target = action; break; }
+        }
+    }
+    if (target && _buttons.count) {
+        NSUInteger index = [self.actions indexOfObject:target];
+        if (index < _buttons.count) {
+            [self actionTapped:_buttons[index]];
+            return NO;
+        }
+    }
+    [textField resignFirstResponder];
+    return NO;
 }
 - (void)actionTapped:(UIButton *)button {
     if (_resolved || button.tag >= (NSInteger)self.actions.count) {
@@ -420,8 +446,12 @@ static NSString *LCUpdaterFittingCacheKey(
     NSLayoutConstraint *buttonsPreferredWidth = [buttons.widthAnchor
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
+    // Anchor to the keyboard guide (== safe bottom when
+    // hidden): manual keyboard-frame math left the button
+    // row behind the keyboard on text prompts.
     _buttonsBottom = [buttons.bottomAnchor
-        constraintEqualToAnchor:safe.bottomAnchor constant:-16];
+        constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor
+                       constant:-16];
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
@@ -494,7 +524,7 @@ static NSString *LCUpdaterFittingCacheKey(
     CGFloat overlapAboveSafeArea = MIN(maxOverlap,
         MAX(0, overlap - self.view.safeAreaInsets.bottom));
     // Container layer: 16 above the keyboard / safe area.
-    _buttonsBottom.constant = -16 - overlapAboveSafeArea;
+    (void)overlapAboveSafeArea; // keyboardLayoutGuide anchors buttons
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
