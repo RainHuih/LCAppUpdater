@@ -2432,6 +2432,15 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)displayIndexPath {
     [tableView deselectRowAtIndexPath:displayIndexPath animated:YES];
     NSIndexPath *indexPath = [self settingsLogicalIndexPath:displayIndexPath];
+    LCUpdaterLog(@"Settings tap page=%ld display=%ld,%ld logical=%ld,%ld nav=%@ top=%@ transition=%@",
+        (long)_settingsPage, (long)displayIndexPath.section,
+        (long)displayIndexPath.row, (long)indexPath.section,
+        (long)indexPath.row,
+        self.navigationController ? @"yes" : @"nil",
+        self.navigationController.topViewController == self
+            ? @"self" : NSStringFromClass(
+                [self.navigationController.topViewController class]),
+        self.transitionCoordinator ? @"yes" : @"no");
     if (indexPath.section == 20) { [self pushSettingsPage:1]; return; }
     if (indexPath.section == 22) { [self pushSettingsPage:4]; return; }
     if (_settingsPage == 0 && indexPath.section == 11) {
