@@ -664,7 +664,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Rename": @"重命名",
             @"Restart LiveContainer to take effect.": @"请重启 LiveContainer 后生效。",
             @"Hide Sources & Tweaks Tabs": @"隐藏 Sources 与 Tweaks 标签",
-            @"Hiding the Sources and Tweaks tabs takes effect after restarting LiveContainer. Turning this off shows them again, even if you hid them in LiveContainer settings.": @"隐藏 Sources 与 Tweaks 标签需重启 LiveContainer 后生效。关闭此开关会重新显示它们，即使你曾在 LiveContainer 设置中隐藏过。",
+            @"Takes effect after restarting LiveContainer.": @"重启 LiveContainer 后生效。",
             @"Disable LCAppUpdater?": @"禁用 LCAppUpdater？",
             @"Delete LCAppUpdater?": @"删除 LCAppUpdater？",
             @"This is LCAppUpdater itself. After restarting LiveContainer its Update tab will disappear. Re-enable it in LiveContainer's plugin manager to get it back.": @"这是 LCAppUpdater 本身。重启 LiveContainer 后 Update 标签会消失，需在 LiveContainer 插件管理中重新启用才能恢复。",

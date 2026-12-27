@@ -2149,8 +2149,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return [NSIndexPath indexPathForRow:row inSection:section];
     }
     if (_settingsPage == 2) {
-        // Language / Entry Mode / [Hide host tabs, new LC]
-        section = (row == 0) ? 11 : (row == 1) ? 13 : 15;
+        // Language / Entry Mode (old LC) or Hide host
+        // tabs (new LC): the two never show together.
+        section = (row == 0) ? 11
+            : LCUpdaterHostTabAPIPresent() ? 15 : 13;
         return [NSIndexPath indexPathForRow:0 inSection:section];
     }
     if (_settingsPage == 3) {
@@ -2218,8 +2220,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
         return 2 + ((info.isNewer && info.notes.length) ? 1 : 0);
     }
-    if (_settingsPage == 2)
-        return LCUpdaterHostTabAPIPresent() ? 3 : 2;
+    if (_settingsPage == 2) return 2;
     if (_settingsPage == 3) return 3;
     if (_settingsPage == 4) return 6;
     if (_settingsPage == 5) return 3;
@@ -2246,7 +2247,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_settingsPage == 4 && _rateLimitText.length)
         return _rateLimitText;
     if (_settingsPage == 2 && LCUpdaterHostTabAPIPresent())
-        return LCLocalized(@"Hiding the Sources and Tweaks tabs takes effect after restarting LiveContainer. Turning this off shows them again, even if you hid them in LiveContainer settings.");
+        return LCLocalized(@"Takes effect after restarting LiveContainer.");
     return nil;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
