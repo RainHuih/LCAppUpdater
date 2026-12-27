@@ -591,6 +591,30 @@ static void LCUpdaterPresentAlertFromController(UIViewController *preferred, UIA
 }
 
 
+/// Serial queue for the archived-install manager calls
+/// that only have synchronous (manager-queue dispatch_sync)
+/// forms: preparePreUpdateBackup, archiveIndexEntry,
+/// begin/endConfirmPresenting, beginInstallHandoff. They
+/// used to run on main at the Install tap / confirm tap,
+/// stalling behind any busy manager queue (scan/prune/
+/// SHA). Running them here keeps main free while the
+/// serial order preserves pin -> verify -> handoff ->
+/// pin-release exactly. Main-queue-only guard set drops
+/// a second Install tap for the same archive while the
+/// first is still preparing (the confirm sheet owns the
+/// flow once presented, so the guard clears then).
+static dispatch_queue_t LCDownloadsInstallQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create(
+            "LCAppUpdater.downloads-install",
+            DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+static NSMutableSet<NSString *> *sDownloadsInstallPrepPaths;
+
 /// Install (or roll back to) an archived IPA through the existing
 /// confirm flow: backup status first, verify, then the same
 /// file:// handoff as a fresh download. LiveContainer does the
@@ -601,7 +625,12 @@ static void LCUpdaterPresentAlertFromController(UIViewController *preferred, UIA
 /// the currently installed version (when one exists, and is not
 /// the file being installed) is designated the protected
 /// pre-update backup, so rolling back can itself be undone;
-/// cancelling releases that protection.
+/// cancelling releases that protection. Our own confirm pin
+/// is taken during preparation, before the sheet exists:
+/// the sheet releases its pin as soon as the confirm
+/// handler returns, and taking ours asynchronously at that
+/// point would reopen the keep-0 prune window the pin
+/// exists to close.
 void LCUpdaterInstallArchivedIPA(
     UIViewController *host, LCUpdaterArchivedIPA *archived,
     NSString * _Nullable installedVersion,
@@ -611,15 +640,16 @@ void LCUpdaterInstallArchivedIPA(
     if (!host || !archived.filePath.length) {
         return;
     }
+    if (!sDownloadsInstallPrepPaths) {
+        sDownloadsInstallPrepPaths = [NSMutableSet set];
+    }
+    if ([sDownloadsInstallPrepPaths containsObject:archived.filePath]) {
+        return;
+    }
+    [sDownloadsInstallPrepPaths addObject:archived.filePath];
     LCUpdaterAppDownloadManager *manager =
         [LCUpdaterAppDownloadManager sharedManager];
-    BOOL rollback = [manager isRollbackArchive:archived
-                              installedVersion:installedVersion
-                                installedBuild:installedBuild];
-    NSString *backupPath = nil;
-    NSString *backupDesignation = nil;
-    NSString *backupStatus = nil;
-    BOOL backupWarning = NO;
+    __weak UIViewController *weakHost = host;
     NSString *archivedCleanVersion = nil;
     LCUpdaterSplitArchiveVersion(archived.version,
                                  &archivedCleanVersion, NULL);
@@ -636,202 +666,257 @@ void LCUpdaterInstallArchivedIPA(
     NSString *effectiveTargetBuild =
         archived.actualVersion.length
             ? archived.actualBuild : archived.buildVersion;
-    if (LCUpdaterInstallReplacesInstalledVersionBuild(
-            installedVersion, installedBuild,
-            effectiveTargetVersion,
-            effectiveTargetBuild)) {
-        BOOL backupProtected = NO;
-        LCUpdaterArchivedIPA *backup =
-            [manager preparePreUpdateBackupForBundleIdentifier:
-                         archived.actualBundleIdentifier.length
-                             ? archived.actualBundleIdentifier
-                             : archived.bundleIdentifier
-                                                currentVersion:
-                                                    installedVersion
-                                                  currentBuild:
-                                                    installedBuild
-                                                 targetVersion:
-                                                     effectiveTargetVersion
-                                                   targetBuild:
-                                                     effectiveTargetBuild
-                                                 excludingPath:
-                                                     archived.filePath
-                                                  outProtected:
-                                                      &backupProtected
-                                              outDesignation:
-                                                  &backupDesignation];
-        backupPath = backupProtected ? backup.filePath : nil;
-        if (!backupProtected) {
-            backupDesignation = nil;
+    BOOL replaces = LCUpdaterInstallReplacesInstalledVersionBuild(
+        installedVersion, installedBuild,
+        effectiveTargetVersion, effectiveTargetBuild);
+    dispatch_async(LCDownloadsInstallQueue(), ^{
+        BOOL rollback = [manager isRollbackArchive:archived
+                                  installedVersion:installedVersion
+                                    installedBuild:installedBuild];
+        NSString *backupPath = nil;
+        NSString *backupDesignation = nil;
+        NSString *backupStatus = nil;
+        BOOL backupWarning = NO;
+        if (replaces) {
+            BOOL backupProtected = NO;
+            LCUpdaterArchivedIPA *backup =
+                [manager preparePreUpdateBackupForBundleIdentifier:
+                             archived.actualBundleIdentifier.length
+                                 ? archived.actualBundleIdentifier
+                                 : archived.bundleIdentifier
+                                                    currentVersion:
+                                                        installedVersion
+                                                      currentBuild:
+                                                        installedBuild
+                                                     targetVersion:
+                                                         effectiveTargetVersion
+                                                       targetBuild:
+                                                         effectiveTargetBuild
+                                                     excludingPath:
+                                                         archived.filePath
+                                                      outProtected:
+                                                          &backupProtected
+                                                  outDesignation:
+                                                      &backupDesignation];
+            backupPath = backupProtected ? backup.filePath : nil;
+            if (!backupProtected) {
+                backupDesignation = nil;
+            }
+            backupStatus = LCUpdaterBackupStatusText(
+                backup, backupProtected, installedVersion,
+                &backupWarning);
         }
-        backupStatus = LCUpdaterBackupStatusText(
-            backup, backupProtected, installedVersion, &backupWarning);
-    }
-    NSURL *fileURL = [NSURL fileURLWithPath:archived.filePath];
-    __weak UIViewController *weakHost = host;
-    NSDictionary *archiveEntry =
-        [manager archiveIndexEntryForFileName:archived.fileName];
-    // Ordinary Downloads install warns on bundle/version/size
-    // mismatch (declared vs actual on the card) and hands off
-    // with the actual bundle ID; rollback/backup-guarded stays
-    // strict for bundle/unreadable/direction inversion, while
-    // a version tag mismatch only warns. Recorded actual
-    // size/SHA verification below is integrity and stays
-    // strict.
-    // Archived-path intent is the IPA's ACTUAL identity: the
-    // expected bundle and the confirm's declared version/build
-    // are the actual ones, so a tag crossing the installed
-    // version cannot direction-invert-block a rollback/
-    // reinstall whose actual direction was already judged
-    // above, and a declared nil/synthetic bundle cannot
-    // strict-block the legit actual bundle. The declared tag
-    // still rides the handoff below for alias recording, and
-    // the sheet still shows it as the target version.
-    LCUpdaterConfirmInstall(host, archived.appName, installedVersion,
-        archived.version, nil, nil,
-        rollback ? LCLocalized(@"Roll Back") : LCLocalized(@"Install"),
-        nil, installedIcon, archived.filePath,
-        LCUpdaterEffectiveArchiveBundleIdentifier(
-            archived.actualBundleIdentifier,
-            archived.bundleIdentifier),
-        backupStatus, backupWarning,
-        effectiveTargetVersion, effectiveTargetBuild,
-        LCSafeNumber(archiveEntry[@"declaredSize"]),
-        rollback || backupPath.length > 0, installedBuild,
-        ^(NSString *actualBundleIdentifier) {
-        // Hold our own pin through the async SHA verify: the
-        // confirm sheet releases its pin as soon as this
-        // handler returns, and no handoff exists yet — a
-        // keep-0 prune in that window deleted the IPA being
-        // verified. Released once the handoff is registered
-        // (synchronous) or verification fails.
+        NSDictionary *archiveEntry =
+            [manager archiveIndexEntryForFileName:archived.fileName];
+        // Our pin, held from before the sheet presents
+        // through verify until the handoff registers (or
+        // cancel/failure releases it below).
         [manager beginConfirmPresentingForArchiveAtPath:
             archived.filePath];
-        void (^releaseVerifyPin)(void) = ^{
-            [manager endConfirmPresentingForArchiveAtPath:
-                archived.filePath];
-        };
-        UIViewController *controller = weakHost;
-        if (!controller) {
-            releaseVerifyPin();
-            [manager releasePreUpdateBackupAtPath:backupPath designation:backupDesignation];
-            return;
-        }
-        NSDictionary *entry = archiveEntry;
-        NSString *handoffBundle = actualBundleIdentifier.length
-            ? actualBundleIdentifier
-            : (LCUpdaterEffectiveArchiveBundleIdentifier(
-                   archived.actualBundleIdentifier,
-                   archived.bundleIdentifier).length
-                   ? LCUpdaterEffectiveArchiveBundleIdentifier(
-                         archived.actualBundleIdentifier,
-                         archived.bundleIdentifier)
-                   : LCSafeString(entry[@"bundleIdentifier"]));
-        NSNumber *expectedSize = LCSafeNumber(entry[@"actualSize"])
-            ?: LCSafeNumber(entry[@"size"]);
-        NSString *expectedSHA = LCSafeString(entry[@"actualSHA256"])
-            ?: LCSafeString(entry[@"sha256"]);
-        [manager verifyArchivedFileAtPath:archived.filePath
-                             expectedSize:expectedSize
-                           expectedSHA256:expectedSHA
-                               completion:^(BOOL valid) {
-            UIViewController *strongController = weakHost;
-            if (!strongController) {
-                releaseVerifyPin();
-                [manager releasePreUpdateBackupAtPath:backupPath designation:backupDesignation];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [sDownloadsInstallPrepPaths
+                removeObject:archived.filePath];
+            UIViewController *presenter = weakHost;
+            if (!presenter) {
+                dispatch_async(LCDownloadsInstallQueue(), ^{
+                    [manager endConfirmPresentingForArchiveAtPath:
+                        archived.filePath];
+                    [manager releasePreUpdateBackupAtPath:backupPath
+                                              designation:backupDesignation];
+                });
                 return;
             }
-            if (valid) {
-                // Alias facts from the archive index: source
-                // key + declared version/build + asset identity
-                // persisted at commit. Archives committed before
-                // that derive the source key from the canonical
-                // source URL and the asset from the canonical
-                // download URL, so a Downloads reinstall still
-                // records the alias.
-                NSString *entryDeclaredVersion =
-                    LCSafeString(entry[@"declaredVersion"]);
-                NSString *entryDeclaredBuild =
-                    LCSafeString(entry[@"declaredBuild"]);
-                [manager beginInstallHandoffForPath:archived.filePath
-                                   bundleIdentifier:handoffBundle
-                                      targetVersion:
-                                          entryDeclaredVersion.length
-                                              ? entryDeclaredVersion
-                                              : (archivedCleanVersion
-                                                     ?: archived.version)
-                                        targetBuild:
-                                          entryDeclaredBuild.length
-                                              ? entryDeclaredBuild
-                                              : archived.buildVersion
-                                          sourceKey:
-                                              LCSafeString(entry[@"sourceKey"])
-                                                  ?: LCUpdaterSourceKeyFromCanonicalSourceURL(
-                                                         LCSafeString(entry[@"canonicalSourceURL"]))
-                                           assetKey:
-                                              LCSafeString(entry[@"assetKey"])
-                                                  ?: LCSafeString(entry[@"canonicalDownloadURL"])
-                                         backupPath:backupPath
-                                  backupDesignation:backupDesignation];
-                releaseVerifyPin();
-                LCUpdaterLog(@"Install handoff (archived%@): %@ %@ -> %@",
-                             rollback ? @", rollback" : @"",
-                             archived.appName, archived.version,
-                             archived.filePath);
-                // Badge poll target is the actual internal
-                // version (effectiveTargetVersion), never the
-                // declared tag it may differ from (#32).
-                LCDismissAndInstall(strongController, fileURL,
+            NSURL *fileURL = [NSURL fileURLWithPath:archived.filePath];
+            void (^releasePinAndBackup)(void) = ^{
+                dispatch_async(LCDownloadsInstallQueue(), ^{
+                    [manager endConfirmPresentingForArchiveAtPath:
+                        archived.filePath];
+                    [manager releasePreUpdateBackupAtPath:backupPath
+                                              designation:backupDesignation];
+                });
+            };
+            // Ordinary Downloads install warns on bundle/version/size
+            // mismatch (declared vs actual on the card) and hands off
+            // with the actual bundle ID; rollback/backup-guarded stays
+            // strict for bundle/unreadable/direction inversion, while
+            // a version tag mismatch only warns. Recorded actual
+            // size/SHA verification below is integrity and stays
+            // strict.
+            // Archived-path intent is the IPA's ACTUAL identity: the
+            // expected bundle and the confirm's declared version/build
+            // are the actual ones, so a tag crossing the installed
+            // version cannot direction-invert-block a rollback/
+            // reinstall whose actual direction was already judged
+            // above, and a declared nil/synthetic bundle cannot
+            // strict-block the legit actual bundle. The declared tag
+            // still rides the handoff below for alias recording, and
+            // the sheet still shows it as the target version.
+            LCUpdaterConfirmInstall(presenter, archived.appName,
+                installedVersion, archived.version, nil, nil,
+                rollback ? LCLocalized(@"Roll Back")
+                         : LCLocalized(@"Install"),
+                nil, installedIcon, archived.filePath,
+                LCUpdaterEffectiveArchiveBundleIdentifier(
+                    archived.actualBundleIdentifier,
+                    archived.bundleIdentifier),
+                backupStatus, backupWarning,
+                effectiveTargetVersion, effectiveTargetBuild,
+                LCSafeNumber(archiveEntry[@"declaredSize"]),
+                rollback || backupPath.length > 0, installedBuild,
+                ^(NSString *actualBundleIdentifier) {
+                UIViewController *controller = weakHost;
+                if (!controller) {
+                    releasePinAndBackup();
+                    return;
+                }
+                NSDictionary *entry = archiveEntry;
+                NSString *handoffBundle =
+                    actualBundleIdentifier.length
+                    ? actualBundleIdentifier
+                    : (LCUpdaterEffectiveArchiveBundleIdentifier(
+                           archived.actualBundleIdentifier,
+                           archived.bundleIdentifier).length
+                           ? LCUpdaterEffectiveArchiveBundleIdentifier(
+                                 archived.actualBundleIdentifier,
+                                 archived.bundleIdentifier)
+                           : LCSafeString(entry[@"bundleIdentifier"]));
+                NSNumber *expectedSize =
+                    LCSafeNumber(entry[@"actualSize"])
+                    ?: LCSafeNumber(entry[@"size"]);
+                NSString *expectedSHA =
+                    LCSafeString(entry[@"actualSHA256"])
+                    ?: LCSafeString(entry[@"sha256"]);
+                [manager verifyArchivedFileAtPath:archived.filePath
+                                     expectedSize:expectedSize
+                                   expectedSHA256:expectedSHA
+                                       completion:^(BOOL valid) {
+                    UIViewController *strongController = weakHost;
+                    if (!strongController) {
+                        releasePinAndBackup();
+                        return;
+                    }
+                    if (valid) {
+                        // Alias facts from the archive index: source
+                        // key + declared version/build + asset identity
+                        // persisted at commit. Archives committed before
+                        // that derive the source key from the canonical
+                        // source URL and the asset from the canonical
+                        // download URL, so a Downloads reinstall still
+                        // records the alias.
+                        NSString *entryDeclaredVersion =
+                            LCSafeString(entry[@"declaredVersion"]);
+                        NSString *entryDeclaredBuild =
+                            LCSafeString(entry[@"declaredBuild"]);
+                        NSString *targetVersion =
+                            entryDeclaredVersion.length
+                                ? entryDeclaredVersion
+                                : (archivedCleanVersion
+                                       ?: archived.version);
+                        NSString *targetBuild =
+                            entryDeclaredBuild.length
+                                ? entryDeclaredBuild
+                                : archived.buildVersion;
+                        NSString *sourceKey =
+                            LCSafeString(entry[@"sourceKey"])
+                            ?: LCUpdaterSourceKeyFromCanonicalSourceURL(
+                                   LCSafeString(
+                                       entry[@"canonicalSourceURL"]));
+                        NSString *assetKey =
+                            LCSafeString(entry[@"assetKey"])
+                            ?: LCSafeString(
+                                   entry[@"canonicalDownloadURL"]);
+                        // Handoff registration, then pin release,
+                        // in that order on the serial queue; the
+                        // dismiss/install handoff to
+                        // LiveContainer only after both land.
+                        dispatch_async(LCDownloadsInstallQueue(), ^{
+                            [manager
+                                beginInstallHandoffForPath:archived.filePath
+                                          bundleIdentifier:handoffBundle
+                                             targetVersion:targetVersion
+                                               targetBuild:targetBuild
+                                                 sourceKey:sourceKey
+                                                  assetKey:assetKey
+                                                backupPath:backupPath
+                                         backupDesignation:backupDesignation];
+                            [manager
+                                endConfirmPresentingForArchiveAtPath:
+                                    archived.filePath];
+                            dispatch_async(
+                                dispatch_get_main_queue(), ^{
+                                UIViewController *installHost =
+                                    weakHost;
+                                if (!installHost) {
+                                    LCUpdaterLog(
+                                        @"Install handoff registered "
+                                        @"with no host to dismiss: %@",
+                                        archived.filePath);
+                                    return;
+                                }
+                                LCUpdaterLog(
+                                    @"Install handoff (archived%@): %@ %@ -> %@",
+                                    rollback ? @", rollback" : @"",
+                                    archived.appName, archived.version,
+                                    archived.filePath);
+                                // Badge poll target is the actual
+                                // internal version
+                                // (effectiveTargetVersion), never the
+                                // declared tag it may differ from
+                                // (#32).
+                                LCDismissAndInstall(installHost, fileURL,
                                     handoffBundle,
                                     effectiveTargetVersion,
                                     effectiveTargetBuild);
-                return;
-            }
-            // S1: the archived file no longer matches its
-            // download record — never install it, but do
-            // not auto-delete what may be the only copy:
-            // ask first (global review 2026-12-26).
-            releaseVerifyPin();
-            [manager releasePreUpdateBackupAtPath:backupPath designation:backupDesignation];
-            LCUpdaterLog(@"Archived IPA failed verification: %@",
-                         archived.filePath);
-            UIAlertController *damaged = [UIAlertController
-                alertControllerWithTitle:LCLocalized(@"Downloaded File Damaged")
-                                 message:LCLocalized(@"This IPA file no longer matches its download record, so it was not installed. Delete it, or keep it?")
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [damaged addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"Keep")
-                          style:UIAlertActionStyleCancel
-                        handler:nil]];
-            [damaged addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"Delete")
-                          style:UIAlertActionStyleDestructive
-                        handler:^(__unused UIAlertAction *action) {
-                [manager deleteArchivedFileAtPath:archived.filePath
-                                      completion:^(NSError *deleteError) {
-                    if (onArchivesChanged) {
-                        onArchivesChanged();
+                            });
+                        });
+                        return;
                     }
-                    UIViewController *reloadController = weakHost;
-                    if (deleteError && reloadController) {
-                        UIAlertController *failed = [UIAlertController
-                            alertControllerWithTitle:LCLocalized(@"Unable to Delete IPA")
-                                             message:LCUpdaterLocalizedErrorMessage(deleteError)
-                                      preferredStyle:UIAlertControllerStyleAlert];
-                        [failed addAction:[UIAlertAction
-                            actionWithTitle:LCLocalized(@"OK")
-                                      style:UIAlertActionStyleDefault
-                                    handler:nil]];
-                        LCUpdaterPresentAlertFromController(
-                            reloadController, failed);
-                    }
+                    // S1: the archived file no longer matches its
+                    // download record — never install it, but do
+                    // not auto-delete what may be the only copy:
+                    // ask first (global review 2026-12-26).
+                    releasePinAndBackup();
+                    LCUpdaterLog(@"Archived IPA failed verification: %@",
+                                 archived.filePath);
+                    UIAlertController *damaged = [UIAlertController
+                        alertControllerWithTitle:LCLocalized(@"Downloaded File Damaged")
+                                         message:LCLocalized(@"This IPA file no longer matches its download record, so it was not installed. Delete it, or keep it?")
+                                  preferredStyle:UIAlertControllerStyleAlert];
+                    [damaged addAction:[UIAlertAction
+                        actionWithTitle:LCLocalized(@"Keep")
+                                  style:UIAlertActionStyleCancel
+                                handler:nil]];
+                    [damaged addAction:[UIAlertAction
+                        actionWithTitle:LCLocalized(@"Delete")
+                                  style:UIAlertActionStyleDestructive
+                                handler:^(__unused UIAlertAction *action) {
+                        [manager deleteArchivedFileAtPath:archived.filePath
+                                              completion:^(NSError *deleteError) {
+                            if (onArchivesChanged) {
+                                onArchivesChanged();
+                            }
+                            UIViewController *reloadController = weakHost;
+                            if (deleteError && reloadController) {
+                                UIAlertController *failed = [UIAlertController
+                                    alertControllerWithTitle:LCLocalized(@"Unable to Delete IPA")
+                                                     message:LCUpdaterLocalizedErrorMessage(deleteError)
+                                              preferredStyle:UIAlertControllerStyleAlert];
+                                [failed addAction:[UIAlertAction
+                                    actionWithTitle:LCLocalized(@"OK")
+                                              style:UIAlertActionStyleDefault
+                                            handler:nil]];
+                                LCUpdaterPresentAlertFromController(
+                                    reloadController, failed);
+                            }
+                        }];
+                    }]];
+                    LCUpdaterPresentAlertFromController(strongController,
+                                                        damaged);
                 }];
-            }]];
-            LCUpdaterPresentAlertFromController(strongController,
-                                                damaged);
-        }];
-    }, ^{
-        [manager releasePreUpdateBackupAtPath:backupPath designation:backupDesignation];
+            }, ^{
+                releasePinAndBackup();
+            });
+        });
     });
 }
 
@@ -941,6 +1026,45 @@ LCDownloadsBuildSnapshotIndex(LCUpdaterSnapshot *snapshot) {
 
 static char kLCArchiveCellStyleCategoryKey;
 
+/// Display signature of one scan, built on the scan
+/// queue: everything a row/footer/settings cell renders
+/// from, except live progress (the tick path updates
+/// visible download cells in place; including progress
+/// would defeat dedupe for the whole download). A scan
+/// whose signature matches the applied one swaps data +
+/// caches but skips the full reloadData. Snapshot
+/// identity is included because the index (icons,
+/// installed versions, rollback labels) derives from it.
+static NSString *LCDownloadsDisplaySignature(
+    NSArray<LCUpdaterAppDownload *> *downloads,
+    NSArray<LCUpdaterArchivedIPA *> *archives,
+    int64_t totalBytes, LCUpdaterSnapshot *snapshot) {
+    NSMutableString *signature = [NSMutableString stringWithFormat:
+        @"%p|%lld|%lu|%d|%d", snapshot, totalBytes,
+        (unsigned long)LCUpdaterAppArchiveKeepCount(),
+        LCUpdaterMultiThreadDownloadEnabled(),
+        LCUpdaterUsesEnglish()];
+    for (LCUpdaterAppDownload *download in downloads) {
+        [signature appendFormat:@"|D%@:%@:%ld:%@:%@",
+            download.appName ?: @"", download.version ?: @"",
+            (long)download.state, download.bundleIdentifier ?: @"",
+            download.errorMessage ?: @""];
+    }
+    for (LCUpdaterArchivedIPA *archived in archives) {
+        [signature appendFormat:
+            @"|A%@:%@:%@:%@:%@:%@:%@:%lld:%f:%d:%@",
+            archived.fileName ?: @"", archived.appName ?: @"",
+            archived.version ?: @"", archived.actualVersion ?: @"",
+            archived.actualBuild ?: @"",
+            archived.bundleIdentifier ?: @"",
+            archived.actualBundleIdentifier ?: @"",
+            archived.size,
+            archived.modifiedDate.timeIntervalSinceReferenceDate,
+            archived.preUpdateBackup, archived.sourceLabel ?: @""];
+    }
+    return signature;
+}
+
 @implementation LCUpdaterDownloadsViewController {
     NSArray<LCUpdaterAppDownload *> *_downloads;
     NSArray<LCUpdaterArchivedIPA *> *_archives;
@@ -981,6 +1105,19 @@ static char kLCArchiveCellStyleCategoryKey;
     // snapshots are published whole, never mutated after.
     __weak LCUpdaterSnapshot *_indexedSnapshot;
     BOOL _hasSnapshotIndex;
+    // Publish deferral/dedupe (main only): a scan landing
+    // mid-scroll/transition stashes here and flushes when
+    // settled instead of reloadData in scroll frames; a
+    // signature-identical scan skips reloadData entirely.
+    NSString *_lastAppliedSignature;
+    BOOL _hasAppliedScan;
+    NSArray<LCUpdaterAppDownload *> *_pendingDownloads;
+    NSArray<LCUpdaterArchivedIPA *> *_pendingArchives;
+    int64_t _pendingTotalBytes;
+    LCDownloadsSnapshotIndex *_pendingIndex;
+    LCUpdaterSnapshot *_pendingSnapshot;
+    NSString *_pendingSignature;
+    BOOL _publishFlushScheduled;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -1170,6 +1307,8 @@ static char kLCArchiveCellStyleCategoryKey;
         // was published, and never on main.
         LCDownloadsSnapshotIndex *index = needsIndex
             ? LCDownloadsBuildSnapshotIndex(snapshot) : nil;
+        NSString *signature = LCDownloadsDisplaySignature(
+            downloads, archives, totalBytes, snapshot);
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterDownloadsViewController *controller = weakSelf;
             if (!controller) {
@@ -1181,52 +1320,152 @@ static char kLCArchiveCellStyleCategoryKey;
                 [controller reloadFromManager];
                 return;
             }
-            if ([controller downloadsReloadBlocked]) {
-                // A delete/modal started after the scan:
-                // applying now would reload under it.
-                // Discard and reload trailing, as a
-                // structural post in this state would.
-                controller->_downloadsDirty = YES;
-                [controller scheduleTrailingDownloadsReload];
-                return;
-            }
-            controller->_downloads = downloads;
-            controller->_archives = archives;
-            controller->_archivesTotalBytes = totalBytes;
-            controller->_footerValid = NO;
-            sDownloadsCachedDownloads = downloads;
-            sDownloadsCachedArchives = archives;
-            sDownloadsCachedArchivesTotalBytes = totalBytes;
-            // This scan is the freshest summary source;
-            // seed the Settings row cache so the pop back
-            // does not rescan.
-            LCDownloadsSummarySeed(downloads, totalBytes);
-            if (index) {
-                // Even if a newer snapshot published
-                // mid-build, this index matches the scan's
-                // snapshot; _indexedSnapshot records that,
-                // so the next reload rebuilds for the new
-                // one (same staleness window as a snapshot
-                // landing right after a sync reload).
-                controller->_installedVersionsByBundle =
-                    index.installedVersionsByBundle;
-                controller->_installedBuildsByBundle =
-                    index.installedBuildsByBundle;
-                controller->_installedIconsByBundle =
-                    index.installedIconsByBundle;
-                controller->_libraryByBundle =
-                    index.libraryByBundle;
-                controller->_libraryByNameVersion =
-                    index.libraryByNameVersion;
-                controller->_sourceDisplayMap =
-                    index.sourceDisplayMap;
-                controller->_indexedSnapshot = snapshot;
-                controller->_hasSnapshotIndex = YES;
-            }
             controller->_lastRefreshCompletedAt = [NSDate date];
-            [controller.tableView reloadData];
+            [controller applyDownloads:downloads
+                              archives:archives
+                            totalBytes:totalBytes
+                                 index:index
+                              snapshot:snapshot
+                             signature:signature];
         });
     });
+}
+/// Publish one scan (main): modal/delete-blocked scans
+/// discard + trailing-rescan as before; scroll/transition
+/// stashes latest-only and flushes when settled;
+/// signature-identical scans swap data/caches/index but
+/// skip reloadData (counts and row content are provably
+/// unchanged, and progress ticks keep visible cells live).
+- (void)applyDownloads:(NSArray<LCUpdaterAppDownload *> *)downloads
+              archives:(NSArray<LCUpdaterArchivedIPA *> *)archives
+            totalBytes:(int64_t)totalBytes
+                 index:(LCDownloadsSnapshotIndex *)index
+              snapshot:(LCUpdaterSnapshot *)snapshot
+             signature:(NSString *)signature {
+    if ([self downloadsReloadBlocked]) {
+        // A delete/modal started after the scan: applying
+        // now would reload under it. Discard and reload
+        // trailing, as a structural post in this state would.
+        _pendingDownloads = nil;
+        _pendingArchives = nil;
+        _pendingIndex = nil;
+        _pendingSnapshot = nil;
+        _pendingSignature = nil;
+        _downloadsDirty = YES;
+        [self scheduleTrailingDownloadsReload];
+        return;
+    }
+    BOOL busy = _hasAppliedScan && self.isViewLoaded &&
+        self.view.window &&
+        (self.tableView.isDragging ||
+         self.tableView.isDecelerating ||
+         self.tableView.isTracking ||
+         LCUpdaterHostTransitionCoordinator(self) != nil);
+    if (busy &&
+        ![signature isEqualToString:_lastAppliedSignature]) {
+        _pendingDownloads = downloads;
+        _pendingArchives = archives;
+        _pendingTotalBytes = totalBytes;
+        _pendingIndex = index;
+        _pendingSnapshot = snapshot;
+        _pendingSignature = signature;
+        [self scheduleDownloadsPublishFlush];
+        return;
+    }
+    _pendingDownloads = nil;
+    _pendingArchives = nil;
+    _pendingIndex = nil;
+    _pendingSnapshot = nil;
+    _pendingSignature = nil;
+    BOOL dedupe = _hasAppliedScan &&
+        [signature isEqualToString:_lastAppliedSignature];
+    _downloads = downloads;
+    _archives = archives;
+    _archivesTotalBytes = totalBytes;
+    if (!dedupe) {
+        _footerValid = NO;
+    }
+    sDownloadsCachedDownloads = downloads;
+    sDownloadsCachedArchives = archives;
+    sDownloadsCachedArchivesTotalBytes = totalBytes;
+    // This scan is the freshest summary source; seed the
+    // Settings row cache so the pop back does not rescan.
+    LCDownloadsSummarySeed(downloads, totalBytes);
+    if (index) {
+        // Even if a newer snapshot published mid-build,
+        // this index matches the scan's snapshot;
+        // _indexedSnapshot records that, so the next
+        // reload rebuilds for the new one (same staleness
+        // window as a snapshot landing right after a sync
+        // reload).
+        _installedVersionsByBundle =
+            index.installedVersionsByBundle;
+        _installedBuildsByBundle =
+            index.installedBuildsByBundle;
+        _installedIconsByBundle =
+            index.installedIconsByBundle;
+        _libraryByBundle = index.libraryByBundle;
+        _libraryByNameVersion = index.libraryByNameVersion;
+        _sourceDisplayMap = index.sourceDisplayMap;
+        _indexedSnapshot = snapshot;
+        _hasSnapshotIndex = YES;
+    }
+    _lastAppliedSignature = signature;
+    _hasAppliedScan = YES;
+    if (!dedupe) {
+        [self.tableView reloadData];
+    }
+}
+- (void)scheduleDownloadsPublishFlush {
+    if (_publishFlushScheduled) {
+        return;
+    }
+    _publishFlushScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        LCUpdaterHostTransitionCoordinator(self);
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:nil
+            completion:^(
+                __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+            [weakSelf flushPendingDownloadsPublish];
+        }];
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(0.25 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        [weakSelf flushPendingDownloadsPublish];
+    });
+}
+- (void)flushPendingDownloadsPublish {
+    _publishFlushScheduled = NO;
+    if (!_pendingSignature) {
+        return;
+    }
+    if (_refreshInFlight) {
+        // A newer scan is running; its result supersedes
+        // the stash when it lands.
+        [self scheduleDownloadsPublishFlush];
+        return;
+    }
+    NSArray<LCUpdaterAppDownload *> *downloads = _pendingDownloads;
+    NSArray<LCUpdaterArchivedIPA *> *archives = _pendingArchives;
+    int64_t totalBytes = _pendingTotalBytes;
+    LCDownloadsSnapshotIndex *index = _pendingIndex;
+    LCUpdaterSnapshot *snapshot = _pendingSnapshot;
+    NSString *signature = _pendingSignature;
+    _pendingDownloads = nil;
+    _pendingArchives = nil;
+    _pendingIndex = nil;
+    _pendingSnapshot = nil;
+    _pendingSignature = nil;
+    [self applyDownloads:downloads
+                archives:archives
+              totalBytes:totalBytes
+                   index:index
+                snapshot:snapshot
+               signature:signature];
 }
 
 /// Library app behind an archived IPA, when the snapshot

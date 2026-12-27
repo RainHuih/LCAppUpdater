@@ -16,6 +16,13 @@
     NSString *_actionPillTitle;
     LCPillStyle _actionPillStyle;
     BOOL _actionPillStyleApplied;
+    /// Last meta inputs + built string: compare the cheap
+    /// signature before building the attributed string,
+    /// and keep both across reuse so a reload of the same
+    /// row neither rebuilds nor rewrites the label.
+    NSString *_metaSignature;
+    NSAttributedString *_metaAttributed;
+    BOOL _metaSignatureValid;
 }
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
@@ -132,6 +139,9 @@
     // behind the same-value gate.
     _actionPillStyleApplied = NO;
     _installedListStyleApplied = NO;
+    // Meta fonts are category-scaled; a trait change
+    // must not serve the old category's string.
+    _metaSignatureValid = NO;
 }
 - (void)handleAction {
     if (self.actionHandler) {
@@ -249,9 +259,26 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
                source:(NSString *)source
           actionTitle:(NSString *)actionTitle
           actionStyle:(LCPillStyle)style {
+    // Compare inputs first (length-prefixed so field
+    // boundaries cannot alias); only build the attributed
+    // string on a miss. The old form built it every
+    // dequeue and compared afterwards.
+    NSString *signature = [NSString stringWithFormat:
+        @"%lu:%@%lu:%@%d%lu:%@%lu:%@",
+        (unsigned long)from.length, from ?: @"",
+        (unsigned long)to.length, to ?: @"",
+        emphasizeNew ? 1 : 0,
+        (unsigned long)secondary.length, secondary ?: @"",
+        (unsigned long)source.length, source ?: @""];
+    if (!_metaSignatureValid ||
+        ![signature isEqualToString:_metaSignature]) {
+        _metaSignature = signature;
+        _metaSignatureValid = YES;
+        _metaAttributed = LCUpdaterAppCellMetaAttributed(
+            from, to, emphasizeNew, secondary, source);
+    }
     [self configureTitle:title
-        metaAttributed:LCUpdaterAppCellMetaAttributed(
-            from, to, emphasizeNew, secondary, source)
+        metaAttributed:_metaAttributed
            actionTitle:actionTitle
            actionStyle:style];
 }
@@ -273,6 +300,13 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         ![self.versionLabel.attributedText
             isEqualToAttributedString:meta]) {
         self.versionLabel.attributedText = meta;
+    }
+    if (meta != _metaAttributed) {
+        // A caller-built string replaces the signature
+        // cache, so a later versionFrom configure cannot
+        // resurrect the previous row's meta.
+        _metaSignatureValid = NO;
+        _metaAttributed = meta;
     }
     // Hidden toggles inside a stack view invalidate
     // layout; gate same-value writes on the scroll path.
@@ -374,21 +408,13 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     self.actionButton.accessibilityElementsHidden = YES;
     self.accessibilityLabel = nil;
     self.accessibilityHint = nil;
-    [self setMetaText:nil];
     [self setBetaBadgeVisible:NO];
-    self.titleLabel.text = nil;
-    self.versionLabel.attributedText = nil;
-    if (!self.versionLabel.hidden) {
-        self.versionLabel.hidden = YES;
-    }
-    self.subtitleLabel.text = nil;
-    if (!self.subtitleLabel.hidden) {
-        self.subtitleLabel.hidden = YES;
-    }
-    self.sourceLabel.text = nil;
-    if (!self.sourceLabel.hidden) {
-        self.sourceLabel.hidden = YES;
-    }
+    // Label texts + meta signature deliberately kept:
+    // nil-ing them made every reload miss the same-value
+    // gates in configure (rewrite + text relayout per
+    // row). The cell is off-screen until configure runs,
+    // and every configure path rewrites or clears each
+    // field (subtitle/source/meta cleared there).
     self.accessoryType = UITableViewCellAccessoryNone;
     // No style reset here: resetting to NO on every dequeue
     // defeated applyInstalledListStyle's same-value gate for
@@ -521,16 +547,9 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
 - (void)prepareForReuse {
     [super prepareForReuse];
     _iconToken = nil;
-    _iconView.image = nil;
-    _iconView.tintColor = nil;
-    _iconView.backgroundColor =
-        [UIColor tertiarySystemFillColor];
-    _letterLabel.text = nil;
-    if (!_letterLabel.hidden) {
-        _letterLabel.hidden = YES;
-    }
-    self.titleLabel.text = nil;
-    self.detailLabel.text = nil;
+    // Texts/icon kept for same-value gates on reload;
+    // configure rewrites title/detail and the icon path
+    // (letter tile or image) before display.
     self.accessibilityLabel = nil;
 }
 - (void)showLetterTileForName:(NSString *)name {
@@ -539,11 +558,22 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         NSRange first = [name rangeOfComposedCharacterSequenceAtIndex:0];
         initial = [[name substringWithRange:first] uppercaseString];
     }
-    _letterLabel.text = initial;
-    _letterLabel.hidden = NO;
-    _iconView.image = nil;
-    _iconView.tintColor = nil;
-    _iconView.backgroundColor = LCSourceLetterTileColor(name ?: @"");
+    if (![_letterLabel.text isEqualToString:initial]) {
+        _letterLabel.text = initial;
+    }
+    if (_letterLabel.hidden) {
+        _letterLabel.hidden = NO;
+    }
+    if (_iconView.image) {
+        _iconView.image = nil;
+    }
+    if (_iconView.tintColor) {
+        _iconView.tintColor = nil;
+    }
+    UIColor *tile = LCSourceLetterTileColor(name ?: @"");
+    if (![_iconView.backgroundColor isEqual:tile]) {
+        _iconView.backgroundColor = tile;
+    }
     LCApplyIconBorder(_iconView);
 }
 - (void)applySourceIconURL:(NSURL *)iconURL name:(NSString *)name {
@@ -587,7 +617,9 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     } else if (health == LCUpdaterSourceHealthFailed) {
         color = [UIColor systemRedColor];
     }
-    self.statusDot.backgroundColor = color;
+    if (![self.statusDot.backgroundColor isEqual:color]) {
+        self.statusDot.backgroundColor = color;
+    }
 }
 @end
 
@@ -1069,6 +1101,11 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     UILabel *_metaLabel;
     LCUpdaterDetailsControl *_detailsControl;
     void (^_detailsHandler)(void);
+    /// Current-badge attributed meta cache: compare the
+    /// plain meta first instead of building + comparing
+    /// attributed strings per dequeue.
+    NSString *_badgeMetaText;
+    NSAttributedString *_badgeMetaAttributed;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1161,18 +1198,21 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         _nameLabel.text = name;
     }
     if (currentBadge && meta.length) {
-        NSMutableAttributedString *text =
-            [[NSMutableAttributedString alloc] initWithString:
-                [NSString stringWithFormat:@"\u25CF %@", meta]];
-        [text addAttribute:NSForegroundColorAttributeName
-                     value:[UIColor systemGreenColor]
-                     range:NSMakeRange(0, 1)];
-        [text addAttribute:NSForegroundColorAttributeName
-                     value:[UIColor secondaryLabelColor]
-                     range:NSMakeRange(1, text.length - 1)];
-        if (![_metaLabel.attributedText
-                isEqualToAttributedString:text]) {
-            _metaLabel.attributedText = text;
+        if (![meta isEqualToString:_badgeMetaText]) {
+            _badgeMetaText = [meta copy];
+            NSMutableAttributedString *text =
+                [[NSMutableAttributedString alloc] initWithString:
+                    [NSString stringWithFormat:@"\u25CF %@", meta]];
+            [text addAttribute:NSForegroundColorAttributeName
+                         value:[UIColor systemGreenColor]
+                         range:NSMakeRange(0, 1)];
+            [text addAttribute:NSForegroundColorAttributeName
+                         value:[UIColor secondaryLabelColor]
+                         range:NSMakeRange(1, text.length - 1)];
+            _badgeMetaAttributed = text;
+        }
+        if (_metaLabel.attributedText != _badgeMetaAttributed) {
+            _metaLabel.attributedText = _badgeMetaAttributed;
         }
     } else {
         NSString *metaText = meta.length ? meta : nil;
@@ -1248,15 +1288,12 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     [super prepareForReuse];
     self.iconToken = nil;
     self.detailsHandler = nil;
-    _iconView.image = nil;
-    _iconView.tintColor = nil;
-    _updateDot.hidden = YES;
-    _nameLabel.text = nil;
-    _metaLabel.attributedText = nil;
-    if (!_metaLabel.hidden) {
-        _metaLabel.hidden = YES;
+    // Name/meta/icon kept for same-value gates; configure
+    // rewrites each before display. Only state that must
+    // not leak (handler, token, dot) resets here.
+    if (!_updateDot.hidden) {
+        _updateDot.hidden = YES;
     }
-    _metaLabel.textColor = [UIColor secondaryLabelColor];
     [_detailsControl prepareForReuse];
 }
 @end

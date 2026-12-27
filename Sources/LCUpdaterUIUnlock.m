@@ -34,6 +34,10 @@
     UIStackView *_stack;
     BOOL _resolved;
     BOOL _didFocus;
+    /// Fitting cache (width + Dynamic Type + content):
+    /// keyboard frames re-ran full stack text layout.
+    NSString *_fittingCacheKey;
+    CGFloat _fittingCacheTotal;
 }
 - (UITextField *)makeFieldWithPlaceholder:(NSString *)placeholder
                                      text:(NSString *)text
@@ -258,13 +262,29 @@
     if (width <= 0 || !_stack) {
         return;
     }
-    CGSize fitting = [_stack systemLayoutSizeFittingSize:
-        CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
-        withHorizontalFittingPriority:UILayoutPriorityRequired
-        verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    // 20 top + stack + 14 gap + 48 buttons + 16 bottom + 12 grabber.
-    CGFloat total = ceil(fitting.height) + 20 + 14 +
-        LCScaledValue(48) + 16 + 12;
+    NSString *fittingKey = [NSString stringWithFormat:
+        @"%.1f|%@|%lu|%lu|%d|%d",
+        width,
+        self.traitCollection
+            .preferredContentSizeCategory ?: @"",
+        (unsigned long)self.appName.length,
+        (unsigned long)self.cardMessage.length,
+        self.showsFields ? 1 : 0,
+        self.payURL ? 1 : 0];
+    CGFloat total;
+    if ([fittingKey isEqualToString:_fittingCacheKey]) {
+        total = _fittingCacheTotal;
+    } else {
+        CGSize fitting = [_stack systemLayoutSizeFittingSize:
+            CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
+            withHorizontalFittingPriority:UILayoutPriorityRequired
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        // 20 top + stack + 14 gap + 48 buttons + 16 bottom + 12 grabber.
+        total = ceil(fitting.height) + 20 + 14 +
+            LCScaledValue(48) + 16 + 12;
+        _fittingCacheKey = fittingKey;
+        _fittingCacheTotal = total;
+    }
     if (fabs(self.preferredContentSize.height - total) > 1) {
         self.preferredContentSize = CGSizeMake(width, total);
         if (@available(iOS 16.0, *)) {

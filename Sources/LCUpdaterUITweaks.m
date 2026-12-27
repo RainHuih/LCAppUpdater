@@ -118,27 +118,34 @@ static NSString *LCUpdaterTweakVersionLabel(NSString *version) {
 
 /// Short meta date ("Dec 19"), in the UI language. The year is
 /// omitted by design (row meta); the manage page keeps the
-/// full date. Formatter cached per locale identifier: this
-/// runs per cell while scrolling, and constructing an
-/// NSDateFormatter + template lookup per row was a proven
-/// per-cell cost. Language switch changes the identifier, so
-/// the cache never serves a stale locale. Main-thread only
-/// (cell config).
+/// full date. Formatter cached per locale identifier per
+/// thread: row models now build on the scan queue while the
+/// cell fallback runs on main, and NSDateFormatter is not
+/// thread-safe, so each thread keeps its own. Language
+/// switch changes the identifier, so the cache never serves
+/// a stale locale.
 static NSString *LCUpdaterTweakShortDate(NSDate *date) {
     if (!date) {
         return nil;
     }
     NSLocale *locale = LCUpdaterUILocale();
-    static NSDateFormatter *fmt;
-    static NSString *fmtLocaleID;
-    if (![fmtLocaleID isEqualToString:locale.localeIdentifier]) {
+    NSMutableDictionary *threadCache =
+        [NSThread currentThread].threadDictionary;
+    NSDateFormatter *fmt =
+        threadCache[@"LCUpdaterTweakShortDateFormatter"];
+    NSString *fmtLocaleID =
+        threadCache[@"LCUpdaterTweakShortDateLocaleID"];
+    if (!fmt ||
+        ![fmtLocaleID isEqualToString:locale.localeIdentifier]) {
         fmt = [[NSDateFormatter alloc] init];
         fmt.locale = locale;
         fmt.dateFormat =
             [NSDateFormatter dateFormatFromTemplate:@"MMM d"
                                             options:0
                                              locale:locale];
-        fmtLocaleID = locale.localeIdentifier;
+        threadCache[@"LCUpdaterTweakShortDateFormatter"] = fmt;
+        threadCache[@"LCUpdaterTweakShortDateLocaleID"] =
+            locale.localeIdentifier ?: @"";
     }
     return [fmt stringFromDate:date];
 }
@@ -498,6 +505,13 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 @interface LCUpdaterTweaksViewController ()
 - (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item
                          source:(LCUpdaterTweakSource *)source;
+/// Ivar-free variant for the background scan: same-name
+/// counts and update results come from the scanned state,
+/// not the published ivars, so row models build off-main.
+- (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item
+                         source:(LCUpdaterTweakSource *)source
+                sameNameCounts:(NSDictionary<NSString *, NSNumber *> *)sameNameCounts
+                  updateResults:(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *)updateResults;
 @end
 
 @implementation LCUpdaterTweaksViewController {
@@ -549,9 +563,30 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSArray<NSDictionary<NSString *, NSString *> *> *_recommendedEntries;
     NSString *_lastReloadSignature;
     // Async reload/signature-check generation: only the
-    // latest job may publish; sync reload bumps it too.
+    // latest job may publish.
     NSUInteger _reloadGeneration;
     NSUInteger _searchGeneration;
+    // Reload coalescing: a request during a scan (or a
+    // scroll/transition-deferred publish) marks one
+    // trailing rescan instead of starting a parallel scan
+    // whose result the generation check would discard.
+    BOOL _reloadInFlight;
+    BOOL _reloadPending;
+    NSString *_pendingReloadPrecomputed;
+    NSMutableArray<void (^)(void)> *_pendingReloadCompletions;
+    // Deferred-publish tokens: timer + transition-coordinator
+    // retries race to publish one scanned state; the handled
+    // token makes apply + completion exactly-once.
+    NSUInteger _publishToken;
+    NSMutableIndexSet *_handledPublishTokens;
+    // NO until the first scanned state lands: first paint
+    // shows a blank grouped background, never the
+    // empty-state / recommended rows a not-yet-loaded list
+    // would otherwise flash.
+    BOOL _hasLoadedOnce;
+    // Duplicate-check (existingCopies) in flight: the async
+    // scan must not let a second tap stack a second card.
+    BOOL _existingCopiesCheckInFlight;
     CGFloat _cachedRowHeight;
     CGFloat _cachedFolderRowHeight;
     NSString *_cachedRowHeightCategory;
@@ -561,6 +596,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _folder = [relativeFolderPath copy];
+        _tweaks = @[];
+        _folders = @[];
+        _visibleTweaks = @[];
+        _visibleFolders = @[];
+        _pendingReloadCompletions = [NSMutableArray array];
+        _handledPublishTokens = [NSMutableIndexSet indexSet];
         // All Tweaks controllers (root + folder drill-downs) share one
         // results cache, so a bulk check from the root is visible inside
         // a folder and vice versa.
@@ -1045,6 +1086,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// nothing — no reloadData, no filter rebuild — the rows
 /// on screen already render exactly this state.
 - (void)reloadIfChanged {
+    // First load (viewDidLoad) still scanning: it covers
+    // this appearance; a signature pass + coalesced rescan
+    // here would scan root + every folder twice on entry.
+    if (!_hasLoadedOnce && _reloadInFlight) {
+        return;
+    }
     NSUInteger generation = ++_reloadGeneration;
     NSArray<LCUpdaterTweakItem *> *tweaks = _tweaks;
     NSArray<LCUpdaterTweakItem *> *folders = _folders;
@@ -1081,8 +1128,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         });
     });
 }
+/// Every reload is async: scan + signature + row models
+/// off-main, publish on main (deferred past scroll /
+/// transition). Callers that need the fresh rows on
+/// screen chain reloadAsyncWithCompletion: instead.
 - (void)reload {
-    [self reloadWithPrecomputedSignature:nil];
+    [self reloadAsyncWithCompletion:nil];
 }
 /// Disk scan half of a reload, ivar-free so it can run
 /// off-main: tweaks/folders/counts/recommended/same-name/
@@ -1144,6 +1195,13 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         if (!key.length) { continue; }
         same[key] = @([same[key] unsignedIntegerValue] + 1);
     }
+    // Row models build here, on the scan queue: the O(N)
+    // detail-text pass used to run on main inside every
+    // async publish, landing in scroll/transition frames.
+    NSDictionary<NSString *, LCUpdaterTweakRowModel *> *rowModels =
+        [self rowModelsForTweaks:tweaks
+                 sameNameCounts:same
+                  updateResults:updateResults ?: @{}];
     return @{
         @"tweaks": tweaks ?: @[],
         @"folders": folders ?: @[],
@@ -1151,24 +1209,33 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         @"installedRepos": installedRepos ?: [NSSet set],
         @"sameNameCounts": same,
         @"updateResults": updateResults ?: @{},
+        @"rowModels": rowModels,
+        @"recommendedEntries": LCUpdaterRecommendedTweaks(),
     };
 }
 /// Row models once per reload (see LCUpdaterTweakRowModel):
-/// cellForRow then only assigns gated values. Main-thread:
-/// detail text uses the shared short-date formatter.
-- (void)rebuildRowModels {
+/// cellForRow then only assigns gated values. Ivar-free so
+/// the scan queue can build them; detail text reads only
+/// the passed counts/results plus the manager's locked
+/// registry/error stores and the per-thread date cache.
+- (NSDictionary<NSString *, LCUpdaterTweakRowModel *> *)
+    rowModelsForTweaks:(NSArray<LCUpdaterTweakItem *> *)tweaks
+       sameNameCounts:(NSDictionary<NSString *, NSNumber *> *)sameNameCounts
+        updateResults:(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *)updateResults {
     LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     NSMutableDictionary<NSString *, LCUpdaterTweakRowModel *> *models =
-        [NSMutableDictionary dictionaryWithCapacity:_tweaks.count];
-    for (LCUpdaterTweakItem *item in _tweaks) {
+        [NSMutableDictionary dictionaryWithCapacity:tweaks.count];
+    for (LCUpdaterTweakItem *item in tweaks) {
         LCUpdaterTweakRowModel *model =
             [[LCUpdaterTweakRowModel alloc] init];
         NSString *cleanedName = nil;
         LCUpdaterTweakDisplayParts(item.displayName, &cleanedName, nil);
         model.cleanedName = cleanedName;
         model.source = [manager sourceForRelativePath:item.relativePath];
-        model.detailText =
-            [self detailTextForItem:item source:model.source];
+        model.detailText = [self detailTextForItem:item
+                                            source:model.source
+                                   sameNameCounts:sameNameCounts
+                                     updateResults:updateResults];
         model.detailWarning =
             [model.detailText containsString:@"⚠"];
         model.tileColorIndex =
@@ -1176,13 +1243,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         model.tileColor = LCUpdaterTweakTileColor(cleanedName);
         model.info = item.isSelfPlugin
             ? [manager selfPluginUpdateInfo]
-            : _updateResults[item.relativePath];
+            : updateResults[item.relativePath];
         if (item.relativePath.length) {
             models[item.relativePath] = model;
         }
     }
-    _rowModels = models;
-    _recommendedEntries = LCUpdaterRecommendedTweaks();
+    return models;
 }
 /// Publish a scanned state + signature atomically (main).
 - (void)applyScannedState:(NSDictionary *)state
@@ -1193,7 +1259,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _installedRecommendedRepos = state[@"installedRepos"];
     _sameNameCounts = state[@"sameNameCounts"];
     _updateResults = state[@"updateResults"];
-    [self rebuildRowModels];
+    _rowModels = state[@"rowModels"];
+    _recommendedEntries = state[@"recommendedEntries"];
+    _hasLoadedOnce = YES;
     [self applySearchFilter];
     _lastReloadSignature = signature;
     if (!self.isViewLoaded) {
@@ -1225,12 +1293,111 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
     return paths;
 }
-/// Async reload: scan + signature off-main, publish on
-/// main. Only the latest generation publishes; a
-/// superseded job still runs its completion (the caller's
-/// operation finished either way).
+/// Publish one scanned state, deferring past scroll /
+/// transition: reloadData mid-fling or mid-push fought
+/// the animation (Browse/Installed gate). First paint
+/// (nothing loaded yet) and off-window publishes apply
+/// immediately — the rows must exist when the page lands,
+/// and an off-screen reload costs no frame. Retries ride
+/// a short timer plus the transition coordinator's
+/// completion; the publish token makes apply +
+/// completion exactly-once, and a superseded generation
+/// drops the state but still runs its completion.
+- (void)publishScannedState:(NSDictionary *)state
+                  signature:(NSString *)signature
+                 generation:(NSUInteger)generation
+                 completion:(void (^)(void))completion {
+    NSUInteger token = ++_publishToken;
+    [self attemptPublishScannedState:state
+                           signature:signature
+                          generation:generation
+                               token:token
+                     coordinatorHooked:NO
+                          completion:completion];
+}
+- (void)attemptPublishScannedState:(NSDictionary *)state
+                         signature:(NSString *)signature
+                        generation:(NSUInteger)generation
+                             token:(NSUInteger)token
+                   coordinatorHooked:(BOOL)coordinatorHooked
+                        completion:(void (^)(void))completion {
+    if ([_handledPublishTokens containsIndex:token]) {
+        return;
+    }
+    if (generation != _reloadGeneration) {
+        [_handledPublishTokens addIndex:token];
+        if (completion) {
+            completion();
+        }
+        return;
+    }
+    BOOL busy = _hasLoadedOnce && self.isViewLoaded &&
+        self.view.window &&
+        (self.tableView.isDragging ||
+         self.tableView.isDecelerating ||
+         self.tableView.isTracking ||
+         LCUpdaterHostTransitionCoordinator(self) != nil);
+    if (!busy) {
+        [_handledPublishTokens addIndex:token];
+        [self applyScannedState:state signature:signature];
+        if (completion) {
+            completion();
+        }
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        LCUpdaterHostTransitionCoordinator(self);
+    if (coordinator && !coordinatorHooked) {
+        [coordinator animateAlongsideTransition:nil
+            completion:^(
+                __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+            [weakSelf attemptPublishScannedState:state
+                                       signature:signature
+                                      generation:generation
+                                           token:token
+                                 coordinatorHooked:YES
+                                      completion:completion];
+        }];
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(0.2 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        [weakSelf attemptPublishScannedState:state
+                                   signature:signature
+                                  generation:generation
+                                       token:token
+                             coordinatorHooked:coordinatorHooked ||
+                                 coordinator != nil
+                                  completion:completion];
+    });
+}
+/// Async reload: scan + signature + row models off-main,
+/// publish on main. Only the latest generation publishes;
+/// a superseded job still runs its completion (the
+/// caller's operation finished either way). Requests
+/// during a scan/deferred publish coalesce into one
+/// trailing rescan: notifyChange + refresh pairs and
+/// check/import completions used to each start a full
+/// root+folder scan whose result the generation check
+/// then discarded. precomputedSignature is
+/// reloadIfChanged's just-computed signature: when the
+/// rescan finds the same tweak/folder path set, it is
+/// still exact, so the O(N) stat pass is skipped instead
+/// of running twice in one appearance. A changed path
+/// set (or a plain reload coalesced after it) recomputes.
 - (void)reloadAsyncWithPrecomputedSignature:(NSString *)precomputed
                                  completion:(void (^)(void))completion {
+    if (_reloadInFlight) {
+        _reloadPending = YES;
+        _pendingReloadPrecomputed = precomputed;
+        if (completion) {
+            [_pendingReloadCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    _reloadInFlight = YES;
     NSUInteger generation = ++_reloadGeneration;
     NSString *folder = _folder;
     NSArray<NSString *> *pathsBefore =
@@ -1261,43 +1428,48 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                                        folders:state[@"folders"]];
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterTweaksViewController *host = weakSelf;
-            if (host &&
-                host->_reloadGeneration == generation) {
-                [host applyScannedState:state
-                              signature:signature];
+            if (!host) {
+                if (completion) {
+                    completion();
+                }
+                return;
             }
-            if (completion) {
-                completion();
-            }
+            [host publishScannedState:state
+                            signature:signature
+                           generation:generation
+                           completion:^{
+                LCUpdaterTweaksViewController *page = weakSelf;
+                if (page) {
+                    page->_reloadInFlight = NO;
+                    if (page->_reloadPending) {
+                        page->_reloadPending = NO;
+                        NSString *pendingPrecomputed =
+                            page->_pendingReloadPrecomputed;
+                        page->_pendingReloadPrecomputed = nil;
+                        NSArray<void (^)(void)> *pending =
+                            [page->_pendingReloadCompletions copy];
+                        [page->_pendingReloadCompletions
+                            removeAllObjects];
+                        [page reloadAsyncWithPrecomputedSignature:
+                                  pendingPrecomputed
+                            completion:^{
+                            for (void (^pendingCompletion)(void)
+                                     in pending) {
+                                pendingCompletion();
+                            }
+                        }];
+                    }
+                }
+                if (completion) {
+                    completion();
+                }
+            }];
         });
     });
 }
 - (void)reloadAsyncWithCompletion:(void (^)(void))completion {
     [self reloadAsyncWithPrecomputedSignature:nil
                                    completion:completion];
-}
-/// precomputedSignature is reloadIfChanged's just-computed
-/// signature: when the rescan finds the same tweak/folder
-/// path set, it is still exact, so the O(N) stat pass at
-/// the end of reload is skipped instead of running twice
-/// in one appearance. A changed path set recomputes.
-- (void)reloadWithPrecomputedSignature:(NSString *)precomputed {
-    // Sync publish wins over any in-flight async job.
-    _reloadGeneration++;
-    NSArray<NSString *> *pathsBefore =
-        [LCUpdaterTweaksViewController pathsOfTweaks:_tweaks
-                                            folders:_folders];
-    NSDictionary *state = [self scanTweaksForFolder:_folder];
-    NSArray<NSString *> *pathsAfter =
-        [LCUpdaterTweaksViewController
-            pathsOfTweaks:state[@"tweaks"]
-                  folders:state[@"folders"]];
-    NSString *signature =
-        precomputed && [pathsBefore isEqualToArray:pathsAfter]
-            ? precomputed
-            : [self reloadSignatureForTweaks:state[@"tweaks"]
-                                     folders:state[@"folders"]];
-    [self applyScannedState:state signature:signature];
 }
 - (void)applySearchFilter {
     NSString *query = [_searchQuery stringByTrimmingCharactersInSet:
@@ -1376,7 +1548,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (BOOL)showsRecommendedSection {
     NSString *query = [_searchQuery stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return !_folder.length && !query.length;
+    return _hasLoadedOnce && !_folder.length && !query.length;
 }
 - (NSInteger)recommendedSection {
     if (![self showsRecommendedSection]) {
@@ -1413,7 +1585,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         return (NSInteger)_visibleFolders.count;
     }
     if (_visibleTweaks.count == 0) {
-        return 1; // Empty state.
+        // Before the first scan lands there is no empty
+        // state to show yet: zero rows, blank background.
+        return _hasLoadedOnce ? 1 : 0;
     }
     return (NSInteger)_visibleTweaks.count;
 }
@@ -1466,11 +1640,21 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// manage page carries the full facts). Missing parts are
 /// omitted, never placeholdered: an unknown version shows
 /// nothing here instead of "Unknown Version".
-- (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item source:(LCUpdaterTweakSource *)source {
+- (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item
+                         source:(LCUpdaterTweakSource *)source {
+    return [self detailTextForItem:item
+                            source:source
+                   sameNameCounts:_sameNameCounts
+                     updateResults:_updateResults];
+}
+- (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item
+                         source:(LCUpdaterTweakSource *)source
+                sameNameCounts:(NSDictionary<NSString *, NSNumber *> *)sameNameCounts
+                  updateResults:(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *)updateResults {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
     NSString *sameNameKey = item.displayName.lowercaseString;
     NSUInteger sameName = sameNameKey.length
-        ? [_sameNameCounts[sameNameKey] unsignedIntegerValue]
+        ? [sameNameCounts[sameNameKey] unsignedIntegerValue]
         : 0;
     if (sameName > 1) [parts addObject:LCLocalized(@"⚠ Same-name conflict")];
     BOOL deadSource = source && (([source.kind isEqualToString:@"github"] && !source.repo.length) ||
@@ -1489,7 +1673,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // result would keep offering (and installing) it.
     LCUpdaterTweakUpdateInfo *info = item.isSelfPlugin
         ? [[LCUpdaterTweakManager sharedManager] selfPluginUpdateInfo]
-        : _updateResults[item.relativePath];
+        : updateResults[item.relativePath];
     if (info && info.available) {
         if (info.version.length) {
             [parts addObject:LCLocalizedFormat(@"Update available: %@", info.version)];
@@ -2420,6 +2604,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     if (LCUpdaterOperationGuardBusy(
             LCUpdaterFileGuardKey(item.relativePath))) {
         [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        // Revert the switch now from the published rows;
+        // the async reload then refreshes from disk.
+        [self.tableView reloadData];
         [self reload];
         return;
     }
@@ -2547,18 +2734,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             return;
         }
         if (error || !info) {
-            [controller reloadVisibleTweaksController];
-            // Record after the reload (reload prunes stale errors),
-            // so this failure's dead-source warning actually shows.
+            // Record before the async reload: its scan prunes
+            // only stale errors (source changed/removed), so a
+            // current-source failure survives and the rebuilt
+            // row models carry the dead-source warning. The
+            // old record-after-sync-reload + reloadData never
+            // rebuilt the models, so the warning could not show.
             if (error) {
                 [[LCUpdaterTweakManager sharedManager]
                     recordSourceError:error
                     forRelativePath:item.relativePath];
-                [controller.tableView reloadData];
-                if (controller.isEditing) {
-                    [controller updateBatchControls];
-                }
             }
+            [controller reloadVisibleTweaksController];
             [controller showError:error];
             return;
         }
@@ -2575,14 +2762,20 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _checkingAll = YES;
     _checkAllItem.enabled = NO;
     _menuItem.enabled = NO;
-    NSMutableArray<LCUpdaterTweakItem *> *all = [NSMutableArray array];
-    [all addObjectsFromArray:_tweaks];
-    if (!_folder.length) {
-        for (LCUpdaterTweakItem *folder in _folders) {
-            [all addObjectsFromArray:[[LCUpdaterTweakManager sharedManager] scanFolderItems:folder.relativePath]];
-        }
-    }
+    // Folder scans off-main: check-all from the root used
+    // to scan every folder synchronously on the tap.
+    NSArray<LCUpdaterTweakItem *> *rootTweaks = _tweaks;
+    NSArray<LCUpdaterTweakItem *> *folders =
+        _folder.length ? @[] : _folders;
     __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSMutableArray<LCUpdaterTweakItem *> *all = [NSMutableArray array];
+    [all addObjectsFromArray:rootTweaks];
+    for (LCUpdaterTweakItem *folder in folders) {
+        [all addObjectsFromArray:[[LCUpdaterTweakManager sharedManager] scanFolderItems:folder.relativePath]];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
     [[LCUpdaterTweakManager sharedManager] checkAllUpdatesForItems:all
         completion:^(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *results,
                      NSDictionary<NSString *, NSError *> *errors) {
@@ -2600,8 +2793,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         LCUpdaterTweaksViewController *controller = weakSelf;
         if (!controller) {
             // Record into the shared store so the next page still
-            // shows dead-source warnings (reload clears stale
-            // errors, so the live-page path records after reload).
+            // shows dead-source warnings.
             for (NSString *key in errors) {
                 [[LCUpdaterTweakManager sharedManager]
                     recordSourceError:errors[key] forRelativePath:key];
@@ -2622,31 +2814,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             }
         }
         LCUpdaterNotifyHaptic(available > 0 && errors.count == 0);
-        [controller reloadVisibleTweaksController];
         // Failures were silently dropped before: a dead source looked
-        // exactly like "up to date". Record them after the reload
-        // (reload clears stale errors) on this page and on the
-        // visible folder page, so the dead-source warning shows on
-        // the rows, and summarize once.
-        if (errors.count == 0) {
-            return;
-        }
-        NSMutableArray<LCUpdaterTweaksViewController *> *pages =
-            [NSMutableArray arrayWithObject:controller];
-        UIViewController *visible = controller.navigationController.topViewController;
-        if ([visible isKindOfClass:[LCUpdaterTweaksViewController class]] &&
-            visible != controller) {
-            [pages addObject:(LCUpdaterTweaksViewController *)visible];
-        }
+        // exactly like "up to date". Record them before the async
+        // reload (its scan prunes only stale errors), so the
+        // rebuilt row models on this page and the visible folder
+        // page carry the dead-source warning, and summarize once.
         for (NSString *key in errors) {
             [[LCUpdaterTweakManager sharedManager]
                 recordSourceError:errors[key] forRelativePath:key];
         }
-        for (LCUpdaterTweaksViewController *page in pages) {
-            [page.tableView reloadData];
-            if (page.isEditing) {
-                [page updateBatchControls];
-            }
+        [controller reloadVisibleTweaksController];
+        if (errors.count == 0) {
+            return;
         }
         NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObject:
             LCLocalizedFormat(@"Update check failed for %lu tweak(s).",
@@ -2670,6 +2849,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                                                 handler:nil]];
         LCUpdaterPresentResult(controller, alert);
     }];
+    });
+    });
 }
 - (void)confirmUpdateForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
     LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
@@ -2978,35 +3159,14 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         LCUpdaterEndWaitingOperation(guardHolder);
         [weakSelf finishLocalImportWithGuardHolder:nil];
     };
-    // Duplicate .dylib: offer enable/check/replace instead of
-    // the exists-error (or an enabled twin beside a disabled
-    // copy), replacing the actual matched copy.
-    if ([url.path.lowercaseString hasSuffix:@".dylib"]) {
-        LCUpdaterTweakItem *enabled = nil;
-        LCUpdaterTweakItem *disabled = nil;
-        [self existingCopiesForAssetName:url.lastPathComponent repo:nil
-                                 enabled:&enabled disabled:&disabled];
-        if (enabled || disabled) {
-            LCUpdaterTweakItem *target = enabled ?: disabled;
-            LCUpdaterTweakItem *conflict = enabled ? disabled : nil;
-            [self showDuplicateImportCardForAssetName:url.lastPathComponent
-                                              enabled:enabled
-                                             disabled:disabled
-                                              replace:^{
-                [weakSelf replaceLocalFile:url
-                                targetItem:target
-                      conflictDisabledItem:conflict
-                               guardHolder:guardHolder];
-            } bind:nil resolved:finish];
-            return;
-        }
-    }
+    NSString *importFolder = _folder;
+    void (^proceedImport)(void) = ^{
     // .deb: inner names are unknown until extraction, so prepare
     // a plan first; a matched existing copy (inner name, or a
     // renamed copy bound to a same-named .deb asset) gets the
     // duplicate/conflict card before anything is installed.
     if ([url.path.lowercaseString hasSuffix:@".deb"]) {
-        NSString *folder = _folder;
+        NSString *folder = importFolder;
         LCUpdaterReadImportFile(url, YES,
             ^(NSData *data, BOOL tooLarge) {
         LCUpdaterTweaksViewController *host = weakSelf;
@@ -3076,7 +3236,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         });
         return;
     }
-    [[LCUpdaterTweakManager sharedManager] importLocalFileAtURL:url intoFolder:_folder completion:^(NSArray<LCUpdaterTweakItem *> *items, __unused NSString *kind, NSError *error) {
+    [[LCUpdaterTweakManager sharedManager] importLocalFileAtURL:url intoFolder:importFolder completion:^(NSArray<LCUpdaterTweakItem *> *items, __unused NSString *kind, NSError *error) {
         LCUpdaterTweaksViewController *controller = weakSelf;
         finish();
         if (!controller) {
@@ -3095,6 +3255,42 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             [controller showImportFinishedForItems:items];
         }
     }];
+    };
+    // Duplicate .dylib: offer enable/check/replace instead of
+    // the exists-error (or an enabled twin beside a disabled
+    // copy), replacing the actual matched copy. The scan
+    // runs off-main; the folder guard + import queue are
+    // held across it, exactly as across the card.
+    if ([url.path.lowercaseString hasSuffix:@".dylib"]) {
+        [self existingCopiesForAssetName:url.lastPathComponent
+                                    repo:nil
+                              completion:^(
+            LCUpdaterTweakItem *enabled,
+            LCUpdaterTweakItem *disabled) {
+            LCUpdaterTweaksViewController *host = weakSelf;
+            if (!host) {
+                finish();
+                return;
+            }
+            if (!enabled && !disabled) {
+                proceedImport();
+                return;
+            }
+            LCUpdaterTweakItem *target = enabled ?: disabled;
+            LCUpdaterTweakItem *conflict = enabled ? disabled : nil;
+            [host showDuplicateImportCardForAssetName:url.lastPathComponent
+                                              enabled:enabled
+                                             disabled:disabled
+                                              replace:^{
+                [weakSelf replaceLocalFile:url
+                                targetItem:target
+                      conflictDisabledItem:conflict
+                               guardHolder:guardHolder];
+            } bind:nil resolved:finish];
+        }];
+        return;
+    }
+    proceedImport();
 }
 - (void)replaceLocalFile:(NSURL *)url
               targetItem:(LCUpdaterTweakItem *)targetItem
@@ -3382,10 +3578,20 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         LCUpdaterToastStyleInfo);
                     return;
                 }
-                NSDateFormatter *formatter =
-                    [[NSDateFormatter alloc] init];
-                formatter.dateStyle = NSDateFormatterMediumStyle;
-                formatter.timeStyle = NSDateFormatterNoStyle;
+                // Static cache keyed by locale (main only:
+                // search completion presents on main).
+                static NSDateFormatter *formatter;
+                static NSString *formatterLocaleID;
+                NSString *localeID =
+                    [NSLocale currentLocale].localeIdentifier;
+                if (!formatter ||
+                    ![formatterLocaleID isEqualToString:localeID]) {
+                    formatter = [[NSDateFormatter alloc] init];
+                    formatter.dateStyle =
+                        NSDateFormatterMediumStyle;
+                    formatter.timeStyle = NSDateFormatterNoStyle;
+                    formatterLocaleID = localeID;
+                }
                 NSMutableArray<NSString *> *titles =
                     [NSMutableArray array];
                 for (LCUpdaterGitHubCandidate *candidate in candidates) {
@@ -3512,15 +3718,13 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 /// are unknown pre-download) matches an item already bound to
 /// this repo + asset. Returns enabled/disabled copies via the
 /// out params; either may be nil.
-- (void)existingCopiesForAssetName:(NSString *)assetName
-                              repo:(nullable NSString *)repo
-                           enabled:(LCUpdaterTweakItem **)enabledOut
-                          disabled:(LCUpdaterTweakItem **)disabledOut {
++ (void)existingCopiesInItems:(NSArray<LCUpdaterTweakItem *> *)items
+                    assetName:(NSString *)assetName
+                         repo:(nullable NSString *)repo
+                      enabled:(LCUpdaterTweakItem **)enabledOut
+                     disabled:(LCUpdaterTweakItem **)disabledOut {
     LCUpdaterTweakItem *enabled = nil;
     LCUpdaterTweakItem *disabled = nil;
-    NSArray<LCUpdaterTweakItem *> *items = _folder.length
-        ? [[LCUpdaterTweakManager sharedManager] scanFolderItems:_folder]
-        : [[LCUpdaterTweakManager sharedManager] scanRootItems];
     BOOL dylibAsset = [assetName.lowercaseString hasSuffix:@".dylib"];
     for (LCUpdaterTweakItem *item in items) {
         if (item.isFolder || item.isFramework || item.isTweakLoader) {
@@ -3571,6 +3775,44 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     }
     if (enabledOut) { *enabledOut = enabled; }
     if (disabledOut) { *disabledOut = disabled; }
+}
+/// Async duplicate check: the root/folder scan ran on
+/// main at every import tap (and once per asset in the
+/// multi-asset picker). Scan + match off-main, completion
+/// on main. Tap entry points drop a second check while
+/// one runs so cards cannot stack; internal callers that
+/// hold a queue/guard (local import) always complete.
+- (void)existingCopiesForAssetName:(NSString *)assetName
+                              repo:(nullable NSString *)repo
+                        completion:(void (^)(LCUpdaterTweakItem *enabled,
+                                             LCUpdaterTweakItem *disabled))completion {
+    _existingCopiesCheckInFlight = YES;
+    NSString *folder = _folder;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<LCUpdaterTweakItem *> *items = folder.length
+            ? [[LCUpdaterTweakManager sharedManager]
+                  scanFolderItems:folder]
+            : [[LCUpdaterTweakManager sharedManager] scanRootItems];
+        LCUpdaterTweakItem *enabled = nil;
+        LCUpdaterTweakItem *disabled = nil;
+        [LCUpdaterTweaksViewController
+            existingCopiesInItems:items
+                        assetName:assetName
+                             repo:repo
+                          enabled:&enabled
+                         disabled:&disabled];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweaksViewController *controller = weakSelf;
+            if (controller) {
+                controller->_existingCopiesCheckInFlight = NO;
+            }
+            if (completion) {
+                completion(enabled, disabled);
+            }
+        });
+    });
 }
 /// Duplicate-import card, shown pre-download instead of the old
 /// download-then-"already exists" dead end. `replace` runs the
@@ -3644,33 +3886,54 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                       style:UIAlertActionStyleDefault
                     handler:^(__unused UIAlertAction *action) {
             void (^enableExisting)(void) = ^{
-                LCUpdaterTweaksViewController *controller = weakSelf;
-                NSError *error = nil;
-                BOOL enabledOK = [[LCUpdaterTweakManager sharedManager]
-                    setItem:disabled enabled:YES error:&error];
-                if (resolved) { resolved(); }
-                if (enabledOK) {
-                    LCUpdaterNotifyHaptic(YES);
-                    [controller reload];
-                    [controller showImportFinishedForItems:@[disabled]];
-                } else {
-                    [controller showError:error];
-                }
+                // Rename off-main, like the toggle; resolved
+                // (queue/guard release) runs after it lands.
+                dispatch_async(
+                    dispatch_get_global_queue(
+                        QOS_CLASS_USER_INITIATED, 0), ^{
+                    NSError *error = nil;
+                    BOOL enabledOK =
+                        [[LCUpdaterTweakManager sharedManager]
+                            setItem:disabled enabled:YES error:&error];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        LCUpdaterTweaksViewController *controller =
+                            weakSelf;
+                        if (resolved) { resolved(); }
+                        if (!controller) {
+                            return;
+                        }
+                        if (enabledOK) {
+                            LCUpdaterNotifyHaptic(YES);
+                            [controller reload];
+                            [controller
+                                showImportFinishedForItems:@[disabled]];
+                        } else {
+                            [controller showError:error];
+                        }
+                    });
+                });
             };
             // Same conflict precheck as the toggle: enabling
             // this copy may collide with another enabled tweak.
             // Cancel still resolves the duplicate card exactly
-            // once (e.g. discards a prepared .deb plan).
-            NSArray<LCUpdaterTweakConflict *> *conflicts =
-                LCUpdaterConflictsForEnablingItems(@[disabled]);
-            if (conflicts.count && weakSelf) {
-                LCUpdaterConfirmEnableDespiteConflicts(
-                    weakSelf, conflicts, enableExisting, ^{
-                    if (resolved) { resolved(); }
+            // once (e.g. discards a prepared .deb plan). The
+            // scan reads every enabled tweak, so off-main.
+            dispatch_async(
+                dispatch_get_global_queue(
+                    QOS_CLASS_USER_INITIATED, 0), ^{
+                NSArray<LCUpdaterTweakConflict *> *conflicts =
+                    LCUpdaterConflictsForEnablingItems(@[disabled]);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (conflicts.count && weakSelf) {
+                        LCUpdaterConfirmEnableDespiteConflicts(
+                            weakSelf, conflicts, enableExisting, ^{
+                            if (resolved) { resolved(); }
+                        });
+                        return;
+                    }
+                    enableExisting();
                 });
-                return;
-            }
-            enableExisting();
+            });
         }]];
     }
     if (enabledSource) {
@@ -3705,17 +3968,27 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             actionWithTitle:LCLocalized(@"Delete Disabled Copy")
                       style:UIAlertActionStyleDestructive
                     handler:^(__unused UIAlertAction *action) {
-            LCUpdaterTweaksViewController *controller = weakSelf;
-            NSError *error = nil;
-            BOOL deleted = [[LCUpdaterTweakManager sharedManager]
-                deleteItem:disabled error:&error];
-            if (resolved) { resolved(); }
-            if (deleted) {
-                LCUpdaterNotifyHaptic(YES);
-                [controller reload];
-            } else {
-                [controller showError:error];
-            }
+            dispatch_async(
+                dispatch_get_global_queue(
+                    QOS_CLASS_USER_INITIATED, 0), ^{
+                NSError *error = nil;
+                BOOL deleted = [[LCUpdaterTweakManager sharedManager]
+                    deleteItem:disabled error:&error];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    LCUpdaterTweaksViewController *controller =
+                        weakSelf;
+                    if (resolved) { resolved(); }
+                    if (!controller) {
+                        return;
+                    }
+                    if (deleted) {
+                        LCUpdaterNotifyHaptic(YES);
+                        [controller reload];
+                    } else {
+                        [controller showError:error];
+                    }
+                });
+            });
         }]];
     }
     [card addAction:[UIAlertAction
@@ -3737,33 +4010,42 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 /// imported copy offers check-update / bind / enable / replace
 /// instead of downloading and then failing.
 - (void)importGitHubAssetGuarded:(NSString *)assetName repo:(NSString *)repo {
-    LCUpdaterTweakItem *enabled = nil;
-    LCUpdaterTweakItem *disabled = nil;
-    [self existingCopiesForAssetName:assetName repo:repo
-                             enabled:&enabled disabled:&disabled];
-    if (!enabled && !disabled) {
-        [self importGitHubAsset:assetName repo:repo replaceExisting:NO
-                     targetItem:nil conflictDisabledItem:nil];
+    if (_existingCopiesCheckInFlight) {
         return;
     }
     __weak typeof(self) weakSelf = self;
-    LCUpdaterTweakItem *target = enabled ?: disabled;
-    LCUpdaterTweakItem *conflict = enabled ? disabled : nil;
-    [self showDuplicateImportCardForAssetName:assetName
-                                      enabled:enabled
-                                     disabled:disabled
-                                      replace:^{
-        [weakSelf importGitHubAsset:assetName repo:repo replaceExisting:YES
-                         targetItem:target conflictDisabledItem:conflict];
-    } bind:^(LCUpdaterTweakItem *item) {
-        [weakSelf openSourceEditorForItems:@[item]
-                                presetKind:@"github"
-                                 presetURL:nil
-                                presetRepo:repo
-                           presetAssetName:assetName
-                             presetVersion:nil
-                      afterEditorDismissed:nil];
-    } resolved:nil];
+    [self existingCopiesForAssetName:assetName
+                                repo:repo
+                          completion:^(
+        LCUpdaterTweakItem *enabled,
+        LCUpdaterTweakItem *disabled) {
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (!host) {
+            return;
+        }
+        if (!enabled && !disabled) {
+            [host importGitHubAsset:assetName repo:repo replaceExisting:NO
+                         targetItem:nil conflictDisabledItem:nil];
+            return;
+        }
+        LCUpdaterTweakItem *target = enabled ?: disabled;
+        LCUpdaterTweakItem *conflict = enabled ? disabled : nil;
+        [host showDuplicateImportCardForAssetName:assetName
+                                          enabled:enabled
+                                         disabled:disabled
+                                          replace:^{
+            [weakSelf importGitHubAsset:assetName repo:repo replaceExisting:YES
+                             targetItem:target conflictDisabledItem:conflict];
+        } bind:^(LCUpdaterTweakItem *item) {
+            [weakSelf openSourceEditorForItems:@[item]
+                                    presetKind:@"github"
+                                     presetURL:nil
+                                    presetRepo:repo
+                               presetAssetName:assetName
+                                 presetVersion:nil
+                          afterEditorDismissed:nil];
+        } resolved:nil];
+    }];
 }
 /// Cross-route / both-assets card: the user came here to
 /// import a tweak, so Import as Tweak leads when tweak assets
@@ -3816,23 +4098,54 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     LCUpdaterPluginContainer(self).selectedIndex = 1; // Sources
 }
 - (void)pickGitHubAsset:(NSArray<NSString *> *)names repo:(NSString *)repo {
+    if (_existingCopiesCheckInFlight) {
+        return;
+    }
+    _existingCopiesCheckInFlight = YES;
+    NSString *folder = _folder;
+    __weak typeof(self) weakSelf = self;
     // Mark assets already in this folder, so the duplicate
     // state is visible before choosing (the guard card then
-    // offers check-update / enable / replace).
-    NSMutableArray<NSString *> *titles = [NSMutableArray array];
-    for (NSString *name in names) {
-        LCUpdaterTweakItem *enabled = nil;
-        LCUpdaterTweakItem *disabled = nil;
-        [self existingCopiesForAssetName:name repo:repo
-                                 enabled:&enabled disabled:&disabled];
-        [titles addObject:(enabled || disabled)
-            ? [NSString stringWithFormat:@"%@ · %@", name,
-                  LCLocalized(@"Imported")]
-            : name];
-    }
-    __weak typeof(self) weakSelf = self;
-    LCUpdaterPushChoiceWhenFree(self, LCLocalized(@"Choose Asset"), titles, ^(NSInteger index) {
-        [weakSelf importGitHubAssetGuarded:names[(NSUInteger)index] repo:repo];
+    // offers check-update / enable / replace). One scan
+    // for every asset, off-main: this used to rescan the
+    // root once per asset on the tap.
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<LCUpdaterTweakItem *> *items = folder.length
+            ? [[LCUpdaterTweakManager sharedManager]
+                  scanFolderItems:folder]
+            : [[LCUpdaterTweakManager sharedManager] scanRootItems];
+        NSMutableArray<NSNumber *> *imported =
+            [NSMutableArray arrayWithCapacity:names.count];
+        for (NSString *name in names) {
+            LCUpdaterTweakItem *enabled = nil;
+            LCUpdaterTweakItem *disabled = nil;
+            [LCUpdaterTweaksViewController
+                existingCopiesInItems:items
+                            assetName:name
+                                 repo:repo
+                              enabled:&enabled
+                             disabled:&disabled];
+            [imported addObject:@(enabled != nil || disabled != nil)];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweaksViewController *host = weakSelf;
+            if (!host) {
+                return;
+            }
+            host->_existingCopiesCheckInFlight = NO;
+            NSMutableArray<NSString *> *titles =
+                [NSMutableArray arrayWithCapacity:names.count];
+            for (NSUInteger i = 0; i < names.count; i++) {
+                [titles addObject:imported[i].boolValue
+                    ? [NSString stringWithFormat:@"%@ · %@", names[i],
+                          LCLocalized(@"Imported")]
+                    : names[i]];
+            }
+            LCUpdaterPushChoiceWhenFree(host, LCLocalized(@"Choose Asset"), titles, ^(NSInteger index) {
+                [weakSelf importGitHubAssetGuarded:names[(NSUInteger)index] repo:repo];
+            });
+        });
     });
 }
 - (void)importGitHubAsset:(NSString *)assetName
@@ -4023,21 +4336,16 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         // in its registry entry.
                         LCUpdaterTweakItem *target = targetItem;
                         LCUpdaterTweakItem *conflict = conflictDisabledItem;
-                        if (!target) {
-                            LCUpdaterTweakItem *enabled = nil;
-                            LCUpdaterTweakItem *disabled = nil;
-                            [controller existingCopiesForAssetName:assetName
-                                                              repo:repo
-                                                           enabled:&enabled
-                                                          disabled:&disabled];
-                            target = enabled ?: disabled;
-                            conflict = enabled ? disabled : nil;
-                        }
-                        if (target) {
+                        void (^replaceOrImport)(
+                            LCUpdaterTweakItem *,
+                            LCUpdaterTweakItem *) = ^(
+                            LCUpdaterTweakItem *resolvedTarget,
+                            LCUpdaterTweakItem *resolvedConflict) {
+                        if (resolvedTarget) {
                             [[LCUpdaterTweakManager sharedManager]
                                 replaceDylibData:data
-                                      targetItem:target
-                            conflictDisabledItem:conflict
+                                      targetItem:resolvedTarget
+                            conflictDisabledItem:resolvedConflict
                                           source:knownSource
                                          version:info.version
                                           sha256:info.assetSHA256
@@ -4047,6 +4355,19 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         } else {
                             [[LCUpdaterTweakManager sharedManager] importDylibData:data fileName:assetName intoFolder:folder completion:^(LCUpdaterTweakItem *item, NSError *importError) {
                                 finishImport(item ? @[item] : nil, importError);
+                            }];
+                        }
+                        };
+                        if (target) {
+                            replaceOrImport(target, conflict);
+                        } else {
+                            [controller existingCopiesForAssetName:assetName
+                                                              repo:repo
+                                                        completion:^(
+                                LCUpdaterTweakItem *enabled,
+                                LCUpdaterTweakItem *disabled) {
+                                replaceOrImport(enabled ?: disabled,
+                                                enabled ? disabled : nil);
                             }];
                         }
                     } else {
@@ -4106,34 +4427,43 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                  targetItem:nil conflictDisabledItem:nil];
         return;
     }
-    NSString *fileName = url.lastPathComponent;
-    LCUpdaterTweakItem *enabled = nil;
-    LCUpdaterTweakItem *disabled = nil;
-    [self existingCopiesForAssetName:fileName repo:nil
-                             enabled:&enabled disabled:&disabled];
-    if (!enabled && !disabled) {
-        [self importFromURL:url replaceExisting:NO
-                 targetItem:nil conflictDisabledItem:nil];
+    if (_existingCopiesCheckInFlight) {
         return;
     }
+    NSString *fileName = url.lastPathComponent;
     __weak typeof(self) weakSelf = self;
-    LCUpdaterTweakItem *target = enabled ?: disabled;
-    LCUpdaterTweakItem *conflict = enabled ? disabled : nil;
-    [self showDuplicateImportCardForAssetName:fileName
-                                      enabled:enabled
-                                     disabled:disabled
-                                      replace:^{
-        [weakSelf importFromURL:url replaceExisting:YES
-                     targetItem:target conflictDisabledItem:conflict];
-    } bind:^(LCUpdaterTweakItem *item) {
-        [weakSelf openSourceEditorForItems:@[item]
-                                presetKind:@"direct"
-                                 presetURL:url.absoluteString
-                                presetRepo:nil
-                           presetAssetName:nil
-                             presetVersion:nil
-                      afterEditorDismissed:nil];
-    } resolved:nil];
+    [self existingCopiesForAssetName:fileName
+                                repo:nil
+                          completion:^(
+        LCUpdaterTweakItem *enabled,
+        LCUpdaterTweakItem *disabled) {
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (!host) {
+            return;
+        }
+        if (!enabled && !disabled) {
+            [host importFromURL:url replaceExisting:NO
+                     targetItem:nil conflictDisabledItem:nil];
+            return;
+        }
+        LCUpdaterTweakItem *target = enabled ?: disabled;
+        LCUpdaterTweakItem *conflict = enabled ? disabled : nil;
+        [host showDuplicateImportCardForAssetName:fileName
+                                          enabled:enabled
+                                         disabled:disabled
+                                          replace:^{
+            [weakSelf importFromURL:url replaceExisting:YES
+                         targetItem:target conflictDisabledItem:conflict];
+        } bind:^(LCUpdaterTweakItem *item) {
+            [weakSelf openSourceEditorForItems:@[item]
+                                    presetKind:@"direct"
+                                     presetURL:url.absoluteString
+                                    presetRepo:nil
+                               presetAssetName:nil
+                                 presetVersion:nil
+                          afterEditorDismissed:nil];
+        } resolved:nil];
+    }];
 }
 - (void)importFromURL:(NSURL *)url
       replaceExisting:(BOOL)replaceExisting
@@ -4616,6 +4946,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     BOOL _recheckAfterCurrentCheck;
     void (^_onChange)(void);
     NSTimeInterval _lastRefreshFromDiskAt;
+    // Async refresh coalescing, same shape as the list:
+    // a request during a scan/deferred publish marks one
+    // trailing rescan instead of a parallel scan.
+    BOOL _refreshInFlight;
+    BOOL _refreshPending;
+    NSMutableArray<void (^)(void)> *_pendingRefreshCompletions;
+    BOOL _hasLoadedOnce;
 }
 
 - (void)dealloc { _onChange = nil; [[NSNotificationCenter defaultCenter] removeObserver:self]; }
@@ -4624,6 +4961,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (self) {
         _item = item;
         _onChange = [onChange copy];
+        _pendingRefreshCompletions = [NSMutableArray array];
         _source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
         _updateInfo = [[LCUpdaterTweakManager sharedManager] sharedUpdateResultsSnapshot][item.relativePath];
     }
@@ -4638,6 +4976,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 58;
     LCApplyCardSectionInset(self.tableView);
+    // Header from the init item right away; the async
+    // refresh below replaces it with the scanned state
+    // instead of scanning on the push transition.
+    [self refreshHeader];
     [self refreshFromDisk];
 }
 
@@ -4645,7 +4987,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [super viewWillAppear:animated];
     // Dedupe viewDidLoad + first viewWillAppear (same turn,
     // two full scans + reloads). Explicit refreshFromDisk
-    // calls (operations, onSaved) always run.
+    // calls (operations, onSaved) always run (coalesced
+    // into one trailing rescan while one is in flight).
     if (_lastRefreshFromDiskAt > 0 &&
         [NSDate timeIntervalSinceReferenceDate] -
                 _lastRefreshFromDiskAt < 1.0) {
@@ -4663,44 +5006,181 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 
 - (void)refreshFromDisk {
+    [self refreshFromDiskWithCompletion:nil];
+}
+/// Async refresh: parent/root scan + backup probe +
+/// folder count off-main, publish on main deferred past
+/// scroll/transition (first load and off-window apply
+/// immediately). notifyChange + refreshFromDisk pairs
+/// scan in parallel on background queues — the list
+/// reload coalesces its side, this coalesces repeats
+/// here — instead of two synchronous scans + reloads
+/// stacked on the transition. Completion runs after the
+/// publish (or after the trailing rescan it coalesced
+/// into), for callers that read the refreshed _source.
+- (void)refreshFromDiskWithCompletion:(void (^)(void))completion {
     if (!_item) {
+        if (completion) {
+            completion();
+        }
         return;
     }
-    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
-    NSArray<LCUpdaterTweakItem *> *items = nil;
-    if (_item.isFolder) {
-        items = [manager scanRootItems];
-    } else {
-        NSString *parent = [_item.relativePath stringByDeletingLastPathComponent];
-        items = parent.length ? [manager scanFolderItems:parent] : [manager scanRootItems];
-    }
-    LCUpdaterTweakItem *current = nil;
-    for (LCUpdaterTweakItem *candidate in items) {
-        if ([candidate.relativePath isEqualToString:_item.relativePath]) {
-            current = candidate;
-            break;
+    if (_refreshInFlight) {
+        _refreshPending = YES;
+        if (completion) {
+            [_pendingRefreshCompletions addObject:[completion copy]];
         }
+        return;
     }
+    _refreshInFlight = YES;
+    _lastRefreshFromDiskAt =
+        [NSDate timeIntervalSinceReferenceDate];
+    LCUpdaterTweakItem *item = _item;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterTweakManager *manager =
+            [LCUpdaterTweakManager sharedManager];
+        NSArray<LCUpdaterTweakItem *> *items = nil;
+        if (item.isFolder) {
+            items = [manager scanRootItems];
+        } else {
+            NSString *parent =
+                [item.relativePath stringByDeletingLastPathComponent];
+            items = parent.length
+                ? [manager scanFolderItems:parent]
+                : [manager scanRootItems];
+        }
+        LCUpdaterTweakItem *current = nil;
+        for (LCUpdaterTweakItem *candidate in items) {
+            if ([candidate.relativePath
+                    isEqualToString:item.relativePath]) {
+                current = candidate;
+                break;
+            }
+        }
+        NSMutableDictionary *state = [NSMutableDictionary dictionary];
+        if (current) {
+            state[@"item"] = current;
+            LCUpdaterTweakSource *source =
+                [manager sourceForRelativePath:current.relativePath];
+            if (source) {
+                state[@"source"] = source;
+            }
+            // #34: live self-update offer only (see the list row).
+            LCUpdaterTweakUpdateInfo *updateInfo =
+                current.isSelfPlugin
+                    ? [manager selfPluginUpdateInfo]
+                    : [manager sharedUpdateResultsSnapshot]
+                          [current.relativePath];
+            if (updateInfo) {
+                state[@"updateInfo"] = updateInfo;
+            }
+            NSDate *backupDate = [manager
+                latestBackupDateForRelativePath:current.relativePath];
+            if (backupDate) {
+                state[@"latestBackupDate"] = backupDate;
+            }
+            state[@"folderCount"] = @(current.isFolder
+                ? [[manager scanFolderItems:current.relativePath] count]
+                : 0);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTweakManageViewController *controller =
+                weakSelf;
+            if (!controller) {
+                if (completion) {
+                    completion();
+                }
+                return;
+            }
+            [controller publishRefreshedState:state
+                              coordinatorHooked:NO
+                                     handled:[NSMutableArray
+                                                 arrayWithObject:@NO]
+                                  completion:^{
+                LCUpdaterTweakManageViewController *page = weakSelf;
+                if (page) {
+                    page->_refreshInFlight = NO;
+                    if (page->_refreshPending) {
+                        page->_refreshPending = NO;
+                        NSArray<void (^)(void)> *pending =
+                            [page->_pendingRefreshCompletions copy];
+                        [page->_pendingRefreshCompletions
+                            removeAllObjects];
+                        [page refreshFromDiskWithCompletion:^{
+                            for (void (^pendingCompletion)(void)
+                                     in pending) {
+                                pendingCompletion();
+                            }
+                        }];
+                    }
+                }
+                if (completion) {
+                    completion();
+                }
+            }];
+        });
+    });
+}
+- (void)publishRefreshedState:(NSDictionary *)state
+            coordinatorHooked:(BOOL)coordinatorHooked
+                     handled:(NSMutableArray<NSNumber *> *)handled
+                  completion:(void (^)(void))completion {
+    if (handled.firstObject.boolValue) {
+        return;
+    }
+    BOOL busy = _hasLoadedOnce && self.isViewLoaded &&
+        self.view.window &&
+        (self.tableView.isDragging ||
+         self.tableView.isDecelerating ||
+         self.tableView.isTracking ||
+         LCUpdaterHostTransitionCoordinator(self) != nil);
+    if (busy) {
+        __weak typeof(self) weakSelf = self;
+        id<UIViewControllerTransitionCoordinator> coordinator =
+            LCUpdaterHostTransitionCoordinator(self);
+        if (coordinator && !coordinatorHooked) {
+            [coordinator animateAlongsideTransition:nil
+                completion:^(
+                    __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                [weakSelf publishRefreshedState:state
+                               coordinatorHooked:YES
+                                        handled:handled
+                                     completion:completion];
+            }];
+        }
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW,
+                          (int64_t)(0.2 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            [weakSelf publishRefreshedState:state
+                           coordinatorHooked:coordinatorHooked ||
+                               coordinator != nil
+                                    handled:handled
+                                 completion:completion];
+        });
+        return;
+    }
+    handled[0] = @YES;
+    _hasLoadedOnce = YES;
+    LCUpdaterTweakItem *current = state[@"item"];
     if (!current) {
         if (self.navigationController.topViewController == self) {
             [self.navigationController popViewControllerAnimated:YES];
         }
-        return;
+    } else {
+        _item = current;
+        _source = state[@"source"];
+        _updateInfo = state[@"updateInfo"];
+        _latestBackupDate = state[@"latestBackupDate"];
+        _folderCount = [state[@"folderCount"] unsignedIntegerValue];
+        [self refreshHeader];
+        [self.tableView reloadData];
     }
-    _item = current;
-    _source = [manager sourceForRelativePath:_item.relativePath];
-    // #34: live self-update offer only (see the list row).
-    _updateInfo = _item.isSelfPlugin
-        ? [manager selfPluginUpdateInfo]
-        : [manager sharedUpdateResultsSnapshot][_item.relativePath];
-    _latestBackupDate = [manager latestBackupDateForRelativePath:_item.relativePath];
-    _folderCount = _item.isFolder
-        ? [[manager scanFolderItems:_item.relativePath] count]
-        : 0;
-    _lastRefreshFromDiskAt =
-        [NSDate timeIntervalSinceReferenceDate];
-    [self refreshHeader];
-    [self.tableView reloadData];
+    if (completion) {
+        completion();
+    }
 }
 
 - (void)refreshHeader {
@@ -5133,19 +5613,27 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return;
         }
         controller->_checking = NO;
-        [controller refreshFromDisk];
-        BOOL recheck = controller->_recheckAfterCurrentCheck;
-        controller->_recheckAfterCurrentCheck = NO;
-        if (recheck) {
-            [controller checkForUpdates];
-            return;
-        }
-        if (error || !info) {
-            [controller showError:error];
-            return;
-        }
-        LCUpdaterNotifyHaptic(info.available);
-        [controller notifyChange];
+        // Chain past the async refresh: recheck reads the
+        // refreshed _source, and the error/notify ordering
+        // matches the old sync refresh.
+        [controller refreshFromDiskWithCompletion:^{
+            LCUpdaterTweakManageViewController *page = weakSelf;
+            if (!page) {
+                return;
+            }
+            BOOL recheck = page->_recheckAfterCurrentCheck;
+            page->_recheckAfterCurrentCheck = NO;
+            if (recheck) {
+                [page checkForUpdates];
+                return;
+            }
+            if (error || !info) {
+                [page showError:error];
+                return;
+            }
+            LCUpdaterNotifyHaptic(info.available);
+            [page notifyChange];
+        }];
     }];
 }
 
@@ -5365,8 +5853,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         }
         [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:controller->_item.relativePath];
         [controller notifyChange];
-        [controller refreshFromDisk];
-        [controller checkForUpdates];
+        // checkForUpdates reads _source: chain it past the
+        // async refresh so a just-saved source is the one
+        // checked, not the pre-edit cache.
+        [controller refreshFromDiskWithCompletion:^{
+            [weakSelf checkForUpdates];
+        }];
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
     LCUpdaterPresentFromHost(self, nav);

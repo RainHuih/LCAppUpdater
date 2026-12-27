@@ -466,8 +466,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // probes the Keychain (item-exists) uncached, and
     // cellForRow ran it on every appear reload, including
     // mid-pop-transition. Refreshed off-main; the cell
-    // falls back to a synchronous read only before the
-    // first refresh lands.
+    // renders cache/placeholder only, never a synchronous
+    // Keychain read on first paint.
     NSNumber *_cachedAPIKeyStoredState;
     BOOL _apiKeyStateRefreshInFlight;
     BOOL _apiKeyStateRefreshPending;
@@ -485,10 +485,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 
 /// Mutation points (key save/clear, provider/base
-/// change) invalidate so the reload they trigger does
-/// not render the pre-edit state from cache.
+/// change) refresh off-main; the stale cache stays as
+/// placeholder until it lands instead of forcing the
+/// reload they trigger into a synchronous Keychain read.
 - (void)invalidateAPIKeyStoredStateCache {
-    _cachedAPIKeyStoredState = nil;
     [self refreshAPIKeyStoredStateAsync];
 }
 - (void)refreshAPIKeyStoredStateAsync {
@@ -518,18 +518,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 (!controller.navigationController ||
                  controller.navigationController
                          .topViewController == controller)) {
-                NSIndexPath *path =
-                    [NSIndexPath indexPathForRow:2 inSection:0];
-                if (path.section <
-                        [controller.tableView numberOfSections] &&
-                    path.row <
-                        [controller.tableView
-                            numberOfRowsInSection:path.section]) {
-                    [controller.tableView
-                        reloadRowsAtIndexPaths:@[path]
-                        withRowAnimation:
-                            UITableViewRowAnimationNone];
-                }
+                [controller reloadAPIKeyRowDeferred:NO];
             }
             if (controller->_apiKeyStateRefreshPending) {
                 controller->_apiKeyStateRefreshPending = NO;
@@ -539,6 +528,47 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     });
 }
 
+/// Reload the API Key row after the push/pop transition
+/// or scroll settles; the async probe often lands inside
+/// the push animation it was warmed for.
+- (void)reloadAPIKeyRowDeferred:(BOOL)coordinatorHooked {
+    if (!self.isViewLoaded || !self.view.window ||
+        (self.navigationController &&
+         self.navigationController.topViewController != self)) {
+        return;
+    }
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        coordinatorHooked
+            ? nil : LCUpdaterHostTransitionCoordinator(self);
+    BOOL scrolling = self.tableView.isDragging ||
+        self.tableView.isDecelerating ||
+        self.tableView.isTracking;
+    if (coordinator || scrolling) {
+        __weak typeof(self) weakSelf = self;
+        if (coordinator) {
+            [coordinator animateAlongsideTransition:nil
+                completion:^(
+                    __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                [weakSelf reloadAPIKeyRowDeferred:YES];
+            }];
+        } else {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(0.25 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                [weakSelf reloadAPIKeyRowDeferred:coordinatorHooked];
+            });
+        }
+        return;
+    }
+    NSIndexPath *path = [NSIndexPath indexPathForRow:2 inSection:0];
+    if (path.section < [self.tableView numberOfSections] &&
+        path.row <
+            [self.tableView numberOfRowsInSection:path.section]) {
+        [self.tableView reloadRowsAtIndexPaths:@[path]
+            withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     if (!_translationHasAppeared) {
@@ -671,10 +701,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // implicit dependency).
         cell.detailTextLabel.textColor =
             [UIColor secondaryLabelColor];
-        switch (_cachedAPIKeyStoredState
-                    ? (LCUpdaterTranslationStoredKeyState)
-                          _cachedAPIKeyStoredState.integerValue
-                    : LCUpdaterTranslationAPIKeyStoredState()) {
+        if (!_cachedAPIKeyStoredState) {
+            // Placeholder until the off-main probe lands;
+            // it reloads this row on arrival.
+            cell.detailTextLabel.text = nil;
+            return cell;
+        }
+        switch ((LCUpdaterTranslationStoredKeyState)
+                    _cachedAPIKeyStoredState.integerValue) {
             case LCUpdaterTranslationStoredKeyStateUsable:
                 cell.detailTextLabel.text = LCLocalized(@"Saved");
                 break;
@@ -757,7 +791,32 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_fetchingModels) {
         return;
     }
-    if (!LCUpdaterTranslationAPIKeyRead()) {
+    // Key read off-main (Keychain); _fetchingModels guards
+    // re-entry across the probe, and the row shows the
+    // loading state meanwhile.
+    _fetchingModels = YES;
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL hasKey = LCUpdaterTranslationAPIKeyRead().length > 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTranslationSettingsViewController *host =
+                weakSelf;
+            if (!host) {
+                return;
+            }
+            if (!hasKey) {
+                host->_fetchingModels = NO;
+                [host.tableView reloadData];
+                [host showNoAPIKeyForModelAlert];
+                return;
+            }
+            [host fetchModelsWithSavedKey];
+        });
+    });
+}
+- (void)showNoAPIKeyForModelAlert {
         // Tapping Model must not open the API Key dialog: without a
         // key the model list cannot be fetched, so offer manual
         // entry (model can be set first) or setting the key.
@@ -782,10 +841,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             actionWithTitle:LCLocalized(@"Cancel")
                       style:UIAlertActionStyleCancel handler:nil]];
         LCUpdaterPresentFromHost(self, alert);
-        return;
-    }
-    _fetchingModels = YES;
-    [self.tableView reloadData];
+}
+- (void)fetchModelsWithSavedKey {
     NSString *providerAtStart = LCUpdaterTranslationProvider();
     NSString *baseAtStart = LCUpdaterTranslationBaseURL();
     __weak typeof(self) weakSelf = self;
@@ -885,40 +942,62 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }];
 }
 
+/// Stored-state probe + key read/write all run off-main:
+/// the tap used to pay up to four SecItem calls (stored
+/// state, read, write) synchronously before the editor
+/// even presented.
 - (void)editAPIKey {
-    if (LCUpdaterTranslationAPIKeyHasStored() &&
-        !LCUpdaterTranslationAPIKeyRead()) {
-        // Stored key bound to a different API address (or
-        // legacy/plaintext): it cannot be shown or used here.
-        // Offer replacing it or explicitly clearing it, so it
-        // never sits on disk invisibly.
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"API Key"
-            message:LCLocalized(
-                @"A saved API key belongs to a different API address and cannot be used here. Enter a new key for the current address, or clear the saved key.")
-            preferredStyle:UIAlertControllerStyleAlert];
-        __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"Enter New Key")
-            style:UIAlertActionStyleDefault
-            handler:^(__unused UIAlertAction *action) {
-            [weakSelf editAPIKeyEntry];
-        }]];
-        [alert addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"Clear Saved Key")
-            style:UIAlertActionStyleDestructive
-            handler:^(__unused UIAlertAction *action) {
-            LCUpdaterTranslationAPIKeyWrite(nil, NO);
-            [weakSelf invalidateAPIKeyStoredStateCache];
-            [weakSelf.tableView reloadData];
-        }]];
-        [alert addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"Cancel")
-            style:UIAlertActionStyleCancel handler:nil]];
-        LCUpdaterPresentFromHost(self, alert);
-        return;
-    }
-    [self editAPIKeyEntry];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL storedButUnusable =
+            LCUpdaterTranslationAPIKeyHasStored() &&
+            !LCUpdaterTranslationAPIKeyRead();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTranslationSettingsViewController *host =
+                weakSelf;
+            if (!host) {
+                return;
+            }
+            if (!storedButUnusable) {
+                [host editAPIKeyEntry];
+                return;
+            }
+            // Stored key bound to a different API address (or
+            // legacy/plaintext): it cannot be shown or used here.
+            // Offer replacing it or explicitly clearing it, so it
+            // never sits on disk invisibly.
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"API Key"
+                message:LCLocalized(
+                    @"A saved API key belongs to a different API address and cannot be used here. Enter a new key for the current address, or clear the saved key.")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Enter New Key")
+                style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+                [weakSelf editAPIKeyEntry];
+            }]];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Clear Saved Key")
+                style:UIAlertActionStyleDestructive
+                handler:^(__unused UIAlertAction *action) {
+                dispatch_async(
+                    dispatch_get_global_queue(
+                        QOS_CLASS_USER_INITIATED, 0), ^{
+                    LCUpdaterTranslationAPIKeyWrite(nil, NO);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf invalidateAPIKeyStoredStateCache];
+                        [weakSelf.tableView reloadData];
+                    });
+                });
+            }]];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Cancel")
+                style:UIAlertActionStyleCancel handler:nil]];
+            LCUpdaterPresentFromHost(host, alert);
+        });
+    });
 }
 
 - (void)editAPIKeyEntry {
@@ -933,76 +1012,115 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     __weak typeof(self) weakSelf = self;
-    [self editTextWithTitle:@"API Key"
-                      value:LCUpdaterTranslationAPIKeyRead()
-                     secure:YES
-                       save:^(NSString *value) {
-        NSString *trimmed = [value stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *currentKey = LCUpdaterTranslationAPIKeyRead();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTranslationSettingsViewController *host =
+                weakSelf;
+            if (!host) {
+                return;
+            }
+            [host editTextWithTitle:@"API Key"
+                              value:currentKey
+                             secure:YES
+                               save:^(NSString *value) {
+                [weakSelf saveAPIKeyValue:value];
+            }];
+        });
+    });
+}
+- (void)saveAPIKeyValue:(NSString *)value {
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         // Empty Save must not delete a stored key that only looks
         // absent because its bound origin no longer matches; only
         // a deliberately cleared readable key is a clear.
         LCUpdaterTranslationKeyWriteResult result =
             LCUpdaterTranslationKeyWriteKeychain;
+        BOOL wrote = NO;
         if (trimmed.length || LCUpdaterTranslationAPIKeyRead()) {
             result = LCUpdaterTranslationAPIKeyWrite(value, NO);
-            [weakSelf invalidateAPIKeyStoredStateCache];
+            wrote = YES;
         }
-        if (result != LCUpdaterTranslationKeyWriteNeedsPlaintextConsent) {
-            // Key entered: fetch the model list right away so the
-            // user picks a model the key can actually use.
-            if (trimmed.length) {
-                [weakSelf pickModel];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTranslationSettingsViewController *host =
+                weakSelf;
+            if (!host) {
+                return;
             }
-            return;
-        }
-        // Consent gate (same as GitHub token): nothing stored
-        // yet. Queued presentation + visible failure, and the
-        // provider/base are captured so a queued consent cannot
-        // land the key in another provider's slot.
-        NSString *providerAtSave = LCUpdaterTranslationProvider();
-        NSString *baseAtSave = LCUpdaterTranslationBaseURL();
-        NSDate *askedAt = [NSDate date];
-        UIAlertController *consent = [UIAlertController
-            alertControllerWithTitle:LCLocalized(@"Keychain Unavailable")
-            message:LCLocalized(@"The API key could not be saved to the Keychain. Save it in LiveContainer's UserDefaults in plaintext instead? Anyone with access to the app data could read it.")
-            preferredStyle:UIAlertControllerStyleAlert];
-        void (^notSaved)(void) = ^{
-            UIAlertController *failed = [UIAlertController
-                alertControllerWithTitle:LCLocalized(@"Keychain Unavailable")
-                message:LCLocalized(@"API key was not saved (Keychain unavailable).")
-                preferredStyle:UIAlertControllerStyleAlert];
-            [failed addAction:[UIAlertAction
-                actionWithTitle:LCLocalized(@"OK")
-                style:UIAlertActionStyleDefault handler:nil]];
-            LCUpdaterPresentResult(weakSelf, failed);
-            [weakSelf.tableView reloadData];
-        };
-        [consent addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"Don't Save")
-            style:UIAlertActionStyleCancel
-            handler:^(__unused UIAlertAction *a) { notSaved(); }]];
-        [consent addAction:[UIAlertAction
-            actionWithTitle:LCLocalized(@"Save in Plaintext")
-            style:UIAlertActionStyleDestructive
-            handler:^(__unused UIAlertAction *a) {
-                if (-[askedAt timeIntervalSinceNow] > 60 ||
-                    ![LCUpdaterTranslationProvider()
-                        isEqualToString:providerAtSave] ||
-                    ![LCUpdaterTranslationBaseURL()
-                        isEqualToString:baseAtSave ?: @""]) {
-                    notSaved();
-                    return;
-                }
-                LCUpdaterTranslationAPIKeyWrite(value, YES);
-                [weakSelf invalidateAPIKeyStoredStateCache];
-                [weakSelf.tableView reloadData];
+            if (wrote) {
+                [host invalidateAPIKeyStoredStateCache];
+                [host.tableView reloadData];
+            }
+            if (result !=
+                LCUpdaterTranslationKeyWriteNeedsPlaintextConsent) {
+                // Key entered: fetch the model list right away so the
+                // user picks a model the key can actually use.
                 if (trimmed.length) {
-                    [weakSelf pickModel];
+                    [host pickModel];
                 }
-            }]];
-        LCUpdaterPresentResultWithHandlers(weakSelf, consent, nil, notSaved);
-    }];
+                return;
+            }
+            // Consent gate (same as GitHub token): nothing stored
+            // yet. Queued presentation + visible failure, and the
+            // provider/base are captured so a queued consent cannot
+            // land the key in another provider's slot.
+            NSString *providerAtSave = LCUpdaterTranslationProvider();
+            NSString *baseAtSave = LCUpdaterTranslationBaseURL();
+            NSDate *askedAt = [NSDate date];
+            UIAlertController *consent = [UIAlertController
+                alertControllerWithTitle:LCLocalized(@"Keychain Unavailable")
+                message:LCLocalized(@"The API key could not be saved to the Keychain. Save it in LiveContainer's UserDefaults in plaintext instead? Anyone with access to the app data could read it.")
+                preferredStyle:UIAlertControllerStyleAlert];
+            void (^notSaved)(void) = ^{
+                UIAlertController *failed = [UIAlertController
+                    alertControllerWithTitle:LCLocalized(@"Keychain Unavailable")
+                    message:LCLocalized(@"API key was not saved (Keychain unavailable).")
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [failed addAction:[UIAlertAction
+                    actionWithTitle:LCLocalized(@"OK")
+                    style:UIAlertActionStyleDefault handler:nil]];
+                LCUpdaterPresentResult(weakSelf, failed);
+                [weakSelf.tableView reloadData];
+            };
+            [consent addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Don't Save")
+                style:UIAlertActionStyleCancel
+                handler:^(__unused UIAlertAction *a) { notSaved(); }]];
+            [consent addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Save in Plaintext")
+                style:UIAlertActionStyleDestructive
+                handler:^(__unused UIAlertAction *a) {
+                    if (-[askedAt timeIntervalSinceNow] > 60 ||
+                        ![LCUpdaterTranslationProvider()
+                            isEqualToString:providerAtSave] ||
+                        ![LCUpdaterTranslationBaseURL()
+                            isEqualToString:baseAtSave ?: @""]) {
+                        notSaved();
+                        return;
+                    }
+                    dispatch_async(
+                        dispatch_get_global_queue(
+                            QOS_CLASS_USER_INITIATED, 0), ^{
+                        LCUpdaterTranslationAPIKeyWrite(value, YES);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [weakSelf
+                                invalidateAPIKeyStoredStateCache];
+                            [weakSelf.tableView reloadData];
+                            if (trimmed.length) {
+                                [weakSelf pickModel];
+                            }
+                        });
+                    });
+                }]];
+            LCUpdaterPresentResultWithHandlers(host, consent, nil,
+                                               notSaved);
+        });
+    });
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -1086,9 +1204,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Keychain (Translation API key, GitHub token) plus
     // Dev-row visibility (also a token read, via
     // numberOfRows). Refreshed off-main after appear;
-    // cells fall back to a synchronous compute only
-    // before the first refresh lands, so the return
-    // path itself never reads the Keychain.
+    // cells render cache/placeholder only, so neither
+    // first paint nor the return path reads the Keychain.
     NSString *_cachedTranslationEntrySummary;
     NSString *_cachedGitHubEntrySummary;
     NSString *_cachedGitHubTokenSummary;
@@ -1098,6 +1215,26 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     BOOL _cachedDevChannelRowVisibleKnown;
     BOOL _entrySummariesRefreshInFlight;
     BOOL _entrySummariesRefreshPending;
+    // Cell counts (followed/ignored, JSON/GitHub sources):
+    // each service read holds the persist lock, copies
+    // defaults and sanitizes/merges, and cellForRow ran
+    // them on every configure of the return batch.
+    // Computed in the same off-main pass as the entry
+    // summaries; cells render cache/placeholder only.
+    // NSUserDefaultsDidChange marks them stale (any
+    // writer: subpages, restore, sync apply); the next
+    // configure/appear refreshes once, coalesced.
+    NSUInteger _cachedFollowedCount;
+    NSUInteger _cachedIgnoredCount;
+    NSUInteger _cachedJSONSourceCount;
+    NSUInteger _cachedGitHubRepoCount;
+    BOOL _cachedCountsKnown;
+    BOOL _cachedCountsStale;
+    // Config export/restore re-entry guards (background
+    // collect/parse; a second tap must not stack pickers
+    // or double-apply a restore).
+    BOOL _exportingConfig;
+    BOOL _restoringConfig;
     // Diagnostics export gathers off-main; guards re-entry
     // while a bundle is being built.
     BOOL _exportingDiagnostics;
@@ -1151,6 +1288,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // no static row content: they must not dirty the page.
     // (Storage/app-count rows read live on render.)
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsSummaryChanged:) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(settingsDefaultsChanged) name:NSUserDefaultsDidChangeNotification object:nil];
     // Warm the Keychain-backed entry summaries (and, on
     // the main page, the Downloads archive total)
     // off-main so first render and later returns render
@@ -1164,6 +1302,73 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     return self.isViewLoaded && self.view.window &&
         (!self.navigationController ||
          self.navigationController.topViewController == self);
+}
+- (void)settingsDefaultsChanged {
+    // Posted on the writer's thread; cache state is main-only.
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf settingsDefaultsChanged];
+        });
+        return;
+    }
+    _cachedCountsStale = YES;
+}
+/// Reload rows (or the whole table when paths is nil)
+/// after the current transition/scroll settles: async
+/// summary/count landings used to reloadRows inside the
+/// push/pop animation they were warmed for. Bounds and
+/// top-page are rechecked at apply time.
+- (void)reloadSettingsRowsDeferred:(NSArray<NSIndexPath *> *)paths {
+    [self reloadSettingsRowsDeferred:paths coordinatorHooked:NO];
+}
+- (void)reloadSettingsRowsDeferred:(NSArray<NSIndexPath *> *)paths
+                 coordinatorHooked:(BOOL)coordinatorHooked {
+    if (![self isTopSettingsPage]) {
+        return;
+    }
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        coordinatorHooked
+            ? nil : LCUpdaterHostTransitionCoordinator(self);
+    BOOL scrolling = self.tableView.isDragging ||
+        self.tableView.isDecelerating ||
+        self.tableView.isTracking;
+    if (coordinator || scrolling) {
+        __weak typeof(self) weakSelf = self;
+        if (coordinator) {
+            [coordinator animateAlongsideTransition:nil
+                completion:^(
+                    __unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                [weakSelf reloadSettingsRowsDeferred:paths
+                                   coordinatorHooked:YES];
+            }];
+        } else {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW,
+                              (int64_t)(0.25 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                [weakSelf reloadSettingsRowsDeferred:paths
+                                   coordinatorHooked:coordinatorHooked];
+            });
+        }
+        return;
+    }
+    if (!paths) {
+        [self.tableView reloadData];
+        return;
+    }
+    NSMutableArray<NSIndexPath *> *valid = [NSMutableArray array];
+    for (NSIndexPath *path in paths) {
+        if (path.section < [self.tableView numberOfSections] &&
+            path.row <
+                [self.tableView numberOfRowsInSection:path.section]) {
+            [valid addObject:path];
+        }
+    }
+    if (valid.count) {
+        [self.tableView reloadRowsAtIndexPaths:valid
+            withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1308,24 +1513,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             controller->_settingsPage != 0) {
             return;
         }
-        NSIndexPath *path =
-            [NSIndexPath indexPathForRow:0 inSection:2];
-        if (path.section <
-                [controller.tableView numberOfSections] &&
-            path.row < [controller.tableView
-                numberOfRowsInSection:path.section]) {
-            [controller.tableView
-                reloadRowsAtIndexPaths:@[path]
-                withRowAnimation:
-                    UITableViewRowAnimationNone];
-        }
+        [controller reloadSettingsRowsDeferred:@[
+            [NSIndexPath indexPathForRow:0 inSection:2]]];
     });
 }
 /// Synchronous summary computes. These read the
 /// Keychain (translation key / GitHub token); call them
-/// off-main (async refresh) or as a first-render
-/// fallback before the cache lands — never on the
-/// return path once cached.
+/// off-main only (async refresh).
 - (NSString *)computeTranslationEntrySummary {
     return !LCUpdaterTranslationEnabled()
         ? LCLocalized(@"Off")
@@ -1368,15 +1562,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                isEqualToString:@"rainhuih"] &&
         service.gitHubToken.length > 0;
 }
-/// GitHub credential mutations invalidate so the
-/// reload they trigger does not render pre-edit
-/// summaries / Dev-row visibility from cache.
+/// GitHub credential mutations refresh the summaries /
+/// Dev-row visibility off-main. The stale cache stays as
+/// the placeholder until the refresh lands: clearing it
+/// made the reload they trigger fall back to a
+/// synchronous Keychain read on main.
 - (void)invalidateEntrySummariesCache {
-    _cachedTranslationEntrySummary = nil;
-    _cachedGitHubEntrySummary = nil;
-    _cachedGitHubTokenSummary = nil;
-    _cachedGitHubTokenSummaryKnown = NO;
-    _cachedDevChannelRowVisibleKnown = NO;
     [self refreshEntrySummariesAsync];
 }
 - (void)refreshEntrySummariesAsync {
@@ -1399,6 +1590,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         NSString *token =
             [controller computeGitHubTokenSummary:&tokenFallback];
         BOOL devVisible = [controller computeDevChannelRowVisible];
+        LCUpdaterService *service = [LCUpdaterService sharedService];
+        NSUInteger followedCount = [service followedApps].count;
+        NSUInteger ignoredCount = [service ignoredApps].count;
+        NSUInteger jsonCount = [service jsonSourceURLs].count;
+        NSUInteger repoCount = [service gitHubRepos].count;
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterTokenViewController *page = weakSelf;
             if (!page) {
@@ -1415,9 +1611,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 ![token isEqualToString:
                     page->_cachedGitHubTokenSummary] ||
                 tokenFallback != page->_cachedGitHubTokenFallback;
+            // First landing counts too: the row was hidden
+            // as a placeholder until the token read landed.
             BOOL devChanged =
-                page->_cachedDevChannelRowVisibleKnown &&
-                devVisible != page->_cachedDevChannelRowVisible;
+                devVisible != [page devChannelRowVisible];
+            BOOL countsChanged =
+                !page->_cachedCountsKnown ||
+                followedCount != page->_cachedFollowedCount ||
+                ignoredCount != page->_cachedIgnoredCount ||
+                jsonCount != page->_cachedJSONSourceCount ||
+                repoCount != page->_cachedGitHubRepoCount;
             page->_cachedTranslationEntrySummary = translation;
             page->_cachedGitHubEntrySummary = github;
             page->_cachedGitHubTokenSummary = token;
@@ -1425,11 +1628,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             page->_cachedGitHubTokenSummaryKnown = YES;
             page->_cachedDevChannelRowVisible = devVisible;
             page->_cachedDevChannelRowVisibleKnown = YES;
+            page->_cachedFollowedCount = followedCount;
+            page->_cachedIgnoredCount = ignoredCount;
+            page->_cachedJSONSourceCount = jsonCount;
+            page->_cachedGitHubRepoCount = repoCount;
+            page->_cachedCountsKnown = YES;
+            page->_cachedCountsStale = NO;
             if ([page isTopSettingsPage]) {
                 if (page->_settingsPage == 0 && devChanged) {
                     // Row count moved; a row reload cannot
                     // express it.
-                    [page.tableView reloadData];
+                    [page reloadSettingsRowsDeferred:nil];
                 } else {
                     NSMutableArray<NSIndexPath *> *paths =
                         [NSMutableArray array];
@@ -1442,28 +1651,33 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                             [paths addObject:[NSIndexPath
                                 indexPathForRow:0 inSection:5]];
                         }
+                        if (countsChanged) {
+                            // Followed entry (last row of
+                            // section 0) + Manage sources row.
+                            NSInteger lastRow =
+                                [page tableView:page.tableView
+                                    numberOfRowsInSection:0] - 1;
+                            if (lastRow >= 0) {
+                                [paths addObject:[NSIndexPath
+                                    indexPathForRow:lastRow
+                                          inSection:0]];
+                            }
+                            [paths addObject:[NSIndexPath
+                                indexPathForRow:0 inSection:1]];
+                        }
+                    } else if (page->_settingsPage == 1 &&
+                               countsChanged) {
+                        [paths addObject:[NSIndexPath
+                            indexPathForRow:0 inSection:0]];
+                        [paths addObject:[NSIndexPath
+                            indexPathForRow:1 inSection:0]];
                     } else if (page->_settingsPage == 4 &&
                                tokenChanged) {
                         [paths addObject:[NSIndexPath
                             indexPathForRow:1 inSection:0]];
                     }
-                    NSMutableArray<NSIndexPath *> *valid =
-                        [NSMutableArray array];
-                    for (NSIndexPath *path in paths) {
-                        if (path.section <
-                                [page.tableView
-                                    numberOfSections] &&
-                            path.row < [page.tableView
-                                numberOfRowsInSection:
-                                    path.section]) {
-                            [valid addObject:path];
-                        }
-                    }
-                    if (valid.count) {
-                        [page.tableView
-                            reloadRowsAtIndexPaths:valid
-                            withRowAnimation:
-                                UITableViewRowAnimationNone];
+                    if (paths.count) {
+                        [page reloadSettingsRowsDeferred:paths];
                     }
                 }
             }
@@ -1831,16 +2045,24 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (BOOL)devChannelRowVisible {
     // Called from numberOfRows / logical-index mapping
-    // on every reload, including the return batch: use
-    // the async-refreshed cache once known instead of
-    // reading the GitHub token each time.
+    // on every reload, including first paint and the
+    // return batch: never read the GitHub token here.
+    // Until the async refresh lands, only the defaults
+    // Dev toggle (cheap) shows the row; the token-based
+    // visibility appears when the refresh publishes.
     if (_cachedDevChannelRowVisibleKnown) {
         return _cachedDevChannelRowVisible;
     }
-    BOOL visible = [self computeDevChannelRowVisible];
-    _cachedDevChannelRowVisible = visible;
-    _cachedDevChannelRowVisibleKnown = YES;
-    return visible;
+    return LCUpdaterDevChannelEnabled();
+}
+/// Counts cell helper: stale counts trigger one coalesced
+/// off-main refresh; the cell renders the stale cache (or
+/// a blank placeholder before the first landing).
+- (void)refreshCountsIfStale {
+    if ((!_cachedCountsKnown || _cachedCountsStale) &&
+        !_entrySummariesRefreshInFlight) {
+        [self refreshEntrySummariesAsync];
+    }
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return _settingsPage == 0 ? 7 : 1;
@@ -1932,18 +2154,16 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                           : [UIColor systemBlueColor]];
         if (followed) {
             cell.textLabel.text = LCLocalized(@"Followed & Ignored");
-            cell.detailTextLabel.text = [NSString stringWithFormat:
-                @"%lu · %lu",
-                (unsigned long)[[LCUpdaterService sharedService]
-                    followedApps].count,
-                (unsigned long)[[LCUpdaterService sharedService]
-                    ignoredApps].count];
+            [self refreshCountsIfStale];
+            cell.detailTextLabel.text = _cachedCountsKnown
+                ? [NSString stringWithFormat:@"%lu · %lu",
+                      (unsigned long)_cachedFollowedCount,
+                      (unsigned long)_cachedIgnoredCount]
+                : nil;
         } else {
             cell.textLabel.text = @"GitHub";
-            if (!_cachedGitHubEntrySummary) {
-                _cachedGitHubEntrySummary =
-                    [self computeGitHubEntrySummary];
-            }
+            // Cache/placeholder only: the async refresh
+            // reloads this row when the summary lands.
             cell.detailTextLabel.text =
                 _cachedGitHubEntrySummary;
         }
@@ -2005,11 +2225,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self setSettingsRowIcon:cell symbol:@"tray.full" tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(@"Manage");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        NSUInteger jsonCount = [[LCUpdaterService sharedService] jsonSourceURLs].count;
-        NSUInteger repoCount = [[LCUpdaterService sharedService] gitHubRepos].count;
-        cell.detailTextLabel.text = LCLocalizedFormat(@"JSON: %lu · GitHub: %lu",
-                                                      (unsigned long)jsonCount,
-                                                      (unsigned long)repoCount);
+        [self refreshCountsIfStale];
+        cell.detailTextLabel.text = _cachedCountsKnown
+            ? LCLocalizedFormat(@"JSON: %lu · GitHub: %lu",
+                  (unsigned long)_cachedJSONSourceCount,
+                  (unsigned long)_cachedGitHubRepoCount)
+            : nil;
         return cell;
     }
     if (indexPath.section == 1) {
@@ -2088,15 +2309,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"lock" tint:[UIColor systemBlueColor]];
             cell.textLabel.text = LCLocalized(@"Token");
-            if (!_cachedGitHubTokenSummaryKnown) {
-                BOOL fallback = NO;
-                _cachedGitHubTokenSummary =
-                    [self computeGitHubTokenSummary:&fallback];
-                _cachedGitHubTokenFallback = fallback;
-                _cachedGitHubTokenSummaryKnown = YES;
-            }
             cell.detailTextLabel.text =
-                _cachedGitHubTokenSummary;
+                _cachedGitHubTokenSummaryKnown
+                    ? _cachedGitHubTokenSummary : nil;
             cell.detailTextLabel.textColor =
                 _cachedGitHubTokenFallback
                 ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
@@ -2232,10 +2447,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"character.book.closed" tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(@"Translation");
-        if (!_cachedTranslationEntrySummary) {
-            _cachedTranslationEntrySummary =
-                [self computeTranslationEntrySummary];
-        }
         cell.detailTextLabel.text =
             _cachedTranslationEntrySummary;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -2344,7 +2555,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"star.fill" tint:[UIColor systemYellowColor]];
         cell.textLabel.text = LCLocalized(@"Followed Apps");
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)[[LCUpdaterService sharedService] followedApps].count];
+        [self refreshCountsIfStale];
+        cell.detailTextLabel.text = _cachedCountsKnown
+            ? [NSString stringWithFormat:@"%lu",
+                  (unsigned long)_cachedFollowedCount]
+            : nil;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -2356,7 +2571,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"bell.slash" tint:[UIColor systemOrangeColor]];
         cell.textLabel.text = LCLocalized(@"Ignored Apps");
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)[[LCUpdaterService sharedService] ignoredApps].count];
+        [self refreshCountsIfStale];
+        cell.detailTextLabel.text = _cachedCountsKnown
+            ? [NSString stringWithFormat:@"%lu",
+                  (unsigned long)_cachedIgnoredCount]
+            : nil;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -3170,6 +3389,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 /// concept as the backup/restore in LCFloatingMenu (LC-SS-widget-export),
 /// implemented from scratch here — no code from that AGPL-3.0 repo.
 - (void)exportConfigBackup {
+    if (_exportingConfig) {
+        return;
+    }
+    _exportingConfig = YES;
+    __weak typeof(self) weakSelf = self;
+    // Collect + sanitize + serialize + write off-main:
+    // whitelisted containers can be megabytes (bindings,
+    // follows, aliases) and this ran on the tap. Only the
+    // picker/alert presentation returns to main.
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
     NSDictionary<NSString *, Class> *allowed = LCConfigBackupWhitelist();
@@ -3264,15 +3494,25 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:doc options:NSJSONWritingPrettyPrinted error:&error];
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"LCAppUpdater.json"];
-    if (!data || ![data writeToFile:path options:NSDataWritingAtomic error:&error]) {
-        [self showConfigBackupAlertWithTitle:LCLocalized(@"Backup Failed") message:LCLocalized(@"Could not create the backup file.") success:NO];
-        return;
-    }
-    NSURL *fileURL = [NSURL fileURLWithPath:path];
-    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
-    _configBackupMode = 1;
-    picker.delegate = self;
-    LCUpdaterPresentFromHost(self, picker);
+    BOOL written = data &&
+        [data writeToFile:path options:NSDataWritingAtomic error:&error];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_exportingConfig = NO;
+        if (!written) {
+            [controller showConfigBackupAlertWithTitle:LCLocalized(@"Backup Failed") message:LCLocalized(@"Could not create the backup file.") success:NO];
+            return;
+        }
+        NSURL *fileURL = [NSURL fileURLWithPath:path];
+        UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
+        controller->_configBackupMode = 1;
+        picker.delegate = controller;
+        LCUpdaterPresentFromHost(controller, picker);
+    });
+    });
 }
 
 /// Config restore (1.5.1): pick a .json backup file and apply it.
@@ -3286,6 +3526,27 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 
 - (void)restoreConfigFromURL:(NSURL *)url {
+    if (_restoringConfig) {
+        return;
+    }
+    _restoringConfig = YES;
+    __weak typeof(self) weakSelf = self;
+    // Read + parse (up to the 16 MB cap) + sanitize/merge
+    // off-main into an ordered plan; main only applies the
+    // plan (defaults + locked stores) and the UI side
+    // effects, in the original order.
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    void (^failWithKey)(NSString *) = ^(NSString *messageKey) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTokenViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            controller->_restoringConfig = NO;
+            [controller showConfigBackupAlertWithTitle:LCLocalized(@"Restore Failed") message:LCLocalized(messageKey) success:NO];
+        });
+    };
     BOOL accessing = [url startAccessingSecurityScopedResource];
     // Reject oversized backups whole, before reading one
     // into memory: a picked file must not force an
@@ -3303,7 +3564,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         ? nil : [NSData dataWithContentsOfURL:url];
     if (accessing) { [url stopAccessingSecurityScopedResource]; }
     if (!data) {
-        [self showConfigBackupAlertWithTitle:LCLocalized(@"Restore Failed") message:LCLocalized(oversized ? @"Not a valid LCAppUpdater backup file" : @"Could not read the backup file.") success:NO];
+        failWithKey(oversized ? @"Not a valid LCAppUpdater backup file" : @"Could not read the backup file.");
         return;
     }
     NSError *error = nil;
@@ -3318,10 +3579,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (!prefs ||
         LCUpdaterConfigBackupExceedsCaps(data.length, prefs)) {
-        [self showConfigBackupAlertWithTitle:LCLocalized(@"Restore Failed") message:LCLocalized(@"Not a valid LCAppUpdater backup file") success:NO];
+        failWithKey(@"Not a valid LCAppUpdater backup file");
         return;
     }
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    // Ordered apply plan: {key, value} writes, {key, remove}
+    // removals, applied on main in backup iteration order.
+    NSMutableArray<NSDictionary *> *plan = [NSMutableArray array];
     NSDictionary<NSString *, Class> *allowed = LCConfigBackupWhitelist();
     NSUInteger restored = 0;
     __block BOOL needsRelaunchNote = NO;
@@ -3417,17 +3680,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 restored++;
                 continue;
             }
-            if ([key isEqualToString:LCUpdaterAppBindingsDefaultsKey]) {
-                [[LCUpdaterService sharedService]
-                    restoreAppBindings:nil];
-            } else if ([key isEqualToString:
-                            @"LCAppUpdaterInstalledReleaseAliases"] ||
-                       [key isEqualToString:
-                            @"LCAppUpdaterReleaseAliasUnlinked"]) {
-                LCUpdaterRestoreInstalledReleaseAliasStore(key, nil);
-            } else {
-                [defaults removeObjectForKey:key];
-            }
+            [plan addObject:@{@"key": key, @"remove": @YES}];
             restored++;
             noteRestoredKey(key);
             continue;
@@ -3495,6 +3748,26 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // directly: a concurrent save/remove/record racing
         // this restore must not resurrect the pre-restore
         // dictionary (or be overwritten by it mid-flight).
+        [plan addObject:@{@"key": key, @"value": value}];
+        restored++;
+        if ([key isEqualToString:LCUpdaterEntryModeDefaultsKey]) {
+            restoredEntryMode = value;
+        }
+        noteRestoredKey(key);
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+    _restoringConfig = NO;
+    if (restored == 0) {
+        [self showConfigBackupAlertWithTitle:LCLocalized(@"Restore Failed") message:LCLocalized(@"Not a valid LCAppUpdater backup file") success:NO];
+        return;
+    }
+    // Apply the plan in order: locked stores through their
+    // locked entry points, everything else defaults.
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    for (NSDictionary *op in plan) {
+        NSString *key = op[@"key"];
+        BOOL remove = [op[@"remove"] boolValue];
+        id value = remove ? nil : op[@"value"];
         if ([key isEqualToString:LCUpdaterAppBindingsDefaultsKey]) {
             [[LCUpdaterService sharedService]
                 restoreAppBindings:value];
@@ -3503,19 +3776,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                    [key isEqualToString:
                         @"LCAppUpdaterReleaseAliasUnlinked"]) {
             LCUpdaterRestoreInstalledReleaseAliasStore(key, value);
+        } else if (remove) {
+            [defaults removeObjectForKey:key];
         } else {
             [defaults setObject:value forKey:key];
         }
-        restored++;
-        if ([key isEqualToString:LCUpdaterEntryModeDefaultsKey]) {
-            restoredEntryMode = value;
-        }
-        noteRestoredKey(key);
     }
-    if (restored == 0) {
-        [self showConfigBackupAlertWithTitle:LCLocalized(@"Restore Failed") message:LCLocalized(@"Not a valid LCAppUpdater backup file") success:NO];
-        return;
-    }
+    [self invalidateEntrySummariesCache];
     if (nativeTabRestored) {
         // Entry mode in the backup wins (order-independent).
         // A legacy-only backup has no entry mode, so it
@@ -3628,9 +3895,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (!sourcesOrBindingsRestored) {
         LCUpdaterEvaluateUpdateNotification();
     }
-    __weak typeof(self) weakSelf = self;
+    __weak typeof(self) weakPage = self;
     [[LCUpdaterService sharedService] refreshAllWithCompletion:^(__unused LCUpdaterSnapshot *snapshot) {
-        LCUpdaterTokenViewController *controller = weakSelf;
+        LCUpdaterTokenViewController *controller = weakPage;
         if (controller) { [controller.tableView reloadData]; }
         if (sourcesOrBindingsRestored) {
             // Post-refresh snapshot: seed pending baselines and
@@ -3644,6 +3911,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         message = LCUpdaterJoinSentences(message, LCLocalized(@"Language applies the next time the plugin is opened."));
     }
     [self showConfigBackupAlertWithTitle:LCLocalized(@"Config Restored") message:message success:YES];
+    });
+    });
 }
 
 - (void)showConfigBackupAlertWithTitle:(NSString *)title message:(NSString *)message success:(BOOL)success {
@@ -3725,15 +3994,28 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         LCUpdaterTokenViewController *controller = weakSelf;
         UIAlertController *editor = weakAlert;
         if (!controller || !editor) { return; }
-        [[LCUpdaterService sharedService] setGitHubAccount:editor.textFields[0].text];
+        NSString *account = editor.textFields[0].text;
         // An empty token keeps the saved one; only a non-empty value
         // overwrites it. The field is cleared so the token never lingers
         // in the alert.
         NSString *token = editor.textFields[1].text;
         editor.textFields[1].text = @"";
+        // Account + token write off-main (Keychain); the
+        // consent/UI handling below runs on main with the
+        // write result, in the original order.
+        dispatch_async(
+            dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+            [[LCUpdaterService sharedService]
+                setGitHubAccount:account];
+            NSInteger result = token.length
+                ? [[LCUpdaterService sharedService]
+                      setGitHubToken:token allowPlaintext:NO]
+                : LCUpdaterTokenWriteKeychain;
+            dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller) { return; }
         if (token.length) {
-            NSInteger result = [[LCUpdaterService sharedService]
-                setGitHubToken:token allowPlaintext:NO];
             if (result == LCUpdaterTokenWriteNeedsPlaintextConsent) {
                 // C-12: queued presentation with a visible
                 // failure state. The old fire-and-forget present
@@ -3768,14 +4050,25 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                             [controller.tableView reloadData];
                             return;
                         }
-                        NSInteger written = [[LCUpdaterService sharedService]
-                            setGitHubToken:token allowPlaintext:YES];
-                        [controller invalidateEntrySummariesCache];
-                        controller->_githubVerifyMessage =
-                            written == LCUpdaterTokenWritePlaintextConsented
-                            ? nil
-                            : LCLocalized(@"Token was not saved (Keychain unavailable).");
-                        [controller.tableView reloadData];
+                        dispatch_async(
+                            dispatch_get_global_queue(
+                                QOS_CLASS_USER_INITIATED, 0), ^{
+                            NSInteger written =
+                                [[LCUpdaterService sharedService]
+                                    setGitHubToken:token
+                                    allowPlaintext:YES];
+                            dispatch_async(
+                                dispatch_get_main_queue(), ^{
+                                [controller
+                                    invalidateEntrySummariesCache];
+                                controller->_githubVerifyMessage =
+                                    written ==
+                                        LCUpdaterTokenWritePlaintextConsented
+                                    ? nil
+                                    : LCLocalized(@"Token was not saved (Keychain unavailable).");
+                                [controller.tableView reloadData];
+                            });
+                        });
                     }]];
                 LCUpdaterPresentResultWithHandlers(controller, consent, nil, ^{
                     controller->_githubVerifyMessage =
@@ -3794,6 +4087,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         controller->_rateLimitText = nil;
         [controller invalidateEntrySummariesCache];
         [controller.tableView reloadData];
+            });
+        });
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
@@ -3807,25 +4102,50 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Remove") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
         LCUpdaterTokenViewController *controller = weakSelf;
         if (!controller) { return; }
-        [[LCUpdaterService sharedService] setGitHubAccount:nil];
-        [[LCUpdaterService sharedService] setGitHubToken:nil allowPlaintext:NO];
-        [controller invalidateEntrySummariesCache];
-        controller->_githubVerifyMessage = nil;
-        controller->_rateLimitText = nil;
-        [controller.tableView reloadData];
+        dispatch_async(
+            dispatch_get_global_queue(
+                QOS_CLASS_USER_INITIATED, 0), ^{
+            [[LCUpdaterService sharedService] setGitHubAccount:nil];
+            [[LCUpdaterService sharedService]
+                setGitHubToken:nil allowPlaintext:NO];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterTokenViewController *page = weakSelf;
+                if (!page) { return; }
+                [page invalidateEntrySummariesCache];
+                page->_githubVerifyMessage = nil;
+                page->_rateLimitText = nil;
+                [page.tableView reloadData];
+            });
+        });
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
 - (void)verifyGitHubConnection {
     if (_verifyingGitHub || self.presentedViewController) { return; }
-    if (![[LCUpdaterService sharedService] gitHubToken].length) {
-        NSString *message = LCLocalized(@"Configure a token first, then verify the connection.");
-        _githubVerifyMessage = message;
-        [self.tableView reloadData];
-        [self showGitHubMessage:message success:NO];
-        return;
-    }
+    // Token presence probe off-main (Keychain); the flag
+    // guards re-entry across it.
     _verifyingGitHub = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL hasToken =
+            [[LCUpdaterService sharedService] gitHubToken].length > 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTokenViewController *host = weakSelf;
+            if (!host) { return; }
+            if (!hasToken) {
+                host->_verifyingGitHub = NO;
+                NSString *message = LCLocalized(@"Configure a token first, then verify the connection.");
+                host->_githubVerifyMessage = message;
+                [host.tableView reloadData];
+                [host showGitHubMessage:message success:NO];
+                return;
+            }
+            [host startGitHubVerification];
+        });
+    });
+}
+- (void)startGitHubVerification {
     _githubVerifyMessage = nil;
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;

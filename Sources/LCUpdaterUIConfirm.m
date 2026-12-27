@@ -214,6 +214,16 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     BOOL _resolved;
     UITextView *_notesView;
     NSLayoutConstraint *_notesHeight;
+    /// Fitting cache: viewDidLayoutSubviews runs per
+    /// transition/keyboard frame; re-measuring notes text
+    /// + the whole view each pass was main-thread churn.
+    /// Key = width + Dynamic Type + notes identity/length
+    /// + content lengths (all other rows are fixed once
+    /// built; translated notes swap the attributed text).
+    NSString *_fittingCacheKey;
+    CGFloat _fittingCacheTotal;
+    CGFloat _fittingCacheNotesHeight;
+    BOOL _fittingCacheNotesScroll;
 }
 - (void)autoTranslateNotesIfNeeded {
     NSString *raw = self.notesRawText;
@@ -573,23 +583,67 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     if (width <= 0) {
         return;
     }
-    if (_notesView && _notesHeight) {
-        CGFloat fitting = [_notesView sizeThatFits:
-            CGSizeMake(width - 32, CGFLOAT_MAX)].height;
-        CGFloat height = MIN(MAX(ceil(fitting), LCScaledValue(44)), LCScaledValue(180));
-        _notesView.scrollEnabled = fitting > height + 1 ||
-            CGRectGetHeight(_notesView.bounds) < height - 1;
-        if (fabs(_notesHeight.constant - height) > 0.5) {
-            _notesHeight.constant = height;
-            [self.view layoutIfNeeded];
+    NSAttributedString *notesText = _notesView.attributedText;
+    NSString *fittingKey = [NSString stringWithFormat:
+        @"%.1f|%@|%lu:%lu|%lu|%lu|%lu|%lu|%lu|%lu|%lu|%lu",
+        width,
+        self.traitCollection
+            .preferredContentSizeCategory ?: @"",
+        (unsigned long)notesText.string.hash,
+        (unsigned long)notesText.length,
+        (unsigned long)self.appName.length,
+        (unsigned long)self.subtitle.length,
+        (unsigned long)self.metaLine.length,
+        (unsigned long)self.ipaInfoLine.length,
+        (unsigned long)self.footnote.length,
+        (unsigned long)self.backupStatus.length,
+        (unsigned long)self.fromVersion.length,
+        (unsigned long)self.toVersion.length];
+    CGFloat total;
+    if ([fittingKey isEqualToString:_fittingCacheKey]) {
+        total = _fittingCacheTotal;
+        if (_notesView && _notesHeight) {
+            BOOL scroll = _fittingCacheNotesScroll ||
+                CGRectGetHeight(_notesView.bounds) <
+                    _fittingCacheNotesHeight - 1;
+            if (_notesView.scrollEnabled != scroll) {
+                _notesView.scrollEnabled = scroll;
+            }
+            if (fabs(_notesHeight.constant -
+                     _fittingCacheNotesHeight) > 0.5) {
+                _notesHeight.constant =
+                    _fittingCacheNotesHeight;
+            }
         }
+    } else {
+        CGFloat notesHeight = 0;
+        BOOL notesScroll = NO;
+        if (_notesView && _notesHeight) {
+            CGFloat fitting = [_notesView sizeThatFits:
+                CGSizeMake(width - 32, CGFLOAT_MAX)].height;
+            notesHeight = MIN(MAX(ceil(fitting),
+                                  LCScaledValue(44)),
+                              LCScaledValue(180));
+            notesScroll = fitting > notesHeight + 1;
+            _notesView.scrollEnabled = notesScroll ||
+                CGRectGetHeight(_notesView.bounds) <
+                    notesHeight - 1;
+            if (fabs(_notesHeight.constant - notesHeight) > 0.5) {
+                _notesHeight.constant = notesHeight;
+                [self.view layoutIfNeeded];
+            }
+        }
+        CGSize fitting = [self.view systemLayoutSizeFittingSize:
+            CGSizeMake(width, UILayoutFittingCompressedSize.height)
+            withHorizontalFittingPriority:UILayoutPriorityRequired
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        // +12 for the grabber/safe-area the unpresented view doesn't have.
+        total = ceil(fitting.height) + 12;
+        _fittingCacheKey = fittingKey;
+        _fittingCacheTotal = total;
+        _fittingCacheNotesHeight = notesHeight;
+        _fittingCacheNotesScroll = notesScroll;
     }
-    CGSize fitting = [self.view systemLayoutSizeFittingSize:
-        CGSizeMake(width, UILayoutFittingCompressedSize.height)
-        withHorizontalFittingPriority:UILayoutPriorityRequired
-        verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    // +12 for the grabber/safe-area the unpresented view doesn't have.
-    CGFloat total = ceil(fitting.height) + 12;
     if (fabs(self.preferredContentSize.height - total) > 1) {
         self.preferredContentSize = CGSizeMake(width, total);
         // Rotation / Dynamic Type while presented: the custom detent

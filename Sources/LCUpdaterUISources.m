@@ -158,6 +158,13 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     NSDate *_lastSnapshotApplyAt;
     CGFloat _cachedRowHeight;
     NSString *_cachedRowHeightCategory;
+    // Notification-path work (sourcesChanged /
+    // removeSourceFromDisplay) deferred while covered,
+    // scrolling, or in a transition, coalesced like the
+    // snapshot apply gate below.
+    BOOL _pendingSourcesChanged;
+    NSMutableArray<LCSourceStatus *> *_pendingRemovedStatuses;
+    BOOL _notificationWorkScheduled;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -216,7 +223,11 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
             if (!controller) { return; }
             controller->_snapshotApplyScheduled = NO;
             [controller flushPendingSnapshotApply];
+            [controller flushPendingNotificationWork];
         });
+    } else if (_pendingSourcesChanged ||
+               _pendingRemovedStatuses.count) {
+        [self scheduleNotificationWorkFlush];
     }
 }
 - (CGFloat)fixedRowHeight {
@@ -255,6 +266,74 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         [self applySnapshot:note.object];
     }
 }
+/// Notification-path gate (same shape as the snapshot
+/// apply gate): synchronous full-copy + reloadData used
+/// to run covered, mid-scroll, and inside transitions.
+- (BOOL)notificationWorkCanRun {
+    return [self snapshotApplyCanRun] &&
+        !self.tableView.isDragging &&
+        !self.tableView.isDecelerating &&
+        !self.tableView.isTracking;
+}
+- (void)scheduleNotificationWorkFlush {
+    if (_notificationWorkScheduled) {
+        return;
+    }
+    _notificationWorkScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterSourcesViewController *controller = weakSelf;
+        if (!controller) { return; }
+        controller->_notificationWorkScheduled = NO;
+        [controller flushPendingNotificationWork];
+    });
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        LCUpdaterHostTransitionCoordinator(self);
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:nil
+                                     completion:^(
+            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            [weakSelf flushPendingNotificationWork];
+        }];
+    }
+}
+- (void)flushPendingNotificationWork {
+    if (!_pendingSourcesChanged &&
+        !_pendingRemovedStatuses.count) {
+        return;
+    }
+    if (![self notificationWorkCanRun]) {
+        // Covered in-window / scrolling: re-check on the
+        // coalesced timer; off-window waits for appear.
+        if (self.isViewLoaded && self.view.window) {
+            [self scheduleNotificationWorkFlush];
+        }
+        return;
+    }
+    NSArray<LCSourceStatus *> *removed =
+        [_pendingRemovedStatuses copy];
+    [_pendingRemovedStatuses removeAllObjects];
+    for (LCSourceStatus *status in removed) {
+        [self removeSourceFromDisplay:status];
+    }
+    if (_pendingSourcesChanged) {
+        _pendingSourcesChanged = NO;
+        [self applySourcesChangedDisplay];
+    }
+}
+- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView
+                  willDecelerate:(BOOL)decelerate {
+    (void)scrollView;
+    if (!decelerate) {
+        [self flushPendingNotificationWork];
+    }
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView {
+    (void)scrollView;
+    [self flushPendingNotificationWork];
+}
 - (void)sourcesChanged {
     [_refresh beginRefreshing];
     // This spinner had no owner and no watchdog: it ended
@@ -268,6 +347,14 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
                                     startedAt:[NSDate date]
                                         delay:90
                               graceRechecked:NO];
+    if (![self notificationWorkCanRun]) {
+        _pendingSourcesChanged = YES;
+        [self scheduleNotificationWorkFlush];
+        return;
+    }
+    [self applySourcesChangedDisplay];
+}
+- (void)applySourcesChangedDisplay {
     if (_snapshot) {
         // Reflect the new configuration immediately:
         // deleted rows stay deleted and added sources get
@@ -318,6 +405,14 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 }
 - (void)removeSourceFromDisplay:(LCSourceStatus *)status {
     if (!_snapshot || !status) {
+        return;
+    }
+    if (![self notificationWorkCanRun]) {
+        if (!_pendingRemovedStatuses) {
+            _pendingRemovedStatuses = [NSMutableArray array];
+        }
+        [_pendingRemovedStatuses addObject:status];
+        [self scheduleNotificationWorkFlush];
         return;
     }
     BOOL (^matches)(LCSourceStatus *) = ^BOOL(LCSourceStatus *item) {
@@ -1327,6 +1422,12 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     // meanwhile (they still show the previous list).
     BOOL _pendingDisplayedReload;
     BOOL _displayedReloadScheduled;
+    /// Detail-section signature last rendered vs the one
+    /// an async rebuild is carrying: equal signature +
+    /// equal displayed hash on landing = skip the reload
+    /// (the cached list already shows exactly this).
+    NSString *_renderedDetailSignature;
+    NSString *_pendingDetailSignature;
     // Bind fallback scan in flight (no snapshot yet).
     BOOL _bindScanInFlight;
     NSUInteger _bindScanGeneration;
@@ -1434,7 +1535,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             (_search.searchBar.text ?: @"")];
     if (!inputsUnchanged) {
         [self rebuildDisplayedApps];
-        [self.tableView reloadData];
+        [self reloadAfterRebuild];
     } else if (previousRepo != _repo) {
         [self.tableView reloadData];
     }
@@ -1669,6 +1770,38 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     [self.tableView reloadData];
 }
 
+/// Signature of the info/manage sections + title inputs
+/// (everything except the app rows, whose identity is
+/// _displayedAppsHash).
+- (NSString *)detailSectionSignature {
+    return [NSString stringWithFormat:
+        @"%@|%@|%@|%lu|%d|%d|%@|%d|%d|%.0f|%@|%@|%lu|%lu|%@",
+        _status.name ?: @"", _status.url.absoluteString ?: @"",
+        _status.errorMessage ?: @"",
+        (unsigned long)_status.appCount, _status.enabled,
+        _status.isGitHub, _status.boundBundleIdentifier ?: @"",
+        _status.usedCache, _status.hasTweakReleaseAssets,
+        [_status.lastRefresh timeIntervalSinceReferenceDate],
+        _repo.fullName ?: @"", _repo.bundleIdentifier ?: @"",
+        (unsigned long)[self manageRowKinds].count,
+        (unsigned long)[[LCUpdaterService sharedService]
+            stateGeneration],
+        self.title ?: @""];
+}
+/// Reload after a rebuild trigger, once: an async
+/// rebuild with a cached list on screen defers to its
+/// landing reload instead of reloading the stale list
+/// now and the new list again on arrival (double
+/// reloadData per publish/appearance/search).
+- (void)reloadAfterRebuild {
+    if (_rebuildPending && _displayedApps.count > 0) {
+        return;
+    }
+    _pendingDisplayedReload = NO;
+    _renderedDetailSignature = [self detailSectionSignature];
+    _pendingDetailSignature = nil;
+    [self.tableView reloadData];
+}
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
     if ([self deferSnapshotApplyIfNeeded:snapshot]) {
         return;
@@ -1684,8 +1817,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         if (!latest) {
             [self endRefreshingUnlessManualRefreshInFlight];
             [self rebuildDisplayedApps];
-            _pendingDisplayedReload = NO;
-            [self.tableView reloadData];
+            [self reloadAfterRebuild];
             return;
         }
         snapshot = latest;
@@ -1716,7 +1848,13 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     self.title = identity.wideDisplayName.length
         ? identity.wideDisplayName : LCLocalized(@"Source Details");
     [self refreshRepo];
+    _pendingDetailSignature = [self detailSectionSignature];
     [self rebuildDisplayedApps];
+    if (_rebuildPending && oldDisplayedCount > 0) {
+        // Cached list stays up; the async landing reloads
+        // once (or skips when hash+signature both match).
+        return;
+    }
     // C08: same apps in same order -> visible rows only. Identity
     // by bundle+name with occurrence suffix (duplicates distinct).
     // Pending async rebuild: _displayedApps is still
@@ -1749,6 +1887,8 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     // This apply reloads below (visible rows or full),
     // superseding any deferred rebuild reload.
     _pendingDisplayedReload = NO;
+    _renderedDetailSignature = _pendingDetailSignature;
+    _pendingDetailSignature = nil;
     if (sameOrder && countsMatch && rows.count) {
         [self.tableView beginUpdates];
         [self.tableView reloadRowsAtIndexPaths:rows
@@ -1803,7 +1943,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     LCUpdaterLightHaptic();
     [self refreshSortMenu];
     [self rebuildDisplayedApps];
-    [self.tableView reloadData];
+    [self reloadAfterRebuild];
 }
 /// This source's apps after the search query and sort, in the
 /// same matching/ordering semantics as the Sources list
@@ -1872,6 +2012,8 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         return;
     }
     _rebuildPending = YES;
+    NSUInteger oldHash = _displayedAppsHash;
+    NSUInteger oldCount = _displayedApps.count;
     static dispatch_queue_t rebuildQueue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1895,6 +2037,23 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                 return;
             }
             [controller installDisplayedApps:apps hash:hash];
+            // Same list + same detail sections as already
+            // rendered: the cached paint was exact, skip
+            // the landing reload entirely.
+            if (hash == oldHash && apps.count == oldCount &&
+                oldCount > 0 &&
+                (!controller->_pendingDetailSignature ||
+                 [controller->_pendingDetailSignature
+                     isEqualToString:
+                         controller->_renderedDetailSignature])) {
+                controller->_pendingDetailSignature = nil;
+                controller->_pendingDisplayedReload = NO;
+                return;
+            }
+            controller->_renderedDetailSignature =
+                controller->_pendingDetailSignature ?:
+                    [controller detailSectionSignature];
+            controller->_pendingDetailSignature = nil;
             // Covered/scrolling landing reloads mid-scroll
             // or inside the covering transition; defer the
             // reload until settled (rows untappable via
@@ -2054,7 +2213,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     NSUInteger generation = ++_searchGeneration;
     if (LCUpdaterNormalizeBrowseQuery(_search.searchBar.text).length == 0) {
         [self rebuildDisplayedApps];
-        [self.tableView reloadData];
+        [self reloadAfterRebuild];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -2063,7 +2222,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         LCUpdaterSourceDetailViewController *controller = weakSelf;
         if (controller && controller->_searchGeneration == generation) {
             [controller rebuildDisplayedApps];
-            [controller.tableView reloadData];
+            [controller reloadAfterRebuild];
         }
     });
 }

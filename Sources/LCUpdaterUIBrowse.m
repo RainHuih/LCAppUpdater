@@ -654,6 +654,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     UISearchBar *_searchBar;
     UISearchBar *_embeddedSearchBar;
     UIView *_headerContainer;
+    NSString *_lastWarningHeaderSignature;
     NSString *_lastWarningToastText;
     NSDate *_lastWarningToastAt;
     NSUInteger _warningToastGeneration;
@@ -1433,10 +1434,27 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 }
 - (void)refreshWarningHeader {
     [self scheduleSourceWarningToast];
+    CGFloat width = MAX(self.view.bounds.size.width, 1.0);
+    // Same-value skip: every apply tore the header down
+    // and rebuilt it even when nothing it renders moved.
+    // Signature = the builder's rendered inputs (width,
+    // warning text, category/legibility/language).
+    NSString *signature = [NSString stringWithFormat:
+        @"%.0f|%@|%@|%ld|%d", width,
+        LCUpdaterSourceWarningText(_snapshot, _displayMap) ?: @"",
+        self.traitCollection.preferredContentSizeCategory ?: @"",
+        (long)self.traitCollection.legibilityWeight,
+        LCUpdaterUsesEnglish()];
+    if ([signature isEqualToString:
+            _lastWarningHeaderSignature] &&
+        (_headerContainer.hidden ||
+         _headerContainer.subviews.count)) {
+        return;
+    }
+    _lastWarningHeaderSignature = signature;
     for (UIView *subview in [_headerContainer.subviews copy]) {
         [subview removeFromSuperview];
     }
-    CGFloat width = MAX(self.view.bounds.size.width, 1.0);
     __weak typeof(self) weakSelf = self;
     UIView *header = LCMakeTabHeader(width, _snapshot, _displayMap,
         ^(LCSourceStatus *status) { LCUpdaterOpenSourceDetail(LCUpdaterPluginContainer(weakSelf), status); },
@@ -1799,7 +1817,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     // that changed no source identity reuses the measured map
     // (and the cell VMs keyed to it) instead of re-measuring
     // every source head on every progressive publish.
-    [self clearBrowseCellCaches];
+    // Cell VMs are NOT cleared here: applyComputedFilter
+    // clears them only once a reload is confirmed; a
+    // skip-reload publish keeps them warm for scrolling
+    // (clearing here cold-built every visible row).
     [_topCollapser refreshMetrics];
     NSArray *allSources = [(_snapshot.jsonStatuses ?: @[]) arrayByAddingObjectsFromArray:_snapshot.gitHubStatuses ?: @[]];
     NSMutableArray<LCSourceStatus *> *enabledSources = [NSMutableArray array];
@@ -2607,7 +2628,25 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // Search/filter/selection changes can change which group a
     // row resolves over; a merged resolution cached under the old
     // filter must not install from a now-excluded source.
-    [self clearBrowseCellCaches];
+    // But clearing at dispatch cold-built scrolling cells
+    // even when the computed result then skip-reloaded:
+    // clear now only when the VM generation itself moved
+    // (language/state/map/selection); otherwise
+    // applyComputedFilter clears on confirmed reload and
+    // restamps on skip.
+    // Display-map pointer alone does not clear: a rebuilt
+    // map with identical identities skip-reloads below
+    // and restamps; changed identities move the content
+    // hash and clear on the confirmed reload.
+    if (_cellVMGenerationValid &&
+        (_cellVMShowSource != (_selectedSourceKey == nil) ||
+         ![_cellVMLanguage isEqualToString:
+             [self browseCellVMLanguageToken]] ||
+         _cellVMStateGeneration !=
+             [[LCUpdaterService sharedService]
+                 stateGeneration])) {
+        [self clearBrowseCellCaches];
+    }
     id focusedBefore = UIAccessibilityIsVoiceOverRunning()
         ? UIAccessibilityFocusedElement(UIAccessibilityNotificationVoiceOverIdentifier) : nil;
     NSString *focusedInstallKey = [self focusedInstallEntryKeyForElement:focusedBefore];
@@ -3016,12 +3055,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (computed[@"sources"] == _sources) {
         _nameSortedAppsBySource = computed[@"nameSorted"];
     }
-    // Install-time clear, not just dispatch-time: during the
-    // async window the main thread kept configuring cells
-    // against the old entries/groups and refilled both caches
-    // keyed by app pointer; without this the new merged
-    // groups would hit stale single-source resolutions.
-    [self clearBrowseCellCaches];
+    // No install-time VM clear yet: the skip-reload
+    // judgment below decides. Clearing here (before it)
+    // cold-built every row on a publish that changed
+    // nothing visible. On skip the VMs restamp; on a
+    // confirmed reload they clear before the reload.
     LCSourceStatus *selected = [self selectedSourceStatus];
     BOOL selectedExists = selected != nil;
     BOOL selectedFailed = selected.errorMessage.length > 0;
@@ -3096,6 +3134,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (sameIdentity && !visibleStale && !_scrollToTopOnNextReload &&
         entryContentKeysHash ==
             _lastReloadedEntryContentKeysHash) {
+        // Skip: entries swapped for content-identical
+        // objects; keep the warm VMs and restamp their
+        // generation against the current map/selection/
+        // language/state so hit-path validation passes.
+        _cellVMEntriesCount = _entries.count;
+        [self stampBrowseCellVMGeneration];
         // No reload: focused control (if any) stays put.
         // Still clamp a settled overscroll gap: this skip is
         // a final-apply path too (refresh changed nothing
@@ -3134,6 +3178,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // indexes _entries out of bounds.
     NSString *reloadMode = (sameIdentity && !visibleStale)
         ? @"visible" : @"full";
+    // Reload confirmed: now the VMs (keyed by entry index
+    // against the old entries/groups) must go, before any
+    // cell reconfigures against the new list.
+    [self clearBrowseCellCaches];
     [UIView performWithoutAnimation:^{
         if (sameIdentity && !visibleStale) {
             if (showTable) {

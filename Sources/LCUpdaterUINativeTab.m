@@ -1597,12 +1597,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         NSUInteger n = i < _tabCapsuleBadgeCounts.count
             ? _tabCapsuleBadgeCounts[i].unsignedIntegerValue
             : 0;
-        badge.hidden = n == 0;
+        BOOL badgeHidden = n == 0;
+        if (badge.hidden != badgeHidden) {
+            badge.hidden = badgeHidden;
+        }
         if (n > 0) {
-            badge.text = n > 99 ? @"99+"
+            NSString *badgeText = n > 99 ? @"99+"
                 : [NSString stringWithFormat:@"%lu",
                       (unsigned long)n];
-            [badge sizeToFit];
+            BOOL textChanged =
+                ![badge.text isEqualToString:badgeText];
+            if (textChanged) {
+                badge.text = badgeText;
+                [badge sizeToFit];
+            }
             CGFloat bw = MAX(CGRectGetWidth(badge.bounds) + 8,
                              16);
             CGFloat bh = 16;
@@ -1621,9 +1629,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             }
             CGRect frame = CGRectMake(
                 iconCenterX + 4, 1, bw, bh);
-            badge.layer.cornerRadius = bh / 2;
+            if (badge.layer.cornerRadius != bh / 2) {
+                badge.layer.cornerRadius = bh / 2;
+            }
             if (animated &&
-                !CGRectIsEmpty(badge.frame)) {
+                !CGRectIsEmpty(badge.frame) &&
+                !CGRectEqualToRect(badge.frame, frame)) {
                 [UIView animateWithDuration:0.28
                     delay:0
                     usingSpringWithDamping:0.85
@@ -1633,7 +1644,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
                         UIViewAnimationOptionAllowUserInteraction
                     animations:^{ badge.frame = frame; }
                     completion:nil];
-            } else {
+            } else if (!CGRectEqualToRect(badge.frame, frame)) {
                 badge.frame = frame;
             }
         }
@@ -1883,6 +1894,8 @@ static void *LCUpdaterPluginTabsKVOContext =
 @property (nonatomic, assign) NSTimeInterval lastNativeTabEarlyExitLog;
 @property (nonatomic, assign) NSTimeInterval lastNativeTabViewScanTime;
 @property (nonatomic, assign) NSTimeInterval lastNativeTabRerankTime;
+@property (nonatomic, assign) NSTimeInterval lastNativeDiscoveryTime;
+@property (nonatomic, weak, nullable) UITabBarController *lastDiscoveredHost;
 @property (nonatomic, strong, nullable) NSHashTable<UITabBarController *> *nativeViewScanCandidates;
 // Docked tab-accessory fallback: when no Sources page can
 // be found (secondary LiveContainer) or discovery fails
@@ -2695,8 +2708,13 @@ static void *LCUpdaterPluginTabsKVOContext =
 }
 
 - (void)collectNativeHostCandidatesIn:(UIViewController *)controller
-                                 into:(NSMutableArray<UITabBarController *> *)out {
-    if (!controller ||
+                                 into:(NSMutableArray<UITabBarController *> *)out
+                                depth:(NSUInteger)depth
+                               budget:(NSUInteger *)budget {
+    // Budgeted: this runs on the 0.15s tick while
+    // unattached, and the host controller tree under a
+    // large app list is not bounded by tab structure.
+    if (!controller || depth > 32 || *budget == 0 ||
         [controller.restorationIdentifier isEqualToString:@"LCUpdaterRoot"] ||
         [controller isKindOfClass:[LCUpdaterNativeTabViewController class]] ||
         controller == _modalTabController ||
@@ -2704,12 +2722,19 @@ static void *LCUpdaterPluginTabsKVOContext =
          controller == (UIViewController *)_nativeTabContainer.pluginTabs)) {
         return;
     }
+    (*budget)--;
     if ([controller isKindOfClass:[UITabBarController class]]) {
         [self addNativeHostCandidate:(UITabBarController *)controller
                                 into:out];
     }
     for (UIViewController *child in controller.childViewControllers) {
-        [self collectNativeHostCandidatesIn:child into:out];
+        [self collectNativeHostCandidatesIn:child
+                                       into:out
+                                      depth:depth + 1
+                                     budget:budget];
+        if (*budget == 0) {
+            return;
+        }
     }
 }
 
@@ -2994,6 +3019,20 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         _lastNativeTabRerankTime = rerankNow;
     }
+    // Non-steady tick cadence: a just-discovered host that
+    // is still structurally valid is returned without a
+    // full rescan for 0.45s (every 3rd tick). A nil
+    // result is never cached, so first attach keeps the
+    // 0.15s latency; a replaced host fails the structural
+    // check and falls through to discovery at once.
+    NSTimeInterval discoveryNow =
+        [NSDate timeIntervalSinceReferenceDate];
+    if (_lastDiscoveredHost &&
+        discoveryNow - _lastNativeDiscoveryTime < 0.45 &&
+        [self isStructurallyValidNativeHost:
+            _lastDiscoveredHost]) {
+        return _lastDiscoveredHost;
+    }
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
     for (UIWindow *window in scene.windows) {
         if (window.hidden || !window.rootViewController ||
@@ -3018,8 +3057,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     NSMutableArray<UITabBarController *> *candidates =
         [NSMutableArray array];
     for (UIWindow *window in windows) {
+        NSUInteger controllerBudget = 2000;
         [self collectNativeHostCandidatesIn:window.rootViewController
-                                       into:candidates];
+                                       into:candidates
+                                      depth:0
+                                     budget:&controllerBudget];
         UIViewController *hosting =
             LCUpdaterFindSelectedHostingController(
                 window.rootViewController, NULL);
@@ -3028,12 +3070,15 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (!_nativeViewScanCandidates ||
-        now - _lastNativeTabViewScanTime >= 0.9) {
+        now - _lastNativeTabViewScanTime >= 1.2) {
         _lastNativeTabViewScanTime = now;
         NSMutableArray<UITabBarController *> *scanned =
             [NSMutableArray array];
         for (UIWindow *window in windows) {
-            NSUInteger budget = 30000;
+            // Cells are pruned, so a host tab bar is
+            // reached far inside 6000 nodes; 30000 let a
+            // pathological tree burn a whole tick.
+            NSUInteger budget = 6000;
             [self collectNativeHostCandidatesInView:window
                                                into:scanned
                                               depth:0
@@ -3131,6 +3176,8 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (bestScore < 0) {
         best = nil;
     }
+    _lastDiscoveredHost = best;
+    _lastNativeDiscoveryTime = now;
     // Throttled diagnostics: log when the picture changes, at
     // most every 10s, so an exported log shows why no tab (or
     // which bar) was chosen without flooding on the 0.15s tick.
@@ -4094,7 +4141,9 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (item.searchController) {
         item.searchController = nil;
     }
-    item.hidesBackButton = YES;
+    if (!item.hidesBackButton) {
+        item.hidesBackButton = YES;
+    }
     BOOL navIsTabLocal = NO;
     if (nav) {
         for (UIViewController *ancestor = nav;
@@ -4335,7 +4384,9 @@ static void *LCUpdaterPluginTabsKVOContext =
     _sourcesOverlayAttached = YES;
     // SwiftUI may add subviews above us on rebuild; stay
     // frontmost so the native list/search never peeks out.
-    [candidate.view bringSubviewToFront:container.view];
+    if (candidate.view.subviews.lastObject != container.view) {
+        [candidate.view bringSubviewToFront:container.view];
+    }
     [self hideSourcesOverlayChromeForController:candidate
                                            host:host];
     [self applySourcesOverlayBadge];
@@ -5278,7 +5329,9 @@ static void *LCUpdaterPluginTabsKVOContext =
             [self embeddedNativeTabFrameInRootView:root.view];
     }
     if (!show) {
-        _dockButton.hidden = YES;
+        if (_dockButton && !_dockButton.hidden) {
+            _dockButton.hidden = YES;
+        }
         return;
     }
     if (!_dockButton) {
@@ -5292,7 +5345,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         _dockButton.accessibilityHint = LCLocalized(
             @"Tap to open or close LCAppUpdater above the tab bar.");
     }
-    _dockButton.frame = [self nativeDockFrameInRootView:root.view];
+    CGRect dockFrame =
+        [self nativeDockFrameInRootView:root.view];
+    if (!CGRectEqualToRect(_dockButton.frame, dockFrame)) {
+        _dockButton.frame = dockFrame;
+    }
     // Explicit shadow path (capsule already has one):
     // without it the compositor derives the shadow from
     // the glass alpha every frame content moves under it.
@@ -5309,8 +5366,12 @@ static void *LCUpdaterPluginTabsKVOContext =
             bezierPathWithRoundedRect:_dockButton.bounds
                          cornerRadius:22.0].CGPath;
     }
-    _dockButton.hidden = NO;
-    [root.view bringSubviewToFront:_dockButton];
+    if (_dockButton.hidden) {
+        _dockButton.hidden = NO;
+    }
+    if (root.view.subviews.lastObject != _dockButton) {
+        [root.view bringSubviewToFront:_dockButton];
+    }
 }
 
 - (void)prepareManagerForDisplay:(UIViewController *)tabs {
@@ -5468,9 +5529,11 @@ static void *LCUpdaterPluginTabsKVOContext =
             page.transitionCoordinator) { return; }
     }
     // Polling backoff: steady state (overlay attached, no
-    // embedded overlay, dock hidden) needs only 1Hz full
-    // sync; modal/rebuild changes are picked up within 1s.
-    // Any fallback/embedded state keeps the 0.15s tick.
+    // embedded overlay, dock hidden) needs only a 0.5Hz
+    // full sync; modal/rebuild changes are picked up
+    // within 2s, and the badge / Hide-Tweaks backstops
+    // below still run at tick rate. Any fallback/embedded
+    // state keeps the 0.15s tick.
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     BOOL steady = _sourcesOverlayAttached;
     if (!steady && !_sourcesOverlayFallbackActive &&
@@ -5488,10 +5551,10 @@ static void *LCUpdaterPluginTabsKVOContext =
                 (NSInteger)sourcesIndex;
     }
     if (!_embeddedOpen && (!_dockButton || _dockButton.hidden) &&
-        steady && now - _lastOverlayFullSync < 1.0) {
+        steady && now - _lastOverlayFullSync < 2.0) {
         // Hide Tweaks backstop: if a rebuild re-added Tweaks
         // past the setter filter, reconcile at tick rate
-        // (0.15s), not after the 1Hz steady-state backoff.
+        // (0.15s), not after the steady-state backoff.
         BOOL tweaksVisible = NO;
         if (_hostTabBarController &&
             LCUpdaterSourcesOverlayHideTweaksEnabled()) {
@@ -5510,7 +5573,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             // Sources item/tab without our badge, and the
             // rebuild lands after DidBecomeActive's sync, so
             // without this the badge stays gone until the
-            // 1Hz full sync — up to a second of flicker.
+            // full sync — up to two seconds of flicker.
             // applySourcesOverlayBadge is a no-op write when
             // the badge already matches.
             if (_lastBadgeTotal > 0) {
@@ -5598,12 +5661,20 @@ static void *LCUpdaterPluginTabsKVOContext =
             if ([child isKindOfClass:[UINavigationController class]]) {
                 root = ((UINavigationController *)child).viewControllers.firstObject;
             }
+            NSString *wanted = nil;
             if (root.tabBarItem.tag == 0) {
-                root.tabBarItem.badgeValue = _badgeCount > 0
+                wanted = _badgeCount > 0
                     ? [NSString stringWithFormat:@"%lu", (unsigned long)_badgeCount] : nil;
             } else if (root.tabBarItem.tag == 2) {
-                root.tabBarItem.badgeValue = tweakCount > 0
+                wanted = tweakCount > 0
                     ? [NSString stringWithFormat:@"%lu", (unsigned long)tweakCount] : nil;
+            } else {
+                continue;
+            }
+            if (![root.tabBarItem.badgeValue
+                    isEqualToString:wanted] &&
+                (root.tabBarItem.badgeValue || wanted)) {
+                root.tabBarItem.badgeValue = wanted;
             }
         }
     }
@@ -5614,20 +5685,39 @@ static void *LCUpdaterPluginTabsKVOContext =
     // below covers the fallback).
     [self applySourcesOverlayBadge];
     if (_nativeTabContainer) {
-        _nativeTabContainer.tabBarItem.badgeValue = totalBadge;
+        if (![_nativeTabContainer.tabBarItem.badgeValue
+                isEqualToString:totalBadge] &&
+            (_nativeTabContainer.tabBarItem.badgeValue ||
+             totalBadge)) {
+            _nativeTabContainer.tabBarItem.badgeValue =
+                totalBadge;
+        }
         // Per-segment breakdown, same cadence as the total:
         // Installed apps / Browse none / Tweaks managed /
-        // Settings self-update.
-        _nativeTabContainer.tabCapsuleBadgeCounts = @[
+        // Settings self-update. Only on a real change:
+        // a fresh counts array + syncPageSwitcher per
+        // badge tick churned capsule layout.
+        NSArray<NSNumber *> *counts = @[
             @(_badgeCount), @0, @(tweakCount),
             @(pluginUpdate ? 1 : 0) ];
-        [_nativeTabContainer syncPageSwitcher];
+        if (![counts isEqualToArray:
+                _nativeTabContainer.tabCapsuleBadgeCounts]) {
+            _nativeTabContainer.tabCapsuleBadgeCounts = counts;
+            [_nativeTabContainer syncPageSwitcher];
+        }
     }
     if (_dockBadge) {
-        _dockBadge.hidden = total == 0;
-        _dockBadge.text = total == 0 ? nil
+        BOOL dockHidden = total == 0;
+        if (_dockBadge.hidden != dockHidden) {
+            _dockBadge.hidden = dockHidden;
+        }
+        NSString *dockText = total == 0 ? nil
             : total > 99 ? @"99+"
             : [NSString stringWithFormat:@"%lu", (unsigned long)total];
+        if (![_dockBadge.text isEqualToString:dockText] &&
+            (_dockBadge.text || dockText)) {
+            _dockBadge.text = dockText;
+        }
     }
     if (!_dockButton) {
         return;
@@ -5649,7 +5739,10 @@ static void *LCUpdaterPluginTabsKVOContext =
     NSString *accessibilityLabel = parts.count
         ? [parts componentsJoinedByString:LCLocalized(@", ")]
         : LCLocalized(@"Update");
-    _dockButton.accessibilityLabel = accessibilityLabel;
+    if (![_dockButton.accessibilityLabel
+            isEqualToString:accessibilityLabel]) {
+        _dockButton.accessibilityLabel = accessibilityLabel;
+    }
 }
 
 - (void)presentManager {

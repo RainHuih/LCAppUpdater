@@ -365,6 +365,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// declared size present = no scan at all). Invalidated on
     /// snapshot refresh and on return to the page.
     NSArray<LCUpdaterArchivedIPA *> *_archivedIPAsCache;
+    /// Content signature of _archivedIPAsCache: a return
+    /// appearance re-checks archives async and reloads
+    /// only when this moves (no unconditional rescan).
+    NSString *_archivedSignature;
     BOOL _archivedIPAsLoaded;
     BOOL _archivedScanInFlight;
     NSUInteger _archivedScanGeneration;
@@ -385,6 +389,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// transition (the beta.3 overview crash).
     BOOL _pendingReloadData;
     BOOL _pendingHeaderRebuild;
+    /// Version indexes owing a row-only reload (translation
+    /// start/finish): merged into one reloadRows in the
+    /// flush instead of a full reloadData per burst.
+    NSMutableSet<NSNumber *> *_pendingRowReloads;
     BOOL _coalescedReloadScheduled;
     BOOL _transitionFlushHooked;
     BOOL _viewAppeared;
@@ -428,6 +436,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSUInteger _pinScanToken;
     /// Header same-value signature of the last built header.
     NSString *_headerSignature;
+    /// UI language at last appearance/apply: a language
+    /// switch while covered is the one return-appearance
+    /// change no other gate sees.
+    NSString *_lastLanguageToken;
+    /// Measured row heights by content key (see
+    /// heightCacheKeyForIndexPath:): AutomaticDimension
+    /// re-measured every row on every reload/scroll pass.
+    NSMutableDictionary<NSIndexPath *, NSNumber *> *_rowHeightCache;
+    /// Per-version meta line + display identity, keyed by
+    /// version identity and validated against the fields
+    /// they render (date/size/asset/state/language/map
+    /// identity fields): cell config re-formatted and
+    /// re-derived the canonical source identity per dequeue.
+    NSMutableDictionary<NSValue *, NSDictionary *> *_metaCache;
+    /// Canonical source key per version identity (locked
+    /// row check), validated by source URL string.
+    NSMutableDictionary<NSValue *, NSDictionary *>
+        *_canonicalKeyCache;
+    NSUInteger _cachedVersionsHash;
+    NSArray<LCSourceVersion *> *_cachedVersionsHashFor;
+    uint64_t _rowHeightStampHash;
     /// Rendered-notes cache keyed by source-text identity
     /// (entry retains the text, so the pointer key cannot
     /// be recycled under it): markdown render + preview
@@ -718,6 +747,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // attempted flags stay, manual Translate still works.
     [self clearTranslatedNotes];
     [_notesRenderCache removeAllObjects];
+    [_metaCache removeAllObjects];
+    [_canonicalKeyCache removeAllObjects];
+    [_rowHeightCache removeAllObjects];
     [_translationHidden removeAllObjects];
     [_descriptionTranslator clearCachedTranslation];
     [self invalidateArchivedIPAs];
@@ -916,6 +948,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     _pendingReloadData = _pendingReloadData || reloadData;
     _pendingHeaderRebuild = _pendingHeaderRebuild || header;
+    if (reloadData) {
+        // A full reload republishes every row; queued
+        // row-only reloads are superseded.
+        [_pendingRowReloads removeAllObjects];
+    }
     if (_coalescedReloadScheduled) {
         return;
     }
@@ -929,6 +966,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         controller->_coalescedReloadScheduled = NO;
         [controller flushCoalescedReload];
     });
+}
+/// Queue one version row for the coalesced flush's merged
+/// reloadRows (translation start/finish bursts): the old
+/// path escalated each to a full reloadData.
+- (void)scheduleRowReloadForVersionIndex:(NSInteger)versionIndex {
+    if (!self.isViewLoaded || versionIndex < 0) {
+        return;
+    }
+    if (!_pendingRowReloads) {
+        _pendingRowReloads = [NSMutableSet set];
+    }
+    [_pendingRowReloads addObject:@(versionIndex)];
+    _flushPollCount = 0;
+    [self scheduleCoalescedReloadData:NO header:NO];
 }
 /// Live data-source counts vs the table's cached counts
 /// (what UIKit last published via reloadData). Equal means
@@ -970,7 +1021,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                   reloadData:(BOOL)reloadData
                  reloadBlock:(void (^)(void))reloadBlock
        countsMatchPreHeader:(BOOL *)outCountsMatch
-                   headerMs:(double *)outHeaderMs {
+                   headerMs:(double *)outHeaderMs
+            allowSkipReload:(BOOL)allowSkipReload {
     BOOL countsMatchPreHeader =
         [self tableCountsMatchCachedCounts];
     if (outCountsMatch) {
@@ -985,16 +1037,46 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         publishedCountsPreHeader = YES;
     }
     if (header) {
+        // The pre-header reload already published the new
+        // model; a second reload is owed only when the
+        // header rebuild changed what cells render: the
+        // description translator sync inside it (display
+        // text/subtitle/toggle) or the row counts. The old
+        // unconditional post reload doubled every
+        // counts-mismatch flush.
+        NSString *descBefore =
+            _descriptionTranslator.displayDescription;
+        NSString *subBefore =
+            _descriptionTranslator.displaySubtitle;
+        BOOL toggleBefore = _descriptionTranslator.showsToggle;
         NSTimeInterval headerStart =
             [NSDate timeIntervalSinceReferenceDate];
-        [self reloadAppHeader];
+        BOOL headerRebuilt = [self reloadAppHeader];
         if (outHeaderMs) {
             *outHeaderMs =
                 ([NSDate timeIntervalSinceReferenceDate] -
                  headerStart) * 1000.0;
         }
-        if (reloadData || publishedCountsPreHeader ||
-            ![self tableCountsMatchCachedCounts]) {
+        BOOL translatorMoved =
+            (descBefore !=
+                 _descriptionTranslator.displayDescription &&
+             ![descBefore isEqualToString:
+                 _descriptionTranslator.displayDescription]) ||
+            (subBefore !=
+                 _descriptionTranslator.displaySubtitle &&
+             ![subBefore isEqualToString:
+                 _descriptionTranslator.displaySubtitle]) ||
+            toggleBefore != _descriptionTranslator.showsToggle;
+        // Content signature unchanged (header skipped) +
+        // translator still + counts still + caller proved
+        // no row state reset needs publishing: the reload
+        // itself is skipped, not just the header rebuild.
+        BOOL skipReload = allowSkipReload && !headerRebuilt &&
+            !translatorMoved && countsMatchPreHeader;
+        if (!skipReload &&
+            ((reloadData && !publishedCountsPreHeader) ||
+             translatorMoved ||
+             ![self tableCountsMatchCachedCounts])) {
             reloadBlock();
         }
     } else if (reloadData) {
@@ -1015,12 +1097,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                     reloadData:YES
                    reloadBlock:^{
         [weakSelf.tableView reloadData];
-    } countsMatchPreHeader:NULL headerMs:NULL];
+    } countsMatchPreHeader:NULL headerMs:NULL
+      allowSkipReload:NO];
 }
 - (void)flushCoalescedReload {
     if (!self.isViewLoaded ||
         (!_pendingReloadData && !_pendingHeaderRebuild &&
-         !_pendingSnapshot)) {
+         !_pendingSnapshot && !_pendingRowReloads.count)) {
         return;
     }
     if (![self coalescedReloadCanRun]) {
@@ -1047,7 +1130,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 if (controller &&
                     (controller->_pendingReloadData ||
                      controller->_pendingHeaderRebuild ||
-                     controller->_pendingSnapshot)) {
+                     controller->_pendingSnapshot ||
+                     controller->_pendingRowReloads.count)) {
                     [controller scheduleCoalescedReloadData:NO
                                                      header:NO];
                 }
@@ -1070,7 +1154,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 }
                 controller->_transitionFlushHooked = NO;
                 if (controller->_pendingReloadData ||
-                    controller->_pendingHeaderRebuild) {
+                    controller->_pendingHeaderRebuild ||
+                    controller->_pendingRowReloads.count) {
                     [controller scheduleCoalescedReloadData:NO
                                                      header:NO];
                 }
@@ -1105,7 +1190,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 if (controller &&
                     (controller->_pendingReloadData ||
                      controller->_pendingHeaderRebuild ||
-                     controller->_pendingSnapshot)) {
+                     controller->_pendingSnapshot ||
+                     controller->_pendingRowReloads.count)) {
                     [controller scheduleCoalescedReloadData:NO
                                                      header:NO];
                 }
@@ -1145,6 +1231,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                      reloadStart) * 1000.0;
         reloadCount++;
     };
+    // Row-state reset publish check for the skip below:
+    // applySnapshotModel clears expanded/translated/show-all,
+    // so a content-identical staged apply may skip its
+    // reload only when none of that state was on screen.
+    BOOL rowStateClean = !_expandedRows.count &&
+        !_translatedNotes.count && !_showAllVersions;
     if (staged) {
         NSTimeInterval applyStart =
             [NSDate timeIntervalSinceReferenceDate];
@@ -1158,11 +1250,47 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     CGFloat flushOffsetBefore = self.tableView.contentOffset.y;
     CGFloat flushHeaderHeightBefore =
         self.tableView.tableHeaderView.frame.size.height;
-    [self performHeaderRebuild:header
-                    reloadData:reloadData
-                   reloadBlock:timedReloadData
-         countsMatchPreHeader:&countsMatchPreHeader
-                     headerMs:&headerMs];
+    // Row-only work (translation bursts) with no full
+    // reload/header/snapshot riding along: one merged
+    // reloadRows for the queued version indexes instead
+    // of reloadData. Counts must still match the table
+    // cache (#38); a mismatch escalates to the full path.
+    NSSet<NSNumber *> *rowReloads = [_pendingRowReloads copy];
+    [_pendingRowReloads removeAllObjects];
+    if (rowReloads.count && !staged && !reloadData && !header &&
+        [self tableCountsMatchCachedCounts]) {
+        NSInteger section = [self versionsSectionIndex];
+        NSMutableArray<NSIndexPath *> *paths =
+            [NSMutableArray array];
+        for (NSNumber *boxed in rowReloads) {
+            NSInteger versionIndex = boxed.integerValue;
+            NSInteger row = versionIndex;
+            if ([self versionsCollapsed]) {
+                row = (NSInteger)[[self collapsedVersionIndexes]
+                    indexOfObject:boxed];
+            }
+            if (row != NSNotFound && row >= 0 &&
+                row < [self tableView:self.tableView
+                    numberOfRowsInSection:section]) {
+                [paths addObject:[NSIndexPath
+                    indexPathForRow:row inSection:section]];
+            }
+        }
+        if (paths.count) {
+            [UIView performWithoutAnimation:^{
+                [self.tableView reloadRowsAtIndexPaths:paths
+                    withRowAnimation:
+                        UITableViewRowAnimationNone];
+            }];
+        }
+    } else {
+        [self performHeaderRebuild:header
+                        reloadData:reloadData
+                       reloadBlock:timedReloadData
+             countsMatchPreHeader:&countsMatchPreHeader
+                         headerMs:&headerMs
+                  allowSkipReload:staged && rowStateClean];
+    }
     double flushMs =
         ([NSDate timeIntervalSinceReferenceDate] - flushStart) * 1000.0;
     if (flushMs > 4.0) {
@@ -1636,7 +1764,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
     _pinScanToken++;
-    [self invalidateArchivedIPAs];
+    // Archive sizes survive a snapshot apply (same bundle);
+    // async re-check only, no rescan+reload per publish.
+    [self recheckArchivedIPAsAsync];
     [self refreshDetailNavigationButtons];
     // Caller (the coalesced flush, or an appearance path that
     // reloads in full) rebuilds the header + reloadData in
@@ -2032,11 +2162,18 @@ typedef struct {
         }];
     }
     _viewAppeared = NO;
+    if (!_lastLanguageToken) {
+        _lastLanguageToken = [NSString stringWithFormat:@"%@|%@",
+            [[NSUserDefaults standardUserDefaults]
+                stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+            LCUpdaterUILocale().localeIdentifier ?: @""];
+    }
     // Returning from translation settings may have changed
     // the config: clear the old config's attempted/retry/
     // displayed state before any reload below reconfigures
     // rows, so they re-auto under the new config.
-    [self syncTranslationConfigIfChanged];
+    BOOL configChangedOnReturn =
+        [self syncTranslationConfigIfChanged];
     if (!_hasAppearedOnce) {
         // Header must be final before the transition runs:
         // viewDidLoad may have sized it at a pre-layout
@@ -2097,27 +2234,61 @@ typedef struct {
         // appearance still flushes from viewDidAppear.
         return;
     }
-    // Resolution / archived-size / alias state may have moved
-    // while covered; the collapsed index cache keys off the
-    // old list state and must not survive the return.
-    _collapsedVersionIndexes = nil;
-    _pinScanToken++;
     [self refreshDetailNavigationButtons];
-    // Returning from translation settings may have added a key or
-    // changed the UI language: re-sync and auto-translate now.
-    // A download may also have archived an IPA meanwhile, which
-    // can newly provide an actual-size fallback: rescan lazily.
-    [self invalidateArchivedIPAs];
+    // A download may have archived an IPA while covered,
+    // newly providing an actual-size fallback: async
+    // re-check, reload only if the archive set moved
+    // (the old unconditional invalidate rescanned and
+    // reloaded on every return).
+    [self recheckArchivedIPAsAsync];
     // A release alias may have been recorded while this page
     // was off-screen (install confirmed in LiveContainer):
     // recompute the direct resolution so it stops showing
     // "Update available" for the release just installed.
+    BOOL resolutionMoved = NO;
     if (_directSource && self.selectedSourceApp) {
-        _resolution = LCUpdaterResolveSourceTargetForInstalledBundle(
-            LCUpdaterTargetSourceFromSourceApp(self.selectedSourceApp),
-            _installed.bundleIdentifier,
-            _installed.version, _installed.buildVersion);
+        LCUpdaterTargetResolution *fresh =
+            LCUpdaterResolveSourceTargetForInstalledBundle(
+                LCUpdaterTargetSourceFromSourceApp(
+                    self.selectedSourceApp),
+                _installed.bundleIdentifier,
+                _installed.version, _installed.buildVersion);
+        resolutionMoved = fresh.state != _resolution.state ||
+            ![fresh.targetIdentity ?: @""
+                isEqualToString:_resolution.targetIdentity ?: @""] ||
+            ![fresh.targetCandidate.version ?: @""
+                isEqualToString:
+                    _resolution.targetCandidate.version ?: @""] ||
+            ![fresh.targetCandidate.buildVersion ?: @""
+                isEqualToString:
+                    _resolution.targetCandidate.buildVersion ?: @""];
+        _resolution = fresh;
     }
+    NSString *languageToken = [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+    BOOL languageMoved = _lastLanguageToken &&
+        ![_lastLanguageToken isEqualToString:languageToken];
+    _lastLanguageToken = languageToken;
+    // Return-appearance gate: nothing the page renders
+    // moved while covered (no staged snapshot, no pending
+    // work, same translation config/language/resolution)
+    // -- the old code scheduled a full header+table reload
+    // here and the flush landed a second one after the
+    // pop transition. Snapshot arrivals while covered
+    // stage _pendingSnapshot, so they still publish once
+    // via viewDidAppear's flush.
+    if (!_pendingSnapshot && !_pendingReloadData &&
+        !_pendingHeaderRebuild && !_pendingRowReloads.count &&
+        !configChangedOnReturn && !resolutionMoved &&
+        !languageMoved) {
+        return;
+    }
+    // Something moved: the collapsed index cache keys off
+    // the old list state and must not survive the return.
+    _collapsedVersionIndexes = nil;
+    _pinScanToken++;
     if (animated || LCUpdaterHostTransitionCoordinator(self)) {
         // Inside a push/pop transition the header + reload
         // must not run synchronously (#38): stage the full
@@ -2179,7 +2350,7 @@ typedef struct {
     // their auto-translate can start from a stable page.
     [self syncDescriptionTranslation];
     if (_pendingReloadData || _pendingHeaderRebuild ||
-        _pendingSnapshot) {
+        _pendingSnapshot || _pendingRowReloads.count) {
         [self scheduleCoalescedReloadData:NO header:NO];
     } else if (configChanged) {
         // Rows must reconfigure to drop the old config's
@@ -2249,8 +2420,75 @@ typedef struct {
 - (void)invalidateArchivedIPAs {
     _archivedIPAsCache = nil;
     _archivedSizeIndex = nil;
+    _archivedSignature = nil;
     _archivedIPAsLoaded = NO;
     _archivedScanGeneration++;
+}
+/// Content signature of an archive list (the fields the
+/// size index reads): equal signature = equal sizes.
++ (NSString *)archivedSignatureForArchives:
+    (NSArray<LCUpdaterArchivedIPA *> *)archives {
+    NSMutableString *sig = [NSMutableString string];
+    for (LCUpdaterArchivedIPA *archived in archives ?: @[]) {
+        [sig appendFormat:@"%@|%lld|%@|%@|%@|%@;",
+            archived.fileName ?: @"", (long long)archived.size,
+            archived.bundleIdentifier ?: @"",
+            archived.actualBundleIdentifier ?: @"",
+            archived.version ?: @"",
+            archived.buildVersion ?: @""];
+    }
+    return sig;
+}
+/// Async archive re-check for return appearances and
+/// snapshot applies: the old code invalidated the cache
+/// unconditionally, so every return rescanned the
+/// directory and reloaded header+table when it landed.
+/// Now the cached sizes stay up; only a changed archive
+/// set swaps the cache and schedules the reload. Not
+/// loaded yet = nothing to re-check (the lazy size scan
+/// owns first load).
+- (void)recheckArchivedIPAsAsync {
+    if (!_archivedIPAsLoaded || _archivedScanInFlight) {
+        return;
+    }
+    _archivedScanInFlight = YES;
+    NSUInteger generation = _archivedScanGeneration;
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterAppDownloadManager sharedManager]
+        refreshArchivedIPAsCacheWithCompletion:^(
+            NSArray<LCUpdaterArchivedIPA *> *archives) {
+        LCUpdaterVersionsViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_archivedScanGeneration != generation) {
+            return;
+        }
+        controller->_archivedScanInFlight = NO;
+        NSString *sig = [LCUpdaterVersionsViewController
+            archivedSignatureForArchives:archives];
+        if ([sig isEqualToString:
+                controller->_archivedSignature ?: @""]) {
+            return;
+        }
+        controller->_archivedIPAsCache = archives;
+        controller->_archivedSignature = sig;
+        // Size index rebuild is a dictionary walk over the
+        // archive list; keep it off the landing turn.
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary<NSString *, NSDictionary *> *index =
+                LCUpdaterArchivedSizeIndex(archives);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterVersionsViewController *c = weakSelf;
+                if (!c || c->_archivedScanGeneration !=
+                        generation ||
+                    ![c->_archivedSignature isEqualToString:sig]) {
+                    return;
+                }
+                c->_archivedSizeIndex = index;
+                [c scheduleCoalescedReloadData:YES header:YES];
+            });
+        });
+    }];
 }
 /// Declared size if valid, else the archived IPA's actual size
 /// for this page's bundle (scanned once, then cached for the
@@ -2300,6 +2538,9 @@ typedef struct {
                         return;
                     }
                     controller->_archivedIPAsCache = archives;
+                    controller->_archivedSignature =
+                        [LCUpdaterVersionsViewController
+                            archivedSignatureForArchives:archives];
                     controller->_archivedSizeIndex = sizeIndex;
                     controller->_archivedIPAsLoaded = YES;
                     [controller scheduleCoalescedReloadData:YES
@@ -2439,8 +2680,30 @@ typedef struct {
             [NSValue valueWithNonretainedObject:version]]) {
         return locked;
     }
-    NSString *rowKey = LCUpdaterCanonicalJSONSourceKey(
-        version.sourceURL.absoluteString);
+    // Canonical derivation cached per version identity,
+    // validated by its source URL: this ran per cell.
+    if (!_canonicalKeyCache) {
+        _canonicalKeyCache = [NSMutableDictionary dictionary];
+    }
+    NSValue *cacheKey =
+        [NSValue valueWithNonretainedObject:version];
+    NSDictionary *cachedKey = _canonicalKeyCache[cacheKey];
+    NSString *rowKey = nil;
+    if (cachedKey &&
+        [cachedKey[@"url"] isEqualToString:
+            version.sourceURL.absoluteString ?: @""]) {
+        rowKey = cachedKey[@"key"];
+    } else {
+        rowKey = LCUpdaterCanonicalJSONSourceKey(
+            version.sourceURL.absoluteString) ?: @"";
+        if (_canonicalKeyCache.count > 512) {
+            [_canonicalKeyCache removeAllObjects];
+        }
+        _canonicalKeyCache[cacheKey] = @{
+            @"url": version.sourceURL.absoluteString ?: @"",
+            @"key": rowKey,
+        };
+    }
     return rowKey.length &&
             [rowKey isEqualToString:_lockedCachedSourceKey ?: @""]
         ? locked : nil;
@@ -2475,7 +2738,55 @@ typedef struct {
     }];
 }
 
-- (void)reloadAppHeader {
+/// FNV mix of every version field the rows/header render
+/// (notes by length+hash): the header content signature
+/// must move when any version's rendered fields move, not
+/// just the first/target, or the skip would strand rows.
+- (NSUInteger)versionsContentHash {
+    if (_cachedVersionsHashFor == _versions) {
+        return _cachedVersionsHash;
+    }
+    uint64_t hash = 1469598103934665603ULL;
+    for (LCSourceVersion *version in _versions ?: @[]) {
+        NSString *field = version.version;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        field = version.buildVersion;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        field = version.displayVersion;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        field = version.downloadURL.absoluteString;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        field = version.assetName;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        field = version.sourceName;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        field = version.sourceURL.absoluteString;
+        hash ^= (uint64_t)field.length; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[field hash]; hash *= 1099511628211ULL;
+        hash ^= (uint64_t)version.localizedDescription.length;
+        hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[version.localizedDescription hash];
+        hash *= 1099511628211ULL;
+        hash ^= (uint64_t)[version.releaseDate
+            timeIntervalSinceReferenceDate];
+        hash *= 1099511628211ULL;
+        hash ^= (uint64_t)(version.size ?: version.displaySize)
+            .unsignedLongLongValue;
+        hash *= 1099511628211ULL;
+        hash ^= version.prerelease ? 1 : 0;
+        hash *= 1099511628211ULL;
+    }
+    _cachedVersionsHashFor = _versions;
+    _cachedVersionsHash = (NSUInteger)hash;
+    return _cachedVersionsHash;
+}
+- (BOOL)reloadAppHeader {
     [self syncDescriptionTranslation];
     __weak typeof(self) weakSelf = self;
     void (^manageHandler)(void) = _installed ? ^{
@@ -2569,46 +2880,84 @@ typedef struct {
     // fitting layout on every flush (translation landings,
     // archived-size landing, trait/layout marks) re-laid
     // out the top of the page even when nothing it shows
-    // changed. Signature covers every input the builder
-    // and the handlers read: model identities + the
-    // resolution/primary fields (fresh resolution objects
-    // with equal fields still skip), strings by value,
-    // width, category/legibility/language. The metrics
-    // check (LCTableHeaderNeedsRefresh) stays authoritative
-    // for width/signature drift inside LCSizeTableHeader.
+    // changed. CONTENT signature only: the old one mixed
+    // object pointers (installed/target/locked/first
+    // version/displayMap), so every snapshot publish --
+    // fresh objects, identical fields -- missed the skip
+    // and rebuilt the header in full. Identity fields
+    // below are this app's resolved display identity (the
+    // only displayMap output the header/handlers read),
+    // not the map itself. The metrics check
+    // (LCTableHeaderNeedsRefresh) stays authoritative for
+    // width/signature drift inside LCSizeTableHeader.
+    LCUpdaterSourceDisplayIdentity *targetIdentity =
+        LCUpdaterDisplayIdentityForVersion(target, _displayMap);
+    LCUpdaterSourceDisplayIdentity *selectedIdentity =
+        LCUpdaterDisplayIdentityForSourceApp(
+            self.selectedSourceApp, _displayMap);
+    LCSourceVersion *firstVersion = _versions.firstObject;
     NSString *headerSignature = [NSString stringWithFormat:
-        @"w=%.1f|t=%@|inst=%p/%@/%@/%@/%p|res=%ld/%@/%@/%@/%@/%@/%@/%p/%p/%p/%@/%@"
-        @"|prim=%ld/%@/%@/%@|tgt=%p|lock=%p|vers=%lu/%p|map=%p"
+        @"w=%.1f|t=%@|inst=%@/%@/%@/%@/%d/%d"
+        @"|res=%ld/%@/%@/%@/%@/%@/%@/%@/%@/%@/%@/%@/%@"
+        @"|prim=%ld/%@/%@/%@/%@"
+        @"|tgt=%@/%@/%@/%@|lock=%@/%@/%@/%d"
+        @"|vers=%lu/%@/%@/%@/%lu|id=%@/%@/%@/%@/%@/%@"
+        @"|match=%d/%d/%d/%@/%@"
         @"|sub=%@|bundle=%@|icon=%@|direct=%d|ptitle=%@|latest=%@"
         @"|size=%@|manage=%d|primary=%d|cat=%@|leg=%ld|en=%d",
         self.tableView.bounds.size.width,
         _pageTitle ?: @"",
-        (void *)_installed, _installed.displayName ?: @"",
+        _installed.displayName ?: @"",
         _installed.version ?: @"", _installed.buildVersion ?: @"",
-        // Installed icon, else the loader cache the builder
-        // paints synchronously: a cache landing after a
-        // placeholder header must not be skipped over.
-        (void *)(_installed.icon ?:
+        _installed.bundleIdentifier ?: @"",
+        _installed.isLocked,
+        // Icon presence (installed icon, else the loader
+        // cache the builder paints synchronously): a cache
+        // landing after a placeholder header must not be
+        // skipped over; the image identity itself is not
+        // content the signature can compare.
+        (_installed.icon ?:
             [[LCUpdaterIconLoader sharedLoader]
-                cachedIconForURL:_iconURL]),
+                cachedIconForURL:_iconURL]) != nil,
         (long)_resolution.state, _resolution.targetIdentity ?: @"",
         _resolution.targetSourceKey ?: @"",
         _resolution.metadataSourceKey ?: @"",
         _resolution.targetCandidate.version ?: @"",
         _resolution.targetCandidate.buildVersion ?: @"",
         _resolution.targetCandidate.downloadURL.absoluteString ?: @"",
-        (void *)_resolution.targetCandidate.originalVersion,
-        (void *)_resolution.targetSource.originalSource,
-        (void *)_resolution.metadataSource.originalSource,
+        _resolution.targetSource.sourceName ?: @"",
+        _resolution.targetSource.appName ?: @"",
+        _resolution.metadataSource.sourceName ?: @"",
         _resolution.metadataName ?: @"",
         _resolution.metadataSubtitle ?: @"",
+        _resolution.metadataDeveloperName ?: @"",
         (long)primaryResolution.state,
         primaryResolution.targetIdentity ?: @"",
         primaryResolution.targetCandidate.version ?: @"",
         primaryResolution.targetCandidate.buildVersion ?: @"",
-        (void *)target, (void *)headerLockedApp,
+        primaryResolution.targetCandidate.downloadURL
+            .absoluteString ?: @"",
+        target.version ?: @"", target.buildVersion ?: @"",
+        target.displayVersion ?: @"",
+        target.downloadURL.absoluteString ?: @"",
+        headerLockedApp.name ?: @"",
+        headerLockedApp.bundleIdentifier ?: @"",
+        headerLockedApp.sourceURL.absoluteString ?: @"",
+        headerLockedApp.locked,
         (unsigned long)_versions.count,
-        (void *)_versions.firstObject, (void *)_displayMap,
+        firstVersion.version ?: @"",
+        firstVersion.buildVersion ?: @"",
+        firstVersion.displayVersion ?: @"",
+        (unsigned long)[self versionsContentHash],
+        targetIdentity.stableKey ?: @"",
+        targetIdentity.wideDisplayName ?: @"",
+        targetIdentity.accessibleLabel ?: @"",
+        selectedIdentity.stableKey ?: @"",
+        selectedIdentity.wideDisplayName ?: @"",
+        selectedIdentity.accessibleLabel ?: @"",
+        _match.hasUpdate, _match.ignored, _match.bound,
+        _match.sourceApp.name ?: @"",
+        _match.sourceApp.iconURL.absoluteString ?: @"",
         _descriptionTranslator.displaySubtitle ?: @"",
         _bundleIdentifier ?: @"",
         _iconURL.absoluteString ?: @"",
@@ -2623,7 +2972,7 @@ typedef struct {
         self.tableView.tableHeaderView.frame.size.height >= 1.0 &&
         !LCTableHeaderNeedsRefresh(
             self.tableView, self.tableView.bounds.size.width)) {
-        return;
+        return NO;
     }
     _headerSignature = headerSignature;
     // Primary action is the header pill (color-coded);
@@ -2646,6 +2995,7 @@ typedef struct {
                                              primaryHandler,
                                              latestLine,
                                              fileSizeLine));
+    return YES;
 }
 // 1.5.20 section layout: versions first, then the optional introduction,
 // then copy actions (bundle ID / latest IPA link). Kinds are computed from
@@ -2935,6 +3285,86 @@ typedef struct {
     [footer addSubview:button];
     return footer;
 }
+/// Stamp hash for the measured-height cache: everything
+/// that can change a row's height without changing its
+/// index path. Allocation-free (versions hash is
+/// pointer-cached); a stamp move drops the cache.
+- (uint64_t)rowHeightStampHash {
+    uint64_t hash = 1469598103934665603ULL;
+    hash ^= (uint64_t)[self versionsContentHash];
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)self.tableView.bounds.size.width;
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)[self.traitCollection
+        .preferredContentSizeCategory hash];
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)self.traitCollection.legibilityWeight;
+    hash *= 1099511628211ULL;
+    for (NSNumber *row in _expandedRows) {
+        hash ^= (uint64_t)(row.unsignedIntegerValue + 1) *
+            0x9e3779b97f4a7c15ULL;
+        hash *= 1099511628211ULL;
+    }
+    NSUInteger translatedChars = 0;
+    for (NSString *notes in _translatedNotes.allValues) {
+        translatedChars += notes.length;
+    }
+    hash ^= (uint64_t)translatedChars;
+    hash *= 1099511628211ULL;
+    hash ^= _showAllVersions ? 1 : 0;
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)_sourceApps.count;
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)_descriptionTranslator
+        .displayDescription.length;
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)[_descriptionTranslator
+        .displayDescription hash];
+    hash *= 1099511628211ULL;
+    hash ^= _descriptionTranslator.showsToggle ? 1 : 0;
+    hash *= 1099511628211ULL;
+    hash ^= LCUpdaterUsesEnglish() ? 1 : 0;
+    hash *= 1099511628211ULL;
+    return hash;
+}
+- (NSNumber *)cachedHeightForIndexPath:(NSIndexPath *)indexPath {
+    uint64_t stamp = [self rowHeightStampHash];
+    if (stamp != _rowHeightStampHash) {
+        _rowHeightStampHash = stamp;
+        _rowHeightCache = [NSMutableDictionary dictionary];
+        return nil;
+    }
+    return _rowHeightCache[indexPath];
+}
+/// Exact height from cache when measured before under the
+/// same stamp; AutomaticDimension otherwise (and
+/// willDisplay records it). Self-sizing every row on
+/// every reload was the scroll/reload measurement churn.
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    NSNumber *cached = [self cachedHeightForIndexPath:indexPath];
+    return cached ? cached.doubleValue
+                  : UITableViewAutomaticDimension;
+}
+- (void)tableView:(UITableView *)tableView
+    willDisplayCell:(UITableViewCell *)cell
+    forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    CGFloat height = cell.bounds.size.height;
+    if (height < 1.0) {
+        return;
+    }
+    uint64_t stamp = [self rowHeightStampHash];
+    if (stamp != _rowHeightStampHash) {
+        _rowHeightStampHash = stamp;
+        _rowHeightCache = [NSMutableDictionary dictionary];
+    }
+    if (_rowHeightCache.count > 1024) {
+        [_rowHeightCache removeAllObjects];
+    }
+    _rowHeightCache[indexPath] = @(height);
+}
 /// Per-section estimates instead of the flat 128: picker
 /// and copy rows are subtitle cells (~60), version rows
 /// carry meta + 3-line notes (~170), the description body
@@ -2945,6 +3375,10 @@ typedef struct {
 - (CGFloat)tableView:(UITableView *)tableView
     estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
+    NSNumber *cached = [self cachedHeightForIndexPath:indexPath];
+    if (cached) {
+        return cached.doubleValue;
+    }
     switch ([self sectionKindAtIndex:indexPath.section]) {
         case LCUpdaterVersionsSectionSources:
         case LCUpdaterVersionsSectionCopy:
@@ -3080,6 +3514,87 @@ typedef struct {
         entry[@"needsValue"] = @(needs);
     }
     return needs;
+}
+/// Meta line + display identity for one version row,
+/// cached by version identity and validated against every
+/// field they render (date/size/asset/resolution state/
+/// target flag/language/display-map identity). Cell
+/// configuration re-formatted the date/size and re-derived
+/// the canonical source identity on every dequeue.
+- (NSDictionary *)metaModelForVersion:(LCSourceVersion *)version
+                           resolution:
+    (LCUpdaterTargetResolution *)rowResolution
+                       targetNotFirst:(BOOL)targetNotFirst {
+    NSNumber *displaySize = [self displaySizeForVersion:version];
+    if (!_metaCache) {
+        _metaCache = [NSMutableDictionary dictionary];
+    }
+    NSValue *key = [NSValue valueWithNonretainedObject:version];
+    NSDictionary *cached = _metaCache[key];
+    if (cached &&
+        [cached[@"map"] isEqual:
+            [NSValue valueWithNonretainedObject:_displayMap]] &&
+        [cached[@"state"] integerValue] ==
+            (NSInteger)rowResolution.state &&
+        [cached[@"target"] boolValue] == targetNotFirst &&
+        [cached[@"english"] boolValue] == LCUpdaterUsesEnglish() &&
+        [cached[@"date"] doubleValue] ==
+            [version.releaseDate
+                timeIntervalSinceReferenceDate] &&
+        ((cached[@"size"] == [NSNull null] && !displaySize) ||
+         [cached[@"size"] isEqual:displaySize]) &&
+        [cached[@"asset"] isEqualToString:
+            version.assetName ?: @""] &&
+        [cached[@"source"] isEqualToString:
+            version.sourceURL.absoluteString ?: @""]) {
+        return cached;
+    }
+    NSMutableArray<NSString *> *meta = [NSMutableArray array];
+    NSString *date = LCFormatDate(version.releaseDate);
+    if (date.length) {
+        [meta addObject:date];
+    }
+    NSString *size = LCFormatSize(displaySize);
+    if (size.length) {
+        [meta addObject:size];
+    }
+    LCUpdaterSourceDisplayIdentity *identity =
+        LCUpdaterDisplayIdentityForVersion(version, _displayMap);
+    if (identity.wideDisplayName.length) {
+        [meta addObject:identity.wideDisplayName];
+    }
+    if (version.assetName.length) {
+        [meta addObject:version.assetName];
+    }
+    if (rowResolution.state ==
+            LCUpdaterTargetStateDownloadUnavailable) {
+        [meta addObject:LCLocalized(@"Download unavailable")];
+    } else if (rowResolution.state ==
+            LCUpdaterTargetStateNoInstallableVersion &&
+        !version.downloadURL) {
+        [meta addObject:LCLocalized(@"No download link")];
+    }
+    if (targetNotFirst) {
+        [meta addObject:LCLocalized(@"Target Version")];
+    }
+    NSDictionary *model = @{
+        @"map": [NSValue valueWithNonretainedObject:_displayMap],
+        @"state": @((NSInteger)rowResolution.state),
+        @"target": @(targetNotFirst),
+        @"english": @(LCUpdaterUsesEnglish()),
+        @"date": @([version.releaseDate
+            timeIntervalSinceReferenceDate]),
+        @"size": displaySize ?: [NSNull null],
+        @"asset": version.assetName ?: @"",
+        @"source": version.sourceURL.absoluteString ?: @"",
+        @"meta": [meta componentsJoinedByString:@" \u00b7 "],
+        @"identity": identity ?: [NSNull null],
+    };
+    if (_metaCache.count > 512) {
+        [_metaCache removeAllObjects];
+    }
+    _metaCache[key] = model;
+    return model;
 }
 - (UITableViewCell *)detailCellForRowAtIndexPath:(NSIndexPath *)indexPath
                                        tableView:(UITableView *)tableView {
@@ -3314,34 +3829,16 @@ typedef struct {
         ignoredRow ? LCLocalized(@"Ignored")
         : (current ? LCLocalized(@"Current")
         : (targetNotFirst ? LCLocalized(@"Target") : LCLocalized(@"Latest"))));
-    NSMutableArray *meta = [NSMutableArray array];
-    NSString *date = LCFormatDate(version.releaseDate);
-    if (date.length) {
-        [meta addObject:date];
-    }
-    NSString *size = LCFormatSize([self displaySizeForVersion:version]);
-    if (size.length) {
-        [meta addObject:size];
-    }
+    NSDictionary *metaModel = [self metaModelForVersion:version
+                                             resolution:rowResolution
+                                         targetNotFirst:targetNotFirst];
+    id identityValue = metaModel[@"identity"];
     LCUpdaterSourceDisplayIdentity *sourceIdentity =
-        LCUpdaterDisplayIdentityForVersion(version, _displayMap);
-    if (sourceIdentity.wideDisplayName.length) {
-        [meta addObject:sourceIdentity.wideDisplayName];
-    }
-    if (version.assetName.length) {
-        [meta addObject:version.assetName];
-    }
-    if (rowResolution.state == LCUpdaterTargetStateDownloadUnavailable) {
-        [meta addObject:LCLocalized(@"Download unavailable")];
-    } else if (rowResolution.state == LCUpdaterTargetStateNoInstallableVersion && !version.downloadURL) {
-        [meta addObject:LCLocalized(@"No download link")];
-    }
-    if (targetNotFirst) {
-        [meta addObject:LCLocalized(@"Target Version")];
-    }
-    LCSetLabelTextIfChanged(cell.metaLabel,
-        [meta componentsJoinedByString:@" · "]);
-    cell.metaLabel.hidden = meta.count == 0;
+        identityValue == [NSNull null] ? nil
+            : (LCUpdaterSourceDisplayIdentity *)identityValue;
+    NSString *metaText = metaModel[@"meta"];
+    LCSetLabelTextIfChanged(cell.metaLabel, metaText);
+    cell.metaLabel.hidden = metaText.length == 0;
     [self refreshTranslationSnapshotIfStale];
     NSString *translatedNotes =
         [self translatedNotesForKey:@(versionIndex)];
@@ -3563,7 +4060,14 @@ typedef struct {
         return;
     }
     if (![self coalescedReloadCanRun]) {
-        [self scheduleCoalescedReloadData:YES header:NO];
+        // Defer as row work, not a full reload: the flush
+        // re-checks counts when it can run and escalates
+        // only on a real mismatch.
+        if (animated) {
+            [self scheduleCoalescedReloadData:YES header:NO];
+        } else {
+            [self scheduleRowReloadForVersionIndex:versionIndex];
+        }
         return;
     }
     if (animated) {
@@ -3578,7 +4082,8 @@ typedef struct {
             controller->_rowAnimationInFlight = NO;
             if (controller->_pendingReloadData ||
                 controller->_pendingHeaderRebuild ||
-                controller->_pendingSnapshot) {
+                controller->_pendingSnapshot ||
+                controller->_pendingRowReloads.count) {
                 [controller scheduleCoalescedReloadData:NO header:NO];
             }
         }];
@@ -3589,13 +4094,12 @@ typedef struct {
         [CATransaction commit];
     } else {
         // Translation start/finish landings are unanimated
-        // and arrive in bursts (description + subtitle +
-        // several rows within 1-2s): merge them into the
-        // single coalesced reloadData instead of interleaved
-        // per-row reloads against automatic-dimension
-        // heights (#38). Manual animated reloads keep the
-        // row path above.
-        [self scheduleCoalescedReloadData:YES header:NO];
+        // and arrive in bursts (several rows within 1-2s):
+        // merge them into ONE reloadRows in the coalesced
+        // flush instead of a full reloadData per burst
+        // (#38 counts gate re-checked there). Manual
+        // animated reloads keep the row path above.
+        [self scheduleRowReloadForVersionIndex:versionIndex];
     }
 }
 
