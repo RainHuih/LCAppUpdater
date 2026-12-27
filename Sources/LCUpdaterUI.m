@@ -13626,7 +13626,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                weight:UIImageSymbolWeightSemibold];
     config.title = LCUpdaterBoundedTextPrefix(
         LCUpdaterToastDisplayText(text), 96, 96, @"…", NULL);
-    config.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    config.titleLineBreakMode = NSLineBreakByTruncatingMiddle; // single line, keep extension
     // Smaller pill (Hui 2026-12-26: too conspicuous).
     config.contentInsets = NSDirectionalEdgeInsetsMake(7, 12, 7, 12);
     // Opaque dark capsule, white text, style shown by the
@@ -13658,10 +13658,12 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // truncating at two mid-sentence; short toasts keep
     // the exact current size (two-line cap unchanged for
     // success/info, width/insets untouched).
-    toast.titleLabel.numberOfLines =
-        style == LCUpdaterToastStyleWarning ? 4 : 2;
-    toast.titleLabel.adjustsFontSizeToFitWidth = YES;
-    toast.titleLabel.minimumScaleFactor = 0.85;
+    // Single line fixed height (Hui 2026-12-27: multiline
+    // covers the tab bar). Long copy is shortened at the
+    // call site; middle truncation keeps the extension.
+    toast.titleLabel.numberOfLines = 1;
+    toast.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    toast.titleLabel.adjustsFontSizeToFitWidth = NO;
     CGFloat toastMaxWidth = MIN(300.0,
         CGRectGetWidth(hostView.bounds) > 48
             ? CGRectGetWidth(hostView.bounds) - 48 : 300.0);

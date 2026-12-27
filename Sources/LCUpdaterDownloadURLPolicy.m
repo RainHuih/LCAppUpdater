@@ -828,6 +828,22 @@ static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
         }
     }
     freeaddrinfo(answers);
+    // fake-IP answers only under https: TLS binds the
+    // hostname; plain http fake-IP can mask a LAN target
+    // behind the proxy (review B2 2026-12-27).
+    BOOL https = [url.scheme.lowercaseString
+        isEqualToString:@"https"];
+    if (!https) {
+        for (NSString *literal in literals) {
+            struct in_addr a;
+            if (inet_pton(AF_INET, literal.UTF8String, &a) == 1) {
+                const uint8_t *b = (const uint8_t *)&a.s_addr;
+                if (b[0] == 198 && (b[1] & 0xFE) == 18) {
+                    return NO;
+                }
+            }
+        }
+    }
     return LCUpdaterDNSAnswersAllowed(literals);
 }
 
@@ -861,9 +877,15 @@ BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
         cache = [NSMutableDictionary dictionary];
         cacheLock = [[NSLock alloc] init];
     });
+    // Cache key includes scheme+port: the https GitHub
+    // exemption verdict must not answer for http://host:8080
+    // (review B1 2026-12-27).
+    NSString *cacheKey = [NSString stringWithFormat:@"%@://%@:%@",
+        url.scheme.lowercaseString ?: @"", host,
+        url.port ?: @""];
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     [cacheLock lock];
-    NSArray *hit = cache[host];
+    NSArray *hit = cache[cacheKey];
     if (hit && now - [hit[1] doubleValue] < 60) {
         BOOL verdict = [hit[0] boolValue];
         [cacheLock unlock];
@@ -900,7 +922,7 @@ BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
     if (cache.count >= 128) {
         [cache removeAllObjects];
     }
-    cache[host] = @[@(verdict), @(now)];
+    cache[cacheKey] = @[@(verdict), @(now)];
     [cacheLock unlock];
     return verdict;
 }

@@ -4521,8 +4521,23 @@ static void *LCUpdaterPluginTabsKVOContext =
 /// changed mid-rebuild, sheet up, count zero) hides the
 /// label — never guess a position.
 - (void)syncHostTabBadge {
+    // Throttled diagnostic: log only on reason/count change
+    // (timer ticks at 0.15s; Hui device 2026-12-27 badge
+    // missing with no log line to point at the gate).
+    static NSString *lastBadgeLog;
+    void (^badgeLog)(NSString *) = ^(NSString *line) {
+        if (![line isEqualToString:lastBadgeLog]) {
+            lastBadgeLog = [line copy];
+            LCUpdaterLog(@"BadgeOverlay %@", line);
+        }
+    };
     if (!LCUpdaterHostTabRegistered() ||
         _lastBadgeTotal == 0) {
+        badgeLog([NSString stringWithFormat:
+            @"hidden reason=%@ count=%lu",
+            LCUpdaterHostTabRegistered()
+                ? @"count0" : @"not-registered",
+            (unsigned long)_lastBadgeTotal]);
         _hostTabBadge.hidden = YES;
         return;
     }
@@ -4535,9 +4550,24 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     UITabBar *tabBar = host.tabBar;
     UIWindow *window = tabBar.window;
+    // A presented sheet only hides the badge when it
+    // actually covers the tab bar; SwiftUI hosts can keep
+    // a presented controller up that never reaches it.
+    UIViewController *presented =
+        window.rootViewController.presentedViewController;
+    BOOL sheetCoversTabBar = presented &&
+        CGRectIntersectsRect(
+            [tabBar convertRect:tabBar.bounds toView:window],
+            presented.view.frame);
     if (!host || !window || tabBar.hidden ||
-        tabBar.alpha < 0.01 ||
-        window.rootViewController.presentedViewController) {
+        tabBar.alpha < 0.01 || sheetCoversTabBar) {
+        badgeLog([NSString stringWithFormat:
+            @"hidden reason=%@ count=%lu",
+            !host ? @"no-host" : !window ? @"no-window"
+            : tabBar.hidden ? @"tabbar-hidden"
+            : tabBar.alpha < 0.01 ? @"tabbar-alpha"
+            : @"sheet-covers",
+            (unsigned long)_lastBadgeTotal]);
         _hostTabBadge.hidden = YES;
         return;
     }
@@ -4571,6 +4601,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
     }
     if (index == NSNotFound || count == 0) {
+        badgeLog([NSString stringWithFormat:
+            @"hidden reason=no-title count=%lu tabs=%lu items=%lu",
+            (unsigned long)_lastBadgeTotal,
+            (unsigned long)tabs.count,
+            (unsigned long)tabBar.items.count]);
         _hostTabBadge.hidden = YES;
         return;
     }
@@ -4578,12 +4613,21 @@ static void *LCUpdaterPluginTabsKVOContext =
     // must match the tab count or positions are a guess.
     NSMutableArray<UIView *> *buttons =
         [NSMutableArray array];
-    for (UIView *sub in tabBar.subviews) {
+    // Recursive: SwiftUI tab bars nest the buttons below
+    // container views; direct-subview scan found none on
+    // device. Size gate drops stray small controls.
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithArray:tabBar.subviews];
+    while (stack.count) {
+        UIView *sub = stack.lastObject;
+        [stack removeLastObject];
         if ([sub isKindOfClass:[UIControl class]] &&
             !sub.hidden && sub.alpha > 0.01 &&
-            sub.bounds.size.width > 0) {
+            sub.bounds.size.width >= 30 &&
+            sub.bounds.size.height >= 30) {
             [buttons addObject:sub];
         }
+        [stack addObjectsFromArray:sub.subviews];
     }
     [buttons sortUsingComparator:
         ^NSComparisonResult(UIView *a, UIView *b) {
@@ -4593,14 +4637,29 @@ static void *LCUpdaterPluginTabsKVOContext =
                 return NSOrderedDescending;
             return NSOrderedSame;
         }];
-    if (buttons.count != count || index >= buttons.count) {
-        _hostTabBadge.hidden = YES;
-        return;
+    CGRect itemFrame;
+    if (buttons.count == count && index < buttons.count) {
+        itemFrame = [buttons[index]
+            convertRect:buttons[index].bounds toView:window];
+    } else {
+        // Fallback: tab items are equal width across the
+        // bar (iOS layout contract); index/count from the
+        // title match still pins the slot. Never guess the
+        // index itself — only the frame derivation.
+        CGRect barFrame =
+            [tabBar convertRect:tabBar.bounds toView:window];
+        CGFloat slot = barFrame.size.width / count;
+        itemFrame = CGRectMake(
+            barFrame.origin.x + slot * index,
+            barFrame.origin.y, slot, barFrame.size.height);
+        badgeLog([NSString stringWithFormat:
+            @"fallback equal-width buttons=%lu count=%lu index=%lu",
+            (unsigned long)buttons.count,
+            (unsigned long)count, (unsigned long)index]);
     }
-    CGRect itemFrame = [buttons[index]
-        convertRect:buttons[index].bounds toView:window];
     if (CGRectIsEmpty(itemFrame) ||
         !CGRectIntersectsRect(itemFrame, window.bounds)) {
+        badgeLog(@"hidden reason=frame-offscreen");
         _hostTabBadge.hidden = YES;
         return;
     }
@@ -4640,6 +4699,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     [window bringSubviewToFront:_hostTabBadge];
     _hostTabBadge.hidden = NO;
+    badgeLog([NSString stringWithFormat:
+        @"shown count=%lu index=%lu frame=%@",
+        (unsigned long)_lastBadgeTotal,
+        (unsigned long)index,
+        NSStringFromCGRect(_hostTabBadge.frame)]);
 }
 
 /// Badge on the native Sources tab: tab-bar item and/or

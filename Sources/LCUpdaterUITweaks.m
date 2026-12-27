@@ -4631,8 +4631,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (_didShowNextLaunchNote && importBatchActive) {
         return;
     }
-    LCUpdaterShowToastOnController(self,
-        LCUpdaterJoinSentences(line, LCLocalized(@"Takes effect the next time the app launches.")),
+    // Short single-line toast (Hui 2026-12-27): result only,
+    // no takes-effect tail truncating the pill.
+    LCUpdaterShowToastOnController(self, line,
         LCUpdaterToastStyleSuccess);
     _didShowNextLaunchNote = YES;
 }

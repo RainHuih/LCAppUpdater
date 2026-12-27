@@ -19,11 +19,6 @@ static BOOL LCPathIsUnderRoot(NSString *path, NSString *root) {
     return [p hasPrefix:[r stringByAppendingString:@"/"]];
 }
 
-BOOL LCUpdaterHostTabSuppressesOverlay(BOOL helperPresent,
-                                       BOOL tabRegistered) {
-    return helperPresent && tabRegistered;
-}
-
 NSArray<NSString *> *LCUpdaterHiddenTabsByApplying(
     BOOL hideSourcesAndTweaks, NSArray *existing) {
     NSMutableArray<NSString *> *result =
@@ -65,6 +60,11 @@ BOOL LCUpdaterRelativePathIsSelfPluginCopy(
     return [lower isEqualToString:@"lcappupdater.dylib"] ||
         [lower isEqualToString:
             @"uiaddons/lcappupdater.dylib"];
+}
+
+BOOL LCUpdaterHostTabSuppressesOverlay(BOOL helperPresent,
+                                       BOOL tabRegistered) {
+    return helperPresent && tabRegistered;
 }
 
 BOOL LCUpdaterPathIsInUIAddOns(NSString *path,

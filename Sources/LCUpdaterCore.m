@@ -631,11 +631,12 @@ static void LCAppUpdaterApplyHideHostTabs(void) {
         [defaults arrayForKey:LCUpdaterHostHiddenTabsKey];
     NSArray<NSString *> *merged =
         LCUpdaterHiddenTabsByApplying(hide, existing);
+    LCUpdaterLog(@"HiddenTabs hide=%d before=%@ after=%@",
+                 hide, existing ?: @[], merged);
     if (![merged isEqualToArray:existing ?: @[]]) {
         [defaults setObject:merged
                      forKey:LCUpdaterHostHiddenTabsKey];
-        LCUpdaterLog(@"Host tabs hide=%d LCHiddenTabs=%@",
-                     hide, merged);
+        [defaults synchronize];
     }
 }
 

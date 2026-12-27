@@ -862,7 +862,14 @@ static void LCTweakTryPatchRPath(NSString *path) {
 
 @implementation LCUpdaterTweakItem
 - (BOOL)isGlobal {
-    return [self.relativePath rangeOfString:@"/"].location == NSNotFound;
+    // Host-loaded locations need an LC restart to take
+    // effect: Tweaks root (old LC), global/ and UIAddOns/
+    // (new LC). Root-only check lost the restart prompt
+    // after the UIAddOns migration (Hui 2026-12-27).
+    NSString *path = self.relativePath ?: @"";
+    return [path rangeOfString:@"/"].location == NSNotFound ||
+        [path hasPrefix:@"global/"] ||
+        [path hasPrefix:@"UIAddOns/"];
 }
 @end
 

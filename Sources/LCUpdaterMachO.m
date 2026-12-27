@@ -449,6 +449,10 @@ static int LCInsertRPath(unsigned char *bytes, NSUInteger sliceOffset,
     }
     uint32_t commandsEnd = kMachHeader64Size + sizeofcmds;
     uint32_t cmdOffset = kMachHeader64Size;
+    // First real data byte after the commands: zero pad
+    // alone is not proof (zero-filled section data can sit
+    // right behind the commands; review B3 2026-12-27).
+    uint64_t minDataOffset = sliceLength;
     for (uint32_t i = 0; i < ncmds; i++) {
         if (cmdOffset > commandsEnd || commandsEnd - cmdOffset < 8) {
             return -1;
@@ -472,13 +476,48 @@ static int LCInsertRPath(unsigned char *bytes, NSUInteger sliceOffset,
                 }
             }
         }
+        if (cmd == 0x19 && cmdsize >= 72) { // LC_SEGMENT_64
+            uint64_t fileoff = 0, filesize = 0;
+            uint32_t nsects = 0;
+            memcpy(&fileoff, slice + cmdOffset + 40, 8);
+            memcpy(&filesize, slice + cmdOffset + 48, 8);
+            memcpy(&nsects, slice + cmdOffset + 64, 4);
+            if (filesize > 0 && fileoff > commandsEnd &&
+                fileoff < minDataOffset) {
+                minDataOffset = fileoff;
+            }
+            for (uint32_t sec = 0; sec < nsects; sec++) {
+                uint64_t secOff = cmdOffset + 72 + (uint64_t)sec * 80;
+                if (secOff + 80 > cmdOffset + cmdsize) break;
+                uint32_t offset = 0;
+                uint64_t size = 0;
+                memcpy(&size, slice + secOff + 40, 8);
+                memcpy(&offset, slice + secOff + 48, 4);
+                if (size > 0 && offset > commandsEnd &&
+                    offset < minDataOffset) {
+                    minDataOffset = offset;
+                }
+            }
+        } else if ((cmd == 0x1d || cmd == 0x26 || cmd == 0x29 ||
+                    cmd == 0x2b || cmd == 0x2c ||
+                    cmd == 0x80000022u || cmd == 0x80000033u) &&
+                   cmdsize >= 16) { // linkedit-data cmds
+            uint32_t dataoff = 0, datasize = 0;
+            memcpy(&dataoff, slice + cmdOffset + 8, 4);
+            memcpy(&datasize, slice + cmdOffset + 12, 4);
+            if (datasize > 0 && dataoff > commandsEnd &&
+                dataoff < minDataOffset) {
+                minDataOffset = dataoff;
+            }
+        }
         cmdOffset += cmdsize;
     }
     if (cmdOffset != commandsEnd) {
         return -1;
     }
     uint32_t cmdsize = (uint32_t)((12 + strlen(rpath) + 1 + 7) & ~7u);
-    if ((uint64_t)commandsEnd + cmdsize > sliceLength) {
+    if ((uint64_t)commandsEnd + cmdsize > sliceLength ||
+        (uint64_t)commandsEnd + cmdsize > minDataOffset) {
         return -1;
     }
     // Header pad must be zero; nonzero bytes are section
