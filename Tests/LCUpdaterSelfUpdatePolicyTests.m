@@ -162,6 +162,21 @@ int main(void) {
                   @"/a/TweaksEvil/LCAppUpdater.dylib", @"/a/Tweaks"),
               "root prefix needs component boundary");
 
+        // SignedFileAcceptable: signer temp+rename changes
+        // the inode; acceptance is path+content, not inode.
+        CHECK(LCUpdaterSignedFileAcceptable(YES, YES, 1, YES, YES),
+              "signed renamed inode accepted");
+        CHECK(!LCUpdaterSignedFileAcceptable(NO, YES, 1, YES, YES),
+              "signed outside bound parent refused");
+        CHECK(!LCUpdaterSignedFileAcceptable(YES, NO, 1, YES, YES),
+              "signed symlink/non-regular refused");
+        CHECK(!LCUpdaterSignedFileAcceptable(YES, YES, 2, YES, YES),
+              "signed hardlink alias refused");
+        CHECK(!LCUpdaterSignedFileAcceptable(YES, YES, 1, NO, YES),
+              "signed malformed macho refused");
+        CHECK(!LCUpdaterSignedFileAcceptable(YES, YES, 1, YES, NO),
+              "signed bad signature refused");
+
         if (failures) {
             NSLog(@"%d self-update policy test(s) failed", failures);
             return 1;

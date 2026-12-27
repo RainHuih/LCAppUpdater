@@ -1187,6 +1187,14 @@ BOOL LCUpdaterFileHasValidDylibCodeSignature(NSString *path) {
                                                     NO, kMaxDylibBytes);
 }
 
+BOOL LCUpdaterFileDescriptorHasValidDylibCodeSignature(int fd) {
+    if (fd < 0) {
+        return NO;
+    }
+    return LCUpdaterFileDescriptorHasValidCodeSignature(
+        fd, kMHDylib, NO, kMaxDylibBytes);
+}
+
 static BOOL LCUpdaterPathComponentIsSafe(NSString *component) {
     if (![component isKindOfClass:[NSString class]] || component.length == 0 ||
         [component isEqualToString:@"."] || [component isEqualToString:@".."] ||

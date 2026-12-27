@@ -78,4 +78,24 @@ BOOL LCUpdaterSelfUpdatePathIsUnderRoot(
     NSString * _Nullable path,
     NSString * _Nullable root);
 
+/// Post-signing acceptance for the replaced plugin. The
+/// host signer (SecuritySigner) writes a temp file and
+/// renames it over the destination, so the signed file is
+/// a NEW inode under the same name: inode identity with
+/// the published staged file must NOT be required (that
+/// rejected every successful signing on device
+/// 2026-12-27, inodeBound 0 macho 0). What binds the
+/// result instead: the entry still resolves inside the
+/// parent directory captured before signing (pathBound,
+/// via parent fd + fstatat/openat O_NOFOLLOW), it is a
+/// regular file with exactly one link (no symlink, no
+/// hardlink alias), and its content is a well-formed
+/// Mach-O dylib whose code signature page hashes match
+/// the bytes on disk.
+BOOL LCUpdaterSignedFileAcceptable(BOOL pathBound,
+                                   BOOL regularFile,
+                                   long long linkCount,
+                                   BOOL machoOK,
+                                   BOOL signatureOK);
+
 NS_ASSUME_NONNULL_END

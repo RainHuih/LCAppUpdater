@@ -69,6 +69,14 @@ BOOL LCUpdaterFileHasValidCodeSignature(NSString *path);
 /// pages it describes. A revoked/expired certificate is not detected.
 BOOL LCUpdaterFileHasValidDylibCodeSignature(NSString *path);
 
+/// Same dylib signature validation on an already-open
+/// descriptor (not closed). Lets a caller that opened the
+/// file relative to a bound parent directory fd validate
+/// exactly that inode instead of re-resolving a path a
+/// signer may have replaced (temp file + rename changes
+/// the inode under the same name).
+BOOL LCUpdaterFileDescriptorHasValidDylibCodeSignature(int fd);
+
 /// Validate the actual main executable of an installed app bundle found
 /// directly under `applicationsRoot`. The trusted root is canonicalized; the
 /// `.app` entry and executable are opened with O_NOFOLLOW relative to verified

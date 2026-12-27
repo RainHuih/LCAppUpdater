@@ -2929,6 +2929,24 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     }
     LCUpdaterLog(@"Replace succeeded: %@",
                  destination.lastPathComponent);
+    // Bind the parent directory before signing: the host
+    // signer writes a temp file and renames it over the
+    // destination, so the signed file is a new inode under
+    // the same name (device 2026-12-27: inodeBound 0 after
+    // a successful signing). Post-signing validation
+    // therefore resolves the entry through this fd
+    // (fstatat/openat O_NOFOLLOW) and judges path+content,
+    // not inode identity with the published staged file.
+    __block int parentFd = open(
+        destination.stringByDeletingLastPathComponent
+            .fileSystemRepresentation,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    void (^closeParentFd)(void) = ^{
+        if (parentFd >= 0) {
+            close(parentFd);
+            parentFd = -1;
+        }
+    };
 
     // Signing timeouts. The soft bound decides the outcome
     // (failure + restore) but must not act on it while the
@@ -3046,6 +3064,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                     }
                     quarantinePath = nil;
                 }
+                closeParentFd();
                 return;
             }
             finished = YES;
@@ -3054,50 +3073,148 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 // so the deferred restore is safe. The
                 // timeout outcome stands even if it
                 // eventually succeeded.
+                closeParentFd();
                 restoreAndComplete(LCUpdateError(LCLocalized(
                     @"Signing did not finish in time.")));
                 return;
             }
-            // The signed file must still be the published
-            // inode: a swap during signing (or a signer that
-            // replaced the file) means the bytes at the path
-            // are not the verified staged payload, however
-            // valid a Mach-O they are.
+            // The signer replaces the file (temp + rename),
+            // so the signed inode differs from the published
+            // staged inode by design; requiring identity
+            // rejected every successful signing. Bind by
+            // path+content instead: the entry must resolve
+            // inside the parent directory captured before
+            // signing, be a regular single-link file (no
+            // symlink/hardlink swap), and the exact inode
+            // opened through the parent fd must be a
+            // well-formed Mach-O whose signature page
+            // hashes match its bytes. The entry is
+            // rechecked after validation so a swap during
+            // it cannot borrow the verdict.
+            NSString *entryName = destination.lastPathComponent;
             struct stat signedInfo;
             memset(&signedInfo, 0, sizeof(signedInfo));
-            BOOL signedInodeBound =
+            struct stat pathInfo;
+            memset(&pathInfo, 0, sizeof(pathInfo));
+            BOOL entryBound = parentFd >= 0 &&
+                fstatat(parentFd,
+                        entryName.fileSystemRepresentation,
+                        &signedInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
                 lstat(destination.fileSystemRepresentation,
-                      &signedInfo) == 0 &&
-                S_ISREG(signedInfo.st_mode) &&
-                signedInfo.st_dev == publishedInfo.st_dev &&
-                signedInfo.st_ino == publishedInfo.st_ino;
-            NSData *onDisk = signedInodeBound
-                ? [NSData dataWithContentsOfFile:destination options:NSDataReadingMappedIfSafe error:nil]
-                : nil;
-            // The signer's success boolean is not proof the
-            // signature landed: a missing/corrupt signature
-            // blob or a file truncated past its header used to
-            // pass the header-level Mach-O check, delete the
-            // rollback, and report success for a dylib dyld
-            // rejects at load. Require an in-bounds
-            // LC_CODE_SIGNATURE, in-bounds segments, and
-            // CodeDirectory page hashes matching the bytes on
-            // disk before the rollback goes. The inode is
-            // rechecked after validation so a swap during it
-            // cannot borrow the verdict.
-            BOOL machoOK = success && signedInodeBound &&
+                      &pathInfo) == 0 &&
+                pathInfo.st_dev == signedInfo.st_dev &&
+                pathInfo.st_ino == signedInfo.st_ino;
+            BOOL regularFile = entryBound &&
+                S_ISREG(signedInfo.st_mode);
+            int signedFd = regularFile
+                ? openat(parentFd,
+                         entryName.fileSystemRepresentation,
+                         O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                : -1;
+            struct stat openedInfo;
+            memset(&openedInfo, 0, sizeof(openedInfo));
+            BOOL pathBound = signedFd >= 0 &&
+                fstat(signedFd, &openedInfo) == 0 &&
+                S_ISREG(openedInfo.st_mode) &&
+                openedInfo.st_dev == signedInfo.st_dev &&
+                openedInfo.st_ino == signedInfo.st_ino &&
+                openedInfo.st_size == signedInfo.st_size;
+            NSData *onDisk = nil;
+            if (pathBound && openedInfo.st_size > 0 &&
+                openedInfo.st_size <=
+                    (off_t)LCUpdaterMaxMachODylibBytes) {
+                NSMutableData *buffer = [NSMutableData
+                    dataWithLength:(NSUInteger)openedInfo.st_size];
+                unsigned char *bytes = buffer.mutableBytes;
+                NSUInteger filled = 0;
+                BOOL readOK = YES;
+                while (filled < buffer.length) {
+                    ssize_t chunk = pread(
+                        signedFd, bytes + filled,
+                        buffer.length - filled, (off_t)filled);
+                    if (chunk <= 0) {
+                        readOK = NO;
+                        break;
+                    }
+                    filled += (NSUInteger)chunk;
+                }
+                onDisk = readOK ? buffer : nil;
+            }
+            BOOL machoOK = success && pathBound &&
                 LCUpdaterDataIsMachODylib(onDisk);
             BOOL signatureOK = machoOK &&
-                LCUpdaterFileHasValidDylibCodeSignature(destination);
+                LCUpdaterFileDescriptorHasValidDylibCodeSignature(
+                    signedFd);
             struct stat validatedInfo;
             memset(&validatedInfo, 0, sizeof(validatedInfo));
-            BOOL inodeStillBound = signatureOK &&
-                lstat(destination.fileSystemRepresentation,
-                      &validatedInfo) == 0 &&
-                S_ISREG(validatedInfo.st_mode) &&
-                validatedInfo.st_dev == publishedInfo.st_dev &&
-                validatedInfo.st_ino == publishedInfo.st_ino;
-            BOOL synced = inodeStillBound &&
+            BOOL stillBound = signatureOK &&
+                fstatat(parentFd,
+                        entryName.fileSystemRepresentation,
+                        &validatedInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+                validatedInfo.st_dev == signedInfo.st_dev &&
+                validatedInfo.st_ino == signedInfo.st_ino &&
+                validatedInfo.st_size == signedInfo.st_size;
+            BOOL accepted = success && stillBound &&
+                LCUpdaterSignedFileAcceptable(
+                    pathBound, regularFile,
+                    (long long)signedInfo.st_nlink,
+                    machoOK, signatureOK);
+            // Detail for the next failure, whatever layer it
+            // is: sizes around signing, inode change, header
+            // shape, segment end vs file size (truncation).
+            uint32_t detailNcmds = 0;
+            uint32_t detailSizeofcmds = 0;
+            uint64_t detailSegmentEnd = 0;
+            if (onDisk.length >= 32) {
+                const unsigned char *header = onDisk.bytes;
+                memcpy(&detailNcmds, header + 16, 4);
+                memcpy(&detailSizeofcmds, header + 20, 4);
+                NSUInteger cmdOffset = 32;
+                NSUInteger commandsEnd =
+                    32 + detailSizeofcmds;
+                for (uint32_t i = 0;
+                     i < detailNcmds &&
+                     cmdOffset + 8 <= commandsEnd &&
+                     cmdOffset + 8 <= onDisk.length;
+                     i++) {
+                    uint32_t cmd = 0;
+                    uint32_t cmdsize = 0;
+                    memcpy(&cmd, header + cmdOffset, 4);
+                    memcpy(&cmdsize, header + cmdOffset + 4, 4);
+                    if (cmdsize < 8 ||
+                        cmdOffset + cmdsize > commandsEnd) {
+                        break;
+                    }
+                    if (cmd == 0x19 && cmdsize >= 72 &&
+                        cmdOffset + 56 <= onDisk.length) {
+                        uint64_t fileoff = 0;
+                        uint64_t filesize = 0;
+                        memcpy(&fileoff, header + cmdOffset + 40, 8);
+                        memcpy(&filesize, header + cmdOffset + 48, 8);
+                        if (fileoff + filesize > detailSegmentEnd) {
+                            detailSegmentEnd = fileoff + filesize;
+                        }
+                    }
+                    cmdOffset += cmdsize;
+                }
+            }
+            LCUpdaterLog(@"Signing validation: %@ pathBound %d "
+                         @"regular %d nlink %lld macho %d "
+                         @"signature %d stillBound %d "
+                         @"inodeChanged %d size %lld->%lld "
+                         @"ncmds %u sizeofcmds %u segmentEnd %llu",
+                         entryName, pathBound, regularFile,
+                         (long long)signedInfo.st_nlink, machoOK,
+                         signatureOK, stillBound,
+                         signedInfo.st_ino != publishedInfo.st_ino,
+                         (long long)publishedInfo.st_size,
+                         (long long)signedInfo.st_size,
+                         detailNcmds, detailSizeofcmds,
+                         (unsigned long long)detailSegmentEnd);
+            if (signedFd >= 0) {
+                close(signedFd);
+            }
+            BOOL synced = accepted &&
                 LCUpdaterSelfUpdateSyncPath(destination, NO) &&
                 LCUpdaterSelfUpdateSyncPath(
                     destination.stringByDeletingLastPathComponent,
@@ -3157,18 +3274,20 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                     }
                 }
                 [fm removeItemAtPath:backup error:nil];
+                closeParentFd();
                 completion(YES, successMessage, needsRestart);
                 return;
             }
             if (success) {
                 LCUpdaterLog(@"Signing reported success but "
-                             @"validation failed: %@ inodeBound %d "
+                             @"validation failed: %@ pathBound %d "
                              @"macho %d signature %d "
-                             @"inodeStillBound %d synced %d",
+                             @"stillBound %d synced %d",
                              destination.lastPathComponent,
-                             signedInodeBound, machoOK, signatureOK,
-                             inodeStillBound, synced);
+                             pathBound, machoOK, signatureOK,
+                             stillBound, synced);
             }
+            closeParentFd();
             restoreAndComplete(signError);
         });
     };
@@ -3204,18 +3323,29 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         memset(&destinationAtCap, 0, sizeof(destinationAtCap));
         struct stat backupAtCap;
         memset(&backupAtCap, 0, sizeof(backupAtCap));
+        // The signer may already have renamed its signed
+        // temp over the destination (new inode), so the
+        // entry is bound through the parent fd, not by
+        // published-inode identity; the backup still is.
         BOOL identitiesBound =
-            lstat(destination.fileSystemRepresentation,
-                  &destinationAtCap) == 0 &&
-            destinationAtCap.st_dev == publishedInfo.st_dev &&
-            destinationAtCap.st_ino == publishedInfo.st_ino &&
+            parentFd >= 0 &&
+            fstatat(parentFd,
+                    destination.lastPathComponent
+                        .fileSystemRepresentation,
+                    &destinationAtCap, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(destinationAtCap.st_mode) &&
+            destinationAtCap.st_nlink == 1 &&
             lstat(backup.fileSystemRepresentation,
                   &backupAtCap) == 0 &&
             backupAtCap.st_dev == backupIdentity.st_dev &&
             backupAtCap.st_ino == backupIdentity.st_ino;
         if (!identitiesBound ||
-            rename(destination.fileSystemRepresentation,
-                   quarantine.fileSystemRepresentation) != 0) {
+            renameat(parentFd,
+                     destination.lastPathComponent
+                         .fileSystemRepresentation,
+                     parentFd,
+                     quarantine.lastPathComponent
+                         .fileSystemRepresentation) != 0) {
             // Cannot isolate the path the signer may still
             // hold: do not restore over it. The claim is
             // still released by completion, so register the

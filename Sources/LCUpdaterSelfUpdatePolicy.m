@@ -144,3 +144,12 @@ BOOL LCUpdaterSelfUpdatePathIsUnderRoot(NSString *path,
     return [standardPath hasPrefix:
         [standardRoot stringByAppendingString:@"/"]];
 }
+
+BOOL LCUpdaterSignedFileAcceptable(BOOL pathBound,
+                                   BOOL regularFile,
+                                   long long linkCount,
+                                   BOOL machoOK,
+                                   BOOL signatureOK) {
+    return pathBound && regularFile && linkCount == 1 &&
+        machoOK && signatureOK;
+}
