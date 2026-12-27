@@ -3,6 +3,8 @@
 
 #import "LCUpdaterRangeDownloadPolicy.h"
 #import "LCUpdaterPreferenceStorage.h"
+#import <CoreFoundation/CoreFoundation.h>
+#import <math.h>
 
 NSString * const LCUpdaterMultiThreadDownloadDefaultsKey =
     @"LCAppUpdaterMultiThreadDownload";
@@ -295,4 +297,42 @@ LCUpdaterRangeChunkFailureAction LCUpdaterRangeChunkFailureDecide(
     // single connection is the last resort, not outright failure.
     // It surfaces the real error itself if it also fails.
     return LCUpdaterRangeChunkFallBackToSingle;
+}
+
+BOOL LCUpdaterRangeStrictInteger(id value, int64_t *outValue) {
+    if (![value isKindOfClass:[NSNumber class]] ||
+        CFGetTypeID((__bridge CFTypeRef)value) ==
+            CFBooleanGetTypeID()) {
+        return NO;
+    }
+    double number = [(NSNumber *)value doubleValue];
+    if (!isfinite(number) || number != floor(number) ||
+        number < (double)INT64_MIN ||
+        number >= 9223372036854775808.0) { // 2^63, above INT64_MAX
+        return NO;
+    }
+    if (outValue) {
+        *outValue = (int64_t)number;
+    }
+    return YES;
+}
+
+NSSet<NSNumber *> *LCUpdaterRangeCompletedChunkIndices(
+    id raw, NSUInteger planCount) {
+    if (![raw isKindOfClass:[NSArray class]] ||
+        planCount == 0 ||
+        [(NSArray *)raw count] > planCount) {
+        return nil;
+    }
+    NSMutableSet<NSNumber *> *indices = [NSMutableSet set];
+    for (id entry in (NSArray *)raw) {
+        int64_t index = 0;
+        if (!LCUpdaterRangeStrictInteger(entry, &index) ||
+            index < 0 || (uint64_t)index >= planCount ||
+            [indices containsObject:@(index)]) {
+            return nil;
+        }
+        [indices addObject:@(index)];
+    }
+    return [indices copy];
 }

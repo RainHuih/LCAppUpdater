@@ -72,6 +72,15 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterSyncPasswordIssue) {
 
 LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable password);
 
+/// Canonical (NFC) form of a sync password, or nil when the
+/// password has no UTF-8 form. Assessment, encryption and
+/// LCUpdaterSyncDeriveKeyData all use this form, so the same
+/// password typed with composed vs decomposed accents derives
+/// the same key on every device. Decryption additionally tries
+/// the exact typed form, so envelopes written before
+/// normalization under a decomposed password still open.
+NSString *_Nullable LCUpdaterSyncNormalizedPassword(NSString *_Nullable password);
+
 /// Encrypts `plaintext` into a JSON-compatible envelope dictionary:
 ///   { v: 1, kdf: "PBKDF2-HMAC-SHA256", iter: 600000,
 ///     salt: <base64 16 bytes>, iv: <base64 16 bytes>,
@@ -122,6 +131,14 @@ NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *env
 NSData *_Nullable LCUpdaterSyncDeriveKeyData(NSString *password, NSData *salt,
                                              NSUInteger iterations,
                                              NSError *_Nullable *_Nullable error);
+
+/// As above, but derives from the exact typed password with no
+/// Unicode normalization. Only for opening an envelope that may
+/// predate normalization; new envelopes must use the normalized
+/// derivation so composed/decomposed input converges.
+NSData *_Nullable LCUpdaterSyncDeriveKeyDataExact(NSString *password, NSData *salt,
+                                                  NSUInteger iterations,
+                                                  NSError *_Nullable *_Nullable error);
 
 /// Encrypts with previously derived 64-byte `keyData`, reusing the
 /// `salt` (16 bytes) and `iterations` the key was derived under, so

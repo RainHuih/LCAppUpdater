@@ -448,6 +448,56 @@ LCUpdaterResolveTargets(NSArray<LCUpdaterTargetSource *> *sources,
         }
     }
 
+    // A downloadable best that is merely Current must not
+    // hide a strictly higher version whose download is
+    // unavailable (locked/rejected) in another source:
+    // rank-first ordering reported "up to date" at 1.0
+    // while 2.0 existed but could not download. Surface
+    // the higher candidate as DownloadUnavailable instead
+    // of offering a same-version reinstall. (When the
+    // downloadable best is a real Update/Install it still
+    // wins: progress the user can take beats a locked
+    // higher version.)
+    if (bestCandidate &&
+        LCUpdaterDownloadRank(bestCandidate, bestSource) == 2 &&
+        installedVersion.length > 0 &&
+        (LCUpdaterVersionMatchesInstalled(
+             bestCandidate.version, bestCandidate.buildVersion,
+             installedVersion, installedBuildVersion) ||
+         LCUpdaterCandidateAliasMatchesInstalled(
+             bestCandidate, bestSource,
+             installedBundleIdentifier, installedVersion,
+             installedBuildVersion))) {
+        LCUpdaterTargetCandidate *higher = nil;
+        LCUpdaterTargetSource *higherSource = nil;
+        for (LCUpdaterTargetSource *source in sources) {
+            for (LCUpdaterTargetCandidate *candidate in
+                 source.candidates) {
+                if (candidate == bestCandidate ||
+                    LCUpdaterDownloadRank(candidate, source) != 1 ||
+                    !LCUpdaterVersionIsNumeric(candidate.version) ||
+                    LCUpdaterVersionCompare(
+                        candidate.version, candidate.buildVersion,
+                        bestCandidate.version,
+                        bestCandidate.buildVersion) !=
+                        NSOrderedDescending) {
+                    continue;
+                }
+                if (!higher ||
+                    LCUpdaterCompareTargetCandidates(
+                        candidate, higher, source,
+                        higherSource) == NSOrderedAscending) {
+                    higher = candidate;
+                    higherSource = source;
+                }
+            }
+        }
+        if (higher) {
+            bestCandidate = higher;
+            bestSource = higherSource;
+        }
+    }
+
     LCUpdaterTargetSource *metadata = LCUpdaterSelectMetadataSource(sources, bestSource);
     LCUpdaterApplyMetadata(resolution, metadata);
     if (!bestCandidate) {

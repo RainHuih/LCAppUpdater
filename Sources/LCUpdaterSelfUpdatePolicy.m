@@ -44,3 +44,103 @@ NSString *LCUpdaterAssetSHA256FromDigest(id digest) {
     }
     return nil;
 }
+
+static NSString *LCUpdaterSelfNormalizedHost(NSURL *url) {
+    NSString *host = url.host.lowercaseString ?: @"";
+    while ([host hasSuffix:@"."]) {
+        host = [host substringToIndex:host.length - 1];
+    }
+    return host;
+}
+
+static NSInteger LCUpdaterSelfEffectivePort(NSURL *url) {
+    if (url.port) {
+        return url.port.integerValue;
+    }
+    return [url.scheme.lowercaseString isEqualToString:@"https"]
+        ? 443 : 80;
+}
+
+BOOL LCUpdaterSelfRedirectOriginAllowed(NSURL *originalURL,
+                                        NSURL *targetURL) {
+    if (![originalURL isKindOfClass:[NSURL class]] ||
+        ![targetURL isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSString *fromScheme =
+        originalURL.scheme.lowercaseString;
+    NSString *toScheme = targetURL.scheme.lowercaseString;
+    NSString *fromHost = LCUpdaterSelfNormalizedHost(originalURL);
+    NSString *toHost = LCUpdaterSelfNormalizedHost(targetURL);
+    if (!fromHost.length || !toHost.length ||
+        targetURL.user.length || targetURL.password.length ||
+        (![toScheme isEqualToString:@"http"] &&
+         ![toScheme isEqualToString:@"https"])) {
+        return NO;
+    }
+    if ([fromScheme isEqualToString:@"http"]) {
+        if (![toHost isEqualToString:fromHost]) {
+            return NO;
+        }
+        NSInteger fromPort =
+            LCUpdaterSelfEffectivePort(originalURL);
+        NSInteger toPort = LCUpdaterSelfEffectivePort(targetURL);
+        if ([toScheme isEqualToString:@"http"]) {
+            return toPort == fromPort;
+        }
+        // https upgrade on the same host: default port or
+        // the configured port.
+        return toPort == 443 || toPort == fromPort;
+    }
+    if (![fromScheme isEqualToString:@"https"] ||
+        ![toScheme isEqualToString:@"https"]) {
+        return NO; // no downgrade, no exotic original
+    }
+    if ([fromHost isEqualToString:@"api.github.com"]) {
+        BOOL githubHost =
+            [toHost isEqualToString:@"github.com"] ||
+            [toHost isEqualToString:@"api.github.com"] ||
+            [toHost isEqualToString:@"codeload.github.com"] ||
+            [toHost hasSuffix:@".githubusercontent.com"];
+        return githubHost &&
+            LCUpdaterSelfEffectivePort(targetURL) == 443;
+    }
+    return YES;
+}
+
+BOOL LCUpdaterSelfUpdateDylibNameAllowed(NSString *fileName) {
+    NSString *name = fileName.lastPathComponent.lowercaseString;
+    if ([name isEqualToString:@"lcappupdater.dylib"]) {
+        return YES;
+    }
+    NSString *prefix = @"lcappupdater (";
+    NSString *suffix = @").dylib";
+    if (![name hasPrefix:prefix] || ![name hasSuffix:suffix] ||
+        name.length <= prefix.length + suffix.length) {
+        return NO;
+    }
+    NSString *digits = [name substringWithRange:
+        NSMakeRange(prefix.length,
+                    name.length - prefix.length - suffix.length)];
+    return [digits rangeOfCharacterFromSet:
+        [[NSCharacterSet decimalDigitCharacterSet]
+            invertedSet]].location == NSNotFound;
+}
+
+BOOL LCUpdaterSelfUpdatePathIsUnderRoot(NSString *path,
+                                       NSString *root) {
+    if (!path.length || !root.length) {
+        return NO;
+    }
+    NSString *standardPath =
+        path.stringByStandardizingPath.lowercaseString;
+    NSString *standardRoot =
+        root.stringByStandardizingPath.lowercaseString;
+    while (standardRoot.length > 1 &&
+           [standardRoot hasSuffix:@"/"]) {
+        standardRoot = [standardRoot
+            substringToIndex:standardRoot.length - 1];
+    }
+    return [standardPath hasPrefix:
+        [standardRoot stringByAppendingString:@"/"]];
+}

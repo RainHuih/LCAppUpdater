@@ -55,7 +55,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
 - (void)removeCacheAndRedirectBaseAtURL:(NSURL *)cacheURL;
 - (NSURL *)redirectBaseSidecarURLForCacheURL:(NSURL *)cacheURL;
 - (void)persistRedirectBase:(NSURL *)base
-              forCacheURL:(NSURL *)cacheURL;
+              forCacheURL:(NSURL *)cacheURL
+                    stamp:(NSDate * _Nullable)stamp;
 - (void)prepareStatus:(LCSourceStatus *)status forGitHubRepo:(LCGitHubRepo *)repo;
 - (NSDictionary<NSString *, NSString *> *)conditionalHeadersForURL:(NSURL *)url;
 - (void)storeValidatorsFromResponse:(NSHTTPURLResponse *)response forURL:(NSURL *)url;
@@ -633,6 +634,56 @@ static NSComparisonResult LCCompareSourceVersionsDescending(
     }
     return [b.downloadURL.absoluteString ?: @""
         compare:a.downloadURL.absoluteString ?: @""];
+}
+
+/// The highest version in a list, for latestVersion:
+/// versions are ordered newest-release-first (date, or
+/// GitHub API order), so firstObject is a later hotfix
+/// of an older line (1.9.1 after 2.0) as often as the
+/// newest version. latestVersion drives display and
+/// notification identity, so it must be the version
+/// maximum: numeric versions beat tags, then version/
+/// build, then release date, then list order.
+static LCSourceVersion *LCUpdaterLatestSourceVersion(
+    NSArray<LCSourceVersion *> *versions) {
+    LCSourceVersion *best = nil;
+    for (LCSourceVersion *candidate in versions ?: @[]) {
+        if (!best) {
+            best = candidate;
+            continue;
+        }
+        BOOL candidateNumeric =
+            LCUpdaterVersionIsNumeric(candidate.version);
+        BOOL bestNumeric =
+            LCUpdaterVersionIsNumeric(best.version);
+        if (candidateNumeric != bestNumeric) {
+            if (candidateNumeric) {
+                best = candidate;
+            }
+            continue;
+        }
+        if (candidateNumeric) {
+            NSComparisonResult order = LCCompareVersions(
+                candidate.version, candidate.buildVersion,
+                best.version, best.buildVersion);
+            if (order == NSOrderedDescending) {
+                best = candidate;
+                continue;
+            }
+            if (order == NSOrderedAscending) {
+                continue;
+            }
+        }
+        NSDate *candidateDate =
+            candidate.releaseDate ?: [NSDate distantPast];
+        NSDate *bestDate =
+            best.releaseDate ?: [NSDate distantPast];
+        if ([candidateDate compare:bestDate] ==
+            NSOrderedDescending) {
+            best = candidate;
+        }
+    }
+    return best;
 }
 
 static UIImage *LCDownsampledIconAtPath(NSString *path) {
@@ -4744,12 +4795,39 @@ static NSString *LCStripQueryMarker(NSString *text) {
                            encoding:NSUTF8StringEncoding
                               error:nil];
     }
-    NSURL *parsed = stored.length
-        ? [NSURL URLWithString:
-              [stored stringByTrimmingCharactersInSet:
-                  [NSCharacterSet
-                      whitespaceAndNewlineCharacterSet]]]
-        : nil;
+    // Sidecar format "<base>\n<cache stamp>": cache and
+    // sidecar are two files, so the pair is not atomic —
+    // a crash between the writes (or a failed sidecar
+    // write) left the previous fetch's base beside the
+    // new payload, resolving its relative URLs under the
+    // wrong location. The stamp is the cache mtime the
+    // writer persisted (fetch start); a mismatch means
+    // the sidecar belongs to another payload and is
+    // ignored. Legacy stamp-less sidecars still read.
+    NSString *baseText = nil;
+    if (stored.length) {
+        NSArray<NSString *> *lines = [stored
+            componentsSeparatedByString:@"\n"];
+        baseText = [lines.firstObject
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet
+                    whitespaceAndNewlineCharacterSet]];
+        if (lines.count > 1) {
+            double stamp = [lines[1] doubleValue];
+            NSDictionary *attributes =
+                [[NSFileManager defaultManager]
+                    attributesOfItemAtPath:cacheURL.path
+                                     error:nil];
+            NSDate *mtime =
+                attributes[NSFileModificationDate];
+            if (!(stamp > 0) || !mtime ||
+                fabs(mtime.timeIntervalSince1970 - stamp) > 1.0) {
+                baseText = nil;
+            }
+        }
+    }
+    NSURL *parsed = baseText.length
+        ? [NSURL URLWithString:baseText] : nil;
     // Re-run the strip/validate policy on the stored
     // value: a planted or corrupted sidecar can at most
     // name an http/https/file resolution base, never
@@ -4759,7 +4837,8 @@ static NSString *LCStripQueryMarker(NSString *text) {
 }
 
 - (void)persistRedirectBase:(NSURL *)base
-              forCacheURL:(NSURL *)cacheURL {
+              forCacheURL:(NSURL *)cacheURL
+                    stamp:(NSDate *)stamp {
     NSURL *sidecar =
         [self redirectBaseSidecarURLForCacheURL:cacheURL];
     if (!sidecar) {
@@ -4770,8 +4849,12 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                                   error:nil];
         return;
     }
-    [[base.absoluteString
-        dataUsingEncoding:NSUTF8StringEncoding]
+    NSString *text = stamp
+        ? [NSString stringWithFormat:@"%@\n%.6f",
+              base.absoluteString,
+              stamp.timeIntervalSince1970]
+        : base.absoluteString;
+    [[text dataUsingEncoding:NSUTF8StringEncoding]
         writeToURL:sidecar atomically:YES];
 }
 
@@ -5022,10 +5105,14 @@ static NSString *LCStripQueryMarker(NSString *text) {
                  ofItemAtPath:cacheURL.path
                         error:nil];
         }
-        if (redirectBase) {
-            [self persistRedirectBase:redirectBase
-                        forCacheURL:cacheURL];
-        }
+        // Always persist (nil removes): a nil base must
+        // not leave the previous fetch's sidecar paired
+        // with this payload.
+        [self persistRedirectBase:redirectBase
+                    forCacheURL:cacheURL
+                          stamp:fetchStart ?:
+                              [self modificationDateOfFileAtURL:
+                                  cacheURL]];
         return YES;
     }
 }
@@ -5416,7 +5503,8 @@ static NSString *LCStripQueryMarker(NSString *text) {
     // is display-only and fills in the latest version's label
     // only — never older rows, and never the expected size the
     // download is verified against.
-    LCSourceVersion *latest = versions.firstObject;
+    LCSourceVersion *latest =
+        LCUpdaterLatestSourceVersion(versions);
     if (latest && !latest.size && !latest.displaySize) {
         latest.displaySize =
             LCUpdaterDisplayDeclaredSizeFromDictionary(response);
@@ -5487,7 +5575,8 @@ static NSString *LCStripQueryMarker(NSString *text) {
             LCSafeString(dict[@"localizedDescription"]), 65536);
         app.iconURL = LCSafeURL(dict[@"iconURL"], baseURL) ?: LCSafeURL(dict[@"sourceicon"], baseURL) ?: LCSafeURL(dict[@"sourceIcon"], baseURL);
         app.versions = versions;
-        app.latestVersion = versions.firstObject;
+        app.latestVersion =
+            LCUpdaterLatestSourceVersion(versions);
         app.sourceName = name;
         app.sourceURL = identityURL;
         app.isGitHub = NO;
@@ -6753,7 +6842,8 @@ static NSString *LCStripQueryMarker(NSString *text) {
     app.bundleIdentifier = bound;
     app.developerName = repo.owner;
     app.versions = versions;
-    app.latestVersion = versions.firstObject;
+    app.latestVersion =
+            LCUpdaterLatestSourceVersion(versions);
     app.sourceName = [NSString stringWithFormat:@"GitHub · %@", repo.fullName];
     app.sourceURL = repo.pageURL;
     app.isGitHub = YES;
@@ -6779,11 +6869,80 @@ static NSString *LCStripQueryMarker(NSString *text) {
     return out;
 }
 
+/// Word tokens of a display/repo name, lowercased: split on
+/// non-alphanumerics and camelCase transitions, so
+/// "FooBar Pro" -> [foo, bar, pro]. Fuzzy binding judges
+/// containment on these boundaries, never raw substrings:
+/// repo "app" must not bind "Apple", repo "foo" must not
+/// bind "Foobar" as one word — but "Foo Bar" may bind
+/// "FooBar Pro".
+- (NSArray<NSString *> *)nameTokens:(NSString *)name {
+    NSString *text = LCSafeString(name);
+    NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    NSMutableString *current = [NSMutableString string];
+    NSCharacterSet *keep = [NSCharacterSet alphanumericCharacterSet];
+    NSCharacterSet *upper = [NSCharacterSet uppercaseLetterCharacterSet];
+    NSCharacterSet *lower = [NSCharacterSet lowercaseLetterCharacterSet];
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (![keep characterIsMember:c]) {
+            if (current.length) {
+                [tokens addObject:current.lowercaseString];
+                [current setString:@""];
+            }
+            continue;
+        }
+        if (current.length && [upper characterIsMember:c]) {
+            unichar prev = [text characterAtIndex:i - 1];
+            BOOL nextLower = i + 1 < text.length &&
+                [lower characterIsMember:
+                    [text characterAtIndex:i + 1]];
+            // foo|Bar and FOO|Bar boundaries.
+            if ([lower characterIsMember:prev] ||
+                ([upper characterIsMember:prev] && nextLower)) {
+                [tokens addObject:current.lowercaseString];
+                [current setString:@""];
+            }
+        }
+        [current appendFormat:@"%C", c];
+    }
+    if (current.length) {
+        [tokens addObject:current.lowercaseString];
+    }
+    return tokens;
+}
+
+/// YES when `needle` tokens occur as a contiguous run in
+/// `haystack` tokens (whole words only).
+- (BOOL)tokens:(NSArray<NSString *> *)haystack
+    containRun:(NSArray<NSString *> *)needle {
+    if (needle.count == 0 || needle.count > haystack.count) {
+        return NO;
+    }
+    for (NSUInteger start = 0;
+         start + needle.count <= haystack.count; start++) {
+        BOOL match = YES;
+        for (NSUInteger i = 0; i < needle.count; i++) {
+            if (![haystack[start + i] isEqualToString:needle[i]]) {
+                match = NO;
+                break;
+            }
+        }
+        if (match) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (NSString *)suggestedBundleIdentifierForRepo:(LCGitHubRepo *)repo installed:(NSArray<LCInstalledApp *> *)installed {
-    NSString *target = [self normalizedName:repo.displayName.length ? repo.displayName : repo.repo];
+    NSString *targetName =
+        repo.displayName.length ? repo.displayName : repo.repo;
+    NSString *target = [self normalizedName:targetName];
     if (target.length == 0) {
         return nil;
     }
+    NSArray<NSString *> *targetTokens = [self nameTokens:targetName];
     LCInstalledApp *exact = nil;
     NSMutableArray<LCInstalledApp *> *fuzzy = [NSMutableArray array];
     for (LCInstalledApp *app in installed) {
@@ -6796,8 +6955,28 @@ static NSString *LCStripQueryMarker(NSString *text) {
                 return nil;
             }
             exact = app;
-        } else if ((name.length && ([name containsString:target] || [target containsString:name])) ||
-                   (last.length && ([last containsString:target] || [target containsString:last]))) {
+            continue;
+        }
+        // Fuzzy: minimum length on BOTH sides and whole-word
+        // containment. A short repo name ("app", "ios", "x")
+        // is a substring of half the installed list; binding
+        // it to the sole fuzzy hit attached updates to the
+        // wrong app. Exact matches above stay allowed at
+        // any length.
+        if (target.length < 4) {
+            continue;
+        }
+        NSArray<NSString *> *nameTokens =
+            [self nameTokens:app.displayName];
+        NSArray<NSString *> *lastTokens =
+            [self nameTokens:lastComponent];
+        BOOL nameHit = name.length >= 4 &&
+            ([self tokens:nameTokens containRun:targetTokens] ||
+             [self tokens:targetTokens containRun:nameTokens]);
+        BOOL lastHit = last.length >= 4 &&
+            ([self tokens:lastTokens containRun:targetTokens] ||
+             [self tokens:targetTokens containRun:lastTokens]);
+        if (nameHit || lastHit) {
             [fuzzy addObject:app];
         }
     }

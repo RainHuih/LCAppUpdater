@@ -379,18 +379,25 @@ static BOOL LCKeychainWriteAccount(NSString *account,
     return status == errSecSuccess;
 }
 
-// Guarded by LCUDIDLock.
+// Guarded by LCUDIDLock. g*Retryable marks a resolution that
+// failed transiently (Keychain unreadable, or a legacy copy
+// that could not migrate yet): the cached value serves this
+// read, but the next read re-resolves instead of pinning a
+// nil/stale value for the whole process lifetime.
 static __strong NSString *gCachedDeviceUDID;
 static BOOL gDeviceUDIDLoaded;
+static BOOL gDeviceUDIDRetryable;
 static __strong NSString *gCachedPendingDeviceUDID;
 static BOOL gPendingDeviceUDIDLoaded;
+static BOOL gPendingDeviceUDIDRetryable;
 
 static NSString *LCUDIDRead(NSString *account,
                             NSString *legacyKey,
                             __strong NSString **cache,
-                            BOOL *loaded) {
+                            BOOL *loaded,
+                            BOOL *retryable) {
     @synchronized (LCUDIDLock()) {
-        if (*loaded) {
+        if (*loaded && !*retryable) {
             return *cache;
         }
         NSUserDefaults *defaults =
@@ -406,33 +413,83 @@ static NSString *LCUDIDRead(NSString *account,
                 legacy = nil;
             }
         }
+        // An empty/whitespace defaults value is a clear
+        // tombstone: the user cleared the UDID but the
+        // Keychain delete failed (see LCUDIDWrite).
+        BOOL tombstone =
+            [legacyRaw isKindOfClass:[NSString class]] && !legacy;
         OSStatus readStatus = errSecSuccess;
         NSString *keychain =
             LCKeychainReadAccount(account, &readStatus);
-        NSString *resolved = keychain ?: legacy;
-        if (legacyRaw) {
-            // Migrate, then delete the plaintext copy in
-            // all cases: it must not survive in defaults
-            // (and every backup of it) because the Keychain
-            // happened to be unavailable once. A failed
-            // write keeps the value in memory for this
-            // process and logs the status only.
-            if (legacy && ![legacy isEqualToString:keychain]) {
+        BOOL readFailed = readStatus != errSecSuccess &&
+            readStatus != errSecItemNotFound;
+        NSString *resolved = nil;
+        BOOL retry = NO;
+        if (tombstone) {
+            // Never resurrect a cleared UDID. Retry the
+            // delete; keep the tombstone until it succeeds.
+            OSStatus deleteStatus = errSecSuccess;
+            if (LCKeychainWriteAccount(account, nil,
+                                       &deleteStatus)) {
+                [defaults removeObjectForKey:legacyKey];
+            } else {
+                retry = YES;
+            }
+            resolved = nil;
+        } else if (legacy) {
+            // A defaults copy is the newer write (a legacy
+            // save, or a migration that never landed), so it
+            // wins over any differing Keychain copy AND is
+            // what this process caches: resolving to the
+            // Keychain value while writing legacy over it
+            // flipped the UDID on the next launch. Migrate,
+            // and only delete the plaintext copy once the
+            // Keychain holds the same value — deleting it
+            // after a failed write (or a transient read
+            // failure) destroyed the only copy.
+            resolved = legacy;
+            if ([legacy isEqualToString:keychain]) {
+                [defaults removeObjectForKey:legacyKey];
+            } else if (readFailed) {
+                // Keychain state unknown: do not write over
+                // a copy we could not read, do not delete
+                // legacy; retry on the next read.
+                retry = YES;
+            } else {
                 OSStatus writeStatus = errSecSuccess;
-                if (!LCKeychainWriteAccount(account, legacy,
-                                            &writeStatus)) {
+                if (LCKeychainWriteAccount(account, legacy,
+                                           &writeStatus)) {
+                    [defaults removeObjectForKey:legacyKey];
+                } else {
+                    retry = YES;
                     LCUpdaterLog(
                         @"Device UDID: Keychain migration "
-                        @"failed (OSStatus %d); plaintext "
-                        @"defaults copy removed, value kept "
-                        @"for this process only",
+                        @"failed (OSStatus %d); defaults "
+                        @"copy kept for retry",
                         (int)writeStatus);
                 }
             }
-            [defaults removeObjectForKey:legacyKey];
+        } else {
+            if (legacyRaw &&
+                ![legacyRaw isKindOfClass:[NSString class]]) {
+                // Malformed legacy value: not a UDID, drop it.
+                [defaults removeObjectForKey:legacyKey];
+            }
+            resolved = keychain;
+            if (!keychain && readFailed) {
+                // Transient failure with no legacy copy:
+                // caching this nil as loaded lost the UDID
+                // for the whole process. Retry next read.
+                retry = YES;
+                LCUpdaterLog(
+                    @"Device UDID: Keychain read failed "
+                    @"(OSStatus %d); will retry on next read",
+                    (int)readStatus);
+            }
         }
         *cache = [resolved copy];
         *loaded = YES;
+        *retryable = retry;
         return *cache;
     }
 }
@@ -441,7 +498,8 @@ static void LCUDIDWrite(NSString *account,
                         NSString *legacyKey,
                         NSString *value,
                         __strong NSString **cache,
-                        BOOL *loaded) {
+                        BOOL *loaded,
+                        BOOL *retryable) {
     NSString *trimmed = [value
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -450,47 +508,68 @@ static void LCUDIDWrite(NSString *account,
     }
     @synchronized (LCUDIDLock()) {
         OSStatus writeStatus = errSecSuccess;
-        if (!LCKeychainWriteAccount(account, trimmed,
-                                    &writeStatus)) {
+        BOOL written = LCKeychainWriteAccount(account, trimmed,
+                                              &writeStatus);
+        NSUserDefaults *defaults =
+            [NSUserDefaults standardUserDefaults];
+        if (written) {
+            [defaults removeObjectForKey:legacyKey];
+        } else if (!trimmed) {
+            // Clear whose Keychain delete failed: leave an
+            // empty tombstone so the old UDID is not
+            // resurrected next launch (LCUDIDRead retries
+            // the delete and keeps reporting cleared).
+            [defaults setObject:@"" forKey:legacyKey];
+            LCUpdaterLog(
+                @"Device UDID: Keychain delete failed "
+                @"(OSStatus %d); clear tombstone saved",
+                (int)writeStatus);
+        } else {
             // No plaintext fallback, ever. The in-memory
             // cache still serves this process; the next
             // launch re-asks (re-enterable) instead of
-            // reading a UDID out of a defaults backup.
+            // reading a UDID out of a defaults backup. Drop
+            // any stale legacy copy so it cannot win over
+            // the Keychain copy on the next launch.
+            [defaults removeObjectForKey:legacyKey];
             LCUpdaterLog(
                 @"Device UDID: Keychain write failed "
                 @"(OSStatus %d); kept for this process only, "
                 @"not written to UserDefaults",
                 (int)writeStatus);
         }
-        [[NSUserDefaults standardUserDefaults]
-            removeObjectForKey:legacyKey];
         *cache = [trimmed copy];
         *loaded = YES;
+        *retryable = NO;
     }
 }
 
 NSString *LCUpdaterDeviceUDIDRead(void) {
     return LCUDIDRead(kDeviceUDIDAccount,
                       kLegacyDeviceUDIDDefaultsKey,
-                      &gCachedDeviceUDID, &gDeviceUDIDLoaded);
+                      &gCachedDeviceUDID, &gDeviceUDIDLoaded,
+                      &gDeviceUDIDRetryable);
 }
 
 void LCUpdaterDeviceUDIDWrite(NSString *udid) {
     LCUDIDWrite(kDeviceUDIDAccount,
                 kLegacyDeviceUDIDDefaultsKey, udid,
-                &gCachedDeviceUDID, &gDeviceUDIDLoaded);
+                &gCachedDeviceUDID, &gDeviceUDIDLoaded,
+                &gDeviceUDIDRetryable);
 }
 
 NSString *LCUpdaterPendingDeviceUDIDRead(void) {
     return LCUDIDRead(kPendingDeviceUDIDAccount,
                       kLegacyPendingDeviceUDIDDefaultsKey,
                       &gCachedPendingDeviceUDID,
-                      &gPendingDeviceUDIDLoaded);
+                      &gPendingDeviceUDIDLoaded,
+                      &gPendingDeviceUDIDRetryable);
 }
 
 void LCUpdaterPendingDeviceUDIDWrite(NSString *udid) {
     LCUDIDWrite(kPendingDeviceUDIDAccount,
                 kLegacyPendingDeviceUDIDDefaultsKey, udid,
                 &gCachedPendingDeviceUDID,
-                &gPendingDeviceUDIDLoaded);
+                &gPendingDeviceUDIDLoaded,
+                &gPendingDeviceUDIDRetryable);
 }

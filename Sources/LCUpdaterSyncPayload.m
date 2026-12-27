@@ -79,11 +79,65 @@ static NSString *_Nullable LCTrimmedIdentifier(id _Nullable value, NSUInteger ma
 
 /// Lowercase alphanumeric-only form, so `access_token`, `accessToken`
 /// and `Access-Token` all normalize to the same sensitive name.
+/// Percent-encoding, compatibility forms (fullwidth), zero-width
+/// separators, diacritics, common Cyrillic/Greek homoglyphs and
+/// leet digits are folded first: `api%6bey`, a fullwidth spelling,
+/// or `t0ken` must not smuggle a credential name past the scan
+/// merely by changing its spelling.
 static NSString *LCNormalizedKey(NSString *key) {
-    NSMutableString *normalized = [NSMutableString stringWithCapacity:key.length];
-    NSString *lower = [key lowercaseString];
+    NSString *decoded = key ?: @"";
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSString *next = [decoded stringByRemovingPercentEncoding];
+        if (!next || [next isEqualToString:decoded]) {
+            break;
+        }
+        decoded = next;
+    }
+    decoded = [decoded decomposedStringWithCompatibilityMapping] ?: decoded;
+    decoded = [decoded stringByApplyingTransform:
+                           NSStringTransformStripDiacritics
+                                         reverse:NO] ?: decoded;
+    NSString *lower = [decoded lowercaseString];
+    NSMutableString *normalized =
+        [NSMutableString stringWithCapacity:lower.length];
     for (NSUInteger i = 0; i < lower.length; i++) {
         unichar c = [lower characterAtIndex:i];
+        switch (c) {
+            // Cyrillic / Greek homoglyphs of Latin letters.
+            case 0x0430: case 0x03B1: c = 'a'; break;
+            case 0x0435: case 0x03B5: c = 'e'; break;
+            case 0x043E: case 0x03BF: case 0x03C6: c = 'o'; break;
+            case 0x0440: case 0x03C1: c = 'p'; break;
+            case 0x0441: c = 'c'; break;
+            case 0x0445: case 0x03C7: case 0x03BE: c = 'x'; break;
+            case 0x0443: case 0x03B3: case 0x03C8: c = 'y'; break;
+            case 0x0456: case 0x03B9: c = 'i'; break;
+            case 0x0458: c = 'j'; break;
+            case 0x0455: case 0x03C3: case 0x03C2: c = 's'; break;
+            case 0x04BB: c = 'h'; break;
+            case 0x03C4: c = 't'; break;
+            case 0x03BD: c = 'v'; break;
+            case 0x03BA: c = 'k'; break;
+            case 0x03BC: case 0x03C5: c = 'u'; break;
+            case 0x03B2: c = 'b'; break;
+            case 0x03B7: case 0x03C0: c = 'n'; break;
+            case 0x03C9: c = 'w'; break;
+            case 0x03BB: c = 'l'; break;
+            case 0x03B4: c = 'd'; break;
+            case 0x03B6: c = 'z'; break;
+            // Leet spellings of credential names.
+            case '0': c = 'o'; break;
+            case '1': c = 'i'; break;
+            case '3': c = 'e'; break;
+            case '4': c = 'a'; break;
+            case '5': c = 's'; break;
+            case '7': c = 't'; break;
+            case '8': c = 'b'; break;
+            case '@': c = 'a'; break;
+            case '$': c = 's'; break;
+            case '!': c = 'i'; break;
+            default: break;
+        }
         if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
             [normalized appendFormat:@"%C", c];
         }
@@ -393,6 +447,43 @@ static BOOL LCStringContainsURLCredential(NSString *string,
     return LCStringContainsURLCredentialDepth(string, kind, 0);
 }
 
+/// YES when a dictionary KEY itself carries a credential: a
+/// URL with userinfo/sensitive parameters used as a key, or a
+/// recognizable bare credential (provider key / token prefixes,
+/// a JWT, a PEM header). Sensitive key NAMES are handled by
+/// LCIsSensitiveKey; this covers the credential riding in the
+/// key string while its value looks innocent.
+static BOOL LCKeyCarriesCredential(NSString *key, NSString *kind) {
+    if (LCStringContainsURLCredential(key, kind)) {
+        return YES;
+    }
+    NSString *trimmed = [key
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *lower = trimmed.lowercaseString;
+    for (NSString *prefix in @[
+             @"sk-", @"sk_live_", @"sk_test_", @"ghp_", @"gho_",
+             @"ghu_", @"ghs_", @"ghr_", @"github_pat_", @"akia",
+             @"xoxb-", @"xoxp-", @"xoxa-", @"xoxs-", @"AIza",
+             @"-----begin", @"bearer ",
+         ]) {
+        if ([lower hasPrefix:prefix.lowercaseString] &&
+            trimmed.length > prefix.length + 8) {
+            return YES;
+        }
+    }
+    // JWT: three base64url segments, header segment decodes to
+    // JSON naming an alg; the eyJ prefix alone is the practical
+    // marker used by every issuer.
+    NSArray<NSString *> *segments =
+        [trimmed componentsSeparatedByString:@"."];
+    if (segments.count == 3 && [trimmed hasPrefix:@"eyJ"] &&
+        trimmed.length >= 40) {
+        return YES;
+    }
+    return NO;
+}
+
 /// Recursive JSON-value sanitizer. Sets *ok to NO (and returns nil)
 /// for non-JSON values or cap violations; sensitive dictionary keys
 /// are stripped silently at any depth.
@@ -461,7 +552,8 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
                 *ok = NO;
                 return nil;
             }
-            if (LCIsSensitiveKey((NSString *)key, kind)) {
+            if (LCIsSensitiveKey((NSString *)key, kind) ||
+                LCKeyCarriesCredential((NSString *)key, kind)) {
                 continue;
             }
             id clean = LCSanitizedValue(dictionary[key], kind, depth + 1, ok);
@@ -1711,4 +1803,77 @@ BOOL LCUpdaterSyncPendingCleanupShouldRetry(
     return LCUpdaterSyncPendingCleanupStateFor(
                pendingCleanupGistId, storedGistId, verifyFailed) ==
            LCUpdaterSyncPendingCleanupRetry;
+}
+
+BOOL LCUpdaterSyncTranslationValueHasUnknownProvider(
+    NSDictionary<NSString *, id> *value,
+    NSArray<NSString *> *knownProviders) {
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSSet<NSString *> *known =
+        [NSSet setWithArray:knownProviders ?: @[]];
+    id provider = value[@"provider"];
+    if ([provider isKindOfClass:[NSString class]] &&
+        [(NSString *)provider length] > 0 &&
+        ![known containsObject:provider]) {
+        return YES;
+    }
+    id providers = value[@"providers"];
+    if ([providers isKindOfClass:[NSDictionary class]]) {
+        for (id candidate in (NSDictionary *)providers) {
+            if (![candidate isKindOfClass:[NSString class]] ||
+                ![known containsObject:candidate]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+BOOL LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+    NSDictionary<NSString *, id> *value) {
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSDictionary<NSString *, NSSet<NSString *> *> *known = @{
+        @"entryMode" : [NSSet setWithArray:@[
+            @"sourcesOverlay", @"sourcesOverlayHideTweaks",
+            @"nativeTab", @"replaceSources", @"floating",
+        ]],
+        @"browseLayout" : [NSSet setWithArray:@[
+            @"list", @"grid4", @"grid3", @"cards",
+        ]],
+        @"browseSort" : [NSSet setWithArray:@[
+            @"default", @"recent", @"name",
+        ]],
+    };
+    for (NSString *field in known) {
+        id stored = value[field];
+        if ([stored isKindOfClass:[NSString class]] &&
+            [(NSString *)stored length] > 0 &&
+            ![known[field] containsObject:stored]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+NSDictionary<NSString *, id> *LCUpdaterSyncValueByPreservingUnknownFields(
+    NSDictionary<NSString *, id> *value,
+    NSDictionary<NSString *, id> *remoteValue,
+    NSSet<NSString *> *knownKeys) {
+    NSMutableDictionary<NSString *, id> *result =
+        [NSMutableDictionary dictionary];
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        [result addEntriesFromDictionary:value];
+    }
+    if ([remoteValue isKindOfClass:[NSDictionary class]]) {
+        for (NSString *key in remoteValue) {
+            if (![knownKeys containsObject:key] && !result[key]) {
+                result[key] = remoteValue[key];
+            }
+        }
+    }
+    return [result copy];
 }

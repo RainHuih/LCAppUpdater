@@ -31,4 +31,51 @@ BOOL LCUpdaterIsSHA256HexString(NSString * _Nullable value);
 /// checked at install time.
 NSString * _Nullable LCUpdaterAssetSHA256FromDigest(id _Nullable digest);
 
+/// Redirect origin confinement for self-update/tweak
+/// downloads, judged against the ORIGINAL request (not
+/// just the previous hop, so a chain cannot leave and
+/// sneak back):
+/// - an http original (a configured local source) may
+///   only redirect within its own host (same port for
+///   http, 443/same port for an https upgrade): the
+///   cleartext response is unauthenticated, so a
+///   cross-host hop — even to https — lets a LAN
+///   attacker swap the payload for one from a host the
+///   user never configured;
+/// - an https://api.github.com original may only land
+///   on https GitHub asset hosts (github.com,
+///   api.github.com, codeload.github.com,
+///   *.githubusercontent.com) on port 443;
+/// - an https original never downgrades to http;
+/// - userinfo in the target is always refused.
+/// Other https cross-host hops (CDNs) stay allowed; the
+/// caller still applies the shared redirect policy and
+/// the public-DNS check. Residual: NSURLSession
+/// re-resolves at connect time, so a TTL-0 DNS rebind
+/// between that check and the connect cannot be pinned
+/// with the public session API — for https the TLS
+/// certificate still binds the hostname, which is what
+/// confines the payload; the http case is confined by
+/// the same-host rule above.
+BOOL LCUpdaterSelfRedirectOriginAllowed(
+    NSURL * _Nullable originalURL,
+    NSURL * _Nullable targetURL);
+
+/// YES only for the plugin's own file name, allowing the
+/// importer's duplicate suffix: "LCAppUpdater.dylib" or
+/// "LCAppUpdater (<digits>).dylib" (any letter case).
+/// A mere LCAppUpdater prefix (LCAppUpdaterEvil.dylib, a
+/// guest app's copy) is not the self-update target.
+BOOL LCUpdaterSelfUpdateDylibNameAllowed(
+    NSString * _Nullable fileName);
+
+/// YES when `path` sits strictly under `root` (component
+/// boundary, standardized, case-insensitive for APFS).
+/// A path merely containing a "Tweaks" component
+/// somewhere (a guest container) is not under the host
+/// Tweaks root.
+BOOL LCUpdaterSelfUpdatePathIsUnderRoot(
+    NSString * _Nullable path,
+    NSString * _Nullable root);
+
 NS_ASSUME_NONNULL_END

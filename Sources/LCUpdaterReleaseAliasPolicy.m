@@ -1360,6 +1360,32 @@ void LCUpdaterRecordInstalledReleaseAlias(
                 LCUpdaterReleaseAliasesDefaultsKey];
         }
         changed = ![updated isEqualToDictionary:previous ?: @{}];
+        // A proven install from this source supersedes an
+        // older unlink tombstone for it: the user
+        // deliberately installed from the source again, so
+        // the stale tombstone must not keep blocking
+        // attribution for the fresh alias.
+        NSDictionary *previousTombstones =
+            LCUpdaterStoredAliasDictionary(
+                LCUpdaterReleaseAliasUnlinkedDefaultsKey);
+        if (previousTombstones.count) {
+            NSDictionary *cleared =
+                LCUpdaterReleaseAliasTombstonesClearing(
+                    previousTombstones,
+                    installedBundleIdentifier, sourceKey);
+            if (![cleared isEqualToDictionary:
+                      previousTombstones]) {
+                if (cleared.count) {
+                    [defaults setObject:cleared
+                                 forKey:
+                        LCUpdaterReleaseAliasUnlinkedDefaultsKey];
+                } else {
+                    [defaults removeObjectForKey:
+                        LCUpdaterReleaseAliasUnlinkedDefaultsKey];
+                }
+                changed = YES;
+            }
+        }
     }
     if (changed) {
         LCUpdaterPostInstalledReleaseAliasDidChange();

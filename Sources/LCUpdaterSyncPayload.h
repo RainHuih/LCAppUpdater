@@ -445,4 +445,30 @@ BOOL LCUpdaterSyncPendingCleanupShouldRetryIds(
     NSArray<NSString *> *_Nullable pendingIds,
     NSString *_Nullable storedGistId, BOOL verifyFailed);
 
+/// YES when a translation blob names a provider this build does
+/// not know, either as the selected provider or in `providers`.
+/// Applying such a blob as a known provider would clear the
+/// known providers' keys/models and then push the degraded blob
+/// back, deleting the future provider's key/model from the cloud.
+BOOL LCUpdaterSyncTranslationValueHasUnknownProvider(
+    NSDictionary<NSString *, id> *_Nullable value,
+    NSArray<NSString *> *_Nullable knownProviders);
+
+/// YES when a UI-prefs blob carries an enum value this build
+/// does not know (entryMode / browseLayout / browseSort).
+/// Legacy spellings this build migrates are known; a future
+/// spelling must be preserved, not normalized to the default
+/// and pushed back over the future device's choice.
+BOOL LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+    NSDictionary<NSString *, id> *_Nullable value);
+
+/// `value` plus any fields of `remoteValue` whose keys are not
+/// in `knownKeys` and not already present: future fields ride
+/// through a local edit of a singleton blob instead of being
+/// dropped by this build's collect/apply reconstruction.
+NSDictionary<NSString *, id> *LCUpdaterSyncValueByPreservingUnknownFields(
+    NSDictionary<NSString *, id> *_Nullable value,
+    NSDictionary<NSString *, id> *_Nullable remoteValue,
+    NSSet<NSString *> *_Nullable knownKeys);
+
 NS_ASSUME_NONNULL_END

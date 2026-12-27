@@ -167,6 +167,18 @@ static BOOL LCConstantTimeEqual(NSData *a, NSData *b) {
     return diff == 0;
 }
 
+NSString *_Nullable LCUpdaterSyncNormalizedPassword(NSString *_Nullable password) {
+    if (![password isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *normalized =
+        [password precomposedStringWithCanonicalMapping] ?: password;
+    if (![normalized dataUsingEncoding:NSUTF8StringEncoding]) {
+        return nil;
+    }
+    return normalized;
+}
+
 /// Derives the full 64 bytes of key material. Caller owns wiping
 /// the returned mutable copy when it is no longer needed.
 static NSMutableData *_Nullable LCDeriveKeyDataInternal(NSString *password,
@@ -615,6 +627,17 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
         return assessment;
     }
 
+    // Assess the canonical form that derivation will use:
+    // composed and decomposed spellings of one password must
+    // score (and length-check) identically on every device.
+    password = LCUpdaterSyncNormalizedPassword(password);
+    if (!password) {
+        assessment.score = 0;
+        assessment.issues = LCUpdaterSyncPasswordIssueInvalidCharacters;
+        assessment.issueCodes = @[ @"invalidCharacters" ];
+        assessment.acceptable = NO;
+        return assessment;
+    }
     // An unpaired surrogate has no UTF-8 form and can never
     // derive a key; reject it up front instead of letting
     // the substring/append scans below split surrogate pairs
@@ -1001,9 +1024,9 @@ static NSData *_Nullable LCDecryptWithKeyData(
     return plaintext;
 }
 
-NSData *_Nullable LCUpdaterSyncDeriveKeyData(NSString *password, NSData *salt,
-                                             NSUInteger iterations,
-                                             NSError *_Nullable *_Nullable error) {
+static NSData *_Nullable LCDeriveKeyDataPublic(NSString *password, NSData *salt,
+                                               NSUInteger iterations,
+                                               NSError *_Nullable *_Nullable error) {
     if (![password isKindOfClass:[NSString class]] || password.length == 0 ||
         password.length > kSyncCryptoMaxPasswordCharacters ||
         ![salt isKindOfClass:[NSData class]] || salt.length != kSyncCryptoSaltLength) {
@@ -1026,6 +1049,24 @@ NSData *_Nullable LCUpdaterSyncDeriveKeyData(NSString *password, NSData *salt,
     NSData *keyData = [derived copy];
     LCWipe(derived.mutableBytes, derived.length);
     return keyData;
+}
+
+NSData *_Nullable LCUpdaterSyncDeriveKeyData(NSString *password, NSData *salt,
+                                             NSUInteger iterations,
+                                             NSError *_Nullable *_Nullable error) {
+    NSString *normalized = LCUpdaterSyncNormalizedPassword(password);
+    if (!normalized) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+                   @"Sync key derivation arguments are invalid.");
+        return nil;
+    }
+    return LCDeriveKeyDataPublic(normalized, salt, iterations, error);
+}
+
+NSData *_Nullable LCUpdaterSyncDeriveKeyDataExact(NSString *password, NSData *salt,
+                                                  NSUInteger iterations,
+                                                  NSError *_Nullable *_Nullable error) {
+    return LCDeriveKeyDataPublic(password, salt, iterations, error);
 }
 
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptDataWithKeyData(
@@ -1073,7 +1114,8 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptDataWithIterations(
                    @"Sync timestamp is invalid.");
         return nil;
     }
-    if (password.length > kSyncCryptoMaxPasswordCharacters) {
+    password = LCUpdaterSyncNormalizedPassword(password);
+    if (!password || password.length > kSyncCryptoMaxPasswordCharacters) {
         LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync password is too long.");
         return nil;
@@ -1116,8 +1158,11 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncEncryptData(
 NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *envelope,
                                                NSString *password,
                                                NSError *_Nullable *_Nullable error) {
+    // Raw length may exceed the cap only through decomposed
+    // spellings that normalize under it; bound the raw input
+    // anyway so normalization never scans a pasted megabyte.
     if (![password isKindOfClass:[NSString class]] || password.length == 0 ||
-        password.length > kSyncCryptoMaxPasswordCharacters) {
+        password.length > 4 * kSyncCryptoMaxPasswordCharacters) {
         LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
                    @"Sync password is invalid.");
         return nil;
@@ -1127,8 +1172,15 @@ NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *env
     if (!LCParseEnvelope(envelope, &scalars, &salt, NULL, NULL, NULL, NULL, error)) {
         return nil;
     }
+    NSString *normalized = LCUpdaterSyncNormalizedPassword(password);
+    if (!normalized ||
+        normalized.length > kSyncCryptoMaxPasswordCharacters) {
+        LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorInvalidArgument,
+                   @"Sync password is invalid.");
+        return nil;
+    }
     NSMutableData *keyData =
-        LCDeriveKeyDataInternal(password, salt, scalars.iterations);
+        LCDeriveKeyDataInternal(normalized, salt, scalars.iterations);
     if (!keyData) {
         LCSyncCryptoSetError(error, LCUpdaterSyncCryptoErrorCryptoFailure,
                    @"Sync key derivation failed.");
@@ -1137,5 +1189,18 @@ NSData *_Nullable LCUpdaterSyncDecryptEnvelope(NSDictionary<NSString *, id> *env
     NSData *plaintext = LCDecryptWithKeyData(envelope, keyData, salt,
                                              scalars.iterations, error);
     LCWipe(keyData.mutableBytes, keyData.length);
+    if (!plaintext && ![normalized isEqualToString:password] &&
+        password.length <= kSyncCryptoMaxPasswordCharacters) {
+        // Envelope written before normalization under the exact
+        // (decomposed) spelling: try it before giving up, so
+        // normalization never locks out an existing copy.
+        NSMutableData *exactKey =
+            LCDeriveKeyDataInternal(password, salt, scalars.iterations);
+        if (exactKey) {
+            plaintext = LCDecryptWithKeyData(envelope, exactKey, salt,
+                                             scalars.iterations, error);
+            LCWipe(exactKey.mutableBytes, exactKey.length);
+        }
+    }
     return plaintext;
 }

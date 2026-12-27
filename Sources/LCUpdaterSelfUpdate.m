@@ -94,7 +94,17 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     // shared policy refuses every downgrade, same-host
     // included), or land on a public name resolving into
     // the LAN (DNS rebinding).
-    if (!LCUpdaterHTTPRedirectAllowed(
+    // Origin confinement against the ORIGINAL request on
+    // top of the shared hop policy + DNS check: an http
+    // (local) source cannot redirect cross-host to swap
+    // the payload, and an api.github.com request cannot
+    // land off GitHub's asset hosts. The DNS check alone
+    // is TOCTOU (NSURLSession re-resolves at connect);
+    // https hops stay bound by the TLS hostname, http
+    // hops by the same-host rule.
+    if (!LCUpdaterSelfRedirectOriginAllowed(
+            task.originalRequest.URL, request.URL) ||
+        !LCUpdaterHTTPRedirectAllowed(
             response.URL ?: task.originalRequest.URL,
             request.URL) ||
         !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
@@ -832,70 +842,85 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         loaded = [NSString stringWithUTF8String:info.dli_fname];
     }
     NSFileManager *fm = [NSFileManager defaultManager];
-    // The loaded image is the copy LiveContainer actually runs,
-    // whatever it was renamed to on import (LCAppUpdater
-    // (1).dylib). It wins over any exact-name candidate: a
-    // stale LCAppUpdater.dylib left beside the renamed loaded
-    // copy must not receive the update while the running copy
-    // stays old. Only a loaded path under a Tweaks root counts
-    // — an injected copy inside a guest app is not installable.
-    if (loaded.length &&
-        [loaded.lowercaseString containsString:@"/tweaks/"] &&
-        [fm fileExistsAtPath:loaded]) {
-        return loaded;
-    }
-    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-    if (loaded.length) {
-        [candidates addObject:loaded];
-    }
-    [candidates addObject:[LCUpdaterHomePath() stringByAppendingPathComponent:@"Documents/Tweaks/LCAppUpdater.dylib"]];
-    NSString *group = LCUpdaterAppGroupPath();
-    if (group.length) {
-        [candidates addObject:[[group stringByAppendingPathComponent:@"LiveContainer/Tweaks"] stringByAppendingPathComponent:@"LCAppUpdater.dylib"]];
-    }
-    for (NSString *path in candidates) {
-        if ([[path lastPathComponent] isEqualToString:@"LCAppUpdater.dylib"] &&
-            [path.lowercaseString containsString:@"/tweaks/"] &&
-            [fm fileExistsAtPath:path]) {
-            return path;
-        }
-    }
-    // Imported into a Tweaks subfolder or renamed on import
-    // (LCAppUpdater (1).dylib): search both Tweaks roots recursively,
-    // exact name first, then the LCAppUpdater prefix.
     NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithObject:
         [LCUpdaterHomePath() stringByAppendingPathComponent:@"Documents/Tweaks"]];
+    NSString *group = LCUpdaterAppGroupPath();
     if (group.length) {
-        [roots addObject:[group stringByAppendingPathComponent:@"LiveContainer/Tweaks"]];
+        [roots addObject:[group stringByAppendingPathComponent:
+            @"LiveContainer/Tweaks"]];
     }
-    NSString *prefixMatch = nil;
+    // Strict identity: the loaded image counts only when
+    // it is the plugin's own file name (exact, or the
+    // importer's "LCAppUpdater (1).dylib") sitting under
+    // a host Tweaks root as a regular file. Any path
+    // merely containing a /tweaks/ segment — a guest
+    // app's container copy — and any LCAppUpdater-prefix
+    // name (LCAppUpdaterEvil.dylib) is not the target.
+    // The loaded copy still wins over an exact-name
+    // candidate: a stale LCAppUpdater.dylib beside the
+    // renamed loaded copy must not receive the update
+    // while the running copy stays old.
+    if (loaded.length &&
+        LCUpdaterSelfUpdateDylibNameAllowed(
+            loaded.lastPathComponent)) {
+        for (NSString *root in roots) {
+            // /var vs /private/var spellings of the same
+            // container must both match.
+            if (!LCUpdaterSelfUpdatePathIsUnderRoot(loaded, root) &&
+                !LCUpdaterSelfUpdatePathIsUnderRoot(
+                    loaded.stringByResolvingSymlinksInPath,
+                    root.stringByResolvingSymlinksInPath)) {
+                continue;
+            }
+            struct stat loadedStat;
+            if (lstat(loaded.fileSystemRepresentation,
+                      &loadedStat) == 0 &&
+                S_ISREG(loadedStat.st_mode)) {
+                return loaded;
+            }
+        }
+    }
+    for (NSString *root in roots) {
+        NSString *exact = [root stringByAppendingPathComponent:
+            @"LCAppUpdater.dylib"];
+        struct stat exactStat;
+        if (lstat(exact.fileSystemRepresentation, &exactStat) == 0 &&
+            S_ISREG(exactStat.st_mode)) {
+            return exact;
+        }
+    }
+    // Imported into a Tweaks subfolder or renamed with the
+    // duplicate suffix: search both roots recursively,
+    // exact name first, then the "(N)" variant in sorted
+    // order (enumerator order is arbitrary; the first
+    // prefix hit used to win by luck). Symlinks never
+    // count: the update must land on a real file inside
+    // the root, not through a link to a guest copy.
+    NSMutableArray<NSString *> *variants = [NSMutableArray array];
     for (NSString *root in roots) {
         NSDirectoryEnumerator<NSString *> *walk =
             [fm enumeratorAtPath:root];
         for (NSString *relative in walk) {
             NSString *name = relative.lastPathComponent;
-            if (![name.pathExtension.lowercaseString isEqualToString:@"dylib"]) {
+            if (!LCUpdaterSelfUpdateDylibNameAllowed(name)) {
+                continue;
+            }
+            NSString *path = [root
+                stringByAppendingPathComponent:relative];
+            struct stat candidateStat;
+            if (lstat(path.fileSystemRepresentation,
+                      &candidateStat) != 0 ||
+                !S_ISREG(candidateStat.st_mode)) {
                 continue;
             }
             if ([name isEqualToString:@"LCAppUpdater.dylib"]) {
-                return [root stringByAppendingPathComponent:relative];
+                return path;
             }
-            if (!prefixMatch && [name hasPrefix:@"LCAppUpdater"]) {
-                prefixMatch = [root stringByAppendingPathComponent:relative];
-            }
+            [variants addObject:path];
         }
     }
-    if (prefixMatch) {
-        return prefixMatch;
-    }
-    // Last resort: the loaded image itself when it lives under Tweaks
-    // under any name.
-    if (loaded.length &&
-        [loaded.lowercaseString containsString:@"/tweaks/"] &&
-        [fm fileExistsAtPath:loaded]) {
-        return loaded;
-    }
-    return nil;
+    [variants sortUsingSelector:@selector(compare:)];
+    return variants.firstObject;
 }
 
 /// One redirector per request, carrying a token snapshot: a

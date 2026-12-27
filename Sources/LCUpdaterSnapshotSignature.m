@@ -60,8 +60,13 @@ static void LCUpdaterSigField(LCUpdaterSigState *sig, NSString *value) {
         LCUpdaterSigRaw(sig, @"-1:;");
         return;
     }
-    LCUpdaterSigInteger(sig, (NSInteger)value.length);
-    LCUpdaterSigRaw(sig, value);
+    // Hash the full UTF-8 bytes with a byte-length prefix:
+    // UTF8String+strlen truncated at an embedded NUL, so
+    // "a\0b" and "a\0c" signed identically and a display
+    // change past the NUL deduped away.
+    NSData *utf8 = [value dataUsingEncoding:NSUTF8StringEncoding];
+    LCUpdaterSigInteger(sig, (NSInteger)utf8.length);
+    LCUpdaterSigBytes(sig, utf8.bytes, utf8.length);
     LCUpdaterSigRaw(sig, @";");
 }
 static void LCUpdaterSigURL(LCUpdaterSigState *sig, NSURL *url) {
