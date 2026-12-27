@@ -145,6 +145,12 @@ NSInteger LCUpdaterSelfUpdateChannel(void);
 - (void)installInfo:(LCUpdaterSelfUpdateInfo *)info
            progress:(nullable void (^)(int64_t received, int64_t expected))progress
          completion:(void (^)(BOOL success, NSString *message, BOOL needsRestart))completion;
+/// Reinstall variant: also installs an offer whose version
+/// equals the installed build (never an older one).
+- (void)installInfo:(LCUpdaterSelfUpdateInfo *)info
+          reinstall:(BOOL)reinstall
+           progress:(nullable void (^)(int64_t received, int64_t expected))progress
+         completion:(void (^)(BOOL success, NSString *message, BOOL needsRestart))completion;
 
 - (BOOL)restartLiveContainer:(NSError * _Nullable * _Nullable)error;
 @end
