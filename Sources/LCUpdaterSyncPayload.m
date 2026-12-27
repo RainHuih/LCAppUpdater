@@ -3,6 +3,10 @@
 
 #import "LCUpdaterSyncPayload.h"
 
+#import "LCUpdaterBatchPolicy.h"
+
+#import <CommonCrypto/CommonDigest.h>
+
 #import <limits.h>
 #import <math.h>
 #import <string.h>
@@ -52,6 +56,61 @@ static void LCSetPayloadError(NSError *_Nullable *_Nullable error,
                                      code:code
                                  userInfo:@{NSLocalizedDescriptionKey : message}];
     }
+}
+
+static NSString *LCSyncSHA256Hex(NSString *value) {
+    NSData *data = [(value ?: @"")
+        dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex =
+        [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSUInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+/// Entry id collect derives from a live value, or nil when the
+/// kind's id is not value-derived. Binding the sanitized id to
+/// this identity stops a remote entry naming an arbitrary id
+/// from duplicating the same source / disabled key under two
+/// ids (apply writes the value, recollect derives the real id,
+/// and the arbitrary-id entry then tombstones/re-adds forever).
+static NSString *_Nullable LCValueDerivedEntryID(
+    NSString *kind, NSDictionary *value) {
+    if ([kind isEqualToString:LCUpdaterSyncKindSource]) {
+        NSString *url = [value[@"url"] isKindOfClass:[NSString class]]
+                            ? value[@"url"]
+                            : nil;
+        if (!url.length) {
+            return nil;
+        }
+        NSString *canonical = LCUpdaterCanonicalJSONSourceKey(url);
+        return LCSyncSHA256Hex(canonical
+                                   ?: [@"raw:" stringByAppendingString:url]);
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindDisabledSources]) {
+        NSString *key = [value[@"key"] isKindOfClass:[NSString class]]
+                            ? value[@"key"]
+                            : nil;
+        return key.length ? LCSyncSHA256Hex(key) : nil;
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
+        NSString *owner =
+            [value[@"owner"] isKindOfClass:[NSString class]]
+                ? value[@"owner"]
+                : nil;
+        NSString *repo = [value[@"repo"] isKindOfClass:[NSString class]]
+                             ? value[@"repo"]
+                             : nil;
+        if (!owner.length || !repo.length) {
+            return nil;
+        }
+        return [NSString stringWithFormat:@"%@/%@", owner, repo]
+            .lowercaseString;
+    }
+    return nil;
 }
 
 static BOOL LCSyncPayloadIsBoolNumber(NSNumber *number) {
@@ -813,8 +872,13 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
     // repo ids are lowercase owner/repo (derived from the
     // value below for live entries), binding/follow/ignored
     // ids are the lowercase bundle id.
+    // Tweak-source paths bind case-insensitively too: the
+    // registry lookup already treats case variants as one
+    // source, so two case-variant entries would otherwise
+    // duplicate one tweak source and fight over its binding.
     BOOL lowercaseID =
         [kind isEqualToString:LCUpdaterSyncKindRepo] ||
+        [kind isEqualToString:LCUpdaterSyncKindTweakSource] ||
         [kind isEqualToString:LCUpdaterSyncKindBinding] ||
         [kind isEqualToString:LCUpdaterSyncKindFollow] ||
         [kind isEqualToString:LCUpdaterSyncKindIgnored];
@@ -836,11 +900,10 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
     if (!ok || !LCValueMatchesKindSchema(cleanValue, kind)) {
         return nil;
     }
-    if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
-        NSDictionary *repoValue = (NSDictionary *)cleanValue;
-        sanitized[@"id"] = [NSString
-            stringWithFormat:@"%@/%@", repoValue[@"owner"],
-                             repoValue[@"repo"]].lowercaseString;
+    NSString *derivedID =
+        LCValueDerivedEntryID(kind, (NSDictionary *)cleanValue);
+    if (derivedID.length) {
+        sanitized[@"id"] = derivedID;
     }
     sanitized[@"value"] = cleanValue ?: [NSNull null];
     return [sanitized copy];
@@ -921,17 +984,16 @@ static NSString *_Nullable LCDroppedEntryKey(id _Nullable rawEntry) {
         entryID = @"translation";
     } else if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
         entryID = @"uiPrefs";
-    } else if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
+    } else if ([kind isEqualToString:LCUpdaterSyncKindSource] ||
+               [kind isEqualToString:LCUpdaterSyncKindDisabledSources] ||
+               [kind isEqualToString:LCUpdaterSyncKindRepo]) {
         NSDictionary *value = LCSyncSafeDictionaryForKey(entry[@"value"]);
-        NSString *owner = [value[@"owner"] isKindOfClass:[NSString class]]
-                              ? value[@"owner"] : nil;
-        NSString *repo = [value[@"repo"] isKindOfClass:[NSString class]]
-                             ? value[@"repo"] : nil;
-        entryID = (owner.length && repo.length)
-            ? [NSString stringWithFormat:@"%@/%@", owner, repo]
-                  .lowercaseString
-            : entryID.lowercaseString;
-    } else if ([kind isEqualToString:LCUpdaterSyncKindBinding] ||
+        NSString *derivedID =
+            value ? LCValueDerivedEntryID(kind, value) : nil;
+        entryID = derivedID.length ? derivedID
+                                   : entryID.lowercaseString;
+    } else if ([kind isEqualToString:LCUpdaterSyncKindTweakSource] ||
+               [kind isEqualToString:LCUpdaterSyncKindBinding] ||
                [kind isEqualToString:LCUpdaterSyncKindFollow] ||
                [kind isEqualToString:LCUpdaterSyncKindIgnored]) {
         entryID = entryID.lowercaseString;
@@ -1876,4 +1938,95 @@ NSDictionary<NSString *, id> *LCUpdaterSyncValueByPreservingUnknownFields(
         }
     }
     return [result copy];
+}
+
+NSDictionary<NSString *, id> *LCUpdaterSyncKnownFieldsValue(
+    NSString *kind, NSDictionary<NSString *, id> *value,
+    NSArray<NSString *> *knownProviders) {
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        return @{};
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+        NSMutableDictionary<NSString *, id> *result =
+            [NSMutableDictionary dictionary];
+        result[@"enabled"] = @([value[@"enabled"] boolValue]);
+        NSString *provider =
+            [value[@"provider"] isKindOfClass:[NSString class]]
+                ? value[@"provider"]
+                : nil;
+        result[@"provider"] = provider.length ? provider : @"openai";
+        NSString *baseURL =
+            [value[@"baseURL"] isKindOfClass:[NSString class]]
+                ? value[@"baseURL"]
+                : nil;
+        if (baseURL.length) {
+            result[@"baseURL"] = baseURL;
+        }
+        NSSet<NSString *> *known =
+            [NSSet setWithArray:knownProviders ?: @[]];
+        NSMutableDictionary<NSString *, id> *providers =
+            [NSMutableDictionary dictionary];
+        NSDictionary *rawProviders =
+            [value[@"providers"] isKindOfClass:[NSDictionary class]]
+                ? value[@"providers"]
+                : nil;
+        for (NSString *candidate in rawProviders) {
+            if (![known containsObject:candidate]) {
+                continue;
+            }
+            NSDictionary *entry =
+                [rawProviders[candidate]
+                        isKindOfClass:[NSDictionary class]]
+                    ? rawProviders[candidate]
+                    : nil;
+            NSMutableDictionary<NSString *, id> *clean =
+                [NSMutableDictionary dictionary];
+            for (NSString *field in @[ @"apiKey", @"model" ]) {
+                NSString *fieldValue =
+                    [entry[field] isKindOfClass:[NSString class]]
+                        ? entry[field]
+                        : nil;
+                if (fieldValue.length) {
+                    clean[field] = fieldValue;
+                }
+            }
+            if (clean.count) {
+                providers[candidate] = [clean copy];
+            }
+        }
+        result[@"providers"] = [providers copy];
+        return [result copy];
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
+        NSMutableDictionary<NSString *, id> *result =
+            [NSMutableDictionary dictionary];
+        for (NSString *field in @[
+                 @"language", @"entryMode", @"browseLayout",
+                 @"browseSort", @"sourceDetailSort",
+             ]) {
+            NSString *fieldValue =
+                [value[field] isKindOfClass:[NSString class]]
+                    ? value[field]
+                    : nil;
+            // Collect drops over-long language / detail-sort
+            // values; the projection must drop them too or
+            // apply (which clears them) mismatches forever.
+            NSUInteger limit = [field isEqualToString:@"language"]
+                                   ? 32
+                                   : ([field isEqualToString:
+                                                 @"sourceDetailSort"]
+                                          ? 64
+                                          : NSUIntegerMax);
+            if (fieldValue.length && fieldValue.length <= limit) {
+                result[field] = fieldValue;
+            }
+        }
+        id archiveKeep = value[@"archiveKeep"];
+        if ([archiveKeep isKindOfClass:[NSNumber class]] &&
+            !LCSyncPayloadIsBoolNumber((NSNumber *)archiveKeep)) {
+            result[@"archiveKeep"] = archiveKeep;
+        }
+        return [result copy];
+    }
+    return value;
 }

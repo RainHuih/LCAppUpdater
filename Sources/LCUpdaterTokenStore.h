@@ -48,6 +48,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterTokenWriteResult) {
     /// was saved; the previous token (if any) is untouched. The
     /// caller must ask the user before retrying with consent.
     LCUpdaterTokenWriteNeedsPlaintextConsent,
+    /// Clear requested but the Keychain delete failed: a
+    /// tombstone keeps the token from resurrecting on read and
+    /// the delete retries on the next read, but the stored
+    /// copy still exists. Callers must not report a clean
+    /// clear.
+    LCUpdaterTokenWriteClearFailed,
 };
 
 /// Save a token (nil/empty clears both stores). Plaintext

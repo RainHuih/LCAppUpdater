@@ -203,6 +203,7 @@ LCUpdaterTokenWriteResult LCUpdaterGitHubTokenWrite(NSString *token,
                 [defaults removeObjectForKey:LCUpdaterGitHubTokenDefaultsKey];
             } else {
                 [defaults setObject:@"" forKey:LCUpdaterGitHubTokenDefaultsKey];
+                result = LCUpdaterTokenWriteClearFailed;
                 logLine = [NSString stringWithFormat:
                     @"GitHub token: Keychain delete failed (OSStatus %d); clear tombstone saved",
                     (int)status];

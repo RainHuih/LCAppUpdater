@@ -2459,6 +2459,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         completion(NO, LCUpdaterLocalizedErrorMessage(ioError) ?: LCLocalized(@"Unable to back up the current tweak. Update cancelled."), NO);
         return;
     }
+    LCUpdaterSelfUpdateSyncPath(backup, NO);
+    if (!LCSHA256HexOfFileAtPath(backup).length) {
+        LCUpdaterLog(@"Replace backup verify failed: %@", destination.lastPathComponent);
+        [fm removeItemAtPath:backup error:nil];
+        completion(NO, LCLocalized(@"Unable to back up the current tweak. Update cancelled."), NO);
+        return;
+    }
     BOOL staged = filePath.length
         ? [fm copyItemAtPath:filePath toPath:temporary error:&ioError]
         : [binary writeToFile:temporary options:NSDataWritingAtomic error:&ioError];
@@ -2579,6 +2586,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // as a signing failure. Main queue, finished already set.
     void (^restoreAndComplete)(NSError *) = ^(NSError *signError) {
         BOOL restored = rename(backup.fileSystemRepresentation, destination.fileSystemRepresentation) == 0;
+        if (restored) {
+            LCUpdaterSelfUpdateSyncPath(destination, NO);
+            LCUpdaterSelfUpdateSyncPath(destination.stringByDeletingLastPathComponent, YES);
+        }
         if (!restored) {
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
             return;

@@ -471,4 +471,18 @@ NSDictionary<NSString *, id> *LCUpdaterSyncValueByPreservingUnknownFields(
     NSDictionary<NSString *, id> *_Nullable remoteValue,
     NSSet<NSString *> *_Nullable knownKeys);
 
+/// Known-field projection of a singleton blob (translation /
+/// uiPrefs), in exactly the shape collect reproduces after
+/// apply: unknown top-level fields, unknown translation
+/// providers and unknown per-provider fields are dropped, as
+/// are empty optional values collect omits. Comparing a
+/// recollected value against this projection (instead of the
+/// grafted merged value) is what stops future fields from
+/// reading as a permanent apply mismatch. Other kinds return
+/// `value` unchanged.
+NSDictionary<NSString *, id> *LCUpdaterSyncKnownFieldsValue(
+    NSString *_Nullable kind,
+    NSDictionary<NSString *, id> *_Nullable value,
+    NSArray<NSString *> *_Nullable knownProviders);
+
 NS_ASSUME_NONNULL_END
