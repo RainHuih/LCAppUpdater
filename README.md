@@ -61,16 +61,23 @@ LiveContainer's native flow. Latest stable: **2.0.1** · iOS 15+, arm64 · MIT.
 
 1. Download `LCAppUpdater.dylib` from
    [Releases](https://github.com/RainHuih/LCAppUpdater/releases).
-2. Import it into LiveContainer's **global** Tweaks root (not an app
-   subfolder) and tap **Sign**.
-3. LiveContainer **Settings** → tap the version number **5 times** →
-   Developer Settings → enable **Load Tweaks to LiveContainer Itself**.
-4. Force-quit and reopen LiveContainer, then tap the Sources tab.
+2. **LiveContainer 3.8.17+ (recommended):** put it in
+   `Documents/Tweaks/UIAddOns/` (open LiveContainer's plugin/add-on
+   management once to create the folder, then move the dylib in via
+   the Files app) and enable it there. It gets its own **Update**
+   tab; no developer option needed. Upgrading from an older install?
+   The plugin copies itself into `UIAddOns` automatically on first
+   launch under the new LiveContainer.
+3. **Older LiveContainer:** import it into the **global** Tweaks root
+   (not an app subfolder), tap **Sign**, then LiveContainer
+   **Settings** → tap the version number **5 times** → Developer
+   Settings → enable **Load Tweaks to LiveContainer Itself**.
+4. Force-quit and reopen LiveContainer.
 
-> With that option on, **every** eligible global tweak loads into
-> LiveContainer's own UI. If an incompatible tweak blocks launch, delete
-> or rename (`*.dylib.disabled`) it under `Documents/Tweaks/` in
-> LiveContainer's container via the Files app.
+> On older LiveContainer with that option on, **every** eligible
+> global tweak loads into LiveContainer's own UI. If an incompatible
+> tweak blocks launch, delete or rename (`*.dylib.disabled`) it under
+> `Documents/Tweaks/` in LiveContainer's container via the Files app.
 
 Upgrade in-plugin (Settings → Update Checks → Check Updates) or by
 replacing the dylib, re-signing, and restarting. Uninstall by deleting

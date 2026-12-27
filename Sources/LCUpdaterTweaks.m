@@ -2083,6 +2083,24 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 }
 
 - (BOOL)isSelfPluginRelativePath:(NSString *)relativePath {
+    // Self moved to an ordinary folder (Move to Folder):
+    // neither the root/UIAddOns shape nor dladdr (old
+    // location while running) recognizes the rescan.
+    // The move persists the destination; honor it (and
+    // its .disabled twin) until it moves back.
+    NSString *movedSelf = [[NSUserDefaults standardUserDefaults]
+        stringForKey:@"LCUpdaterSelfMovedRelativePath"];
+    if (movedSelf.length && relativePath.length &&
+        ([relativePath caseInsensitiveCompare:movedSelf] ==
+             NSOrderedSame ||
+         [relativePath caseInsensitiveCompare:
+             [movedSelf stringByAppendingString:@".disabled"]] ==
+             NSOrderedSame ||
+         [[relativePath stringByAppendingString:@".disabled"]
+             caseInsensitiveCompare:movedSelf] ==
+             NSOrderedSame)) {
+        return YES;
+    }
     if (LCUpdaterIsSelfPluginRelativePath(relativePath,
                                           [self ownRelativePath])) {
         return YES;
@@ -2614,6 +2632,9 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
 /// Tweaks page has this; the plugin's tab did not).
 - (nullable LCUpdaterTweakItem *)createFolderWithName:(NSString *)name
                                                error:(NSError **)error {
+    if (!LCTweakMultiLCGuardAllows(error)) {
+        return nil;
+    }
     NSString *trimmed = [LCSafeString(name) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (trimmed.length == 0 || [trimmed containsString:@"/"] ||
         [trimmed hasPrefix:@"."] || [trimmed isEqualToString:@".."] ||
@@ -2728,6 +2749,9 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"Enter a valid new name (no / allowed)."));
         }
+        return nil;
+    }
+    if (!LCTweakMultiLCGuardAllows(error)) {
         return nil;
     }
     if (!item.isFolder) {
@@ -2874,6 +2898,9 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         }
         return nil;
     }
+    if (!LCTweakMultiLCGuardAllows(error)) {
+        return nil;
+    }
     if (item.isTweakLoader ||
         [item.displayName.lowercaseString isEqualToString:@"tweakloader.dylib"]) {
         if (error) {
@@ -2951,7 +2978,29 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         }
         return nil;
     }
-    if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath],
+    // Enabled/disabled twins share one backup directory:
+    // if the twin stays behind, the backups stay with it
+    // (same rule delete applies); moving them would strip
+    // the surviving copy.
+    NSString *twinFullPath = item.isEnabled
+        ? [fullPath stringByAppendingString:@".disabled"]
+        : ([fullPath.lowercaseString hasSuffix:@".disabled"]
+               ? [fullPath substringToIndex:
+                     fullPath.length - @".disabled".length]
+               : nil);
+    struct stat twinStat;
+    BOOL twinStays = !item.isFolder && !item.isFramework &&
+        twinFullPath.length &&
+        lstat(twinFullPath.fileSystemRepresentation,
+              &twinStat) == 0 &&
+        !S_ISLNK(twinStat.st_mode);
+    if (twinStays) {
+        LCUpdaterLog(@"Move %@ -> %@: twin remains, "
+                     @"backups stay with twin",
+                     item.relativePath, newRelativePath);
+    }
+    if (!twinStays &&
+        !LCUpdaterMoveTweakBackups([self tweakBackupsRootPath],
                                    item.relativePath, newRelativePath, NO)) {
         LCUpdaterLog(@"Backup migration failed for %@ -> %@",
                      item.relativePath, newRelativePath);
@@ -2974,6 +3023,35 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     [self migrateOriginalHashesFromPrefix:item.relativePath
                                  toPrefix:newRelativePath];
     [self discardCachedUpdateResultsForRelativePath:item.relativePath];
+    if (item.isSelfPlugin ||
+        [self isSelfPluginRelativePath:item.relativePath]) {
+        BOOL wasUIAddOns = LCTweakItemIsUIAddOnsSelf(item);
+        BOOL toUIAddOns =
+            [folder caseInsensitiveCompare:@"UIAddOns"] ==
+                NSOrderedSame;
+        if (wasUIAddOns && !toUIAddOns) {
+            // Leaving UIAddOns by move is the same opt-out
+            // as deleting it: tombstone, or the root copy
+            // migrates straight back next launch.
+            BOOL markerOK =
+                LCUpdaterUIAddOnsWriteTombstone(root);
+            LCUpdaterLog(@"UIAddOns self moved out "
+                         @"tombstone %@",
+                         markerOK ? @"written" : @"FAILED");
+        } else if (toUIAddOns) {
+            LCUpdaterUIAddOnsClearTombstone(root);
+        }
+        NSUserDefaults *defaults =
+            [NSUserDefaults standardUserDefaults];
+        if (folder.length && !toUIAddOns) {
+            [defaults setObject:newRelativePath
+                         forKey:@"LCUpdaterSelfMovedRelativePath"];
+        } else {
+            [defaults removeObjectForKey:
+                @"LCUpdaterSelfMovedRelativePath"];
+        }
+        [defaults synchronize];
+    }
     LCUpdaterTweakItem *moved =
         [self itemForFileName:item.fileName
                      fullPath:newPath
@@ -8004,6 +8082,11 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
             }
         });
     };
+    NSError *multiLCError = nil;
+    if (!LCTweakMultiLCGuardAllows(&multiLCError)) {
+        done(nil, nil, multiLCError);
+        return;
+    }
     if (!fileURL.isFileURL) {
         done(nil, nil, LCTweakError(LCLocalized(@"Not a valid local file.")));
         return;

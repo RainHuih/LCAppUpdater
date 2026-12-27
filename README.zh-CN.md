@@ -43,13 +43,18 @@
 ## 安装
 
 1. 从 [Releases](https://github.com/RainHuih/LCAppUpdater/releases) 下载 `LCAppUpdater.dylib`。
-2. 在 LiveContainer 中导入到**全局**插件根目录（不要放进应用子文件夹），点**签名**。
-3. LiveContainer **设置** → 连点底部版本号 **5 次** → 开发者设置 →
-   开启**将插件加载到 LiveContainer 自身**。
-4. 强退并重开 LiveContainer，点软件源标签页。
+2. **LiveContainer 3.8.17+（推荐）**：放进 `Documents/Tweaks/UIAddOns/`
+   （先打开一次 LiveContainer 的插件管理页创建该文件夹，再用文件 App
+   移入 dylib）并在那里启用。插件有独立的 **Update** 标签页，无需开发者
+   选项。从旧版升级时，插件会在新版 LiveContainer 首次启动时自动复制
+   到 `UIAddOns`。
+3. **旧版 LiveContainer**：导入到**全局**插件根目录（不要放进应用子
+   文件夹），点**签名**，再到 LiveContainer **设置** → 连点底部版本号
+   **5 次** → 开发者设置 → 开启**将插件加载到 LiveContainer 自身**。
+4. 强退并重开 LiveContainer。
 
-> 开启该选项后，**所有**符合条件的全局插件都会加载进 LiveContainer 自身界面。
-> 若某个不兼容插件导致无法启动，用文件 App 删除或改名
+> 旧版开启该选项后，**所有**符合条件的全局插件都会加载进 LiveContainer
+> 自身界面。若某个不兼容插件导致无法启动，用文件 App 删除或改名
 > （`*.dylib.disabled`）其容器内 `Documents/Tweaks/` 下的文件。
 
 升级：在插件内检查更新，或替换 dylib 后重新签名并重启。卸载：删除 dylib 并重启。
