@@ -6,6 +6,41 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## 2.1-beta.11
+
+- EN: LiveContainer 3.8.17 Nightly support (#39): the plugin
+  now loads from Tweaks/UIAddOns, registers an official
+  Update tab with a native badge, a settings page in the
+  add-on manager, and tab selection for notifications and
+  install handoff; existing installs migrate to UIAddOns
+  automatically, and older LiveContainer versions keep the
+  overlay entry. Tweaks can move between folders (Manage or
+  long-press, conflicts refused, bindings follow), the
+  UIAddOns folder is visible in the Tweaks list, and
+  enable/disable asks to restart LiveContainer. Self-update
+  fixed end to end: GitHub asset redirects under proxy
+  fake-IP DNS, rpath patch alignment, and signer-renamed
+  file validation. A full-code review round (92 findings in
+  8 batches) hardened downloads, archives, cloud sync,
+  credentials, tweak state, notifications, and UI; toast no
+  longer jumps when a menu opens, Layout is a one-tap toggle
+  with Sort merged into the filter menu, Tweak Manage icons
+  match App Manage, and recommended tweaks already installed
+  without a source binding show Installed again.
+- 中文：适配 LiveContainer 3.8.17 Nightly（#39）：插件改从
+  Tweaks/UIAddOns 加载，注册官方 Update tab 与原生角标、
+  插件管理页设置入口，通知与安装交接走 tab 跳转；已有
+  安装自动迁移到 UIAddOns，旧版 LiveContainer 保持
+  overlay 入口。Tweak 可在文件夹间移动（Manage 或长按，
+  同名冲突拒绝，绑定随迁），Tweaks 列表显示 UIAddOns
+  文件夹，开关插件后弹窗重启 LiveContainer。自更新全链
+  修复：代理 fake-IP 下 GitHub 资产重定向、rpath patch
+  对齐、签名器 rename 后的文件校验。全代码 review 一轮
+  （92 条分 8 批）加固下载、归档、云同步、凭据、Tweak
+  状态、通知与界面；toast 开菜单不再跳顶，Layout 改一键
+  切换、Sort 并入筛选菜单，Tweak Manage 图标对齐 App
+  Manage，无源绑定已装的推荐 Tweak 恢复显示 Installed。
+
 ## 2.1-beta.10
 
 - EN: Performance: large sources (~8,000 apps) sort and
