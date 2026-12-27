@@ -4,15 +4,31 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterAppDownloadsInternal.h"
-#import "LCUpdaterDownloadURLPolicy.h"
-#import "LCUpdaterIPAInfo.h"
-#import "LCUpdaterMachO.h"
 #import <errno.h>
 #import <fcntl.h>
 #import <limits.h>
 #import <math.h>
 #import <sys/stat.h>
 #import <unistd.h>
+
+/// Manual-delete handoff protection window. Must match
+/// LCUpdaterHandoffPruneProtectionInterval in
+/// LCUpdaterAppDownloads.m: prune protects a handed-off IPA
+/// for 24h because LiveContainer's replace prompt may still
+/// read it, so manual deletion must refuse for the same
+/// window — the 30-minute protectionExpiry alone let a manual
+/// delete unlink the IPA mid-install at minute 31.
+static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
+    24 * 60 * 60;
+
+@interface LCUpdaterAppDownloadManager (PruneDuplicateClean)
+- (void)finishCleanStorageArchivesAtPaths:(NSArray<NSString *> *)paths
+                           duplicatesOnly:(BOOL)duplicatesOnly
+                        duplicateEligible:(nullable NSSet<NSString *> *)duplicateEligible
+                         verifiedKeepers:(nullable NSDictionary<NSString *, LCUpdaterStorageItem *> *)verifiedKeepers
+                         hashedSnapshots:(nullable NSDictionary<NSString *, LCUpdaterStorageItem *> *)hashedSnapshots
+                               completion:(nullable void (^)(NSUInteger, int64_t, NSUInteger, NSUInteger))completion;
+@end
 
 @implementation LCUpdaterAppDownloadManager (Prune)
 
@@ -441,11 +457,22 @@
         // same-path reinstall LiveContainer may still be
         // reading — deleting then unlinks the IPA mid-install
         // (global review 2026-12-26).
+        NSDate *manualProtectionExpiry = nil;
+        if (handoff.handoffDate) {
+            // Future handoffDate clamps to now, like
+            // protectionExpiry: one window from now, never a
+            // future start plus the window.
+            NSDate *now = [NSDate date];
+            NSDate *start = [handoff.handoffDate compare:now] ==
+                    NSOrderedDescending ? now : handoff.handoffDate;
+            manualProtectionExpiry = [start dateByAddingTimeInterval:
+                LCUpdaterManualDeleteProtectionInterval];
+        }
         if (handoff &&
             ((!handoff.completed && !handoff.ambiguousFinished) ||
              handoff.installInProgress) &&
-            [handoff.protectionExpiry timeIntervalSinceNow] > 0) {
-            result = LCUpdaterProtectedArchiveError(handoff.protectionExpiry);
+            [manualProtectionExpiry timeIntervalSinceNow] > 0) {
+            result = LCUpdaterProtectedArchiveError(manualProtectionExpiry);
         } else if (LCUpdaterPathIsContainedInDirectory(key, archiveDir, YES)) {
             NSError *rawError = nil;
             if (LCUpdaterRemoveContainedRegularFile(key, archiveDir, &rawError)) {
@@ -470,15 +497,6 @@
                     changed = YES;
                 } else {
                     LCUpdaterLog(@"Archive delete failed: %@ (%@)", key.lastPathComponent, LCUpdaterLocalizedErrorMessage(rawError) ?: @"unknown error");
-                    if (handoff.completed &&
-                        failure == LCUpdaterArchiveDeleteFailureNotFound) {
-                        if (![self aliasRecordPendingForHandoff:handoff
-                                                         atDate:[NSDate date]]) {
-                            [self.handoffs removeObjectForKey:key];
-                        }
-                        [self persistHandoffsOnQueue];
-                        changed = YES;
-                    }
                 }
             }
         } else {
@@ -853,23 +871,25 @@
                      duplicatesOnly:(BOOL)duplicatesOnly
                          completion:(nullable void (^)(NSUInteger, int64_t, NSUInteger, NSUInteger))completion {
     dispatch_async(self.queue, ^{
+        if (!duplicatesOnly) {
+            // finish… reconciles + re-snapshots on this queue.
+            [self finishCleanStorageArchivesAtPaths:paths
+                                     duplicatesOnly:NO
+                                  duplicateEligible:nil
+                                   verifiedKeepers:nil
+                                   hashedSnapshots:nil
+                                         completion:completion];
+            return;
+        }
         BOOL pending = [self reconcileInstallHandoffsOnQueueForce:YES];
         [self syncReconcileTimerForPending:pending];
-        // Re-evaluate protection now, on this queue: the confirm
-        // card's snapshot may be stale, and a file that became a
-        // pending-install archive or pre-update backup since then
-        // must be kept, not deleted. A duplicate clean additionally
-        // re-runs duplicate eligibility on this fresh snapshot:
-        // a path that became the keeper (the old keeper was
-        // deleted meanwhile) or stopped being a proven duplicate
-        // is kept, never deleted as "redundant".
+        // Duplicate clean: snapshot eligibility on the queue,
+        // hash OFF the queue (candidates + keepers can be
+        // gigabytes; hashing them here froze every download /
+        // prune / reconcile behind the serial queue), then
+        // re-verify on the queue before any delete.
         NSArray<LCUpdaterStorageItem *> *freshItems =
             [self storageArchiveItemsOnQueue];
-        NSMutableDictionary<NSString *, LCUpdaterStorageItem *> *byPath =
-            [NSMutableDictionary dictionary];
-        for (LCUpdaterStorageItem *item in freshItems) {
-            byPath[item.path] = item;
-        }
         NSMutableArray<NSString *> *requestedKeys =
             [NSMutableArray array];
         for (NSString *path in paths ?: @[]) {
@@ -877,11 +897,47 @@
                 [requestedKeys addObject:LCUpdaterArchivePathKey(path)];
             }
         }
-        NSSet<NSString *> *duplicateEligible = duplicatesOnly
-            ? LCUpdaterStorageDuplicateEligiblePaths(freshItems,
-                                                     requestedKeys)
-            : nil;
-        if (duplicatesOnly && duplicateEligible.count) {
+        NSSet<NSString *> *eligible =
+            LCUpdaterStorageDuplicateEligiblePaths(freshItems,
+                                                   requestedKeys);
+        if (!eligible.count) {
+            [self finishCleanStorageArchivesAtPaths:paths
+                                     duplicatesOnly:YES
+                                  duplicateEligible:eligible
+                                   verifiedKeepers:@{}
+                                   hashedSnapshots:@{}
+                                         completion:completion];
+            return;
+        }
+        // Snapshot every file whose actual hash decides the
+        // clean: eligible candidates plus each potential
+        // keeper (same size + recorded SHA, not itself
+        // eligible). Fingerprints (inode/size/mtime) ride
+        // along so the queue-side finish can prove the hashed
+        // bytes are still the bytes on disk.
+        NSMutableDictionary<NSString *, LCUpdaterStorageItem *>
+            *snapshots = [NSMutableDictionary dictionary];
+        for (LCUpdaterStorageItem *item in freshItems) {
+            if ([eligible containsObject:item.path]) {
+                snapshots[item.path] = item;
+            }
+        }
+        for (LCUpdaterStorageItem *item in freshItems) {
+            if (snapshots[item.path] || !item.sha256.length) {
+                continue;
+            }
+            for (NSString *key in eligible) {
+                LCUpdaterStorageItem *candidate = snapshots[key];
+                if (candidate && item.size == candidate.size &&
+                    [item.sha256 isEqualToString:candidate.sha256]) {
+                    snapshots[item.path] = item;
+                    break;
+                }
+            }
+        }
+        LCUpdaterArchiveStore *store = self.archiveStore;
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             // Duplicate eligibility rests on the RECORDED
             // actual SHA-256 of both copies. A file replaced
             // or corrupted since archiving (same size, fresh
@@ -890,24 +946,56 @@
             // bytes — or delete a copy whose keeper no longer
             // holds the recorded bytes either. Verify the
             // actual hash of the candidate AND of a surviving
-            // keeper before deleting (global review
-            // 2026-12-26); unverified copies are kept.
+            // keeper before deleting; unverified copies are
+            // kept. A file that changes while hashing (stat
+            // before != after, or != snapshot) verifies
+            // nothing.
             NSMutableDictionary<NSString *, NSString *>
                 *actualHashes = [NSMutableDictionary dictionary];
             NSString *(^actualHash)(NSString *) =
                 ^NSString *(NSString *path) {
                     NSString *cached = actualHashes[path];
                     if (!cached) {
-                        cached = [self.archiveStore
-                            SHA256OfContainedFileAtPath:path] ?: @"";
+                        LCUpdaterStorageItem *snap = snapshots[path];
+                        struct stat before;
+                        memset(&before, 0, sizeof(before));
+                        BOOL stable = snap && snap.inode &&
+                            lstat(path.fileSystemRepresentation,
+                                  &before) == 0 &&
+                            S_ISREG(before.st_mode) &&
+                            (uint64_t)before.st_ino == snap.inode &&
+                            (int64_t)before.st_size == snap.size &&
+                            (int64_t)before.st_mtimespec.tv_sec ==
+                                snap.mtimeSec &&
+                            (int64_t)before.st_mtimespec.tv_nsec ==
+                                snap.mtimeNsec;
+                        NSString *hash = stable
+                            ? [store SHA256OfContainedFileAtPath:path]
+                            : nil;
+                        struct stat after;
+                        memset(&after, 0, sizeof(after));
+                        if (!hash.length ||
+                            lstat(path.fileSystemRepresentation,
+                                  &after) != 0 ||
+                            after.st_ino != before.st_ino ||
+                            after.st_size != before.st_size ||
+                            after.st_mtimespec.tv_sec !=
+                                before.st_mtimespec.tv_sec ||
+                            after.st_mtimespec.tv_nsec !=
+                                before.st_mtimespec.tv_nsec) {
+                            hash = @"";
+                        }
+                        cached = hash;
                         actualHashes[path] = cached;
                     }
                     return cached;
                 };
             NSMutableSet<NSString *> *verified =
                 [NSMutableSet set];
-            for (NSString *key in duplicateEligible) {
-                LCUpdaterStorageItem *item = byPath[key];
+            NSMutableDictionary<NSString *, LCUpdaterStorageItem *>
+                *keepers = [NSMutableDictionary dictionary];
+            for (NSString *key in eligible) {
+                LCUpdaterStorageItem *item = snapshots[key];
                 NSString *recorded = item.sha256;
                 if (!recorded.length ||
                     [actualHash(key)
@@ -915,106 +1003,186 @@
                         NSOrderedSame) {
                     continue;
                 }
-                BOOL keeperVerified = NO;
-                for (LCUpdaterStorageItem *candidate in
-                     freshItems) {
-                    if ([candidate.path isEqualToString:key] ||
-                        [duplicateEligible
-                            containsObject:candidate.path] ||
+                for (NSString *keeperPath in snapshots) {
+                    LCUpdaterStorageItem *candidate =
+                        snapshots[keeperPath];
+                    if ([keeperPath isEqualToString:key] ||
+                        [eligible containsObject:keeperPath] ||
                         candidate.size != item.size ||
                         ![candidate.sha256
                             isEqualToString:recorded]) {
                         continue;
                     }
-                    if ([actualHash(candidate.path)
+                    if ([actualHash(keeperPath)
                             caseInsensitiveCompare:recorded] ==
                         NSOrderedSame) {
-                        keeperVerified = YES;
+                        keepers[key] = candidate;
                         break;
                     }
                 }
-                if (keeperVerified) {
+                if (keepers[key]) {
                     [verified addObject:key];
                 }
             }
-            duplicateEligible = [verified copy];
-        }
-        NSString *archiveDir = [self archiveDirectory];
-        NSUInteger deleted = 0;
-        NSUInteger keptProtected = 0;
-        NSUInteger failed = 0;
-        int64_t freed = 0;
-        BOOL handoffsChanged = NO;
-        NSMutableSet<NSString *> *requested = [NSMutableSet set];
-        for (NSString *path in paths ?: @[]) {
-            if (![path isKindOfClass:[NSString class]] || !path.length) {
-                continue;
-            }
-            NSString *key = LCUpdaterArchivePathKey(path);
-            if ([requested containsObject:key]) {
-                continue;
-            }
-            [requested addObject:key];
-            LCUpdaterStorageItem *item = byPath[key];
-            if (!item) {
-                // Already gone (pruned, deleted, or reconciled
-                // away): nothing freed, nothing failed.
-                continue;
-            }
-            if (item.isProtected ||
-                (duplicatesOnly &&
-                 ![duplicateEligible containsObject:key])) {
-                keptProtected++;
-                continue;
-            }
-            NSError *rawError = nil;
-            // Delete only the exact file the fresh snapshot
-            // enumerated: a file swapped or rewritten since then
-            // is kept, never deleted on the snapshot's say-so.
-            if (LCUpdaterRemoveContainedRegularFileIfUnchanged(
-                    key, archiveDir, item.inode, item.size,
-                    item.mtimeSec, item.mtimeNsec, &rawError)) {
-                deleted++;
-                freed += item.size > 0 ? item.size : 0;
-                [self removeArchiveIndexForFileName:key.lastPathComponent];
-                if (self.handoffs[key]) {
-                    if (![self aliasRecordPendingForHandoff:
-                              self.handoffs[key] atDate:[NSDate date]]) {
-                        [self.handoffs removeObjectForKey:key];
-                    }
-                    handoffsChanged = YES;
-                }
-            } else if (LCUpdaterClassifyArchiveDeleteError(rawError) ==
-                       LCUpdaterArchiveDeleteFailureNotFound) {
-                [self removeArchiveIndexForFileName:key.lastPathComponent];
-            } else if (LCUpdaterClassifyArchiveDeleteError(rawError) ==
-                       LCUpdaterArchiveDeleteFailurePermissionDenied) {
-                // Changed since the snapshot (or identity
-                // unknown): kept, not a failure.
-                keptProtected++;
-            } else {
-                failed++;
-                LCUpdaterLog(@"Storage clean failed: %@ (%@)",
-                             key.lastPathComponent,
-                             LCUpdaterLocalizedErrorMessage(rawError)
-                                 ?: @"unknown error");
-            }
-        }
-        if (handoffsChanged) {
-            [self persistHandoffsOnQueue];
-        }
-        if (deleted > 0) {
-            LCUpdaterLog(@"Storage clean: %lu archives deleted, %lld bytes freed, %lu protected kept",
-                         (unsigned long)deleted, (long long)freed,
-                         (unsigned long)keptProtected);
-            [self postChangeNotification];
-        }
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(deleted, freed, keptProtected, failed);
+            NSSet<NSString *> *verifiedCopy = [verified copy];
+            NSDictionary *keepersCopy = [keepers copy];
+            NSDictionary *snapshotsCopy = [snapshots copy];
+            dispatch_async(self.queue, ^{
+                [self finishCleanStorageArchivesAtPaths:paths
+                                         duplicatesOnly:YES
+                                      duplicateEligible:verifiedCopy
+                                       verifiedKeepers:keepersCopy
+                                       hashedSnapshots:snapshotsCopy
+                                             completion:completion];
             });
-        }
+        });
     });
+}
+
+/// Queue-only finish of a storage archive clean. Protection
+/// and (for duplicates) eligibility are re-evaluated on this
+/// fresh snapshot: the confirm card's snapshot may be stale,
+/// and a file that became a pending-install archive or
+/// pre-update backup since then must be kept, not deleted.
+/// A duplicate additionally needs its off-queue hash proof to
+/// still hold: candidate and keeper fingerprints unchanged
+/// since hashing, keeper still present and not itself being
+/// deleted — anything that moved is kept.
+- (void)finishCleanStorageArchivesAtPaths:(NSArray<NSString *> *)paths
+                           duplicatesOnly:(BOOL)duplicatesOnly
+                        duplicateEligible:(nullable NSSet<NSString *> *)duplicateEligible
+                         verifiedKeepers:(nullable NSDictionary<NSString *, LCUpdaterStorageItem *> *)verifiedKeepers
+                         hashedSnapshots:(nullable NSDictionary<NSString *, LCUpdaterStorageItem *> *)hashedSnapshots
+                               completion:(nullable void (^)(NSUInteger, int64_t, NSUInteger, NSUInteger))completion {
+    BOOL pending = [self reconcileInstallHandoffsOnQueueForce:YES];
+    [self syncReconcileTimerForPending:pending];
+    NSArray<LCUpdaterStorageItem *> *freshItems =
+        [self storageArchiveItemsOnQueue];
+    NSMutableDictionary<NSString *, LCUpdaterStorageItem *> *byPath =
+        [NSMutableDictionary dictionary];
+    for (LCUpdaterStorageItem *item in freshItems) {
+        byPath[item.path] = item;
+    }
+    if (duplicatesOnly) {
+        NSMutableArray<NSString *> *requestedKeys =
+            [NSMutableArray array];
+        for (NSString *path in paths ?: @[]) {
+            if ([path isKindOfClass:[NSString class]] &&
+                path.length) {
+                [requestedKeys addObject:
+                    LCUpdaterArchivePathKey(path)];
+            }
+        }
+        NSSet<NSString *> *stillEligible =
+            LCUpdaterStorageDuplicateEligiblePaths(freshItems,
+                                                   requestedKeys);
+        NSMutableSet<NSString *> *verified =
+            [NSMutableSet set];
+        for (NSString *key in duplicateEligible ?: @[]) {
+            LCUpdaterStorageItem *item = byPath[key];
+            LCUpdaterStorageItem *snap = hashedSnapshots[key];
+            LCUpdaterStorageItem *keeperSnap =
+                verifiedKeepers[key];
+            LCUpdaterStorageItem *keeper =
+                keeperSnap ? byPath[keeperSnap.path] : nil;
+            BOOL unchanged = item && snap && keeper &&
+                keeperSnap &&
+                item.inode && item.inode == snap.inode &&
+                item.size == snap.size &&
+                item.mtimeSec == snap.mtimeSec &&
+                item.mtimeNsec == snap.mtimeNsec &&
+                [item.sha256 isEqualToString:snap.sha256 ?: @""]
+                && keeper.inode &&
+                keeper.inode == keeperSnap.inode &&
+                keeper.size == keeperSnap.size &&
+                keeper.mtimeSec == keeperSnap.mtimeSec &&
+                keeper.mtimeNsec == keeperSnap.mtimeNsec &&
+                [keeper.sha256
+                    isEqualToString:keeperSnap.sha256 ?: @""] &&
+                ![stillEligible containsObject:keeper.path] &&
+                ![duplicateEligible containsObject:keeper.path];
+            if (unchanged &&
+                [stillEligible containsObject:key]) {
+                [verified addObject:key];
+            }
+        }
+        duplicateEligible = [verified copy];
+    }
+    NSString *archiveDir = [self archiveDirectory];
+    NSUInteger deleted = 0;
+    NSUInteger keptProtected = 0;
+    NSUInteger failed = 0;
+    int64_t freed = 0;
+    BOOL handoffsChanged = NO;
+    NSMutableSet<NSString *> *requested = [NSMutableSet set];
+    for (NSString *path in paths ?: @[]) {
+        if (![path isKindOfClass:[NSString class]] || !path.length) {
+            continue;
+        }
+        NSString *key = LCUpdaterArchivePathKey(path);
+        if ([requested containsObject:key]) {
+            continue;
+        }
+        [requested addObject:key];
+        LCUpdaterStorageItem *item = byPath[key];
+        if (!item) {
+            // Already gone (pruned, deleted, or reconciled
+            // away): nothing freed, nothing failed.
+            continue;
+        }
+        if (item.isProtected ||
+            (duplicatesOnly &&
+             ![duplicateEligible containsObject:key])) {
+            keptProtected++;
+            continue;
+        }
+        NSError *rawError = nil;
+        // Delete only the exact file the fresh snapshot
+        // enumerated: a file swapped or rewritten since then
+        // is kept, never deleted on the snapshot's say-so.
+        if (LCUpdaterRemoveContainedRegularFileIfUnchanged(
+                key, archiveDir, item.inode, item.size,
+                item.mtimeSec, item.mtimeNsec, &rawError)) {
+            deleted++;
+            freed += item.size > 0 ? item.size : 0;
+            [self removeArchiveIndexForFileName:key.lastPathComponent];
+            if (self.handoffs[key]) {
+                if (![self aliasRecordPendingForHandoff:
+                          self.handoffs[key] atDate:[NSDate date]]) {
+                    [self.handoffs removeObjectForKey:key];
+                }
+                handoffsChanged = YES;
+            }
+        } else if (LCUpdaterClassifyArchiveDeleteError(rawError) ==
+                   LCUpdaterArchiveDeleteFailureNotFound) {
+            [self removeArchiveIndexForFileName:key.lastPathComponent];
+        } else if (LCUpdaterClassifyArchiveDeleteError(rawError) ==
+                   LCUpdaterArchiveDeleteFailurePermissionDenied) {
+            // Changed since the snapshot (or identity
+            // unknown): kept, not a failure.
+            keptProtected++;
+        } else {
+            failed++;
+            LCUpdaterLog(@"Storage clean failed: %@ (%@)",
+                         key.lastPathComponent,
+                         LCUpdaterLocalizedErrorMessage(rawError)
+                             ?: @"unknown error");
+        }
+    }
+    if (handoffsChanged) {
+        [self persistHandoffsOnQueue];
+    }
+    if (deleted > 0) {
+        LCUpdaterLog(@"Storage clean: %lu archives deleted, %lld bytes freed, %lu protected kept",
+                     (unsigned long)deleted, (long long)freed,
+                     (unsigned long)keptProtected);
+        [self postChangeNotification];
+    }
+    if (completion) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(deleted, freed, keptProtected, failed);
+        });
+    }
 }
 
 - (NSSet<NSString *> *)protectedResumeFileNamesOnQueue {
@@ -1050,7 +1218,6 @@
         NSString *resumeDirectory = [self resumeDataDirectory];
         NSUInteger deleted = 0;
         NSUInteger keptProtected = 0;
-        NSUInteger failed = 0;
         int64_t freed = 0;
         NSMutableSet<NSString *> *seen = [NSMutableSet set];
         for (LCUpdaterStorageItem *item in items ?: @[]) {
@@ -1099,11 +1266,12 @@
                 // roots: kept, not a failure to report as freed.
                 keptProtected++;
             }
-            (void)failed;
         }
         if (completion) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(deleted, freed, keptProtected, failed);
+                // Changed/protected items count as kept, never
+                // failed: the failed count is always 0 here.
+                completion(deleted, freed, keptProtected, 0);
             });
         }
     });

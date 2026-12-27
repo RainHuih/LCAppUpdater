@@ -210,6 +210,10 @@ int main(void) {
                         @"non-matching query is rejected");
     failures += LCCheck(!LCUpdaterBrowseMatchesQuery(@"app", nil, nil, nil, nil),
                         @"all-nil fields do not match a real query");
+    failures += LCCheck(LCUpdaterBrowseMatchesQuery(@"WECHAT", @"WeChat", nil, nil, nil) &&
+                        LCUpdaterBrowseMatchesQuery(@"my source", nil, nil, @"My\tSource", nil) &&
+                        !LCUpdaterBrowseMatchesQuery(@"wechats", @"WeChat", nil, nil, nil),
+                        @"case-insensitive field search keeps whitespace rule");
 
     failures += LCCheck([LCUpdaterNormalizeBrowseQuery(@" \t\n ") isEqualToString:@""] &&
                         [LCUpdaterNormalizeBrowseQuery(@"  My \t  Feed\n") isEqualToString:@"My Feed"] &&

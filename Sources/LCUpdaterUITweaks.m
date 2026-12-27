@@ -825,6 +825,31 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // the rescan + row-model rebuild.
     [self reloadIfChanged];
 }
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    BOOL categoryChanged =
+        ![previousTraitCollection.preferredContentSizeCategory
+            isEqualToString:
+                self.traitCollection.preferredContentSizeCategory];
+    BOOL boldChanged = NO;
+    if (@available(iOS 13.0, *)) {
+        boldChanged = previousTraitCollection.legibilityWeight !=
+            self.traitCollection.legibilityWeight;
+    }
+    if (!categoryChanged && !boldChanged) {
+        return;
+    }
+    // estimatedRowHeight was set once in viewDidLoad: after a
+    // Dynamic Type / bold change the table kept estimating
+    // (and caching heights) at the old metrics until reload.
+    if (self.isViewLoaded) {
+        CGFloat estimatedHeight = [self tweakRowHeight];
+        self.tableView.estimatedRowHeight =
+            estimatedHeight == UITableViewAutomaticDimension
+                ? 72 : estimatedHeight;
+        [self.tableView reloadData];
+    }
+}
 /// Fixed height for tweak/folder/recommended rows from the
 /// scaled title/detail line heights + cell padding, cached
 /// per content-size category + bold-text setting. Returns
@@ -931,7 +956,6 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (NSString *)reloadSignature {
     LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
     NSString *root = [manager tweaksRootPath] ?: @"";
-    NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableString *signature = [NSMutableString stringWithFormat:
         @"%@|%@|%@|%@",
         _folder ?: @"",
@@ -950,36 +974,68 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [directories addObject:
             [root stringByAppendingPathComponent:folder.relativePath]];
     }
+    // stat() directly: attributesOfItemAtPath allocated a
+    // full attribute dictionary per directory/file, and this
+    // runs on the main thread on every appearance (twice on
+    // a changed reload before the precomputed reuse below).
     for (NSString *directory in directories) {
-        NSDate *mtime = [fm attributesOfItemAtPath:directory error:nil]
-            [NSFileModificationDate];
-        [signature appendFormat:@"|D%@:%.3f", directory,
-            mtime.timeIntervalSinceReferenceDate];
+        struct stat st;
+        long long mtime = stat(directory.fileSystemRepresentation,
+                               &st) == 0
+            ? (long long)st.st_mtimespec.tv_sec * 1000 +
+                  st.st_mtimespec.tv_nsec / 1000000
+            : 0;
+        [signature appendFormat:@"|D%@:%lld", directory, mtime];
     }
     for (LCUpdaterTweakItem *item in _tweaks ?: @[]) {
-        NSDictionary *attrs = [fm attributesOfItemAtPath:
-            [root stringByAppendingPathComponent:item.relativePath]
-            error:nil];
-        [signature appendFormat:@"|F%@:%.3f:%llu", item.relativePath,
-            [attrs[NSFileModificationDate]
-                timeIntervalSinceReferenceDate],
-            [attrs[NSFileSize] unsignedLongLongValue]];
+        NSString *path =
+            [root stringByAppendingPathComponent:item.relativePath];
+        struct stat st;
+        BOOL ok = stat(path.fileSystemRepresentation, &st) == 0;
+        [signature appendFormat:@"|F%@:%lld:%lld",
+            item.relativePath,
+            ok ? (long long)st.st_mtimespec.tv_sec * 1000 +
+                     st.st_mtimespec.tv_nsec / 1000000 : 0,
+            ok ? (long long)st.st_size : 0];
+        // Source-error warning renders in the row detail but
+        // was not keyed: an error appearing/clearing with
+        // disk+registry unchanged skipped the reload and the
+        // warning never showed (or never cleared).
+        NSError *sourceError =
+            [manager sourceErrorForRelativePath:item.relativePath];
+        if (sourceError) {
+            [signature appendFormat:@"|E%@:%@:%ld",
+                item.relativePath, sourceError.domain,
+                (long)sourceError.code];
+        }
     }
     NSDictionary *results = [manager sharedUpdateResultsSnapshot];
     for (NSString *path in [results.allKeys
              sortedArrayUsingSelector:@selector(compare:)]) {
         LCUpdaterTweakUpdateInfo *info = results[path];
-        [signature appendFormat:@"|R%@:%d:%@", path, info.available,
-            info.version ?: @""];
+        // downloadURL/sha256/unknownInstalled/size decide what
+        // the update row offers/installs; keying only
+        // available+version let a corrected asset (same
+        // version, new URL/hash) dedupe the reload away and
+        // keep offering the stale download.
+        [signature appendFormat:@"|R%@:%d:%@:%@:%@:%d:%@",
+            path, info.available, info.version ?: @"",
+            info.downloadURL.absoluteString ?: @"",
+            info.sha256 ?: @"", info.unknownInstalled,
+            info.size ?: @""];
     }
     LCUpdaterTweakUpdateInfo *selfInfo = [manager selfPluginUpdateInfo];
-    [signature appendFormat:@"|S%d:%@", selfInfo.available,
-        selfInfo.version ?: @""];
+    [signature appendFormat:@"|S%d:%@:%@:%@:%d:%@",
+        selfInfo.available, selfInfo.version ?: @"",
+        selfInfo.downloadURL.absoluteString ?: @"",
+        selfInfo.sha256 ?: @"", selfInfo.unknownInstalled,
+        selfInfo.size ?: @""];
     return signature;
 }
 - (void)reloadIfChanged {
+    NSString *signature = [self reloadSignature];
     if (_lastReloadSignature &&
-        [[self reloadSignature] isEqualToString:_lastReloadSignature]) {
+        [signature isEqualToString:_lastReloadSignature]) {
         // Nothing the rows render changed: refresh only the
         // search-filtered view + selection state.
         _updateResults = [[LCUpdaterTweakManager sharedManager]
@@ -992,9 +1048,26 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }
         return;
     }
-    [self reload];
+    [self reloadWithPrecomputedSignature:signature];
 }
 - (void)reload {
+    [self reloadWithPrecomputedSignature:nil];
+}
+/// precomputedSignature is reloadIfChanged's just-computed
+/// signature: when the rescan finds the same tweak/folder
+/// path set, it is still exact, so the O(N) stat pass at
+/// the end of reload is skipped instead of running twice
+/// in one appearance. A changed path set recomputes.
+- (void)reloadWithPrecomputedSignature:(NSString *)precomputed {
+    NSMutableArray<NSString *> *pathsBefore =
+        [NSMutableArray arrayWithCapacity:_tweaks.count +
+                                          _folders.count];
+    for (LCUpdaterTweakItem *item in _tweaks ?: @[]) {
+        [pathsBefore addObject:item.relativePath ?: @""];
+    }
+    for (LCUpdaterTweakItem *item in _folders ?: @[]) {
+        [pathsBefore addObject:item.relativePath ?: @""];
+    }
     _updateResults = [[LCUpdaterTweakManager sharedManager] sharedUpdateResultsSnapshot];
     // A reload re-reads sources from disk; prune warnings whose
     // source was fixed (re-identified) or removed on the Manage
@@ -1076,7 +1149,18 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         _recommendedEntries = LCUpdaterRecommendedTweaks();
     }
     [self applySearchFilter];
-    _lastReloadSignature = [self reloadSignature];
+    NSMutableArray<NSString *> *pathsAfter =
+        [NSMutableArray arrayWithCapacity:_tweaks.count +
+                                          _folders.count];
+    for (LCUpdaterTweakItem *item in _tweaks ?: @[]) {
+        [pathsAfter addObject:item.relativePath ?: @""];
+    }
+    for (LCUpdaterTweakItem *item in _folders ?: @[]) {
+        [pathsAfter addObject:item.relativePath ?: @""];
+    }
+    _lastReloadSignature =
+        precomputed && [pathsBefore isEqualToArray:pathsAfter]
+            ? precomputed : [self reloadSignature];
     // Reload before ending the spinner: endRefreshing
     // first started the bounce-back that reloadData then
     // fought (same root cause as Browse/Installed).

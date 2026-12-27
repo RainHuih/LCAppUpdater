@@ -5,30 +5,194 @@
 
 #pragma mark - Downloads page (1.5.17)
 
-/// Compact right-side text for the Settings Downloads row: just the
-/// stored size ("5 MB"), prefixed by active counts when present
-/// ("下载中 1 · 5 MB"); "暂无下载" when empty.
-NSString *LCUpdaterDownloadsCompactSummary(void) {
-    LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
+/// Cached compact-summary inputs for the Settings Downloads
+/// row. totalArchivedBytes queue-syncs and stats every
+/// archived IPA; doing that in cellForRow on the pop
+/// transition back to Settings stuttered the return (and
+/// the dirty-flag reload scanned a second time). The row
+/// now renders from this cache and refreshes off-main.
+/// All cache state is main-queue only; the background pass
+/// computes locals and stores them back on main.
+static NSUInteger sDownloadsSummaryDownloading;
+static NSUInteger sDownloadsSummaryPaused;
+static int64_t sDownloadsSummaryTotalBytes;
+static BOOL sDownloadsSummaryKnown;
+static BOOL sDownloadsSummaryStale;
+static BOOL sDownloadsSummaryRefreshInFlight;
+static NSUInteger sDownloadsSummaryGeneration;
+static NSDate *sDownloadsSummaryUpdatedAt;
+static NSMutableArray<void (^)(void)> *sDownloadsSummaryCompletions;
+static id sDownloadsSummaryObserverToken;
+
+static void LCDownloadsSummaryRegisterObserverIfNeeded(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sDownloadsSummaryCompletions = [NSMutableArray array];
+        sDownloadsSummaryObserverToken =
+            [[NSNotificationCenter defaultCenter]
+            addObserverForName:
+                LCUpdaterAppDownloadsDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+            // Progress ticks change neither counts nor
+            // stored size; structural posts mark the cache
+            // stale (no scan here — a covered Settings page
+            // must not pay for one). Posts can land
+            // off-main; cache state is main-only.
+            if ([note.userInfo[LCUpdaterAppDownloadsProgressKey]
+                    boolValue]) {
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                sDownloadsSummaryStale = YES;
+                sDownloadsSummaryGeneration++;
+            });
+        }];
+    });
+}
+
+static void LCDownloadsSummaryStore(NSUInteger downloading,
+                                    NSUInteger paused,
+                                    int64_t totalBytes) {
+    sDownloadsSummaryDownloading = downloading;
+    sDownloadsSummaryPaused = paused;
+    sDownloadsSummaryTotalBytes = totalBytes;
+    sDownloadsSummaryKnown = YES;
+    sDownloadsSummaryStale = NO;
+    sDownloadsSummaryUpdatedAt = [NSDate date];
+}
+
+static void LCDownloadsSummaryFireCompletions(void) {
+    NSArray<void (^)(void)> *completions =
+        [sDownloadsSummaryCompletions copy];
+    [sDownloadsSummaryCompletions removeAllObjects];
+    for (void (^completion)(void) in completions) {
+        completion();
+    }
+}
+
+/// Recompute the cached summary off-main when unknown,
+/// stale, or older than 30s (external Files-app deletes
+/// post no notification). Coalesces while a pass is in
+/// flight; completions run on main once the cache holds
+/// values at least as fresh as this call. Main queue only.
+/// Declared extern in LCUpdaterUISettings.m (its only
+/// caller); move to LCUpdaterUIInternal.h when that file
+/// is next in scope.
+void LCUpdaterDownloadsRefreshCompactSummary(
+    void (^completion)(void)) {
+    LCDownloadsSummaryRegisterObserverIfNeeded();
+    if (completion) {
+        [sDownloadsSummaryCompletions addObject:[completion copy]];
+    }
+    if (sDownloadsSummaryRefreshInFlight) {
+        return;
+    }
+    NSTimeInterval age = sDownloadsSummaryUpdatedAt
+        ? [[NSDate date]
+              timeIntervalSinceDate:sDownloadsSummaryUpdatedAt]
+        : 1e9;
+    if (sDownloadsSummaryKnown && !sDownloadsSummaryStale &&
+        age < 30) {
+        if (sDownloadsSummaryCompletions.count) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!sDownloadsSummaryRefreshInFlight) {
+                    LCDownloadsSummaryFireCompletions();
+                }
+            });
+        }
+        return;
+    }
+    sDownloadsSummaryRefreshInFlight = YES;
+    NSUInteger generation = sDownloadsSummaryGeneration;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        LCUpdaterAppDownloadManager *manager =
+            [LCUpdaterAppDownloadManager sharedManager];
+        NSUInteger downloading = 0;
+        NSUInteger paused = 0;
+        for (LCUpdaterAppDownload *download in
+             [manager allDownloads]) {
+            if (download.state ==
+                LCUpdaterAppDownloadStateDownloading) {
+                downloading++;
+            } else if (download.state ==
+                       LCUpdaterAppDownloadStatePaused) {
+                paused++;
+            }
+        }
+        int64_t total = [manager totalArchivedBytes];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            sDownloadsSummaryRefreshInFlight = NO;
+            if (generation == sDownloadsSummaryGeneration) {
+                LCDownloadsSummaryStore(downloading, paused,
+                                        total);
+            } else if (!sDownloadsSummaryKnown ||
+                       sDownloadsSummaryStale) {
+                // Invalidated mid-pass and nothing fresher
+                // was seeded: rerun instead of storing a
+                // scan that may predate the change.
+                // Queued completions stay queued.
+                LCUpdaterDownloadsRefreshCompactSummary(nil);
+                return;
+            }
+            // Superseded by a fresher seed: keep it.
+            LCDownloadsSummaryFireCompletions();
+        });
+    });
+}
+
+/// Seed the cache from the Downloads page's own scan so
+/// returning to Settings needs no second scan. Main only.
+static void LCDownloadsSummarySeed(
+    NSArray<LCUpdaterAppDownload *> *downloads,
+    NSArray<LCUpdaterArchivedIPA *> *archives) {
+    LCDownloadsSummaryRegisterObserverIfNeeded();
     NSUInteger downloading = 0;
     NSUInteger paused = 0;
-    for (LCUpdaterAppDownload *download in [manager allDownloads]) {
-        if (download.state == LCUpdaterAppDownloadStateDownloading) {
+    for (LCUpdaterAppDownload *download in downloads) {
+        if (download.state ==
+            LCUpdaterAppDownloadStateDownloading) {
             downloading++;
-        } else if (download.state == LCUpdaterAppDownloadStatePaused) {
+        } else if (download.state ==
+                   LCUpdaterAppDownloadStatePaused) {
             paused++;
         }
     }
+    int64_t total = 0;
+    for (LCUpdaterArchivedIPA *archived in archives) {
+        total += archived.size;
+    }
+    LCDownloadsSummaryStore(downloading, paused, total);
+    // Any in-flight pass started before this scan is
+    // superseded by it.
+    sDownloadsSummaryGeneration++;
+}
+
+/// Compact right-side text for the Settings Downloads row: just the
+/// stored size ("5 MB"), prefixed by active counts when present
+/// ("下载中 1 · 5 MB"); "暂无下载" when empty. Cache-only:
+/// never scans; nil until the first refresh lands (the row
+/// shows no detail for that beat instead of a wrong
+/// "No Downloads"). Main queue only.
+NSString *LCUpdaterDownloadsCompactSummary(void) {
+    LCDownloadsSummaryRegisterObserverIfNeeded();
+    if (!sDownloadsSummaryKnown || sDownloadsSummaryStale) {
+        LCUpdaterDownloadsRefreshCompactSummary(nil);
+    }
+    if (!sDownloadsSummaryKnown) {
+        return nil;
+    }
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    if (downloading > 0) {
-        [parts addObject:LCLocalizedFormat(@"Downloading: %lu", (unsigned long)downloading)];
+    if (sDownloadsSummaryDownloading > 0) {
+        [parts addObject:LCLocalizedFormat(@"Downloading: %lu", (unsigned long)sDownloadsSummaryDownloading)];
     }
-    if (paused > 0) {
-        [parts addObject:LCLocalizedFormat(@"Paused: %lu", (unsigned long)paused)];
+    if (sDownloadsSummaryPaused > 0) {
+        [parts addObject:LCLocalizedFormat(@"Paused: %lu", (unsigned long)sDownloadsSummaryPaused)];
     }
-    int64_t total = [manager totalArchivedBytes];
-    NSString *stored = LCFormatSize(@(total));
-    if (stored.length && total > 0) {
+    NSString *stored = LCFormatSize(@(sDownloadsSummaryTotalBytes));
+    if (stored.length && sDownloadsSummaryTotalBytes > 0) {
         [parts addObject:stored];
     }
     if (parts.count == 0) {
@@ -682,6 +846,9 @@ void LCUpdaterInstallArchivedIPA(
     LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
     _downloads = [manager allDownloads];
     _archives = [manager archivedIPAs];
+    // This scan is the freshest summary source; seed the
+    // Settings row cache so the pop back does not rescan.
+    LCDownloadsSummarySeed(_downloads, _archives);
     LCUpdaterSnapshot *snapshot =
         [LCUpdaterService sharedService].latestSnapshot;
     // Rebuilding the installed/library indexes walks the

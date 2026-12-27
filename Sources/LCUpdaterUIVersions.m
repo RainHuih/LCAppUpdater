@@ -87,7 +87,7 @@
         UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[_metaLabel, _notesLabel, notesActions]];
         body.axis = UILayoutConstraintAxisVertical;
         body.alignment = UIStackViewAlignmentLeading;
-        body.spacing = 6;
+        body.spacing = 4;
         body.translatesAutoresizingMaskIntoConstraints = NO;
         [self.contentView addSubview:body];
         [self.contentView addSubview:_actionButton];
@@ -100,7 +100,7 @@
             [_actionButton.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
             [body.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
             [body.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
-            [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:6],
+            [body.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:8],
             [body.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY],
             [_metaLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor],
             [_notesLabel.widthAnchor constraintEqualToAnchor:body.widthAnchor]

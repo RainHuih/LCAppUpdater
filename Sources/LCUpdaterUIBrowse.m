@@ -292,17 +292,21 @@ static void LCUpdaterApplyBrowseCellVM(
     } else {
         [cell applyIconURL:app.iconURL];
     }
+    [cell applyInstalledListStyle:NO];
     NSString *category = cell.traitCollection
         .preferredContentSizeCategory;
-    if (!vm.listMetaAttributed ||
-        ![vm.listMetaCategory isEqualToString:category]) {
+    if (![vm.listMetaCategory isEqualToString:category]) {
         vm.listMetaCategory = category;
+        // Empty attributed string, not nil, for a meta-less
+        // row: nil failed the gate above on every dequeue
+        // and rebuilt the (empty) meta per cell forever.
         vm.listMetaAttributed = LCUpdaterAppCellMetaAttributed(
             vm.resolution.state == LCUpdaterTargetStateUpdate
                 ? (vm.installed.version ?: @"?") : nil,
             vm.listVersion,
             vm.resolution.state == LCUpdaterTargetStateUpdate,
-            vm.secondary, vm.sourceLabel);
+            vm.secondary, vm.sourceLabel)
+            ?: [[NSAttributedString alloc] init];
     }
     [cell configureTitle:app.name
         metaAttributed:vm.listMetaAttributed
@@ -347,6 +351,7 @@ static void LCUpdaterApplyBrowseCellVM(
 /// reconfigures visible cells in place.
 static void LCUpdaterConfigurePendingListCell(
     LCUpdaterAppCell *cell, LCSourceApp *app) {
+    [cell applyInstalledListStyle:NO];
     [cell applyIconURL:app.iconURL];
     [cell configureTitle:app.name
              versionFrom:nil
@@ -498,6 +503,29 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryKeys(
     return keys;
 }
 
+/// Compact hash of every version's target-relevant fields
+/// (see Installed): resolution may target a non-latest
+/// version, so latest-only keying deduped its correction.
+static NSUInteger LCUpdaterBrowseVersionsTargetHash(
+    NSArray<LCSourceVersion *> *versions) {
+    NSUInteger hash = 1469598103934665603ULL;
+    for (LCSourceVersion *version in versions ?: @[]) {
+        NSString *fields = [NSString stringWithFormat:
+            @"%@|%@|%@|%@|%@|%d|%@|%@;",
+            version.version ?: @"", version.buildVersion ?: @"",
+            version.displayVersion ?: @"",
+            version.downloadURL.absoluteString ?: @"",
+            version.size ?: version.displaySize ?: @"",
+            version.prerelease, version.releaseDate ?: @"",
+            version.assetSHA256 ?: @""];
+        for (NSUInteger i = 0; i < fields.length; i++) {
+            hash ^= [fields characterAtIndex:i];
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
 /// Content counterpart to the identity keys: name/version/icon/
 /// size/state a cell actually renders. Identity+content unchanged
 /// (progressive partial from another source) -> skip the reload
@@ -539,10 +567,12 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             app.sourceName ?: @"", app.developerName ?: @"",
             app.locked, latest.prerelease,
             (unsigned long)app.versions.count];
-        [key appendFormat:@"|%@|%@|%@",
+        [key appendFormat:@"|%@|%@|%@|%lu",
             latest.downloadURL.absoluteString ?: @"",
             latest.version ?: @"",
-            latest.releaseDate ?: @""];
+            latest.releaseDate ?: @"",
+            (unsigned long)LCUpdaterBrowseVersionsTargetHash(
+                app.versions)];
         // Resolved display identity, not just app.sourceName:
         // a collision marker appearing/disappearing (another
         // source added/removed/renamed, measured head changed)
@@ -567,14 +597,16 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             // representative's — so all of them key here.
             LCUpdaterSourceDisplayIdentity *memberIdentity =
                 LCUpdaterDisplayIdentityForSourceApp(member, displayMap);
-            [key appendFormat:@"|%@:%@:%@:%d:%d:%@:%@",
+            [key appendFormat:@"|%@:%@:%@:%d:%d:%@:%@:%lu",
                 member.sourceName ?: @"",
                 member.latestVersion.displayVersion ?: @"",
                 member.latestVersion.buildVersion ?: @"",
                 member.locked,
                 member.latestVersion.prerelease,
                 member.developerName ?: @"",
-                memberIdentity.wideDisplayName ?: @""];
+                memberIdentity.wideDisplayName ?: @"",
+                (unsigned long)LCUpdaterBrowseVersionsTargetHash(
+                    member.versions)];
         }
         [keys addObject:key];
     }
@@ -2698,6 +2730,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         NSMutableArray<NSArray<LCSourceApp *> *> *sortedBySource =
             [NSMutableArray arrayWithCapacity:sources.count];
         for (LCSourceStatus *status in sources) {
+            if (superseded()) { return nil; }
             [sortedBySource addObject:
                 [status.apps sortedArrayUsingComparator:
                     ^NSComparisonResult(LCSourceApp *a, LCSourceApp *b) {
@@ -2748,7 +2781,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // stay separate members; nothing is dropped by source key.
         NSMutableDictionary<NSString *, NSMutableArray<LCSourceApp *> *> *groups =
             [NSMutableDictionary dictionary];
+        NSUInteger grouped = 0;
         for (LCSourceApp *app in fullEntries) {
+            if ((++grouped & 0xFF) == 0 && superseded()) {
+                return nil;
+            }
             NSString *bundle =
                 LCTrimmedBundleIdentifier(app.bundleIdentifier)
                     .lowercaseString;
@@ -2764,7 +2801,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             [NSMutableDictionary dictionary];
         NSMutableArray<LCSourceApp *> *mergedEntries = [NSMutableArray array];
         NSMutableSet<NSString *> *emitted = [NSMutableSet set];
+        NSUInteger emittedCount = 0;
         for (LCSourceApp *app in fullEntries) {
+            if ((++emittedCount & 0xFF) == 0 && superseded()) {
+                return nil;
+            }
             if (![matched containsObject:app]) {
                 continue;
             }
@@ -2827,13 +2868,25 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             return LCTrimmedBundleIdentifier(app.bundleIdentifier);
         });
 
+    // Tail abort: sort/group/keys are the expensive tail on
+    // 8000-app lists; without checks between them a
+    // superseded round still paid all of it before the
+    // apply guard dropped the result, delaying the latest
+    // round behind it on the serial queue.
+    if (superseded()) { return nil; }
+    NSArray<NSString *> *entryKeys =
+        LCUpdaterBrowseEntryKeys(sortedEntries);
+    if (superseded()) { return nil; }
+    NSArray<NSString *> *entryContentKeys =
+        LCUpdaterBrowseEntryContentKeys(
+            sortedEntries, mergedGroupsResult, metricsKey,
+            snapshot.installedApps, displayMap);
+    if (superseded()) { return nil; }
     return @{
         @"entries": sortedEntries ?: @[],
         @"mergedGroups": mergedGroupsResult ?: @{},
-        @"entryKeys": LCUpdaterBrowseEntryKeys(sortedEntries),
-        @"entryContentKeys": LCUpdaterBrowseEntryContentKeys(
-            sortedEntries, mergedGroupsResult, metricsKey,
-            snapshot.installedApps, displayMap),
+        @"entryKeys": entryKeys,
+        @"entryContentKeys": entryContentKeys,
         @"nameSorted": nameSorted ?: @[],
         @"sources": sources ?: @[],
     };

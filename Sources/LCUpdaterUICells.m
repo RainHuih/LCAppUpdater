@@ -367,7 +367,13 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         self.sourceLabel.hidden = YES;
     }
     self.accessoryType = UITableViewCellAccessoryNone;
-    [self applyInstalledListStyle:NO];
+    // No style reset here: resetting to NO on every dequeue
+    // defeated applyInstalledListStyle's same-value gate for
+    // Installed/Downloads rows (YES -> NO -> YES rewrote
+    // constants/fonts/separator per cell). Reuse pools are
+    // per-table and every configure path now applies its
+    // style explicitly (Browse/Sources NO via the VM/pending
+    // configure, Installed/Downloads YES), so the gate holds.
 }
 @end
 

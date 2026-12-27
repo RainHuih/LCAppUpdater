@@ -3,6 +3,12 @@
 
 #import "LCUpdaterUIInternal.h"
 
+/// Defined in LCUpdaterUIDownloads.m; declared here
+/// because LCUpdaterUIInternal.h is out of scope for
+/// this change. Move there when next touched.
+void LCUpdaterDownloadsRefreshCompactSummary(
+    void (^completion)(void));
+
 /// Switch for a settings row, reused across cell
 /// reconfigures instead of allocating a fresh UISwitch on
 /// every render (reloadRows on return, reloadData on
@@ -22,6 +28,11 @@ static UISwitch *LCSettingsSwitchInCell(UITableViewCell *cell,
     [toggle addTarget:target action:action
      forControlEvents:UIControlEventValueChanged];
     toggle.on = on;
+    // Reused switch: notifyUpdatesToggled: disables it
+    // while permission is requested, and the completion
+    // reloadData reconfigures this same switch — without
+    // the reset it stayed permanently disabled.
+    toggle.enabled = YES;
     toggle.accessibilityLabel = label;
     cell.accessoryView = toggle;
     cell.accessoryType = UITableViewCellAccessoryNone;
@@ -451,6 +462,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 @implementation LCUpdaterTranslationSettingsViewController {
     BOOL _fetchingModels;
+    // Cached LCUpdaterTranslationAPIKeyStoredState: it
+    // probes the Keychain (item-exists) uncached, and
+    // cellForRow ran it on every appear reload, including
+    // mid-pop-transition. Refreshed off-main; the cell
+    // falls back to a synchronous read only before the
+    // first refresh lands.
+    NSNumber *_cachedAPIKeyStoredState;
+    BOOL _apiKeyStateRefreshInFlight;
+    BOOL _apiKeyStateRefreshPending;
+    BOOL _translationHasAppeared;
+    NSUInteger _translationAppearToken;
 }
 
 - (void)viewDidLoad {
@@ -459,11 +481,105 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 44;
+    [self refreshAPIKeyStoredStateAsync];
+}
+
+/// Mutation points (key save/clear, provider/base
+/// change) invalidate so the reload they trigger does
+/// not render the pre-edit state from cache.
+- (void)invalidateAPIKeyStoredStateCache {
+    _cachedAPIKeyStoredState = nil;
+    [self refreshAPIKeyStoredStateAsync];
+}
+- (void)refreshAPIKeyStoredStateAsync {
+    if (_apiKeyStateRefreshInFlight) {
+        _apiKeyStateRefreshPending = YES;
+        return;
+    }
+    _apiKeyStateRefreshInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSNumber *state =
+            @(LCUpdaterTranslationAPIKeyStoredState());
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTranslationSettingsViewController
+                *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            controller->_apiKeyStateRefreshInFlight = NO;
+            BOOL changed =
+                ![state isEqual:controller
+                                     ->_cachedAPIKeyStoredState];
+            controller->_cachedAPIKeyStoredState = state;
+            if (changed && controller.isViewLoaded &&
+                controller.view.window &&
+                (!controller.navigationController ||
+                 controller.navigationController
+                         .topViewController == controller)) {
+                NSIndexPath *path =
+                    [NSIndexPath indexPathForRow:2 inSection:0];
+                if (path.section <
+                        [controller.tableView numberOfSections] &&
+                    path.row <
+                        [controller.tableView
+                            numberOfRowsInSection:path.section]) {
+                    [controller.tableView
+                        reloadRowsAtIndexPaths:@[path]
+                        withRowAnimation:
+                            UITableViewRowAnimationNone];
+                }
+            }
+            if (controller->_apiKeyStateRefreshPending) {
+                controller->_apiKeyStateRefreshPending = NO;
+                [controller refreshAPIKeyStoredStateAsync];
+            }
+        });
+    });
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self.tableView reloadData];
+    if (!_translationHasAppeared) {
+        _translationHasAppeared = YES;
+        [self.tableView reloadData];
+        return;
+    }
+    // Return: defer the reload batch until the pop
+    // transition completes so cell configuration does
+    // not compete with it; a cancelled pop skips it and
+    // the next appear reschedules.
+    NSUInteger token = ++_translationAppearToken;
+    __weak typeof(self) weakSelf = self;
+    void (^refresh)(void) = ^{
+        LCUpdaterTranslationSettingsViewController
+            *controller = weakSelf;
+        if (!controller ||
+            controller->_translationAppearToken != token ||
+            !controller.view.window ||
+            (controller.navigationController &&
+             controller.navigationController.topViewController !=
+                 controller)) {
+            return;
+        }
+        [controller.tableView reloadData];
+        [controller refreshAPIKeyStoredStateAsync];
+    };
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        animated ? self.transitionCoordinator : nil;
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:nil
+            completion:^(
+                id<UIViewControllerTransitionCoordinatorContext>
+                    context) {
+                if (!context.isCancelled) {
+                    refresh();
+                }
+            }];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), refresh);
+    }
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -548,7 +664,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // or plaintext) must be visible, not "Not configured":
         // it is still on disk and tapping the row offers an
         // explicit clear.
-        switch (LCUpdaterTranslationAPIKeyStoredState()) {
+        // Explicit color in every case: the shared @"tr"
+        // identifier reuses this cell for other rows, so
+        // a warning orange must not survive into a
+        // non-warning state (style reset alone is an
+        // implicit dependency).
+        cell.detailTextLabel.textColor =
+            [UIColor secondaryLabelColor];
+        switch (_cachedAPIKeyStoredState
+                    ? (LCUpdaterTranslationStoredKeyState)
+                          _cachedAPIKeyStoredState.integerValue
+                    : LCUpdaterTranslationAPIKeyStoredState()) {
             case LCUpdaterTranslationStoredKeyStateUsable:
                 cell.detailTextLabel.text = LCLocalized(@"Saved");
                 break;
@@ -730,6 +856,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                      secure:NO
                        save:^(NSString *value) {
         BOOL accepted = LCUpdaterTranslationSetBaseURL(value);
+        [weakSelf invalidateAPIKeyStoredStateCache];
         NSString *effective = LCUpdaterTranslationBaseURL();
         BOOL effectiveValid = effective.length &&
             LCUpdaterTranslationOriginForBaseURL(effective).length;
@@ -782,6 +909,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             style:UIAlertActionStyleDestructive
             handler:^(__unused UIAlertAction *action) {
             LCUpdaterTranslationAPIKeyWrite(nil, NO);
+            [weakSelf invalidateAPIKeyStoredStateCache];
             [weakSelf.tableView reloadData];
         }]];
         [alert addAction:[UIAlertAction
@@ -818,6 +946,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             LCUpdaterTranslationKeyWriteKeychain;
         if (trimmed.length || LCUpdaterTranslationAPIKeyRead()) {
             result = LCUpdaterTranslationAPIKeyWrite(value, NO);
+            [weakSelf invalidateAPIKeyStoredStateCache];
         }
         if (result != LCUpdaterTranslationKeyWriteNeedsPlaintextConsent) {
             // Key entered: fetch the model list right away so the
@@ -866,6 +995,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     return;
                 }
                 LCUpdaterTranslationAPIKeyWrite(value, YES);
+                [weakSelf invalidateAPIKeyStoredStateCache];
                 [weakSelf.tableView reloadData];
                 if (trimmed.length) {
                     [weakSelf pickModel];
@@ -898,6 +1028,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         LCUpdaterPushChoiceSelected(self, LCLocalized(@"Provider"),
             names, current, ^(NSInteger index) {
             LCUpdaterTranslationSetProvider(providers[(NSUInteger)index]);
+            [weakSelf invalidateAPIKeyStoredStateCache];
             [weakSelf.tableView reloadData];
         });
         return;
@@ -945,6 +1076,28 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // shows self-update state; downloads only its row.
     BOOL _settingsHeaderNeedsRefresh;
     BOOL _settingsDownloadsRowNeedsRefresh;
+    // Return-refresh deferral (pop stutter): first appear
+    // renders immediately; returns schedule the reload
+    // batch for transition completion, token-guarded so
+    // only the latest appear's batch runs.
+    BOOL _settingsHasAppeared;
+    NSUInteger _settingsAppearToken;
+    // Cached entry-row summaries whose inputs read the
+    // Keychain (Translation API key, GitHub token) plus
+    // Dev-row visibility (also a token read, via
+    // numberOfRows). Refreshed off-main after appear;
+    // cells fall back to a synchronous compute only
+    // before the first refresh lands, so the return
+    // path itself never reads the Keychain.
+    NSString *_cachedTranslationEntrySummary;
+    NSString *_cachedGitHubEntrySummary;
+    NSString *_cachedGitHubTokenSummary;
+    BOOL _cachedGitHubTokenFallback;
+    BOOL _cachedGitHubTokenSummaryKnown;
+    BOOL _cachedDevChannelRowVisible;
+    BOOL _cachedDevChannelRowVisibleKnown;
+    BOOL _entrySummariesRefreshInFlight;
+    BOOL _entrySummariesRefreshPending;
     // Diagnostics export gathers off-main; guards re-entry
     // while a bundle is being built.
     BOOL _exportingDiagnostics;
@@ -998,6 +1151,19 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // no static row content: they must not dirty the page.
     // (Storage/app-count rows read live on render.)
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsSummaryChanged:) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
+    // Warm the Keychain-backed entry summaries (and, on
+    // the main page, the Downloads archive total)
+    // off-main so first render and later returns render
+    // from cache.
+    [self refreshEntrySummariesAsync];
+    if (_settingsPage == 0) {
+        [self refreshDownloadsSummaryAsync];
+    }
+}
+- (BOOL)isTopSettingsPage {
+    return self.isViewLoaded && self.view.window &&
+        (!self.navigationController ||
+         self.navigationController.topViewController == self);
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1006,7 +1172,52 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // bar with title + back button (Hui 2026-12-26:
     // Sync & Backup page had no way back).
     LCUpdaterSyncRootNavigationBar(self, _settingsPage == 0, animated);
+    BOOL firstAppear = !_settingsHasAppeared;
+    _settingsHasAppeared = YES;
+    if (firstAppear ||
+        (_settingsPage == 0 && !self.tableView.tableHeaderView)) {
+        [self refreshSettingsOnAppear];
+        return;
+    }
+    // Return (pop from a subpage/detail, tab switch):
+    // defer the reload batch until the transition
+    // completes. Running it in viewWillAppear put ~12
+    // row reconfigures — including the Downloads row's
+    // archive scan and Keychain-backed summaries — on
+    // the pop animation's first frames (user-reported
+    // stutter returning from every subpage). Values
+    // update a beat after landing instead. A cancelled
+    // interactive pop skips the batch; dirty flags stay
+    // set and the next appear reschedules.
+    NSUInteger token = ++_settingsAppearToken;
+    __weak typeof(self) weakSelf = self;
+    void (^refresh)(void) = ^{
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_settingsAppearToken != token ||
+            ![controller isTopSettingsPage]) {
+            return;
+        }
+        [controller refreshSettingsOnAppear];
+    };
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        animated ? self.transitionCoordinator : nil;
+    if (coordinator) {
+        [coordinator animateAlongsideTransition:nil
+            completion:^(
+                id<UIViewControllerTransitionCoordinatorContext>
+                    context) {
+                if (!context.isCancelled) {
+                    refresh();
+                }
+            }];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), refresh);
+    }
+}
+- (void)refreshSettingsOnAppear {
     if (_settingsPage != 0) {
+        _settingsDownloadsRowNeedsRefresh = NO;
         [self.tableView reloadData];
     } else if (!self.tableView.tableHeaderView) {
         _settingsHeaderNeedsRefresh = NO;
@@ -1047,7 +1258,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // until the page was rebuilt. Pairs are
         // @[row, section]; bounds-checked because a count
         // change above may not have landed in the table's
-        // cached counts yet.
+        // cached counts yet. The Downloads row (0,2) is
+        // in this batch, so the dirty flag needs no
+        // second reload (that was a second archive scan).
+        _settingsDownloadsRowNeedsRefresh = NO;
         NSMutableArray<NSArray<NSNumber *> *> *pairs =
             [NSMutableArray arrayWithArray:@[
                 @[@0, @0], @[@1, @0], @[@2, @0],
@@ -1075,22 +1289,190 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self.tableView reloadRowsAtIndexPaths:entries
                 withRowAnimation:UITableViewRowAnimationNone];
         }
-        if (_settingsDownloadsRowNeedsRefresh) {
-            _settingsDownloadsRowNeedsRefresh = NO;
-            NSIndexPath *path =
-                [NSIndexPath indexPathForRow:0 inSection:2];
-            if (path.section <
-                    [self.tableView numberOfSections] &&
-                path.row < [self.tableView
-                    numberOfRowsInSection:path.section]) {
-                [self.tableView
-                    reloadRowsAtIndexPaths:@[path]
-                    withRowAnimation:
-                        UITableViewRowAnimationNone];
-            }
-        }
     }
     [self refreshNotifyAuthorization];
+    // Keychain-backed summaries + archive total refresh
+    // off-main; completions reload just their rows.
+    [self refreshEntrySummariesAsync];
+    if (_settingsPage == 0) {
+        [self refreshDownloadsSummaryAsync];
+    }
+}
+/// Async Downloads-summary refresh; reloads the row on
+/// completion when this page is the visible top page.
+- (void)refreshDownloadsSummaryAsync {
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterDownloadsRefreshCompactSummary(^{
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller || ![controller isTopSettingsPage] ||
+            controller->_settingsPage != 0) {
+            return;
+        }
+        NSIndexPath *path =
+            [NSIndexPath indexPathForRow:0 inSection:2];
+        if (path.section <
+                [controller.tableView numberOfSections] &&
+            path.row < [controller.tableView
+                numberOfRowsInSection:path.section]) {
+            [controller.tableView
+                reloadRowsAtIndexPaths:@[path]
+                withRowAnimation:
+                    UITableViewRowAnimationNone];
+        }
+    });
+}
+/// Synchronous summary computes. These read the
+/// Keychain (translation key / GitHub token); call them
+/// off-main (async refresh) or as a first-render
+/// fallback before the cache lands — never on the
+/// return path once cached.
+- (NSString *)computeTranslationEntrySummary {
+    return !LCUpdaterTranslationEnabled()
+        ? LCLocalized(@"Off")
+        : (LCUpdaterTranslationAPIKeyRead()
+               ? (LCUpdaterTranslationModel()
+                      ?: LCLocalized(@"Not configured"))
+               : (LCUpdaterTranslationAPIKeyHasStored()
+                      ? LCLocalized(
+                            @"Saved for a different API address")
+                      : LCLocalized(@"Not configured")));
+}
+- (NSString *)computeGitHubEntrySummary {
+    NSString *account =
+        [[LCUpdaterService sharedService] gitHubAccount];
+    BOOL hasToken =
+        [[LCUpdaterService sharedService] gitHubToken].length > 0;
+    return account.length
+        ? [NSString stringWithFormat:@"%@ · %@", account,
+              hasToken ? LCLocalized(@"Token saved")
+                       : LCLocalized(@"Not configured")]
+        : LCLocalized(@"Not configured");
+}
+- (NSString *)computeGitHubTokenSummary:(BOOL *)outFallback {
+    BOOL hasToken =
+        [[LCUpdaterService sharedService] gitHubToken].length > 0;
+    BOOL fallback =
+        hasToken && LCUpdaterGitHubTokenStoredInFallback();
+    if (outFallback) {
+        *outFallback = fallback;
+    }
+    return fallback
+        ? LCLocalized(@"Saved (not in Keychain)")
+        : (hasToken ? LCLocalized(@"Saved")
+                    : LCLocalized(@"Not configured"));
+}
+- (BOOL)computeDevChannelRowVisible {
+    if (LCUpdaterDevChannelEnabled()) return YES;
+    LCUpdaterService *service = [LCUpdaterService sharedService];
+    return [service.gitHubAccount.lowercaseString
+               isEqualToString:@"rainhuih"] &&
+        service.gitHubToken.length > 0;
+}
+/// GitHub credential mutations invalidate so the
+/// reload they trigger does not render pre-edit
+/// summaries / Dev-row visibility from cache.
+- (void)invalidateEntrySummariesCache {
+    _cachedTranslationEntrySummary = nil;
+    _cachedGitHubEntrySummary = nil;
+    _cachedGitHubTokenSummary = nil;
+    _cachedGitHubTokenSummaryKnown = NO;
+    _cachedDevChannelRowVisibleKnown = NO;
+    [self refreshEntrySummariesAsync];
+}
+- (void)refreshEntrySummariesAsync {
+    if (_entrySummariesRefreshInFlight) {
+        _entrySummariesRefreshPending = YES;
+        return;
+    }
+    _entrySummariesRefreshInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        LCUpdaterTokenViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        NSString *translation =
+            [controller computeTranslationEntrySummary];
+        NSString *github = [controller computeGitHubEntrySummary];
+        BOOL tokenFallback = NO;
+        NSString *token =
+            [controller computeGitHubTokenSummary:&tokenFallback];
+        BOOL devVisible = [controller computeDevChannelRowVisible];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTokenViewController *page = weakSelf;
+            if (!page) {
+                return;
+            }
+            page->_entrySummariesRefreshInFlight = NO;
+            BOOL translationChanged = ![translation
+                isEqualToString:
+                    page->_cachedTranslationEntrySummary];
+            BOOL githubChanged = ![github isEqualToString:
+                page->_cachedGitHubEntrySummary];
+            BOOL tokenChanged =
+                !page->_cachedGitHubTokenSummaryKnown ||
+                ![token isEqualToString:
+                    page->_cachedGitHubTokenSummary] ||
+                tokenFallback != page->_cachedGitHubTokenFallback;
+            BOOL devChanged =
+                page->_cachedDevChannelRowVisibleKnown &&
+                devVisible != page->_cachedDevChannelRowVisible;
+            page->_cachedTranslationEntrySummary = translation;
+            page->_cachedGitHubEntrySummary = github;
+            page->_cachedGitHubTokenSummary = token;
+            page->_cachedGitHubTokenFallback = tokenFallback;
+            page->_cachedGitHubTokenSummaryKnown = YES;
+            page->_cachedDevChannelRowVisible = devVisible;
+            page->_cachedDevChannelRowVisibleKnown = YES;
+            if ([page isTopSettingsPage]) {
+                if (page->_settingsPage == 0 && devChanged) {
+                    // Row count moved; a row reload cannot
+                    // express it.
+                    [page.tableView reloadData];
+                } else {
+                    NSMutableArray<NSIndexPath *> *paths =
+                        [NSMutableArray array];
+                    if (page->_settingsPage == 0) {
+                        if (translationChanged) {
+                            [paths addObject:[NSIndexPath
+                                indexPathForRow:0 inSection:3]];
+                        }
+                        if (githubChanged) {
+                            [paths addObject:[NSIndexPath
+                                indexPathForRow:0 inSection:5]];
+                        }
+                    } else if (page->_settingsPage == 4 &&
+                               tokenChanged) {
+                        [paths addObject:[NSIndexPath
+                            indexPathForRow:1 inSection:0]];
+                    }
+                    NSMutableArray<NSIndexPath *> *valid =
+                        [NSMutableArray array];
+                    for (NSIndexPath *path in paths) {
+                        if (path.section <
+                                [page.tableView
+                                    numberOfSections] &&
+                            path.row < [page.tableView
+                                numberOfRowsInSection:
+                                    path.section]) {
+                            [valid addObject:path];
+                        }
+                    }
+                    if (valid.count) {
+                        [page.tableView
+                            reloadRowsAtIndexPaths:valid
+                            withRowAnimation:
+                                UITableViewRowAnimationNone];
+                    }
+                }
+            }
+            if (page->_entrySummariesRefreshPending) {
+                page->_entrySummariesRefreshPending = NO;
+                [page refreshEntrySummariesAsync];
+            }
+        });
+    });
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView == self.tableView) {
@@ -1159,10 +1541,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (!self.isViewLoaded) { return; }
-    // Off-window (another tab selected): header rebuild +
-    // full reload per snapshot publish was pure waste;
-    // viewWillAppear refreshes on return.
-    if (!self.view.window) {
+    // Off-window (another tab selected) or covered by a
+    // pushed page (view.window stays non-nil under a
+    // push): header rebuild + full reload per snapshot
+    // publish was pure waste and competed with the pop
+    // transition; viewWillAppear refreshes on return.
+    if (![self isTopSettingsPage]) {
         _settingsHeaderNeedsRefresh = YES;
         return;
     }
@@ -1188,17 +1572,23 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (!self.isViewLoaded) { return; }
-    // Off-window: skip, the row re-renders on appear.
-    if (!self.view.window) {
+    // Off-window or covered by a pushed page
+    // (view.window stays non-nil under a push, so the
+    // old window-only check reloaded — and rescanned
+    // the archive store — underneath subpages and
+    // during the pop back): only mark dirty; the
+    // appear refresh re-renders from cache and kicks
+    // the off-main summary refresh.
+    if (![self isTopSettingsPage]) {
         _settingsDownloadsRowNeedsRefresh = YES;
         return;
     }
-    NSIndexPath *path = [NSIndexPath indexPathForRow:0 inSection:2];
-    if (path.section < [self.tableView numberOfSections] &&
-        path.row < [self.tableView numberOfRowsInSection:path.section]) {
-        [self.tableView reloadRowsAtIndexPaths:@[path]
-                              withRowAnimation:UITableViewRowAnimationNone];
-    }
+    if (_settingsPage != 0) { return; }
+    // Visible top page: refresh the cached summary
+    // off-main; its completion reloads the row once
+    // fresh values land (no synchronous scan, no
+    // double reload).
+    [self refreshDownloadsSummaryAsync];
 }
 
 /// Header card (1.5.0): icon tile + name + version + update state in one
@@ -1440,10 +1830,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
 }
 - (BOOL)devChannelRowVisible {
-    if (LCUpdaterDevChannelEnabled()) return YES;
-    LCUpdaterService *service = [LCUpdaterService sharedService];
-    return [service.gitHubAccount.lowercaseString isEqualToString:@"rainhuih"] &&
-        service.gitHubToken.length > 0;
+    // Called from numberOfRows / logical-index mapping
+    // on every reload, including the return batch: use
+    // the async-refreshed cache once known instead of
+    // reading the GitHub token each time.
+    if (_cachedDevChannelRowVisibleKnown) {
+        return _cachedDevChannelRowVisible;
+    }
+    BOOL visible = [self computeDevChannelRowVisible];
+    _cachedDevChannelRowVisible = visible;
+    _cachedDevChannelRowVisibleKnown = YES;
+    return visible;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return _settingsPage == 0 ? 7 : 1;
@@ -1543,15 +1940,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     ignoredApps].count];
         } else {
             cell.textLabel.text = @"GitHub";
-            NSString *account =
-                [[LCUpdaterService sharedService] gitHubAccount];
-            BOOL hasToken =
-                [[LCUpdaterService sharedService] gitHubToken].length > 0;
-            cell.detailTextLabel.text = account.length
-                ? [NSString stringWithFormat:@"%@ · %@", account,
-                      hasToken ? LCLocalized(@"Token saved")
-                               : LCLocalized(@"Not configured")]
-                : LCLocalized(@"Not configured");
+            if (!_cachedGitHubEntrySummary) {
+                _cachedGitHubEntrySummary =
+                    [self computeGitHubEntrySummary];
+            }
+            cell.detailTextLabel.text =
+                _cachedGitHubEntrySummary;
         }
         cell.accessoryType =
             UITableViewCellAccessoryDisclosureIndicator;
@@ -1694,12 +2088,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"lock" tint:[UIColor systemBlueColor]];
             cell.textLabel.text = LCLocalized(@"Token");
-            BOOL hasToken = [[LCUpdaterService sharedService] gitHubToken].length > 0;
-            BOOL tokenFallback = hasToken && LCUpdaterGitHubTokenStoredInFallback();
-            cell.detailTextLabel.text = tokenFallback
-                ? LCLocalized(@"Saved (not in Keychain)")
-                : (hasToken ? LCLocalized(@"Saved") : LCLocalized(@"Not configured"));
-            cell.detailTextLabel.textColor = tokenFallback
+            if (!_cachedGitHubTokenSummaryKnown) {
+                BOOL fallback = NO;
+                _cachedGitHubTokenSummary =
+                    [self computeGitHubTokenSummary:&fallback];
+                _cachedGitHubTokenFallback = fallback;
+                _cachedGitHubTokenSummaryKnown = YES;
+            }
+            cell.detailTextLabel.text =
+                _cachedGitHubTokenSummary;
+            cell.detailTextLabel.textColor =
+                _cachedGitHubTokenFallback
                 ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
@@ -1815,6 +2214,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 entryLabel, LCLocalized(@"Fallback")];
             cell.detailTextLabel.textColor =
                 [UIColor systemOrangeColor];
+        } else {
+            // Explicit reset: reused cell must not keep
+            // the fallback orange after it clears.
+            cell.detailTextLabel.textColor =
+                [UIColor secondaryLabelColor];
         }
         cell.detailTextLabel.text = entryLabel;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1828,15 +2232,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"character.book.closed" tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(@"Translation");
-        cell.detailTextLabel.text = !LCUpdaterTranslationEnabled()
-            ? LCLocalized(@"Off")
-            : (LCUpdaterTranslationAPIKeyRead()
-                   ? (LCUpdaterTranslationModel()
-                          ?: LCLocalized(@"Not configured"))
-                   : (LCUpdaterTranslationAPIKeyHasStored()
-                          ? LCLocalized(
-                                @"Saved for a different API address")
-                          : LCLocalized(@"Not configured")));
+        if (!_cachedTranslationEntrySummary) {
+            _cachedTranslationEntrySummary =
+                [self computeTranslationEntrySummary];
+        }
+        cell.detailTextLabel.text =
+            _cachedTranslationEntrySummary;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -1891,9 +2292,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             : (syncFailed ? LCLocalized(@"Failed")
                 : (sync.lastSyncDate ? LCFormatDateTime(sync.lastSyncDate)
                                      : LCLocalized(@"On")));
-        if (syncFailed) {
-            cell.detailTextLabel.textColor = [UIColor systemRedColor];
-        }
+        // Explicit both ways: reused cell must not keep
+        // the failure red after sync recovers.
+        cell.detailTextLabel.textColor = syncFailed
+            ? [UIColor systemRedColor]
+            : [UIColor secondaryLabelColor];
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
@@ -3358,6 +3761,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                         }
                         NSInteger written = [[LCUpdaterService sharedService]
                             setGitHubToken:token allowPlaintext:YES];
+                        [controller invalidateEntrySummariesCache];
                         controller->_githubVerifyMessage =
                             written == LCUpdaterTokenWritePlaintextConsented
                             ? nil
@@ -3370,6 +3774,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     [controller.tableView reloadData];
                 });
                 controller->_rateLimitText = nil;
+                [controller invalidateEntrySummariesCache];
                 [controller.tableView reloadData];
                 return;
             }
@@ -3378,6 +3783,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // rate-limit line.
         controller->_githubVerifyMessage = nil;
         controller->_rateLimitText = nil;
+        [controller invalidateEntrySummariesCache];
         [controller.tableView reloadData];
     }]];
     LCUpdaterPresentFromHost(self, alert);
@@ -3394,6 +3800,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         if (!controller) { return; }
         [[LCUpdaterService sharedService] setGitHubAccount:nil];
         [[LCUpdaterService sharedService] setGitHubToken:nil allowPlaintext:NO];
+        [controller invalidateEntrySummariesCache];
         controller->_githubVerifyMessage = nil;
         controller->_rateLimitText = nil;
         [controller.tableView reloadData];

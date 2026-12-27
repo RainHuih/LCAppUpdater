@@ -9,8 +9,38 @@ static BOOL LCUpdaterStringContainsQuery(NSString *value, NSString *query) {
     if (query.length == 0) {
         return YES;
     }
-    NSString *field = LCUpdaterNormalizeBrowseSearchableField(value).lowercaseString;
-    return field.length > 0 && [field containsString:query];
+    // Case-insensitive search on the normalized field instead
+    // of allocating a lowercase copy per field per item.
+    NSString *field = LCUpdaterNormalizeBrowseSearchableField(value);
+    return field.length > 0 &&
+        [field rangeOfString:query
+                     options:NSCaseInsensitiveSearch].location !=
+            NSNotFound;
+}
+
+/// Compact hash of every version's target-relevant fields.
+/// Content keys keyed only latestVersion, but resolution may
+/// target a non-latest version (prerelease/compat/channel),
+/// so a correction to that version deduped the repaint away.
+/// Hashing keeps the key small on many-version apps.
+static NSUInteger LCUpdaterVersionsTargetHash(
+    NSArray<LCSourceVersion *> *versions) {
+    NSUInteger hash = 1469598103934665603ULL;
+    for (LCSourceVersion *version in versions ?: @[]) {
+        NSString *fields = [NSString stringWithFormat:
+            @"%@|%@|%@|%@|%@|%d|%@|%@;",
+            version.version ?: @"", version.buildVersion ?: @"",
+            version.displayVersion ?: @"",
+            version.downloadURL.absoluteString ?: @"",
+            version.size ?: version.displaySize ?: @"",
+            version.prerelease, version.releaseDate ?: @"",
+            version.assetSHA256 ?: @""];
+        for (NSUInteger i = 0; i < fields.length; i++) {
+            hash ^= [fields characterAtIndex:i];
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
 }
 
 static BOOL LCUpdaterMatchMatchesQuery(LCAppUpdateMatch *match, NSString *query) {
@@ -167,6 +197,16 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             identity.wideDisplayName ?: @"",
             identity.accessibleLabel ?: @"",
             identity.marker ?: @""];
+        // All versions, not just latest: the resolution
+        // target (rendered version/size/pill) may be any of
+        // them, and the aggregate allVersions may differ
+        // from the representative source's own list.
+        keys[keys.count - 1] = [keys.lastObject
+            stringByAppendingFormat:@"|%lu|%lu",
+            (unsigned long)LCUpdaterVersionsTargetHash(
+                source.versions),
+            (unsigned long)LCUpdaterVersionsTargetHash(
+                match.allVersions)];
     }
     return keys;
 }
@@ -219,6 +259,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     NSArray<NSNumber *> *_lastTableSectionKinds;
     NSArray<NSString *> *_lastCollectionItemKeys;
     NSArray<NSString *> *_lastCollectionContentKeys;
+    // Table row-model cache: derived strings/attributed meta
+    // per item pointer, stamped by snapshot/displayMap/state/
+    // language/category/width. cellForRow rebuilt resolution
+    // strings + meta + accessibility text on every dequeue.
+    NSMutableDictionary<NSString *, NSDictionary *> *_rowModelCache;
+    NSString *_rowModelStamp;
     BOOL _scrollToTopOnNextReload;
     NSUInteger _searchGeneration;
     NSString *_lastFilterMenuSignature;
@@ -463,11 +509,14 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             [self refreshControlMenus];
             [_collectionView.collectionViewLayout
                 invalidateLayout];
-            _lastTableItemKeys = nil;
-            _lastTableContentKeys = nil;
-            _lastTableSectionKinds = nil;
-            _lastCollectionItemKeys = nil;
-            _lastCollectionContentKeys = nil;
+            // Keep per-surface signatures: nil'ing them here
+            // defeated the whole mechanism — every layout
+            // switch back forced a full reloadData even when
+            // that surface had already rendered exactly this
+            // identity/content. reloadContent compares against
+            // the target surface's own keys (metrics include
+            // layout, so a genuinely stale surface repaints
+            // visible rows; an unchanged one skips).
             [self reloadContent];
             if (!_tableView.hidden) {
                 [_tableView layoutIfNeeded];
@@ -1127,6 +1176,17 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     metricsKey = [metricsKey stringByAppendingFormat:@"|%ld|%@",
         (long)_filter,
         LCUpdaterNormalizeBrowseQuery(_searchBar.text)];
+    // Empty-state discriminator: with zero items the content
+    // keys are just this header, and Reading (no snapshot) ->
+    // No Installed Apps / No matching apps changed nothing in
+    // it, so the reload-skip stranded the Reading cell. Key
+    // the exact empty state cellForRow renders.
+    if (_items.count == 0) {
+        metricsKey = [metricsKey stringByAppendingFormat:@"|E%@",
+            !_snapshot ? @"reading"
+                : (_snapshot.installedApps.count == 0
+                       ? @"none" : @"nomatch")];
+    }
     NSArray<NSString *> *itemContentKeys =
         LCUpdaterInstalledItemContentKeys(_items, metricsKey, _displayMap);
     NSArray<NSString *> *surfaceKeys =
@@ -1739,11 +1799,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                     [controller refreshControlMenus];
                     [controller->_collectionView.collectionViewLayout
                         invalidateLayout];
-                    controller->_lastTableItemKeys = nil;
-                    controller->_lastTableContentKeys = nil;
-                    controller->_lastTableSectionKinds = nil;
-                    controller->_lastCollectionItemKeys = nil;
-                    controller->_lastCollectionContentKeys = nil;
+                    // Keep per-surface signatures (see
+                    // viewWillAppear): the target surface
+                    // repaints only what it missed.
                     [controller reloadContent];
                     [controller->_collectionView layoutIfNeeded];
                     [controller->_tableView layoutIfNeeded];
@@ -1955,9 +2013,14 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [self.navigationController pushViewController:page animated:YES];
 }
 - (void)showManagePageForApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
+    NSTimeInterval manageTapStart =
+        [NSDate timeIntervalSinceReferenceDate];
     LCUpdaterInstalledManageViewController *page =
         [[LCUpdaterInstalledManageViewController alloc] initWithApp:app match:match];
     page.sourceDisplayMap = _displayMap;
+    LCUpdaterLog(@"ManageTiming installed-tap-to-push: %.1fms",
+        ([NSDate timeIntervalSinceReferenceDate] -
+         manageTapStart) * 1000.0);
     [self.navigationController pushViewController:page animated:YES];
 }
 - (void)startUpdateForMatch:(LCAppUpdateMatch *)match {
@@ -2159,6 +2222,109 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     (void)tableView; (void)section;
     return nil;
 }
+
+/// Cached table row model (see _rowModelCache): everything
+/// cellForRow derives from item+snapshot+state+language+
+/// category+width, built once per stamp instead of on every
+/// dequeue. Action handler/icon stay per-configure (cheap,
+/// identity-bound). Ignored/hasUpdate ride in the key: they
+/// can flip on the same match object without a new snapshot.
+- (NSDictionary *)rowModelForItem:(id)item
+                        installed:(LCInstalledApp *)installed
+                            match:(LCAppUpdateMatch *)match {
+    NSString *stamp = [NSString stringWithFormat:
+        @"%p|%p|%lu|%@|%@|%@|%.0f",
+        _snapshot, _displayMap,
+        (unsigned long)[[LCUpdaterService sharedService]
+            stateGeneration],
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @"",
+        self.traitCollection.preferredContentSizeCategory ?: @"",
+        self.view.bounds.size.width];
+    if (![stamp isEqualToString:_rowModelStamp]) {
+        _rowModelStamp = stamp;
+        _rowModelCache = [NSMutableDictionary dictionary];
+    }
+    NSString *key = [NSString stringWithFormat:@"%p|%d|%d|%@",
+        item, match.ignored, match.hasUpdate,
+        installed.version ?: @""];
+    NSDictionary *cached = _rowModelCache[key];
+    if (cached) {
+        return cached;
+    }
+    LCUpdaterTargetResolution *resolution =
+        match ? LCUpdaterResolutionForMatch(match) : nil;
+    BOOL isUpdate = [self statusOfItem:item] ==
+        LCUpdaterInstalledFilterUpdates;
+    LCUpdaterSourceDisplayIdentity *identity = resolution
+        ? LCUpdaterDisplayIdentityForResolutionSource(
+              resolution.targetSource, _displayMap) : nil;
+    LCSourceVersion *targetVersion =
+        LCUpdaterTargetVersionForResolution(resolution);
+    NSString *sizeText = LCFormatSize(targetVersion.size
+                                          ?: targetVersion.displaySize);
+    NSMutableArray<NSString *> *sourceParts = [NSMutableArray array];
+    if (identity.wideDisplayName.length) {
+        [sourceParts addObject:identity.wideDisplayName];
+    }
+    if (sizeText.length) { [sourceParts addObject:sizeText]; }
+    // No real launch/open action exists for LC-hosted apps,
+    // so the gray pill is Manage; Update only when actually
+    // downloadable.
+    BOOL canUpdate = isUpdate && match && !match.ignored &&
+        resolution.hasAllowedDownload && targetVersion;
+    NSAttributedString *meta = LCUpdaterAppCellMetaAttributed(
+        isUpdate ? (installed.version ?: @"?") : nil,
+        match ? (LCUpdaterResolutionListVersionString(
+                     resolution, installed, installed.version)
+                     ?: @"?")
+              : (installed.version ?: @"?"),
+        isUpdate && !match.ignored,
+        match.ignored ? LCLocalized(@"Ignored") : nil,
+        [sourceParts componentsJoinedByString:@" · "]);
+    NSMutableArray<NSString *> *accessibleParts =
+        [NSMutableArray arrayWithObject:installed.displayName ?: @""];
+    [accessibleParts addObject:[self statusTextOfItem:item]];
+    if (isUpdate && !match.ignored) {
+        [accessibleParts addObject:[NSString stringWithFormat:
+            @"%@ → %@", installed.version ?: @"?",
+            LCUpdaterResolutionVersionString(resolution,
+                                             installed.version)
+                ?: @"?"]];
+    } else if (match &&
+               resolution.state == LCUpdaterTargetStateCurrent) {
+        [accessibleParts addObject:
+            LCUpdaterResolutionCurrentVersionString(resolution,
+                                                    installed)];
+    } else {
+        [accessibleParts addObject:installed.version ?: @"?"];
+    }
+    if (identity.accessibleLabel.length) {
+        [accessibleParts addObject:identity.accessibleLabel];
+    }
+    NSDictionary *model = @{
+        @"meta": meta ?: [NSNull null],
+        @"actionTitle": canUpdate ? LCLocalized(@"Update")
+                                  : LCLocalized(@"Manage"),
+        @"actionStyle": @(canUpdate ? LCPillStylePrimary
+                                    : LCPillStyleNeutral),
+        @"beta": @(match.sourceApp.latestVersion.prerelease),
+        @"canUpdate": @(canUpdate),
+        @"accessibilityLabel":
+            [accessibleParts componentsJoinedByString:@", "],
+        @"actionAccessibilityLabel": [NSString stringWithFormat:
+            @"%@ %@",
+            canUpdate ? LCLocalized(@"Update")
+                      : LCLocalized(@"Manage"),
+            installed.displayName ?: @""],
+    };
+    if (_rowModelCache.count >= 2000) {
+        [_rowModelCache removeAllObjects];
+    }
+    _rowModelCache[key] = model;
+    return model;
+}
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     id item = [self itemAtTableIndexPath:indexPath];
     if (!item) {
@@ -2184,83 +2350,30 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     } else {
         [cell applyIconURL:match.sourceApp.iconURL];
     }
-    LCUpdaterTargetResolution *resolution = match ? LCUpdaterResolutionForMatch(match) : nil;
-    BOOL isUpdate = [self statusOfItem:item] == LCUpdaterInstalledFilterUpdates;
-    LCUpdaterSourceDisplayIdentity *identity = resolution
-        ? LCUpdaterDisplayIdentityForResolutionSource(resolution.targetSource, _displayMap) : nil;
-    // Meta: version (transition when updating) · source · size.
-    LCSourceVersion *targetVersion =
-        LCUpdaterTargetVersionForResolution(resolution);
-    NSString *sizeText = LCFormatSize(targetVersion.size
-                                          ?: targetVersion.displaySize);
-    NSMutableArray<NSString *> *sourceParts = [NSMutableArray array];
-    if (identity.wideDisplayName.length) {
-        [sourceParts addObject:identity.wideDisplayName];
-    }
-    if (sizeText.length) { [sourceParts addObject:sizeText]; }
-    // No real launch/open action exists for LC-hosted apps, so
-    // the gray pill is Manage and opens the Manage page (same
-    // destination as swipe/long-press Manage), never a fake
-    // Open. Update pill only when actually downloadable. Row
-    // tap still opens the detail/version page.
-    BOOL canUpdate = isUpdate && match && !match.ignored &&
-        resolution.hasAllowedDownload && targetVersion;
+    NSDictionary *model = [self rowModelForItem:item
+                                      installed:installed
+                                          match:match];
+    BOOL canUpdate = [model[@"canUpdate"] boolValue];
+    id meta = model[@"meta"];
     [cell configureTitle:installed.displayName
-             versionFrom:isUpdate ? (installed.version ?: @"?") : nil
-               versionTo:match ? (LCUpdaterResolutionListVersionString(
-                                      resolution, installed,
-                                      installed.version) ?: @"?")
-                               : (installed.version ?: @"?")
-           emphasizeNew:isUpdate && !match.ignored
-              secondary:match.ignored ? LCLocalized(@"Ignored") : nil
-                 source:[sourceParts componentsJoinedByString:@" · "]
-            actionTitle:canUpdate ? LCLocalized(@"Update")
-                                  : LCLocalized(@"Manage")
-            actionStyle:canUpdate ? LCPillStylePrimary
-                                  : LCPillStyleNeutral];
-    [cell setBetaBadgeVisible:match.sourceApp.latestVersion.prerelease];
+          metaAttributed:meta == [NSNull null] ? nil : meta
+             actionTitle:model[@"actionTitle"]
+             actionStyle:(LCPillStyle)
+                 [model[@"actionStyle"] integerValue]];
+    [cell setBetaBadgeVisible:[model[@"beta"] boolValue]];
     __weak typeof(self) weakSelf = self;
     if (canUpdate) {
         cell.actionHandler = ^{ [weakSelf startUpdateForMatch:match]; };
-        [cell setActionAccessibilityLabel:[NSString stringWithFormat:
-            @"%@ %@", LCLocalized(@"Update"),
-            installed.displayName ?: @""]];
     } else {
-        // Manage pill: Neutral gray/label via the shared
-        // style above, no per-site color override.
         cell.actionButton.accessibilityHint =
             LCLocalized(@"Open source linking, archives, and app options");
         cell.actionHandler = ^{
             [weakSelf showManagePageForApp:installed match:match];
         };
-        [cell setActionAccessibilityLabel:[NSString stringWithFormat:
-            @"%@ %@", LCLocalized(@"Manage"),
-            installed.displayName ?: @""]];
     }
-    // One VoiceOver element per row: name, installed -> target
-    // version/status, and source. Without this the row read as
-    // disconnected label fragments (Sources rows already do this).
-    NSMutableArray<NSString *> *accessibleParts =
-        [NSMutableArray arrayWithObject:installed.displayName ?: @""];
-    [accessibleParts addObject:[self statusTextOfItem:item]];
-    if (isUpdate && !match.ignored) {
-        [accessibleParts addObject:[NSString stringWithFormat:@"%@ → %@",
-            installed.version ?: @"?",
-            LCUpdaterResolutionVersionString(resolution,
-                                             installed.version) ?: @"?"]];
-    } else if (match &&
-               resolution.state == LCUpdaterTargetStateCurrent) {
-        [accessibleParts addObject:
-            LCUpdaterResolutionCurrentVersionString(resolution,
-                                                    installed)];
-    } else {
-        [accessibleParts addObject:installed.version ?: @"?"];
-    }
-    if (identity.accessibleLabel.length) {
-        [accessibleParts addObject:identity.accessibleLabel];
-    }
-    cell.accessibilityLabel =
-        [accessibleParts componentsJoinedByString:@", "];
+    [cell setActionAccessibilityLabel:
+        model[@"actionAccessibilityLabel"]];
+    cell.accessibilityLabel = model[@"accessibilityLabel"];
     cell.accessibilityHint =
         LCLocalized(@"Shows version history and app details");
     return cell;
@@ -2599,6 +2712,16 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     BOOL _transitionFlushHooked;
     BOOL _viewAppeared;
     BOOL _hasPainted;
+    BOOL _hasAppearedOnce;
+    NSTimeInterval _manageTimingStart;
+    // Async archive lookup (rollback + size index): the
+    // directory scan + verification used to run sync on the
+    // push path (dispatch_sync into the downloads queue),
+    // twice with the post-transition re-apply. Generation
+    // guards stale arrivals; rows/header repaint on arrival
+    // only when something actually changed.
+    NSUInteger _archiveLookupGeneration;
+    BOOL _archiveLookupInFlight;
     LCUpdaterSnapshot *_pendingSnapshot;
     /// Cached actionRows: numberOfRows / cellForRow /
     /// didSelect each recomputed resolution + follow +
@@ -2610,6 +2733,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 }
 
 - (instancetype)initWithApp:(LCInstalledApp *)app match:(LCAppUpdateMatch *)match {
+    _manageTimingStart = [NSDate timeIntervalSinceReferenceDate];
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _app = app;
@@ -2618,15 +2742,25 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         // _displayMap resolved in viewDidLoad: callers pass the
         // list/detail map via sourceDisplayMap, rebuilding it
         // here scanned the whole library on the push path.
-        _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:app.bundleIdentifier];
+        // _binding likewise loads in applySnapshotModel:
+        // looking it up here too sanitized every stored
+        // binding twice on the push path.
         _sections = [NSMutableArray array];
         _descriptionTranslator = [[LCUpdaterDescriptionTranslator alloc] init];
     }
     return self;
 }
 
+- (void)logManageTiming:(NSString *)stage {
+    if (_manageTimingStart > 0) {
+        LCUpdaterLog(@"ManageTiming %@: %.1fms", stage,
+            ([NSDate timeIntervalSinceReferenceDate] -
+             _manageTimingStart) * 1000.0);
+    }
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self logManageTiming:@"viewDidLoad-super"];
     self.title = LCLocalized(@"Manage");
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
@@ -2648,11 +2782,44 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     _displayMap = self.sourceDisplayMap ?:
         LCUpdaterSourceDisplayMap(_snapshot);
     [self applySnapshot:_snapshot];
+    [self logManageTiming:@"viewDidLoad-done"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _viewAppeared = NO;
+    [self logManageTiming:@"viewWillAppear"];
+    if (!_hasAppearedOnce && _hasPainted) {
+        // First push: viewDidLoad just applied this snapshot.
+        // Staging it again below re-ran the whole model
+        // (installed/match scan, binding, archive scan,
+        // header, double reloadData) in the post-transition
+        // flush — the Manage entry delay. Settle the header
+        // at final width before the transition instead
+        // (Detail parity), then let the transition run.
+        [self.view layoutIfNeeded];
+        if (LCTableHeaderNeedsRefresh(
+                self.tableView,
+                self.tableView.bounds.size.width)) {
+            [self refreshHeader];
+            _pendingHeaderRebuild = NO;
+            [self.view layoutIfNeeded];
+            self.tableView.contentOffset = CGPointMake(
+                0, -self.tableView.adjustedContentInset.top);
+        }
+        LCUpdaterSnapshot *latest =
+            [LCUpdaterService sharedService].latestSnapshot;
+        if (!latest || latest == _snapshot) {
+            if (_pendingSnapshot == _snapshot) {
+                _pendingSnapshot = nil;
+                _pendingReloadData = NO;
+                _pendingHeaderRebuild = NO;
+            }
+            return;
+        }
+        // A newer snapshot landed between load and appear:
+        // stage it through the normal coalesced path below.
+    }
     if (animated || LCUpdaterHostTransitionCoordinator(self)) {
         // Inside a push/pop transition, applying the snapshot
         // + header + reload synchronously re-enters table
@@ -2679,6 +2846,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    _hasAppearedOnce = YES;
+    [self logManageTiming:@"viewDidAppear"];
     // Auto-translate starts only after appearance (gated in
     // syncDescriptionTranslation); viewWillAppear / header
     // rebuilds during the push must not start it (#38).
@@ -2792,31 +2961,31 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return;
     }
     if (downloads) {
-        // Rollback/archive mutation lands here, inside the
-        // flush, atomically with the reload that publishes
-        // it — downloadsChanged only stages this refresh.
-        _archivedIPAsCache = nil;
-        _archivedSizeIndex = nil;
-        _archivedIPAsLoaded = NO;
-        [self refreshRollbackArchive];
-        [self rebuildSections];
+        // Archive mutation: rescan off-main (see
+        // scheduleArchiveLookup); its arrival repaints if
+        // the rollback/size actually changed. Clearing the
+        // size cache here would blank the header size line
+        // until arrival, so keep it until replaced.
+        [self scheduleArchiveLookup];
         header = YES;
         reloadData = YES;
     }
-    // Order reloadData -> header -> reloadData (#38):
-    // publish new section/row counts before assigning the
-    // header can synchronously lay out against cached
-    // counts, then republish after the header/translator
-    // sync may have flipped the description toggle row.
-    // The post-header reload is unconditional when the
-    // header rebuilt, even if only the header was dirty.
-    if (reloadData) {
+    // Order reloadData -> header -> reloadData (#38), but
+    // the pre-header reload only publishes changed counts:
+    // when the table's cached counts already match the
+    // model it is a full extra reloadData+layout per flush.
+    BOOL preReloaded = NO;
+    if (reloadData && ![self tableCountsMatchModel]) {
         [self.tableView reloadData];
+        preReloaded = YES;
     }
     if (header) {
         [self refreshHeader];
         [self.tableView reloadData];
+    } else if (reloadData && !preReloaded) {
+        [self.tableView reloadData];
     }
+    [self logManageTiming:@"coalesced-flush"];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -2943,12 +3112,93 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [self scheduleCoalescedReloadData:YES header:YES];
 }
 
-- (void)refreshRollbackArchive {
-    _cachedActionRows = nil;
-    _rollbackArchive = [[LCUpdaterAppDownloadManager sharedManager]
-        rollbackArchiveForBundleIdentifier:_app.bundleIdentifier
-                          installedVersion:_app.version
-                            installedBuild:_app.buildVersion];
+/// Table cached section/row counts vs the current model.
+- (BOOL)tableCountsMatchModel {
+    if ([self.tableView numberOfSections] !=
+        (NSInteger)_sections.count) {
+        return NO;
+    }
+    for (NSInteger section = 0;
+         section < (NSInteger)_sections.count; section++) {
+        NSInteger rows;
+        switch ([self sectionKind:section]) {
+            case LCUpdaterManageSectionActions:
+                rows = (NSInteger)[self actionRows].count; break;
+            case LCUpdaterManageSectionSource:
+                rows = (NSInteger)[self sourceRows].count; break;
+            case LCUpdaterManageSectionDescription:
+                rows = 1 + (_descriptionTranslator.showsToggle
+                                ? 1 : 0); break;
+            case LCUpdaterManageSectionInfo:
+            case LCUpdaterManageSectionDanger:
+            default:
+                rows = 1; break;
+        }
+        if ([self.tableView numberOfRowsInSection:section] != rows) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Rollback archive + archived-size index, off-main: both
+/// scan the archive directory (rollback also verifies
+/// candidates) behind a dispatch_sync, which blocked the
+/// push transition when run in applySnapshotModel. First
+/// paint shows every other row correctly; the rollback row
+/// / size line insert on arrival only if they changed.
+/// The size index rides the same job so displaySizeForVersion
+/// never scans on the main thread either.
+- (void)scheduleArchiveLookup {
+    NSUInteger generation = ++_archiveLookupGeneration;
+    _archiveLookupInFlight = YES;
+    NSString *bundle = _app.bundleIdentifier;
+    NSString *version = _app.version;
+    NSString *build = _app.buildVersion;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterAppDownloadManager *manager =
+            [LCUpdaterAppDownloadManager sharedManager];
+        LCUpdaterArchivedIPA *rollback =
+            [manager rollbackArchiveForBundleIdentifier:bundle
+                                       installedVersion:version
+                                         installedBuild:build];
+        NSArray<LCUpdaterArchivedIPA *> *archives =
+            [manager archivedIPAs];
+        NSDictionary *sizeIndex =
+            LCUpdaterArchivedSizeIndex(archives);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterInstalledManageViewController *controller =
+                weakSelf;
+            if (!controller ||
+                controller->_archiveLookupGeneration !=
+                    generation) {
+                return;
+            }
+            controller->_archiveLookupInFlight = NO;
+            BOOL sameRollback =
+                (controller->_rollbackArchive.filePath ==
+                     rollback.filePath ||
+                 [controller->_rollbackArchive.filePath
+                     isEqualToString:rollback.filePath]) &&
+                (controller->_rollbackArchive.version ==
+                     rollback.version ||
+                 [controller->_rollbackArchive.version
+                     isEqualToString:rollback.version]);
+            BOOL sizeWasLoaded = controller->_archivedIPAsLoaded;
+            controller->_rollbackArchive = rollback;
+            controller->_archivedIPAsCache = archives;
+            controller->_archivedSizeIndex = sizeIndex;
+            controller->_archivedIPAsLoaded = YES;
+            [controller logManageTiming:@"archive-lookup"];
+            if (!sameRollback || !sizeWasLoaded) {
+                [controller rebuildSections];
+                [controller scheduleCoalescedReloadData:YES
+                                                 header:YES];
+            }
+        });
+    });
 }
 
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
@@ -2964,48 +3214,75 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     if (!LCUpdaterSnapshotIsPublished(snapshot, latest)) {
         snapshot = latest;
     }
+    BOOL sameSnapshot = snapshot && snapshot == _snapshot;
     if (snapshot) {
         // Reuse the presenting page's map for the snapshot it
         // was built from; only a genuinely new snapshot needs
         // the library-wide rebuild.
-        BOOL sameSnapshot = snapshot == _snapshot;
         _snapshot = snapshot;
         if (!sameSnapshot || !_displayMap) {
             _displayMap = LCUpdaterSourceDisplayMap(snapshot);
         }
-        for (LCInstalledApp *app in snapshot.installedApps) {
-            if (LCUpdaterSameInstalledApp(app, _app)) {
-                _app = app;
-                break;
+        if (sameSnapshot && _match) {
+            // Presenter resolved app+match out of this exact
+            // snapshot: the installed/matches scans below
+            // would only re-find the same objects (and
+            // allocate a merged matches array) on the push
+            // path. A nil match still scans: the detail page
+            // can present a direct-source app whose match
+            // only the snapshot knows.
+            _app = _match.installed ?: _app;
+        } else {
+            for (LCInstalledApp *app in snapshot.installedApps) {
+                if (LCUpdaterSameInstalledApp(app, _app)) {
+                    _app = app;
+                    break;
+                }
             }
-        }
-        _match = nil;
-        NSMutableArray<LCAppUpdateMatch *> *matches = [NSMutableArray array];
-        [matches addObjectsFromArray:snapshot.updates ?: @[]];
-        [matches addObjectsFromArray:snapshot.upToDate ?: @[]];
-        for (LCAppUpdateMatch *match in matches) {
-            if (LCUpdaterSameInstalledApp(match.installed, _app)) {
-                _match = match;
-                _app = match.installed;
-                break;
+            _match = nil;
+            for (LCAppUpdateMatch *match in
+                 snapshot.updates ?: @[]) {
+                if (LCUpdaterSameInstalledApp(match.installed,
+                                              _app)) {
+                    _match = match;
+                    _app = match.installed;
+                    break;
+                }
+            }
+            if (!_match) {
+                for (LCAppUpdateMatch *match in
+                     snapshot.upToDate ?: @[]) {
+                    if (LCUpdaterSameInstalledApp(match.installed,
+                                                  _app)) {
+                        _match = match;
+                        _app = match.installed;
+                        break;
+                    }
+                }
             }
         }
     }
     _binding = [[LCUpdaterService sharedService] appBindingForBundleIdentifier:_app.bundleIdentifier];
-    _archivedIPAsCache = nil;
-    _archivedSizeIndex = nil;
-    _archivedIPAsLoaded = NO;
-    [self refreshRollbackArchive];
+    // Archive state survives snapshot applies (downloads
+    // changes rescan via scheduleArchiveLookup); clearing it
+    // here forced a directory rescan per apply. Kick the
+    // async lookup only when nothing is loaded/in flight,
+    // or the app identity changed under a new snapshot.
+    if (!_archivedIPAsLoaded && !_archiveLookupInFlight) {
+        [self scheduleArchiveLookup];
+    } else if (!sameSnapshot && _hasPainted) {
+        [self scheduleArchiveLookup];
+    }
     [self rebuildSections];
-    // reloadData -> header -> reloadData (#38): publish the
-    // new sections/counts before the header assignment can
-    // lay out against the old cached counts, then republish
-    // after the header/translator sync may have changed the
-    // description toggle row count.
-    [self.tableView reloadData];
+    // reloadData -> header -> reloadData (#38), pre-header
+    // reload only when counts actually changed (see flush).
+    if (![self tableCountsMatchModel]) {
+        [self.tableView reloadData];
+    }
     [self refreshHeader];
     [self.tableView reloadData];
     _hasPainted = YES;
+    [self logManageTiming:@"applySnapshotModel"];
 }
 
 - (void)rebuildSections {
@@ -3151,11 +3428,13 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return declared;
     }
     if (!_archivedIPAsLoaded) {
-        _archivedIPAsLoaded = YES;
-        _archivedIPAsCache = [[LCUpdaterAppDownloadManager sharedManager]
-            archivedIPAs];
-        _archivedSizeIndex =
-            LCUpdaterArchivedSizeIndex(_archivedIPAsCache);
+        // Never scan the archive directory on the main
+        // thread for a size line: the async lookup fills
+        // the index and repaints the header on arrival.
+        if (!_archiveLookupInFlight) {
+            [self scheduleArchiveLookup];
+        }
+        return nil;
     }
     return LCUpdaterArchivedDisplaySizeFromIndex(
         _archivedSizeIndex, _app.bundleIdentifier, version);

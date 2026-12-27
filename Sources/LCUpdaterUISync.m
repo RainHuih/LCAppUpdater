@@ -255,12 +255,14 @@ static UITextField *LCSyncFieldInCell(UITableViewCell *cell) {
             [field.trailingAnchor
                 constraintEqualToAnchor:cell.contentView.trailingAnchor
                                constant:-kCellMargin],
+            // 8pt scale, matching the strength/warning
+            // cells in this file (was 5).
             [field.topAnchor
                 constraintEqualToAnchor:cell.contentView.topAnchor
-                               constant:5],
+                               constant:8],
             [field.bottomAnchor
                 constraintEqualToAnchor:cell.contentView.bottomAnchor
-                               constant:-5],
+                               constant:-8],
             [field.heightAnchor constraintGreaterThanOrEqualToConstant:34],
         ]];
     }
@@ -848,10 +850,23 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
                 // Only pop when the form is still the top
                 // page: an unconditional pop removed
                 // whatever page had been pushed over it.
-                if (controller.navigationController
-                        .topViewController == controller) {
-                    [controller.navigationController
-                        popViewControllerAnimated:YES];
+                // When covered, remove the form from the
+                // stack instead: leaving it buried meant
+                // backing into a dead form (passwords
+                // cleared, onFinished consumed) that could
+                // be resubmitted with its result dropped.
+                UINavigationController *navigation =
+                    controller.navigationController;
+                if (navigation.topViewController == controller) {
+                    [navigation popViewControllerAnimated:YES];
+                } else if (navigation &&
+                           [navigation.viewControllers
+                               containsObject:controller]) {
+                    NSMutableArray<UIViewController *> *stack =
+                        [navigation.viewControllers mutableCopy];
+                    [stack removeObject:controller];
+                    [navigation setViewControllers:stack
+                                          animated:NO];
                 }
                 if (onFinished) {
                     onFinished(success, needsConfirmation, counts,
@@ -1330,9 +1345,11 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             cell.textLabel.text = LCLocalized(@"Status");
             cell.detailTextLabel.text = hasError
                 ? LCLocalized(@"Failed") : LCLocalized(@"On");
-            if (hasError) {
-                cell.detailTextLabel.textColor = [UIColor systemRedColor];
-            }
+            // Explicit both ways: reused cell must not
+            // keep the failure red after sync recovers.
+            cell.detailTextLabel.textColor = hasError
+                ? [UIColor systemRedColor]
+                : [UIColor secondaryLabelColor];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }

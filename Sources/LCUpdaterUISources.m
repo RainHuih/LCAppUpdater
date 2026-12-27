@@ -3,6 +3,13 @@
 
 #import "LCUpdaterUIInternal.h"
 
+// Prefetch reads the VM's installed app to skip remote-icon
+// loads the cell would never show; the VM class itself is
+// private to Browse, so declare just that getter here.
+@interface LCUpdaterBrowseCellVM (LCUpdaterSourceDetailPrefetch)
+@property (nonatomic, strong, readonly) LCInstalledApp *installed;
+@end
+
 #pragma mark - Sources tab
 
 static LCUpdaterSourceHealth LCUpdaterSourceHealthForStatus(LCSourceStatus *status) {
@@ -1097,6 +1104,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     NSArray<LCSourceApp *> *_displayedApps;
     NSUInteger _searchGeneration;
     NSUInteger _rebuildGeneration;
+    // Async (>=1500 apps) rebuild in flight: _displayedApps
+    // still holds the previous list (or the initial empty
+    // array), so the empty state reads Loading, sameOrder
+    // must not self-compare, and stale rows are not tappable.
+    BOOL _rebuildPending;
+    // Inputs of the last rebuildDisplayedApps, so
+    // viewWillAppear can skip an unchanged rebuild + reload
+    // (first paint already rebuilt in viewDidLoad).
+    LCSourceStatus *_lastRebuildStatus;
+    NSString *_lastRebuildQuery;
+    LCUpdaterBrowseSort _lastRebuildSort;
+    NSUInteger _lastRebuildStateGeneration;
+    NSString *_lastRebuildLanguage;
+    BOOL _hasRebuildInputs;
     // Index-aligned lazy cell VMs (NSNull = not built), like
     // Browse; dropped when displayed apps / snapshot / display
     // map / state generation / language change.
@@ -1181,9 +1202,31 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         _sort = sort;
         [self refreshSortMenu];
     }
+    LCGitHubRepo *previousRepo = _repo;
     [self refreshRepo];
-    [self rebuildDisplayedApps];
-    [self.tableView reloadData];
+    // Unchanged inputs (status/query/sort) and no rebuild in
+    // flight: the displayed list already matches, so skip
+    // the rebuild + reloadData pair this used to run on
+    // every appearance (and the async completion's second
+    // reloadData behind it). A repo change still reloads:
+    // the Manage bind row renders it.
+    NSString *language = [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+    BOOL inputsUnchanged = _hasRebuildInputs && !_rebuildPending &&
+        _lastRebuildStatus == _status && _lastRebuildSort == _sort &&
+        _lastRebuildStateGeneration ==
+            [[LCUpdaterService sharedService] stateGeneration] &&
+        [_lastRebuildLanguage isEqualToString:language] &&
+        [(_lastRebuildQuery ?: @"") isEqualToString:
+            (_search.searchBar.text ?: @"")];
+    if (!inputsUnchanged) {
+        [self rebuildDisplayedApps];
+        [self.tableView reloadData];
+    } else if (previousRepo != _repo) {
+        [self.tableView reloadData];
+    }
     if (bindingChanged) {
         [self manualRefresh];
     }
@@ -1301,7 +1344,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     [self rebuildDisplayedApps];
     // C08: same apps in same order -> visible rows only. Identity
     // by bundle+name with occurrence suffix (duplicates distinct).
-    BOOL sameOrder = oldDisplayed.count > 0 &&
+    // Pending async rebuild: _displayedApps is still
+    // oldDisplayed itself, so the comparison below would
+    // trivially pass and reloadRows would repaint stale
+    // rows as if they were the new list. Force reloadData
+    // (info/manage sections are new; apps paint Loading or
+    // the stale list, untappable until install).
+    BOOL sameOrder = !_rebuildPending &&
+        oldDisplayed.count > 0 &&
         oldDisplayed.count == _displayedApps.count;
     if (sameOrder) {
         for (NSUInteger idx = 0; idx < oldDisplayed.count; idx++) {
@@ -1420,6 +1470,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
 }
 - (void)installDisplayedApps:(NSArray<LCSourceApp *> *)apps {
     _displayedApps = apps ?: @[];
+    _rebuildPending = NO;
     _cellVMs = nil;
     _cellVMBuiltCount = 0;
 }
@@ -1428,12 +1479,23 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     LCSourceStatus *status = _status;
     NSString *query = _search.searchBar.text;
     LCUpdaterBrowseSort sort = _sort;
+    _lastRebuildStatus = status;
+    _lastRebuildQuery = [query copy];
+    _lastRebuildSort = sort;
+    _lastRebuildStateGeneration =
+        [[LCUpdaterService sharedService] stateGeneration];
+    _lastRebuildLanguage = [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+    _hasRebuildInputs = YES;
     if (status.apps.count < 1500) {
         [self installDisplayedApps:
             [self computeDisplayedAppsForStatus:status
                                           query:query sort:sort]];
         return;
     }
+    _rebuildPending = YES;
     static dispatch_queue_t rebuildQueue;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -1467,16 +1529,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
                                pending:(BOOL *)outPending {
     if (outPending) { *outPending = NO; }
     if (row >= _displayedApps.count) { return nil; }
-    // Cheap hit path: pointer/count stamps only. Language +
-    // state-generation validation runs on miss (a language
-    // switch rebuilds controllers; a state change publishes a
-    // new snapshot, which the pointer stamp already catches).
+    // Hit path validates every stamp the miss path would:
+    // pointer/count plus state generation and language. A
+    // state change (ignore/bind/unlock) or language switch
+    // does not always publish a new snapshot or rebuild this
+    // controller first, and the old pointer-only hit served
+    // the stale VM indefinitely in that window. The token
+    // compare is the only allocation; state is an integer.
     if (_cellVMs.count == _displayedApps.count &&
         _cellVMSnapshot == _snapshot &&
-        _cellVMDisplayMap == _displayMap) {
+        _cellVMDisplayMap == _displayMap &&
+        _cellVMStateGeneration ==
+            [[LCUpdaterService sharedService] stateGeneration]) {
         id slot = _cellVMs[row];
         if (slot != [NSNull null]) {
-            return slot;
+            NSString *language = [NSString stringWithFormat:@"%@|%@",
+                [[NSUserDefaults standardUserDefaults]
+                    stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+                LCUpdaterUILocale().localeIdentifier ?: @""];
+            if ([_cellVMLanguage isEqualToString:language]) {
+                return slot;
+            }
         }
     }
     NSString *language = [NSString stringWithFormat:@"%@|%@",
@@ -1521,17 +1594,29 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
 - (void)tableView:(UITableView *)tableView
     prefetchRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
     NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    // Count budget like Browse list prefetch: a fast fling
+    // hands over hundreds of rows and building a VM + icon
+    // load for each starves scrolling; rows past the budget
+    // build lazily in cellForRow.
+    NSUInteger budget = 16;
     for (NSIndexPath *indexPath in indexPaths) {
+        if (budget == 0) { break; }
         if (indexPath.section != 2) { continue; }
+        budget--;
         // Prefetch is a hint, not a deadline: stop building
         // VMs once this callback has spent its frame budget.
         if ([NSDate timeIntervalSinceReferenceDate] - start > 0.004) {
             break;
         }
         BOOL pending = NO;
-        (void)[self cellVMAtRow:(NSUInteger)indexPath.row
-                        pending:&pending];
-        if (indexPath.row >= 0 &&
+        LCUpdaterBrowseCellVM *vm =
+            [self cellVMAtRow:(NSUInteger)indexPath.row
+                      pending:&pending];
+        // Installed icon wins over the remote one in the
+        // cell, so prefetching the remote icon for such a
+        // row is pure waste (Browse parity). Pending rows
+        // show the remote icon in the placeholder: keep it.
+        if (!vm.installed.icon && indexPath.row >= 0 &&
             indexPath.row < (NSInteger)_displayedApps.count) {
             NSURL *iconURL = _displayedApps[indexPath.row].iconURL;
             if (iconURL &&
@@ -1798,7 +1883,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     if (_displayedApps.count == 0) {
         LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
         empty.actionHandler = nil;
-        if (_status.apps.count > 0) {
+        if (_rebuildPending) {
+            // Async rebuild has not installed yet: the empty
+            // list is not a result, never claim no matches /
+            // no apps for a source still being filtered.
+            [empty configureSymbol:@"arrow.clockwise" title:LCLocalized(@"Loading sources") detail:nil actionTitle:nil];
+        } else if (_status.apps.count > 0) {
             [empty configureSymbol:@"magnifyingglass" title:LCLocalized(@"No matching apps") detail:LCLocalized(@"Try another keyword or clear the search.") actionTitle:nil];
         } else if (_status.errorMessage.length) {
             [empty configureSymbol:@"exclamationmark.triangle" title:LCLocalized(@"This source failed to load") detail:_status.errorMessage actionTitle:LCLocalized(@"Retry This Source")];
@@ -1880,7 +1970,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         });
         return;
     }
-    if (indexPath.section == 2 && _displayedApps.count > 0) {
+    if (indexPath.section == 2 && !_rebuildPending &&
+        indexPath.row >= 0 &&
+        indexPath.row < (NSInteger)_displayedApps.count) {
+        // Pending: visible rows are the previous list under
+        // a new query/sort/snapshot; opening one would push
+        // a detail page for an app the current inputs may
+        // not even contain. Bounds guard covers a shrink
+        // racing the tap.
         LCSourceApp *app = _displayedApps[indexPath.row];
         // One combined resolve instead of match-then-
         // installed rescanning claims twice (Browse tap).

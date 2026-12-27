@@ -396,9 +396,12 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
     }
     LCUpdaterActiveUnlockCard = card;
     UIViewController *presenter = LCUpdaterPresentableHost(host);
-    if (!presenter || [presenter isKindOfClass:[UIAlertController class]] ||
-        [presenter isKindOfClass:[LCUpdaterUnlockViewController class]] ||
-        presenter.presentedViewController) {
+    // Unified busy: never stack the unlock card over a
+    // transient card (waiting / download / confirm / card
+    // alert / onboarding — only card alert + unlock were
+    // checked before), into a transition, or while the
+    // app is inactive. Retry, then the timeout alert.
+    if (LCUpdaterPresentationBusy(host, presenter)) {
         if (attempt < 50) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.2 * NSEC_PER_SEC)),
@@ -477,6 +480,21 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                                    NSURL *iconURL, UIImage *iconImage,
                                    LCSourceVersion *preferredVersion) {
     if (!host || !app) { return; }
+    if (![NSThread isMainThread]) {
+        // Card creation, snapshot reads for presentation,
+        // and the present attempt are main-thread work;
+        // retry / completion paths can land off-main.
+        __weak UIViewController *weakHost = host;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *strongHost = weakHost;
+            if (strongHost) {
+                LCUpdaterPresentUnlock(strongHost, app,
+                    installedVersion, bundleIdentifier, iconURL,
+                    iconImage, preferredVersion);
+            }
+        });
+        return;
+    }
     __weak UIViewController *weakHost = host;
     // payURL is opened as-is: https only, any other scheme refused.
     NSURL *payURL = LCUpdaterPayURLIsAllowed(app.payURL) ? app.payURL : nil;

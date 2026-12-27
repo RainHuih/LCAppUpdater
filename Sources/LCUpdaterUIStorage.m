@@ -332,7 +332,7 @@ static void LCUpdaterStorageDeleteItems(
         [bar.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
         [_cleanButton.topAnchor
             constraintEqualToAnchor:bar.contentView.topAnchor
-                           constant:10],
+                           constant:8],
         [_cleanButton.centerXAnchor
             constraintEqualToAnchor:bar.contentView.centerXAnchor],
         [_cleanButton.leadingAnchor
@@ -346,7 +346,7 @@ static void LCUpdaterStorageDeleteItems(
         cleanWidth,
         [_cleanButton.heightAnchor constraintEqualToConstant:44],
         [_cleanButton.bottomAnchor
-            constraintEqualToAnchor:safe.bottomAnchor constant:-10],
+            constraintEqualToAnchor:safe.bottomAnchor constant:-8],
     ]];
     [self updateCleanButton];
 }
@@ -901,7 +901,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         UIView *content = cell.contentView;
         [NSLayoutConstraint activateConstraints:@[
             [title.topAnchor constraintEqualToAnchor:content.topAnchor
-                                            constant:14],
+                                            constant:16],
             [title.leadingAnchor
                 constraintEqualToAnchor:content.leadingAnchor
                                constant:16],
@@ -929,7 +929,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                 constraintEqualToAnchor:bar.trailingAnchor],
             [legend.bottomAnchor
                 constraintEqualToAnchor:content.bottomAnchor
-                               constant:-14],
+                               constant:-16],
         ]];
     }
     UILabel *title = [cell.contentView viewWithTag:101];
@@ -1008,10 +1008,10 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                 constraintEqualToAnchor:content.centerYAnchor],
             [title.topAnchor
                 constraintGreaterThanOrEqualToAnchor:content.topAnchor
-                                            constant:14],
+                                            constant:8],
             [title.bottomAnchor
                 constraintLessThanOrEqualToAnchor:content.bottomAnchor
-                                         constant:-14],
+                                         constant:-8],
             [chevron.trailingAnchor
                 constraintEqualToAnchor:content.trailingAnchor
                                constant:-16],
@@ -1086,16 +1086,16 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
             [icon.widthAnchor constraintEqualToConstant:22],
             [icon.heightAnchor constraintEqualToConstant:22],
             [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
-                                                constant:10],
+                                                constant:8],
             [title.topAnchor constraintEqualToAnchor:content.topAnchor
-                                            constant:10],
+                                            constant:8],
             [subtitle.leadingAnchor
                 constraintEqualToAnchor:title.leadingAnchor],
             [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor
                                                constant:2],
             [subtitle.bottomAnchor
                 constraintEqualToAnchor:content.bottomAnchor
-                               constant:-10],
+                               constant:-8],
             [size.trailingAnchor
                 constraintEqualToAnchor:content.trailingAnchor
                                constant:-16],
@@ -1156,7 +1156,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     cell.selectionStyle = cleanable
         ? UITableViewCellSelectionStyleDefault
         : UITableViewCellSelectionStyleNone;
-    cell.separatorInset = UIEdgeInsetsMake(0, 64, 0, 0);
+    cell.separatorInset = UIEdgeInsetsMake(0, 62, 0, 0);
     cell.accessibilityTraits = (cleanable || selected)
         ? (UIAccessibilityTraitButton |
            (selected ? UIAccessibilityTraitSelected : 0))
@@ -1912,7 +1912,7 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
     _textView.adjustsFontForContentSizeCategory = YES;
     _textView.textColor = [UIColor labelColor];
     _textView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    _textView.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+    _textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
     _textView.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_textView];
     [NSLayoutConstraint activateConstraints:@[

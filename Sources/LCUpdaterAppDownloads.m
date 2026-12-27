@@ -859,6 +859,10 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
         [defaults removeObjectForKey:
             @"LCAppUpdaterInFlightExemptions"];
     }
+    // Same kill-process durability as the handoff/resume
+    // journals: an unsynced exemption lost to process death
+    // lets the launch prune delete the IPA it bridges for.
+    [defaults synchronize];
 }
 /// Queue-only: restore persisted in-flight exemptions after
 /// process death, renewed by the foreground grace so the
@@ -2063,8 +2067,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
                    attributes:@{NSFilePosixPermissions: @(0700)}
                         error:nil];
-    [fm setAttributes:@{NSFilePosixPermissions: @(0700)}
-         ofItemAtPath:dir error:nil];
+    // Tighten only a real directory leaf, never a symlink target.
+    struct stat dirStat;
+    if (lstat(dir.fileSystemRepresentation, &dirStat) == 0 &&
+        S_ISDIR(dirStat.st_mode)) {
+        [fm setAttributes:@{NSFilePosixPermissions: @(0700)}
+             ofItemAtPath:dir error:nil];
+    }
     return dir;
 }
 
@@ -2077,11 +2086,42 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     if (!path.length) {
         return;
     }
-    [[NSFileManager defaultManager] setAttributes:@{
-        NSFilePosixPermissions: @(0600),
-        NSFileProtectionKey:
-            NSFileProtectionCompleteUntilFirstUserAuthentication,
-    } ofItemAtPath:path error:nil];
+    // Never follow a symlink leaf: setAttributes would chmod /
+    // re-protect the link TARGET outside the resume directory.
+    // Pin the inode with O_NOFOLLOW and fchmod that fd; a
+    // non-regular leaf (symlink, directory, fifo) is left alone
+    // for the restore validation / orphan sweep to drop.
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0 ||
+        !S_ISREG(st.st_mode)) {
+        return;
+    }
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return;
+    }
+    struct stat fdStat;
+    if (fstat(fd, &fdStat) == 0 && S_ISREG(fdStat.st_mode) &&
+        fdStat.st_ino == st.st_ino) {
+        fchmod(fd, 0600);
+#if defined(F_SETPROTECTIONCLASS) && defined(PROTECTION_CLASS_C)
+        fcntl(fd, F_SETPROTECTIONCLASS, PROTECTION_CLASS_C);
+#endif
+    }
+    close(fd);
+#if !defined(F_SETPROTECTIONCLASS) || !defined(PROTECTION_CLASS_C)
+    // No fd protection API: set it by path only while the leaf
+    // is still the same regular inode just pinned above.
+    struct stat again;
+    if (lstat(path.fileSystemRepresentation, &again) == 0 &&
+        S_ISREG(again.st_mode) && again.st_ino == st.st_ino) {
+        [[NSFileManager defaultManager] setAttributes:@{
+            NSFileProtectionKey:
+                NSFileProtectionCompleteUntilFirstUserAuthentication,
+        } ofItemAtPath:path error:nil];
+    }
+#endif
 }
 
 /// YES when the task's request carries a credential a resume
@@ -5032,7 +5072,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return failed;
     }
     LCUpdaterAppDownload *existing = _byURL[key];
-    BOOL restartMultiAfterAttach = NO;
+    BOOL restartAfterAttach = NO;
     if (existing &&
         (existing.state == LCUpdaterAppDownloadStateDownloading ||
          existing.state == LCUpdaterAppDownloadStatePaused ||
@@ -5051,6 +5091,24 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // restarts against the corrected metadata. Adopting
         // only expectedSize/SHA mid-flight would splice the
         // old-total plan and then verify/archive wrong bytes.
+        if (existing.state !=
+                LCUpdaterAppDownloadStateDownloading &&
+            request.remoteURL) {
+            // Paused/Failed attach adopts the fresh request URL:
+            // a restored credential-URL download carries only
+            // the redacted canonical URL, and without adoption
+            // every re-request from its source re-hit the
+            // redaction guard and could never resume its
+            // partial (credential multi-resume trap). The
+            // provenance key already matched, so this is the
+            // same slot with fresh credentials. In-flight
+            // downloads keep the URL their tasks are fetching.
+            existing.remoteURL = request.remoteURL;
+            if (request.sourceURL) {
+                existing.sourceURL = request.sourceURL;
+            }
+            existing.sourceIsGitHub = request.sourceIsGitHub;
+        }
         NSNumber *newSize =
             LCUpdaterNormalizedDeclaredSize(request.expectedSize);
         NSString *newSHA =
@@ -5085,19 +5143,31 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             existing.receivedBytes = 0;
             existing.expectedBytes =
                 existing.expectedSize.longLongValue;
-        } else if (sizeChanged && existing.multiTotalBytes > 0) {
-            if (existing.state ==
-                    LCUpdaterAppDownloadStateDownloading) {
-                // Restart after the attach below registers its
-                // waiter: startTask can complete synchronously
-                // (disk precheck), and that completion must
-                // reach the new waiter too.
-                restartMultiAfterAttach = YES;
-            } else {
-                [self discardMultiDownload:existing];
-                existing.receivedBytes = 0;
-                existing.expectedBytes = newSize.longLongValue;
-            }
+        } else if ((sizeChanged || shaChanged) &&
+                   existing.state ==
+                       LCUpdaterAppDownloadStateDownloading &&
+                   !existing.verifying) {
+            // Corrected size OR SHA invalidates the bytes in
+            // flight (chunk plan / single response fetched
+            // against the old declaration): adopting the new
+            // SHA alone guaranteed a verify failure — or a
+            // spliced multi partial — instead of fetching the
+            // corrected resource. Restart after the attach
+            // below registers its waiter: startTask can
+            // complete synchronously (disk precheck), and that
+            // completion must reach the new waiter too.
+            // Verifying downloads are exempt: verification owns
+            // completion and the adopted SHA still gates it.
+            restartAfterAttach = YES;
+        } else if (sizeChanged && existing.multiTotalBytes > 0 &&
+                   existing.state !=
+                       LCUpdaterAppDownloadStateDownloading) {
+            // Paused handled above; this is Failed (resume
+            // restarts from scratch anyway). Downloading +
+            // verifying must not discard under verification.
+            [self discardMultiDownload:existing];
+            existing.receivedBytes = 0;
+            existing.expectedBytes = newSize.longLongValue;
         }
     }
     if (existing) {
@@ -5111,17 +5181,38 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 }
                 [waiters addObject:[completion copy]];
             }
-            if (restartMultiAfterAttach) {
-                // Corrected declared size invalidated the chunk
-                // plan: stop the in-flight chunks (generation
-                // bump in discard makes their callbacks no-ops),
-                // drop the partial, and restart fresh — the
+            if (restartAfterAttach) {
+                // Corrected declared size/SHA invalidated the
+                // in-flight bytes: stop the chunks (generation
+                // bump in discard makes their callbacks no-ops)
+                // or the single task (unregister first so its
+                // cancellation completion is ignored), drop any
+                // partial/resume state, and restart fresh — the
                 // same discard+re-probe the paused path gets on
                 // resume, done now because no resume is coming.
-                LCUpdaterLog(@"Download size corrected mid-flight, "
-                             @"restarting: %@ %@",
+                LCUpdaterLog(@"Download metadata corrected "
+                             @"mid-flight, restarting: %@ %@",
                              existing.appName, existing.version);
-                [self discardMultiDownload:existing];
+                if (existing.multiTotalBytes > 0 ||
+                    existing.probeTask) {
+                    [self discardMultiDownload:existing];
+                } else {
+                    if (existing.task) {
+                        [_byTask removeObjectForKey:existing.task];
+                        [existing.task cancel];
+                        existing.task = nil;
+                    }
+                    // A pause in flight owns nothing now: its
+                    // callback sees a superseded task and must
+                    // not resurrect Paused under the restart.
+                    existing.pausing = NO;
+                    [self clearResumeDataForDownload:existing];
+                    existing.resumeFileName = nil;
+                }
+                // The re-request supersedes a cancel/failure
+                // recorded against the old in-flight attempt.
+                existing.cancelRequested = NO;
+                existing.finishError = nil;
                 existing.receivedBytes = 0;
                 existing.expectedBytes =
                     existing.expectedSize.longLongValue;
@@ -5324,6 +5415,30 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // canonical URL. Resume data can still resume the original
         // request; a fresh fetch of the redacted URL cannot, so say so
         // instead of downloading from a bogus address.
+        if (download.multiTotalBytes > 0 &&
+            download.multiPartialPath.length) {
+            // Multi partial: completing as Failed would delete
+            // the partial + resume record (completeDownload:
+            // clears both), trapping the download — every
+            // retry lost gigabytes and re-hit this guard.
+            // Stay Paused with the partial and journal intact;
+            // re-requesting from the source adopts the fresh
+            // credential URL on attach and resumes the chunks.
+            download.state = LCUpdaterAppDownloadStatePaused;
+            download.speedBytesPerSecond = 0;
+            NSString *messageKey =
+                @"The download link is no longer usable. Start the download again from its source.";
+            download.error = LCUpdaterDownloadErrorWithKey(
+                messageKey, nil);
+            download.errorMessageKey = messageKey;
+            download.errorMessageArguments = nil;
+            download.errorMessage = LCLocalized(messageKey);
+            LCUpdaterLog(@"Download range resume needs a fresh "
+                         @"link, partial kept: %@ %@",
+                         download.appName, download.version);
+            [self postChangeNotification];
+            return;
+        }
         [self clearResumeDataForDownload:download];
         download.resumeFileName = nil;
         [self completeDownload:download archivedFileURL:nil
@@ -6027,8 +6142,16 @@ didReceiveResponse:(NSURLResponse *)response
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(1.0 * NSEC_PER_SEC)),
                            _queue, ^{
+                // Generation check BEFORE removing the marker:
+                // a stale timer (pause/discard/restart bumped
+                // the generation) must not clear a marker the
+                // new generation re-added for the same chunk,
+                // or that chunk relaunches without its delay.
+                if (generation != download.multiGeneration) {
+                    return;
+                }
                 [download.multiRetryPendingChunks removeObject:@(index)];
-                if (generation == download.multiGeneration &&
+                if (
                     download.state == LCUpdaterAppDownloadStateDownloading &&
                     ![download.multiCompletedChunks containsObject:@(index)] &&
                     !download.multiActiveChunks[@(index)]) {
@@ -6537,10 +6660,14 @@ didReceiveResponse:(NSURLResponse *)response
 /// (crash between blob/partial write and journal, superseded
 /// single blob after a multi restart, …): partials are
 /// preallocated at full IPA size, so orphans are gigabytes.
-/// Only our own suffixes, only regular files/symlink leaves,
-/// only past an age guard so a file a live path just wrote
-/// (journal not yet landed) is never swept. Called at restore
-/// (init, before any download starts) with the kept file names.
+/// The directory is exclusively ours, so every non-kept leaf
+/// goes — .resume/.multipart, legacy-named blobs, and atomic-
+/// write temps (hidden/.tmp/.part) a crash stranded — not
+/// just the two current suffixes. Only regular files/symlink
+/// leaves, only past an age guard so a file a live path just
+/// wrote (journal not yet landed, atomic write in flight) is
+/// never swept. Called at restore (init, before any download
+/// starts) with the kept file names.
 - (void)sweepOrphanResumeFilesInDirectory:(NSString *)resumeDir
                         keepingFileNames:(NSSet<NSString *> *)kept {
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -6549,10 +6676,11 @@ didReceiveResponse:(NSURLResponse *)response
     int64_t sweptBytes = 0;
     for (NSString *name in [fm contentsOfDirectoryAtPath:resumeDir
                                                    error:nil] ?: @[]) {
-        if (![name isEqualToString:name.lastPathComponent] ||
-            [kept containsObject:name] ||
-            !([name hasSuffix:@".resume"] ||
-              [name hasSuffix:@".multipart"])) {
+        if (!name.length ||
+            ![name isEqualToString:name.lastPathComponent] ||
+            [name isEqualToString:@"."] ||
+            [name isEqualToString:@".."] ||
+            [kept containsObject:name]) {
             continue;
         }
         NSString *path =
@@ -6799,6 +6927,9 @@ didReceiveResponse:(NSURLResponse *)response
     }
     if (changed) {
         [[NSUserDefaults standardUserDefaults] setObject:cleaned forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
+        // Dropped/sanitized records must not resurrect on the
+        // next launch if the process dies before defaults flush.
+        [[NSUserDefaults standardUserDefaults] synchronize];
     }
     [self sweepOrphanResumeFilesInDirectory:resumeDir
                           keepingFileNames:claimedFileNames];

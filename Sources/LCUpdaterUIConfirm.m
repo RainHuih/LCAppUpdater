@@ -16,6 +16,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
 
 @implementation LCUpdaterOnboardingViewController {
     NSInteger _step;
+    BOOL _finished;
     UIImageView *_iconView;
     UILabel *_titleLabel;
     UILabel *_bodyLabel;
@@ -169,28 +170,41 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     apply();
 }
 
+- (void)finishWithGoToSources:(BOOL)goToSources {
+    // Exactly once: a double tap on Get Started / Skip (or
+    // tap + swipe together) used to dismiss twice and fire
+    // onFinish twice.
+    if (_finished) {
+        return;
+    }
+    _finished = YES;
+    _nextButton.enabled = NO;
+    _skipButton.enabled = NO;
+    void (^finish)(BOOL) = self.onFinish;
+    self.onFinish = nil;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (finish) { finish(goToSources); }
+    }];
+}
 - (void)nextTapped {
+    if (_finished) {
+        return;
+    }
     if (_step >= (NSInteger)[self steps].count - 1) {
-        void (^finish)(BOOL) = self.onFinish;
-        [self dismissViewControllerAnimated:YES completion:^{
-            if (finish) { finish(YES); }
-        }];
+        [self finishWithGoToSources:YES];
         return;
     }
     [self showStep:_step + 1 animated:YES];
 }
 
 - (void)backTapped {
-    if (_step > 0) {
+    if (!_finished && _step > 0) {
         [self showStep:_step - 1 animated:YES];
     }
 }
 
 - (void)skipTapped {
-    void (^finish)(BOOL) = self.onFinish;
-    [self dismissViewControllerAnimated:YES completion:^{
-        if (finish) { finish(NO); }
-    }];
+    [self finishWithGoToSources:NO];
 }
 @end
 
@@ -677,19 +691,35 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes) {
     return rendered.length > 3 ? rendered : nil;
 }
 
-static void LCUpdaterPresentConfirmSheetAttempt(UIViewController *host,
-                                                LCUpdaterConfirmInstallViewController *sheet,
-                                                NSUInteger attempt,
-                                                BOOL queued) {
+static void LCUpdaterPresentConfirmSheetAttempt(
+        UIViewController *host,
+        LCUpdaterConfirmInstallViewController *sheet,
+        NSUInteger attempt,
+        BOOL queued,
+        NSDate *deadline) {
     if (![NSThread isMainThread]) {
+        __weak UIViewController *weakHost = host;
         dispatch_async(dispatch_get_main_queue(), ^{
-            LCUpdaterPresentConfirmSheetAttempt(host, sheet,
-                                                attempt, queued);
+            LCUpdaterPresentConfirmSheetAttempt(weakHost, sheet,
+                                                attempt, queued,
+                                                deadline);
         });
         return;
     }
     if (!sheet || sheet.presentingViewController ||
         sheet.isBeingPresented) {
+        return;
+    }
+    // Wall-clock expiry, not just the attempt count: timers
+    // pause while the app is suspended, so a queued confirm
+    // could otherwise surface hours later over an unrelated
+    // page, pin held the whole time. Past the deadline it
+    // resolves as cancelled, releasing the pin.
+    if (deadline && attempt > 0 &&
+        [[NSDate date] compare:deadline] != NSOrderedAscending) {
+        LCUpdaterLog(@"Confirm sheet not presented (stale): %@",
+                     sheet.appName);
+        [sheet resolveAsCancelledWithoutPresentation];
         return;
     }
     UIViewController *presenter = LCUpdaterPresentableHost(host) ?:
@@ -704,11 +734,12 @@ static void LCUpdaterPresentConfirmSheetAttempt(UIViewController *host,
         [sheet resolveAsCancelledWithoutPresentation];
         return;
     }
-    if (!presenter || [presenter isKindOfClass:[UIAlertController class]] ||
-        presenter.presentedViewController ||
-        [presenter isKindOfClass:NSClassFromString(@"LCUpdaterDownloadProgressViewController")] ||
-        [presenter isKindOfClass:NSClassFromString(@"LCUpdaterWaitingViewController")] ||
-        [presenter isKindOfClass:[LCUpdaterConfirmInstallViewController class]]) {
+    // Unified busy: transient cards (waiting / download /
+    // confirm / card alert / unlock / onboarding — unlock
+    // and onboarding were missing here, so a confirm could
+    // stack over a half-entered unlock code), a running
+    // transition, or a non-active app.
+    if (LCUpdaterPresentationBusy(host, presenter)) {
         // Another modal is up. If it is already dismissing (waiting
         // alert / previous sheet), retry briefly instead of silently
         // cancelling a confirmation the user asked for; a modal that
@@ -716,6 +747,13 @@ static void LCUpdaterPresentConfirmSheetAttempt(UIViewController *host,
         BOOL dismissing = host.presentedViewController.isBeingDismissed ||
             presenter.presentedViewController.isBeingDismissed ||
             presenter.isBeingDismissed;
+        BOOL transientBusy = dismissing ||
+            [presenter isKindOfClass:
+                [LCUpdaterCardAlertController class]] ||
+            LCUpdaterHostTransitionCoordinator(host) != nil ||
+            LCUpdaterHostTransitionCoordinator(presenter) != nil ||
+            UIApplication.sharedApplication.applicationState !=
+                UIApplicationStateActive;
         // An alert on top (user opened one after cancelling the
         // download/waiting card) is not dismissing yet: wait for it
         // instead of resolving the confirmation as cancelled and
@@ -726,22 +764,22 @@ static void LCUpdaterPresentConfirmSheetAttempt(UIViewController *host,
             // all resolve by waiting, re-resolving the top host
             // each attempt. Only the full window drops it (as a
             // cancel, releasing the backup pin).
+            __weak UIViewController *weakHost = host;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                LCUpdaterPresentConfirmSheetAttempt(host, sheet,
-                                                    attempt + 1, queued);
+                LCUpdaterPresentConfirmSheetAttempt(
+                    weakHost, sheet, attempt + 1, queued, deadline);
             });
             return;
         }
-        if ((dismissing ||
-             [presenter isKindOfClass:[UIAlertController class]]) &&
-            attempt < 100) {
+        if (transientBusy && attempt < 100) {
+            __weak UIViewController *weakHost = host;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.1 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                LCUpdaterPresentConfirmSheetAttempt(host, sheet,
-                                                    attempt + 1, queued);
+                LCUpdaterPresentConfirmSheetAttempt(
+                    weakHost, sheet, attempt + 1, queued, deadline);
             });
             return;
         }
@@ -783,12 +821,13 @@ static void LCUpdaterPresentConfirmSheetAttempt(UIViewController *host,
         LCUpdaterApplySolidSheetBackground(sheet);
     }
     __weak UIViewController *weakPresenter = presenter;
+    __weak UIViewController *weakHost = host;
     [presenter presentViewController:sheet animated:YES completion:^{
         if (weakPresenter.presentedViewController != sheet &&
             !sheet.presentingViewController) {
             if (queued && attempt < 2000) {
-                LCUpdaterPresentConfirmSheetAttempt(host, sheet,
-                                                    attempt + 1, queued);
+                LCUpdaterPresentConfirmSheetAttempt(
+                    weakHost, sheet, attempt + 1, queued, deadline);
             } else {
                 [sheet resolveAsCancelledWithoutPresentation];
             }
@@ -797,11 +836,15 @@ static void LCUpdaterPresentConfirmSheetAttempt(UIViewController *host,
 }
 void LCUpdaterPresentConfirmSheet(UIViewController *host,
                                          LCUpdaterConfirmInstallViewController *sheet) {
-    LCUpdaterPresentConfirmSheetAttempt(host, sheet, 0, NO);
+    LCUpdaterPresentConfirmSheetAttempt(
+        host, sheet, 0, NO,
+        [NSDate dateWithTimeIntervalSinceNow:15]);
 }
 static void LCUpdaterPresentConfirmSheetQueued(UIViewController *host,
                                                LCUpdaterConfirmInstallViewController *sheet) {
-    LCUpdaterPresentConfirmSheetAttempt(host, sheet, 0, YES);
+    LCUpdaterPresentConfirmSheetAttempt(
+        host, sheet, 0, YES,
+        [NSDate dateWithTimeIntervalSinceNow:600]);
 }
 
 /// Backup-status line for the confirm sheet. A protected exact
@@ -976,9 +1019,17 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
     // Pre-install IPA info: parse the actual package (bounded, off
     // main) so bundle/version/size shown are the file's, not only
     // what the source declared; flag mismatches.
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        LCUpdaterIPAInfo *info = LCUpdaterReadIPAInfo(ipaPath);
-        dispatch_async(dispatch_get_main_queue(), ^{
+    // Timeout: a hung parse (stalled filesystem / pathological
+    // archive) used to strand the sheet forever — never
+    // presented, pin and live-confirm entry held, onCancel
+    // never fired. Past the timeout the sheet presents with
+    // the unreadable-IPA warning (blocked under strict
+    // identity, like any unreadable IPA) and the pin releases
+    // through the normal answer / cancel / drop paths; a
+    // late parse result is discarded.
+    __block BOOL parseResolved = NO;
+    void (^presentWithInfo)(LCUpdaterIPAInfo *) =
+        ^(LCUpdaterIPAInfo *info) {
             {
                 NSMutableArray<NSString *> *lines = [NSMutableArray array];
                 // Clean version/build compared separately: a
@@ -1072,6 +1123,26 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
             } else {
                 LCUpdaterPresentConfirmSheet(host, sheet);
             }
+        };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(20 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (parseResolved) {
+            return;
+        }
+        parseResolved = YES;
+        LCUpdaterLog(@"Confirm IPA parse timed out: %@",
+                     ipaPath.lastPathComponent);
+        presentWithInfo(nil);
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterIPAInfo *info = LCUpdaterReadIPAInfo(ipaPath);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (parseResolved) {
+                return; // timed out already; sheet is up
+            }
+            parseResolved = YES;
+            presentWithInfo(info);
         });
     });
 }

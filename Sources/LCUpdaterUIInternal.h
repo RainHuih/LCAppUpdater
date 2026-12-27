@@ -393,7 +393,29 @@ BOOL LCUpdaterHostIsVisibleTop(UIViewController * _Nullable host);
 id<UIViewControllerTransitionCoordinator> _Nullable
     LCUpdaterHostTransitionCoordinator(
         UIViewController * _Nullable host);
+/// Transient card that must never become a presenter (waiting /
+/// download / confirm / card alert / unlock / onboarding): a
+/// sheet stacked on one dies with it. One definition for every
+/// presenter (result / confirm / waiting / download / unlock /
+/// generic sheet / toast host check).
+BOOL LCUpdaterPresenterIsTransientCard(
+    UIViewController * _Nullable presenter);
+/// Unified presentation-busy verdict for a resolved presenter:
+/// transient card, anything already presented, mid-present /
+/// mid-dismiss, out of a window, a running transition on the
+/// host or presenter chain, or a non-active app. Callers keep
+/// their own retry budget / drop policy; only the verdict is
+/// shared, so the definitions cannot drift apart again.
+BOOL LCUpdaterPresentationBusy(UIViewController * _Nullable host,
+                               UIViewController * _Nullable presenter);
 void LCUpdaterPresentFromHost(UIViewController *host, UIViewController *controller);
+/// Same, reporting whether the sheet actually landed (exactly
+/// once; NO on every drop path). Callers holding in-flight /
+/// dedupe state (full-notes) clear it from here instead of
+/// guessing from a retry window.
+void LCUpdaterPresentFromHostWithResolution(
+    UIViewController *host, UIViewController *controller,
+    void (^ _Nullable onResolved)(BOOL presented));
 void LCUpdaterPresentResultWithHandlers(UIViewController *host,
                                                UIViewController *result,
                                                void (^ _Nullable onPresented)(void),

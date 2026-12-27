@@ -4894,7 +4894,7 @@ static void *LCUpdaterPluginTabsKVOContext =
                                      weight:UIFontWeightSemibold];
     CGFloat textWidth = [title sizeWithAttributes:
         @{NSFontAttributeName: font}].width;
-    CGFloat width = MIN(MAX(14 + 20 + 6 + ceil(textWidth) + 14, 96.0),
+    CGFloat width = MIN(MAX(16 + 20 + 8 + ceil(textWidth) + 16, 96.0),
                         CGRectGetWidth(bounds) - safe.left -
                             safe.right - 24);
     CGFloat height = 44.0;
@@ -5022,12 +5022,12 @@ static void *LCUpdaterPluginTabsKVOContext =
     [dock addSubview:badge];
     [NSLayoutConstraint activateConstraints:@[
         [icon.leadingAnchor constraintEqualToAnchor:dock.leadingAnchor
-                                           constant:14],
+                                           constant:16],
         [icon.centerYAnchor constraintEqualToAnchor:dock.centerYAnchor],
         [icon.widthAnchor constraintEqualToConstant:20],
         [icon.heightAnchor constraintEqualToConstant:20],
         [label.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
-                                            constant:6],
+                                            constant:8],
         [label.centerYAnchor constraintEqualToAnchor:dock.centerYAnchor],
         [badge.topAnchor constraintEqualToAnchor:dock.topAnchor
                                         constant:-3],

@@ -135,8 +135,14 @@ NSString *LCUpdaterBrowseEffectiveSourceKey(NSString *selectedKey,
 }
 
 static BOOL LCUpdaterBrowseFieldContainsQuery(NSString *field, NSString *query) {
-    NSString *normalized = LCUpdaterNormalizeBrowseSearchableField(field).lowercaseString;
-    return normalized.length > 0 && [normalized containsString:query];
+    // Case-insensitive search on the normalized field instead
+    // of allocating a lowercase copy per field per entry per
+    // keystroke (8000-app lists x 4 fields).
+    NSString *normalized = LCUpdaterNormalizeBrowseSearchableField(field);
+    return normalized.length > 0 &&
+        [normalized rangeOfString:query
+                          options:NSCaseInsensitiveSearch].location !=
+            NSNotFound;
 }
 
 BOOL LCUpdaterBrowseMatchesNormalizedQuery(NSString *normalized,
