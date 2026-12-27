@@ -272,7 +272,17 @@ int main(void) {
               Contains(store,
                   @"staged archive could not be synced to disk") &&
               Contains(store,
-                  @"Directory sync is best-effort"),
+                  @"parentSynced = LCUpdaterArchiveStoreSyncFD(parentFd)") &&
+              Contains(store, @"if (!parentSynced) {") &&
+              Contains(store,
+                  @"Directory sync is mandatory before indexing") &&
+              Contains(store,
+                  @"BOOL rootSynced = publishedStillHashed &&") &&
+              Contains(store,
+                  @"if (!publishedStillHashed || !rootSynced) {") &&
+              Contains(store,
+                  @"archive directory could not be synced to disk") &&
+              !Contains(store, @"Directory sync is best-effort"),
               "archive commit fsyncs file and directories");
         CHECK(Contains(prune, @"LCUpdaterPruneDeleteScannedFile") &&
               Contains(prune, @"item.fileInode") &&
