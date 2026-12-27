@@ -527,6 +527,171 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
 }
 
+
+/// Move-to-folder picker (Hui 2026-12-27, plan A): Global +
+/// existing folders + New Folder, current location checked.
+/// UIAddOns/self moves warn first; conflicts refuse in manager.
+static void LCUpdaterPerformTweakMove(UIViewController *host,
+                                      LCUpdaterTweakItem *item,
+                                      NSString *folder,
+                                      void (^onDone)(LCUpdaterTweakItem *)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *error = nil;
+        LCUpdaterTweakItem *moved =
+            [[LCUpdaterTweakManager sharedManager] moveItem:item
+                                                   toFolder:folder
+                                                      error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!moved) {
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:LCLocalized(@"Operation Failed")
+                    message:error.localizedDescription ?: LCLocalized(@"Unknown Error")
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction
+                    actionWithTitle:LCLocalized(@"OK")
+                    style:UIAlertActionStyleDefault handler:nil]];
+                LCUpdaterPresentFromHost(host, alert);
+                return;
+            }
+            LCUpdaterNotifyHaptic(YES);
+            LCUpdaterShowToastOnController(host,
+                LCLocalizedFormat(@"Moved to %@. Restart to apply.",
+                    folder.length ? folder : LCLocalized(@"Global Tweaks")),
+                LCUpdaterToastStyleSuccess);
+            if (onDone) {
+                onDone(moved);
+            }
+        });
+    });
+}
+
+static void LCUpdaterConfirmTweakMove(UIViewController *host,
+                                      LCUpdaterTweakItem *item,
+                                      NSString *folder,
+                                      void (^onDone)(LCUpdaterTweakItem *)) {
+    NSString *parent = [item.relativePath stringByDeletingLastPathComponent];
+    BOOL intoAddOns = [folder.lowercaseString isEqualToString:@"uiaddons"];
+    BOOL outOfAddOns = [parent.lowercaseString isEqualToString:@"uiaddons"];
+    NSString *message = nil;
+    if (intoAddOns) {
+        message = LCLocalized(@"After restarting LiveContainer, this will load as a host plugin.");
+    } else if (outOfAddOns) {
+        message = LCLocalized(@"After restarting LiveContainer, this will no longer load as a host plugin and its entry will disappear.");
+    } else if (item.isSelfPlugin) {
+        message = LCLocalized(@"This is LCAppUpdater itself. Moving it may make its Update tab disappear after restarting LiveContainer.");
+    }
+    if (!message) {
+        LCUpdaterPerformTweakMove(host, item, folder, onDone);
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Move to Folder")
+        message:message
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Move")
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) {
+            LCUpdaterPerformTweakMove(host, item, folder, onDone);
+        }]];
+    LCUpdaterPresentFromHost(host, alert);
+}
+
+static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
+                                            LCUpdaterTweakItem *item,
+                                            void (^onDone)(LCUpdaterTweakItem *)) {
+    if (!host || !item || item.isFolder || item.isTweakLoader) {
+        return;
+    }
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
+    NSMutableArray<LCUpdaterTweakItem *> *folders = [NSMutableArray array];
+    for (LCUpdaterTweakItem *candidate in [manager scanRootItems]) {
+        if (candidate.isFolder) {
+            [folders addObject:candidate];
+        }
+    }
+    NSString *parent = [item.relativePath stringByDeletingLastPathComponent];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Move to Folder")
+        message:item.displayName
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    void (^addChoice)(NSString *, NSString *) = ^(NSString *title, NSString *folder) {
+        BOOL current = [parent.lowercaseString
+            isEqualToString:(folder ?: @"").lowercaseString];
+        UIAlertAction *action = [UIAlertAction
+            actionWithTitle:current
+                ? [NSString stringWithFormat:@"✓ %@", title] : title
+            style:UIAlertActionStyleDefault
+            handler:^(__unused UIAlertAction *a) {
+                LCUpdaterConfirmTweakMove(host, item, folder, onDone);
+            }];
+        action.enabled = !current;
+        [sheet addAction:action];
+    };
+    addChoice(LCLocalized(@"Global Tweaks"), nil);
+    for (LCUpdaterTweakItem *folderItem in folders) {
+        if ([folderItem.relativePath.lowercaseString
+                isEqualToString:@"uiaddons"]) {
+            continue;
+        }
+        NSUInteger count =
+            [manager scanFolderItems:folderItem.relativePath].count;
+        addChoice(LCLocalizedFormat(@"%@ (Tweaks: %lu)",
+                      folderItem.displayName, (unsigned long)count),
+                  folderItem.relativePath);
+    }
+    // UIAddOns separate, with warning marker.
+    addChoice([NSString stringWithFormat:@"⚠ UIAddOns"], @"UIAddOns");
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"New Folder…")
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *a) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:LCLocalized(@"New Folder")
+                message:LCLocalized(@"Folder names cannot contain / and cannot start with .")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+                textField.placeholder = LCLocalized(@"Folder Name");
+                textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+                textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            }];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Cancel")
+                style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Create")
+                style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *create) {
+                    NSError *error = nil;
+                    LCUpdaterTweakItem *created = [manager
+                        createFolderWithName:alert.textFields.firstObject.text
+                                       error:&error];
+                    if (!created) {
+                        UIAlertController *fail = [UIAlertController
+                            alertControllerWithTitle:LCLocalized(@"Operation Failed")
+                            message:error.localizedDescription ?: LCLocalized(@"Unknown Error")
+                            preferredStyle:UIAlertControllerStyleAlert];
+                        [fail addAction:[UIAlertAction
+                            actionWithTitle:LCLocalized(@"OK")
+                            style:UIAlertActionStyleDefault handler:nil]];
+                        LCUpdaterPresentFromHost(host, fail);
+                        return;
+                    }
+                    LCUpdaterConfirmTweakMove(host, item,
+                                              created.relativePath, onDone);
+                }]];
+            LCUpdaterPresentFromHost(host, alert);
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = host.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(host.view.bounds),
+                   CGRectGetMidY(host.view.bounds), 1, 1);
+    LCUpdaterPresentFromHost(host, sheet);
+}
+
 /// Precomputed row display model: everything cellForRow used
 /// to recompute per dequeue (cleaned name, detail text +
 /// warning flag, tile color, source, update info), built once
@@ -3225,7 +3390,55 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     LCUpdaterTweakItem *item = _visibleTweaks[(NSUInteger)indexPath.row];
     LCUpdaterTweakSource *source =
         [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
-    return LCUpdaterTweakSourceCopyMenu(source);
+    UIContextMenuConfiguration *copyMenu =
+        LCUpdaterTweakSourceCopyMenu(source);
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration
+        configurationWithIdentifier:nil
+        previewProvider:nil
+        actionProvider:^UIMenu *(__unused NSArray<UIMenuElement *> *suggested) {
+            NSMutableArray<UIMenuElement *> *children =
+                [NSMutableArray array];
+            if (!item.isTweakLoader) {
+                [children addObject:[UIAction
+                    actionWithTitle:LCLocalized(@"Move to Folder")
+                    image:[UIImage systemImageNamed:@"folder"]
+                    identifier:nil
+                    handler:^(__unused UIAction *action) {
+                        LCUpdaterTweaksViewController *controller =
+                            weakSelf;
+                        if (!controller) {
+                            return;
+                        }
+                        LCUpdaterPresentTweakMovePicker(controller, item,
+                            ^(LCUpdaterTweakItem *moved) {
+                                (void)moved;
+                                [weakSelf reload];
+                            });
+                    }]];
+            }
+            if (copyMenu) {
+                BOOL github = [source.kind isEqualToString:@"github"];
+                NSString *value = github ? source.repo : source.urlString;
+                if (value.length) {
+                    [children addObject:[UIAction
+                        actionWithTitle:github
+                            ? LCLocalized(@"Copy owner/repo")
+                            : LCLocalized(@"Copy URL")
+                        image:[UIImage systemImageNamed:@"doc.on.doc"]
+                        identifier:nil
+                        handler:^(__unused UIAction *action) {
+                            [UIPasteboard generalPasteboard].string = value;
+                            LCUpdaterLightHaptic();
+                            LCUpdaterShowToastGlobal(
+                                LCLocalized(@"Copied"),
+                                LCUpdaterToastStyleSuccess);
+                        }]];
+                }
+            }
+            return children.count
+                ? [UIMenu menuWithTitle:@"" children:children] : nil;
+        }];
 }
 /// Pure notification only (busy / input validation / empty
 /// state): toast, no modal. Callers opt in explicitly.
@@ -6196,7 +6409,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakManageInfoRow) {
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageActionRow) {
-    LCUpdaterTweakManageActionRename = 0,
+    LCUpdaterTweakManageActionMove = 0,
+    LCUpdaterTweakManageActionRename,
     LCUpdaterTweakManageActionDelete,
 };
 
@@ -6781,7 +6995,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageSectionMore:
             return (NSInteger)[self moreRows].count;
         case LCUpdaterTweakManageSectionActions:
-            return 2;
+            return _item.isFolder ? 2 : 3;
     }
     return 0;
 }
@@ -7173,14 +7387,28 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    BOOL deleteRow = row == LCUpdaterTweakManageActionDelete;
+    // Folder pages have no Move row: rows shift by one.
+    LCUpdaterTweakManageActionRow effective =
+        _item.isFolder ? row + 1 : row;
+    BOOL deleteRow = effective == LCUpdaterTweakManageActionDelete;
+    BOOL moveRow = effective == LCUpdaterTweakManageActionMove;
     LCUpdaterStyleManageCell(cell,
-                             deleteRow ? @"trash" : @"pencil",
+                             deleteRow ? @"trash" : moveRow ? @"folder" : @"pencil",
                              deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor],
                              deleteRow ? [UIColor systemRedColor] : [UIColor systemBlueColor]);
-    cell.textLabel.text = deleteRow ? LCLocalized(@"Delete") : LCLocalized(@"Rename");
-    // Warnings live in the confirmation alerts, not repeated here.
-    cell.detailTextLabel.text = nil;
+    cell.textLabel.text = deleteRow ? LCLocalized(@"Delete")
+        : moveRow ? LCLocalized(@"Move to Folder")
+        : LCLocalized(@"Rename");
+    if (moveRow) {
+        NSString *parent =
+            [_item.relativePath stringByDeletingLastPathComponent];
+        cell.detailTextLabel.text = parent.length
+            ? parent : LCLocalized(@"Global Tweaks");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        // Warnings live in the confirmation alerts, not repeated here.
+        cell.detailTextLabel.text = nil;
+    }
     return cell;
 }
 
@@ -7272,14 +7500,29 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         }
         case LCUpdaterTweakManageSectionInfo:
             return;
-        case LCUpdaterTweakManageSectionActions:
-            if (indexPath.row == LCUpdaterTweakManageActionRename) {
+        case LCUpdaterTweakManageSectionActions: {
+            LCUpdaterTweakManageActionRow actionRow =
+                _item.isFolder ? indexPath.row + 1 : indexPath.row;
+            if (actionRow == LCUpdaterTweakManageActionMove) {
+                __weak typeof(self) weakSelf = self;
+                LCUpdaterPresentTweakMovePicker(self, _item,
+                    ^(LCUpdaterTweakItem *moved) {
+                        LCUpdaterTweakManageViewController *controller =
+                            weakSelf;
+                        if (!controller) {
+                            return;
+                        }
+                        controller->_item = moved;
+                        [controller notifyChange];
+                        [controller.tableView reloadData];
+                    });
+            } else if (actionRow == LCUpdaterTweakManageActionRename) {
                 [self renameCurrentItem];
-            } else if (indexPath.row ==
-                       LCUpdaterTweakManageActionDelete) {
+            } else if (actionRow == LCUpdaterTweakManageActionDelete) {
                 [self deleteCurrentItem];
             }
             return;
+        }
     }
 }
 

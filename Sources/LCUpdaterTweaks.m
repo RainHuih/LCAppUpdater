@@ -16,6 +16,7 @@
 #import "LCUpdaterRepoImportPolicy.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterStoragePolicy.h"
+#import "LCUpdaterTweakMovePolicy.h"
 #import "LCUpdaterUIAddOnsPolicy.h"
 #import <arpa/inet.h>
 #import <dlfcn.h>
@@ -2794,6 +2795,101 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         [self itemForFileName:newFileName fullPath:newPath relativePath:newRelativePath];
     [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
     return renamed;
+}
+
+- (nullable LCUpdaterTweakItem *)moveItem:(LCUpdaterTweakItem *)item
+                                 toFolder:(NSString *)folder
+                                    error:(NSError **)error {
+    if (!item || item.isFolder ||
+        !LCUpdaterTweakMoveFolderIsValid(folder)) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"Enter a valid folder name (cannot be empty, cannot contain /, cannot start with .)."));
+        }
+        return nil;
+    }
+    if (item.isTweakLoader ||
+        [item.displayName.lowercaseString isEqualToString:@"tweakloader.dylib"]) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"TweakLoader.dylib is LiveContainer's built-in loader and cannot be moved."));
+        }
+        return nil;
+    }
+    NSString *newRelativePath =
+        LCUpdaterTweakMoveTargetRelativePath(item.fileName, folder);
+    if (!newRelativePath ||
+        !LCTweakRelativePathIsSafe(item.relativePath) ||
+        !LCTweakRelativePathIsSafe(newRelativePath)) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
+        }
+        return nil;
+    }
+    if ([newRelativePath isEqualToString:item.relativePath]) {
+        return item;
+    }
+    if (![self claimOperationKeys:@[item.relativePath, newRelativePath]]) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later."));
+        }
+        return nil;
+    }
+    NSString *fullPath = [self validatedFullPathForItem:item];
+    NSString *root = [self tweaksRootPath];
+    NSString *targetDir = folder.length
+        ? [root stringByAppendingPathComponent:folder] : root;
+    BOOL isDir = NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (!fullPath || !root.length ||
+        ![fm fileExistsAtPath:targetDir isDirectory:&isDir] || !isDir) {
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"Tweaks folder not found."));
+        }
+        return nil;
+    }
+    NSArray<NSString *> *existing =
+        [fm contentsOfDirectoryAtPath:targetDir error:nil] ?: @[];
+    if (LCUpdaterTweakMoveNameConflicts(item.fileName, existing)) {
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"A file with the same name already exists in that folder."));
+        }
+        return nil;
+    }
+    NSString *newPath =
+        [targetDir stringByAppendingPathComponent:item.fileName];
+    NSError *moveError = nil;
+    if (![fm moveItemAtPath:fullPath toPath:newPath error:&moveError]) {
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = moveError ?: LCTweakError(LCLocalized(@"Unknown Error"));
+        }
+        return nil;
+    }
+    if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath],
+                                   item.relativePath, newRelativePath, NO)) {
+        LCUpdaterLog(@"Backup migration failed for %@ -> %@",
+                     item.relativePath, newRelativePath);
+        [fm moveItemAtPath:newPath toPath:fullPath error:nil];
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = LCTweakError(LCLocalized(
+                @"The tweak's backups could not be moved, so the change was cancelled."));
+        }
+        return nil;
+    }
+    [self migrateRegistryFromPrefix:item.relativePath toPrefix:newRelativePath];
+    [self migrateSourceErrorsFromPrefix:item.relativePath
+                               toPrefix:newRelativePath];
+    [self migrateOriginalHashesFromPrefix:item.relativePath
+                                 toPrefix:newRelativePath];
+    [self discardCachedUpdateResultsForRelativePath:item.relativePath];
+    LCUpdaterTweakItem *moved =
+        [self itemForFileName:item.fileName
+                     fullPath:newPath
+                 relativePath:newRelativePath];
+    [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+    return moved;
 }
 
 // ---------------------------------------------------------------------------

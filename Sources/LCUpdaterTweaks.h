@@ -212,6 +212,13 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 - (nullable LCUpdaterTweakItem *)createFolderWithName:(NSString *)name
                                                error:(NSError **)error;
 
+/// Moves a tweak/framework to another folder (nil/empty = Global
+/// root). Same-name conflicts (incl. .disabled) are refused, never
+/// overwritten. Bindings/Follow/Ignore/backups migrate with it.
+- (nullable LCUpdaterTweakItem *)moveItem:(LCUpdaterTweakItem *)item
+                                 toFolder:(nullable NSString *)folder
+                                    error:(NSError **)error;
+
 /// Signs every enabled .dylib directly in the folder (nil = Tweaks root).
 - (void)signAllInFolder:(nullable NSString *)relativeFolderPath
              completion:(void (^)(BOOL success, NSString * _Nullable message))completion;

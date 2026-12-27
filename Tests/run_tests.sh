@@ -77,6 +77,7 @@ run_test LCUpdaterTargetPolicy "" Sources/LCUpdaterVersionOrder.m Sources/LCUpda
 run_test LCUpdaterReleaseAliasPolicy "" Sources/LCUpdaterReleaseAliasPolicy.m Tests/LCUpdaterReleaseAliasPolicyTests.m
 run_test LCUpdaterPresentationPolicy "" Sources/LCUpdaterPresentationPolicy.m Tests/LCUpdaterPresentationPolicyTests.m
 run_test LCUpdaterBadgePolicy "" Sources/LCUpdaterBadgePolicy.m Tests/LCUpdaterBadgePolicyTests.m
+run_test LCUpdaterTweakMovePolicy "" Sources/LCUpdaterTweakMovePolicy.m Tests/LCUpdaterTweakMovePolicyTests.m
 run_test LCUpdaterTabCapsulePolicy "" Sources/LCUpdaterTabCapsulePolicy.m Tests/LCUpdaterTabCapsulePolicyTests.m
 run_test LCUpdaterHitPolicy "-framework CoreGraphics" Sources/LCUpdaterHitPolicy.m Tests/LCUpdaterHitPolicyTests.m
 run_test LCUpdaterCollapsePolicy "-framework CoreGraphics" Sources/LCUpdaterCollapsePolicy.m Tests/LCUpdaterCollapsePolicyTests.m
