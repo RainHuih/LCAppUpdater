@@ -3304,9 +3304,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)hideHostTabsToggled:(UISwitch *)toggle {
     LCUpdaterSetHideHostTabsEnabled(toggle.on);
     LCUpdaterLightHaptic();
-    LCUpdaterShowToastOnController(self,
-        LCLocalized(@"Restart LiveContainer to take effect."),
-        LCUpdaterToastStyleSuccess);
+    // Tab visibility is read at host launch, so offer the restart
+    // directly instead of a toast the user must act on manually.
+    if (!LCUpdaterShowRestartPrompt(self,
+            LCLocalized(@"Restart LiveContainer to take effect."))) {
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"Restart LiveContainer to take effect."),
+            LCUpdaterToastStyleSuccess);
+    }
 }
 - (void)betaChannelToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults] setBool:toggle.on
