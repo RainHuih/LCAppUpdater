@@ -1283,11 +1283,30 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                     layoutValue:[self layoutTitle:_layout]];
 }
 
+/// Large lists recompute async in applyFilter; without
+/// feedback the old surface/order/filter sits ~0.5s
+/// looking like the tap did nothing. Dim + spinner until
+/// the compute lands (generation-guarded clear in
+/// applyComputedFilter, 3s safety in applyFilter).
+/// Small lists apply synchronously, no feedback.
+- (void)beginAsyncFilterFeedbackIfNeeded {
+    NSUInteger totalApps = 0;
+    for (LCSourceStatus *status in _sources) {
+        totalApps += status.apps.count;
+    }
+    if (totalApps >= 1500) {
+        _sortFeedbackPending = YES;
+        _tableView.alpha = 0.6;
+        _collectionView.alpha = 0.6;
+        [_sortSpinner startAnimating];
+    }
+}
 - (void)selectLayout:(LCUpdaterBrowseLayout)layout {
     if (layout == _layout) {
         return;
     }
     _layout = layout;
+    [self beginAsyncFilterFeedbackIfNeeded];
     LCUpdaterSaveBrowseLayout(_preferenceStorage, layout);
     LCUpdaterLightHaptic();
     // Instant swap: menu glass morph + animated reload
@@ -1332,21 +1351,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     LCUpdaterSaveBrowseSort(_preferenceStorage, sort);
     LCUpdaterLightHaptic();
     _scrollToTopOnNextReload = YES;
-    // Large lists recompute async; without feedback the old
-    // order sits ~0.5s looking like the tap did nothing.
-    // Dim + spinner until the compute lands (generation-
-    // guarded clear in applyComputedFilter). Small lists
-    // apply synchronously in applyFilter, no feedback.
-    NSUInteger totalApps = 0;
-    for (LCSourceStatus *status in _sources) {
-        totalApps += status.apps.count;
-    }
-    if (totalApps >= 1500) {
-        _sortFeedbackPending = YES;
-        _tableView.alpha = 0.6;
-        _collectionView.alpha = 0.6;
-        [_sortSpinner startAnimating];
-    }
+    [self beginAsyncFilterFeedbackIfNeeded];
     [UIView performWithoutAnimation:^{
         [self refreshControlMenus];
         [self applyFilter];
@@ -2068,6 +2073,8 @@ static NSUInteger LCUpdaterBrowseKeysHash(
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
     }];
 }
 
@@ -2150,15 +2157,14 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     }
     LCUpdaterBrowseCellVM *slot = _cellVMs[@(index)];
     if (slot) {
-        // Cheap hit-path validation (pointer/bool only):
-        // a display-map rebuild (rotation, layout switch)
-        // or selection change must not serve VMs whose
-        // identity/source label came from the old map.
-        // Language/state-generation validate on misses and
-        // viewWillAppear (defaults + lock reads stay off
-        // the per-cell hit path).
-        if (_cellVMDisplayMap == _displayMap &&
-            _cellVMShowSource == (_selectedSourceKey == nil)) {
+        // Hit path validates the full generation stamp
+        // (display map, selection, language, state
+        // generation), same as the miss path: a language
+        // switch or ignore/bind/unlock while this page sat
+        // covered does not always rebuild it first, and a
+        // pointer-only hit served the stale VM until some
+        // miss happened to clear the cache.
+        if ([self browseCellVMGenerationIsCurrent]) {
             return slot;
         }
         [self clearBrowseCellCaches];
@@ -2537,6 +2543,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     _selectedSourceKey = [key copy];
     LCUpdaterLightHaptic();
     _scrollToTopOnNextReload = YES;
+    [self beginAsyncFilterFeedbackIfNeeded];
     [UIView performWithoutAnimation:^{
         [self applyFilter];
     }];
@@ -2704,13 +2711,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // the bump its generation still matches and the stale
         // large-list result would overwrite this synchronous
         // apply when it lands.
-        __atomic_add_fetch(&_applyFilterGeneration, 1,
-            __ATOMIC_RELAXED);
+        NSUInteger syncGeneration = __atomic_add_fetch(
+            &_applyFilterGeneration, 1, __ATOMIC_RELAXED);
         NSDictionary *computed = [self computeFilterWithSources:sources
             nameSorted:nameSorted selectedKey:selectedKey query:query
             sort:sort snapshot:snapshot metricsKey:metricsKey
             displayMap:_displayMap
-            generation:_applyFilterGeneration];
+            generation:syncGeneration];
         if (computed) {
             [self applyComputedFilter:computed query:query
                 focusedInstallKey:focusedInstallKey];
@@ -3589,6 +3596,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
+        LCSourceStatus *now = [controller selectedSourceStatus];
+        BOOL ok = now && !now.errorMessage.length;
+        LCUpdaterNotifyHaptic(ok);
+        LCUpdaterShowToastOnController(controller,
+            ok ? LCLocalized(@"Refreshed")
+               : (now.errorMessage ?: LCLocalized(@"Refreshed")),
+            ok ? LCUpdaterToastStyleSuccess
+               : LCUpdaterToastStyleWarning);
         if (controller->_retryGeneration == generation) {
             controller->_retrying = NO;
             controller->_retrySourceKey = nil;
@@ -4135,6 +4150,12 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     LCUpdaterRecommendedSourcesView *_recommendedView;
     UIBarButtonItem *_addItem;
     NSString *_manualText;
+    /// Pasteboard-segment text as edited, plus the raw
+    /// clipboard it was seeded from: switching away and
+    /// back restores the edits while the clipboard is
+    /// unchanged, and re-seeds only on a new clipboard.
+    NSString *_pasteboardText;
+    NSString *_pasteboardSourceText;
     NSArray<NSDictionary *> *_newEntries;
     /// Single entered repo that is already configured: Add stays
     /// enabled so re-entering a mis-added tweak repo offers
@@ -4322,14 +4343,26 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     if (_segmented.selectedSegmentIndex == 1) {
         _manualText = _textView.text;
         NSString *clipboard = [UIPasteboard generalPasteboard].string;
-        _textView.text = clipboard ?: @"";
-        if (![clipboard stringByTrimmingCharactersInSet:
+        if (_pasteboardText &&
+            [clipboard ?: @"" isEqualToString:
+                _pasteboardSourceText ?: @""]) {
+            // Same clipboard as last time: restore the
+            // user's edits instead of overwriting them
+            // with the raw pasteboard again.
+            _textView.text = _pasteboardText;
+        } else {
+            _pasteboardSourceText = [clipboard copy];
+            _pasteboardText = clipboard ?: @"";
+            _textView.text = clipboard ?: @"";
+        }
+        if (![_textView.text stringByTrimmingCharactersInSet:
                 [NSCharacterSet whitespaceAndNewlineCharacterSet]].length) {
             _errorLabel.text = LCLocalized(@"Clipboard is empty or has no text.");
             _errorLabel.hidden = NO;
         }
         [_textView resignFirstResponder];
     } else {
+        _pasteboardText = _textView.text;
         _textView.text = _manualText ?: @"";
         [_textView becomeFirstResponder];
     }
@@ -4338,6 +4371,8 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 - (void)textViewDidChange:(UITextView *)textView {
     if (_segmented.selectedSegmentIndex == 0) {
         _manualText = textView.text;
+    } else {
+        _pasteboardText = textView.text;
     }
     _errorLabel.hidden = YES;
     _placeholder.hidden = textView.text.length > 0;
@@ -4696,6 +4731,9 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     if (added > 0 && failures.count == 0) {
         LCUpdaterNotifyHaptic(YES);
         [self dismissViewControllerAnimated:YES completion:^{
+            LCUpdaterShowToastGlobal(
+                LCLocalized(@"Source added"),
+                LCUpdaterToastStyleSuccess);
             LCUpdaterRefreshAfterSourceChange();
         }];
         return;

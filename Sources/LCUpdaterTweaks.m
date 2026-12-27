@@ -16,6 +16,7 @@
 #import "LCUpdaterRepoImportPolicy.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterStoragePolicy.h"
+#import <arpa/inet.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -92,6 +93,164 @@ static BOOL LCTweakURLIsWeb(NSURL *url) {
     NSString *scheme = url.scheme.lowercaseString;
     return ([scheme isEqualToString:@"https"] ||
             [scheme isEqualToString:@"http"]) && url.host.length > 0;
+}
+
+/// Cleartext policy for tweak payloads (direct/.deb sources and
+/// URL imports): plain http is refused for public hosts — a
+/// network attacker could swap the dylib in transit — and is
+/// allowed only for a provably local host (LAN / private /
+/// loopback / link-local / intranet name), where the save-source
+/// editor's existing "Insecure HTTP Source" confirmation is the
+/// consent step and every fetch is logged as local-network
+/// cleartext. A public name that merely resolves to a LAN
+/// address is not provably local and must use https (or the
+/// LAN name/IP). Weird inet_aton spellings (2130706433,
+/// 0x08080808, 127.1, 0177.0.0.1) are never local here: they
+/// can encode a public address while looking non-numeric, so
+/// http to them is refused outright.
+static BOOL LCTweakIPv4BytesAreLocal(const uint8_t b[4]) {
+    if (b[0] == 10 || b[0] == 127) {
+        return YES; // private, loopback
+    }
+    if (b[0] == 100 && (b[1] & 0xC0) == 0x40) {
+        return YES; // 100.64.0.0/10 CGNAT (incl. Tailscale)
+    }
+    if (b[0] == 169 && b[1] == 254) {
+        return YES; // link-local
+    }
+    if (b[0] == 172 && (b[1] & 0xF0) == 0x10) {
+        return YES; // 172.16.0.0/12 private
+    }
+    if (b[0] == 192 && b[1] == 168) {
+        return YES; // private
+    }
+    return NO;
+}
+
+static BOOL LCTweakHostIsLocal(NSString *rawHost) {
+    NSString *host = rawHost.lowercaseString ?: @"";
+    // Zone id (fe80::1%en0): judge the address, not the zone.
+    NSRange zone = [host rangeOfString:@"%"];
+    if (zone.location != NSNotFound) {
+        host = [host substringToIndex:zone.location];
+    }
+    while ([host hasSuffix:@"."]) {
+        host = [host substringToIndex:host.length - 1];
+    }
+    if (!host.length) {
+        return NO;
+    }
+    if ([host containsString:@":"]) {
+        struct in6_addr addr;
+        if (inet_pton(AF_INET6, host.UTF8String, &addr) != 1) {
+            return NO;
+        }
+        const uint8_t *b = addr.s6_addr;
+        static const uint8_t mappedPrefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+        if (memcmp(b, mappedPrefix, 12) == 0) {
+            return LCTweakIPv4BytesAreLocal(b + 12);
+        }
+        BOOL loopback = b[15] == 1;
+        for (int i = 0; i < 15; i++) {
+            loopback = loopback && b[i] == 0;
+        }
+        return loopback || (b[0] & 0xFE) == 0xFC || // ::1, fc00::/7
+            (b[0] == 0xFE && (b[1] & 0xC0) == 0x80); // fe80::/10
+    }
+    NSCharacterSet *numeric = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789."];
+    if ([host rangeOfCharacterFromSet:
+            numeric.invertedSet].location == NSNotFound) {
+        NSArray<NSString *> *parts =
+            [host componentsSeparatedByString:@"."];
+        if (parts.count != 4) {
+            return NO;
+        }
+        uint8_t bytes[4];
+        for (NSUInteger i = 0; i < 4; i++) {
+            NSString *part = parts[i];
+            if (!part.length || part.length > 3 ||
+                (part.length > 1 && [part hasPrefix:@"0"])) {
+                return NO; // empty / octal-looking leading zero
+            }
+            NSInteger value = part.integerValue;
+            if (value < 0 || value > 255) {
+                return NO;
+            }
+            bytes[i] = (uint8_t)value;
+        }
+        return LCTweakIPv4BytesAreLocal(bytes);
+    }
+    if ([host hasPrefix:@"0x"]) {
+        return NO; // hex inet_aton form
+    }
+    // Names: localhost, mDNS/intranet suffixes, and
+    // single-label hosts (router/NAS names) are local.
+    return [host isEqualToString:@"localhost"] ||
+        [host isEqualToString:@"home.arpa"] ||
+        [host hasSuffix:@".localhost"] ||
+        [host hasSuffix:@".local"] ||
+        [host hasSuffix:@".internal"] ||
+        [host hasSuffix:@".home.arpa"] ||
+        [host hasSuffix:@".home"] ||
+        [host hasSuffix:@".corp"] ||
+        [host hasSuffix:@".intranet"] ||
+        [host hasSuffix:@".private"] ||
+        [host hasSuffix:@".lan"] ||
+        ![host containsString:@"."];
+}
+
+static BOOL LCTweakURLIsPublicHTTP(NSURL *url) {
+    return [url.scheme.lowercaseString isEqualToString:@"http"] &&
+        url.host.length > 0 && !LCTweakHostIsLocal(url.host);
+}
+
+static BOOL LCTweakURLIsLocalHTTP(NSURL *url) {
+    return [url.scheme.lowercaseString isEqualToString:@"http"] &&
+        url.host.length > 0 && LCTweakHostIsLocal(url.host);
+}
+
+/// YES when a direct/.deb source points at public cleartext.
+/// GitHub sources carry no URL (https API + asset policy).
+static BOOL LCTweakSourceIsPublicHTTP(LCUpdaterTweakSource *source) {
+    if (![source.kind isEqualToString:@"direct"] &&
+        ![source.kind isEqualToString:@"deb"]) {
+        return NO;
+    }
+    return LCTweakURLIsPublicHTTP(LCSafeURL(source.urlString, nil));
+}
+
+static NSString *LCTweakPublicHTTPMessage(void) {
+    return LCLocalized(@"Public tweak sources must use HTTPS. Plain HTTP is only allowed for local network addresses.");
+}
+
+/// Local-network cleartext stays visible in the log (origin
+/// only, credentials stripped) so an allowed LAN fetch is
+/// never mistaken for an https one.
+static void LCTweakLogLocalHTTP(NSURL *url, NSString *context) {
+    LCUpdaterLog(@"Plain HTTP tweak %@ from local-network host %@ "
+                 @"(public HTTP sources require HTTPS)",
+                 context, LCUpdaterDiagnosticSourceOrigin(url));
+}
+
+/// The one dylib of a .deb that a single-tweak update may
+/// install: the member matching the confirmed item's name, or
+/// the sole member of a single-dylib .deb (renamed tweak).
+/// nil when a multi-dylib .deb has no name match — the other
+/// members were never confirmed for this item and must not
+/// be installed by its update. (New .deb imports keep every
+/// member; they go through prepareDebData:/installDebPlan:.)
+static NSString *LCTweakMatchedDebDylibPath(
+        NSArray<NSString *> *extracted, NSString *displayName) {
+    NSString *wanted = LCTweakNameKey(displayName);
+    for (NSString *path in extracted) {
+        if ([LCTweakNameKey(path.lastPathComponent)
+                isEqualToString:wanted]) {
+            return path;
+        }
+    }
+    return extracted.count == 1 ? extracted.firstObject : nil;
 }
 
 /// In-flight operation key for a relative path: enabled and
@@ -1781,6 +1940,22 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         // registry entry that could re-point it.
         return;
     }
+    if (LCTweakSourceIsPublicHTTP(source)) {
+        // Public cleartext is never persisted, whoever calls:
+        // the editor, an import's known-source binding, or a
+        // restored registry re-save. LAN http was confirmed in
+        // the editor ("Insecure HTTP Source") and is logged.
+        LCUpdaterLog(@"Refused to save public HTTP tweak source %@ "
+                     @"for %@ (HTTPS required)",
+                     LCUpdaterDiagnosticSourceOrigin(
+                         LCSafeURL(source.urlString, nil)),
+                     relativePath);
+        return;
+    }
+    NSURL *sourceURL = LCSafeURL(source.urlString, nil);
+    if (LCTweakURLIsLocalHTTP(sourceURL)) {
+        LCTweakLogLocalHTTP(sourceURL, @"source");
+    }
     // Fill in the installed hash from the file on disk when unknown, so a
     // later direct/.deb check has something to compare against.
     // Prefer the recorded ORIGINAL payload hash: the on-disk file was
@@ -2729,6 +2904,13 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             done(nil, LCTweakError(LCLocalized(@"That is not a valid URL.")));
             return;
         }
+        if (LCTweakURLIsPublicHTTP(url)) {
+            done(nil, LCTweakError(LCTweakPublicHTTPMessage()));
+            return;
+        }
+        if (LCTweakURLIsLocalHTTP(url)) {
+            LCTweakLogLocalHTTP(url, @"update check");
+        }
         // 1.5.16: HEAD first — when the server's ETag / Last-Modified /
         // Content-Length still match the stored baseline, the file has not
         // changed and the full download below is skipped. The download
@@ -2773,17 +2955,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 done(nil, debError ?: LCTweakError(LCLocalized(@"Could not extract the .deb file.")));
                 return;
             }
-            NSString *wanted = LCTweakNameKey(item.displayName);
-            NSString *match = nil;
-            for (NSString *path in extracted) {
-                if ([LCTweakNameKey(path.lastPathComponent) isEqualToString:wanted]) {
-                    match = path;
-                    break;
-                }
-            }
-            if (!match && extracted.count == 1) {
-                match = extracted.firstObject;
-            }
+            NSString *match = LCTweakMatchedDebDylibPath(
+                extracted, item.displayName);
             if (!match) {
                 NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
                 [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
@@ -2807,7 +2980,9 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             result.size = @(dylibData.length);
             result.downloadURL = url;
             result.downloadedData = result.available ? data : nil;
-            result.extractedDylibPaths = extracted;
+            // Only the confirmed item's dylib: other members of
+            // a multi-dylib .deb are not part of this update.
+            result.extractedDylibPaths = @[match];
             NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
             if (result.available) {
                 // Kept until the install runs (which removes it) or the
@@ -4457,6 +4632,13 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         done(NO, LCLocalized(@"That is not a valid URL."));
         return;
     }
+    if (LCTweakURLIsPublicHTTP(url)) {
+        done(NO, LCTweakPublicHTTPMessage());
+        return;
+    }
+    if (LCTweakURLIsLocalHTTP(url)) {
+        LCTweakLogLocalHTTP(url, @"SHA match");
+    }
     [[LCUpdaterSelfUpdate sharedUpdater] downloadDataFromURL:url accept:@"*/*" completion:^(NSData *data, NSInteger status, NSError *error) {
         if (error || status >= 400 || !data.length) {
             done(NO, LCUpdaterLocalizedErrorMessage(error) ?: LCLocalizedFormat(@"Download failed (HTTP %ld).", (long)status));
@@ -4479,17 +4661,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                 done(NO, message.length ? message : LCLocalized(@"Could not extract the .deb file."));
                 return;
             }
-            NSString *wanted = LCTweakNameKey(item.displayName);
-            NSString *match = nil;
-            for (NSString *path in extracted) {
-                if ([LCTweakNameKey(path.lastPathComponent) isEqualToString:wanted]) {
-                    match = path;
-                    break;
-                }
-            }
-            if (!match && extracted.count == 1) {
-                match = extracted.firstObject;
-            }
+            NSString *match = LCTweakMatchedDebDylibPath(
+                extracted, item.displayName);
             NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
             if (!match) {
                 [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
@@ -4561,6 +4734,10 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         return;
     }
     LCUpdaterTweakSource *source = [self sourceForRelativePath:item.relativePath];
+    if (LCTweakSourceIsPublicHTTP(source)) {
+        done(NO, LCTweakPublicHTTPMessage());
+        return;
+    }
     BOOL githubDebAsset = [source.kind isEqualToString:@"github"] &&
         [source.assetName.lowercaseString hasSuffix:@".deb"];
     if (![source.kind isEqualToString:@"github"] ||
@@ -4617,17 +4794,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                 return;
             }
             NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
-            NSString *wanted = LCTweakNameKey(item.displayName);
-            NSString *match = nil;
-            for (NSString *path in extracted) {
-                if ([LCTweakNameKey(path.lastPathComponent) isEqualToString:wanted]) {
-                    match = path;
-                    break;
-                }
-            }
-            if (!match && extracted.count == 1) {
-                match = extracted.firstObject;
-            }
+            NSString *match = LCTweakMatchedDebDylibPath(
+                extracted, item.displayName);
             NSData *dylibData = match ? LCTweakReadFileCapped(match,
                 kLCTweakMaxExtractedBytes, NO, NO) : nil;
             if (!match) {
@@ -4642,8 +4810,9 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             }
             // Kept until the install runs (which removes it) or
             // the cached result is replaced/discarded by the UI,
-            // same as a .deb-kind check.
-            info.extractedDylibPaths = extracted;
+            // same as a .deb-kind check. Only the confirmed
+            // item's dylib, never the whole multi-dylib .deb.
+            info.extractedDylibPaths = @[match];
             info.extractionTempDir = tempDir;
         }
         // The source may have been rebound while downloading:
@@ -4747,6 +4916,13 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         return;
     }
     LCUpdaterTweakSource *source = [self sourceForRelativePath:item.relativePath];
+    if (LCTweakSourceIsPublicHTTP(source)) {
+        // A result cached before this policy (or against a
+        // restored public-http binding) must not install
+        // cleartext-fetched bytes without a fresh check.
+        done(NO, LCTweakPublicHTTPMessage(), NO);
+        return;
+    }
     // A GitHub source naming a .deb asset installs through the
     // extracted-dylib path below, like a .deb-kind source.
     BOOL githubDebAsset = [source.kind isEqualToString:@"github"] &&
@@ -4851,10 +5027,18 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
         NSString *folder = [item.relativePath stringByDeletingLastPathComponent];
         NSString *root = [self tweaksRootPath];
-        // Install every extracted dylib into the same folder, one by one.
-        // The selected item's path is the install target for a single
-        // dylib (#4); multi-dylib debs keep basename mapping.
-        [self installExtractedDylibs:extracted
+        // Single-tweak update: install only the dylib matching
+        // the confirmed item (or the sole member). Other
+        // members of a multi-dylib .deb were never confirmed
+        // for this item and must not be installed or recorded.
+        NSString *match = LCTweakMatchedDebDylibPath(
+            extracted, item.displayName);
+        if (!match) {
+            [[NSFileManager defaultManager] removeItemAtPath:tempDir error:nil];
+            done(NO, LCLocalized(@"This .deb contains no .dylib with the same name as the installed file."), NO);
+            return;
+        }
+        [self installExtractedDylibs:@[match]
                               folder:folder
                                 root:root
                               source:source
@@ -4926,6 +5110,14 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     };
     if (!root.length || !LCTweakImportFolderIsValid(folder)) {
         fail(LCTweakError(LCLocalized(@"Tweaks folder not found.")));
+        return;
+    }
+    if (targetRelativePath.length && paths.count != 1) {
+        // A targeted (single-tweak) update installs exactly
+        // the one matched dylib; callers filter first. Refuse
+        // a whole multi-dylib .deb here so no future caller
+        // can reintroduce installing unconfirmed members.
+        fail(LCTweakError(LCLocalized(@"This .deb contains no .dylib with the same name as the installed file.")));
         return;
     }
     // Preflight: resolve every destination first. A loader /
@@ -5542,6 +5734,10 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             @"The tweak file to replace was not found.")));
         return;
     }
+    if (LCTweakSourceIsPublicHTTP(source)) {
+        done(nil, LCTweakError(LCTweakPublicHTTPMessage()));
+        return;
+    }
     // Claim first (allowBackup for the pipeline's own
     // pre-replace backup), validate inside: the target — and
     // the conflict copy whose binding may transfer — must
@@ -5685,6 +5881,10 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     }
     if (!LCTweakImportFolderIsValid(relativeFolderPath)) {
         done(nil, LCTweakError(LCLocalized(@"Tweaks folder not found.")));
+        return;
+    }
+    if (LCTweakSourceIsPublicHTTP(source)) {
+        done(nil, LCTweakError(LCTweakPublicHTTPMessage()));
         return;
     }
     NSError *debError = nil;
@@ -5903,6 +6103,15 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     // Claim the plan now: a second install of the same plan
     // must not run concurrently and race discard/temp deletion.
     plan.consumed = YES;
+    if (LCTweakSourceIsPublicHTTP(plan.source)) {
+        [plan discard];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(nil, LCTweakError(LCTweakPublicHTTPMessage()));
+            }
+        });
+        return;
+    }
     void (^fail)(NSError *) = ^(NSError *error) {
         [plan discard];
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -6307,6 +6516,13 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         done(nil, nil, LCTweakError(LCLocalized(@"That is not a valid URL.")));
         return;
     }
+    if (LCTweakURLIsPublicHTTP(url)) {
+        done(nil, nil, LCTweakError(LCTweakPublicHTTPMessage()));
+        return;
+    }
+    if (LCTweakURLIsLocalHTTP(url)) {
+        LCTweakLogLocalHTTP(url, @"import");
+    }
     if (targetItem && (targetItem.isTweakLoader ||
         targetItem.isSelfPlugin ||
         LCTweakNameIsLoaderOrSelf(targetItem.displayName))) {
@@ -6420,6 +6636,10 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
             [bundlePath stringByAppendingPathComponent:relative];
         struct stat entryStat;
         if (lstat(full.fileSystemRepresentation, &entryStat) != 0) {
+            return YES;
+        }
+        if (S_ISREG(entryStat.st_mode) &&
+            entryStat.st_nlink > 1) {
             return YES;
         }
         if (!S_ISLNK(entryStat.st_mode)) {

@@ -268,11 +268,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                           request.URL) ||
         !LCUpdaterHTTPRedirectAllowed(
             response.URL ?: task.originalRequest.URL,
-            request.URL)) {
+            request.URL) ||
+        !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
         // UDID/code must not follow a downgrade or (for redeem) a
         // cross-host redirect to an undisclosed host; and no
-        // source fetch may be bounced cross-host at a private /
-        // loopback target or downgraded cross-host (SSRF).
+        // source fetch may be bounced at a private / loopback
+        // target, downgraded https -> http, or rebound onto a
+        // public name resolving into the LAN (SSRF).
         completionHandler(nil);
         return;
     }
@@ -1475,13 +1477,13 @@ static NSString * const kTweakAssetReposKey = @"LCAppUpdaterTweakAssetRepos";
 /// marker cannot overwrite it when it finishes late.
 static NSString * const kTweakAssetRepoStampsKey =
     @"LCAppUpdaterTweakAssetRepoStamps";
-static NSString * const kDeviceUDIDKey = @"LCAppUpdaterDeviceUDID";
-/// UDID entered on a submit that has not succeeded yet, kept
-/// only to prefill the dialog. Never sent anywhere: authorized
-/// sources fetch with kDeviceUDIDKey, so a failed attempt with
-/// a different UDID cannot leak it to them or re-lock them.
-static NSString * const kPendingDeviceUDIDKey =
-    @"LCAppUpdaterPendingDeviceUDID";
+/// The device UDID and the pending (not-yet-proven) UDID
+/// live in the Keychain (LCUpdaterTokenStore), never in
+/// plaintext UserDefaults. The pending value is kept only
+/// to prefill the dialog and is never sent anywhere:
+/// authorized sources fetch with the stored UDID, so a
+/// failed attempt with a different UDID cannot leak it to
+/// them or re-lock them.
 static NSString * const kUnlockedSourcesKey = @"LCAppUpdaterUnlockedSources";
 
 /// Persisted-store write caps. Sanitizers cap what a
@@ -1794,7 +1796,7 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
 }
 
 - (NSString *)deviceUDID {
-    NSString *stored = LCSafeString([[self defaults] stringForKey:kDeviceUDIDKey]);
+    NSString *stored = LCSafeString(LCUpdaterDeviceUDIDRead());
     if (stored.length) { return stored; }
     // LiveContainer may already know the UDID (signing/JIT setup);
     // read-only probe of its defaults, never written back.
@@ -1808,8 +1810,8 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
 /// when it has not been promoted yet, else the stored device
 /// UDID. Prefill only — fetches never carry the pending value.
 - (NSString *)unlockDialogUDID {
-    NSString *pending = LCSafeString(
-        [[self defaults] stringForKey:kPendingDeviceUDIDKey]);
+    NSString *pending =
+        LCSafeString(LCUpdaterPendingDeviceUDIDRead());
     return pending.length ? pending : [self deviceUDID];
 }
 /// Stored unlock authorizations. Only exact keys
@@ -2211,8 +2213,7 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
                 NSOrderedSame) {
             // Submitting the stored UDID supersedes any stale
             // pending value from an earlier failed attempt.
-            [[self defaults]
-                removeObjectForKey:kPendingDeviceUDIDKey];
+            LCUpdaterPendingDeviceUDIDWrite(nil);
             return;
         }
         if ([self unlockedSourceKeys].count == 0) {
@@ -2220,8 +2221,7 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
                    forSourceURL:sourceURL];
             return;
         }
-        [[self defaults] setObject:trimmedUDID
-                             forKey:kPendingDeviceUDIDKey];
+        LCUpdaterPendingDeviceUDIDWrite(trimmedUDID);
     }
 }
 
@@ -2241,7 +2241,7 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
     // not: a stale pending UDID must not keep prefilling the
     // dialog after a different UDID proved itself.
     @synchronized (_persistLock) {
-        [[self defaults] removeObjectForKey:kPendingDeviceUDIDKey];
+        LCUpdaterPendingDeviceUDIDWrite(nil);
     }
     NSString *previousUDID = [self deviceUDID];
     BOOL udidChanged = previousUDID.length &&
@@ -2276,12 +2276,11 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
             }
         }
     }
-    NSString *storedUDID = LCSafeString(
-        [[self defaults] stringForKey:kDeviceUDIDKey]);
+    NSString *storedUDID =
+        LCSafeString(LCUpdaterDeviceUDIDRead());
     if (![storedUDID isEqualToString:trimmedUDID]) {
         @synchronized (_persistLock) {
-            [[self defaults] setObject:trimmedUDID
-                                 forKey:kDeviceUDIDKey];
+            LCUpdaterDeviceUDIDWrite(trimmedUDID);
         }
         if (udidChanged) {
             // Authorized fetches now carry a different UDID:
@@ -2318,7 +2317,7 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
         // store already promoted it. (@synchronized recurses.)
         [self storeDeviceUDID:trimmedUDID forSourceURL:sourceURL];
         if (trimmedUDID.length) {
-            [[self defaults] setObject:trimmedUDID forKey:kDeviceUDIDKey];
+            LCUpdaterDeviceUDIDWrite(trimmedUDID);
         }
         NSMutableSet<NSString *> *keys =
             [[self unlockedSourceKeys] mutableCopy];

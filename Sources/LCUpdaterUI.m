@@ -152,33 +152,43 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 }
 @end
 
-/// Exact content key for the card fitting caches below:
-/// width + Dynamic Type category + every label/button/
-/// field text, font size and hidden flag in the measured
-/// stacks. viewDidLayoutSubviews runs on keyboard frames,
-/// detent changes and label updates; re-measuring an
-/// unchanged stack with systemLayoutSizeFittingSize:
-/// (full text layout) each pass was pure main-thread cost.
-/// Any content change changes the key and refits.
+/// Content key for the card fitting caches below: width
+/// + Dynamic Type category + every label/button text
+/// (length+hash, never the full string), font size and
+/// hidden flag in the measured stacks.
+/// viewDidLayoutSubviews runs on keyboard frames, detent
+/// changes and label updates; re-measuring an unchanged
+/// stack with systemLayoutSizeFittingSize: (full text
+/// layout) each pass was pure main-thread cost. The old
+/// key embedded full texts — a long message was copied
+/// into the key on every layout pass, and the text
+/// field's live text changed the key per keystroke,
+/// refitting the whole card while typing even though a
+/// single-line field's height never depends on its text.
 static void LCUpdaterAppendFittingKey(UIView *view,
                                       NSMutableString *key) {
     [key appendFormat:@"%d|", view.hidden ? 1 : 0];
     if ([view isKindOfClass:[UILabel class]]) {
         UILabel *label = (UILabel *)view;
-        [key appendFormat:@"%.1f|%@|",
+        NSString *text =
+            label.attributedText.string ?: label.text ?: @"";
+        [key appendFormat:@"%.1f|%lu:%lu|",
              label.font.pointSize,
-             label.attributedText.string ?: label.text ?: @""];
+             (unsigned long)text.length,
+             (unsigned long)text.hash];
     } else if ([view isKindOfClass:[UIButton class]]) {
         UIButton *button = (UIButton *)view;
-        [key appendFormat:@"%.1f|%@|",
+        NSString *title = button.configuration.title ?:
+            [button titleForState:UIControlStateNormal] ?: @"";
+        [key appendFormat:@"%.1f|%lu:%lu|",
              button.titleLabel.font.pointSize,
-             button.configuration.title ?:
-                 [button titleForState:UIControlStateNormal] ?: @""];
+             (unsigned long)title.length,
+             (unsigned long)title.hash];
     } else if ([view isKindOfClass:[UITextField class]]) {
         UITextField *field = (UITextField *)view;
-        [key appendFormat:@"%.1f|%@|%@|",
-             field.font.pointSize, field.text ?: @"",
-             field.placeholder ?: @""];
+        // Font only: field height is fixed (>=44) and
+        // single-line; text/placeholder never change it.
+        [key appendFormat:@"%.1f|", field.font.pointSize];
     }
     for (UIView *sub in view.subviews) {
         LCUpdaterAppendFittingKey(sub, key);
@@ -287,11 +297,19 @@ static NSString *LCUpdaterFittingCacheKey(
     LCUpdaterCardAction *action = self.actions[button.tag];
     void (^handler)(LCUpdaterCardAction *) = action.handler;
     [self.view endEditing:YES];
+    __block BOOL finished = NO;
     void (^finish)(void) = ^{
+        if (finished) {
+            return;
+        }
+        finished = YES;
         if (handler) { handler(action); }
         // Break alert -> actions -> handler -> alert cycles
         // (text-input handlers capture the alert to read fields);
         // otherwise every such alert leaks, secret field included.
+        for (LCUpdaterCardAction *each in self->_actions) {
+            each.handler = nil;
+        }
         self->_actions = nil;
         self->_textFields = nil;
         self->_buttons = nil;
@@ -305,6 +323,15 @@ static NSString *LCUpdaterFittingCacheKey(
         return;
     }
     [self dismissViewControllerAnimated:YES completion:finish];
+    // Dismissal-completion fallback: presentation cancelled
+    // mid-flight, presenter dismissing itself, or a second
+    // dismissal already in progress can drop the completion
+    // entirely — handler never ran and the alert->handler
+    // cycle leaked. The once-guard makes the timer a no-op
+    // after a normal dismissal (~0.35s).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), finish);
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -1445,6 +1472,94 @@ void LCUpdaterDismissWaitingAlert(UIViewController *alert,
 /// not visible. Non-clipping ancestors do not clip: the
 /// expansion exists precisely to reach past a one-row-tall
 /// toolbar container's hit bounds.
+
+/// Is `front` drawn in front of `behind`? Compare the
+/// branches under their lowest common ancestor. An
+/// ancestor is behind its descendants; unrelated trees
+/// (no common ancestor) are not in front.
+static BOOL LCUpdaterViewIsInFrontOfView(UIView *front,
+                                        UIView *behind) {
+    if (!front || !behind || front == behind) {
+        return NO;
+    }
+    if ([behind isDescendantOfView:front]) {
+        return NO;
+    }
+    if ([front isDescendantOfView:behind]) {
+        return YES;
+    }
+    NSMutableArray<UIView *> *frontChain = [NSMutableArray array];
+    for (UIView *v = front; v; v = v.superview) {
+        [frontChain addObject:v];
+    }
+    for (UIView *v = behind; v; v = v.superview) {
+        NSUInteger i = [frontChain indexOfObject:v];
+        if (i != NSNotFound && i > 0) {
+            UIView *frontBranch = frontChain[i - 1];
+            UIView *behindBranch = nil;
+            for (UIView *b = behind; b && b.superview != v;
+                 b = b.superview) {
+                behindBranch = b;
+            }
+            if (!behindBranch) {
+                behindBranch = behind;
+            }
+            NSArray<UIView *> *siblings = v.subviews;
+            return [siblings indexOfObject:frontBranch] >
+                [siblings indexOfObject:behindBranch];
+        }
+    }
+    return NO;
+}
+/// An opaque view in front of the button covering the
+/// touch point occludes it: rerouting there stole taps
+/// from banners/cards/sheets drawn over the toolbar.
+/// Transparent overlays do not occlude (plain-area
+/// reroute is the design there); ancestors/descendants
+/// of the button never count. Bounded walk.
+static BOOL LCUpdaterExpandedButtonOccludedAtPoint(
+        UIView *root, UIView *button, CGPoint point) {
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:root];
+    NSUInteger budget = 2048;
+    while (stack.count && budget > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        budget--;
+        if (view.hidden || view.alpha < 0.01) {
+            continue;
+        }
+        if (view != root && view != button &&
+            ![view isDescendantOfView:button] &&
+            ![button isDescendantOfView:view]) {
+            BOOL opaque = [view isKindOfClass:
+                    [UIVisualEffectView class]] ||
+                ([view isKindOfClass:[UIImageView class]] &&
+                 ((UIImageView *)view).image) ||
+                (view.backgroundColor &&
+                 CGColorGetAlpha(
+                     view.backgroundColor.CGColor) >= 0.99);
+            if (opaque) {
+                CGRect frame = [view convertRect:view.bounds
+                                          toView:root];
+                if (CGRectContainsPoint(frame, point) &&
+                    LCUpdaterViewIsInFrontOfView(view, button)) {
+                    return YES;
+                }
+            }
+        }
+        // Table/collection themselves can occlude (checked
+        // above); their cell subtrees cannot add an
+        // occluder the table's own frame does not cover,
+        // and walking them burns the budget.
+        if ([view isKindOfClass:[UITableView class]] ||
+            [view isKindOfClass:[UICollectionView class]]) {
+            continue;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    return NO;
+}
 static void LCUpdaterCollectExpandedButtonsAtPoint(
         UIView *root, UIView *space, CGRect clip, CGPoint point,
         NSMutableArray<UIView *> *buttons,
@@ -1514,6 +1629,10 @@ static UIView *LCUpdaterExpandedButtonHitInAncestor(
         UIView *button = buttons[(NSUInteger)i];
         if (requiredAncestor &&
             ![button isDescendantOfView:requiredAncestor]) {
+            continue;
+        }
+        if (LCUpdaterExpandedButtonOccludedAtPoint(
+                root, button, point)) {
             continue;
         }
         return button;
@@ -2669,15 +2788,43 @@ CGFloat LCUpdaterTabBarOverlapInView(UIView *hostView,
              [bar isDescendantOfView:excludedSubtree])) {
             continue;
         }
+        // Relevance, not just presence: the cache holds
+        // every bar in the window (host, modal manager,
+        // plugin), and MAX over all of them let a wrong
+        // bar set this host's inset — e.g. the host bar
+        // behind a sheet counted for the sheet's page, or
+        // a bar in another branch with no x-overlap. The
+        // bar must overlap the host horizontally, intrude
+        // into its bottom region, and not sit behind the
+        // host's branch (a bar the host covers cannot
+        // intrude into it).
+        if (!LCUpdaterViewIsInFrontOfView(bar, hostView) &&
+            ![hostView isDescendantOfView:bar.superview ?: bar]) {
+            continue;
+        }
         CGRect barInHost = [bar convertRect:bar.bounds
                                      toView:hostView];
+        if (!isfinite(barInHost.origin.x) ||
+            !isfinite(barInHost.origin.y) ||
+            CGRectGetMaxX(barInHost) <=
+                CGRectGetMinX(hostView.bounds) ||
+            CGRectGetMinX(barInHost) >=
+                CGRectGetMaxX(hostView.bounds)) {
+            continue;
+        }
         CGFloat candidate =
             CGRectGetHeight(hostView.bounds) -
             CGRectGetMinY(barInHost);
+        if (candidate <= 0 ||
+            CGRectGetMaxY(barInHost) <=
+                CGRectGetHeight(hostView.bounds) -
+                    (CGRectGetHeight(barInHost) + 40)) {
+            continue; // above / not reaching the bottom
+        }
         // A bar mostly off-screen (hidden by a push / sheet)
         // intrudes by at most its own height; clamp nonsense
         // from mid-animation frames.
-        candidate = MIN(MAX(candidate, 0),
+        candidate = MIN(candidate,
                         CGRectGetHeight(barInHost) + 40);
         overlap = MAX(overlap, candidate);
     }
@@ -2718,18 +2865,18 @@ void LCUpdaterForceRedrawView(UIView *view) {
     dispatch_once(&drawsOnce, ^{
         drawsCustomContent = [NSMutableDictionary dictionary];
     });
-    NSMutableArray<UIView *> *stack =
+    // Breadth-first: when the budget runs out on a huge
+    // tree, shallow (visible container) nodes have all
+    // been processed; the old DFS stack spent the whole
+    // budget down one deep branch and left siblings —
+    // including the ghosting surface — untouched.
+    NSMutableArray<UIView *> *queue =
         [NSMutableArray arrayWithObject:view];
+    NSUInteger head = 0;
     NSUInteger budget = 4000;
-    while (stack.count && budget > 0) {
-        UIView *node = stack.lastObject;
-        [stack removeLastObject];
+    while (head < queue.count && budget > 0) {
+        UIView *node = queue[head++];
         budget--;
-        BOOL opaque = node.backgroundColor != nil &&
-            CGColorGetAlpha(node.backgroundColor.CGColor) >= 0.999;
-        if (node.opaque != opaque) {
-            node.opaque = opaque;
-        }
         if (node != view) {
             NSNumber *classKey =
                 @((uintptr_t)[node class]);
@@ -2752,12 +2899,36 @@ void LCUpdaterForceRedrawView(UIView *view) {
             if (custom.boolValue) {
                 [node setNeedsDisplay];
             }
+            // Opaque correction is downgrade-only, and
+            // only for plain views whose background is
+            // transparent: deriving opaque from
+            // backgroundColor alone flipped semantics both
+            // ways — opaque-content views with no
+            // background (image/custom-drawn) lost opaque,
+            // and rounded/transparent-drawn views with an
+            // opaque background gained it (black corners /
+            // stale compositing). Never upgrade here.
+            BOOL plainTransparent =
+                !custom.boolValue &&
+                ![node isKindOfClass:[UIImageView class]] &&
+                ![node isKindOfClass:[UIVisualEffectView class]] &&
+                ![node isKindOfClass:[UIControl class]] &&
+                (!node.backgroundColor ||
+                 CGColorGetAlpha(
+                     node.backgroundColor.CGColor) < 0.999);
+            if (plainTransparent && node.opaque) {
+                node.opaque = NO;
+            }
         }
-        // Hidden / faded / empty subtrees cannot ghost.
+        // Hidden / faded / empty / offscreen subtrees
+        // cannot ghost; pruning them keeps the budget
+        // for what is on screen (table cells below the
+        // fold were the usual budget sink).
         for (UIView *sub in node.subviews) {
             if (!sub.hidden && sub.alpha > 0.01 &&
-                !CGRectIsEmpty(sub.bounds)) {
-                [stack addObject:sub];
+                !CGRectIsEmpty(sub.bounds) &&
+                CGRectIntersectsRect(sub.frame, node.bounds)) {
+                [queue addObject:sub];
             }
         }
     }
@@ -3709,9 +3880,151 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
 /// Posted on the main queue when a background Markdown
 /// parse lands in the cache below; object is the cache
 /// key. Surfaces that can refresh (full-notes page)
-/// re-ask and get the parsed string.
-static NSString * const LCMarkdownDidRenderNotification =
+/// re-ask and get the parsed string. Cell consumers
+/// that cache the placeholder object itself are covered
+/// by the in-place placeholder swap below.
+NSString * const LCMarkdownDidRenderNotification =
     @"LCUpdaterMarkdownDidRender";
+
+/// Live plain placeholders by render key (weak: a
+/// placeholder nobody retained needs no swap). Cell
+/// pages cache the returned object by text identity
+/// and never re-ask, so a ready notification alone
+/// left them showing plain text at placeholder row
+/// height forever; mutating the placeholder in place
+/// makes every cached reference read as the parsed
+/// string, and the visible-row refresh below fixes
+/// the label + row height on screen.
+static NSMutableDictionary<NSString *,
+    NSHashTable<NSMutableAttributedString *> *> *
+LCMarkdownPendingPlaceholders(void) {
+    static NSMutableDictionary *placeholders;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        placeholders = [NSMutableDictionary dictionary];
+    });
+    return placeholders;
+}
+static void LCMarkdownRegisterPlaceholder(
+        NSString *key, NSMutableAttributedString *placeholder) {
+    if (!key || !placeholder) {
+        return;
+    }
+    NSMutableDictionary *all = LCMarkdownPendingPlaceholders();
+    @synchronized (all) {
+        NSHashTable *set = all[key];
+        if (!set) {
+            set = [NSHashTable weakObjectsHashTable];
+            all[key] = set;
+        }
+        [set addObject:placeholder];
+    }
+}
+/// Swap visible labels still showing the plain
+/// placeholder to the parsed string and reload their
+/// rows so automatic row height recomputes. Bounded
+/// walk of normal windows; length gate before the
+/// string compare keeps it cheap.
+static void LCMarkdownRefreshVisibleRows(
+        NSString *plainText, NSAttributedString *parsed) {
+    if (!plainText.length || !parsed) {
+        return;
+    }
+    NSMutableDictionary<UITableView *,
+        NSMutableSet<NSIndexPath *> *> *rows =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<UIView *> *stack = [NSMutableArray array];
+    for (UIScene *scene in
+         UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        for (UIWindow *window in
+             ((UIWindowScene *)scene).windows) {
+            if (!window.hidden &&
+                window.windowLevel == UIWindowLevelNormal) {
+                [stack addObject:window];
+            }
+        }
+    }
+    NSUInteger budget = 8192;
+    while (stack.count && budget > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        budget--;
+        if (view.hidden || view.alpha < 0.01) {
+            continue;
+        }
+        if ([view isKindOfClass:[UILabel class]]) {
+            UILabel *label = (UILabel *)view;
+            NSString *shown = label.attributedText.string;
+            if (shown.length == plainText.length &&
+                [shown isEqualToString:plainText]) {
+                label.attributedText = parsed;
+                UITableViewCell *cell = nil;
+                UITableView *table = nil;
+                for (UIView *ancestor = label.superview;
+                     ancestor; ancestor = ancestor.superview) {
+                    if (!cell && [ancestor isKindOfClass:
+                            [UITableViewCell class]]) {
+                        cell = (UITableViewCell *)ancestor;
+                    } else if ([ancestor isKindOfClass:
+                                   [UITableView class]]) {
+                        table = (UITableView *)ancestor;
+                        break;
+                    }
+                }
+                NSIndexPath *indexPath = cell && table
+                    ? [table indexPathForCell:cell] : nil;
+                if (indexPath) {
+                    NSMutableSet *set = rows[table];
+                    if (!set) {
+                        set = [NSMutableSet set];
+                        rows[table] = set;
+                    }
+                    [set addObject:indexPath];
+                } else {
+                    [label setNeedsLayout];
+                    [label.superview setNeedsLayout];
+                }
+            }
+            continue;
+        }
+        [stack addObjectsFromArray:view.subviews];
+    }
+    for (UITableView *table in rows) {
+        [table reloadRowsAtIndexPaths:rows[table].allObjects
+                     withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
+/// Main queue: land a finished parse into every live
+/// placeholder for the key, notify, refresh rows.
+/// A nil parse leaves placeholders plain (final) and
+/// posts nothing — notifying would make observers
+/// re-ask, miss the cache, and re-schedule the same
+/// failing parse forever.
+static void LCMarkdownCompletePending(
+        NSString *key, NSAttributedString *parsed) {
+    NSMutableDictionary *all = LCMarkdownPendingPlaceholders();
+    NSArray<NSMutableAttributedString *> *placeholders = nil;
+    @synchronized (all) {
+        placeholders = all[key].allObjects;
+        [all removeObjectForKey:key];
+    }
+    if (!parsed) {
+        return;
+    }
+    // Copy: .string of a mutable attributed string may
+    // alias its storage and change under the swap.
+    NSString *plainText = [placeholders.firstObject.string copy];
+    for (NSMutableAttributedString *placeholder in placeholders) {
+        [placeholder setAttributedString:parsed];
+    }
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:LCMarkdownDidRenderNotification
+                      object:key];
+    LCMarkdownRefreshVisibleRows(plainText, parsed);
+}
 /// Past this, a main-thread cache miss parses in the
 /// background and returns a plain-text placeholder:
 /// line-by-line parsing of a 20-60k body hitched sheet
@@ -3746,7 +4059,7 @@ static NSString *LCMarkdownRenderKey(NSString *notes,
         UIApplication.sharedApplication
             .preferredContentSizeCategory ?: @""];
 }
-static NSAttributedString *LCMarkdownPlainPlaceholder(
+static NSMutableAttributedString *LCMarkdownPlainPlaceholder(
         NSString *notes, CGFloat maxFontSize,
         UIColor *textColor) {
     NSString *text = [notes
@@ -3760,7 +4073,9 @@ static NSAttributedString *LCMarkdownPlainPlaceholder(
         [[NSMutableParagraphStyle alloc] init];
     style.lineSpacing = 3.0;
     style.paragraphSpacing = 6.0;
-    return [[NSAttributedString alloc]
+    // Mutable: swapped in place to the parsed string
+    // when the background parse lands (see registry).
+    return [[NSMutableAttributedString alloc]
         initWithString:text
             attributes:@{
                 NSFontAttributeName: LCScaledFont(
@@ -3837,18 +4152,18 @@ static NSAttributedString *LCMarkdownAttributedStringPending(
                 [inFlight removeObject:key];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSNotificationCenter defaultCenter]
-                    postNotificationName:
-                        LCMarkdownDidRenderNotification
-                                  object:key];
+                LCMarkdownCompletePending(key, parsed);
             });
         });
     }
     if (outPending) {
         *outPending = YES;
     }
-    return LCMarkdownPlainPlaceholder(notes, maxFontSize,
-                                      textColor);
+    NSMutableAttributedString *placeholder =
+        LCMarkdownPlainPlaceholder(notes, maxFontSize,
+                                   textColor);
+    LCMarkdownRegisterPlaceholder(key, placeholder);
+    return placeholder;
 }
 
 NSAttributedString *LCMarkdownAttributedString(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
@@ -4286,6 +4601,11 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     // streaming instead of after it is fully buffered.
     NSMutableDictionary<NSNumber *, NSMutableData *> *_taskBuffers;
     NSMutableDictionary<NSNumber *, NSString *> *_taskKeys;
+    // Delegate-queue only: HTTP status that cancelled a
+    // task (non-2xx / oversized), so the negative cache
+    // can tell a permanent 404 from a transient outage.
+    // -1 = oversized body (permanent for this URL).
+    NSMutableDictionary<NSNumber *, NSNumber *> *_taskStatuses;
     NSString *_diskDirectory;
     NSUInteger _writesSincePrune;
 }
@@ -4344,6 +4664,7 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
         _decodeQueue.name = @"com.lcappupdater.icons.decode";
         _taskBuffers = [NSMutableDictionary dictionary];
         _taskKeys = [NSMutableDictionary dictionary];
+        _taskStatuses = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("com.lcappupdater.icons", DISPATCH_QUEUE_SERIAL);
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         config.timeoutIntervalForRequest = 15;
@@ -4580,31 +4901,39 @@ static const NSUInteger kIconMaxWaitingDecodeBytes =
     [self pumpDecodeJobs];
 }
 
-/// Negative cache: a failed icon (404, undecodable body,
-/// oversized source) is not retried for a few minutes.
-/// Every redisplay used to re-download it, and a list full
-/// of dead icon URLs kept the download slots busy with
-/// known failures ahead of visible icons. Queue-cap drops
-/// are NOT failures and never land here. _queue only.
+/// Negative cache, tiered by failure kind. Permanent
+/// for this URL (404/other 4xx, undecodable or oversized
+/// body, refused redirect): not retried for 5 minutes —
+/// every redisplay used to re-download it, and a list
+/// full of dead icon URLs kept download slots busy with
+/// known failures ahead of visible icons. Transient
+/// (offline, timeout, DNS, 408/429/5xx): 15s only, so
+/// icons recover promptly when connectivity returns
+/// instead of staying blank 5 minutes after a blip.
+/// Values are expiry dates. Queue-cap drops are NOT
+/// failures and never land here. _queue only.
 static const NSTimeInterval kIconNegativeCacheTTL = 300;
+static const NSTimeInterval kIconTransientFailureTTL = 15;
 static const NSUInteger kIconNegativeCacheMaxEntries = 512;
 - (BOOL)iconNegativelyCachedForKey:(NSString *)key {
-    NSDate *failedAt = _negativeCache[key];
-    if (!failedAt) {
+    NSDate *expiresAt = _negativeCache[key];
+    if (!expiresAt) {
         return NO;
     }
-    if ([[NSDate date] timeIntervalSinceDate:failedAt] <
-            kIconNegativeCacheTTL) {
+    if ([[NSDate date] compare:expiresAt] ==
+            NSOrderedAscending) {
         return YES;
     }
     [_negativeCache removeObjectForKey:key];
     return NO;
 }
-- (void)recordIconFailureForKey:(NSString *)key {
+- (void)recordIconFailureForKey:(NSString *)key
+                            ttl:(NSTimeInterval)ttl {
     if (!key.length) {
         return;
     }
-    _negativeCache[key] = [NSDate date];
+    _negativeCache[key] =
+        [NSDate dateWithTimeIntervalSinceNow:ttl];
     if (_negativeCache.count > kIconNegativeCacheMaxEntries) {
         NSArray<NSString *> *oldestFirst =
             [_negativeCache keysSortedByValueUsingComparator:
@@ -4622,7 +4951,8 @@ static const NSUInteger kIconNegativeCacheMaxEntries = 512;
 
 - (void)resolveKey:(NSString *)key
               data:(NSData *)data
-             error:(NSError *)error {
+             error:(NSError *)error
+        httpStatus:(NSInteger)httpStatus {
     // Called on the session delegate queue: hand the
     // decode and the PNG encode of the thumbnail to the
     // bounded decode admission instead of stalling every
@@ -4649,7 +4979,29 @@ static const NSUInteger kIconNegativeCacheMaxEntries = 512;
                             image.scale * image.size.height *
                             image.scale * 4)];
                 } else {
-                    [self recordIconFailureForKey:key];
+                    // Tier the negative cache (see above):
+                    // network errors and retryable HTTP
+                    // statuses are transient; a definitive
+                    // HTTP answer, an oversized body
+                    // (httpStatus -1, or streaming-cancel
+                    // with no status), and an undecodable
+                    // body are permanent for this URL.
+                    NSTimeInterval ttl = kIconNegativeCacheTTL;
+                    if (httpStatus == 408 || httpStatus == 429 ||
+                        httpStatus >= 500) {
+                        ttl = kIconTransientFailureTTL;
+                    } else if (error &&
+                        [error.domain isEqualToString:
+                            NSURLErrorDomain] &&
+                        error.code != NSURLErrorCancelled) {
+                        ttl = kIconTransientFailureTTL;
+                    } else if (!error && !data.length &&
+                               httpStatus == 0) {
+                        // No task / no body / no status:
+                        // nothing definitive was learned.
+                        ttl = kIconTransientFailureTTL;
+                    }
+                    [self recordIconFailureForKey:key ttl:ttl];
                 }
                 if (thumbnailData.length) {
                     // Atomic write+rename on the serial IO
@@ -4705,7 +5057,7 @@ static const NSUInteger kIconNegativeCacheMaxEntries = 512;
         [_session dataTaskWithRequest:request];
     if (!task) {
         _inFlightCount--;
-        [self resolveKey:key data:nil error:nil];
+        [self resolveKey:key data:nil error:nil httpStatus:0];
         return;
     }
     // Registered before resume; the delegate queue is
@@ -4929,8 +5281,12 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
     // filesystem: re-check every hop against the same
     // policy. Refusing passes nil, which surfaces the 3xx
     // as the final response and resolves to no icon.
-    completionHandler(LCUpdaterIconURLAllowed(request.URL)
-                          ? request : nil);
+    BOOL allowed = LCUpdaterIconURLAllowed(request.URL);
+    if (!allowed) {
+        _taskStatuses[@(task.taskIdentifier)] =
+            @(response.statusCode);
+    }
+    completionHandler(allowed ? request : nil);
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -4943,6 +5299,8 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
     long long expected = response.expectedContentLength;
     if (status < 200 || status >= 300 ||
         expected > (long long)kIconMaxBodyBytes) {
+        _taskStatuses[@(dataTask.taskIdentifier)] =
+            @(status < 200 || status >= 300 ? status : -1);
         completionHandler(NSURLSessionResponseCancel);
         return;
     }
@@ -4973,14 +5331,17 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
     NSNumber *taskID = @(task.taskIdentifier);
     NSData *data = _taskBuffers[taskID];
     NSString *key = _taskKeys[taskID];
+    NSInteger httpStatus = _taskStatuses[taskID].integerValue;
     [_taskBuffers removeObjectForKey:taskID];
     [_taskKeys removeObjectForKey:taskID];
+    [_taskStatuses removeObjectForKey:taskID];
     // Return the in-flight slot first (admitting the
     // next FIFO key); decode proceeds on its own queue
     // and must not hold a network slot.
     [self iconDownloadFinished];
     if (key) {
-        [self resolveKey:key data:data error:error];
+        [self resolveKey:key data:data error:error
+              httpStatus:httpStatus];
     }
 }
 
@@ -5227,6 +5588,11 @@ static NSArray<LCUpdaterTweakConflictDescriptor *>
 static NSDictionary<NSString *, id> *LCUpdaterConflictCachedMtimes;
 static NSString *LCUpdaterConflictCachedRoot;
 static NSTimeInterval LCUpdaterConflictCachedAt;
+/// Last successful mtime validation. Separate from
+/// CachedAt (last rebuild): refreshing CachedAt on
+/// validation restarted the 15s bound forever, so the
+/// registry was never rebuilt while taps kept coming.
+static NSTimeInterval LCUpdaterConflictValidatedAt;
 static BOOL LCUpdaterConflictRefreshInFlight;
 
 static NSDictionary<NSString *, id> *
@@ -5287,6 +5653,8 @@ LCUpdaterConflictRebuildDescriptors(NSString *root) {
         LCUpdaterConflictCachedRoot = root ?: @"";
         LCUpdaterConflictCachedAt =
             [NSDate timeIntervalSinceReferenceDate];
+        LCUpdaterConflictValidatedAt =
+            LCUpdaterConflictCachedAt;
     }
     return all;
 }
@@ -5336,10 +5704,11 @@ static void LCUpdaterConflictScheduleRefresh(void) {
             if (stale) {
                 LCUpdaterConflictRebuildDescriptors(root);
             } else {
-                // Validated: restart the 15s bound so taps
-                // do not schedule a validation every time.
+                // Validated: stamp validation only. CachedAt
+                // (rebuild time) must keep aging so the 15s
+                // bound actually expires and rebuilds.
                 @synchronized ([LCUpdaterTweakManager class]) {
-                    LCUpdaterConflictCachedAt =
+                    LCUpdaterConflictValidatedAt =
                         [NSDate timeIntervalSinceReferenceDate];
                 }
             }
@@ -5358,10 +5727,12 @@ LCUpdaterConflictAllDescriptors(void) {
     NSArray<LCUpdaterTweakConflictDescriptor *> *cached;
     NSString *cachedRoot;
     NSTimeInterval cachedAt;
+    NSTimeInterval validatedAt;
     @synchronized ([LCUpdaterTweakManager class]) {
         cached = LCUpdaterConflictCachedAll;
         cachedRoot = LCUpdaterConflictCachedRoot;
         cachedAt = LCUpdaterConflictCachedAt;
+        validatedAt = LCUpdaterConflictValidatedAt;
     }
     if (cached && [cachedRoot isEqualToString:root ?: @""]) {
         // Tap path never scans disk: serve the cache (it may
@@ -5370,8 +5741,12 @@ LCUpdaterConflictAllDescriptors(void) {
         // form statted every folder on each tap and, past
         // the 15s bound or on any mtime move, rescanned the
         // whole tree synchronously on the enable tap.
-        if ([NSDate timeIntervalSinceReferenceDate] -
-                cachedAt >= 5.0) {
+        // Schedule when the 15s rebuild bound expired, or
+        // validation is 5s old (mtime check throttle).
+        NSTimeInterval now =
+            [NSDate timeIntervalSinceReferenceDate];
+        if (now - cachedAt >= 15.0 ||
+            now - validatedAt >= 5.0) {
             LCUpdaterConflictScheduleRefresh();
         }
         return cached;
@@ -6305,9 +6680,13 @@ LCUpdaterPresentDownloadProgressAlert(UIViewController *host,
     card.download = download;
     card.onPause = ^{
         [[LCUpdaterAppDownloadManager sharedManager] pauseDownload:download];
+        LCUpdaterShowToastGlobal(LCLocalized(@"Download paused"),
+                                 LCUpdaterToastStyleInfo);
     };
     card.onCancel = ^{
         [[LCUpdaterAppDownloadManager sharedManager] cancelDownload:download];
+        LCUpdaterShowToastGlobal(LCLocalized(@"Download cancelled"),
+                                 LCUpdaterToastStyleInfo);
     };
     if (download.state == LCUpdaterAppDownloadStateFinished ||
         download.state == LCUpdaterAppDownloadStateFailed ||
@@ -6656,18 +7035,23 @@ void LCUpdaterDownloadThenInstallWithOptions(UIViewController *host,
     // while the first flow is looking up / downloading / verifying
     // (including its fallback attempts) is ignored instead of
     // stacking a duplicate progress card (cancelling the top card
-    // used to strand the one beneath). Keyed by bundle + version,
-    // not by source/URL: the same app version tapped from another
-    // source mid-flow is the same install, however it would fetch.
-    state.flowKey = [NSString stringWithFormat:@"%@\n%@",
+    // used to strand the one beneath). Keyed by bundle +
+    // version + build, not by source/URL: the same app
+    // version tapped from another source mid-flow is the
+    // same install, however it would fetch — but the same
+    // version with a different build is a different
+    // install and must not be silently ignored.
+    state.flowKey = [NSString stringWithFormat:@"%@\n%@\n%@",
         LCTrimmedBundleIdentifier(bundleIdentifier).lowercaseString ?: @"",
-        version.version ?: toVersion ?: @""];
+        version.version ?: toVersion ?: @"",
+        version.buildVersion ?: @""];
     state.flowToken = [NSUUID UUID].UUIDString;
     NSMutableDictionary<NSString *, NSString *> *inFlight =
         LCUpdaterDownloadInstallInFlight();
     if (inFlight[state.flowKey]) {
         LCUpdaterLog(@"Download install already in flight, ignoring "
-                     @"duplicate: %@ %@", appName ?: @"", toVersion ?: @"");
+                     @"duplicate: %@ %@ (%@)", appName ?: @"",
+                     toVersion ?: @"", version.buildVersion ?: @"");
         return;
     }
     inFlight[state.flowKey] = state.flowToken;
@@ -7832,6 +8216,9 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     });
                     return;
                 }
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"Download complete"),
+                    LCUpdaterToastStyleSuccess);
                 // Success notification is posted only after the
                 // IPA identity check below: a strict bundle
                 // mismatch deletes the archive and falls back, and
@@ -9172,6 +9559,8 @@ BOOL LCUpdaterIgnoreApp(NSString *appName, NSString *bundleIdentifier) {
     [[LCUpdaterService sharedService] ignoreAppName:appName
                                   forBundleIdentifier:bundleIdentifier];
     LCUpdaterNotifyHaptic(YES);
+    LCUpdaterShowToastGlobal(LCLocalized(@"Ignored"),
+                             LCUpdaterToastStyleSuccess);
     LCUpdaterRefreshAfterIgnoreChange();
     return YES;
 }
@@ -9185,6 +9574,8 @@ void LCUpdaterRestoreIgnoredBundle(NSString *bundleIdentifier) {
     [[LCUpdaterService sharedService]
         removeIgnoredAppForBundleIdentifier:bundleIdentifier];
     LCUpdaterNotifyHaptic(YES);
+    LCUpdaterShowToastGlobal(LCLocalized(@"Restored"),
+                             LCUpdaterToastStyleSuccess);
     LCUpdaterRefreshAfterIgnoreChange();
 }
 
@@ -9355,6 +9746,11 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
     if (followed) {
         [service removeFollowedAppsForBundleIdentifiers:allKeys];
         LCUpdaterNotifyHaptic(YES);
+        if (host) {
+            LCUpdaterShowToastOnController(host,
+                LCLocalized(@"Unfollowed"),
+                LCUpdaterToastStyleSuccess);
+        }
         if (refresh) {
             refresh();
         }
@@ -9366,6 +9762,10 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
     // only; an installed pending update still announces below).
     LCUpdaterSeedFollowBaselineForBundleIdentifier(key);
     LCUpdaterNotifyHaptic(YES);
+    if (host) {
+        LCUpdaterShowToastOnController(host,
+            LCLocalized(@"Following"), LCUpdaterToastStyleSuccess);
+    }
     if (refresh) {
         refresh();
     }
@@ -10788,6 +11188,7 @@ static UIView *LCUpdaterCurrentToast;
 /// the toast's Y (see LCUpdaterToastSheetBottomConstant).
 static __weak UIView *LCUpdaterCurrentToastSheetView;
 static NSLayoutConstraint *LCUpdaterCurrentToastBottomConstraint;
+static NSLayoutConstraint *LCUpdaterCurrentToastWidthConstraint;
 static NSMutableArray<NSDictionary *> *LCUpdaterToastQueue;
 static BOOL LCUpdaterToastShowing;
 static LCUpdaterToastStyle LCUpdaterCurrentToastStyle;
@@ -10800,6 +11201,8 @@ static NSUInteger LCUpdaterToastGeneration;
 static NSString *LCUpdaterPendingToastText;
 static LCUpdaterToastStyle LCUpdaterPendingToastStyle;
 static NSUInteger LCUpdaterPendingToastGeneration;
+static NSTimeInterval LCUpdaterCurrentToastDeadline;
+static CGFloat LCUpdaterToastKeyboardHeight;
 static void LCUpdaterFinishCurrentToast(void);
 
 static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
@@ -10847,7 +11250,14 @@ static BOOL LCUpdaterToastBlockedByController(
                  @"LCUpdaterConfirmInstallViewController",
                  @"UIDocumentPickerViewController",
                  @"UIImagePickerController",
-                 @"UIActivityViewController"]) {
+                 @"UIActivityViewController",
+                 @"UIAlertController",
+                 @"PHPickerViewController",
+                 @"SFSafariViewController",
+                 @"QLPreviewController",
+                 @"CNContactPickerViewController",
+                 @"MFMailComposeViewController",
+                 @"MFMessageComposeViewController"]) {
             Class cls = NSClassFromString(name);
             if (cls) {
                 [classes addObject:cls];
@@ -10879,8 +11289,15 @@ void LCUpdaterRefreshToastBottomConstant(void) {
     // capsule behind the sheet, over the sheet's buttons.
     UIViewController *topPresented =
         LCUpdaterToastTopPresentedController(toast.window);
-    if (topPresented && !topPresented.isBeingDismissed &&
-        LCUpdaterToastBlockedByController(topPresented)) {
+    BOOL chainBlocked = NO;
+    for (UIViewController *c = toast.window.rootViewController;
+         c; c = c.presentedViewController) {
+        if (!c.isBeingDismissed &&
+            LCUpdaterToastBlockedByController(c)) {
+            chainBlocked = YES; break;
+        }
+    }
+    if (chainBlocked) {
         // A transient card / picker took the screen: the
         // toast ends instead of floating over (or hiding
         // under) it and resurfacing stale afterwards.
@@ -10902,9 +11319,40 @@ void LCUpdaterRefreshToastBottomConstant(void) {
         ? LCUpdaterToastSheetBottomConstant(sheetView,
                                             toast.superview)
         : LCUpdaterToastBottomConstantForHostView(toast.superview);
+    if (LCUpdaterToastKeyboardHeight > 0) {
+        // Docked keyboard: sit 16 above its top edge.
+        CGFloat safeBottomY =
+            CGRectGetHeight(toast.superview.bounds) -
+            toast.superview.safeAreaInsets.bottom;
+        CGFloat keyboardConstant =
+            CGRectGetHeight(toast.superview.bounds) -
+            LCUpdaterToastKeyboardHeight - 16 - safeBottomY;
+        constant = MIN(constant, keyboardConstant);
+    }
     if (fabs(LCUpdaterCurrentToastBottomConstraint.constant -
              constant) > 0.5) {
         LCUpdaterCurrentToastBottomConstraint.constant = constant;
+    }
+    // Rotation / resize: max width was captured at show
+    // time from the then-current host width, so a toast
+    // shown in portrait kept its narrow cap (or overflowed
+    // its label wrap) in landscape. Refresh runs on
+    // container layout, which rotation triggers; recompute
+    // the same formula here. Size caps unchanged.
+    if (LCUpdaterCurrentToastWidthConstraint &&
+        [toast isKindOfClass:[UIButton class]]) {
+        CGFloat hostWidth =
+            CGRectGetWidth(toast.superview.bounds);
+        CGFloat maxWidth = MIN(300.0,
+            hostWidth > 48 ? hostWidth - 48 : 300.0);
+        if (fabs(LCUpdaterCurrentToastWidthConstraint.constant -
+                 maxWidth) > 0.5) {
+            LCUpdaterCurrentToastWidthConstraint.constant =
+                maxWidth;
+            ((UIButton *)toast).titleLabel
+                .preferredMaxLayoutWidth =
+                maxWidth - 24 - 15 - 6;
+        }
     }
 }
 /// While a toast shows, recheck coverage periodically:
@@ -10981,8 +11429,21 @@ static void LCUpdaterToastAdvanceQueue(void) {
     if (LCUpdaterToastShowing || !LCUpdaterToastQueue.count) {
         return;
     }
-    NSDictionary *next = LCUpdaterToastQueue.firstObject;
-    [LCUpdaterToastQueue removeObjectAtIndex:0];
+    NSDictionary *next = nil;
+    NSTimeInterval now = NSDate.timeIntervalSinceReferenceDate;
+    while (LCUpdaterToastQueue.count) {
+        NSDictionary *candidate = LCUpdaterToastQueue.firstObject;
+        [LCUpdaterToastQueue removeObjectAtIndex:0];
+        NSTimeInterval ttl =
+            [candidate[@"style"] integerValue] ==
+                LCUpdaterToastStyleProgress ? 6 : 12;
+        if (now - [candidate[@"enqueuedAt"] doubleValue] <= ttl) {
+            next = candidate; break;
+        }
+        LCUpdaterLog(@"Toast dropped (stale): %@",
+                     candidate[@"text"]);
+    }
+    if (!next) { return; }
     LCUpdaterToastShowing = YES;
     LCUpdaterPendingToastText = next[@"text"];
     LCUpdaterPendingToastStyle =
@@ -11101,6 +11562,19 @@ void LCUpdaterShowToastOnController(UIViewController *controller,
         ?: controller.view;
     LCUpdaterShowToastStyled(host, text, style);
 }
+void LCUpdaterShowToastGlobal(NSString *text,
+                              LCUpdaterToastStyle style) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterShowToastGlobal(text, style);
+        });
+        return;
+    }
+    UIView *host = LCUpdaterToastFallbackHostView();
+    if (host) {
+        LCUpdaterShowToastStyled(host, text, style);
+    }
+}
 /// A result drops still-queued progress toasts: "Checking…"
 /// after "Up to date" is stale news. Same for a progress
 /// toast still retrying against a blocked host: cancel it
@@ -11110,14 +11584,14 @@ static void LCUpdaterToastPurgeQueuedProgress(void) {
         [NSMutableArray array];
     for (NSDictionary *queued in LCUpdaterToastQueue) {
         if ([queued[@"style"] integerValue] !=
-                LCUpdaterToastStyleInfo) {
+                LCUpdaterToastStyleProgress) {
             [kept addObject:queued];
         }
     }
     LCUpdaterToastQueue = kept;
     if (LCUpdaterPendingToastText &&
         !LCUpdaterCurrentToast &&
-        LCUpdaterPendingToastStyle == LCUpdaterToastStyleInfo) {
+        LCUpdaterPendingToastStyle == LCUpdaterToastStyleProgress) {
         LCUpdaterPendingToastGeneration++;
         LCUpdaterPendingToastText = nil;
         LCUpdaterToastShowing = NO;
@@ -11132,7 +11606,7 @@ static void LCUpdaterToastPurgeQueuedProgress(void) {
 /// queue. Returns YES when it preempted.
 static BOOL LCUpdaterToastPreemptShowingProgress(void) {
     if (LCUpdaterToastShowing && LCUpdaterCurrentToast &&
-        LCUpdaterCurrentToastStyle == LCUpdaterToastStyleInfo) {
+        LCUpdaterCurrentToastStyle == LCUpdaterToastStyleProgress) {
         LCUpdaterFinishCurrentToast();
         return YES;
     }
@@ -11158,6 +11632,31 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     if (!LCUpdaterToastQueue) {
         LCUpdaterToastQueue = [NSMutableArray array];
     }
+    static dispatch_once_t keyboardOnce;
+    dispatch_once(&keyboardOnce, ^{
+        NSNotificationCenter *center =
+            NSNotificationCenter.defaultCenter;
+        [center addObserverForName:
+            UIKeyboardWillChangeFrameNotification
+            object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                CGRect frame = [note.userInfo[
+                    UIKeyboardFrameEndUserInfoKey] CGRectValue];
+                CGFloat screenH =
+                    UIScreen.mainScreen.bounds.size.height;
+                LCUpdaterToastKeyboardHeight =
+                    frame.origin.y >= screenH ? 0
+                        : MAX(0, screenH - frame.origin.y);
+                LCUpdaterRefreshToastBottomConstant();
+            }];
+        [center addObserverForName:
+            UIKeyboardWillHideNotification
+            object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(__unused NSNotification *note) {
+                LCUpdaterToastKeyboardHeight = 0;
+                LCUpdaterRefreshToastBottomConstant();
+            }];
+    });
     // Dedupe first: the same message on screen, in the
     // blocked-host retry window, or queued adds nothing
     // but queue latency for whatever follows it.
@@ -11185,15 +11684,37 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         // a showing one: returning here used to leave
         // "Checking…" on screen / queued ahead of the
         // already-queued result it was stale against.
-        if (style != LCUpdaterToastStyleInfo) {
+        // Renew: a repeated event extends the showing
+        // toast instead of being silently swallowed.
+        if ([text isEqualToString:LCUpdaterCurrentToastText] &&
+            style == LCUpdaterCurrentToastStyle) {
+            LCUpdaterCurrentToastDeadline =
+                NSDate.timeIntervalSinceReferenceDate + 2.5;
+        }
+        if (style != LCUpdaterToastStyleProgress) {
             LCUpdaterToastPurgeQueuedProgress();
+            // Move the queued duplicate to the head so
+            // preempting progress shows it next, not an
+            // older queued toast.
+            for (NSUInteger i = 0;
+                 i < LCUpdaterToastQueue.count; i++) {
+                NSDictionary *q = LCUpdaterToastQueue[i];
+                if ([text isEqualToString:q[@"text"]] &&
+                    style == (LCUpdaterToastStyle)
+                        [q[@"style"] integerValue]) {
+                    [LCUpdaterToastQueue removeObjectAtIndex:i];
+                    [LCUpdaterToastQueue insertObject:q
+                                              atIndex:0];
+                    break;
+                }
+            }
             if (!LCUpdaterToastPreemptShowingProgress()) {
                 LCUpdaterToastAdvanceQueue();
             }
         }
         return;
     }
-    if (style != LCUpdaterToastStyleInfo) {
+    if (style != LCUpdaterToastStyleProgress) {
         LCUpdaterToastPurgeQueuedProgress();
     }
     if (LCUpdaterToastQueue.count >= 5) {
@@ -11228,7 +11749,8 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
         [[LCUpdaterWeakViewHolder alloc] init];
     hostHolder.view = hostView;
     NSDictionary *entry = @{@"host": hostHolder, @"text": text,
-                            @"style": @(style)};
+        @"style": @(style),
+        @"enqueuedAt": @(NSDate.timeIntervalSinceReferenceDate)};
     if (style == LCUpdaterToastStyleWarning) {
         NSUInteger insertAt = LCUpdaterToastQueue.count;
         for (NSUInteger i = 0; i < LCUpdaterToastQueue.count; i++) {
@@ -11239,10 +11761,17 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
             }
         }
         [LCUpdaterToastQueue insertObject:entry atIndex:insertAt];
+    } else if (style != LCUpdaterToastStyleProgress &&
+               LCUpdaterToastShowing &&
+               LCUpdaterCurrentToastStyle ==
+                   LCUpdaterToastStyleProgress) {
+        // Result preempts progress: it must be next, not
+        // behind older queued toasts.
+        [LCUpdaterToastQueue insertObject:entry atIndex:0];
     } else {
         [LCUpdaterToastQueue addObject:entry];
     }
-    if (style != LCUpdaterToastStyleInfo &&
+    if (style != LCUpdaterToastStyleProgress &&
         LCUpdaterToastPreemptShowingProgress()) {
         return;
     }
@@ -11408,6 +11937,7 @@ static void LCUpdaterFinishCurrentToast(void) {
     LCUpdaterToastGeneration++;
     LCUpdaterCurrentToast = nil;
     LCUpdaterCurrentToastBottomConstraint = nil;
+    LCUpdaterCurrentToastWidthConstraint = nil;
     LCUpdaterCurrentToastSheetView = nil;
     LCUpdaterCurrentToastText = nil;
     LCUpdaterToastShowing = NO;
@@ -11487,7 +12017,8 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.translatesAutoresizingMaskIntoConstraints = NO;
     UIColor *tint = style == LCUpdaterToastStyleSuccess
         ? [UIColor systemGreenColor]
-        : style == LCUpdaterToastStyleInfo
+        : style == LCUpdaterToastStyleInfo ||
+              style == LCUpdaterToastStyleProgress
             ? [UIColor systemBlueColor]
             : [UIColor systemOrangeColor];
     UIButtonConfiguration *config =
@@ -11495,7 +12026,8 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     config.image = [UIImage systemImageNamed:
         style == LCUpdaterToastStyleSuccess
             ? @"checkmark.circle.fill"
-            : style == LCUpdaterToastStyleInfo
+            : style == LCUpdaterToastStyleInfo ||
+                  style == LCUpdaterToastStyleProgress
                 ? @"info.circle.fill"
                 : @"exclamationmark.triangle.fill"];
     config.imagePadding = 6;
@@ -11610,6 +12142,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
                        constant:bottomConstant];
     LCUpdaterCurrentToastBottomConstraint = bottomConstraint;
+    NSLayoutConstraint *widthConstraint = [toast.widthAnchor
+        constraintLessThanOrEqualToConstant:toastMaxWidth];
+    LCUpdaterCurrentToastWidthConstraint = widthConstraint;
     [NSLayoutConstraint activateConstraints:@[
         [toast.leadingAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.leadingAnchor
@@ -11617,8 +12152,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         [toast.trailingAnchor
             constraintLessThanOrEqualToAnchor:hostView.trailingAnchor
                                      constant:-24],
-        [toast.widthAnchor
-            constraintLessThanOrEqualToConstant:toastMaxWidth],
+        widthConstraint,
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
         bottomConstraint,
         [toast.topAnchor
@@ -11660,13 +12194,32 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             LCUpdaterToastStyleWarning
         ? MIN(7.0, 3.5 + text.length / 24.0)
         : MIN(4.0, 2.2 + text.length / 40.0);
+    LCUpdaterCurrentToastDeadline =
+        NSDate.timeIntervalSinceReferenceDate + toastDuration;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(toastDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (toastGeneration == LCUpdaterToastGeneration) {
+        if (toastGeneration != LCUpdaterToastGeneration) {
+            return;
+        }
+        NSTimeInterval remaining =
+            LCUpdaterCurrentToastDeadline -
+            NSDate.timeIntervalSinceReferenceDate;
+        if (remaining > 0.05) {
+            // Dedupe renewed it: wait out the extension.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(remaining * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    if (toastGeneration ==
+                        LCUpdaterToastGeneration) {
+                        finish();
+                    }
+                });
+        } else {
             finish();
         }
     });
+    LCUpdaterRefreshToastBottomConstant();
 }
 
 // First-open reopen hint only; the failed/cached-source

@@ -10,12 +10,17 @@
 static NSString * const kKeychainService = @"LCAppUpdater";
 static NSString * const kKeychainAccount = @"GitHubToken";
 
-static NSMutableDictionary *LCKeychainQuery(void) {
+static NSMutableDictionary *LCKeychainQueryForAccount(
+    NSString *account) {
     return [@{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
         (__bridge id)kSecAttrService: kKeychainService,
-        (__bridge id)kSecAttrAccount: kKeychainAccount,
+        (__bridge id)kSecAttrAccount: account,
     } mutableCopy];
+}
+
+static NSMutableDictionary *LCKeychainQuery(void) {
+    return LCKeychainQueryForAccount(kKeychainAccount);
 }
 
 /// Keychain token, or nil when absent/unreadable. A non-not-found
@@ -282,4 +287,210 @@ BOOL LCUpdaterGitHubTokenStoredInFallback(void) {
         return LCUpdaterTokenTrimmedValue(
             [raw isKindOfClass:[NSString class]] ? raw : nil) != nil;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Device UDID (Keychain only; see header). Separate lock/cache
+// from the token so a UDID read never re-enters token migration.
+// ---------------------------------------------------------------------------
+
+static NSString * const kDeviceUDIDAccount = @"DeviceUDID";
+static NSString * const kPendingDeviceUDIDAccount =
+    @"PendingDeviceUDID";
+static NSString * const kLegacyDeviceUDIDDefaultsKey =
+    @"LCAppUpdaterDeviceUDID";
+static NSString * const kLegacyPendingDeviceUDIDDefaultsKey =
+    @"LCAppUpdaterPendingDeviceUDID";
+
+static NSObject *LCUDIDLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lock = [[NSObject alloc] init];
+    });
+    return lock;
+}
+
+static NSString *LCKeychainReadAccount(NSString *account,
+                                       OSStatus *outStatus) {
+    NSMutableDictionary *query =
+        LCKeychainQueryForAccount(account);
+    query[(__bridge id)kSecReturnData] = @YES;
+    query[(__bridge id)kSecMatchLimit] =
+        (__bridge id)kSecMatchLimitOne;
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching(
+        (__bridge CFDictionaryRef)query, &result);
+    if (outStatus) {
+        *outStatus = status;
+    }
+    if (status != errSecSuccess || !result) {
+        if (result) {
+            CFRelease(result);
+        }
+        return nil;
+    }
+    NSData *data = CFBridgingRelease(result);
+    if (![data isKindOfClass:[NSData class]]) {
+        return nil;
+    }
+    NSString *value = [[NSString alloc]
+        initWithData:data encoding:NSUTF8StringEncoding];
+    NSString *trimmed = [value
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return trimmed.length ? trimmed : nil;
+}
+
+static BOOL LCKeychainWriteAccount(NSString *account,
+                                   NSString *value,
+                                   OSStatus *outStatus) {
+    if (!value.length) {
+        OSStatus status = SecItemDelete(
+            (__bridge CFDictionaryRef)
+                LCKeychainQueryForAccount(account));
+        if (outStatus) {
+            *outStatus = status;
+        }
+        return status == errSecSuccess ||
+            status == errSecItemNotFound;
+    }
+    NSDictionary *attributes = @{
+        (__bridge id)kSecValueData:
+            [value dataUsingEncoding:NSUTF8StringEncoding],
+        (__bridge id)kSecAttrAccessible:
+            (__bridge id)
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    };
+    OSStatus status = SecItemUpdate(
+        (__bridge CFDictionaryRef)
+            LCKeychainQueryForAccount(account),
+        (__bridge CFDictionaryRef)attributes);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *item =
+            LCKeychainQueryForAccount(account);
+        [item addEntriesFromDictionary:attributes];
+        status = SecItemAdd(
+            (__bridge CFDictionaryRef)item, NULL);
+    }
+    if (outStatus) {
+        *outStatus = status;
+    }
+    return status == errSecSuccess;
+}
+
+// Guarded by LCUDIDLock.
+static NSString *gCachedDeviceUDID;
+static BOOL gDeviceUDIDLoaded;
+static NSString *gCachedPendingDeviceUDID;
+static BOOL gPendingDeviceUDIDLoaded;
+
+static NSString *LCUDIDRead(NSString *account,
+                            NSString *legacyKey,
+                            NSString **cache,
+                            BOOL *loaded) {
+    @synchronized (LCUDIDLock()) {
+        if (*loaded) {
+            return *cache;
+        }
+        NSUserDefaults *defaults =
+            [NSUserDefaults standardUserDefaults];
+        id legacyRaw = [defaults objectForKey:legacyKey];
+        NSString *legacy = nil;
+        if ([legacyRaw isKindOfClass:[NSString class]]) {
+            legacy = [(NSString *)legacyRaw
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]];
+            if (!legacy.length) {
+                legacy = nil;
+            }
+        }
+        OSStatus readStatus = errSecSuccess;
+        NSString *keychain =
+            LCKeychainReadAccount(account, &readStatus);
+        NSString *resolved = keychain ?: legacy;
+        if (legacyRaw) {
+            // Migrate, then delete the plaintext copy in
+            // all cases: it must not survive in defaults
+            // (and every backup of it) because the Keychain
+            // happened to be unavailable once. A failed
+            // write keeps the value in memory for this
+            // process and logs the status only.
+            if (legacy && ![legacy isEqualToString:keychain]) {
+                OSStatus writeStatus = errSecSuccess;
+                if (!LCKeychainWriteAccount(account, legacy,
+                                            &writeStatus)) {
+                    LCUpdaterLog(
+                        @"Device UDID: Keychain migration "
+                        @"failed (OSStatus %d); plaintext "
+                        @"defaults copy removed, value kept "
+                        @"for this process only",
+                        (int)writeStatus);
+                }
+            }
+            [defaults removeObjectForKey:legacyKey];
+        }
+        *cache = [resolved copy];
+        *loaded = YES;
+        return *cache;
+    }
+}
+
+static void LCUDIDWrite(NSString *account,
+                        NSString *legacyKey,
+                        NSString *value,
+                        NSString **cache,
+                        BOOL *loaded) {
+    NSString *trimmed = [value
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) {
+        trimmed = nil;
+    }
+    @synchronized (LCUDIDLock()) {
+        OSStatus writeStatus = errSecSuccess;
+        if (!LCKeychainWriteAccount(account, trimmed,
+                                    &writeStatus)) {
+            // No plaintext fallback, ever. The in-memory
+            // cache still serves this process; the next
+            // launch re-asks (re-enterable) instead of
+            // reading a UDID out of a defaults backup.
+            LCUpdaterLog(
+                @"Device UDID: Keychain write failed "
+                @"(OSStatus %d); kept for this process only, "
+                @"not written to UserDefaults",
+                (int)writeStatus);
+        }
+        [[NSUserDefaults standardUserDefaults]
+            removeObjectForKey:legacyKey];
+        *cache = [trimmed copy];
+        *loaded = YES;
+    }
+}
+
+NSString *LCUpdaterDeviceUDIDRead(void) {
+    return LCUDIDRead(kDeviceUDIDAccount,
+                      kLegacyDeviceUDIDDefaultsKey,
+                      &gCachedDeviceUDID, &gDeviceUDIDLoaded);
+}
+
+void LCUpdaterDeviceUDIDWrite(NSString *udid) {
+    LCUDIDWrite(kDeviceUDIDAccount,
+                kLegacyDeviceUDIDDefaultsKey, udid,
+                &gCachedDeviceUDID, &gDeviceUDIDLoaded);
+}
+
+NSString *LCUpdaterPendingDeviceUDIDRead(void) {
+    return LCUDIDRead(kPendingDeviceUDIDAccount,
+                      kLegacyPendingDeviceUDIDDefaultsKey,
+                      &gCachedPendingDeviceUDID,
+                      &gPendingDeviceUDIDLoaded);
+}
+
+void LCUpdaterPendingDeviceUDIDWrite(NSString *udid) {
+    LCUDIDWrite(kPendingDeviceUDIDAccount,
+                kLegacyPendingDeviceUDIDDefaultsKey, udid,
+                &gCachedPendingDeviceUDID,
+                &gPendingDeviceUDIDLoaded);
 }

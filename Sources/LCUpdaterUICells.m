@@ -841,6 +841,10 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
         return;
     }
     LCUpdaterNotifyHaptic(failures.count == 0);
+    if (failures.count == 0) {
+        LCUpdaterShowToastGlobal(LCLocalized(@"Source added"),
+                                 LCUpdaterToastStyleSuccess);
+    }
     LCUpdaterRefreshAfterSourceChange();
     if (strongSelf.onSourcesChanged) {
         strongSelf.onSourcesChanged();

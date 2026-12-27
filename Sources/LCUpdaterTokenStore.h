@@ -67,4 +67,20 @@ NSArray<NSString *> *LCUpdaterGitHubTokenAllStoredCopies(void);
 /// explicitly — fallback storage must never be silent.
 BOOL LCUpdaterGitHubTokenStoredInFallback(void);
 
+/// Device UDID storage: Keychain only, never plaintext
+/// UserDefaults. A legacy plaintext copy under
+/// LCAppUpdaterDeviceUDID / LCAppUpdaterPendingDeviceUDID
+/// is migrated on first read and the defaults copy is
+/// deleted whether or not the Keychain write succeeded
+/// (the value is kept in the in-memory cache for this
+/// process; a UDID is re-enterable, a plaintext copy in
+/// every defaults backup is not). Writes with a nil/empty
+/// value clear the Keychain item and any legacy copy.
+/// The pending UDID is the not-yet-proven submit value
+/// kept only to prefill the Unlock dialog.
+NSString * _Nullable LCUpdaterDeviceUDIDRead(void);
+void LCUpdaterDeviceUDIDWrite(NSString * _Nullable udid);
+NSString * _Nullable LCUpdaterPendingDeviceUDIDRead(void);
+void LCUpdaterPendingDeviceUDIDWrite(NSString * _Nullable udid);
+
 NS_ASSUME_NONNULL_END
