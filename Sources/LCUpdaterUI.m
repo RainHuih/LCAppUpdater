@@ -3535,6 +3535,143 @@ NSAttributedString *LCVersionTransitionText(NSString *from, NSString *to, BOOL e
 /// below this; only the full-notes page can reach it.
 static const NSUInteger LCMarkdownMaxParseLength = 60000;
 
+/// README/notes often embed raw HTML (centered logo divs,
+/// h1/p/b/i, badge imgs) and GitHub alerts (> [!CAUTION]).
+/// The inline Markdown parser shows those verbatim, so each
+/// non-code line is normalized first: HTML becomes Markdown
+/// equivalents, blockquotes lose the ">" and render indented,
+/// alerts become an emoji heading. Only known tags are
+/// touched, so "a < b" and autolinks survive.
+static NSString *LCMarkdownRegexReplace(NSString *text,
+                                        NSString *pattern,
+                                        NSString *template) {
+    NSRegularExpression *regex = [NSRegularExpression
+        regularExpressionWithPattern:pattern
+        options:NSRegularExpressionCaseInsensitive
+        error:nil];
+    if (!regex) {
+        return text;
+    }
+    return [regex stringByReplacingMatchesInString:text
+        options:0 range:NSMakeRange(0, text.length)
+        withTemplate:template];
+}
+static NSString *LCMarkdownPreprocessLine(NSString *line,
+                                          BOOL *isQuote,
+                                          BOOL *isAlert) {
+    *isQuote = NO;
+    *isAlert = NO;
+    NSString *text = line;
+    // Blockquote: strip nested "> " markers.
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    while ([trimmed hasPrefix:@">"]) {
+        *isQuote = YES;
+        trimmed = [[trimmed substringFromIndex:1]
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+    }
+    if (*isQuote) {
+        text = trimmed;
+        // GitHub alert: [!CAUTION] etc. -> emoji heading.
+        NSRegularExpression *alert = [NSRegularExpression
+            regularExpressionWithPattern:
+                @"^\\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\\]\\s*(.*)$"
+            options:NSRegularExpressionCaseInsensitive error:nil];
+        NSTextCheckingResult *match = [alert
+            firstMatchInString:text options:0
+            range:NSMakeRange(0, text.length)];
+        if (match) {
+            NSString *kind = [[text substringWithRange:
+                [match rangeAtIndex:1]] uppercaseString];
+            NSString *rest = [text substringWithRange:
+                [match rangeAtIndex:2]];
+            NSDictionary *icons = @{
+                @"NOTE": @"ℹ️", @"TIP": @"💡",
+                @"IMPORTANT": @"❗", @"WARNING": @"⚠️",
+                @"CAUTION": @"⚠️",
+            };
+            *isAlert = YES;
+            *isQuote = NO;
+            return [NSString stringWithFormat:@"%@ %@%@",
+                icons[kind] ?: @"⚠️",
+                kind.capitalizedString,
+                rest.length ? [@" — " stringByAppendingString:rest]
+                            : @""];
+        }
+        if (!text.length) {
+            return text;
+        }
+    }
+    if ([text rangeOfString:@"<"].location == NSNotFound &&
+        [text rangeOfString:@"!["].location == NSNotFound &&
+        [text rangeOfString:@"&"].location == NSNotFound) {
+        return text;
+    }
+    // HTML comments and badge/logo images: keep alt text.
+    text = LCMarkdownRegexReplace(text, @"<!--.*?-->", @"");
+    text = LCMarkdownRegexReplace(text,
+        @"<img\\b[^>]*?\\balt\\s*=\\s*\"([^\"]*)\"[^>]*>",
+        @"$1");
+    text = LCMarkdownRegexReplace(text,
+        @"<img\\b[^>]*?\\balt\\s*=\\s*'([^']*)'[^>]*>",
+        @"$1");
+    text = LCMarkdownRegexReplace(text, @"<img\\b[^>]*>", @"");
+    // Markdown images: alt only (attachments are stripped).
+    text = LCMarkdownRegexReplace(text,
+        @"!\\[([^\\]]*)\\]\\([^)]*\\)", @"$1");
+    // Headings: whole-line h1-h6 becomes a Markdown heading,
+    // inline ones become bold.
+    for (NSInteger level = 1; level <= 6; level++) {
+        NSString *hashes = [@"" stringByPaddingToLength:level
+            withString:@"#" startingAtIndex:0];
+        text = LCMarkdownRegexReplace(text,
+            [NSString stringWithFormat:
+                @"^\\s*<h%ld\\b[^>]*>(.*?)</h%ld>\\s*$",
+                (long)level, (long)level],
+            [hashes stringByAppendingString:@" $1"]);
+        text = LCMarkdownRegexReplace(text,
+            [NSString stringWithFormat:
+                @"<h%ld\\b[^>]*>(.*?)</h%ld>",
+                (long)level, (long)level],
+            @"**$1**");
+    }
+    text = LCMarkdownRegexReplace(text,
+        @"<(?:b|strong)\\b[^>]*>(.*?)</(?:b|strong)>",
+        @"**$1**");
+    text = LCMarkdownRegexReplace(text,
+        @"<(?:i|em)\\b[^>]*>(.*?)</(?:i|em)>", @"*$1*");
+    text = LCMarkdownRegexReplace(text,
+        @"<code\\b[^>]*>(.*?)</code>", @"`$1`");
+    text = LCMarkdownRegexReplace(text,
+        @"<summary\\b[^>]*>(.*?)</summary>", @"**$1**");
+    text = LCMarkdownRegexReplace(text, @"<br\\s*/?>", @" ");
+    text = LCMarkdownRegexReplace(text, @"<li\\b[^>]*>", @"• ");
+    text = LCMarkdownRegexReplace(text,
+        @"</(?:p|div|section|article|header|footer|li|tr|"
+         "details|blockquote|pre|table|ul|ol)>", @" ");
+    // Remaining known tags (a/div/p/span/...) keep inner text.
+    text = LCMarkdownRegexReplace(text,
+        @"</?(?:h[1-6]|b|strong|i|em|code|a|div|p|span|section|article|header|footer|"
+         "main|nav|ul|ol|li|table|thead|tbody|tr|td|th|"
+         "details|summary|blockquote|pre|sub|sup|small|"
+         "font|center|picture|source|kbd|mark|u|s|del|ins)"
+         "\\b[^>]*>", @"");
+    // Entities (after tag stripping so &lt; stays literal text
+    // the parser then shows as <).
+    NSDictionary *entities = @{
+        @"&nbsp;": @" ", @"&quot;": @"\"", @"&#39;": @"'",
+        @"&apos;": @"'", @"&lt;": @"<", @"&gt;": @">",
+        @"&amp;": @"&",
+    };
+    for (NSString *entity in entities) {
+        text = [text stringByReplacingOccurrencesOfString:entity
+            withString:entities[entity]];
+    }
+    return [text stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+}
+
 static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, CGFloat maxFontSize, UIColor *textColor, BOOL highlightKeywords) {
     // The input is never truncated here: callers apply their own
     // bounded caps (detail/description 30k/20k graphemes with an
@@ -3560,6 +3697,7 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
     BOOL previousBlank = NO;
     BOOL inCodeFence = NO;
     NSMutableArray<NSValue *> *headingRanges = [NSMutableArray array];
+    NSMutableArray<NSValue *> *quoteRanges = [NSMutableArray array];
     NSMutableArray<NSValue *> *highlightRanges = [NSMutableArray array];
     NSUInteger highlightBudget =
         LCUpdaterChangelogHighlightMaxLength;
@@ -3609,6 +3747,33 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
         BOOL lineIsCode = inCodeFence || isCodeFenceLine;
         if (isCodeFenceLine) {
             inCodeFence = !inCodeFence;
+        }
+        BOOL isQuote = NO;
+        BOOL isAlert = NO;
+        if (!lineIsCode) {
+            line = LCMarkdownPreprocessLine(line, &isQuote,
+                                            &isAlert);
+            if (!line.length) {
+                previousBlank = YES;
+                continue;
+            }
+            // Horizontal rule / table separator: drop.
+            NSString *rule = [line stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+            if ([rule isEqualToString:@"---"] ||
+                [rule isEqualToString:@"***"] ||
+                [rule isEqualToString:@"___"] ||
+                ([rule hasPrefix:@"|"] &&
+                 [rule rangeOfString:@"---"].location != NSNotFound &&
+                 [rule rangeOfCharacterFromSet:
+                     [NSCharacterSet alphanumericCharacterSet]].location
+                     == NSNotFound)) {
+                previousBlank = YES;
+                continue;
+            }
+            if (isAlert) {
+                line = [@"## " stringByAppendingString:line];
+            }
         }
         CGFloat headingSize = 0;
         UIFontTextStyle headingStyle = UIFontTextStyleHeadline;
@@ -3708,6 +3873,12 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
             paragraphStyle.firstLineHeadIndent = 0;
             paragraphStyle.headIndent = 16;
         }
+        if (isQuote) {
+            paragraphStyle.firstLineHeadIndent = 16;
+            paragraphStyle.headIndent = 16;
+            [quoteRanges addObject:
+                [NSValue valueWithRange:lineRange]];
+        }
         [out addAttribute:NSParagraphStyleAttributeName value:paragraphStyle range:lineRange];
         if (highlightKeywords && !lineIsCode &&
             highlightBudget > 0 &&
@@ -3787,6 +3958,11 @@ static NSAttributedString *LCMarkdownAttributedStringInternal(NSString *notes, C
     for (NSValue *value in headingRanges) {
         [out addAttribute:NSForegroundColorAttributeName
                     value:[UIColor labelColor] range:value.rangeValue];
+    }
+    for (NSValue *value in quoteRanges) {
+        [out addAttribute:NSForegroundColorAttributeName
+                    value:[UIColor secondaryLabelColor]
+                    range:value.rangeValue];
     }
     // Changelog keyword highlight: semibold/bold weight on a subtle
     // orange tint (the card badges' 0.14-alpha tint, a touch
