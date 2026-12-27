@@ -455,12 +455,13 @@ LCUpdaterRecommendedTweaks(void) {
 }
 
 /// Lowercase owner/repo set of recommended tweaks already
-/// installed. Identity is the saved GitHub binding only:
-/// a same-named file (another author's LCGridLayout.dylib,
-/// a renamed download) must not read as Installed and
-/// disable the Install pill for the real repo. Enabled
-/// state does not matter — a disabled bound copy is still
-/// installed (Hui 2026-12-27), so it shows Installed too.
+/// installed. Identity is the saved GitHub binding, or —
+/// for copies installed outside the import flow, which
+/// carry no binding ("No update source") — an exact
+/// cleaned-name match with the repo name, unless the copy
+/// is bound to a different GitHub repo (another author's
+/// same-named file). Enabled state does not matter — a
+/// disabled copy is still installed (Hui 2026-12-27).
 static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
     NSArray<LCUpdaterTweakItem *> *items) {
     NSMutableSet<NSString *> *installed = [NSMutableSet set];
@@ -477,9 +478,19 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
                 [manager sourceForRelativePath:item.relativePath];
             // Length check first: messaging nil for
             // caseInsensitiveCompare: returns NSOrderedSame.
-            BOOL bound = [source.kind isEqualToString:@"github"] &&
-                source.repo.length &&
+            BOOL githubBound =
+                [source.kind isEqualToString:@"github"] &&
+                source.repo.length;
+            BOOL bound = githubBound &&
                 [source.repo caseInsensitiveCompare:repo] == NSOrderedSame;
+            if (!bound && !githubBound) {
+                NSString *cleanedName = nil;
+                LCUpdaterTweakDisplayParts(item.displayName,
+                                           &cleanedName, nil);
+                bound = cleanedName.length &&
+                    [cleanedName caseInsensitiveCompare:
+                        [repo lastPathComponent]] == NSOrderedSame;
+            }
             if (bound) {
                 [installed addObject:repo.lowercaseString];
                 break;
