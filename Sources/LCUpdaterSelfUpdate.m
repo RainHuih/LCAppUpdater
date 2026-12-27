@@ -18,6 +18,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <mach-o/loader.h>
 #import <stdio.h>
@@ -375,10 +376,16 @@ typedef void (*LCUpdaterPatchAddRPathImp)(const char *, struct mach_header_64 *)
 /// after power loss, with signing already reported done.
 static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
                                         BOOL isDirectory) {
+    // fsync/F_FULLFSYNC need a descriptor open for writing
+    // on Darwin (O_RDONLY fails EBADF/EINVAL), which made
+    // every replace fail at the sync stage. Directories
+    // cannot open O_RDWR; their sync stays best-effort.
     int fd = open(path.fileSystemRepresentation,
-                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
-                      (isDirectory ? O_DIRECTORY : 0));
+                  (isDirectory ? (O_RDONLY | O_DIRECTORY) : O_RDWR) |
+                      O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
+        LCUpdaterLog(@"Replace sync open failed: %@ errno %d",
+                     path.lastPathComponent, errno);
         return NO;
     }
     BOOL ok = NO;
@@ -387,6 +394,10 @@ static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
 #endif
     if (!ok) {
         ok = fsync(fd) == 0;
+    }
+    if (!ok) {
+        LCUpdaterLog(@"Replace sync failed: %@ errno %d",
+                     path.lastPathComponent, errno);
     }
     close(fd);
     return ok;
@@ -2443,6 +2454,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     NSString *temporary = [destination stringByAppendingFormat:@".%@.tmp", NSUUID.UUID.UUIDString];
     NSError *ioError = nil;
     if (![fm copyItemAtPath:destination toPath:backup error:&ioError]) {
+        LCUpdaterLog(@"Replace backup copy failed: %@ error %@",
+                     destination.lastPathComponent, ioError);
         completion(NO, LCUpdaterLocalizedErrorMessage(ioError) ?: LCLocalized(@"Unable to back up the current tweak. Update cancelled."), NO);
         return;
     }
@@ -2450,6 +2463,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         ? [fm copyItemAtPath:filePath toPath:temporary error:&ioError]
         : [binary writeToFile:temporary options:NSDataWritingAtomic error:&ioError];
     if (!staged) {
+        LCUpdaterLog(@"Replace stage copy failed: %@ error %@",
+                     destination.lastPathComponent, ioError);
         [fm removeItemAtPath:backup error:nil];
         [fm removeItemAtPath:temporary error:nil];
         completion(NO, LCUpdaterLocalizedErrorMessage(ioError) ?: LCLocalized(@"Unable to write the temporary file."), NO);
@@ -2486,6 +2501,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         stagedVerified = [stagedData isEqualToData:binary];
     }
     if (!stagedVerified) {
+        LCUpdaterLog(@"Replace staged verify failed: %@ nlink %d size %lld shaExpected %@",
+                     destination.lastPathComponent,
+                     (int)temporaryInfo.st_nlink,
+                     (long long)temporaryInfo.st_size,
+                     expectedSHA256.length ? @"yes" : @"no");
         [fm removeItemAtPath:temporary error:nil];
         [fm removeItemAtPath:backup error:nil];
         completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
@@ -2504,15 +2524,29 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         S_ISREG(destinationNow.st_mode) &&
         destinationNow.st_dev == destinationIdentity.st_dev &&
         destinationNow.st_ino == destinationIdentity.st_ino;
-    if (!destinationUnchanged ||
-        !LCUpdaterDataIsMachODylib([NSData dataWithContentsOfFile:temporary options:NSDataReadingMappedIfSafe error:nil]) ||
-        !LCUpdaterSelfUpdateSyncPath(temporary, NO) ||
-        rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
+    // Durability barrier is best-effort: a sync failure
+    // (fd type/filesystem quirk) must not brick every
+    // update; rename atomicity still holds. Logged inside.
+    LCUpdaterSelfUpdateSyncPath(temporary, NO);
+    NSString *replaceStage = nil;
+    if (!destinationUnchanged) {
+        replaceStage = @"destination-changed";
+    } else if (!LCUpdaterDataIsMachODylib([NSData dataWithContentsOfFile:temporary options:NSDataReadingMappedIfSafe error:nil])) {
+        replaceStage = @"macho-invalid";
+    } else if (rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
+        replaceStage = [NSString stringWithFormat:@"rename errno %d", errno];
+    }
+    if (replaceStage) {
+        LCUpdaterLog(@"Replace failed: %@ stage %@ identified %d",
+                     destination.lastPathComponent, replaceStage,
+                     destinationIdentified);
         [fm removeItemAtPath:temporary error:nil];
         [fm removeItemAtPath:backup error:nil];
         completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
         return;
     }
+    LCUpdaterLog(@"Replace succeeded: %@",
+                 destination.lastPathComponent);
     LCUpdaterSelfUpdateSyncPath(
         destination.stringByDeletingLastPathComponent, YES);
 

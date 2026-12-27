@@ -1383,6 +1383,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSString *_searchQuery;
     UISearchBar *_searchBar;
     UILongPressGestureRecognizer *_folderLongPress;
+    UITapGestureRecognizer *_blankTap;
     // Root only: lowercase repos from the recommended list
     // already on disk (recomputed in reload, where the disk
     // scan already happens). Empty inside folders.
@@ -1680,13 +1681,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // resigns too; row taps keep their navigation.
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
-    UITapGestureRecognizer *blankTap =
+    _blankTap =
         [[UITapGestureRecognizer alloc]
             initWithTarget:self
                     action:@selector(handleBlankTap:)];
-    blankTap.cancelsTouchesInView = NO;
-    blankTap.delegate = self;
-    [self.tableView addGestureRecognizer:blankTap];
+    _blankTap.cancelsTouchesInView = NO;
+    _blankTap.delegate = self;
+    [self.tableView addGestureRecognizer:_blankTap];
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(manualReload) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
@@ -3005,8 +3006,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // context-menu interaction's); never with pan/selection.
     // The blank-area tap pairs with everything: it only
     // resigns the keyboard and never consumes the touch.
-    if ([gestureRecognizer isKindOfClass:
-             [UITapGestureRecognizer class]]) {
+    if (gestureRecognizer == _blankTap) {
         return YES;
     }
     return gestureRecognizer == _folderLongPress &&
