@@ -774,7 +774,12 @@ static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
 /// cache never widens the verdict: it stores the exact
 /// fail-closed result of the uncached check.
 BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
-    if (![url isKindOfClass:[NSURL class]]) {
+    // Synchronous 3 s budget below: callers are redirect
+    // delegates (delegateQueue:nil) and the download
+    // manager serial queue. Never block the main thread;
+    // fail closed if a future caller lands there.
+    if ([NSThread isMainThread] ||
+        ![url isKindOfClass:[NSURL class]]) {
         return NO;
     }
     NSString *host = LCUpdaterRedirectNormalizedHost(url);
@@ -797,11 +802,21 @@ BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
         return verdict;
     }
     [cacheLock unlock];
-    __block BOOL verdict = NO;
+    // Locked heap box, not __block: on timeout the caller
+    // returns while the resolver still writes; the box is
+    // retained by the block and every access is locked,
+    // so the late write is race-free and discarded.
+    NSMutableArray<NSNumber *> *box =
+        [NSMutableArray arrayWithObject:@NO];
+    NSLock *boxLock = [[NSLock alloc] init];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            verdict = LCUpdaterURLHostResolvesOnlyPublicUncached(url);
+            BOOL resolved =
+                LCUpdaterURLHostResolvesOnlyPublicUncached(url);
+            [boxLock lock];
+            box[0] = @(resolved);
+            [boxLock unlock];
             dispatch_semaphore_signal(done);
         });
     if (dispatch_semaphore_wait(
@@ -810,6 +825,9 @@ BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
                           3 * NSEC_PER_SEC)) != 0) {
         return NO; // resolver timeout: fail closed, uncached
     }
+    [boxLock lock];
+    BOOL verdict = box[0].boolValue;
+    [boxLock unlock];
     [cacheLock lock];
     if (cache.count >= 128) {
         [cache removeAllObjects];

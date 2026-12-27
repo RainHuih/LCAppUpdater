@@ -3919,7 +3919,7 @@ static NSString *LCMarkdownPreprocessHTMLSegment(NSString *text) {
     }
     // Comments, including the abrupt <!--> / <!---> forms.
     text = LCMarkdownRegexReplace(text,
-        @"<!--(?:>|->|.*?(?:--!>|-->|\\z))", @"");
+        @"<!--(?:>|->|.{0,60000}?(?:--!>|-->|\\z))", @"");
     // Self-closing script/style/svg, then whole blocks.
     // Tag/alt/heading lengths are bounded so a body full
     // of unterminated tags cannot make a pattern rescan
@@ -3928,7 +3928,7 @@ static NSString *LCMarkdownPreprocessHTMLSegment(NSString *text) {
         @"<(?:script|style|svg)\\b[^>]{0,4000}/>", @"");
     text = LCMarkdownRegexReplace(text,
         @"<(script|style|svg)\\b[^>]{0,4000}>"
-         ".*?(?:</\\1\\s*>|\\z)",
+         ".{0,60000}?(?:</\\1\\s*>|\\z)",
         @"");
     // Images: alt only, whitespace-collapsed (the tag and
     // the alt may both span lines). [\s/]alt so data-alt
@@ -4094,16 +4094,16 @@ static NSString *LCMarkdownPreprocessLine(NSString *line,
     }
     if (hasTag) {
         text = LCMarkdownRegexReplace(text,
-            @"<(?:b|strong)\\b[^>]*>(.*?)</(?:b|strong)>",
+            @"<(?:b|strong)\\b[^>]{0,500}>(.{0,4000}?)</(?:b|strong)>",
             @"**$1**");
         text = LCMarkdownRegexReplace(text,
-            @"<(?:i|em)\\b[^>]*>(.*?)</(?:i|em)>", @"*$1*");
+            @"<(?:i|em)\\b[^>]{0,500}>(.{0,4000}?)</(?:i|em)>", @"*$1*");
         text = LCMarkdownRegexReplace(text,
-            @"<code\\b[^>]*>(.*?)</code>", @"`$1`");
+            @"<code\\b[^>]{0,500}>(.{0,4000}?)</code>", @"`$1`");
         text = LCMarkdownRegexReplace(text,
-            @"<summary\\b[^>]*>(.*?)</summary>", @"**$1**");
+            @"<summary\\b[^>]{0,500}>(.{0,4000}?)</summary>", @"**$1**");
         text = LCMarkdownRegexReplace(text, @"<br\\s*/?>", @" ");
-        text = LCMarkdownRegexReplace(text, @"<li\\b[^>]*>", @"• ");
+        text = LCMarkdownRegexReplace(text, @"<li\\b[^>]{0,500}>", @"• ");
         text = LCMarkdownRegexReplace(text,
             @"</(?:p|div|section|article|header|footer|li|tr|"
              "details|blockquote|pre|table|ul|ol)>", @" ");
@@ -4116,7 +4116,7 @@ static NSString *LCMarkdownPreprocessLine(NSString *line,
              "details|summary|blockquote|pre|sub|sup|small|"
              "font|center|picture|source|kbd|mark|u|s|del|ins|"
              "hr|script|style|svg)"
-             "\\b[^>]*>", @"");
+             "\\b[^>]{0,2000}>", @"");
     }
     // Markdown images: alt only (attachments are stripped).
     text = LCMarkdownRegexReplace(text,

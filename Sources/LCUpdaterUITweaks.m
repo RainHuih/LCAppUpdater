@@ -497,8 +497,91 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// the __block result after a timeout while the task could
 /// still write it — a data race — with no response-size
 /// bound at all. This accumulates with a hard cap, cancels
+
+@class LCRecommendedFetch;
+@interface LCRecommendedFetch (LCRecommendedRouting)
+- (void)handleResponse:(NSURLResponse *)response
+     completionHandler:
+         (void (^)(NSURLSessionResponseDisposition))handler;
+- (void)handleData:(NSData *)data;
+- (void)handleCompleteWithError:(NSError *)error;
+@end
+@interface LCRecommendedFetchRouter
+    : NSObject <NSURLSessionDataDelegate>
++ (instancetype)shared;
+- (void)registerFetch:(LCRecommendedFetch *)fetch
+              forTask:(NSURLSessionTask *)task;
+- (void)unregisterTask:(NSURLSessionTask *)task;
+@end
+@implementation LCRecommendedFetchRouter {
+    NSMapTable<NSURLSessionTask *, LCRecommendedFetch *> *_byTask;
+    NSLock *_lock;
+}
++ (instancetype)shared {
+    static LCRecommendedFetchRouter *router;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        router = [[LCRecommendedFetchRouter alloc] init];
+    });
+    return router;
+}
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _byTask = [NSMapTable
+            weakToWeakObjectsMapTable];
+        _lock = [[NSLock alloc] init];
+    }
+    return self;
+}
+- (void)registerFetch:(LCRecommendedFetch *)fetch
+              forTask:(NSURLSessionTask *)task {
+    if (!fetch || !task) { return; }
+    [_lock lock];
+    [_byTask setObject:fetch forKey:task];
+    [_lock unlock];
+}
+- (void)unregisterTask:(NSURLSessionTask *)task {
+    if (!task) { return; }
+    [_lock lock];
+    [_byTask removeObjectForKey:task];
+    [_lock unlock];
+}
+- (LCRecommendedFetch *)fetchForTask:(NSURLSessionTask *)task {
+    [_lock lock];
+    LCRecommendedFetch *fetch = [_byTask objectForKey:task];
+    [_lock unlock];
+    return fetch;
+}
+- (void)URLSession:(__unused NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:
+     (void (^)(NSURLSessionResponseDisposition))handler {
+    LCRecommendedFetch *fetch = [self fetchForTask:dataTask];
+    if (!fetch) {
+        handler(NSURLSessionResponseCancel);
+        return;
+    }
+    [fetch handleResponse:response
+        completionHandler:handler];
+}
+- (void)URLSession:(__unused NSURLSession *)session
+          dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    [[self fetchForTask:dataTask] handleData:data];
+}
+- (void)URLSession:(__unused NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    LCRecommendedFetch *fetch = [self fetchForTask:task];
+    [self unregisterTask:task];
+    [fetch handleCompleteWithError:error];
+}
+@end
+
 /// past it, and finishes exactly once.
-@interface LCRecommendedFetch : NSObject <NSURLSessionDataDelegate>
+@interface LCRecommendedFetch : NSObject
 - (instancetype)initWithRequest:(NSURLRequest *)request
                             cap:(NSUInteger)cap
                      completion:(void (^)(NSData *))completion;
@@ -510,7 +593,6 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSUInteger _cap;
     void (^_completion)(NSData *);
     NSMutableData *_data;
-    NSURLSession *_session;
     NSURLSessionDataTask *_task;
     BOOL _finished;
 }
@@ -526,15 +608,33 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
     return self;
 }
+/// One shared ephemeral session for every recommended
+/// fetch: three parallel detail requests used to build
+/// three sessions and pay three TLS handshakes. A router
+/// delegate maps task -> fetch (weak values; the page
+/// retains fetches, finish unregisters).
++ (NSURLSession *)sharedSession {
+    static NSURLSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSURLSessionConfiguration *config =
+            [NSURLSessionConfiguration
+                ephemeralSessionConfiguration];
+        config.timeoutIntervalForRequest = 20;
+        config.timeoutIntervalForResource = 25;
+        session = [NSURLSession
+            sessionWithConfiguration:config
+                            delegate:
+                                [LCRecommendedFetchRouter shared]
+                       delegateQueue:nil];
+    });
+    return session;
+}
 - (void)start {
-    NSURLSessionConfiguration *config =
-        [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 20;
-    config.timeoutIntervalForResource = 25;
-    _session = [NSURLSession sessionWithConfiguration:config
-                                             delegate:self
-                                        delegateQueue:nil];
-    _task = [_session dataTaskWithRequest:_request];
+    _task = [[LCRecommendedFetch sharedSession]
+        dataTaskWithRequest:_request];
+    [[LCRecommendedFetchRouter shared]
+        registerFetch:self forTask:_task];
     [_task resume];
 }
 - (void)cancel {
@@ -549,14 +649,13 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         completion = _completion;
         _completion = nil;
     }
-    [_session invalidateAndCancel];
-    _session = nil;
+    [[LCRecommendedFetchRouter shared]
+        unregisterTask:_task];
     if (completion) { completion(data); }
 }
-- (void)URLSession:(__unused NSURLSession *)session
-          dataTask:(__unused NSURLSessionDataTask *)dataTask
-didReceiveResponse:(NSURLResponse *)response
- completionHandler:(void (^)(NSURLSessionResponseDisposition))handler {
+- (void)handleResponse:(NSURLResponse *)response
+     completionHandler:
+         (void (^)(NSURLSessionResponseDisposition))handler {
     NSHTTPURLResponse *http =
         [response isKindOfClass:[NSHTTPURLResponse class]]
             ? (NSHTTPURLResponse *)response : nil;
@@ -570,9 +669,7 @@ didReceiveResponse:(NSURLResponse *)response
     }
     handler(NSURLSessionResponseAllow);
 }
-- (void)URLSession:(__unused NSURLSession *)session
-          dataTask:(__unused NSURLSessionDataTask *)dataTask
-    didReceiveData:(NSData *)data {
+- (void)handleData:(NSData *)data {
     @synchronized (self) {
         if (_finished) { return; }
         [_data appendData:data];
@@ -581,9 +678,7 @@ didReceiveResponse:(NSURLResponse *)response
     [_task cancel];
     [self finish:nil];
 }
-- (void)URLSession:(__unused NSURLSession *)session
-              task:(__unused NSURLSessionTask *)task
-didCompleteWithError:(NSError *)error {
+- (void)handleCompleteWithError:(NSError *)error {
     NSData *data = nil;
     @synchronized (self) {
         if (!error && _data.length && _data.length <= _cap) {
