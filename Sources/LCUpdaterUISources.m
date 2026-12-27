@@ -1610,7 +1610,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         // cell, so prefetching the remote icon for such a
         // row is pure waste (Browse parity). Pending rows
         // show the remote icon in the placeholder: keep it.
-        LCInstalledApp *vmInstalled = [vm valueForKey:@"installed"];
+        LCInstalledApp *vmInstalled = [(id)vm valueForKey:@"installed"];
         if (!vmInstalled.icon && indexPath.row >= 0 &&
             indexPath.row < (NSInteger)_displayedApps.count) {
             NSURL *iconURL = _displayedApps[indexPath.row].iconURL;
