@@ -126,6 +126,18 @@ static NSString *LCUpdaterStrictQueryEncode(NSString *value) {
     return out;
 }
 
+/// Query items split on BOTH '&' and ';': PHP backends
+/// (the usual unlock.php) accept ';' as an argument
+/// separator, so "?a=1;udid=OLD" carries a udid item the
+/// '&'-only split kept verbatim — the stale value then
+/// shadowed the appended one, and the cleartext-UDID
+/// guard never saw it at all.
+static NSArray<NSString *> *LCUpdaterQueryItemsSplit(
+    NSString *query) {
+    return [query componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"&;"]];
+}
+
 /// Query string with the named items set to the given (raw) values:
 /// existing items keep their order and encoding, a named item's
 /// value is replaced (duplicates collapse to the first), missing
@@ -136,7 +148,7 @@ static NSString *LCUpdaterQueryBySettingItems(NSString *query,
                                               NSDictionary<NSString *, NSString *> *values) {
     NSMutableArray<NSString *> *items = [NSMutableArray array];
     NSMutableSet<NSString *> *written = [NSMutableSet set];
-    for (NSString *item in [query componentsSeparatedByString:@"&"]) {
+    for (NSString *item in LCUpdaterQueryItemsSplit(query)) {
         if (item.length == 0) {
             continue;
         }
@@ -249,9 +261,19 @@ static NSSet<NSString *> *LCUpdaterQueryItemNames(NSURL *url) {
         [NSURLComponents componentsWithURL:url
                  resolvingAgainstBaseURL:NO];
     NSMutableSet<NSString *> *names = [NSMutableSet set];
-    for (NSURLQueryItem *item in components.queryItems ?: @[]) {
-        if (item.name.length) {
-            [names addObject:item.name.lowercaseString];
+    // Manual split: NSURLComponents.queryItems knows only
+    // '&', missing ';'-separated udid/code items.
+    for (NSString *item in LCUpdaterQueryItemsSplit(
+             components.percentEncodedQuery ?: @"")) {
+        if (!item.length) {
+            continue;
+        }
+        NSString *rawName =
+            [item componentsSeparatedByString:@"="].firstObject ?: @"";
+        NSString *name =
+            [rawName stringByRemovingPercentEncoding] ?: rawName;
+        if (name.length) {
+            [names addObject:name.lowercaseString];
         }
     }
     return names;
@@ -268,9 +290,8 @@ static NSURL *LCUpdaterURLByRemovingQueryItems(
         return url;
     }
     NSMutableArray<NSString *> *kept = [NSMutableArray array];
-    for (NSString *item in
-         [components.percentEncodedQuery ?: @""
-             componentsSeparatedByString:@"&"]) {
+    for (NSString *item in LCUpdaterQueryItemsSplit(
+             components.percentEncodedQuery ?: @"")) {
         if (!item.length) {
             continue;
         }
@@ -583,17 +604,9 @@ BOOL LCUpdaterUnlockRedirectIsAllowed(NSURL *originalURL, NSURL *redirectURL) {
     if (!originalURL || !redirectURL) {
         return NO;
     }
-    NSURLComponents *components =
-        [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
-    BOOL hasUDID = NO;
-    BOOL hasCode = NO;
-    for (NSURLQueryItem *item in components.queryItems ?: @[]) {
-        if ([item.name caseInsensitiveCompare:@"udid"] == NSOrderedSame) {
-            hasUDID = YES;
-        } else if ([item.name caseInsensitiveCompare:@"code"] == NSOrderedSame) {
-            hasCode = YES;
-        }
-    }
+    NSSet<NSString *> *names = LCUpdaterQueryItemNames(originalURL);
+    BOOL hasUDID = [names containsObject:@"udid"];
+    BOOL hasCode = [names containsObject:@"code"];
     if (!hasUDID && !hasCode) {
         return YES;
     }

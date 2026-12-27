@@ -183,6 +183,14 @@ int main(void) {
         LCEntry(@"/old.ipa", @"a", 60),
     ], 0, 60, [NSSet set], @"/new.ipa", @[@"/old.ipa"]);
     failures += LCExpectPaths(@"empty archive list is safe", @[], 0, 0, [NSSet set], nil, @[]);
+    // >cap single archive: keep>0 retains the newest per app
+    // (8 GB download ceiling vs 2 GB aggregate cap); older
+    // copies still prune around it.
+    failures += LCExpectPaths(@"keep>0 newest per app exempt from cap", @[
+        LCEntry(@"/big/new.ipa", @"big", 3000),
+        LCEntry(@"/big/old.ipa", @"big", 3000),
+        LCEntry(@"/small/new.ipa", @"small", 100),
+    ], 2, 2000, [NSSet set], nil, @[@"/big/old.ipa"]);
 
     NSDate *handoff = [NSDate dateWithTimeIntervalSince1970:1000];
     NSDate *before = [NSDate dateWithTimeIntervalSince1970:999];
@@ -2239,8 +2247,11 @@ int main(void) {
             [tempRoot stringByAppendingPathComponent:@"method.ipa"];
         [methodMismatch writeToFile:methodMismatchPath
                          atomically:YES];
+        // Info.plist alone (no executable) is an .app shell:
+        // rejected. The two-entry zip-ok case below is the
+        // structural pass.
         failures += LCExpect(
-            LCUpdaterFileLooksLikeIPAArchive(validPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(validPath) &&
             !LCUpdaterFileLooksLikeIPAArchive(truncPath) &&
             !LCUpdaterFileLooksLikeIPAArchive(garbagePath) &&
             !LCUpdaterFileLooksLikeIPAArchive(noPayloadPath) &&
@@ -2322,7 +2333,7 @@ int main(void) {
                 NSData *nameData = [name
                     dataUsingEncoding:NSUTF8StringEncoding];
                 a32(0x04034b50); a16(20); a16(0); a16(0);
-                a16(0); a16(0); a32(0); a32(1); a32(1);
+                a16(0); a16(0); a32(0x8CDC1683); a32(1); a32(1);
                 a16((uint16_t)nameData.length); a16(0);
                 [zip appendData:nameData];
                 [zip appendBytes:"x" length:1];
@@ -2334,7 +2345,7 @@ int main(void) {
                 a32(0x02014b50);
                 a16((uint16_t)((3 << 8) | 20)); // Unix creator
                 a16(20); a16(0); a16(0); a16(0); a16(0);
-                a32(0); a32(1); a32(1);
+                a32(0x8CDC1683); a32(1); a32(1);
                 a16((uint16_t)nameData.length); a16(0); a16(0);
                 a16(0); a16(0);
                 a32(i == names.count - 1 ? externalAttrs : 0);
@@ -2377,6 +2388,15 @@ int main(void) {
                               @"Payload/Test.app/link"],
                             (uint32_t)(0120777 << 16)),
              NO},
+            {@"zip-exec-only.ipa",
+             makeZipEntries(@[@"Payload/Test.app/Test"], 0), NO},
+            {@"zip-nested-exec.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/Frameworks/F.framework/F"], 0),
+             NO},
+            {@"zip-pkginfo-only.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/PkgInfo"], 0), NO},
             // Regular Unix type (0100644 << 16) stays valid.
             {@"zip-regular.ipa",
              makeZipEntries(@[appEntry,
@@ -2395,6 +2415,17 @@ int main(void) {
                 [NSString stringWithFormat:
                     @"ZIP entry safety %@", zipCases[i].file]);
         }
+        // Stored Info.plist with a flipped byte: CD CRC no
+        // longer matches the bytes, structure alone must not pass.
+        NSMutableData *badCRC = [makeZipEntries(
+            @[appEntry, @"Payload/Test.app/Test"], 0) mutableCopy];
+        ((uint8_t *)badCRC.mutableBytes)[30 + appEntry.length] ^= 0xFF;
+        NSString *badCRCPath =
+            [tempRoot stringByAppendingPathComponent:@"badcrc.ipa"];
+        [badCRC writeToFile:badCRCPath atomically:YES];
+        failures += LCExpect(
+            !LCUpdaterFileLooksLikeIPAArchive(badCRCPath),
+            @"stored Info.plist CRC mismatch rejected");
     }
 
     // Quarantine orphan sweep + marker suffix handling.

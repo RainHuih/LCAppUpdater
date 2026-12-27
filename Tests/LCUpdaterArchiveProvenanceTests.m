@@ -167,6 +167,45 @@ int main(void) {
                         LCUpdaterCanonicalArchiveURLString(
                             [NSURL URLWithString:@"file://evil.example/tmp/app.ipa"]) == nil,
                         @"file localhost normalizes to empty host; other file hosts reject");
+    // Path-carried credentials hash like query/userinfo:
+    // /unlock/<secret>/app.ipa must never persist the secret
+    // into resume/index/assetKey, yet distinct secrets stay
+    // distinct identities and the marker is idempotent only
+    // on the persisted path.
+    NSString *pathA = LCUpdaterCanonicalArchiveURLString(
+        [NSURL URLWithString:
+            @"https://example.com/unlock/SECRET-A/app.ipa"]);
+    NSString *pathB = LCUpdaterCanonicalArchiveURLString(
+        [NSURL URLWithString:
+            @"https://example.com/unlock/SECRET-B/app.ipa"]);
+    NSString *pathKV = LCUpdaterCanonicalArchiveURLString(
+        [NSURL URLWithString:
+            @"https://example.com/dl/token=SECRET-A/app.ipa"]);
+    NSString *pathMatrix = LCUpdaterCanonicalArchiveURLString(
+        [NSURL URLWithString:
+            @"https://example.com/dl/app.ipa;token=SECRET-A"]);
+    failures += LCCheck(
+        [pathA hasPrefix:
+            @"https://example.com/unlock/__lc_path_sha256="] &&
+        [pathA hasSuffix:@"/app.ipa"] &&
+        ![pathA containsString:@"SECRET-A"] &&
+        ![pathA isEqualToString:pathB] &&
+        ![pathKV containsString:@"SECRET-A"] &&
+        [pathKV containsString:@"token=__lc_path_sha256="] &&
+        ![pathMatrix containsString:@"SECRET-A"] &&
+        [LCUpdaterCanonicalArchiveURLStringFromString(pathA)
+            isEqualToString:pathA] &&
+        ![LCUpdaterCanonicalArchiveURLString(
+              [NSURL URLWithString:pathA])
+            isEqualToString:pathA],
+        @"path credential segments hashed, distinct, marker rules");
+    failures += LCCheck(
+        [LCUpdaterCanonicalArchiveURLString([NSURL URLWithString:
+            @"https://example.com/apps/monkey/app.ipa"])
+            isEqualToString:
+            @"https://example.com/apps/monkey/app.ipa"],
+        @"non-credential path segments untouched");
+
     failures += LCCheck([LCUpdaterGitHubSourceKey(@"Owner/Repo")
                             isEqualToString:@"gh:owner/repo"] &&
                         [LCUpdaterNormalizedSourceKey(@"gh:Owner/Repo")

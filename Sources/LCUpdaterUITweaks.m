@@ -410,19 +410,15 @@ LCUpdaterRecommendedTweaks(void) {
     ];
 }
 
-/// Lowercase owner/repo set of recommended tweaks already on
-/// disk. Two signals, strongest first:
-///  1. a tweak bound to a GitHub source with this exact repo
-///     (how a previous recommended/manual GitHub import with
-///     a saved source presents);
-///  2. a tweak whose cleaned file name equals the repo name
-///     (LCGridLayout_v1.0.dylib, LCGridLayout.framework, a
-///     disabled copy) — the same file-name identity the
-///     import duplicate check uses.
-/// Signal 2 can false-positive on an unrelated file that
-/// happens to share the name; the row then reads Installed
-/// instead of hiding, and the Import-from-GitHub row below
-/// still reaches the real repo (with its duplicate handling).
+/// Lowercase owner/repo set of recommended tweaks already
+/// installed. Identity is the saved GitHub binding only,
+/// on an ENABLED copy: a same-named file (another author's
+/// LCGridLayout.dylib, a renamed download) used to read as
+/// Installed and disable the Install pill for the real
+/// repo, and a disabled bound copy did the same with no
+/// way to enable it from here. An unbound/disabled copy
+/// now keeps Install live; the import duplicate card
+/// offers enable/replace/check-update for it instead.
 static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
     NSArray<LCUpdaterTweakItem *> *items) {
     NSMutableSet<NSString *> *installed = [NSMutableSet set];
@@ -430,9 +426,9 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
     for (NSDictionary<NSString *, NSString *> *entry in
          LCUpdaterRecommendedTweaks()) {
         NSString *repo = entry[@"repo"];
-        NSString *repoName = [repo lastPathComponent];
         for (LCUpdaterTweakItem *item in items) {
-            if (item.isFolder || item.isTweakLoader || item.isSelfPlugin) {
+            if (item.isFolder || item.isTweakLoader ||
+                item.isSelfPlugin || !item.isEnabled) {
                 continue;
             }
             LCUpdaterTweakSource *source =
@@ -442,15 +438,7 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
             BOOL bound = [source.kind isEqualToString:@"github"] &&
                 source.repo.length &&
                 [source.repo caseInsensitiveCompare:repo] == NSOrderedSame;
-            NSString *cleaned = nil;
-            LCUpdaterTweakDisplayParts(item.displayName, &cleaned, nil);
-            if ([cleaned.lowercaseString hasSuffix:@".framework"]) {
-                cleaned = [cleaned substringToIndex:
-                    cleaned.length - @".framework".length];
-            }
-            BOOL named = [cleaned caseInsensitiveCompare:repoName] ==
-                NSOrderedSame;
-            if (bound || named) {
+            if (bound) {
                 [installed addObject:repo.lowercaseString];
                 break;
             }
@@ -503,6 +491,123 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 @implementation LCUpdaterTweakRowModel
 @end
 
+/// One capped streaming fetch for the recommended detail
+/// page. The old path blocked a global-queue thread on a
+/// semaphore per request (3 serial x up to 25s) and read
+/// the __block result after a timeout while the task could
+/// still write it — a data race — with no response-size
+/// bound at all. This accumulates with a hard cap, cancels
+/// past it, and finishes exactly once.
+@interface LCRecommendedFetch : NSObject <NSURLSessionDataDelegate>
+- (instancetype)initWithRequest:(NSURLRequest *)request
+                            cap:(NSUInteger)cap
+                     completion:(void (^)(NSData *))completion;
+- (void)start;
+- (void)cancel;
+@end
+@implementation LCRecommendedFetch {
+    NSURLRequest *_request;
+    NSUInteger _cap;
+    void (^_completion)(NSData *);
+    NSMutableData *_data;
+    NSURLSession *_session;
+    NSURLSessionDataTask *_task;
+    BOOL _finished;
+}
+- (instancetype)initWithRequest:(NSURLRequest *)request
+                            cap:(NSUInteger)cap
+                     completion:(void (^)(NSData *))completion {
+    self = [super init];
+    if (self) {
+        _request = [request copy];
+        _cap = cap;
+        _completion = [completion copy];
+        _data = [NSMutableData data];
+    }
+    return self;
+}
+- (void)start {
+    NSURLSessionConfiguration *config =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 20;
+    config.timeoutIntervalForResource = 25;
+    _session = [NSURLSession sessionWithConfiguration:config
+                                             delegate:self
+                                        delegateQueue:nil];
+    _task = [_session dataTaskWithRequest:_request];
+    [_task resume];
+}
+- (void)cancel {
+    [_task cancel];
+    [self finish:nil];
+}
+- (void)finish:(NSData *)data {
+    void (^completion)(NSData *) = nil;
+    @synchronized (self) {
+        if (_finished) { return; }
+        _finished = YES;
+        completion = _completion;
+        _completion = nil;
+    }
+    [_session invalidateAndCancel];
+    _session = nil;
+    if (completion) { completion(data); }
+}
+- (void)URLSession:(__unused NSURLSession *)session
+          dataTask:(__unused NSURLSessionDataTask *)dataTask
+didReceiveResponse:(NSURLResponse *)response
+ completionHandler:(void (^)(NSURLSessionResponseDisposition))handler {
+    NSHTTPURLResponse *http =
+        [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? (NSHTTPURLResponse *)response : nil;
+    BOOL bad = !http || http.statusCode >= 400 ||
+        (response.expectedContentLength > 0 &&
+         (NSUInteger)response.expectedContentLength > _cap);
+    if (bad) {
+        handler(NSURLSessionResponseCancel);
+        [self finish:nil];
+        return;
+    }
+    handler(NSURLSessionResponseAllow);
+}
+- (void)URLSession:(__unused NSURLSession *)session
+          dataTask:(__unused NSURLSessionDataTask *)dataTask
+    didReceiveData:(NSData *)data {
+    @synchronized (self) {
+        if (_finished) { return; }
+        [_data appendData:data];
+        if (_data.length <= _cap) { return; }
+    }
+    [_task cancel];
+    [self finish:nil];
+}
+- (void)URLSession:(__unused NSURLSession *)session
+              task:(__unused NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    NSData *data = nil;
+    @synchronized (self) {
+        if (!error && _data.length && _data.length <= _cap) {
+            data = [_data copy];
+        }
+    }
+    [self finish:data];
+}
+@end
+
+/// Parsed detail payloads by lowercase repo, 10-minute
+/// TTL, 8 entries: re-entering a recommended detail used
+/// to refire all three GitHub requests every time.
+static NSCache<NSString *, NSDictionary *> *
+LCRecommendedDetailCache(void) {
+    static NSCache *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 8;
+    });
+    return cache;
+}
+
 /// Recommended tweak detail, laid out like the app detail
 /// page (LCUpdaterVersionsViewController): insetGrouped
 /// table, summary header card, titled sections. Repo info
@@ -513,7 +618,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
                    installed:(BOOL)installed
-                   onInstall:(void (^)(void))onInstall;
+                   onInstall:(void (^)(UIViewController *presenter))onInstall;
 @end
 
 typedef NS_ENUM(NSInteger, LCRecommendedSection) {
@@ -527,7 +632,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSString *_repo;
     NSString *_fallbackDescription;
     BOOL _installed;
-    void (^_onInstall)(void);
+    void (^_onInstall)(UIViewController *presenter);
+    NSMutableArray<LCRecommendedFetch *> *_fetches;
+    NSUInteger _installedGeneration;
+    BOOL _installedRefreshArmed;
     NSString *_descText;
     NSString *_metaLine;
     NSArray<NSArray<NSString *> *> *_releaseRows;
@@ -539,7 +647,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
                    installed:(BOOL)installed
-                   onInstall:(void (^)(void))onInstall {
+                   onInstall:(void (^)(UIViewController *presenter))onInstall {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _repo = [repo copy];
@@ -562,6 +670,54 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     LCApplyCardSectionInset(self.tableView);
     [self reloadHeader];
     [self load];
+}
+- (void)dealloc {
+    for (LCRecommendedFetch *fetch in _fetches) {
+        [fetch cancel];
+    }
+}
+/// _installed is a push-time snapshot: installing (or
+/// disabling/unbinding) elsewhere left the pill stale for
+/// the page's whole life. Re-derive it off-main on every
+/// return appearance; only a change rebuilds the header.
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (!_installedRefreshArmed) {
+        // First appearance: the host just computed it.
+        _installedRefreshArmed = YES;
+        return;
+    }
+    NSUInteger generation = ++_installedGeneration;
+    NSString *repo = _repo;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterTweakManager *manager =
+            [LCUpdaterTweakManager sharedManager];
+        NSMutableArray<LCUpdaterTweakItem *> *all =
+            [NSMutableArray array];
+        for (LCUpdaterTweakItem *item in [manager scanRootItems]) {
+            if (item.isFolder) {
+                [all addObjectsFromArray:
+                    [manager scanFolderItems:item.relativePath]];
+            } else {
+                [all addObject:item];
+            }
+        }
+        BOOL installed = [LCUpdaterInstalledRecommendedRepos(all)
+            containsObject:repo.lowercaseString];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterRecommendedDetailViewController *page =
+                weakSelf;
+            if (!page ||
+                generation != page->_installedGeneration ||
+                installed == page->_installed) {
+                return;
+            }
+            page->_installed = installed;
+            [page reloadHeader];
+        });
+    });
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -698,7 +854,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     LCSizeTableHeader(self.tableView, wrap);
 }
 - (void)installTapped {
-    if (_onInstall) { _onInstall(); }
+    // The host list is covered by this push: presenting
+    // the confirm/import chain from it was dropped as a
+    // covered host, so Install did nothing. Hand the host
+    // this page; it pops back to itself first, then runs
+    // the chain from a visible presenter.
+    if (_onInstall) { _onInstall(self); }
 }
 - (NSArray<NSNumber *> *)sections {
     NSMutableArray<NSNumber *> *sections =
@@ -862,135 +1023,216 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
     } else if (kind == LCRecommendedSectionReadme &&
                indexPath.row > 0) {
-        [self load];
+        [self loadForce:YES];
     }
 }
 - (void)load {
+    [self loadForce:NO];
+}
+/// Retry row forces past the cache; a plain entry serves
+/// a fresh (<10 min) cached payload with no requests.
+- (void)loadForce:(BOOL)force {
+    NSString *cacheKey = _repo.lowercaseString;
+    if (!force) {
+        NSDictionary *cached =
+            [LCRecommendedDetailCache() objectForKey:cacheKey];
+        NSDate *at = cached[@"at"];
+        if ([at isKindOfClass:[NSDate class]] &&
+            -[at timeIntervalSinceNow] < 600) {
+            _loadGeneration++;
+            for (LCRecommendedFetch *fetch in _fetches) {
+                [fetch cancel];
+            }
+            _fetches = nil;
+            [self applyPayload:cached];
+            return;
+        }
+    }
     NSUInteger generation = ++_loadGeneration;
     _loading = YES;
     _loadFailed = NO;
     [self.tableView reloadData];
-    NSString *repo = _repo;
+    for (LCRecommendedFetch *fetch in _fetches) {
+        [fetch cancel];
+    }
+    _fetches = [NSMutableArray array];
+    NSArray<NSString *> *parts =
+        [_repo componentsSeparatedByString:@"/"];
+    if (parts.count != 2 || !parts[0].length || !parts[1].length) {
+        _loading = NO;
+        _loadFailed = YES;
+        [self.tableView reloadData];
+        return;
+    }
+    NSMutableCharacterSet *allowed =
+        [[NSCharacterSet URLPathAllowedCharacterSet] mutableCopy];
+    [allowed removeCharactersInString:@"/"];
+    NSString *repoPath = [NSString stringWithFormat:@"%@/%@",
+        [parts[0] stringByAddingPercentEncodingWithAllowedCharacters:allowed],
+        [parts[1] stringByAddingPercentEncodingWithAllowedCharacters:allowed]];
+    // All three requests in parallel (was serial semaphore
+    // waits: worst case ~60s of spinner), each size-capped.
+    dispatch_group_t group = dispatch_group_create();
+    __block NSDictionary *repoJSON = nil;
+    __block NSArray *releases = nil;
+    __block NSString *readme = nil;
+    NSArray<NSString *> *paths = @[
+        [NSString stringWithFormat:@"repos/%@", repoPath],
+        [NSString stringWithFormat:
+            @"repos/%@/releases?per_page=5", repoPath],
+        [NSString stringWithFormat:@"repos/%@/readme", repoPath],
+    ];
+    NSArray<NSString *> *accepts = @[
+        @"application/vnd.github+json",
+        @"application/vnd.github+json",
+        @"application/vnd.github.raw+json",
+    ];
+    NSUInteger caps[3] = {256 * 1024, 512 * 1024, 256 * 1024};
+    for (int i = 0; i < 3; i++) {
+        NSURL *url = [NSURL URLWithString:
+            [@"https://api.github.com/"
+                stringByAppendingString:paths[(NSUInteger)i]]];
+        if (!url) { continue; }
+        NSMutableURLRequest *request =
+            [NSMutableURLRequest requestWithURL:url];
+        request.timeoutInterval = 20;
+        [request setValue:accepts[(NSUInteger)i]
+       forHTTPHeaderField:@"Accept"];
+        dispatch_group_enter(group);
+        LCRecommendedFetch *fetch = [[LCRecommendedFetch alloc]
+            initWithRequest:request cap:caps[i]
+                 completion:^(NSData *data) {
+            if (data.length) {
+                if (i == 2) {
+                    readme = [[NSString alloc] initWithData:data
+                        encoding:NSUTF8StringEncoding];
+                } else {
+                    // Type-checked: an error/rate-limit body
+                    // or a hostile payload can be an array,
+                    // string or number where a dict/array is
+                    // expected; subscripting it crashed.
+                    id json = [NSJSONSerialization
+                        JSONObjectWithData:data options:0
+                                     error:nil];
+                    if (i == 0 &&
+                        [json isKindOfClass:[NSDictionary class]]) {
+                        repoJSON = json;
+                    } else if (i == 1 &&
+                        [json isKindOfClass:[NSArray class]]) {
+                        releases = json;
+                    }
+                }
+            }
+            dispatch_group_leave(group);
+        }];
+        [_fetches addObject:fetch];
+        [fetch start];
+    }
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(
-                       QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *repoJSON = [self fetchJSON:
-            [NSString stringWithFormat:
-                @"https://api.github.com/repos/%@", repo]];
-        NSArray *releases = [self fetchJSON:
-            [NSString stringWithFormat:
-                @"https://api.github.com/repos/%@/releases?per_page=5",
-                repo]];
-        NSString *readme = [self fetchText:
-            [NSString stringWithFormat:
-                @"https://api.github.com/repos/%@/readme", repo]
-            accept:@"application/vnd.github.raw+json"];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LCUpdaterRecommendedDetailViewController *page = weakSelf;
-            if (!page || generation != page->_loadGeneration) {
-                return;
-            }
+    dispatch_group_notify(group,
+        dispatch_get_main_queue(), ^{
+        LCUpdaterRecommendedDetailViewController *page = weakSelf;
+        if (!page || generation != page->_loadGeneration) {
+            return;
+        }
+        page->_fetches = nil;
+        if (!repoJSON && !readme.length) {
             page->_loading = NO;
-            if (!repoJSON && !readme) {
-                page->_loadFailed = YES;
-                [page.tableView reloadData];
-                return;
-            }
-            NSString *desc = [repoJSON[@"description"]
-                isKindOfClass:[NSString class]]
-                ? repoJSON[@"description"] : nil;
-            page->_descText = desc.length ? desc
-                : page->_fallbackDescription;
-            NSMutableArray<NSArray<NSString *> *> *rows =
-                [NSMutableArray array];
-            if ([releases isKindOfClass:[NSArray class]]) {
-                for (NSDictionary *release in releases) {
-                    if (![release isKindOfClass:[NSDictionary class]]) {
-                        continue;
-                    }
-                    NSString *tag = release[@"tag_name"];
-                    NSString *date = release[@"published_at"];
-                    if ([tag isKindOfClass:[NSString class]]) {
-                        [rows addObject:@[tag,
-                            [date isKindOfClass:[NSString class]]
-                                ? [date substringToIndex:
-                                      MIN((NSUInteger)10, date.length)]
-                                : @""]];
-                    }
-                }
-            }
-            page->_releaseRows = rows;
-            // Header meta line, app-detail style:
-            // "v0.0.6 · 2026-11-29 · ★ 140".
-            NSMutableArray<NSString *> *meta =
-                [NSMutableArray array];
-            if (rows.count) {
-                [meta addObject:rows.firstObject[0]];
-                if (rows.firstObject[1].length) {
-                    [meta addObject:rows.firstObject[1]];
-                }
-            }
-            NSNumber *stars = repoJSON[@"stargazers_count"];
-            if ([stars isKindOfClass:[NSNumber class]]) {
-                [meta addObject:[NSString stringWithFormat:
-                    @"★ %@", stars]];
-            }
-            page->_metaLine =
-                [meta componentsJoinedByString:@" · "];
-            if (readme.length) {
-                NSString *capped = readme.length > 60000
-                    ? [readme substringToIndex:60000] : readme;
-                page->_readmeText = LCMarkdownAttributedString(
-                    capped, 14, [UIColor labelColor], NO);
-            } else {
-                page->_readmeText = nil;
-            }
-            [page reloadHeader];
+            page->_loadFailed = YES;
             [page.tableView reloadData];
-        });
+            return;
+        }
+        NSDictionary *payload =
+            [page payloadFromRepoJSON:repoJSON
+                             releases:releases
+                               readme:readme];
+        NSMutableDictionary *stamped = [payload mutableCopy];
+        stamped[@"at"] = [NSDate date];
+        [LCRecommendedDetailCache() setObject:stamped
+                                       forKey:cacheKey];
+        [page applyPayload:payload];
     });
 }
-- (id)fetchJSON:(NSString *)urlString {
-    NSData *data = [self fetchData:urlString
-                            accept:@"application/vnd.github+json"];
-    if (!data.length) { return nil; }
-    return [NSJSONSerialization JSONObjectWithData:data
-                                           options:0 error:nil];
-}
-- (NSString *)fetchText:(NSString *)urlString
-                 accept:(NSString *)accept {
-    NSData *data = [self fetchData:urlString accept:accept];
-    if (!data.length) { return nil; }
-    return [[NSString alloc] initWithData:data
-                                 encoding:NSUTF8StringEncoding];
-}
-- (NSData *)fetchData:(NSString *)urlString
-               accept:(NSString *)accept {
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (!url) { return nil; }
-    NSMutableURLRequest *request =
-        [NSMutableURLRequest requestWithURL:url];
-    request.timeoutInterval = 20;
-    [request setValue:accept forHTTPHeaderField:@"Accept"];
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSData *result = nil;
-    NSURLSessionDataTask *task =
-        [[NSURLSession sharedSession]
-            dataTaskWithRequest:request
-              completionHandler:^(NSData *data,
-                                  NSURLResponse *response,
-                                  NSError *error) {
-        NSHTTPURLResponse *http =
-            (NSHTTPURLResponse *)response;
-        if (!error && http.statusCode < 400) {
-            result = data;
+/// Parse + validate into a cacheable payload (strings and
+/// row arrays only; the attributed README renders at
+/// apply time so Dynamic Type / color changes stay live).
+- (NSDictionary *)payloadFromRepoJSON:(NSDictionary *)repoJSON
+                             releases:(NSArray *)releases
+                               readme:(NSString *)readme {
+    NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+    id desc = repoJSON[@"description"];
+    if ([desc isKindOfClass:[NSString class]] &&
+        [(NSString *)desc length]) {
+        payload[@"desc"] = desc;
+    }
+    NSMutableArray<NSArray<NSString *> *> *rows =
+        [NSMutableArray array];
+    for (id entry in releases ?: @[]) {
+        if (![entry isKindOfClass:[NSDictionary class]]) {
+            continue;
         }
-        dispatch_semaphore_signal(sem);
-    }];
-    [task resume];
-    dispatch_semaphore_wait(sem, dispatch_time(
-        DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
-    return result;
+        id tag = entry[@"tag_name"];
+        id date = entry[@"published_at"];
+        if ([tag isKindOfClass:[NSString class]] &&
+            [(NSString *)tag length]) {
+            [rows addObject:@[tag,
+                [date isKindOfClass:[NSString class]]
+                    ? [date substringToIndex:
+                          MIN((NSUInteger)10,
+                              [(NSString *)date length])]
+                    : @""]];
+        }
+        if (rows.count >= 5) { break; }
+    }
+    payload[@"rows"] = rows;
+    // Header meta line, app-detail style:
+    // "v0.0.6 · 2026-11-29 · ★ 140".
+    NSMutableArray<NSString *> *meta = [NSMutableArray array];
+    if (rows.count) {
+        [meta addObject:rows.firstObject[0]];
+        if (rows.firstObject[1].length) {
+            [meta addObject:rows.firstObject[1]];
+        }
+    }
+    id stars = repoJSON[@"stargazers_count"];
+    if ([stars isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((__bridge CFTypeRef)stars) !=
+            CFBooleanGetTypeID()) {
+        [meta addObject:[NSString stringWithFormat:@"★ %@", stars]];
+    }
+    payload[@"meta"] = [meta componentsJoinedByString:@" · "];
+    if (readme.length) {
+        NSString *capped = readme;
+        if (readme.length > 60000) {
+            NSRange range = [readme
+                rangeOfComposedCharacterSequencesForRange:
+                    NSMakeRange(0, 60000)];
+            capped = [readme substringWithRange:range];
+        }
+        payload[@"readme"] = capped;
+    }
+    return payload;
+}
+- (void)applyPayload:(NSDictionary *)payload {
+    _loading = NO;
+    _loadFailed = NO;
+    NSString *desc = payload[@"desc"];
+    _descText = [desc isKindOfClass:[NSString class]] &&
+            desc.length
+        ? desc : _fallbackDescription;
+    _releaseRows =
+        [payload[@"rows"] isKindOfClass:[NSArray class]]
+            ? payload[@"rows"] : @[];
+    NSString *meta = payload[@"meta"];
+    _metaLine = [meta isKindOfClass:[NSString class]] ? meta : nil;
+    NSString *readme = payload[@"readme"];
+    _readmeText = [readme isKindOfClass:[NSString class]] &&
+            readme.length
+        ? LCMarkdownAttributedString(readme, 14,
+              [UIColor labelColor], NO)
+        : nil;
+    [self reloadHeader];
+    [self.tableView reloadData];
 }
 @end
 
@@ -2477,8 +2719,40 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                     initWithRepo:repo
                      description:LCLocalized(entry[@"description"])
                        installed:installed
-                       onInstall:^{
-                [weakSelf confirmInstallRecommendedRepo:repo name:name];
+                       onInstall:^(UIViewController *presenter) {
+                LCUpdaterTweaksViewController *host = weakSelf;
+                if (!host) { return; }
+                // Confirm + the whole import chain present
+                // from the host; while the detail page covers
+                // it those presentations drop as covered-host
+                // (Install did nothing). Pop back first and
+                // confirm once the host is visible again.
+                UINavigationController *nav =
+                    presenter.navigationController;
+                if (!nav || nav.topViewController == host) {
+                    [host confirmInstallRecommendedRepo:repo
+                                                   name:name];
+                    return;
+                }
+                [nav popToViewController:host animated:YES];
+                id<UIViewControllerTransitionCoordinator>
+                    coordinator = nav.transitionCoordinator;
+                if (coordinator) {
+                    [coordinator animateAlongsideTransition:nil
+                        completion:^(
+                            id<UIViewControllerTransitionCoordinatorContext> context) {
+                        if (!context.isCancelled) {
+                            [weakSelf
+                                confirmInstallRecommendedRepo:repo
+                                                         name:name];
+                        }
+                    }];
+                } else {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf confirmInstallRecommendedRepo:repo
+                                                            name:name];
+                    });
+                }
             }];
             [self.navigationController pushViewController:page
                                                  animated:YES];
@@ -3425,9 +3699,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return;
     }
     _checkingAll = YES;
-    LCUpdaterShowToastOnController(self,
+    LCUpdaterShowToastOnControllerWithOperation(self,
         LCLocalized(@"Checking for Updates…"),
-        LCUpdaterToastStyleProgress);
+        LCUpdaterToastStyleProgress,
+        @"tweak-check-all");
     _checkAllItem.enabled = NO;
     [self updatePlusEnabled];
     // Folder scans off-main: check-all from the root used
@@ -3470,6 +3745,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                 LCUpdaterLog(@"Check-all finished with %lu failure(s), no page to report to",
                              (unsigned long)errors.count);
             }
+            LCUpdaterToastEndProgress(@"tweak-check-all");
             return;
         }
         controller->_checkingAll = NO;
@@ -3483,14 +3759,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         }
         LCUpdaterNotifyHaptic(errors.count == 0);
         if (errors.count == 0) {
-            LCUpdaterShowToastOnController(controller,
+            LCUpdaterShowToastOnControllerWithOperation(controller,
                 available > 0
                     ? LCLocalizedFormat(
                           @"%lu tweak updates available",
                           (unsigned long)available)
                     : LCLocalized(@"All tweaks up to date"),
                 available > 0 ? LCUpdaterToastStyleSuccess
-                              : LCUpdaterToastStyleInfo);
+                              : LCUpdaterToastStyleInfo,
+                @"tweak-check-all");
         }
         // Failures were silently dropped before: a dead source looked
         // exactly like "up to date". Record them before the async
@@ -3518,6 +3795,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             [lines addObject:[NSString stringWithFormat:@"%@: %@",
                               key, LCUpdaterLocalizedErrorMessage(errors[key]) ?: @""]];
         }
+        LCUpdaterToastEndProgress(@"tweak-check-all");
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:LCLocalized(@"Check for Updates")
                              message:[lines componentsJoinedByString:@"\n"]
@@ -6287,10 +6565,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     _checking = YES;
     [self.tableView reloadData];
-    LCUpdaterShowToastOnController(self,
-        LCLocalized(@"Checking for Updates…"),
-        LCUpdaterToastStyleProgress);
     LCUpdaterTweakItem *item = _item;
+    NSString *checkOperation = [NSString stringWithFormat:
+        @"tweak-check:%@", item.relativePath ?: @""];
+    LCUpdaterShowToastOnControllerWithOperation(self,
+        LCLocalized(@"Checking for Updates…"),
+        LCUpdaterToastStyleProgress,
+        checkOperation);
     void (^onChange)(void) = _onChange;
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterTweakManager sharedManager] checkUpdateForItem:item completion:^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
@@ -6299,6 +6580,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         }
         LCUpdaterTweakManageViewController *controller = weakSelf;
         if (!controller) {
+            LCUpdaterToastEndProgress(checkOperation);
             if (onChange) {
                 onChange();
             }
@@ -6320,17 +6602,19 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 return;
             }
             if (error || !info) {
+                LCUpdaterToastEndProgress(checkOperation);
                 [page showError:error];
                 return;
             }
             LCUpdaterNotifyHaptic(info.available);
-            LCUpdaterShowToastOnController(page,
+            LCUpdaterShowToastOnControllerWithOperation(page,
                 info.available
                     ? LCLocalizedFormat(@"%@ Update Available",
                           info.version ?: @"")
                     : LCLocalized(@"Up to Date"),
                 info.available ? LCUpdaterToastStyleSuccess
-                               : LCUpdaterToastStyleInfo);
+                               : LCUpdaterToastStyleInfo,
+                checkOperation);
             [page notifyChange];
         }];
     }];

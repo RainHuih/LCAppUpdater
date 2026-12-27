@@ -2434,6 +2434,13 @@ typedef struct {
     _archivedSignature = nil;
     _archivedIPAsLoaded = NO;
     _archivedScanGeneration++;
+    // Release the in-flight slot too: the running scan's
+    // result is stale by generation and its completion
+    // only clears the slot if it still owns it, so a fresh
+    // scan may start now instead of every size lookup
+    // no-oping until the stale scan lands (and then still
+    // needing another lookup/reload to ever rescan).
+    _archivedScanInFlight = NO;
 }
 /// Content signature of an archive list (the fields the
 /// size index reads): equal signature = equal sizes.
@@ -2478,6 +2485,14 @@ typedef struct {
             controller->_archivedScanInFlight = NO;
         }
         if (controller->_archivedScanGeneration != generation) {
+            // Invalidated mid-recheck: repaint so the size
+            // lookups start a fresh scan instead of leaving
+            // the cleared cache unloaded until some other
+            // reload happens to run.
+            if (!controller->_archivedIPAsLoaded) {
+                [controller scheduleCoalescedReloadData:YES
+                                                 header:YES];
+            }
             return;
         }
         NSString *sig = [LCUpdaterVersionsViewController
@@ -2553,9 +2568,12 @@ typedef struct {
                     }
                     if (controller->_archivedScanGeneration !=
                         generation) {
-                        // Invalidated mid-scan: rescan lazily on
-                        // next size lookup instead of publishing
-                        // stale archives.
+                        // Invalidated mid-scan: do not publish
+                        // stale archives; repaint so the size
+                        // lookups rescan instead of waiting
+                        // for an unrelated reload.
+                        [controller scheduleCoalescedReloadData:YES
+                                                         header:YES];
                         return;
                     }
                     controller->_archivedIPAsCache = archives;

@@ -292,6 +292,18 @@ int main(void) {
             !LCUpdaterURLCarriesCredentials([NSURL URLWithString:url]),
             [@"clean URL not flagged: " stringByAppendingString:url]);
     }
+    failures += LCCheck(
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/unlock/SECRET99/app.ipa"]) &&
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/dl/token=SECRET99/app.ipa"]) &&
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/dl/app.ipa;secret=SECRET99"]) &&
+        !LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/apps/monkey/app.ipa"]) &&
+        !LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/unlock/__lc_path_sha256=0123abcd/app.ipa"]),
+        @"path credential forms detected, marker/monkey clean");
     failures += LCCheck(!LCUpdaterURLCarriesCredentials(nil),
                         @"missing URL carries no credentials");
 
