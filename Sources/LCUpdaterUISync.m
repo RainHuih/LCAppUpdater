@@ -566,8 +566,11 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    // Reset shows the warning card as its own first section.
-    return _mode == LCSyncPasswordModeReset ? 3 : 2;
+    // Change and Reset show the warning card as their own
+    // first section: both rotate to a new Gist under the new
+    // password and delete the old copy, so other devices stop
+    // syncing until the new password is entered on each.
+    return _mode == LCSyncPasswordModeReenter ? 2 : 3;
 }
 
 // Untitled sections: no default insetGrouped header
@@ -595,7 +598,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
-    NSInteger formSection = _mode == LCSyncPasswordModeReset ? 1 : 0;
+    NSInteger formSection =
+        _mode == LCSyncPasswordModeReenter ? 0 : 1;
     if (section == formSection) {
         // Fields + strength readout (re-enter has no readout).
         return [self fieldCount] +
@@ -606,7 +610,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSInteger formSection = _mode == LCSyncPasswordModeReset ? 1 : 0;
+    NSInteger formSection =
+        _mode == LCSyncPasswordModeReenter ? 0 : 1;
     NSInteger actionSection = formSection + 1;
     if (indexPath.section == actionSection) {
         UITableViewCell *cell =
@@ -626,7 +631,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
         _actionCell = cell;
         return cell;
     }
-    if (_mode == LCSyncPasswordModeReset && indexPath.section == 0) {
+    if (_mode != LCSyncPasswordModeReenter && indexPath.section == 0) {
         UITableViewCell *cell =
             [tableView dequeueReusableCellWithIdentifier:@"syncpwresetwarn"];
         if (!cell) {
@@ -637,29 +642,40 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
         LCSyncStyleCell(cell);
         LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
         NSMutableString *warning = [NSMutableString stringWithString:
-            LCLocalized(
-                @"Resetting writes this device's data under the "
-                 @"new password to a new private Gist and deletes "
-                 @"the old cloud copy. The old cloud copy can no "
-                 @"longer be recovered, and other devices must "
-                 @"enable again with the new password.")];
-        if (!sync.includeTranslation) {
+            _mode == LCSyncPasswordModeChange
+                ? LCLocalized(
+                      @"Changing the password writes the cloud copy "
+                       @"to a new private Gist under the new "
+                       @"password and deletes the old cloud copy. "
+                       @"Other devices will stop syncing until you "
+                       @"enter the new password on each of them.")
+                : LCLocalized(
+                      @"Resetting writes this device's data under the "
+                       @"new password to a new private Gist and deletes "
+                       @"the old cloud copy. The old cloud copy can no "
+                       @"longer be recovered, and other devices must "
+                       @"enable again with the new password.")];
+        if (_mode == LCSyncPasswordModeReset &&
+            !sync.includeTranslation) {
             [warning appendFormat:@"\n%@", LCLocalized(
                 @"Translation settings are excluded on this device, "
                  @"so the cloud translation settings (including API "
                  @"keys) will be deleted unless the saved sync key "
                  @"can still open the old copy.")];
         }
-        if (!sync.includeUIPrefs) {
+        if (_mode == LCSyncPasswordModeReset &&
+            !sync.includeUIPrefs) {
             [warning appendFormat:@"\n%@", LCLocalized(
                 @"UI preferences are excluded on this device, so "
                  @"the cloud UI preferences will be deleted unless "
                  @"the saved sync key can still open the old copy.")];
         }
-        [warning appendFormat:@"\n%@", LCLocalized(
-            @"If the GitHub token now belongs to a different "
-             @"account, a new private Gist is created in that "
-             @"account instead.")];
+        if (_mode == LCSyncPasswordModeReset) {
+            [warning appendFormat:@"\n%@", LCLocalized(
+                @"If the GitHub token now belongs to a different "
+                 @"account, a new private Gist is created in that "
+                 @"account instead.")];
+        }
         LCSyncConfigureWarningCell(cell, warning);
         return cell;
     }
@@ -772,7 +788,8 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
         return NO;
     }
     // Advance to the next field in the form section.
-    NSInteger formSection = _mode == LCSyncPasswordModeReset ? 1 : 0;
+    NSInteger formSection =
+        _mode == LCSyncPasswordModeReenter ? 0 : 1;
     NSInteger fieldCount = [self fieldCount];
     for (NSInteger row = 0; row < fieldCount; row++) {
         UITableViewCell *cell = [self.tableView
@@ -799,7 +816,7 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     NSInteger actionSection =
-        (_mode == LCSyncPasswordModeReset ? 1 : 0) + 1;
+        (_mode == LCSyncPasswordModeReenter ? 0 : 1) + 1;
     if (indexPath.section == actionSection && [self formValid]) {
         [self submit];
     }
@@ -1816,6 +1833,16 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             }
             return;
         }
+        if (success && !needsConfirmation) {
+            // The form's password is now the sync password;
+            // leaving it in the main page fields (typed there
+            // before, or the same string reset to) made
+            // disable + re-enable a one-tap path back into the
+            // cloud copy without re-entering anything. Enable
+            // and merge success already clear these.
+            controller->_password = @"";
+            controller->_confirm = @"";
+        }
         [controller.tableView reloadData];
         if (needsConfirmation) {
             [controller setBusy:YES];
@@ -1887,6 +1914,14 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                 return;
             }
             [controller setBusy:NO];
+            if (success) {
+                // Re-enabling must require typing the password
+                // again, not reuse fields left over from
+                // before the disable.
+                controller->_password = @"";
+                controller->_confirm = @"";
+                [controller.tableView reloadData];
+            }
             LCUpdaterNotifyHaptic(success);
             [controller showMessage:LCSyncMessageText(
                 messageKey,

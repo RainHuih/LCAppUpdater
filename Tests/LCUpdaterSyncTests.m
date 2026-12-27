@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <limits.h>
 #include <stdio.h>
 #import "LCUpdaterSyncCrypto.h"
 #import "LCUpdaterSyncPayload.h"
@@ -964,6 +965,23 @@ static void TestCollectStamp(void) {
     CHECK(LCUpdaterSyncCollectStamp(farFuture, YES, kSyncTestNow) ==
               cap,
           "collect stamp caps far-future record (defer)");
+    // Tampered/migrated meta stamps at the extremes: the
+    // excluded/incomplete/vanished collect branches stamp via
+    // CollectStamp deferral, so t + 1 must neither overflow
+    // (LLONG_MAX) nor stay negative.
+    NSDictionary *maxStamp = @{@"t" : @(LLONG_MAX),
+                               @"d" : @"device-a"};
+    CHECK(LCUpdaterSyncCollectStamp(maxStamp, YES, kSyncTestNow) ==
+              cap,
+          "collect stamp LLONG_MAX record defers to cap");
+    NSDictionary *negativeStamp = @{@"t" : @(-5000),
+                                    @"d" : @"device-a"};
+    CHECK(LCUpdaterSyncCollectStamp(negativeStamp, YES,
+                                    kSyncTestNow) == 1,
+          "collect stamp negative record defers to epoch 1");
+    CHECK(LCUpdaterSyncCollectStamp(negativeStamp, NO,
+                                    kSyncTestNow) == kSyncTestNow,
+          "collect stamp negative record edit stamps now");
     CHECK(LCUpdaterSyncCappedCollectStamp(cap + 1, kSyncTestNow) ==
               cap &&
           LCUpdaterSyncCappedCollectStamp(cap, kSyncTestNow) ==
@@ -1912,6 +1930,20 @@ static void TestSyncHardening20261227(void) {
     CHECK([grafted[@"provider"] isEqualToString:@"openai"] &&
               [grafted[@"futureField"] isEqual:@42],
           "future field preserved, known field not overwritten");
+    // Order singleton grafts like translation/uiPrefs: known
+    // json/repos come from the local winner, unknown future
+    // fields ride through from the remote value.
+    NSDictionary *orderGrafted =
+        LCUpdaterSyncValueByPreservingUnknownFields(
+            @{@"json" : @[ @"a" ], @"repos" : @[]},
+            @{@"json" : @[ @"b" ],
+              @"repos" : @[ @"c" ],
+              @"futureOrderField" : @[ @"x" ]},
+            [NSSet setWithArray:@[ @"json", @"repos" ]]);
+    CHECK([orderGrafted[@"json"] isEqual:@[ @"a" ]] &&
+              [orderGrafted[@"repos"] isEqual:@[]] &&
+              [orderGrafted[@"futureOrderField"] isEqual:@[ @"x" ]],
+          "order future field grafted, known lists not overwritten");
 
     // Dictionary keys carrying credentials are stripped;
     // innocent keys survive.
