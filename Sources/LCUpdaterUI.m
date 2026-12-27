@@ -10043,7 +10043,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // Generic sheet up (not the manager root): clear its
     // bottom-button row instead of the capsule behind it.
     UIViewController *topPresented =
-        LCUpdaterToastTopPresentedController(hostView);
+        LCUpdaterToastTopPresentedController(hostView.window);
     UIView *sheetView = topPresented &&
         ![topPresented isKindOfClass:[UISearchController class]] &&
         ![topPresented.restorationIdentifier
