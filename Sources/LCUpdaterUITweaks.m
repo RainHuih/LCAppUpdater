@@ -7350,7 +7350,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
             [spinner startAnimating];
             cell.accessoryView = spinner;
-            cell.detailTextLabel.text = LCLocalized(@"Checking for Updates");
+            cell.detailTextLabel.text = nil;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else {
             cell.accessoryView = nil;
@@ -7470,8 +7470,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = LCLocalized(@"Unlink");
-        cell.detailTextLabel.text =
-            LCLocalized(@"Remove the update source binding");
+        cell.detailTextLabel.text = nil;
         return cell;
     }
     LCUpdaterStyleManageCell(cell, _source ? @"arrow.triangle.2.circlepath" : @"plus.circle",
@@ -7499,8 +7498,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterStyleManageCell(cell, @"doc.text",
                              [UIColor systemBlueColor], [UIColor systemBlueColor]);
     cell.textLabel.text = @"GitHub";
-    cell.detailTextLabel.text = _source.repo;
-    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    // No repo subtitle: Current Update Source above
+    // already names it (Hui 2026-12-28).
+    cell.detailTextLabel.text = nil;
     return cell;
 }
 - (UITableViewCell *)moreCellForTableView:(UITableView *)tableView {
@@ -7540,8 +7540,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageInfoEnableSwitch:
             symbol = @"power";
             title = LCLocalized(@"Enabled");
-            detail = _item.isEnabled
-                ? LCLocalized(@"Enabled") : LCLocalized(@"Disabled");
+            // Switch itself shows the state; no subtitle.
+            detail = nil;
             break;
         case LCUpdaterTweakManageInfoVersion: {
             symbol = @"tag";
@@ -7580,7 +7580,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageInfoFolderCount:
             symbol = @"square.grid.2x2";
             title = LCLocalized(@"Tweaks Inside");
-            detail = LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)_folderCount);
+            detail = [NSString stringWithFormat:@"%lu",
+                      (unsigned long)_folderCount];
             break;
     }
     LCUpdaterStyleManageCell(cell, symbol, [UIColor secondaryLabelColor], [UIColor labelColor]);

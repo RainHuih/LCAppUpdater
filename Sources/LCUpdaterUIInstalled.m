@@ -4303,14 +4303,19 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     cell.textLabel.text = title;
     LCUpdaterSourceDisplayIdentity *bindingIdentity =
         LCUpdaterDisplayIdentityForBinding(_binding, _displayMap);
+    // Change/Unlink carry no visible subtitle: the repo
+    // already shows on Current (and Reinstall) above
+    // (Hui 2026-12-28). Identity stays in the
+    // accessibility label only.
     NSString *visibleDetail = searchRow
         ? LCLocalized(@"Search all of GitHub by bundle ID and app name.")
         : (row == LCUpdaterManageSourceBind
         ? LCLocalized(@"Choose a source or enter a repository/URL manually.")
-        : (bindingIdentity.wideDisplayName ?: @""));
+        : nil);
     NSString *accessibleDetail = (searchRow || row == LCUpdaterManageSourceBind)
         ? visibleDetail
-        : (bindingIdentity.accessibleLabel ?: visibleDetail);
+        : (bindingIdentity.accessibleLabel
+               ?: bindingIdentity.wideDisplayName);
     cell.selectionStyle = (searchRow && _searchingGitHub)
         ? UITableViewCellSelectionStyleNone
         : UITableViewCellSelectionStyleDefault;
