@@ -483,8 +483,8 @@ static void TestMerge(void) {
 
 static void TestSanitize(void) {
     NSDictionary *dirty = @{
-        @"kind" : @"source",
-        @"id" : @"s1",
+        @"kind" : @"binding",
+        @"id" : @"com.example.app",
         @"updatedAt" : @(kSyncTestNow - 100),
         @"deviceId" : @"device-a",
         @"token" : @"top-level-secret",
