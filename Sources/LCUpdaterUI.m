@@ -9488,7 +9488,7 @@ static UIView *LCUpdaterToastHostView(UIView *hostView) {
 /// Topmost presented controller in the window, or nil
 /// when nothing is presented above the root.
 static UIViewController *LCUpdaterToastTopPresentedController(
-        UIView *window) {
+        UIWindow *window) {
     UIViewController *root = window.rootViewController;
     UIViewController *top = root;
     while (top.presentedViewController) {

@@ -1475,7 +1475,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         _cellVMSnapshot == _snapshot &&
         _cellVMDisplayMap == _displayMap) {
         id slot = _cellVMs[row];
-        if ([slot isKindOfClass:[LCUpdaterBrowseCellVM class]]) {
+        if (slot != [NSNull null]) {
             return slot;
         }
     }
