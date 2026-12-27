@@ -2001,10 +2001,8 @@ static NSString *LCUpdaterIndexBundleForDeclared(
     // never be sent (a compliant server answers 200, a lax one
     // may splice versions), so fall through to Last-Modified.
     NSString *usableETag = LCUpdaterRangeUsableETag(download.multiETag);
-    NSString *validator = usableETag.length
-        ? usableETag : download.multiLastModified;
-    if (validator.length) {
-        [request setValue:validator forHTTPHeaderField:@"If-Range"];
+    if (usableETag.length) {
+        [request setValue:usableETag forHTTPHeaderField:@"If-Range"];
     }
     return request;
 }
@@ -2023,11 +2021,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     });
     if (!LCUpdaterHTTPRedirectAllowed(
             response.URL ?: task.originalRequest.URL,
-            request.URL)) {
-        // A public download must not bounce cross-host at a
-        // private / loopback target or downgrade cross-host;
-        // the loopback plaintext exemption is for the
-        // user-configured initial URL only (SSRF).
+            request.URL) ||
+        !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
+        // A public download must not bounce at a private /
+        // loopback target, downgrade https -> http, or land
+        // on a public name that resolves into the LAN (DNS
+        // rebinding); the loopback plaintext exemption is
+        // for the user-configured initial URL only (SSRF).
         if (download) {
             dispatch_sync(_queue, ^{
                 download.finishError = LCUpdaterDownloadErrorWithKey(@"Download unavailable", nil);
@@ -2049,9 +2049,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     NSMutableURLRequest *next = [request mutableCopy];
     if (download) {
-        // Apply the policy's resolved URL, not just its verdict:
-        // an https -> http redirect is upgraded back to https
-        // (loopback exempt), never followed in cleartext.
+        // Apply the policy's resolved URL, not just its
+        // verdict (https -> http hops were refused above;
+        // this normalizes the surviving hop).
         LCUpdaterDownloadURLPolicyResult *policy =
             LCUpdaterEvaluateArchiveDownloadURL(request.URL, download.sourceURL, download.sourceIsGitHub);
         if (policy.resolvedURL) {
@@ -2089,13 +2089,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
                    attributes:@{NSFilePosixPermissions: @(0700)}
                         error:nil];
-    // Tighten only a real directory leaf, never a symlink target.
+    // The journal directory itself must be a real
+    // directory: a planted symlink leaf would redirect
+    // every resume blob/partial write and read outside
+    // Caches. Refuse (nil) instead of following it;
+    // callers fail the pause/resume, never the target.
     struct stat dirStat;
-    if (lstat(dir.fileSystemRepresentation, &dirStat) == 0 &&
-        S_ISDIR(dirStat.st_mode)) {
-        [fm setAttributes:@{NSFilePosixPermissions: @(0700)}
-             ofItemAtPath:dir error:nil];
+    if (lstat(dir.fileSystemRepresentation, &dirStat) != 0 ||
+        !S_ISDIR(dirStat.st_mode)) {
+        LCUpdaterLog(
+            @"Resume directory is not a real directory; "
+            @"refusing to use it");
+        return nil;
     }
+    [fm setAttributes:@{NSFilePosixPermissions: @(0700)}
+         ofItemAtPath:dir error:nil];
     return dir;
 }
 
@@ -2309,6 +2317,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         archived.filePath = path;
         archived.fileName = name;
         archived.size = (int64_t)fileStat.st_size;
+        archived.fileInode = (uint64_t)fileStat.st_ino;
+        archived.fileMtimeSec =
+            (int64_t)fileStat.st_mtimespec.tv_sec;
+        archived.fileMtimeNsec =
+            (int64_t)fileStat.st_mtimespec.tv_nsec;
         archived.modifiedDate = [NSDate dateWithTimeIntervalSince1970:
             (NSTimeInterval)fileStat.st_mtimespec.tv_sec +
             (NSTimeInterval)fileStat.st_mtimespec.tv_nsec / 1000000000.0];
@@ -5825,6 +5838,39 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 /// Start the URLSession task for a download. Must be called on _queue.
 - (void)startTaskForDownload:(LCUpdaterAppDownload *)download resumeData:(nullable NSData *)resumeData {
+    // DNS-rebinding SSRF on the FIRST hop: the download URL
+    // is source-controlled, so a public-named download host
+    // that is not the configured source's own host must
+    // resolve only to public addresses. The source's own
+    // host stays exempt (a configured LAN source may serve
+    // its own downloads), as do IP literals (judged by the
+    // archive policy). Resume data carries its original
+    // request and is exempt here; its redirects are not.
+    if (!resumeData.length && download.multiTotalBytes == 0) {
+        NSURL *effective =
+            [self effectiveDownloadURLForDownload:download];
+        NSString *downloadHost =
+            effective.host.lowercaseString ?: @"";
+        NSString *sourceHost =
+            download.sourceURL.host.lowercaseString ?: @"";
+        while ([downloadHost hasSuffix:@"."]) {
+            downloadHost = [downloadHost
+                substringToIndex:downloadHost.length - 1];
+        }
+        while ([sourceHost hasSuffix:@"."]) {
+            sourceHost = [sourceHost
+                substringToIndex:sourceHost.length - 1];
+        }
+        if (downloadHost.length &&
+            ![downloadHost isEqualToString:sourceHost] &&
+            !LCUpdaterURLHostResolvesOnlyPublic(effective)) {
+            [self completeDownload:download
+                   archivedFileURL:nil
+                             error:LCUpdaterDownloadErrorWithKey(
+                                 @"Download unavailable", nil)];
+            return;
+        }
+    }
     LCUpdaterArchiveIdentity *identity = [self identityForDownload:download];
     NSString *provenanceKey = [self provenanceKeyForIdentity:identity];
     if (!identity.isValid || provenanceKey.length == 0) {
@@ -5871,8 +5917,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     if (!resumeData.length && download.multiTotalBytes > 0 &&
         download.multiPartialPath.length) {
-        if (!LCUpdaterRangeUsableETag(download.multiETag).length &&
-            !download.multiLastModified.length) {
+        if (!LCUpdaterRangeUsableETag(download.multiETag).length) {
             // Partial assembled without a usable validator
             // (pre-fix record, weak-ETag-only, or a probe that
             // captured none): its chunks
@@ -6032,7 +6077,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // stored state and If-Range all see only a strong ETag or
     // Last-Modified. Weak-only therefore goes single-connection.
     eTag = LCUpdaterRangeUsableETag(eTag);
-    if (!eTag.length && !lastModified.length) {
+    if (!eTag.length) {
         // No validator: chunks could splice two versions of a
         // same-size resource replaced mid-download. Ranges are
         // only a speed-up; without proof of one version the
@@ -6048,6 +6093,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSArray<LCUpdaterRangeChunk *> *chunks = LCUpdaterRangeDownloadPlan(totalBytes);
     NSString *dir = [self ensureResumeDataDirectory];
     NSFileManager *fm = [NSFileManager defaultManager];
+    if (!dir) {
+        [self startSingleTaskForDownload:download resumeData:nil
+                           provenanceKey:[self provenanceKeyForIdentity:
+                                              [self identityForDownload:download]]
+                             redactedURL:NO];
+        return;
+    }
     NSString *fileName = [[NSUUID UUID].UUIDString
         stringByAppendingString:@".multipart"];
     NSString *path = [dir stringByAppendingPathComponent:fileName];
@@ -6942,8 +6994,22 @@ didReceiveResponse:(NSURLResponse *)response
 
 #pragma mark - Resume data (Caches, UUID files)
 
+/// Resume file names are UUID basenames we minted. Anything
+/// else — a path, "..", a separator — is refused here, at
+/// the one place names become paths, so a crafted journal
+/// record can never read/write/delete outside the resume
+/// directory through any caller.
 - (NSString *)resumeFilePathForFileName:(NSString *)fileName {
-    return [[self resumeDataDirectory] stringByAppendingPathComponent:fileName];
+    if (!fileName.length ||
+        ![fileName isEqualToString:fileName.lastPathComponent] ||
+        [fileName isEqualToString:@"."] ||
+        [fileName isEqualToString:@".."] ||
+        [fileName containsString:@"/"] ||
+        [fileName containsString:@"\\"]) {
+        return nil;
+    }
+    return [[self resumeDataDirectory]
+        stringByAppendingPathComponent:fileName];
 }
 
 /// Persist one resume blob + its redacted map entry. Returns NO
@@ -6958,13 +7024,22 @@ didReceiveResponse:(NSURLResponse *)response
         LCUpdaterLog(@"Download pause kept no resume data (credential-bearing URL): %@ %@", download.appName, download.version);
         return NO;
     }
-    [self ensureResumeDataDirectory];
+    if (![self ensureResumeDataDirectory]) {
+        [self clearResumeDataForDownload:download];
+        download.resumeFileName = nil;
+        return NO;
+    }
     NSString *fileName = download.resumeFileName;
     if (!fileName.length) {
         fileName = [[NSUUID UUID].UUIDString stringByAppendingString:@".resume"];
         download.resumeFileName = fileName;
     }
     NSString *path = [self resumeFilePathForFileName:fileName];
+    if (!path) {
+        [self clearResumeDataForDownload:download];
+        download.resumeFileName = nil;
+        return NO;
+    }
     NSError *writeError = nil;
     if (![data writeToFile:path
                    options:NSDataWritingAtomic |
@@ -7017,17 +7092,44 @@ didReceiveResponse:(NSURLResponse *)response
     }
     NSString *path =
         [self resumeFilePathForFileName:download.resumeFileName];
-    // Resume blobs are small plists we wrote ourselves. A
-    // symlinked or oversized leaf is not ours: never load it
-    // into memory or hand it to the session.
-    struct stat resumeStat;
-    if (lstat(path.fileSystemRepresentation, &resumeStat) != 0 ||
-        !S_ISREG(resumeStat.st_mode) ||
-        resumeStat.st_size <= 0 ||
-        resumeStat.st_size > 16 * 1024 * 1024) {
+    if (!path) {
         return nil;
     }
-    return [NSData dataWithContentsOfFile:path];
+    // Resume blobs are small plists we wrote ourselves. A
+    // symlinked or oversized leaf is not ours: open the
+    // exact inode no-follow and read from the fd, so a
+    // swap between check and read cannot substitute the
+    // blob handed to the session.
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return nil;
+    }
+    struct stat resumeStat;
+    NSData *data = nil;
+    if (fstat(fd, &resumeStat) == 0 &&
+        S_ISREG(resumeStat.st_mode) &&
+        resumeStat.st_size > 0 &&
+        resumeStat.st_size <= 16 * 1024 * 1024) {
+        NSMutableData *buffer = [NSMutableData
+            dataWithLength:(NSUInteger)resumeStat.st_size];
+        NSUInteger readTotal = 0;
+        while (readTotal < buffer.length) {
+            ssize_t count = read(
+                fd,
+                (uint8_t *)buffer.mutableBytes + readTotal,
+                buffer.length - readTotal);
+            if (count <= 0) {
+                break;
+            }
+            readTotal += (NSUInteger)count;
+        }
+        if (readTotal == buffer.length) {
+            data = buffer;
+        }
+    }
+    close(fd);
+    return data;
 }
 
 - (void)clearResumeMapEntryForDownload:(LCUpdaterAppDownload *)download {
@@ -7085,8 +7187,11 @@ didReceiveResponse:(NSURLResponse *)response
 }
 
 - (void)clearResumeDataForDownload:(LCUpdaterAppDownload *)download {
-    if (download.resumeFileName.length) {
-        [[NSFileManager defaultManager] removeItemAtPath:[self resumeFilePathForFileName:download.resumeFileName] error:nil];
+    NSString *path = [self
+        resumeFilePathForFileName:download.resumeFileName];
+    if (path) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:path error:nil];
     }
     [self clearResumeMapEntryForDownload:download];
 }
@@ -7198,6 +7303,9 @@ didReceiveResponse:(NSURLResponse *)response
     // in it (blobs written before 0700/0600 + protection
     // existed) before anything reads them back.
     NSString *resumeDir = [self ensureResumeDataDirectory];
+    if (!resumeDir) {
+        return; // symlinked journal dir: restore nothing
+    }
     for (NSString *name in [[NSFileManager defaultManager]
              contentsOfDirectoryAtPath:resumeDir error:nil] ?: @[]) {
         if ([name isEqualToString:name.lastPathComponent]) {
@@ -7334,6 +7442,12 @@ didReceiveResponse:(NSURLResponse *)response
             BOOL multiValid = plan.count > 0 &&
                 chunkBytes == LCUpdaterRangeDownloadChunkBytes &&
                 completedRaw != nil && partialIsRegular &&
+                // Completed chunks are only resumable under
+                // a strong ETag: a record without one (or
+                // Last-Modified only) cannot prove the
+                // remaining chunks are the same version.
+                LCUpdaterRangeUsableETag(
+                    LCSafeString(multi[@"etag"])).length > 0 &&
                 [(NSNumber *)attrs[NSFileSize] longLongValue] == total;
             if (multiValid) {
                 for (id entry in completedRaw) {
@@ -7638,6 +7752,23 @@ didFinishDownloadingToURL:(NSURL *)location {
         download.stagedPath = nil;
         download.verifying = NO;
         LCUpdaterLog(@"Staged download dropped (no longer downloading): %@ %@", download.appName, download.version);
+        return;
+    }
+    // Re-judge the staged bytes themselves: the structural
+    // check in stageFinishedFileAtPath: ran on the pre-move
+    // path, and a swap between that check and the move
+    // would otherwise commit unverified bytes under this
+    // identity (declared SHA is only enforced when present).
+    if (!LCUpdaterFileLooksLikeIPAArchive(staged)) {
+        LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);
+        download.stagedPath = nil;
+        download.verifying = NO;
+        download.finishError =
+            LCUpdaterDownloadErrorWithKey(
+                @"The download is not a valid IPA file (it may be a login or error page). Not saved.",
+                nil);
+        [self completeDownload:download archivedFileURL:nil
+                         error:download.finishError];
         return;
     }
     LCUpdaterArchiveIdentity *identity = [self identityForDownload:download];

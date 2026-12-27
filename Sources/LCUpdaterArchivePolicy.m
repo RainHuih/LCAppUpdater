@@ -875,6 +875,58 @@ static int LCUpdaterZipRangeCompare(const void *a, const void *b) {
     return sa < sb ? -1 : (sa > sb ? 1 : 0);
 }
 
+/// One ZIP entry name as an extraction target. Rejects
+/// empty/absolute names, backslashes (a separator to some
+/// extractors), control bytes, and "." / ".." / empty
+/// components — anything that could land outside the
+/// extraction root or alias another entry's path.
+static BOOL LCUpdaterZipEntryNameIsSafe(const uint8_t *name,
+                                        uint16_t nameLength) {
+    if (!name || nameLength == 0 || name[0] == '/') {
+        return NO;
+    }
+    NSUInteger componentStart = 0;
+    for (NSUInteger i = 0; i <= nameLength; i++) {
+        uint8_t c = i < nameLength ? name[i] : (uint8_t)'/';
+        if (c == '\\' || c < 0x20 || c == 0x7F) {
+            return NO;
+        }
+        if (c == '/') {
+            NSUInteger componentLength = i - componentStart;
+            BOOL trailingSlash = i == nameLength &&
+                nameLength > 0 && name[nameLength - 1] == '/';
+            if (componentLength == 0 && !trailingSlash) {
+                return NO; // "//" or a leading slash
+            }
+            if ((componentLength == 1 &&
+                 name[componentStart] == '.') ||
+                (componentLength == 2 &&
+                 name[componentStart] == '.' &&
+                 name[componentStart + 1] == '.')) {
+                return NO;
+            }
+            componentStart = i + 1;
+        }
+    }
+    return YES;
+}
+
+/// ASCII-lowercased copy of an entry name (or one path
+/// component) for duplicate / app-root comparison: the
+/// destination volume is case-insensitive, so "A.plist"
+/// and "a.plist" are one extraction target.
+static NSData *LCUpdaterZipLowercasedBytes(const uint8_t *bytes,
+                                           NSUInteger length) {
+    NSMutableData *out = [NSMutableData dataWithLength:length];
+    uint8_t *target = out.mutableBytes;
+    for (NSUInteger i = 0; i < length; i++) {
+        uint8_t c = bytes[i];
+        target[i] = (c >= 'A' && c <= 'Z')
+            ? (uint8_t)(c - 'A' + 'a') : c;
+    }
+    return out;
+}
+
 BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
     if (![path isKindOfClass:[NSString class]] || !path.length) {
         return NO;
@@ -977,6 +1029,10 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         return NO;
     }
     BOOL foundPayloadApp = NO;
+    NSData *payloadAppRoot = nil;
+    NSMutableSet<NSData *> *seenEntryNames =
+        [NSMutableSet set];
+    uint64_t totalNameBytes = 0;
     uint64_t offset = cdOffset;
     uint64_t parsed = 0;
     // Local ranges must not overlap each other: two CD
@@ -1093,6 +1149,48 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             return NO;
         }
         const uint8_t *name = (const uint8_t *)nameData.bytes;
+        // Extraction-target safety for EVERY entry, not
+        // just the app plist: traversal names, symlink /
+        // special-file types, duplicates, and a second
+        // Payload/*.app root are all refused here, before
+        // the archive can be staged or reused.
+        totalNameBytes += nameLength;
+        if (totalNameBytes > 64 * 1024 * 1024 ||
+            !LCUpdaterZipEntryNameIsSafe(name, nameLength)) {
+            free(ranges);
+            close(fd);
+            return NO;
+        }
+        {
+            // Unix mode rides in the high half of the
+            // external attributes when the creator host is
+            // Unix (3); some writers stamp it regardless.
+            // A present file type must be regular or
+            // directory: symlink (0120000), fifo, socket
+            // and device entries extract as escapes or
+            // traps, never as app content.
+            uint16_t madeBy = LCUpdaterZipLE16(header + 4);
+            uint32_t externalAttrs =
+                LCUpdaterZipLE32(header + 38);
+            uint32_t unixMode = externalAttrs >> 16;
+            uint32_t fileType = unixMode & 0170000;
+            if ((madeBy >> 8) == 3 || unixMode != 0) {
+                if (fileType != 0 && fileType != 0100000 &&
+                    fileType != 0040000) {
+                    free(ranges);
+                    close(fd);
+                    return NO;
+                }
+            }
+            NSData *nameKey =
+                LCUpdaterZipLowercasedBytes(name, nameLength);
+            if ([seenEntryNames containsObject:nameKey]) {
+                free(ranges);
+                close(fd);
+                return NO; // duplicate extraction target
+            }
+            [seenEntryNames addObject:nameKey];
+        }
         uint64_t rangeEnd = 0;
         if (!LCUpdaterZipLocalHeaderMatches(
                 fd, cdOffset, localOffset, name, nameLength,
@@ -1103,7 +1201,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             close(fd);
             return NO;
         }
-        if (!foundPayloadApp && nameLength > 12 &&
+        if (nameLength > 12 &&
             memcmp(name, "Payload/", 8) == 0) {
             const uint8_t *component = name + 8;
             NSUInteger componentLength = nameLength - 8;
@@ -1116,6 +1214,19 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             if (componentLength > 4 &&
                 memcmp(component + componentLength - 4,
                        ".app", 4) == 0) {
+                // Exactly one app root: a second
+                // Payload/*.app makes which bundle the
+                // installer picks (and which identity was
+                // verified) ambiguous.
+                NSData *rootKey = LCUpdaterZipLowercasedBytes(
+                    component, componentLength);
+                if (payloadAppRoot &&
+                    ![payloadAppRoot isEqualToData:rootKey]) {
+                    free(ranges);
+                    close(fd);
+                    return NO;
+                }
+                payloadAppRoot = rootKey;
                 foundPayloadApp = YES;
             }
         }
@@ -1207,6 +1318,11 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
                         entryWithPath:existing.path
                              groupKey:existing.groupKey
                                  size:entry.size];
+                // The merged entry deletes the existing
+                // path, so it carries that scan identity.
+                merged.fileInode = existing.fileInode;
+                merged.fileMtimeSec = existing.fileMtimeSec;
+                merged.fileMtimeNsec = existing.fileMtimeNsec;
                 entryByKey[key] = merged;
                 [entries replaceObjectAtIndex:
                     [entries indexOfObjectIdenticalTo:existing]

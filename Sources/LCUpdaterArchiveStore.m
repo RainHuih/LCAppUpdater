@@ -25,6 +25,23 @@ static NSError *LCUpdaterArchiveStoreError(NSString *message) {
                                code:LCUpdaterArchiveStoreErrorGeneric
                            userInfo:@{NSLocalizedDescriptionKey: message ?: @"archive store error"}];
 }
+/// Durability barrier for one fd (file or directory):
+/// F_FULLFSYNC where the platform offers it (plain fsync
+/// on Darwin does not guarantee the data reached the
+/// platter), fsync elsewhere. Commit must not publish an
+/// index record for bytes a power loss can still take.
+static BOOL LCUpdaterArchiveStoreSyncFD(int fd) {
+    if (fd < 0) {
+        return NO;
+    }
+#if defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) {
+        return YES;
+    }
+#endif
+    return fsync(fd) == 0;
+}
+
 static NSError *LCUpdaterArchiveStoreSHAError(NSString *message) {
     return [NSError errorWithDomain:LCUpdaterArchiveStoreErrorDomain
                                code:LCUpdaterArchiveStoreErrorSHAMismatch
@@ -549,7 +566,36 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     if (!LCUpdaterPathIsContainedInDirectory(path, self.archiveDirectory, YES)) {
         return nil;
     }
-    return LCSHA256HexOfFileAtPath(path);
+    // Hash the exact inode opened no-follow, then require
+    // that inode to still be the leaf: hashing by path let
+    // a swap between the containment check and the open
+    // verify one file while the install/reuse path later
+    // read another (install TOCTOU).
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return nil;
+    }
+    struct stat info;
+    memset(&info, 0, sizeof(info));
+    NSString *sha = nil;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size > 0) {
+        sha = LCSHA256HexOfFileDescriptor(fd);
+    }
+    struct stat leaf;
+    memset(&leaf, 0, sizeof(leaf));
+    BOOL stillLeaf = sha.length &&
+        lstat(path.fileSystemRepresentation, &leaf) == 0 &&
+        S_ISREG(leaf.st_mode) &&
+        leaf.st_dev == info.st_dev &&
+        leaf.st_ino == info.st_ino &&
+        leaf.st_size == info.st_size &&
+        leaf.st_mtimespec.tv_sec == info.st_mtimespec.tv_sec &&
+        leaf.st_mtimespec.tv_nsec ==
+            info.st_mtimespec.tv_nsec;
+    close(fd);
+    return stillLeaf ? sha : nil;
 }
 
 - (LCUpdaterArchiveLookupResult *)lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
@@ -819,7 +865,23 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     // hash read itself may move atime/ctime). Any write or
     // utimens mtime-reset after this point moves ctime.
     struct stat hashedStat = leafStat;
+    // The staged bytes must be durable before the rename
+    // publishes them: a crash after rename + index write
+    // otherwise leaves a slot whose recorded SHA names
+    // bytes that never reached disk (zero-filled or
+    // truncated on recovery, yet indexed as verified).
+    BOOL stagedSynced = leafIsHashed &&
+        LCUpdaterArchiveStoreSyncFD(stagedFd);
     close(stagedFd);
+    if (leafIsHashed && !stagedSynced) {
+        if (!parentIsRoot) { close(parentFd); }
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreError(
+                @"staged archive could not be synced to disk");
+        }
+        return NO;
+    }
     if (!leafIsHashed) {
         if (!parentIsRoot) { close(parentFd); }
         close(rootFd);
@@ -907,7 +969,13 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         }
         return NO;
     }
-    if (!parentIsRoot) { close(parentFd); }
+    // Sync the source directory so the staged name's
+    // removal is durable with the rename; the destination
+    // directory is synced below, before indexing.
+    if (!parentIsRoot) {
+        LCUpdaterArchiveStoreSyncFD(parentFd);
+        close(parentFd);
+    }
     // The published entry must be the hashed inode. If a
     // swap landed between the recheck and the rename,
     // trash the published entry (only while it is still
@@ -984,6 +1052,28 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         publishedAfter.st_mtimespec.tv_nsec ==
             hashedStat.st_mtimespec.tv_nsec;
     if (publishedFd >= 0) { close(publishedFd); }
+    if (publishedStillHashed &&
+        !LCUpdaterArchiveStoreSyncFD(rootFd)) {
+        // The rename itself is not durable: indexing now
+        // could leave a record naming a slot that vanishes
+        // (or reverts to the previous archive) on power
+        // loss. Discard the published entry instead.
+        struct stat trashCheck;
+        memset(&trashCheck, 0, sizeof(trashCheck));
+        if (fstatat(rootFd, slot.fileSystemRepresentation,
+                    &trashCheck, AT_SYMLINK_NOFOLLOW) == 0 &&
+            trashCheck.st_dev == info.st_dev &&
+            trashCheck.st_ino == info.st_ino) {
+            unlinkat(rootFd, slot.fileSystemRepresentation, 0);
+            LCUpdaterArchiveStoreSyncFD(rootFd);
+        }
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreError(
+                @"published archive could not be synced to disk");
+        }
+        return NO;
+    }
     if (!publishedStillHashed) {
         struct stat trashCheck;
         memset(&trashCheck, 0, sizeof(trashCheck));

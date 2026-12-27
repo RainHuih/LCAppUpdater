@@ -61,6 +61,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 @property (nonatomic, copy) NSString *filePath;
 @property (nonatomic, copy) NSString *fileName;
 @property (nonatomic, assign) int64_t size;
+/// Scan-time file identity (inode + exact mtime). Prune /
+/// clear-all deletes bind to this snapshot: a file swapped
+/// in at the same path after the scan is a different
+/// archive that no retention decision ever judged, and
+/// must be kept, not deleted under the old file's verdict.
+@property (nonatomic, assign) uint64_t fileInode;
+@property (nonatomic, assign) int64_t fileMtimeSec;
+@property (nonatomic, assign) int64_t fileMtimeNsec;
 @property (nonatomic, strong, nullable) NSDate *modifiedDate;
 @property (nonatomic, copy, nullable) NSString *bundleIdentifier;
 /// Human-readable origin derived from the index canonical source

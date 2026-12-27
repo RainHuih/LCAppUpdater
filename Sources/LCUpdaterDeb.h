@@ -21,6 +21,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterDebError) {
     LCUpdaterDebErrorNoDylib,
 };
 
+/// Proven .deb identity from its control member. Extraction
+/// refuses a package whose identity cannot be proven:
+/// exactly one debian-binary ("2.0"), one control.tar[.gz]
+/// and one data.tar[.gz] member, a control file with a
+/// well-formed Package / Version and an Architecture this
+/// device class can load (iphoneos-arm64 / iphoneos-arm /
+/// all). A bare ar+tar blob renamed .deb is not a .deb.
+@interface LCUpdaterDebIdentity : NSObject
+@property (nonatomic, copy, readonly) NSString *package;
+@property (nonatomic, copy, readonly) NSString *version;
+@property (nonatomic, copy, readonly) NSString *architecture;
+@end
+
+LCUpdaterDebIdentity * _Nullable LCUpdaterDebReadIdentity(
+    NSData *debData, NSError **error);
+
 /// Extracts every *.dylib from the .deb's data.tar[.gz] member into a fresh
 /// temporary directory. Returns the extracted dylib file paths (sorted by
 /// file name), or nil with *error set. The caller owns the directory and

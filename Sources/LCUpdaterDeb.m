@@ -10,6 +10,15 @@
 #import <sys/stat.h>
 
 NSString * const LCUpdaterDebErrorDomain = @"LCAppUpdater.Deb";
+
+@interface LCUpdaterDebIdentity ()
+@property (nonatomic, copy, readwrite) NSString *package;
+@property (nonatomic, copy, readwrite) NSString *version;
+@property (nonatomic, copy, readwrite) NSString *architecture;
+@end
+
+@implementation LCUpdaterDebIdentity
+@end
 // A01/A09: hard caps so a malicious .deb cannot exhaust memory/disk.
 // The whole-file cap (member cap + ar/control slack, matching the
 // capped asset download) also bounds callers that read a local
@@ -102,7 +111,14 @@ static BOOL LCDebParseNameNumber(NSString *text, long long *outValue) {
     return YES;
 }
 
-static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
+/// All ar members by normalized name. Duplicate member
+/// names are corrupt: two data.tar members would make
+/// which payload installs depend on walk order, and a
+/// second control member could shadow the identity the
+/// first one proved. Trailing bytes after the last member
+/// are likewise refused.
+static NSDictionary<NSString *, NSData *> * _Nullable
+LCDebMembers(NSData *debData, NSError **error) {
     const uint8_t *bytes = debData.bytes;
     NSUInteger length = debData.length;
     static const char kArMagic[] = "!<arch>\n";
@@ -115,6 +131,8 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
     }
     NSUInteger offset = 8;
     NSData *gnuNameTable = nil;
+    NSMutableDictionary<NSString *, NSData *> *members =
+        [NSMutableDictionary dictionary];
     while (offset + 60 <= length) {
         const uint8_t *header = bytes + offset;
         if (header[58] != '`' || header[59] != '\n') {
@@ -210,26 +228,55 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
                          length:(NSUInteger)size - (dataOffset - (offset + 60))
                    freeWhenDone:NO];
         if ([name isEqualToString:@"//"]) {
+            if (gnuNameTable) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
             gnuNameTable = memberData;
-        } else if ([name isEqualToString:@"data.tar.gz"] || [name isEqualToString:@"data.tar"]) {
-            return memberData;
-        } else if ([name hasPrefix:@"data.tar."]) {
+        } else if ([name hasPrefix:@"data.tar."] &&
+                   ![name isEqualToString:@"data.tar.gz"] &&
+                   ![name isEqualToString:@"data.tar"]) {
             if (error) {
                 *error = LCDebError(LCUpdaterDebErrorUnsupportedCompression,
                                     @"This .deb uses an unsupported data compression (only data.tar.gz and data.tar are supported).");
             }
             return nil;
+        } else if ([name hasPrefix:@"control.tar."] &&
+                   ![name isEqualToString:@"control.tar.gz"] &&
+                   ![name isEqualToString:@"control.tar"]) {
+            if (error) {
+                *error = LCDebError(LCUpdaterDebErrorUnsupportedCompression,
+                                    @"This .deb uses an unsupported data compression (only data.tar.gz and data.tar are supported).");
+            }
+            return nil;
+        } else {
+            if (members[name]) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
+            members[name] = memberData;
         }
         offset = offset + 60 + (NSUInteger)size;
         if (offset % 2 != 0) {
             offset += 1;
         }
     }
-    if (error) {
-        *error = LCDebError(LCUpdaterDebErrorNoDataMember,
-                            @"The .deb file is missing its data archive.");
+    if (offset != length) {
+        if (error) {
+            *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                @"Corrupt .deb file.");
+        }
+        return nil;
     }
-    return nil;
+    return members;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +554,19 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
                 name = shortName;
             }
         }
+        if ((typeflag == '1' || typeflag == '2') &&
+            [name.lowercaseString hasSuffix:@".dylib"]) {
+            // A .dylib that is a hardlink/symlink entry
+            // names bytes outside this archive (or another
+            // entry's): which code installs would depend on
+            // the extractor, so the package is refused.
+            if (error) {
+                *error = LCDebError(
+                    LCUpdaterDebErrorCorruptArchive,
+                    @"Corrupt .deb file.");
+            }
+            return nil;
+        }
         if (typeflag == 'x') {
             // Pax extended header: path/size overrides for the
             // next entry (bsdtar writes these for long names;
@@ -597,6 +657,249 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
     return extracted;
 }
 
+
+/// The `control` file's bytes from a control tar, or nil.
+/// Exactly one regular ./control (or control) entry: a
+/// second one, or a symlink/hardlink standing in for it,
+/// makes the identity ambiguous and is refused.
+static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
+    const uint8_t *bytes = tarData.bytes;
+    NSUInteger length = tarData.length;
+    NSUInteger offset = 0;
+    NSData *found = nil;
+    NSString *pendingLongName = nil;
+    while (offset + 512 <= length) {
+        const uint8_t *header = bytes + offset;
+        BOOL allZero = YES;
+        for (NSUInteger i = 0; i < 512; i++) {
+            if (header[i] != 0) {
+                allZero = NO;
+                break;
+            }
+        }
+        if (allZero) {
+            break;
+        }
+        long long size = LCDebOctal(header + 124, 12);
+        if (size < 0 || (NSUInteger)size > length ||
+            offset + 512 + (NSUInteger)size > length) {
+            return nil;
+        }
+        char typeflag = (char)header[156];
+        NSString *name = nil;
+        if (pendingLongName.length && typeflag != 'L') {
+            name = pendingLongName;
+            pendingLongName = nil;
+        } else {
+            NSString *shortName = LCDebTarField(header, 100);
+            BOOL isUstar =
+                (memcmp(header + 257, "ustar", 5) == 0);
+            if (isUstar && header[345] != 0) {
+                NSString *prefix =
+                    LCDebTarField(header + 345, 155);
+                name = prefix.length
+                    ? [prefix stringByAppendingFormat:
+                           @"/%@", shortName]
+                    : shortName;
+            } else {
+                name = shortName;
+            }
+        }
+        NSUInteger dataOffset = offset + 512;
+        if (typeflag == 'L') {
+            if (size > 4096) {
+                return nil;
+            }
+            pendingLongName = LCDebTarField(
+                bytes + dataOffset, (NSUInteger)size);
+        } else if ([name isEqualToString:@"./control"] ||
+                   [name isEqualToString:@"control"]) {
+            if (found || (typeflag != '0' && typeflag != '\0' &&
+                          typeflag != '7') ||
+                size <= 0 || size > 256 * 1024) {
+                return nil;
+            }
+            found = [NSData dataWithBytes:bytes + dataOffset
+                                   length:(NSUInteger)size];
+        }
+        offset = dataOffset + (NSUInteger)size;
+        if (offset % 512 != 0) {
+            offset += 512 - (offset % 512);
+        }
+    }
+    return found;
+}
+
+static BOOL LCDebPackageNameIsValid(NSString *package) {
+    // Debian package names: lowercase alphanumerics plus
+    // '.', '+', '-', starting alphanumeric, at least 2.
+    if (package.length < 2 || package.length > 128) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < package.length; i++) {
+        unichar c = [package characterAtIndex:i];
+        BOOL alnum = (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9');
+        if (!alnum && !(i > 0 &&
+                        (c == '.' || c == '+' || c == '-'))) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Identity from already-parsed members; also returns the
+/// data member so extraction judges the same package it
+/// identified (never a second walk).
+static LCUpdaterDebIdentity * _Nullable LCDebIdentityFromMembers(
+    NSDictionary<NSString *, NSData *> *members,
+    NSData **outDataMember, NSError **error) {
+    NSData *binary = members[@"debian-binary"];
+    NSString *binaryText = binary
+        ? [[NSString alloc] initWithData:binary
+                                encoding:NSUTF8StringEncoding]
+        : nil;
+    NSData *controlMember = members[@"control.tar.gz"] ?:
+        members[@"control.tar"];
+    NSData *dataMember = members[@"data.tar.gz"] ?:
+        members[@"data.tar"];
+    BOOL (^isGzip)(NSData *) = ^BOOL(NSData *member) {
+        return member.length >= 2 &&
+            ((const uint8_t *)member.bytes)[0] == 0x1f &&
+            ((const uint8_t *)member.bytes)[1] == 0x8b;
+    };
+    BOOL memberSetValid =
+        [binaryText isEqualToString:@"2.0\n"] &&
+        controlMember && dataMember &&
+        !(members[@"control.tar.gz"] &&
+          members[@"control.tar"]) &&
+        !(members[@"data.tar.gz"] && members[@"data.tar"]) &&
+        // Suffix must match the actual compression: a
+        // data.tar member carrying gzip (or vice versa)
+        // is a mislabeled package, not a variant to guess.
+        isGzip(controlMember) ==
+            (members[@"control.tar.gz"] != nil) &&
+        isGzip(dataMember) ==
+            (members[@"data.tar.gz"] != nil);
+    if (!memberSetValid) {
+        if (error) {
+            *error = LCDebError(
+                dataMember ? LCUpdaterDebErrorCorruptArchive
+                           : LCUpdaterDebErrorNoDataMember,
+                dataMember ? @"Corrupt .deb file."
+                           : @"The .deb file is missing its data archive.");
+        }
+        return nil;
+    }
+    NSData *controlTar = controlMember;
+    if (controlTar.length >= 2 &&
+        ((const uint8_t *)controlTar.bytes)[0] == 0x1f &&
+        ((const uint8_t *)controlTar.bytes)[1] == 0x8b) {
+        NSError *gunzipError = nil;
+        controlTar = LCDebGunzip(controlTar, &gunzipError);
+        if (!controlTar) {
+            if (error) {
+                *error = gunzipError ?: LCDebError(
+                    LCUpdaterDebErrorCorruptArchive,
+                    @"Corrupt .deb file.");
+            }
+            return nil;
+        }
+    }
+    NSData *controlData = LCDebControlFileData(controlTar);
+    NSString *controlText = controlData
+        ? [[NSString alloc] initWithData:controlData
+                                encoding:NSUTF8StringEncoding]
+        : nil;
+    if (!controlText.length) {
+        if (error) {
+            *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                @"Corrupt .deb file.");
+        }
+        return nil;
+    }
+    NSMutableDictionary<NSString *, NSString *> *fields =
+        [NSMutableDictionary dictionary];
+    for (NSString *line in
+         [controlText componentsSeparatedByString:@"\n"]) {
+        if (!line.length || [line hasPrefix:@" "] ||
+            [line hasPrefix:@"\t"]) {
+            continue; // blank / continuation line
+        }
+        NSRange colon = [line rangeOfString:@":"];
+        if (colon.location == NSNotFound ||
+            colon.location == 0) {
+            continue;
+        }
+        NSString *key = [[line substringToIndex:colon.location]
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+        NSString *value = [[line
+            substringFromIndex:colon.location + 1]
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet
+                    whitespaceAndNewlineCharacterSet]];
+        if ([key isEqualToString:@"Package"] ||
+            [key isEqualToString:@"Version"] ||
+            [key isEqualToString:@"Architecture"]) {
+            if (fields[key]) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil; // duplicate identity field
+            }
+            fields[key] = value;
+        }
+    }
+    NSString *package = fields[@"Package"];
+    NSString *version = fields[@"Version"];
+    NSString *architecture = fields[@"Architecture"];
+    NSCharacterSet *badVersionChars = [NSCharacterSet
+        characterSetWithCharactersInString:@" \t\r\n/\\"];
+    BOOL identityValid = LCDebPackageNameIsValid(package) &&
+        version.length > 0 && version.length <= 128 &&
+        [version rangeOfCharacterFromSet:badVersionChars]
+                .location == NSNotFound &&
+        ([architecture isEqualToString:@"iphoneos-arm64"] ||
+         [architecture isEqualToString:@"iphoneos-arm"] ||
+         [architecture isEqualToString:@"all"]);
+    if (!identityValid) {
+        if (error) {
+            *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                @"Corrupt .deb file.");
+        }
+        return nil;
+    }
+    LCUpdaterDebIdentity *identity =
+        [[LCUpdaterDebIdentity alloc] init];
+    identity.package = package;
+    identity.version = version;
+    identity.architecture = architecture;
+    if (outDataMember) {
+        *outDataMember = dataMember;
+    }
+    return identity;
+}
+
+LCUpdaterDebIdentity *LCUpdaterDebReadIdentity(NSData *debData,
+                                               NSError **error) {
+    if (![debData isKindOfClass:[NSData class]] ||
+        debData.length > kLCDebMaxDebBytes) {
+        if (error) {
+            *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                @"Corrupt .deb file.");
+        }
+        return nil;
+    }
+    NSDictionary *members = LCDebMembers(debData, error);
+    if (!members) {
+        return nil;
+    }
+    return LCDebIdentityFromMembers(members, NULL, error);
+}
+
 NSArray<NSString *> * _Nullable LCUpdaterDebExtractDylibs(NSData *debData,
                                                             NSError **error) {
     if (![debData isKindOfClass:[NSData class]] ||
@@ -611,16 +914,23 @@ NSArray<NSString *> * _Nullable LCUpdaterDebExtractDylibs(NSData *debData,
     // no-copy view into debData: keep it alive past extraction.
     NSData *keepAlive = debData;
     NSError *dataError = nil;
-    NSData *tarData = LCDebDataMember(debData, &dataError);
-    if (!tarData) {
+    NSDictionary *members = LCDebMembers(debData, &dataError);
+    NSData *tarData = nil;
+    // Identity gate: the exact members judged here are the
+    // ones extracted below (one walk, no substitution).
+    LCUpdaterDebIdentity *identity = members
+        ? LCDebIdentityFromMembers(members, &tarData,
+                                   &dataError)
+        : nil;
+    if (!identity || !tarData) {
         if (error) {
             *error = dataError ?: LCDebError(LCUpdaterDebErrorNoDataMember,
                                              @"The .deb file is missing its data archive.");
         }
         return nil;
     }
-    // The member name check in LCDebDataMember already rejected .xz/.zst, but
-    // a gzip member is only recognizable by its magic bytes.
+    // Unsupported compressions were rejected by member name;
+    // the identity gate also matched suffix to gzip magic.
     NSData *tar = tarData;
     if (tarData.length >= 2 && ((const uint8_t *)tarData.bytes)[0] == 0x1f &&
         ((const uint8_t *)tarData.bytes)[1] == 0x8b) {
@@ -639,7 +949,7 @@ NSArray<NSString *> * _Nullable LCUpdaterDebExtractDylibs(NSData *debData,
     NSError *dirError = nil;
     if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
                                    withIntermediateDirectories:YES
-                                                    attributes:nil
+                                                    attributes:@{NSFilePosixPermissions: @(0700)}
                                                          error:&dirError]) {
         if (error) {
             *error = dirError ?: LCDebError(LCUpdaterDebErrorCorruptArchive,

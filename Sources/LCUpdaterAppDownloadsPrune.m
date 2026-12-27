@@ -30,6 +30,37 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
                                completion:(nullable void (^)(NSUInteger, int64_t, NSUInteger, NSUInteger))completion;
 @end
 
+/// Delete exactly the scanned file: inode + size + mtime
+/// must still match the scan snapshot, rechecked on the
+/// quarantined entry before unlink. A swapped-in file at
+/// the same path fails with EPERM and is kept — the next
+/// scan judges it on its own merits.
+static BOOL LCUpdaterPruneDeleteScannedFile(
+    NSString *path, NSString *archiveDir,
+    uint64_t inode, int64_t size,
+    int64_t mtimeSec, int64_t mtimeNsec,
+    NSError **error) {
+    if (inode == 0) {
+        // No scan identity (should not happen for scanned
+        // archives): fail closed rather than delete by
+        // name alone.
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                         code:EPERM
+                                     userInfo:nil];
+        }
+        return NO;
+    }
+    return LCUpdaterRemoveContainedRegularFileIfUnchanged(
+        path, archiveDir, inode, size, mtimeSec, mtimeNsec,
+        error);
+}
+
+static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
+    return [error.domain isEqualToString:NSPOSIXErrorDomain] &&
+        error.code == EPERM;
+}
+
 @implementation LCUpdaterAppDownloadManager (Prune)
 
 #pragma mark - Prune
@@ -252,8 +283,10 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
                 continue;
             }
             NSError *rawError = nil;
-            if (LCUpdaterRemoveContainedRegularFile(
-                    pathKey, archiveDir, &rawError)) {
+            if (LCUpdaterPruneDeleteScannedFile(
+                    pathKey, archiveDir, item.fileInode,
+                    item.size, item.fileMtimeSec,
+                    item.fileMtimeNsec, &rawError)) {
                 [self removeArchiveIndexForFileName:item.fileName];
                 dropHandoffUnlessAliasPending(pathKey);
                 [self.pruneRetryAttempts removeObjectForKey:pathKey];
@@ -270,6 +303,14 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
                 [self removeArchiveIndexForFileName:item.fileName];
                 dropHandoffUnlessAliasPending(pathKey);
                 [deletedPaths addObject:pathKey];
+            } else if (LCUpdaterPruneDeleteWasSwap(rawError)) {
+                // Replaced since the scan: keep the new
+                // file and its index/handoff state; the
+                // next round re-judges it. No retry backoff
+                // — nothing failed.
+                LCUpdaterLog(
+                    @"Keep-0 archive kept (replaced since "
+                    @"scan): %@", item.fileName);
             } else {
                 [self recordPruneDeleteFailureForPath:pathKey
                                                 error:rawError];
@@ -288,9 +329,14 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
         NSString *effectiveBundle =
             LCUpdaterEffectiveBundleForArchivedIPA(item);
         NSString *key = effectiveBundle.length ? effectiveBundle : item.appName;
-        [entries addObject:[LCUpdaterArchivePlanEntry entryWithPath:entryPath
-                                                          groupKey:key
-                                                              size:item.size]];
+        LCUpdaterArchivePlanEntry *planEntry =
+            [LCUpdaterArchivePlanEntry entryWithPath:entryPath
+                                           groupKey:key
+                                               size:item.size];
+        planEntry.fileInode = item.fileInode;
+        planEntry.fileMtimeSec = item.fileMtimeSec;
+        planEntry.fileMtimeNsec = item.fileMtimeNsec;
+        [entries addObject:planEntry];
     }
     NSMutableSet<NSString *> *protectedPaths =
         [NSMutableSet setWithArray:exempt.allKeys];
@@ -303,7 +349,10 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
         exceptKey.length ? exceptKey : nil);
     for (LCUpdaterArchivePlanEntry *entry in plan) {
         NSError *rawError = nil;
-        if (LCUpdaterRemoveContainedRegularFile(entry.path, archiveDir, &rawError)) {
+        if (LCUpdaterPruneDeleteScannedFile(
+                entry.path, archiveDir, entry.fileInode,
+                entry.size, entry.fileMtimeSec,
+                entry.fileMtimeNsec, &rawError)) {
             [self removeArchiveIndexForFileName:entry.path.lastPathComponent];
             dropHandoffUnlessAliasPending(entry.path);
             [self.pruneRetryAttempts removeObjectForKey:entry.path];
@@ -313,6 +362,10 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
         } else if (LCUpdaterClassifyArchiveDeleteError(rawError) == LCUpdaterArchiveDeleteFailureNotFound) {
             [self removeArchiveIndexForFileName:entry.path.lastPathComponent];
             dropHandoffUnlessAliasPending(entry.path);
+        } else if (LCUpdaterPruneDeleteWasSwap(rawError)) {
+            LCUpdaterLog(
+                @"Archive kept (replaced since scan): %@",
+                entry.path.lastPathComponent);
         } else {
             [self recordPruneDeleteFailureForPath:entry.path
                                             error:rawError];
@@ -719,7 +772,10 @@ static const NSTimeInterval LCUpdaterManualDeleteProtectionInterval =
                 continue;
             }
             NSError *rawError = nil;
-            if (LCUpdaterRemoveContainedRegularFile(key, archiveDir, &rawError) ||
+            if (LCUpdaterPruneDeleteScannedFile(
+                    key, archiveDir, item.fileInode, item.size,
+                    item.fileMtimeSec, item.fileMtimeNsec,
+                    &rawError) ||
                 LCUpdaterClassifyArchiveDeleteError(rawError) == LCUpdaterArchiveDeleteFailureNotFound) {
                 deleted++;
                 [self removeArchiveIndexForFileName:item.fileName];

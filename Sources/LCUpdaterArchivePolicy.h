@@ -99,7 +99,13 @@ FOUNDATION_EXPORT NSUInteger LCUpdaterCleanupQuarantineOrphans(
 /// (Info.plist, hashes) is checked elsewhere; this only
 /// proves the archive is whole enough to install from, so a
 /// truncated download can never be archived into (and poison)
-/// a provenance slot. Symlinks fail closed.
+/// a provenance slot. Every entry is also judged as an
+/// extraction target: absolute / ".." / "." / backslash /
+/// control-character names, symlink and other non-regular
+/// Unix file types, duplicate names (case-insensitive),
+/// and a second Payload/*.app root all fail closed — the
+/// installer extracts by name, so an archive whose entries
+/// escape, alias, or shadow each other must never reach it.
 FOUNDATION_EXPORT BOOL LCUpdaterFileLooksLikeIPAArchive(
     NSString * _Nullable path);
 
@@ -118,6 +124,13 @@ FOUNDATION_EXPORT void LCUpdaterParseArchiveFileName(NSString * _Nullable fileNa
 @property (nonatomic, copy) NSString *path;
 @property (nonatomic, copy) NSString *groupKey;
 @property (nonatomic, assign) int64_t size;
+/// Scan-time identity the delete must bind to (see
+/// LCUpdaterArchivedIPA.fileInode). Zero inode = unbound
+/// (legacy/test entries); prune only deletes bound ones
+/// through the unchanged-check.
+@property (nonatomic, assign) uint64_t fileInode;
+@property (nonatomic, assign) int64_t fileMtimeSec;
+@property (nonatomic, assign) int64_t fileMtimeNsec;
 + (instancetype)entryWithPath:(NSString *)path
                      groupKey:(NSString *)groupKey
                          size:(int64_t)size;
