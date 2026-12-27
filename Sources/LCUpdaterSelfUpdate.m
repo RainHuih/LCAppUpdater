@@ -3161,6 +3161,90 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             BOOL signatureOK = machoOK &&
                 LCUpdaterFileDescriptorHasValidDylibCodeSignature(
                     signedFd);
+            // M1 provenance: signing must not swap content.
+            // LC_UUID survives signing (signature blob and
+            // header pad change, identity does not): the
+            // signed file's UUID must equal the staged,
+            // SHA-verified file's. No UUID either side =
+            // cannot prove provenance, reject.
+            // M2: rpaths patched pre-publish must still be
+            // present post-sign.
+            BOOL provenanceOK = NO;
+            BOOL rpathOK = NO;
+            if (machoOK && patchedData.length >= 32) {
+                NSData * (^uuidOf)(NSData *) =
+                    ^NSData *(NSData *data) {
+                    const unsigned char *h = data.bytes;
+                    uint32_t ncmds = 0, sizeofcmds = 0;
+                    memcpy(&ncmds, h + 16, 4);
+                    memcpy(&sizeofcmds, h + 20, 4);
+                    NSUInteger off = 32;
+                    NSUInteger end = 32 + sizeofcmds;
+                    for (uint32_t i = 0; i < ncmds &&
+                         off + 8 <= end &&
+                         off + 8 <= data.length; i++) {
+                        uint32_t cmd = 0, cmdsize = 0;
+                        memcpy(&cmd, h + off, 4);
+                        memcpy(&cmdsize, h + off + 4, 4);
+                        if (cmdsize < 8 ||
+                            off + cmdsize > end) break;
+                        if (cmd == 0x1b && cmdsize >= 24 &&
+                            off + 24 <= data.length) {
+                            return [NSData dataWithBytes:
+                                h + off + 8 length:16];
+                        }
+                        off += cmdsize;
+                    }
+                    return nil;
+                };
+                NSData *stagedUUID = uuidOf(patchedData);
+                NSData *signedUUID = uuidOf(onDisk);
+                provenanceOK = stagedUUID.length == 16 &&
+                    [stagedUUID isEqualToData:signedUUID];
+                {
+                    NSData *needle = [@"@loader_path"
+                        dataUsingEncoding:NSUTF8StringEncoding];
+                    NSUInteger headLen = MIN(
+                        patchedData.length, (NSUInteger)8192);
+                    rpathOK = [patchedData
+                        rangeOfData:needle options:0
+                        range:NSMakeRange(0, headLen)].location
+                        == NSNotFound;
+                }
+                const unsigned char *h = onDisk.bytes;
+                uint32_t ncmds = 0, sizeofcmds = 0;
+                memcpy(&ncmds, h + 16, 4);
+                memcpy(&sizeofcmds, h + 20, 4);
+                NSUInteger off = 32;
+                NSUInteger end = 32 + sizeofcmds;
+                for (uint32_t i = 0; i < ncmds &&
+                     off + 12 <= end &&
+                     off + 12 <= onDisk.length; i++) {
+                    uint32_t cmd = 0, cmdsize = 0, strOff = 0;
+                    memcpy(&cmd, h + off, 4);
+                    memcpy(&cmdsize, h + off + 4, 4);
+                    if (cmdsize < 12 || off + cmdsize > end) {
+                        break;
+                    }
+                    if (cmd == 0x8000001c) { // LC_RPATH
+                        memcpy(&strOff, h + off + 8, 4);
+                        if (strOff < cmdsize &&
+                            off + strOff < onDisk.length) {
+                            NSString *rpath = [NSString
+                                stringWithUTF8String:
+                                    (const char *)h + off +
+                                        strOff];
+                            if ([rpath containsString:
+                                    @"Tweaks"] ||
+                                [rpath isEqualToString:
+                                    @"@loader_path"]) {
+                                rpathOK = YES;
+                            }
+                        }
+                    }
+                    off += cmdsize;
+                }
+            }
             struct stat validatedInfo;
             memset(&validatedInfo, 0, sizeof(validatedInfo));
             BOOL stillBound = signatureOK &&
@@ -3171,6 +3255,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 validatedInfo.st_ino == signedInfo.st_ino &&
                 validatedInfo.st_size == signedInfo.st_size;
             BOOL accepted = success && stillBound &&
+                provenanceOK && rpathOK &&
                 LCUpdaterSignedFileAcceptable(
                     pathBound, regularFile,
                     (long long)signedInfo.st_nlink,
@@ -3216,12 +3301,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             }
             LCUpdaterLog(@"Signing validation: %@ pathBound %d "
                          @"regular %d nlink %lld macho %d "
-                         @"signature %d stillBound %d "
+                         @"signature %d provenance %d rpath %d stillBound %d "
                          @"inodeChanged %d size %lld->%lld "
                          @"ncmds %u sizeofcmds %u segmentEnd %llu",
                          entryName, pathBound, regularFile,
                          (long long)signedInfo.st_nlink, machoOK,
-                         signatureOK, stillBound,
+                         signatureOK, provenanceOK, rpathOK,
+                         stillBound,
                          signedInfo.st_ino != publishedInfo.st_ino,
                          (long long)publishedInfo.st_size,
                          (long long)signedInfo.st_size,
@@ -3408,18 +3494,28 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             // for the late callback instead of racing a
             // signer that may reopen this path.
             LCUpdaterNoteLateSignerForDestination(destination);
+            closeParentFd();
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
             return;
         }
         quarantinePath = quarantine;
-        if (rename(backup.fileSystemRepresentation,
-                   destination.fileSystemRepresentation) != 0) {
+        if (renameat(parentFd,
+                     backup.lastPathComponent
+                         .fileSystemRepresentation,
+                     parentFd,
+                     destination.lastPathComponent
+                         .fileSystemRepresentation) != 0) {
             // Put the isolated file back rather than leave
             // the destination missing.
-            rename(quarantine.fileSystemRepresentation,
-                   destination.fileSystemRepresentation);
+            renameat(parentFd,
+                     quarantine.lastPathComponent
+                         .fileSystemRepresentation,
+                     parentFd,
+                     destination.lastPathComponent
+                         .fileSystemRepresentation);
             quarantinePath = nil;
             LCUpdaterNoteLateSignerForDestination(destination);
+            closeParentFd();
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
             return;
         }
@@ -3437,6 +3533,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 destination.stringByDeletingLastPathComponent,
                 YES);
         LCUpdaterNoteLateSignerForDestination(destination);
+        closeParentFd();
         completion(NO, durable
             ? LCLocalizedFormat(@"Automatic signing failed. The old plugin was restored. %@", LCLocalized(@"Signing did not finish in time."))
             : LCLocalized(@"Automatic signing failed. The old plugin was restored but could not be synced to disk; it may not survive a power loss."), NO);
