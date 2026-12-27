@@ -750,9 +750,77 @@ static BOOL LCUpdaterKernelAcceptsCodeSignature(int fd,
     return fcntl(fd, F_CHECK_LV, &checkInfo) == 0;
 }
 
-static BOOL LCUpdaterFileSliceHasValidExecutableCodeSignature(int fd,
-                                                              uint64_t sliceOffset,
-                                                              uint64_t sliceSize) {
+/// Every LC_SEGMENT_64 in the load-command prefix must describe
+/// file bytes inside the slice, and at least one segment must
+/// exist. A segment whose fileoff/filesize run past the slice is
+/// a truncated or corrupt image dyld rejects at load, however
+/// valid its header and signature blob look; the header-level
+/// dylib check deliberately does not look this deep (it also
+/// gates unsigned downloads), so the post-signing validator
+/// checks it here. A zero-filesize segment (pure BSS-style
+/// mapping) may point at the slice end but not past it. Section
+/// records must also fit inside their segment command.
+static BOOL LCUpdaterSliceSegmentsAreInBounds(const unsigned char *prefix,
+                                              NSUInteger prefixLength,
+                                              uint64_t sliceSize,
+                                              BOOL swap) {
+    uint32_t ncmds = 0;
+    uint32_t sizeofcmds = 0;
+    if (prefixLength < kMachHeader64Size ||
+        !LCReadU32(prefix, prefixLength, 16, swap, &ncmds) ||
+        !LCReadU32(prefix, prefixLength, 20, swap, &sizeofcmds) ||
+        ncmds == 0 || ncmds > kMaxLoadCommands ||
+        sizeofcmds < 8 || sizeofcmds > kMaxLoadCommandBytes ||
+        (uint64_t)kMachHeader64Size + sizeofcmds > prefixLength) {
+        return NO;
+    }
+    uint32_t cmdOffset = kMachHeader64Size;
+    uint32_t commandsEnd = kMachHeader64Size + sizeofcmds;
+    BOOL sawSegment = NO;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (cmdOffset > commandsEnd || commandsEnd - cmdOffset < 8) {
+            return NO;
+        }
+        uint32_t cmd = 0;
+        uint32_t cmdsize = 0;
+        if (!LCReadU32(prefix, prefixLength, cmdOffset, swap, &cmd) ||
+            !LCReadU32(prefix, prefixLength, cmdOffset + 4, swap, &cmdsize) ||
+            cmdsize < 8 || (cmdsize & 7u) != 0 ||
+            cmdsize > commandsEnd - cmdOffset) {
+            return NO;
+        }
+        if (cmd == kLCSegment64) {
+            // segment_command_64: cmd, cmdsize, segname[16],
+            // vmaddr, vmsize, fileoff, filesize, maxprot,
+            // initprot, nsects, flags. Sections (80 bytes
+            // each) follow the 72-byte command.
+            uint32_t nsects = 0;
+            uint64_t fileoff = 0;
+            uint64_t filesize = 0;
+            if (cmdsize < 72 ||
+                !LCReadU64(prefix, prefixLength, cmdOffset + 40, swap,
+                           &fileoff) ||
+                !LCReadU64(prefix, prefixLength, cmdOffset + 48, swap,
+                           &filesize) ||
+                !LCReadU32(prefix, prefixLength, cmdOffset + 64, swap,
+                           &nsects) ||
+                (uint64_t)cmdsize < 72 + (uint64_t)nsects * 80 ||
+                fileoff > sliceSize ||
+                filesize > sliceSize - fileoff) {
+                return NO;
+            }
+            sawSegment = YES;
+        }
+        cmdOffset += cmdsize;
+    }
+    return sawSegment && cmdOffset == commandsEnd;
+}
+
+static BOOL LCUpdaterFileSliceHasValidCodeSignature(int fd,
+                                                    uint64_t sliceOffset,
+                                                    uint64_t sliceSize,
+                                                    uint32_t expectedFileType,
+                                                    BOOL kernelCheck) {
     if (sliceSize < kMachHeader64Size) {
         return NO;
     }
@@ -779,7 +847,7 @@ static BOOL LCUpdaterFileSliceHasValidExecutableCodeSignature(int fd,
         !LCReadU32(header, sizeof(header), 16, swap, &ncmds) ||
         !LCReadU32(header, sizeof(header), 20, swap, &sizeofcmds) ||
         cputype != kCPUTypeARM64 ||
-        filetype != kMHExecutable ||
+        filetype != expectedFileType ||
         ncmds == 0 || ncmds > kMaxLoadCommands ||
         sizeofcmds < 8 || sizeofcmds > kMaxLoadCommandBytes ||
         (uint64_t)sizeofcmds > sliceSize - kMachHeader64Size) {
@@ -794,7 +862,9 @@ static BOOL LCUpdaterFileSliceHasValidExecutableCodeSignature(int fd,
     LCUpdaterMachOCodeSignature signature;
     memset(&signature, 0, sizeof(signature));
     if (ok) {
-        ok = LCUpdaterSnapshotParsesArm64SliceSignature(prefix,
+        ok = LCUpdaterSliceSegmentsAreInBounds(prefix, prefixLength,
+                                               sliceSize, swap) &&
+             LCUpdaterSnapshotParsesArm64SliceSignature(prefix,
                                                         prefixLength,
                                                         sliceOffset,
                                                         sliceSize,
@@ -807,23 +877,30 @@ static BOOL LCUpdaterFileSliceHasValidExecutableCodeSignature(int fd,
                                               signature.signatureOffset,
                                               signature.signatureSize,
                                               &codeLimit) &&
-           LCUpdaterKernelAcceptsCodeSignature(fd, sliceOffset,
-                                               signature.signatureOffset,
-                                               signature.signatureSize,
-                                               codeLimit);
+           (!kernelCheck ||
+            LCUpdaterKernelAcceptsCodeSignature(fd, sliceOffset,
+                                                signature.signatureOffset,
+                                                signature.signatureSize,
+                                                codeLimit));
 }
 
-static BOOL LCUpdaterFileDescriptorHasValidExecutableCodeSignature(int fd) {
+static BOOL LCUpdaterFileDescriptorHasValidCodeSignature(int fd,
+                                                         uint32_t expectedFileType,
+                                                         BOOL kernelCheck,
+                                                         uint64_t maxFileSize) {
     struct stat info;
     BOOL result = NO;
-    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= (off_t)kMachHeader64Size) {
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size >= (off_t)kMachHeader64Size &&
+        (maxFileSize == 0 || (uint64_t)info.st_size <= maxFileSize)) {
         uint64_t fileSize = (uint64_t)info.st_size;
         unsigned char prefix[8];
         if (LCUpdaterPreadAll(fd, 0, prefix, sizeof(prefix))) {
             uint32_t magic = 0;
             memcpy(&magic, prefix, sizeof(magic));
             if (magic == kMHMagic64 || magic == kMHCigam64) {
-                result = LCUpdaterFileSliceHasValidExecutableCodeSignature(fd, 0, fileSize);
+                result = LCUpdaterFileSliceHasValidCodeSignature(
+                    fd, 0, fileSize, expectedFileType, kernelCheck);
             } else if (magic == kFatMagic || magic == kFatCigam ||
                        magic == kFatMagic64 || magic == kFatCigam64) {
                 BOOL swap = (magic == kFatCigam || magic == kFatCigam64);
@@ -852,8 +929,9 @@ static BOOL LCUpdaterFileDescriptorHasValidExecutableCodeSignature(int fd) {
                                 continue;
                             }
                             checked++;
-                            if (!LCUpdaterFileSliceHasValidExecutableCodeSignature(
-                                    fd, archs[i].offset, archs[i].size)) {
+                            if (!LCUpdaterFileSliceHasValidCodeSignature(
+                                    fd, archs[i].offset, archs[i].size,
+                                    expectedFileType, kernelCheck)) {
                                 allValid = NO;
                             }
                         }
@@ -867,7 +945,10 @@ static BOOL LCUpdaterFileDescriptorHasValidExecutableCodeSignature(int fd) {
     return result;
 }
 
-BOOL LCUpdaterFileHasValidCodeSignature(NSString *path) {
+static BOOL LCUpdaterFileHasValidCodeSignatureOfType(NSString *path,
+                                                     uint32_t expectedFileType,
+                                                     BOOL kernelCheck,
+                                                     uint64_t maxFileSize) {
     if (![path isKindOfClass:[NSString class]] || path.length == 0) {
         return NO;
     }
@@ -876,9 +957,23 @@ BOOL LCUpdaterFileHasValidCodeSignature(NSString *path) {
     if (fd < 0) {
         return NO;
     }
-    BOOL result = LCUpdaterFileDescriptorHasValidExecutableCodeSignature(fd);
+    BOOL result = LCUpdaterFileDescriptorHasValidCodeSignature(
+        fd, expectedFileType, kernelCheck, maxFileSize);
     close(fd);
     return result;
+}
+
+BOOL LCUpdaterFileHasValidCodeSignature(NSString *path) {
+    return LCUpdaterFileHasValidCodeSignatureOfType(path, kMHExecutable,
+                                                    YES, 0);
+}
+
+BOOL LCUpdaterFileHasValidDylibCodeSignature(NSString *path) {
+    // No kernel attachment / Library Validation: see the header.
+    // The size ceiling matches LCUpdaterDataIsMachODylib, the
+    // check this one strengthens after signing.
+    return LCUpdaterFileHasValidCodeSignatureOfType(path, kMHDylib,
+                                                    NO, kMaxDylibBytes);
 }
 
 static BOOL LCUpdaterPathComponentIsSafe(NSString *component) {
@@ -943,7 +1038,8 @@ BOOL LCUpdaterBundleMainExecutableIsValidAtDirectoryFD(int bundleDirectoryFD,
             fcntl(executableFd, F_GETPATH, executablePath) == 0 &&
             LCUpdaterPathIsStrictDescendant(executablePath, bundlePath);
         if (regularAndStable) {
-            valid = LCUpdaterFileDescriptorHasValidExecutableCodeSignature(executableFd);
+            valid = LCUpdaterFileDescriptorHasValidCodeSignature(
+                executableFd, kMHExecutable, YES, 0);
         }
         close(executableFd);
     }

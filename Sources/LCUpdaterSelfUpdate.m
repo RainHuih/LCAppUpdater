@@ -469,27 +469,116 @@ static NSString *LCNormalizeRepo(NSString *input) {
     return nil;
 }
 
-/// A .rollback copy older than this cannot belong to a live
-/// replace/sign (signing is bounded well below it), so it is
-/// crash residue and safe to sweep.
+/// A .rollback/.tmp copy older than this cannot belong to a
+/// live replace/sign (signing is bounded well below it), so
+/// it is crash residue and safe to sweep.
 static const NSTimeInterval LCUpdaterRollbackStaleAge = 60 * 60;
+/// A .signing-quarantine file is different: it exists exactly
+/// because the signer may still be alive past the hard cap,
+/// holding that inode. Deleting it early unlinks the inode
+/// under the signer and leaves it free to reopen the restored
+/// destination by path. Only after a full day — far past any
+/// plausible signing attempt, and past the late-signer
+/// registry expiry below — is it residue from a signer that
+/// never called back.
+static const NSTimeInterval LCUpdaterQuarantineStaleAge = 24 * 60 * 60;
 
-/// YES when `path` is a stale `<destination>.<UUID>.rollback`
+/// Destinations whose signer outlived the hard cap in this
+/// process, mapped to when the cap fired. The cap releases
+/// the install claim (holding it forever would block the
+/// tweak for the life of the process), but a signer that
+/// reopens the destination by path instead of holding the
+/// quarantined inode could then write over the restored old
+/// file or the next install's new file. Quarantine cannot
+/// stop a path reopen; refusing the next replace of the same
+/// destination until the late callback arrives (or the entry
+/// expires with the quarantine stale age, by which time the
+/// signer is presumed dead) narrows the race to writers
+/// outside this replace path. In-memory only: a process
+/// restart also ends the signer attempt it was guarding.
+static NSMutableDictionary<NSString *, NSDate *> *
+LCUpdaterLateSignerDestinations(void) {
+    static NSMutableDictionary<NSString *, NSDate *> *destinations;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        destinations = [NSMutableDictionary dictionary];
+    });
+    return destinations;
+}
+
+static void LCUpdaterNoteLateSignerForDestination(NSString *destination) {
+    if (!destination.length) {
+        return;
+    }
+    NSMutableDictionary<NSString *, NSDate *> *destinations =
+        LCUpdaterLateSignerDestinations();
+    @synchronized (destinations) {
+        destinations[destination] = [NSDate date];
+    }
+    LCUpdaterLog(@"Signing hard cap: %@ quarantined, late signer "
+                 @"may still write; next replace blocked until "
+                 @"its callback or 24h expiry",
+                 destination.lastPathComponent);
+}
+
+static void LCUpdaterClearLateSignerForDestination(NSString *destination) {
+    if (!destination.length) {
+        return;
+    }
+    NSMutableDictionary<NSString *, NSDate *> *destinations =
+        LCUpdaterLateSignerDestinations();
+    @synchronized (destinations) {
+        [destinations removeObjectForKey:destination];
+    }
+}
+
+/// YES while a hard-capped signer for `destination` may still
+/// call back (entry younger than the quarantine stale age).
+/// Expired entries are dropped: the signer is presumed dead
+/// and its quarantine file becomes sweepable residue.
+static BOOL LCUpdaterLateSignerMayStillWrite(NSString *destination) {
+    if (!destination.length) {
+        return NO;
+    }
+    NSMutableDictionary<NSString *, NSDate *> *destinations =
+        LCUpdaterLateSignerDestinations();
+    @synchronized (destinations) {
+        NSDate *noted = destinations[destination];
+        if (!noted) {
+            return NO;
+        }
+        if ([[NSDate date] timeIntervalSinceDate:noted] <
+            LCUpdaterQuarantineStaleAge) {
+            return YES;
+        }
+        [destinations removeObjectForKey:destination];
+        return NO;
+    }
+}
+
+/// YES when `path` is a stale `<destination>.<UUID><suffix>`
 /// regular file whose destination still exists. Name+age
 /// alone used to delete the only surviving copy when the
 /// destination was gone (crash between rename steps, or a
 /// user file that merely matched the pattern): a missing
-/// destination keeps its rollback. Also requires a
-/// single-link, own-uid, non-empty file. On YES, *infoOut
-/// carries the identity the caller must recheck at unlink.
-static BOOL LCUpdaterIsStaleRollbackFile(NSString *path,
-                                         struct stat *infoOut) {
+/// destination keeps its residue. Also requires a
+/// single-link, own-uid, non-empty file. Quarantine files
+/// additionally require both mtime and ctime past the stale
+/// age (ctime moves on the quarantine rename, so a signer
+/// that wrote recently or a fresh isolation is never swept)
+/// and no live late-signer registry entry for the
+/// destination. On YES, *infoOut carries the identity the
+/// caller must recheck at unlink.
+static BOOL LCUpdaterIsStaleReplaceResidueFile(NSString *path,
+                                               NSString *suffix,
+                                               NSTimeInterval staleAge,
+                                               struct stat *infoOut) {
     NSString *name = path.lastPathComponent;
-    if (![name hasSuffix:@".rollback"]) {
+    if (![name hasSuffix:suffix]) {
         return NO;
     }
     NSString *stem = [name substringToIndex:
-        name.length - @".rollback".length];
+        name.length - suffix.length];
     NSRange dot = [stem rangeOfString:@"." options:NSBackwardsSearch];
     if (dot.location == NSNotFound || dot.location == 0) {
         return NO;
@@ -502,17 +591,26 @@ static BOOL LCUpdaterIsStaleRollbackFile(NSString *path,
         stringByAppendingPathComponent:
             [stem substringToIndex:dot.location]];
     struct stat destinationInfo;
+    memset(&destinationInfo, 0, sizeof(destinationInfo));
     if (lstat(destination.fileSystemRepresentation,
               &destinationInfo) != 0 ||
         !S_ISREG(destinationInfo.st_mode)) {
         return NO;
     }
     struct stat info;
+    memset(&info, 0, sizeof(info));
+    time_t now = time(NULL);
     if (lstat(path.fileSystemRepresentation, &info) != 0 ||
         !S_ISREG(info.st_mode) || info.st_nlink != 1 ||
         info.st_uid != getuid() || info.st_size <= 0 ||
-        (NSTimeInterval)(time(NULL) - info.st_mtime) <
-            LCUpdaterRollbackStaleAge) {
+        (destinationInfo.st_dev == info.st_dev &&
+         destinationInfo.st_ino == info.st_ino) ||
+        (NSTimeInterval)(now - info.st_mtime) < staleAge ||
+        (NSTimeInterval)(now - info.st_ctime) < staleAge) {
+        return NO;
+    }
+    if ([suffix isEqualToString:@".signing-quarantine"] &&
+        LCUpdaterLateSignerMayStillWrite(destination)) {
         return NO;
     }
     if (infoOut) {
@@ -521,33 +619,56 @@ static BOOL LCUpdaterIsStaleRollbackFile(NSString *path,
     return YES;
 }
 
-/// Sweep one stale rollback: delete it, never restore it.
-/// Restoring when the destination was missing resurrected
-/// tweaks the user had deliberately deleted (the rollback
-/// outlived the tweak by an hour and then brought it back);
-/// a missing destination is indistinguishable from a
-/// deleted one, so the sweep must not recreate it. Crash
+/// Sweep one stale residue file: delete it, never restore
+/// it. Restoring when the destination was missing
+/// resurrected tweaks the user had deliberately deleted (the
+/// rollback outlived the tweak by an hour and then brought
+/// it back); a missing destination is indistinguishable from
+/// a deleted one, so the sweep must not recreate it. Crash
 /// recovery for a live replace is the sign-failure restore
 /// in replaceAndSignData, which still has its claim and
-/// backup — not this sweep. A fresh rollback — a
-/// replace/sign possibly still in flight in another
-/// process — is never touched (see the age check above).
-static void LCUpdaterSweepStaleRollbackAtPath(NSString *path) {
+/// backup — not this sweep. Fresh residue — a replace/sign
+/// possibly still in flight in another process — is never
+/// touched (see the age checks above).
+static void LCUpdaterSweepStaleReplaceResidueAtPath(NSString *path) {
+    NSString *suffix = nil;
+    NSTimeInterval staleAge = LCUpdaterRollbackStaleAge;
+    if ([path hasSuffix:@".signing-quarantine"]) {
+        suffix = @".signing-quarantine";
+        staleAge = LCUpdaterQuarantineStaleAge;
+    } else if ([path hasSuffix:@".rollback"]) {
+        suffix = @".rollback";
+    } else if ([path hasSuffix:@".tmp"]) {
+        suffix = @".tmp";
+    } else {
+        return;
+    }
     struct stat info;
     memset(&info, 0, sizeof(info));
-    if (!LCUpdaterIsStaleRollbackFile(path, &info)) {
+    if (!LCUpdaterIsStaleReplaceResidueFile(path, suffix,
+                                            staleAge, &info)) {
         return;
     }
     // Unlink only the inode just judged stale: a swap after
     // the check must not delete the replacement by name.
     struct stat now;
+    memset(&now, 0, sizeof(now));
     if (lstat(path.fileSystemRepresentation, &now) == 0 &&
         S_ISREG(now.st_mode) && now.st_dev == info.st_dev &&
-        now.st_ino == info.st_ino &&
+        now.st_ino == info.st_ino && now.st_nlink == 1 &&
         now.st_mtime == info.st_mtime &&
-        now.st_size == info.st_size) {
-        unlink(path.fileSystemRepresentation);
+        now.st_ctime == info.st_ctime &&
+        now.st_size == info.st_size &&
+        unlink(path.fileSystemRepresentation) == 0) {
+        LCUpdaterLog(@"Swept stale replace residue: %@",
+                     path.lastPathComponent);
     }
+}
+
+static BOOL LCUpdaterIsReplaceResidueName(NSString *name) {
+    return [name hasSuffix:@".rollback"] ||
+        [name hasSuffix:@".tmp"] ||
+        [name hasSuffix:@".signing-quarantine"];
 }
 
 static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
@@ -559,7 +680,7 @@ static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     if (recursive) {
         for (NSString *relative in [fm enumeratorAtPath:directory]) {
-            if ([relative hasSuffix:@".rollback"]) {
+            if (LCUpdaterIsReplaceResidueName(relative)) {
                 [candidates addObject:
                     [directory stringByAppendingPathComponent:relative]];
             }
@@ -567,7 +688,7 @@ static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
     } else {
         for (NSString *name in
              [fm contentsOfDirectoryAtPath:directory error:nil]) {
-            if ([name hasSuffix:@".rollback"]) {
+            if (LCUpdaterIsReplaceResidueName(name)) {
                 [candidates addObject:
                     [directory stringByAppendingPathComponent:name]];
             }
@@ -576,13 +697,15 @@ static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
     // Sweep after enumerating: restoring/deleting mid-walk
     // would mutate the directory being enumerated.
     for (NSString *path in candidates) {
-        LCUpdaterSweepStaleRollbackAtPath(path);
+        LCUpdaterSweepStaleReplaceResidueAtPath(path);
     }
 }
 
-/// Sweep stale rollbacks belonging to one destination (its
+/// Sweep stale residue belonging to one destination (its
 /// directory may sit outside the Tweaks roots the startup
-/// sweep walks).
+/// sweep walks). Called under the caller's install claim for
+/// this destination; a quarantine with a live late-signer
+/// registry entry is still kept (see the predicate).
 static void LCUpdaterSweepStaleRollbacksForDestination(
         NSString *destination) {
     NSString *directory = destination.stringByDeletingLastPathComponent;
@@ -591,8 +714,9 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *name in
          [fm contentsOfDirectoryAtPath:directory error:nil]) {
-        if ([name hasPrefix:prefix] && [name hasSuffix:@".rollback"]) {
-            LCUpdaterSweepStaleRollbackAtPath(
+        if ([name hasPrefix:prefix] &&
+            LCUpdaterIsReplaceResidueName(name)) {
+            LCUpdaterSweepStaleReplaceResidueAtPath(
                 [directory stringByAppendingPathComponent:name]);
         }
     }
@@ -2437,6 +2561,20 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         // (stale only; a live install's rollback is fresh and
         // the destination claim excludes a same-file race).
         LCUpdaterSweepStaleRollbacksForDestination(destination);
+        // A signer that outlived the hard cap for this
+        // destination may still reopen it by path; starting
+        // another replace now would let its late writes land
+        // on the new file. Wait for its callback (which
+        // clears the entry) or the 24h expiry.
+        if (LCUpdaterLateSignerMayStillWrite(destination)) {
+            LCUpdaterLog(@"Replace blocked: late signer may "
+                         @"still write %@",
+                         destination.lastPathComponent);
+            if (completion) {
+                completion(NO, LCLocalized(@"A previous signing attempt for this tweak has not finished. Restart LiveContainer or try again later."), NO);
+            }
+            return;
+        }
     }
     // Destination identity captured once: the rename below
     // must replace THIS file. A destination swapped for a
@@ -2468,9 +2606,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         }
     };
     NSFileManager *fm = [NSFileManager defaultManager];
-    // A05: replace stages a rollback copy of the current file
-    // plus a temporary copy of the new payload; both must fit
-    // before anything is touched.
+    // A05: replace stages a rollback copy of the current
+    // file, a temporary copy of the new payload, and (below)
+    // a persistent backup copy of the current file; all three
+    // must fit before anything is touched. The persistent
+    // backup dedupes when the newest backup already holds the
+    // current bytes, so counting it is conservative in that
+    // case — the alternative was passing the precheck and
+    // then failing the temporary copy with ENOSPC mid-replace.
     {
         NSDictionary *destAttrs =
             [fm attributesOfItemAtPath:destination error:nil];
@@ -2479,7 +2622,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             ? [[fm attributesOfItemAtPath:filePath error:nil][NSFileSize]
                   longLongValue]
             : (int64_t)binary.length;
-        int64_t needed = destSize + newSize;
+        int64_t needed = (destSize >= 0 && newSize >= 0 &&
+                          destSize <= (INT64_MAX - newSize) / 2)
+            ? 2 * destSize + newSize
+            : INT64_MAX;
         int64_t freeBytes = LCUpdaterFreeDiskBytesAtPath(
             destination.stringByDeletingLastPathComponent);
         if (needed > 0 &&
@@ -2556,9 +2702,23 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         completion(NO, LCUpdaterLocalizedErrorMessage(ioError) ?: LCLocalized(@"Unable to write the temporary file."), NO);
         return;
     }
+    // The staged file must carry the destination's mode: a
+    // copy inherits the download's mode (usually 0644), which
+    // would silently widen a 0600 destination or drop the
+    // executable bit of a 0755 one. A chmod failure aborts
+    // before publish, with the old file untouched, instead
+    // of installing with the wrong permissions.
     struct stat info;
-    if (lstat(destination.fileSystemRepresentation, &info) == 0) {
-        chmod(temporary.fileSystemRepresentation, info.st_mode & 0777);
+    memset(&info, 0, sizeof(info));
+    if (lstat(destination.fileSystemRepresentation, &info) != 0 ||
+        chmod(temporary.fileSystemRepresentation,
+              info.st_mode & 0777) != 0) {
+        LCUpdaterLog(@"Replace staged chmod failed: %@ errno %d",
+                     destination.lastPathComponent, errno);
+        [fm removeItemAtPath:temporary error:nil];
+        [fm removeItemAtPath:backup error:nil];
+        completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
+        return;
     }
     // TOCTOU: the payload was verified at its download path,
     // but the copy into `temporary` is what gets renamed.
@@ -2568,6 +2728,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // file, so a swap or planted hardlink between verify
     // and copy cannot substitute the installed code.
     struct stat temporaryInfo;
+    memset(&temporaryInfo, 0, sizeof(temporaryInfo));
     BOOL stagedVerified =
         lstat(temporary.fileSystemRepresentation,
               &temporaryInfo) == 0 &&
@@ -2738,6 +2899,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                      destination.lastPathComponent,
                      publishedBound);
         struct stat backupNow;
+        memset(&backupNow, 0, sizeof(backupNow));
         BOOL restored = publishedBound &&
             lstat(backup.fileSystemRepresentation,
                   &backupNow) == 0 &&
@@ -2745,14 +2907,26 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             backupNow.st_ino == backupIdentity.st_ino &&
             rename(backup.fileSystemRepresentation,
                    destination.fileSystemRepresentation) == 0;
-        if (restored) {
-            LCUpdaterSelfUpdateSyncPath(destination, NO);
+        // The restore syncs are not decoration: if they fail
+        // the old file is back at the destination but power
+        // loss can still revert to the unsynced new file, and
+        // the report must say so instead of claiming the old
+        // plugin was never overwritten. Once the rename
+        // landed the backup path no longer exists, so it must
+        // not be reported as where the backup remains.
+        BOOL restoreDurable = restored &&
+            LCUpdaterSelfUpdateSyncPath(destination, NO) &&
             LCUpdaterSelfUpdateSyncPath(
                 destination.stringByDeletingLastPathComponent,
                 YES);
+        if (restoreDurable) {
             completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
+        } else if (restored) {
+            LCUpdaterLog(@"Replace restore not durable: %@",
+                         destination.lastPathComponent);
+            completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was restored but could not be synced to disk; it may not survive a power loss."), NO);
         } else {
-            completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
+            completion(NO, LCLocalizedFormat(@"Failed to replace the tweak and rollback did not succeed. Backup remains at: %@", backup), NO);
         }
         return;
     }
@@ -2813,8 +2987,23 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             LCUpdaterSelfUpdateSyncPath(
                 destination.stringByDeletingLastPathComponent,
                 YES);
-        if (!restored || !durable) {
+        if (!restored) {
+            // The backup rename never landed, so the backup
+            // really is still at its path.
+            LCUpdaterLog(@"Signing restore failed: %@ backupBound %d",
+                         destination.lastPathComponent,
+                         backupStillBound);
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
+            return;
+        }
+        if (!durable) {
+            // Restored but not synced: the old file is at the
+            // destination (the backup path no longer exists),
+            // yet power loss can revert it. Report that, not
+            // a backup location the user will not find.
+            LCUpdaterLog(@"Signing restore not durable: %@",
+                         destination.lastPathComponent);
+            completion(NO, LCLocalized(@"Automatic signing failed. The old plugin was restored but could not be synced to disk; it may not survive a power loss."), NO);
             return;
         }
         [fm removeItemAtPath:backup error:nil];
@@ -2827,9 +3016,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 // is done now, so its quarantined inode can
                 // finally go (deleting it at the cap left the
                 // signer writing an unlinked file and, worse,
-                // free to reopen the restored destination).
+                // free to reopen the restored destination) and
+                // the next replace of this destination is no
+                // longer blocked by the late-signer registry.
+                LCUpdaterClearLateSignerForDestination(destination);
                 if (quarantinePath.length) {
                     struct stat quarantineInfo;
+                    memset(&quarantineInfo, 0,
+                           sizeof(quarantineInfo));
                     if (lstat(quarantinePath.fileSystemRepresentation,
                               &quarantineInfo) == 0 &&
                         quarantineInfo.st_dev ==
@@ -2837,9 +3031,21 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         quarantineInfo.st_ino ==
                             publishedInfo.st_ino) {
                         unlink(quarantinePath.fileSystemRepresentation);
-                        LCUpdaterSelfUpdateSyncPath(
-                            destination.stringByDeletingLastPathComponent,
-                            YES);
+                        if (!LCUpdaterSelfUpdateSyncPath(
+                                destination.stringByDeletingLastPathComponent,
+                                YES)) {
+                            LCUpdaterLog(@"Quarantine cleanup sync "
+                                         @"failed: %@",
+                                         destination.lastPathComponent);
+                        }
+                    } else {
+                        // Not the quarantined inode (or already
+                        // swept): never unlink by name. Whatever
+                        // sits there is left for the stale sweep.
+                        LCUpdaterLog(@"Late signer callback: "
+                                     @"quarantine inode mismatch "
+                                     @"for %@, left for sweep",
+                                     destination.lastPathComponent);
                     }
                     quarantinePath = nil;
                 }
@@ -2871,20 +3077,47 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             NSData *onDisk = signedInodeBound
                 ? [NSData dataWithContentsOfFile:destination options:NSDataReadingMappedIfSafe error:nil]
                 : nil;
-            BOOL valid = success && signedInodeBound &&
-                LCUpdaterDataIsMachODylib(onDisk) &&
+            // The signer's success boolean is not proof the
+            // signature landed: a missing/corrupt signature
+            // blob or a file truncated past its header used to
+            // pass the header-level Mach-O check, delete the
+            // rollback, and report success for a dylib dyld
+            // rejects at load. Require an in-bounds
+            // LC_CODE_SIGNATURE, in-bounds segments, and
+            // CodeDirectory page hashes matching the bytes on
+            // disk before the rollback goes. The inode is
+            // rechecked after validation so a swap during it
+            // cannot borrow the verdict.
+            BOOL machoOK = success && signedInodeBound &&
+                LCUpdaterDataIsMachODylib(onDisk);
+            BOOL signatureOK = machoOK &&
+                LCUpdaterFileHasValidDylibCodeSignature(destination);
+            struct stat validatedInfo;
+            memset(&validatedInfo, 0, sizeof(validatedInfo));
+            BOOL inodeStillBound = signatureOK &&
+                lstat(destination.fileSystemRepresentation,
+                      &validatedInfo) == 0 &&
+                S_ISREG(validatedInfo.st_mode) &&
+                validatedInfo.st_dev == publishedInfo.st_dev &&
+                validatedInfo.st_ino == publishedInfo.st_ino;
+            BOOL synced = inodeStillBound &&
                 LCUpdaterSelfUpdateSyncPath(destination, NO) &&
                 LCUpdaterSelfUpdateSyncPath(
                     destination.stringByDeletingLastPathComponent,
                     YES);
-            if (valid) {
+            if (synced) {
                 [fm removeItemAtPath:backup error:nil];
                 completion(YES, successMessage, needsRestart);
                 return;
             }
-            if (success && !signedInodeBound) {
-                LCUpdaterLog(@"Signing replaced destination inode: %@",
-                             destination.lastPathComponent);
+            if (success) {
+                LCUpdaterLog(@"Signing reported success but "
+                             @"validation failed: %@ inodeBound %d "
+                             @"macho %d signature %d "
+                             @"inodeStillBound %d synced %d",
+                             destination.lastPathComponent,
+                             signedInodeBound, machoOK, signatureOK,
+                             inodeStillBound, synced);
             }
             restoreAndComplete(signError);
         });
@@ -2934,7 +3167,12 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             rename(destination.fileSystemRepresentation,
                    quarantine.fileSystemRepresentation) != 0) {
             // Cannot isolate the path the signer may still
-            // hold: do not restore over it.
+            // hold: do not restore over it. The claim is
+            // still released by completion, so register the
+            // destination first: the next replace must wait
+            // for the late callback instead of racing a
+            // signer that may reopen this path.
+            LCUpdaterNoteLateSignerForDestination(destination);
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
             return;
         }
@@ -2946,22 +3184,27 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             rename(quarantine.fileSystemRepresentation,
                    destination.fileSystemRepresentation);
             quarantinePath = nil;
+            LCUpdaterNoteLateSignerForDestination(destination);
             completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
             return;
         }
         // Quarantine stays until the signer callback (see
         // signedResult): deleting it now unlinks the inode
         // the signer may still hold, and nothing then
-        // distinguishes its late writes. Sync the restore
-        // before reporting it.
+        // distinguishes its late writes. If the callback
+        // never comes, the stale sweep reclaims it after
+        // 24h. Sync the restore before reporting it; a sync
+        // failure means restored-but-not-durable, and the
+        // backup path no longer exists to report.
         BOOL durable =
             LCUpdaterSelfUpdateSyncPath(destination, NO) &&
             LCUpdaterSelfUpdateSyncPath(
                 destination.stringByDeletingLastPathComponent,
                 YES);
+        LCUpdaterNoteLateSignerForDestination(destination);
         completion(NO, durable
             ? LCLocalizedFormat(@"Automatic signing failed. The old plugin was restored. %@", LCLocalized(@"Signing did not finish in time."))
-            : LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
+            : LCLocalized(@"Automatic signing failed. The old plugin was restored but could not be synced to disk; it may not survive a power loss."), NO);
     });
     if (!utils || !signSel || ![utils respondsToSelector:signSel]) {
         signedResult(NO, LCUpdateError(LCLocalized(@"LiveContainer's signing API is unavailable.")));

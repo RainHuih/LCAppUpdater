@@ -40,6 +40,23 @@ FOUNDATION_EXPORT NSUInteger LCUpdaterFindArm64CodeSignatures(
 /// signature commands, and invalid signatures return NO.
 BOOL LCUpdaterFileHasValidCodeSignature(NSString *path);
 
+/// YES when `path` is a regular, non-symlink signed arm64 Mach-O dylib
+/// (MH_DYLIB, thin or fat, at most the dylib size ceiling) whose every
+/// arm64 slice has in-bounds LC_SEGMENT_64 file ranges, exactly one
+/// in-bounds LC_CODE_SIGNATURE, and CodeDirectory page hashes matching
+/// the bytes on disk. This is the post-signing gate for a replaced
+/// tweak: the signer's success callback alone does not prove the
+/// signature blob landed intact, and deleting the rollback on header
+/// checks alone would strand a dylib dyld rejects at load. Unlike the
+/// executable validator it does not ask the kernel to attach the
+/// signature or evaluate Library Validation: LiveContainer signs
+/// tweaks with the user's own (or an ad-hoc) identity, which LV may
+/// reject even though the dylib loads in the host, so certificate
+/// trust stays the signer's domain. What this proves is narrower and
+/// deterministic: a signature exists and the pages on disk are the
+/// pages it describes. A revoked/expired certificate is not detected.
+BOOL LCUpdaterFileHasValidDylibCodeSignature(NSString *path);
+
 /// Validate the actual main executable of an installed app bundle found
 /// directly under `applicationsRoot`. The trusted root is canonicalized; the
 /// `.app` entry and executable are opened with O_NOFOLLOW relative to verified

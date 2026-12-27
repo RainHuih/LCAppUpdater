@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #import "LCUpdaterMachO.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <string.h>
@@ -122,6 +123,74 @@ static NSMutableData *LCSignedFatMachO(uint32_t cputype, uint32_t filetype) {
     [data replaceBytesInRange:NSMakeRange(sliceOffset, slice.length)
                       withBytes:slice.bytes
                         length:slice.length];
+    return data;
+}
+
+static void LCWriteU64(NSMutableData *data, NSUInteger offset, uint64_t value) {
+    [data replaceBytesInRange:NSMakeRange(offset, 8) withBytes:&value length:8];
+}
+
+/// Synthetic signed arm64 Mach-O: one LC_SEGMENT_64 covering the
+/// first page, an LC_CODE_SIGNATURE at offset 4096 whose
+/// SuperBlob holds one SHA-256 CodeDirectory (page size 4096,
+/// codeLimit 4096, one code slot hashing the first page). The
+/// segment filesize is a parameter so the out-of-bounds variant
+/// still carries a correct page hash — rejection must then come
+/// from the segment check, not the hash. Tampering flips a
+/// covered byte after hashing.
+static NSMutableData *LCSignedDylibFixture(uint32_t filetype,
+                                           uint64_t segmentFilesize,
+                                           BOOL includeSignature,
+                                           BOOL tamper) {
+    const uint32_t signatureOffset = 4096;
+    const uint32_t signatureSize = 96; // SuperBlob 20 + CodeDirectory 76
+    NSMutableData *data = [NSMutableData dataWithLength:
+        includeSignature ? signatureOffset + signatureSize
+                         : signatureOffset];
+    LCWriteU32(data, 0, kMHMagic64);
+    LCWriteU32(data, 4, kCPUTypeARM64);
+    LCWriteU32(data, 12, filetype);
+    LCWriteU32(data, 16, includeSignature ? 2 : 1);
+    LCWriteU32(data, 20, includeSignature ? 88 : 72);
+    // LC_SEGMENT_64 at 32.
+    LCWriteU32(data, 32, 0x19);
+    LCWriteU32(data, 36, 72);
+    LCWriteU64(data, 64, 4096);              // vmsize
+    LCWriteU64(data, 72, 0);                 // fileoff
+    LCWriteU64(data, 80, segmentFilesize);   // filesize
+    if (!includeSignature) {
+        return data;
+    }
+    // LC_CODE_SIGNATURE at 104.
+    LCWriteU32(data, 104, kLCCodeSignature);
+    LCWriteU32(data, 108, 16);
+    LCWriteU32(data, 112, signatureOffset);
+    LCWriteU32(data, 116, signatureSize);
+    // SuperBlob header + one index entry (type 0, offset 20).
+    LCWriteU32BE(data, signatureOffset, 0xfade0cc0);
+    LCWriteU32BE(data, signatureOffset + 4, signatureSize);
+    LCWriteU32BE(data, signatureOffset + 8, 1);
+    LCWriteU32BE(data, signatureOffset + 12, 0);
+    LCWriteU32BE(data, signatureOffset + 16, 20);
+    // CodeDirectory at signatureOffset + 20.
+    NSUInteger cd = signatureOffset + 20;
+    LCWriteU32BE(data, cd, 0xfade0c02);
+    LCWriteU32BE(data, cd + 4, 76);
+    LCWriteU32BE(data, cd + 8, 0x20000);
+    LCWriteU32BE(data, cd + 16, 44);   // hashOffset
+    LCWriteU32BE(data, cd + 28, 1);    // nCodeSlots
+    LCWriteU32BE(data, cd + 32, signatureOffset); // codeLimit
+    unsigned char hashFields[4] = {32, 2, 0, 12}; // hashSize/type/platform/pageLog2
+    [data replaceBytesInRange:NSMakeRange(cd + 36, 4)
+                    withBytes:hashFields length:4];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, signatureOffset, digest);
+    [data replaceBytesInRange:NSMakeRange(cd + 44, sizeof(digest))
+                    withBytes:digest length:sizeof(digest)];
+    if (tamper) {
+        unsigned char *bytes = data.mutableBytes;
+        bytes[2048] ^= 0xff;
+    }
     return data;
 }
 
@@ -499,6 +568,69 @@ int main(void) {
     } else {
         failures += LCPass(@"missing executable has no valid signature");
     }
+    {
+        // Post-signing dylib gate (F2): the signer's success
+        // boolean used to be enough. Only a dylib with an
+        // in-bounds LC_CODE_SIGNATURE, in-bounds segments, and
+        // matching CodeDirectory page hashes may validate.
+        NSFileManager *fixtureFM = [NSFileManager defaultManager];
+        NSString *fixtureDir = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:
+                    @"lcappupdater-signed-dylib-%@",
+                    NSUUID.UUID.UUIDString]];
+        [fixtureFM createDirectoryAtPath:fixtureDir
+             withIntermediateDirectories:YES attributes:nil error:nil];
+        struct {
+            __unsafe_unretained NSString *name;
+            __unsafe_unretained NSData *data;
+            BOOL valid;
+        } cases[] = {
+            {@"valid", LCSignedDylibFixture(kMHDylib, 4096, YES, NO), YES},
+            {@"tampered", LCSignedDylibFixture(kMHDylib, 4096, YES, YES), NO},
+            {@"unsigned", LCSignedDylibFixture(kMHDylib, 4096, NO, NO), NO},
+            {@"segment-out-of-bounds",
+             LCSignedDylibFixture(kMHDylib, 8192, YES, NO), NO},
+            {@"executable-filetype",
+             LCSignedDylibFixture(kMHExecutable, 4096, YES, NO), NO},
+        };
+        NSString *validPath = nil;
+        for (NSUInteger i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            NSString *path = [fixtureDir
+                stringByAppendingPathComponent:cases[i].name];
+            BOOL wrote = [cases[i].data writeToFile:path atomically:YES];
+            BOOL valid = wrote &&
+                LCUpdaterFileHasValidDylibCodeSignature(path);
+            if (valid != cases[i].valid) {
+                failures += LCFail([NSString stringWithFormat:
+                    @"signed dylib fixture %@", cases[i].name]);
+            } else {
+                failures += LCPass([NSString stringWithFormat:
+                    @"signed dylib fixture %@", cases[i].name]);
+            }
+            if (i == 0) {
+                validPath = path;
+            }
+        }
+        // The same bytes are not an executable, and a symlink
+        // to a valid signed dylib is not the dylib.
+        NSString *linkedPath = [fixtureDir
+            stringByAppendingPathComponent:@"linked"];
+        BOOL linked = validPath &&
+            [fixtureFM createSymbolicLinkAtPath:linkedPath
+                            withDestinationPath:validPath error:nil];
+        if (!validPath ||
+            LCUpdaterFileHasValidCodeSignature(validPath) ||
+            !linked ||
+            LCUpdaterFileHasValidDylibCodeSignature(linkedPath) ||
+            LCUpdaterFileHasValidDylibCodeSignature(
+                @"/path/that/does/not/exist")) {
+            failures += LCFail(@"signed dylib filetype/symlink/missing gates");
+        } else {
+            failures += LCPass(@"signed dylib filetype/symlink/missing gates");
+        }
+        [fixtureFM removeItemAtPath:fixtureDir error:nil];
+    }
 #if defined(__arm64__)
     // Real Darwin code-signature check on the macOS test host: /bin/ls is a
     // fat binary whose arm64 slices are signed by Apple and accepted by the
@@ -533,6 +665,15 @@ int main(void) {
         failures += LCFail(@"signed non-executable dylib is rejected");
     } else {
         failures += LCPass(@"signed non-executable dylib is rejected");
+    }
+    // The dylib validator must accept that same real signed
+    // universal dylib: real segment tables and CodeDirectories,
+    // not only the synthetic fixture above.
+    if (!signedDylibPath.length ||
+        !LCUpdaterFileHasValidDylibCodeSignature(signedDylibPath)) {
+        failures += LCFail(@"real signed dylib passes dylib signature gate");
+    } else {
+        failures += LCPass(@"real signed dylib passes dylib signature gate");
     }
 
     NSString *tempRoot = [NSTemporaryDirectory() stringByAppendingPathComponent:
