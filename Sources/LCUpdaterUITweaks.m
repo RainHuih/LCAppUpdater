@@ -405,8 +405,6 @@ LCUpdaterRecommendedTweaks(void) {
           @"description": @"App switcher for LiveContainer"},
         @{@"repo": @"123huaiyy/LCAnimeTheme",
           @"description": @"Anime theme for LiveContainer"},
-        @{@"repo": @"Uraniumm/PrisonFLEX",
-          @"description": @"FLEX loader"},
         @{@"repo": @"dompling/LC-SS-widget-export",
           @"description": @"Floating menu for LiveContainer"},
     ];
@@ -505,35 +503,48 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 @implementation LCUpdaterTweakRowModel
 @end
 
-/// Recommended tweak detail: repo info + README, fetched
-/// from the public GitHub API. Install reuses the caller's
-/// conflict-card + import flow via onInstall.
-@interface LCUpdaterRecommendedDetailViewController : UIViewController
+/// Recommended tweak detail, laid out like the app detail
+/// page (LCUpdaterVersionsViewController): insetGrouped
+/// table, summary header card, titled sections. Repo info
+/// + README come from the public GitHub API; Install
+/// reuses the caller's conflict-card + import flow.
+@interface LCUpdaterRecommendedDetailViewController
+    : UITableViewController
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
                    installed:(BOOL)installed
                    onInstall:(void (^)(void))onInstall;
 @end
 
+typedef NS_ENUM(NSInteger, LCRecommendedSection) {
+    LCRecommendedSectionDescription = 0,
+    LCRecommendedSectionReleases,
+    LCRecommendedSectionReadme,
+    LCRecommendedSectionCopy,
+};
+
 @implementation LCUpdaterRecommendedDetailViewController {
     NSString *_repo;
     NSString *_fallbackDescription;
     BOOL _installed;
     void (^_onInstall)(void);
-    UILabel *_infoLabel;
-    UILabel *_readmeLabel;
-    UIButton *_retryButton;
-    UIActivityIndicatorView *_spinner;
+    NSString *_descText;
+    NSString *_metaLine;
+    NSArray<NSArray<NSString *> *> *_releaseRows;
+    NSAttributedString *_readmeText;
+    BOOL _loading;
+    BOOL _loadFailed;
     NSUInteger _loadGeneration;
 }
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
                    installed:(BOOL)installed
                    onInstall:(void (^)(void))onInstall {
-    self = [super init];
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
     if (self) {
         _repo = [repo copy];
         _fallbackDescription = [description copy];
+        _descText = [description copy];
         _installed = installed;
         _onInstall = [onInstall copy];
         self.title = [repo lastPathComponent];
@@ -542,79 +553,323 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor =
         [UIColor systemGroupedBackgroundColor];
-    UIScrollView *scroll = [[UIScrollView alloc] init];
-    scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:scroll];
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 16;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [scroll addSubview:stack];
-    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
-        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-32],
-        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
-    ]];
-    UILabel *name = [[UILabel alloc] init];
-    name.text = [_repo lastPathComponent];
-    name.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
-    name.numberOfLines = 0;
-    [stack addArrangedSubview:name];
-    UILabel *repoLabel = [[UILabel alloc] init];
-    repoLabel.text = _repo;
-    repoLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-    repoLabel.textColor = [UIColor secondaryLabelColor];
-    repoLabel.numberOfLines = 0;
-    [stack addArrangedSubview:repoLabel];
-    _infoLabel = [[UILabel alloc] init];
-    _infoLabel.numberOfLines = 0;
-    _infoLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    _infoLabel.text = _fallbackDescription;
-    [stack addArrangedSubview:_infoLabel];
-    UIButton *install = [UIButton buttonWithType:UIButtonTypeSystem];
-    [install setTitle:LCLocalized(_installed ? @"Installed" : @"Install")
-             forState:UIControlStateNormal];
-    install.enabled = !_installed;
-    install.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    [install addTarget:self action:@selector(installTapped)
-      forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:install];
-    _spinner = [[UIActivityIndicatorView alloc]
-        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    [stack addArrangedSubview:_spinner];
-    UILabel *readmeTitle = [[UILabel alloc] init];
-    readmeTitle.text = @"README";
-    readmeTitle.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    [stack addArrangedSubview:readmeTitle];
-    _readmeLabel = [[UILabel alloc] init];
-    _readmeLabel.numberOfLines = 0;
-    _readmeLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    [stack addArrangedSubview:_readmeLabel];
-    _retryButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_retryButton setTitle:LCLocalized(@"Retry")
-                  forState:UIControlStateNormal];
-    _retryButton.hidden = YES;
-    [_retryButton addTarget:self action:@selector(load)
-           forControlEvents:UIControlEventTouchUpInside];
-    [stack addArrangedSubview:_retryButton];
+    self.tableView.rowHeight = UITableViewAutomaticDimension;
+    self.tableView.estimatedRowHeight = 60;
+    LCApplyCardSectionInset(self.tableView);
+    [self reloadHeader];
     [self load];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    if (LCTableHeaderNeedsRefresh(
+            self.tableView, self.tableView.bounds.size.width)) {
+        [self reloadHeader];
+    }
+}
+/// Summary header card mirroring LCMakeAppSummaryHeader:
+/// 48pt tile, title 19, tagline/meta 12, circular 32pt
+/// action at the top right, card inset 16 / top 8.
+- (void)reloadHeader {
+    CGFloat width = self.tableView.bounds.size.width;
+    UIView *wrap = [[UIView alloc] initWithFrame:
+        CGRectMake(0, 0, MAX(width, 1), 1)];
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor =
+        [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 16;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    NSString *name = [_repo lastPathComponent];
+    UIView *tile = [[UIView alloc] init];
+    tile.backgroundColor = LCUpdaterTweakTileColor(name);
+    tile.layer.cornerRadius = 12;
+    tile.layer.cornerCurve = kCACornerCurveContinuous;
+    tile.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImageView *glyph = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:@"puzzlepiece.fill"]];
+    glyph.tintColor = [UIColor whiteColor];
+    glyph.contentMode = UIViewContentModeScaleAspectFit;
+    glyph.translatesAutoresizingMaskIntoConstraints = NO;
+    [tile addSubview:glyph];
+    UILabel *title = [[UILabel alloc] init];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    title.font = LCScaledFont(19, UIFontWeightSemibold);
+    title.textColor = [UIColor labelColor];
+    title.numberOfLines = 0;
+    title.adjustsFontForContentSizeCategory = YES;
+    title.text = name;
+    UILabel *tagline = [[UILabel alloc] init];
+    tagline.translatesAutoresizingMaskIntoConstraints = NO;
+    tagline.font = LCScaledFont(12, UIFontWeightRegular);
+    tagline.textColor = [UIColor secondaryLabelColor];
+    tagline.numberOfLines = 1;
+    tagline.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    tagline.adjustsFontForContentSizeCategory = YES;
+    tagline.text = _repo;
+    UILabel *meta = [[UILabel alloc] init];
+    meta.translatesAutoresizingMaskIntoConstraints = NO;
+    meta.font = LCScaledFont(12, UIFontWeightRegular);
+    meta.textColor = [UIColor secondaryLabelColor];
+    meta.numberOfLines = 1;
+    meta.lineBreakMode = NSLineBreakByTruncatingTail;
+    meta.adjustsFontForContentSizeCategory = YES;
+    meta.text = _metaLine;
+    meta.hidden = _metaLine.length == 0;
+    UILabel *status = [[UILabel alloc] init];
+    status.translatesAutoresizingMaskIntoConstraints = NO;
+    status.font = LCScaledFont(12, UIFontWeightSemibold);
+    status.textColor = [UIColor systemGreenColor];
+    status.numberOfLines = 1;
+    status.adjustsFontForContentSizeCategory = YES;
+    status.text = _installed ? LCLocalized(@"Installed") : nil;
+    status.hidden = !_installed;
+    UIStackView *text = [[UIStackView alloc]
+        initWithArrangedSubviews:@[title, tagline, meta, status]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 3;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButton *action = [UIButton
+        buttonWithType:UIButtonTypeCustom];
+    action.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration filledButtonConfiguration];
+    config.background.backgroundColor = _installed
+        ? [UIColor tertiarySystemFillColor]
+        : [UIColor systemBlueColor];
+    config.background.cornerRadius = 16;
+    config.baseForegroundColor = _installed
+        ? [UIColor secondaryLabelColor] : [UIColor whiteColor];
+    config.contentInsets = NSDirectionalEdgeInsetsZero;
+    config.image = [UIImage
+        systemImageNamed:_installed ? @"checkmark"
+                                     : @"arrow.down.to.line"
+        withConfiguration:[UIImageSymbolConfiguration
+            configurationWithPointSize:15
+                                weight:UIImageSymbolWeightSemibold]];
+    action.configuration = config;
+    action.enabled = !_installed;
+    action.accessibilityLabel =
+        LCLocalized(_installed ? @"Installed" : @"Install");
+    [action addTarget:self action:@selector(installTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:tile];
+    [card addSubview:text];
+    [card addSubview:action];
+    [wrap addSubview:card];
+    NSMutableArray<NSLayoutConstraint *> *constraints =
+        [NSMutableArray arrayWithArray:@[
+        [tile.widthAnchor constraintEqualToConstant:kAppIconSize],
+        [tile.heightAnchor constraintEqualToConstant:kAppIconSize],
+        [tile.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
+        [tile.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+        [tile.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
+        [glyph.widthAnchor constraintEqualToConstant:24],
+        [glyph.heightAnchor constraintEqualToConstant:24],
+        [glyph.centerXAnchor constraintEqualToAnchor:tile.centerXAnchor],
+        [glyph.centerYAnchor constraintEqualToAnchor:tile.centerYAnchor],
+        [text.leadingAnchor constraintEqualToAnchor:tile.trailingAnchor constant:kIconTextGap],
+        [text.trailingAnchor constraintEqualToAnchor:action.leadingAnchor constant:-kTextButtonGap],
+        [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+        [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
+        [action.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
+        [action.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
+        [action.widthAnchor constraintEqualToConstant:32],
+        [action.heightAnchor constraintEqualToConstant:32],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
+        [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
+        [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4],
+    ]];
+    NSLayoutConstraint *textPull = [text.bottomAnchor
+        constraintEqualToAnchor:card.bottomAnchor
+                       constant:-kCellPaddingY];
+    textPull.priority = UILayoutPriorityDefaultHigh;
+    [constraints addObject:textPull];
+    NSLayoutConstraint *tilePull = [tile.bottomAnchor
+        constraintEqualToAnchor:card.bottomAnchor
+                       constant:-kCellPaddingY];
+    tilePull.priority = UILayoutPriorityDefaultHigh;
+    [constraints addObject:tilePull];
+    [NSLayoutConstraint activateConstraints:constraints];
+    LCSizeTableHeader(self.tableView, wrap);
 }
 - (void)installTapped {
     if (_onInstall) { _onInstall(); }
 }
+- (NSArray<NSNumber *> *)sections {
+    NSMutableArray<NSNumber *> *sections =
+        [NSMutableArray arrayWithObject:
+            @(LCRecommendedSectionDescription)];
+    if (_releaseRows.count) {
+        [sections addObject:@(LCRecommendedSectionReleases)];
+    }
+    [sections addObject:@(LCRecommendedSectionReadme)];
+    [sections addObject:@(LCRecommendedSectionCopy)];
+    return sections;
+}
+- (NSInteger)numberOfSectionsInTableView:
+    (UITableView *)tableView {
+    (void)tableView;
+    return (NSInteger)[self sections].count;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sections][(NSUInteger)section].integerValue) {
+        case LCRecommendedSectionReleases:
+            return (NSInteger)_releaseRows.count;
+        case LCRecommendedSectionReadme:
+            return _loadFailed ? 2 : 1;
+        default:
+            return 1;
+    }
+}
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section {
+    (void)tableView;
+    switch ([self sections][(NSUInteger)section].integerValue) {
+        case LCRecommendedSectionDescription:
+            return LCLocalized(@"Description");
+        case LCRecommendedSectionReleases:
+            return LCLocalizedFormat(@"Version History · %lu",
+                (unsigned long)_releaseRows.count);
+        case LCRecommendedSectionReadme:
+            return @"README";
+        default:
+            return LCLocalized(@"Bundle ID & Links");
+    }
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+    cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    LCRecommendedSection kind = (LCRecommendedSection)
+        [self sections][(NSUInteger)indexPath.section].integerValue;
+    if (kind == LCRecommendedSectionCopy) {
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"rec-copy"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleSubtitle
+              reuseIdentifier:@"rec-copy"];
+        }
+        LCUpdaterStyleSettingsCell(cell);
+        LCUpdaterSetCellIconTile(cell, @"doc.on.doc",
+                                 [UIColor systemBlueColor]);
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.text = LCLocalized(@"Copy owner/repo");
+        cell.detailTextLabel.numberOfLines = 1;
+        cell.detailTextLabel.lineBreakMode =
+            NSLineBreakByTruncatingMiddle;
+        cell.detailTextLabel.text = _repo;
+        cell.accessoryType =
+            UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+    if (kind == LCRecommendedSectionReleases) {
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"rec-release"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleValue1
+              reuseIdentifier:@"rec-release"];
+        }
+        NSArray<NSString *> *row =
+            _releaseRows[(NSUInteger)indexPath.row];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.font =
+            LCScaledMono(14, UIFontWeightRegular);
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.textLabel.text = row[0];
+        cell.detailTextLabel.font =
+            LCScaledFont(13, UIFontWeightRegular);
+        cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
+        cell.detailTextLabel.text = row[1];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        return cell;
+    }
+    if (kind == LCRecommendedSectionReadme &&
+        indexPath.row > 0) {
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"rec-retry"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleDefault
+              reuseIdentifier:@"rec-retry"];
+        }
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.numberOfLines = 1;
+        cell.textLabel.font =
+            LCScaledFont(15, UIFontWeightRegular);
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.textLabel.text = LCLocalized(@"Retry");
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        return cell;
+    }
+    // Description / README body rows, same styling as the
+    // app detail Description section.
+    UITableViewCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"rec-body"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault
+          reuseIdentifier:@"rec-body"];
+    }
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    cell.textLabel.numberOfLines = 0;
+    cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
+    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.adjustsFontForContentSizeCategory = YES;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryView = nil;
+    if (kind == LCRecommendedSectionDescription) {
+        cell.textLabel.attributedText = nil;
+        cell.textLabel.text = _descText;
+    } else if (_loadFailed) {
+        cell.textLabel.attributedText = nil;
+        cell.textLabel.text = LCLocalized(
+            @"Could not load details. Check your connection and try again.");
+    } else if (_readmeText) {
+        cell.textLabel.attributedText = _readmeText;
+    } else {
+        cell.textLabel.attributedText = nil;
+        cell.textLabel.text = _loading ? nil
+            : LCLocalized(@"No README available.");
+        if (_loading) {
+            UIActivityIndicatorView *spinner =
+                [[UIActivityIndicatorView alloc]
+                    initWithActivityIndicatorStyle:
+                        UIActivityIndicatorViewStyleMedium];
+            [spinner startAnimating];
+            cell.accessoryView = spinner;
+        }
+    }
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    LCRecommendedSection kind = (LCRecommendedSection)
+        [self sections][(NSUInteger)indexPath.section].integerValue;
+    if (kind == LCRecommendedSectionCopy) {
+        [UIPasteboard generalPasteboard].string = _repo;
+        LCUpdaterLightHaptic();
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
+    } else if (kind == LCRecommendedSectionReadme &&
+               indexPath.row > 0) {
+        [self load];
+    }
+}
 - (void)load {
     NSUInteger generation = ++_loadGeneration;
-    _retryButton.hidden = YES;
-    [_spinner startAnimating];
+    _loading = YES;
+    _loadFailed = NO;
+    [self.tableView reloadData];
     NSString *repo = _repo;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(
@@ -635,24 +890,19 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             if (!page || generation != page->_loadGeneration) {
                 return;
             }
-            [page->_spinner stopAnimating];
+            page->_loading = NO;
             if (!repoJSON && !readme) {
-                page->_readmeLabel.text = LCLocalized(
-                    @"Could not load details. Check your connection and try again.");
-                page->_retryButton.hidden = NO;
+                page->_loadFailed = YES;
+                [page.tableView reloadData];
                 return;
             }
-            NSMutableArray<NSString *> *lines = [NSMutableArray array];
             NSString *desc = [repoJSON[@"description"]
                 isKindOfClass:[NSString class]]
                 ? repoJSON[@"description"] : nil;
-            [lines addObject:desc.length ? desc
-                                         : page->_fallbackDescription];
-            NSNumber *stars = repoJSON[@"stargazers_count"];
-            if ([stars isKindOfClass:[NSNumber class]]) {
-                [lines addObject:LCLocalizedFormat(
-                    @"Stars: %@", stars)];
-            }
+            page->_descText = desc.length ? desc
+                : page->_fallbackDescription;
+            NSMutableArray<NSArray<NSString *> *> *rows =
+                [NSMutableArray array];
             if ([releases isKindOfClass:[NSArray class]]) {
                 for (NSDictionary *release in releases) {
                     if (![release isKindOfClass:[NSDictionary class]]) {
@@ -661,8 +911,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                     NSString *tag = release[@"tag_name"];
                     NSString *date = release[@"published_at"];
                     if ([tag isKindOfClass:[NSString class]]) {
-                        [lines addObject:[NSString stringWithFormat:
-                            @"%@ · %@", tag,
+                        [rows addObject:@[tag,
                             [date isKindOfClass:[NSString class]]
                                 ? [date substringToIndex:
                                       MIN((NSUInteger)10, date.length)]
@@ -670,18 +919,34 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                     }
                 }
             }
-            page->_infoLabel.text =
-                [lines componentsJoinedByString:@"\n"];
+            page->_releaseRows = rows;
+            // Header meta line, app-detail style:
+            // "v0.0.6 · 2026-11-29 · ★ 140".
+            NSMutableArray<NSString *> *meta =
+                [NSMutableArray array];
+            if (rows.count) {
+                [meta addObject:rows.firstObject[0]];
+                if (rows.firstObject[1].length) {
+                    [meta addObject:rows.firstObject[1]];
+                }
+            }
+            NSNumber *stars = repoJSON[@"stargazers_count"];
+            if ([stars isKindOfClass:[NSNumber class]]) {
+                [meta addObject:[NSString stringWithFormat:
+                    @"★ %@", stars]];
+            }
+            page->_metaLine =
+                [meta componentsJoinedByString:@" · "];
             if (readme.length) {
                 NSString *capped = readme.length > 60000
                     ? [readme substringToIndex:60000] : readme;
-                page->_readmeLabel.attributedText =
-                    LCMarkdownAttributedString(
-                        capped, 15, [UIColor labelColor], NO);
+                page->_readmeText = LCMarkdownAttributedString(
+                    capped, 14, [UIColor labelColor], NO);
             } else {
-                page->_readmeLabel.text =
-                    LCLocalized(@"No README available.");
+                page->_readmeText = nil;
             }
+            [page reloadHeader];
+            [page.tableView reloadData];
         });
     });
 }
