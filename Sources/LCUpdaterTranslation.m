@@ -1759,7 +1759,7 @@ LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
     // a config the user no longer has selected.
     NSString *provider = LCUpdaterTranslationProvider();
     NSString *capturedOrigin = LCEffectiveOrigin();
-    BOOL (^stillCurrent)(void) = ^{
+    BOOL (^stillCurrent)(void) = ^BOOL {
         return [provider isEqualToString:
                     LCUpdaterTranslationProvider()] &&
             [capturedOrigin ?: @"" isEqualToString:
