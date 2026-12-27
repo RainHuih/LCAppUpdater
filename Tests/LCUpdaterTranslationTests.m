@@ -1366,9 +1366,17 @@ int main(void) {
                   isEqualToString:@"deepseek-key"],
               "direct provider write back reads deepseek key");
         // Fallback rotation by direct write: identity hash
-        // changes, memo must not serve the old copy.
+        // changes, memo must not serve the old copy. The
+        // marker is written too, as a config restore does:
+        // the reads above may have migrated the fallback
+        // into the Keychain (B2-M2, host-dependent), flipping
+        // the marker to keychain, under which a lone
+        // fallback copy is by contract a stale leftover
+        // that must not shadow the Keychain.
         [defaults setObject:@"rotated-key"
                      forKey:@"LCAppUpdaterTranslationAPIKey.deepseek"];
+        [defaults setObject:@"fallback"
+                     forKey:@"LCAppUpdaterTranslationKeyStore.deepseek"];
         CHECK([LCUpdaterTranslationAPIKeyRead()
                   isEqualToString:@"rotated-key"],
               "direct fallback rotation is read, not memoized");

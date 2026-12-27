@@ -380,7 +380,7 @@ int main(void) {
               Contains(dataDelegate, @"[dataTask cancel]") &&
               Contains(dataDelegate,
                   @"dispatch_sync(_queue, ^{});"),
-              @"range data queued bytes capped synchronously");
+              "range data queued bytes capped synchronously");
         NSString *writeDelegate = Slice(downloads,
             @"didWriteData:(int64_t)bytesWritten",
             @"didFinishDownloadingToURL:(NSURL *)location");
@@ -395,7 +395,7 @@ int main(void) {
                       @"dispatch_async(_queue, ^{\n        LCUpdaterAppDownload *download") &&
               !Contains(writeDelegate,
                   @"download.expectedSize.longLongValue <= 0"),
-              @"single download limits sync, space gate rechecks declared");
+              "single download limits sync, space gate rechecks declared");
         CHECK(Contains(downloads,
                   @"LCUpdaterURLsShareOrigin(effective,") &&
               !Contains(downloads,
