@@ -1023,6 +1023,17 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
     NSString *indexSHA = LCUpdaterNormalizedDeclaredSHA256(
         [self indexEntryForFileName:slot][@"actualSHA256"]);
     NSString *slotSHA = [self SHA256OfContainedFileAtPath:slotPath];
+    // Snapshot BEFORE the loop: a restore below makes the
+    // slot match the index, and judging later backups
+    // against that new state reclassifies every remaining
+    // backup as landed-commit residue and deletes it —
+    // multi-backup recovery must touch only the indexed
+    // backup. Residue cleanup applies only when the slot
+    // already matched on entry.
+    BOOL slotMatchedIndexOnEntry = indexSHA.length &&
+        slotSHA.length &&
+        [slotSHA caseInsensitiveCompare:indexSHA] ==
+            NSOrderedSame;
     for (NSString *name in backups) {
         NSString *backupPath = [self.archiveDirectory
             stringByAppendingPathComponent:name];
@@ -1032,9 +1043,7 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
             !S_ISREG(backupInfo.st_mode)) {
             continue;
         }
-        if (indexSHA.length && slotSHA.length &&
-            [slotSHA caseInsensitiveCompare:indexSHA] ==
-                NSOrderedSame) {
+        if (slotMatchedIndexOnEntry) {
             // Commit landed; only backup cleanup was lost.
             struct stat now;
             if (fstatat(rootFd, name.fileSystemRepresentation,
@@ -1081,9 +1090,13 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
         if (renameat(rootFd, name.fileSystemRepresentation,
                      rootFd, slot.fileSystemRepresentation) == 0) {
             LCUpdaterArchiveStoreSyncFD(rootFd);
-            slotSHA = backupSHA;
             NSLog(@"LCAppUpdater archive commit recovered: %@",
                   slot);
+            // One indexed backup restored: stop. Remaining
+            // backups are not this recovery's to judge —
+            // continuing would delete or overwrite with
+            // them now that the slot matches the index.
+            break;
         }
     }
     close(rootFd);
