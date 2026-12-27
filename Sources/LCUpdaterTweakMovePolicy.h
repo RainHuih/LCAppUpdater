@@ -41,4 +41,24 @@ NSString *_Nullable LCUpdaterGlobalMoveTargetFolder(BOOL newHost);
 /// symlink, never an ordinary file or plain folder.
 BOOL LCUpdaterRootItemIsGlobalMigrationCandidate(
     NSString *_Nullable fileName, BOOL isDirectory, BOOL isSymlink);
+
+/// Install-to-folder picker choice for Global Tweaks:
+/// @"global" on new LC, @"" (the Tweaks root) on old LC.
+/// Never nil: nil is the picker's Cancel result, so the
+/// root choice needs its own spelling. intoFolder treats
+/// @"" exactly like nil (see LCUpdaterNormalizedImportFolder).
+NSString *LCUpdaterInstallFolderGlobalChoice(BOOL newHost);
+/// Which picker row the remembered last choice highlights:
+/// the last choice when it still names an offered row
+/// (Global, UIAddOns — always offered, created on install
+/// when missing — or an existing folder, returned in its
+/// on-disk spelling), otherwise Global. A choice stored
+/// on old LC (@"" root) highlights Global after upgrade;
+/// a stored @"global" on old LC only highlights when a
+/// plain folder of that name exists. Garbage (nested,
+/// dot-prefixed, non-string) falls back to Global.
+NSString *LCUpdaterResolvedInstallFolderHighlight(
+    NSString *_Nullable lastChoice,
+    NSArray<NSString *> *_Nullable existingFolders,
+    BOOL newHost);
 NS_ASSUME_NONNULL_END

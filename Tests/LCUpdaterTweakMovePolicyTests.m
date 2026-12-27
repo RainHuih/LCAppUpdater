@@ -59,6 +59,24 @@ int main(void) {
         CHECK((LCUpdaterTweakMoveNameConflicts(@"A.dylib", (@[@"a.dylib.disabled"]))), "global disabled-variant conflict");
         CHECK((LCUpdaterTweakMoveNameConflicts(@"A.framework.disabled", (@[@"a.framework"]))), "global framework case conflict");
         CHECK((!LCUpdaterTweakMoveNameConflicts(@"A.dylib", (@[@"B.dylib", @"C.framework"]))), "global no conflict");
+        // Install-folder picker: Global choice spelling and
+        // remembered-choice highlight resolution.
+        CHECK(([LCUpdaterInstallFolderGlobalChoice(YES) isEqualToString:@"global"]), "install global choice new host");
+        CHECK(([LCUpdaterInstallFolderGlobalChoice(NO) isEqualToString:@""]), "install global choice old host root");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(nil, (@[@"App"]), YES) isEqualToString:@"global"]), "no last choice highlights global new");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(nil, (@[@"App"]), NO) isEqualToString:@""]), "no last choice highlights global old");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"", (@[@"App"]), YES) isEqualToString:@"global"]), "old root choice highlights global after upgrade");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"App", (@[@"App", @"Other"]), YES) isEqualToString:@"App"]), "existing last folder highlights");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"app", (@[@"App"]), YES) isEqualToString:@"App"]), "last folder case resolves to on-disk spelling");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"Gone", (@[@"App"]), YES) isEqualToString:@"global"]), "deleted last folder falls back global new");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"Gone", (@[@"App"]), NO) isEqualToString:@""]), "deleted last folder falls back global old");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"UIAddOns", (@[@"App"]), YES) isEqualToString:@"UIAddOns"]), "uiaddons highlights even when folder missing");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"uiaddons", (@[]), NO) isEqualToString:@"UIAddOns"]), "uiaddons any case canonical");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"Global", (@[@"App"]), YES) isEqualToString:@"global"]), "global any case new host");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"global", (@[@"global"]), NO) isEqualToString:@"global"]), "plain global folder old host highlights itself");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"global", (@[@"App"]), NO) isEqualToString:@""]), "stored global without folder old host falls back root");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@"a/b", (@[@"a/b"]), YES) isEqualToString:@"global"]), "nested last choice rejected");
+        CHECK(([LCUpdaterResolvedInstallFolderHighlight(@".hidden", (@[@".hidden"]), YES) isEqualToString:@"global"]), "dot last choice rejected");
     }
     return failures ? 1 : 0;
 }

@@ -764,6 +764,146 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
     LCUpdaterPresentFromHost(host, sheet);
 }
 
+/// Install-to-folder picker (Hui 2026-12-28): every new
+/// install asks its destination before any download or
+/// write — Global (global/ on new LC, root on old),
+/// existing folders with counts, ⚠ UIAddOns, New Folder….
+/// The remembered last choice (LCUpdaterLastInstallFolder)
+/// carries the ✓; a remembered folder that no longer
+/// exists falls back to Global. Completion runs exactly
+/// once: the chosen folder ("" = old-LC root, never nil),
+/// or nil on Cancel — callers must leave no residue then.
+/// Updates/replaces of an installed copy never come here:
+/// they stay in place without asking.
+static NSString *const LCUpdaterLastInstallFolderKey =
+    @"LCUpdaterLastInstallFolder";
+static void LCUpdaterPresentInstallFolderPicker(
+        UIViewController *host, NSString *message,
+        void (^completion)(NSString *_Nullable folder)) {
+    if (!host) {
+        if (completion) { completion(nil); }
+        return;
+    }
+    __block BOOL finished = NO;
+    void (^finish)(NSString *) = ^(NSString *folder) {
+        if (finished) { return; }
+        finished = YES;
+        if (folder) {
+            [[NSUserDefaults standardUserDefaults]
+                setObject:folder
+                   forKey:LCUpdaterLastInstallFolderKey];
+        }
+        if (completion) { completion(folder); }
+    };
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
+    BOOL newHost = LCUpdaterHostTabAPIPresent();
+    NSMutableArray<LCUpdaterTweakItem *> *folders = [NSMutableArray array];
+    NSMutableArray<NSString *> *folderNames = [NSMutableArray array];
+    for (LCUpdaterTweakItem *candidate in [manager scanRootItems]) {
+        if (candidate.isFolder) {
+            [folders addObject:candidate];
+            [folderNames addObject:candidate.relativePath];
+        }
+    }
+    NSString *highlight = LCUpdaterResolvedInstallFolderHighlight(
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLastInstallFolderKey],
+        folderNames, newHost);
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Install to Folder")
+        message:message
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    void (^addChoice)(NSString *, NSString *) = ^(NSString *title, NSString *folder) {
+        BOOL marked = [highlight.lowercaseString
+            isEqualToString:folder.lowercaseString];
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:marked
+                ? [NSString stringWithFormat:@"✓ %@", title] : title
+            style:UIAlertActionStyleDefault
+            handler:^(__unused UIAlertAction *a) {
+                finish(folder);
+            }]];
+    };
+    addChoice(LCLocalized(@"Global Tweaks"),
+              LCUpdaterInstallFolderGlobalChoice(newHost));
+    for (LCUpdaterTweakItem *folderItem in folders) {
+        if ([folderItem.relativePath.lowercaseString
+                isEqualToString:@"uiaddons"] ||
+            (newHost && LCUpdaterIsGlobalTweakFolderName(
+                folderItem.relativePath))) {
+            // UIAddOns is added separately below; on new
+            // LC global is the Global Tweaks row above,
+            // never a duplicate folder row. On old LC a
+            // plain "global" folder stays listed.
+            continue;
+        }
+        NSUInteger count =
+            [manager scanFolderItems:folderItem.relativePath].count;
+        addChoice(LCLocalizedFormat(@"%@ (Tweaks: %lu)",
+                      folderItem.displayName, (unsigned long)count),
+                  folderItem.relativePath);
+    }
+    // UIAddOns separate, with warning marker: installing
+    // there loads as a host plugin after restart. The
+    // folder is created by the import when missing.
+    addChoice([NSString stringWithFormat:@"⚠ UIAddOns"], @"UIAddOns");
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"New Folder…")
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *a) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:LCLocalized(@"New Folder")
+                message:LCLocalized(@"Folder names cannot contain / and cannot start with .")
+                preferredStyle:UIAlertControllerStyleAlert];
+            [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+                textField.placeholder = LCLocalized(@"Folder Name");
+                textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+                textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            }];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Cancel")
+                style:UIAlertActionStyleCancel
+                handler:^(__unused UIAlertAction *cancel) {
+                    finish(nil);
+                }]];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:LCLocalized(@"Create")
+                style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *create) {
+                    NSError *error = nil;
+                    LCUpdaterTweakItem *created = [manager
+                        createFolderWithName:alert.textFields.firstObject.text
+                                       error:&error];
+                    if (!created) {
+                        UIAlertController *fail = [UIAlertController
+                            alertControllerWithTitle:LCLocalized(@"Operation Failed")
+                            message:error.localizedDescription ?: LCLocalized(@"Unknown Error")
+                            preferredStyle:UIAlertControllerStyleAlert];
+                        [fail addAction:[UIAlertAction
+                            actionWithTitle:LCLocalized(@"OK")
+                            style:UIAlertActionStyleDefault
+                            handler:^(__unused UIAlertAction *ok) {
+                                finish(nil);
+                            }]];
+                        LCUpdaterPresentFromHost(host, fail);
+                        return;
+                    }
+                    finish(created.relativePath);
+                }]];
+            LCUpdaterPresentFromHost(host, alert);
+        }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
+        style:UIAlertActionStyleCancel
+        handler:^(__unused UIAlertAction *a) {
+            finish(nil);
+        }]];
+    sheet.popoverPresentationController.sourceView = host.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(host.view.bounds),
+                   CGRectGetMidY(host.view.bounds), 1, 1);
+    LCUpdaterPresentFromHost(host, sheet);
+}
+
 /// Precomputed row display model: everything cellForRow used
 /// to recompute per dequeue (cleaned name, detail text +
 /// warning flag, tile color, source, update info), built once
@@ -4855,15 +4995,30 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         return;
     }
     _localImportInFlight = YES;
+    // Ask the destination before reading or writing
+    // anything (per file in a multi-file pick). Cancel
+    // leaves no residue and drains the next queued pick.
+    LCUpdaterPresentInstallFolderPicker(self,
+        url.lastPathComponent, ^(NSString *folder) {
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (!folder) {
+            [host finishLocalImportWithGuardHolder:nil];
+            return;
+        }
+        [host importLocalFile:url intoFolder:folder];
+    });
+}
+- (void)importLocalFile:(NSURL *)url intoFolder:(NSString *)importFolder {
+    __weak typeof(self) weakSelf = self;
     // No waiting card on this path, but the import writes into
-    // the folder: hold the folder guard on a token holder from
-    // the start (card included) so a concurrent
+    // the chosen folder: hold its folder guard on a token
+    // holder from the start (card included) so a concurrent
     // install/rollback/sign cannot race it, and Replace cannot
     // lose the guard to a queued pick. Only a foreign operation
     // holding the destination reports busy.
     NSObject *guardHolder = [[NSObject alloc] init];
     if (!LCUpdaterBeginWaitingOperation(
-            LCUpdaterFolderGuardKey(_folder), guardHolder)) {
+            LCUpdaterFolderGuardKey(importFolder), guardHolder)) {
         [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         [self finishLocalImportWithGuardHolder:nil];
         return;
@@ -4878,7 +5033,6 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         LCUpdaterEndWaitingOperation(guardHolder);
         [weakSelf finishLocalImportWithGuardHolder:nil];
     };
-    NSString *importFolder = _folder;
     void (^proceedImport)(void) = ^{
     // .deb: inner names are unknown until extraction, so prepare
     // a plan first; a matched existing copy (inner name, or a
@@ -4983,6 +5137,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     if ([url.path.lowercaseString hasSuffix:@".dylib"]) {
         [self existingCopiesForAssetName:url.lastPathComponent
                                     repo:nil
+                                inFolder:importFolder
                               completion:^(
             LCUpdaterTweakItem *enabled,
             LCUpdaterTweakItem *disabled) {
@@ -5525,14 +5680,20 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 /// hold a queue/guard (local import) always complete.
 - (void)existingCopiesForAssetName:(NSString *)assetName
                               repo:(nullable NSString *)repo
+                          inFolder:(nullable NSString *)folder
                         completion:(void (^)(LCUpdaterTweakItem *enabled,
                                              LCUpdaterTweakItem *disabled))completion {
     _existingCopiesCheckInFlight = YES;
-    NSString *folder = _folder;
     __weak typeof(self) weakSelf = self;
     dispatch_async(
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<LCUpdaterTweakItem *> *items = folder.length
+        // Global (root on old LC, global/ on new) scans
+        // the merged root set, so an unmigrated root stray
+        // still counts as the duplicate it is; any other
+        // chosen folder scans only itself.
+        NSArray<LCUpdaterTweakItem *> *items =
+            (folder.length &&
+             !LCUpdaterIsGlobalTweakFolderName(folder))
             ? [[LCUpdaterTweakManager sharedManager]
                   scanFolderItems:folder]
             : [[LCUpdaterTweakManager sharedManager] scanRootItems];
@@ -5741,22 +5902,42 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     LCUpdaterPresentResult(self, card);
 }
 - (void)proceedTweakImportNames:(NSArray<NSString *> *)names repo:(NSString *)repo {
-    if (names.count == 1) {
-        [self importGitHubAssetGuarded:names.firstObject repo:repo];
+    if (_existingCopiesCheckInFlight) {
         return;
     }
-    [self pickGitHubAsset:names repo:repo];
+    // Ask the destination before the asset download (and
+    // before the duplicate check, which must look in the
+    // chosen folder). Cancel downloads nothing. Every
+    // GitHub route — recommended, search, repo/URL entry,
+    // unified hand-off — funnels through here.
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterPresentInstallFolderPicker(self, repo,
+        ^(NSString *folder) {
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (!folder || !host) {
+            return;
+        }
+        if (names.count == 1) {
+            [host importGitHubAssetGuarded:names.firstObject
+                                      repo:repo intoFolder:folder];
+            return;
+        }
+        [host pickGitHubAsset:names repo:repo intoFolder:folder];
+    });
 }
 /// Pre-download duplicate check for a GitHub asset: an already-
 /// imported copy offers check-update / bind / enable / replace
 /// instead of downloading and then failing.
-- (void)importGitHubAssetGuarded:(NSString *)assetName repo:(NSString *)repo {
+- (void)importGitHubAssetGuarded:(NSString *)assetName
+                            repo:(NSString *)repo
+                      intoFolder:(NSString *)folder {
     if (_existingCopiesCheckInFlight) {
         return;
     }
     __weak typeof(self) weakSelf = self;
     [self existingCopiesForAssetName:assetName
                                 repo:repo
+                            inFolder:folder
                           completion:^(
         LCUpdaterTweakItem *enabled,
         LCUpdaterTweakItem *disabled) {
@@ -5766,7 +5947,8 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         }
         if (!enabled && !disabled) {
             [host importGitHubAsset:assetName repo:repo replaceExisting:NO
-                         targetItem:nil conflictDisabledItem:nil];
+                         targetItem:nil conflictDisabledItem:nil
+                         intoFolder:folder];
             return;
         }
         LCUpdaterTweakItem *target = enabled ?: disabled;
@@ -5775,8 +5957,10 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                           enabled:enabled
                                          disabled:disabled
                                           replace:^{
+            // Duplicate replace stays in place, no second ask.
             [weakSelf importGitHubAsset:assetName repo:repo replaceExisting:YES
-                             targetItem:target conflictDisabledItem:conflict];
+                             targetItem:target conflictDisabledItem:conflict
+                             intoFolder:folder];
         } bind:^(LCUpdaterTweakItem *item) {
             [weakSelf openSourceEditorForItems:@[item]
                                     presetKind:@"github"
@@ -5838,12 +6022,13 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     LCUpdaterRefreshAfterSourceChange();
     LCUpdaterPluginContainer(self).selectedIndex = 1; // Sources
 }
-- (void)pickGitHubAsset:(NSArray<NSString *> *)names repo:(NSString *)repo {
+- (void)pickGitHubAsset:(NSArray<NSString *> *)names
+                   repo:(NSString *)repo
+             intoFolder:(NSString *)folder {
     if (_existingCopiesCheckInFlight) {
         return;
     }
     _existingCopiesCheckInFlight = YES;
-    NSString *folder = _folder;
     __weak typeof(self) weakSelf = self;
     // Mark assets already in this folder, so the duplicate
     // state is visible before choosing (the guard card then
@@ -5852,7 +6037,9 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     // root once per asset on the tap.
     dispatch_async(
         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<LCUpdaterTweakItem *> *items = folder.length
+        NSArray<LCUpdaterTweakItem *> *items =
+            (folder.length &&
+             !LCUpdaterIsGlobalTweakFolderName(folder))
             ? [[LCUpdaterTweakManager sharedManager]
                   scanFolderItems:folder]
             : [[LCUpdaterTweakManager sharedManager] scanRootItems];
@@ -5887,7 +6074,8 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 if (index < 0 || index >= (NSInteger)names.count) {
                     return;
                 }
-                [weakSelf importGitHubAssetGuarded:names[(NSUInteger)index] repo:repo];
+                [weakSelf importGitHubAssetGuarded:names[(NSUInteger)index]
+                                              repo:repo intoFolder:folder];
             });
         });
     });
@@ -5896,13 +6084,14 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                      repo:(NSString *)repo
           replaceExisting:(BOOL)replaceExisting
                targetItem:(nullable LCUpdaterTweakItem *)targetItem
-     conflictDisabledItem:(nullable LCUpdaterTweakItem *)conflictDisabledItem {
+     conflictDisabledItem:(nullable LCUpdaterTweakItem *)conflictDisabledItem
+               intoFolder:(NSString *)folder {
     UIViewController *wait = LCUpdaterMakeTweakDownloadCard(assetName, nil, LCLocalized(@"Downloading…"));
-    // Capture the folder before the block; do not read _folder
-    // through weakSelf inside it. The import writes into this
-    // folder, so it takes the folder guard (conflicts with an
-    // install/rollback/sign touching the same destination).
-    NSString *folder = _folder;
+    // The chosen install folder threads through to every
+    // intoFolder below and takes the folder guard
+    // (conflicts with an install/rollback/sign touching
+    // the same destination). Replace targets ignore it
+    // and stay in place.
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFolderGuardKey(folder), wait)) {
         [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
@@ -6107,6 +6296,7 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         } else {
                             [controller existingCopiesForAssetName:assetName
                                                               repo:repo
+                                                          inFolder:folder
                                                         completion:^(
                                 LCUpdaterTweakItem *enabled,
                                 LCUpdaterTweakItem *disabled) {
@@ -6166,18 +6356,34 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 /// are unknown until extraction, so its duplicate/conflict card
 /// runs on the prepared plan after download (importFromURL:).
 - (void)importFromURLGuarded:(NSURL *)url {
-    if (![url.path.lowercaseString hasSuffix:@".dylib"]) {
-        [self importFromURL:url replaceExisting:NO
-                 targetItem:nil conflictDisabledItem:nil];
-        return;
-    }
     if (_existingCopiesCheckInFlight) {
         return;
     }
+    // Ask the destination before any download; the
+    // duplicate check then looks in the chosen folder.
+    // Cancel downloads nothing.
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterPresentInstallFolderPicker(self,
+        url.lastPathComponent, ^(NSString *folder) {
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (!folder || !host) {
+            return;
+        }
+        if (![url.path.lowercaseString hasSuffix:@".dylib"]) {
+            [host importFromURL:url replaceExisting:NO
+                     targetItem:nil conflictDisabledItem:nil
+                     intoFolder:folder];
+            return;
+        }
+        [host importFromURL:url intoFolder:folder];
+    });
+}
+- (void)importFromURL:(NSURL *)url intoFolder:(NSString *)folder {
     NSString *fileName = url.lastPathComponent;
     __weak typeof(self) weakSelf = self;
     [self existingCopiesForAssetName:fileName
                                 repo:nil
+                            inFolder:folder
                           completion:^(
         LCUpdaterTweakItem *enabled,
         LCUpdaterTweakItem *disabled) {
@@ -6187,7 +6393,8 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         }
         if (!enabled && !disabled) {
             [host importFromURL:url replaceExisting:NO
-                     targetItem:nil conflictDisabledItem:nil];
+                     targetItem:nil conflictDisabledItem:nil
+                     intoFolder:folder];
             return;
         }
         LCUpdaterTweakItem *target = enabled ?: disabled;
@@ -6196,8 +6403,10 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                                           enabled:enabled
                                          disabled:disabled
                                           replace:^{
+            // Duplicate replace stays in place, no second ask.
             [weakSelf importFromURL:url replaceExisting:YES
-                         targetItem:target conflictDisabledItem:conflict];
+                         targetItem:target conflictDisabledItem:conflict
+                         intoFolder:folder];
         } bind:^(LCUpdaterTweakItem *item) {
             [weakSelf openSourceEditorForItems:@[item]
                                     presetKind:@"direct"
@@ -6212,12 +6421,12 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 - (void)importFromURL:(NSURL *)url
       replaceExisting:(BOOL)replaceExisting
            targetItem:(nullable LCUpdaterTweakItem *)targetItem
- conflictDisabledItem:(nullable LCUpdaterTweakItem *)conflictDisabledItem {
+ conflictDisabledItem:(nullable LCUpdaterTweakItem *)conflictDisabledItem
+           intoFolder:(NSString *)folder {
     UIViewController *wait = LCUpdaterMakeTweakDownloadCard(url.lastPathComponent, nil, LCLocalized(@"Downloading…"));
-    // Capture the folder now: _folder must not be read through weakSelf
-    // inside the completion block (the compiler forbids dereferencing a
-    // __weak pointer's ivar). Folder guard: see importGitHubAsset.
-    NSString *folder = _folder;
+    // Chosen install folder: threads to intoFolder and
+    // the folder guard (see importGitHubAsset). Replace
+    // targets stay in place.
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFolderGuardKey(folder), wait)) {
         [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];

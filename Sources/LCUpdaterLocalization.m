@@ -602,6 +602,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Imported %@ and signed it.": @"已导入 %@ 并完成签名。",
             @"Imported, but signing failed: %@": @"已导入，但签名失败：%@",
             @"Importing": @"正在导入",
+            @"Install to Folder": @"安装到文件夹",
             @"Invalid executable name in this .framework.": @"这个 .framework 的可执行文件名无效。",
             @"Invalid repository name. Enter owner/repo or a GitHub repository URL.": @"仓库名无效，请输入 owner/repo 或 GitHub 仓库链接。",
             @"LiveContainer has no signing certificate available. Configure a certificate in LiveContainer first.": @"当前 LiveContainer 没有可用的签名证书。请先在 LiveContainer 中配置证书。",

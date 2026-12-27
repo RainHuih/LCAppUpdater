@@ -101,3 +101,45 @@ BOOL LCUpdaterRootItemIsGlobalMigrationCandidate(
     }
     return NO;
 }
+
+NSString *LCUpdaterInstallFolderGlobalChoice(BOOL newHost) {
+    return newHost ? LCUpdaterGlobalTweakFolderName : @"";
+}
+
+NSString *LCUpdaterResolvedInstallFolderHighlight(
+        NSString *lastChoice,
+        NSArray<NSString *> *existingFolders,
+        BOOL newHost) {
+    NSString *global = LCUpdaterInstallFolderGlobalChoice(newHost);
+    if (![lastChoice isKindOfClass:[NSString class]] ||
+        !lastChoice.length) {
+        // Nothing remembered, or the old-LC root choice.
+        return global;
+    }
+    if (!LCUpdaterTweakMoveFolderIsValid(lastChoice)) {
+        return global;
+    }
+    if (newHost && LCUpdaterIsGlobalTweakFolderName(lastChoice)) {
+        return global;
+    }
+    if ([lastChoice.lowercaseString isEqualToString:@"uiaddons"]) {
+        return @"UIAddOns";
+    }
+    for (NSString *folder in existingFolders ?: @[]) {
+        if ([folder isKindOfClass:[NSString class]] &&
+            [folder.lowercaseString
+                isEqualToString:lastChoice.lowercaseString]) {
+            if (newHost &&
+                LCUpdaterIsGlobalTweakFolderName(folder)) {
+                return global;
+            }
+            if ([folder.lowercaseString
+                    isEqualToString:@"uiaddons"]) {
+                return @"UIAddOns";
+            }
+            return folder;
+        }
+    }
+    // Remembered folder was deleted/renamed since.
+    return global;
+}
