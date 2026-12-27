@@ -2321,19 +2321,34 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSString *stamp = [NSString stringWithFormat:@"%@|%lld|%.6f",
         item.filePath, (long long)item.size,
         item.modifiedDate.timeIntervalSince1970];
-    id cached = readCache[stamp];
+    // The cache is process-static while _queue is per-instance,
+    // so queue confinement alone does not serialize it (a second
+    // manager, e.g. in tests, has its own queue). Short locked
+    // sections around the containers; the package read itself
+    // stays outside the lock.
+    id cached;
+    @synchronized (readCache) {
+        cached = readCache[stamp];
+    }
     LCUpdaterIPAInfo *info =
         [cached isKindOfClass:[LCUpdaterIPAInfo class]]
             ? cached : nil;
     if (!cached) {
         info = LCUpdaterReadIPAInfo(item.filePath);
-        // B08 FIFO: evict oldest stamps, not the whole cache.
-        while (readCache.count >= 512 && readCacheOrder.count) {
-            [readCache removeObjectForKey:readCacheOrder.firstObject];
-            [readCacheOrder removeObjectAtIndex:0];
+        @synchronized (readCache) {
+            if (!readCache[stamp]) {
+                // B08 FIFO: evict oldest stamps, not the
+                // whole cache.
+                while (readCache.count >= 512 &&
+                       readCacheOrder.count) {
+                    [readCache
+                        removeObjectForKey:readCacheOrder.firstObject];
+                    [readCacheOrder removeObjectAtIndex:0];
+                }
+                readCache[stamp] = info ?: [NSNull null];
+                [readCacheOrder addObject:stamp];
+            }
         }
-        readCache[stamp] = info ?: [NSNull null];
-        [readCacheOrder addObject:stamp];
     }
     NSDictionary<NSString *, NSString *> *fields =
         LCUpdaterArchiveActualIdentityBackfillFields(

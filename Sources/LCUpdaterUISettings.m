@@ -9,6 +9,53 @@
 void LCUpdaterDownloadsRefreshCompactSummary(
     void (^completion)(void));
 
+/// Export staging: a per-export UUID directory under the
+/// temporary directory, keeping the display file name inside
+/// it. Fixed names left the last diagnostics/backup snapshot
+/// sitting in tmp until the system reaped it; the UUID
+/// directory is removed when the share/picker finishes, and
+/// staging directories older than a day (crash, dismissed
+/// host) are swept on the next export. Call off-main.
+static NSString *LCUpdaterExportStagingFilePath(
+    NSString *fileName) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *tmp = NSTemporaryDirectory();
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-86400];
+    for (NSString *name in
+         [fm contentsOfDirectoryAtPath:tmp error:nil] ?: @[]) {
+        if (![name hasPrefix:@"LCAppUpdater-Export-"]) {
+            continue;
+        }
+        NSString *stale = [tmp stringByAppendingPathComponent:name];
+        NSDate *modified = [fm attributesOfItemAtPath:stale
+                                                error:nil]
+            .fileModificationDate;
+        if (modified && [modified compare:cutoff] ==
+                            NSOrderedAscending) {
+            [fm removeItemAtPath:stale error:nil];
+        }
+    }
+    NSString *dir = [tmp stringByAppendingPathComponent:
+        [@"LCAppUpdater-Export-"
+            stringByAppendingString:NSUUID.UUID.UUIDString]];
+    if (![fm createDirectoryAtPath:dir
+       withIntermediateDirectories:NO
+                        attributes:nil
+                             error:nil]) {
+        return nil;
+    }
+    return [dir stringByAppendingPathComponent:fileName];
+}
+
+static void LCUpdaterCleanupExportStagingFile(NSString *path) {
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    if ([dir.lastPathComponent
+            hasPrefix:@"LCAppUpdater-Export-"]) {
+        [[NSFileManager defaultManager] removeItemAtPath:dir
+                                                   error:nil];
+    }
+}
+
 /// Switch for a settings row, reused across cell
 /// reconfigures instead of allocating a fresh UISwitch on
 /// every render (reloadRows on return, reloadData on
@@ -1274,6 +1321,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Diagnostics export gathers off-main; guards re-entry
     // while a bundle is being built.
     BOOL _exportingDiagnostics;
+    // Staging file of the in-flight config export, removed
+    // when the picker finishes or is cancelled.
+    NSString *_pendingConfigExportPath;
     // Plan A subtraction: 0 main, 1 updates-more,
     // 2 interface, 3 sync&backup, 4 github, 5 diagnostics.
     NSInteger _settingsPage;
@@ -3406,10 +3456,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             @"log": LCUpdaterLogContents(),
             @"secrets": secrets,
         });
-        NSString *path = [NSTemporaryDirectory()
-            stringByAppendingPathComponent:@"LCAppUpdater-Diagnostics.txt"];
+        NSString *path = LCUpdaterExportStagingFilePath(
+            @"LCAppUpdater-Diagnostics.txt");
         NSError *error = nil;
-        BOOL written = [bundle writeToFile:path
+        BOOL written = path && [bundle writeToFile:path
                                 atomically:YES
                                   encoding:NSUTF8StringEncoding
                                      error:&error];
@@ -3420,6 +3470,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             }
             controller->_exportingDiagnostics = NO;
             if (!written) {
+                LCUpdaterCleanupExportStagingFile(path);
                 [controller showConfigBackupAlertWithTitle:
                         LCLocalized(@"Export Failed")
                     message:LCLocalized(
@@ -3439,6 +3490,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 controller.tableView;
             share.popoverPresentationController.sourceRect =
                 [controller.tableView rectForRowAtIndexPath:rowPath];
+            share.completionWithItemsHandler =
+                ^(__unused UIActivityType activityType,
+                  __unused BOOL completed,
+                  __unused NSArray *returnedItems,
+                  __unused NSError *activityError) {
+                    LCUpdaterCleanupExportStagingFile(path);
+                };
             LCUpdaterPresentFromHost(controller, share);
         });
     });
@@ -3584,8 +3642,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     };
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:doc options:NSJSONWritingPrettyPrinted error:&error];
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"LCAppUpdater.json"];
-    BOOL written = data &&
+    NSString *path = LCUpdaterExportStagingFilePath(
+        @"LCAppUpdater.json");
+    BOOL written = data && path &&
         [data writeToFile:path options:NSDataWritingAtomic error:&error];
     dispatch_async(dispatch_get_main_queue(), ^{
         LCUpdaterTokenViewController *controller = weakSelf;
@@ -3594,11 +3653,13 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         controller->_exportingConfig = NO;
         if (!written) {
+            LCUpdaterCleanupExportStagingFile(path);
             [controller showConfigBackupAlertWithTitle:LCLocalized(@"Backup Failed") message:LCLocalized(@"Could not create the backup file.") success:NO];
             return;
         }
         NSURL *fileURL = [NSURL fileURLWithPath:path];
         UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[fileURL] asCopy:YES];
+        controller->_pendingConfigExportPath = path;
         controller->_configBackupMode = 1;
         picker.delegate = controller;
         LCUpdaterPresentFromHost(controller, picker);
@@ -4108,6 +4169,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (_configBackupMode == 1) {
         _configBackupMode = 0;
+        LCUpdaterCleanupExportStagingFile(
+            _pendingConfigExportPath);
+        _pendingConfigExportPath = nil;
         [self showConfigBackupAlertWithTitle:LCLocalized(@"Config Exported") message:LCLocalized(@"The backup file has been saved.") success:YES];
         return;
     }
@@ -4121,6 +4185,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
     _configBackupMode = 0;
+    LCUpdaterCleanupExportStagingFile(_pendingConfigExportPath);
+    _pendingConfigExportPath = nil;
 }
 
 /// GitHub Access (1.5.9): edit / verify / clear, after dompling's

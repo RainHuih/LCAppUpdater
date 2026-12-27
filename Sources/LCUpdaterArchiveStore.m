@@ -728,8 +728,8 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         NSString *backupPath = [self.archiveDirectory
             stringByAppendingPathComponent:name];
         struct stat backupInfo;
-        if (lstat(backupPath.fileSystemRepresentation,
-                  &backupInfo) != 0 ||
+        if (fstatat(rootFd, name.fileSystemRepresentation,
+                    &backupInfo, AT_SYMLINK_NOFOLLOW) != 0 ||
             !S_ISREG(backupInfo.st_mode)) {
             continue;
         }
@@ -738,8 +738,8 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
                 NSOrderedSame) {
             // Commit landed; only backup cleanup was lost.
             struct stat now;
-            if (lstat(backupPath.fileSystemRepresentation,
-                      &now) == 0 &&
+            if (fstatat(rootFd, name.fileSystemRepresentation,
+                        &now, AT_SYMLINK_NOFOLLOW) == 0 &&
                 now.st_dev == backupInfo.st_dev &&
                 now.st_ino == backupInfo.st_ino) {
                 unlinkat(rootFd, name.fileSystemRepresentation, 0);
@@ -1104,7 +1104,9 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         }
         return NO;
     }
-    [self recoverCommitBackupForSlot:slot];
+    // Already under @synchronized (self) via the commit
+    // wrapper; call the Locked variant directly.
+    [self recoverCommitBackupForSlotLocked:slot];
     struct stat existing;
     memset(&existing, 0, sizeof(existing));
     BOOL existingIsFile =

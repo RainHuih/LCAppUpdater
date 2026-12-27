@@ -6184,20 +6184,38 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    card.layer.cornerRadius = 12;
+    card.layer.cornerRadius = 16;
     card.layer.cornerCurve = kCACornerCurveContinuous;
 
-    UIImageView *icon = [[UIImageView alloc] initWithImage:LCUpdaterTweakSymbol(item)];
+    // Same header tile as the app summary card and the
+    // recommended-tweak detail: 48pt colored tile (the
+    // list row's deterministic color for this tweak),
+    // white filled glyph centered. The old 42pt blue
+    // glyph on tertiary fill matched neither.
+    NSString *cleanedName = nil;
+    LCUpdaterTweakDisplayParts(item.displayName,
+                               &cleanedName, nil);
+    UIView *icon = [[UIView alloc] init];
     icon.translatesAutoresizingMaskIntoConstraints = NO;
-    icon.contentMode = UIViewContentModeScaleAspectFit;
-    icon.tintColor = [UIColor systemBlueColor];
-    icon.backgroundColor = [UIColor tertiarySystemFillColor];
-    icon.layer.cornerRadius = 11;
+    icon.backgroundColor = item.isFolder
+        ? [UIColor systemBlueColor]
+        : LCUpdaterTweakTileColor(cleanedName);
+    icon.layer.cornerRadius = 12;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
+    NSString *glyphName = item.isFolder ? @"folder.fill"
+        : item.isTweakLoader ? @"gearshape.2.fill"
+        : item.isFramework ? @"shippingbox.fill"
+                           : @"puzzlepiece.fill";
+    UIImageView *glyph = [[UIImageView alloc]
+        initWithImage:[UIImage systemImageNamed:glyphName]];
+    glyph.translatesAutoresizingMaskIntoConstraints = NO;
+    glyph.contentMode = UIViewContentModeScaleAspectFit;
+    glyph.tintColor = [UIColor whiteColor];
+    [icon addSubview:glyph];
 
     UILabel *title = [[UILabel alloc] init];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.font = LCScaledFont(16, UIFontWeightSemibold);
+    title.font = LCScaledFont(19, UIFontWeightSemibold);
     title.textColor = [UIColor labelColor];
     title.numberOfLines = 2;
     title.adjustsFontForContentSizeCategory = YES;
@@ -6214,7 +6232,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
     UILabel *status = [[UILabel alloc] init];
     status.translatesAutoresizingMaskIntoConstraints = NO;
-    status.font = LCScaledFont(13, UIFontWeightSemibold);
+    status.font = LCScaledFont(12, UIFontWeightSemibold);
     status.adjustsFontForContentSizeCategory = YES;
     status.numberOfLines = 2;
     if (item.isFolder) {
@@ -6246,15 +6264,19 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[title, path, status]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 4;
+    text.spacing = 3;
     text.translatesAutoresizingMaskIntoConstraints = NO;
 
     [card addSubview:icon];
     [card addSubview:text];
     [wrap addSubview:card];
     [NSLayoutConstraint activateConstraints:@[
-        [icon.widthAnchor constraintEqualToConstant:42],
-        [icon.heightAnchor constraintEqualToConstant:42],
+        [icon.widthAnchor constraintEqualToConstant:kAppIconSize],
+        [icon.heightAnchor constraintEqualToConstant:kAppIconSize],
+        [glyph.widthAnchor constraintEqualToConstant:24],
+        [glyph.heightAnchor constraintEqualToConstant:24],
+        [glyph.centerXAnchor constraintEqualToAnchor:icon.centerXAnchor],
+        [glyph.centerYAnchor constraintEqualToAnchor:icon.centerYAnchor],
         [icon.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:kCellMargin],
         [icon.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
         [icon.topAnchor constraintGreaterThanOrEqualToAnchor:card.topAnchor constant:kCellPaddingY],
@@ -6262,8 +6284,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [text.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
         [text.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
         [text.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
-        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:20],
-        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-20],
+        [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
+        [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
         [card.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor constant:-4]
     ]];
@@ -6791,10 +6813,18 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         row == LCUpdaterTweakManageUpdateIgnore) {
         BOOL followRow = row == LCUpdaterTweakManageUpdateFollow;
         BOOL active = followRow ? _source.followed : _source.ignored;
+        // Same symbols/colors as App Manage: Follow is a
+        // yellow star, Ignore an orange bell.slash (green
+        // bell to restore). All-blue bell/eye read as a
+        // different page.
+        UIColor *tint = followRow
+            ? [UIColor systemYellowColor]
+            : (active ? [UIColor systemGreenColor]
+                      : [UIColor systemOrangeColor]);
         LCUpdaterStyleManageCell(cell,
-            followRow ? (active ? @"bell.fill" : @"bell")
-                      : (active ? @"eye.slash.fill" : @"eye.slash"),
-            [UIColor systemBlueColor], [UIColor systemBlueColor]);
+            followRow ? (active ? @"star.fill" : @"star")
+                      : (active ? @"bell" : @"bell.slash"),
+            tint, tint);
         cell.accessoryView = nil;
         cell.accessoryType = active
             ? UITableViewCellAccessoryCheckmark
@@ -6870,7 +6900,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         return cell;
     }
     if (row == LCUpdaterTweakManageSourceUnlink) {
-        LCUpdaterStyleManageCell(cell, @"link.badge.minus",
+        LCUpdaterStyleManageCell(cell, @"minus.circle",
                                  [UIColor systemRedColor], [UIColor systemRedColor]);
         cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -6880,7 +6910,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             LCLocalized(@"Remove the update source binding");
         return cell;
     }
-    LCUpdaterStyleManageCell(cell, _source ? @"pencil" : @"plus.circle",
+    LCUpdaterStyleManageCell(cell, _source ? @"arrow.triangle.2.circlepath" : @"plus.circle",
                              [UIColor systemBlueColor], [UIColor systemBlueColor]);
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;

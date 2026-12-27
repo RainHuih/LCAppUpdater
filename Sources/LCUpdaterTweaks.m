@@ -3589,7 +3589,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
 // simply removed.
 
 static void LCTweakFsyncPath(NSString *path) {
-    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd >= 0) {
         fsync(fd);
         close(fd);
