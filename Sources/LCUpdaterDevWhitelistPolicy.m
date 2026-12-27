@@ -3,9 +3,12 @@
 
 #import "LCUpdaterDevWhitelistPolicy.h"
 
-// TODO(Hui): secret gist whitelist.json {"users":["rainhuih"]}
-// raw URL goes here once created; empty = owner fallback only.
-NSString * const LCUpdaterDevWhitelistURLString = @"";
+// Secret gist whitelist.json {"users":[...]}; unversioned
+// raw URL always serves the latest revision, so Hui manages
+// the list by editing the gist, no release needed.
+NSString * const LCUpdaterDevWhitelistURLString =
+    @"https://gist.githubusercontent.com/RainHuih/"
+    @"7ae0f1169b753d758353e35cc440cafb/raw/whitelist.json";
 NSString * const LCUpdaterDevWhitelistOwner = @"rainhuih";
 
 static NSString * const kWhitelistCacheUsersKey =
