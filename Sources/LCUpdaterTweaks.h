@@ -160,6 +160,21 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// is never written to the registry; save/remove for the self
 /// path are no-ops, so it cannot be unbound or re-pointed.
 - (nullable LCUpdaterTweakSource *)sourceForRelativePath:(NSString *)relativePath;
+/// Orphan bindings awaiting a user decision: same-name
+/// unbound file found, old location gone, hash did not
+/// auto-claim. Each entry: @{@"orphan": oldKey,
+/// @"target": relativePath}. Same name in several
+/// folders is legitimate, so transfer is never guessed
+/// by filename — the UI prompts per pair.
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)
+    pendingOrphanBindingTransfers;
+/// User confirmed: move binding (+Follow/Ignore inside
+/// it, original payload hash) orphan -> target.
+- (BOOL)transferOrphanBindingFrom:(NSString *)orphanKey
+                               to:(NSString *)relativePath;
+/// User declined: remember the pair, never prompt again.
+- (void)dismissOrphanBindingFrom:(NSString *)orphanKey
+                               to:(NSString *)relativePath;
 /// YES when the path is LCAppUpdater's own dylib (#34).
 - (BOOL)isSelfPluginRelativePath:(NSString *)relativePath;
 /// The self-update check's current offer as a tweak update result

@@ -67,6 +67,35 @@ FOUNDATION_EXPORT NSString * _Nullable LCUpdaterRegistryKeyForPath(
     NSDictionary * _Nullable registry,
     NSString * _Nullable relativePath);
 
+/// Unique basename match for a manually moved tweak: the file
+/// was moved outside the app (root/global/UIAddOns/folder), so
+/// its path key misses but exactly one registry entry carries
+/// the same file name (case/normalization-insensitive, a
+/// .disabled suffix on either side ignored). Multiple same-name
+/// entries never guess. Pure; the caller must still confirm the
+/// old location is gone before migrating the key.
+FOUNDATION_EXPORT NSString * _Nullable
+LCUpdaterRegistryUniqueBasenameKey(
+    NSDictionary * _Nullable registry,
+    NSString * _Nullable relativePath);
+
+/// All same-basename registry keys for a path (sorted),
+/// empty when the exact path is bound. Candidates for an
+/// orphan-binding transfer prompt: same name in several
+/// folders is legitimate, so the user picks — never an
+/// automatic filename claim. Pure.
+FOUNDATION_EXPORT NSArray<NSString *> *
+LCUpdaterRegistryBasenameKeys(
+    NSDictionary * _Nullable registry,
+    NSString * _Nullable relativePath);
+
+/// Stable dismiss key for one orphan->target pair, so a
+/// declined transfer prompt is not shown again for the
+/// same combination. Pure.
+FOUNDATION_EXPORT NSString *LCUpdaterOrphanTransferDismissKey(
+    NSString * _Nullable orphanKey,
+    NSString * _Nullable relativePath);
+
 /// Normalizes a Tweaks-relative path into a backup key. A disabled .dylib
 /// shares the enabled file's backup; folder paths are left unchanged.
 /// Invalid relative paths return an empty string.

@@ -1763,6 +1763,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     UIButton *_searchPlusButton;
     NSMutableSet<NSString *> *_toggleInFlightPaths;
     BOOL _batchInFlight;
+    BOOL _orphanPromptInFlight;
     NSMutableSet<NSString *> *_batchSelectedPaths;
     UIMenu *_plusMenu;
     UIView *_batchBar;
@@ -2132,6 +2133,65 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // Signature-cached: unchanged disk/registry/results skip
     // the rescan + row-model rebuild.
     [self reloadIfChanged];
+    // Orphan-binding transfer prompts queued by the
+    // scan (manual move, hash did not auto-claim).
+    // Root page only, one at a time, after appear.
+    if (!_folder.length) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentNextOrphanTransferPrompt];
+        });
+    }
+}
+/// Ask per orphan->target pair; confirm transfers the
+/// binding, decline dismisses the pair for good.
+/// Sequential: the next prompt waits for this answer.
+- (void)presentNextOrphanTransferPrompt {
+    if (_orphanPromptInFlight || !self.view.window ||
+        self.presentedViewController) {
+        return;
+    }
+    NSDictionary<NSString *, NSString *> *pair =
+        [LCUpdaterTweakManager sharedManager]
+            .pendingOrphanBindingTransfers.firstObject;
+    if (!pair) {
+        return;
+    }
+    _orphanPromptInFlight = YES;
+    NSString *orphan = pair[@"orphan"];
+    NSString *target = pair[@"target"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:
+            LCLocalized(@"Transfer Update Source?")
+        message:[NSString stringWithFormat:
+            LCLocalized(@"%@ has no update source. The "
+                        @"binding for %@ (file no longer "
+                        @"there) can move to it."),
+            target, orphan]
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Not Now")
+        style:UIAlertActionStyleCancel
+        handler:^(__unused UIAlertAction *action) {
+            [[LCUpdaterTweakManager sharedManager]
+                dismissOrphanBindingFrom:orphan to:target];
+            LCUpdaterTweaksViewController *page = weakSelf;
+            page->_orphanPromptInFlight = NO;
+            [page presentNextOrphanTransferPrompt];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Transfer")
+        style:UIAlertActionStyleDefault
+        handler:^(__unused UIAlertAction *action) {
+            [[LCUpdaterTweakManager sharedManager]
+                transferOrphanBindingFrom:orphan to:target];
+            LCUpdaterTweaksViewController *page = weakSelf;
+            page->_orphanPromptInFlight = NO;
+            [page reloadIfChanged];
+            [page presentNextOrphanTransferPrompt];
+        }]];
+    LCUpdaterPresentFromHost(self, alert);
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];

@@ -1112,6 +1112,12 @@ static void LCTweakTryPatchRPath(NSString *path) {
     NSDate *_globalMigrationRootMtime;
     BOOL _globalMigrationChecked;
     BOOL _globalMigrationInProgress;
+    // Orphan-binding transfer prompts awaiting the UI,
+    // plus paths already hash-checked this launch (the
+    // source lookup runs per cell while scrolling).
+    NSMutableArray<NSDictionary<NSString *, NSString *> *>
+        *_pendingOrphanTransfers;
+    NSMutableSet<NSString *> *_orphanCheckedPaths;
 }
 
 static NSString * const kLastTweakCheckResultKey =
@@ -2409,7 +2415,245 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     // letter case may lag the file's; the source still belongs
     // to this tweak.
     NSString *key = [self registryKeyForRelativePath:relativePath];
+    if (!key) {
+        key = [self migrateMovedBindingForRelativePath:relativePath];
+        if (key) {
+            registry = [self loadRegistry];
+        }
+    }
     return key ? [LCUpdaterTweakSource fromDictionary:registry[key]] : nil;
+}
+
+/// Manual move outside the app (root/global/UIAddOns/
+/// folder): the binding (with Follow/Ignore inside it)
+/// is keyed by the old relative path and the lookup
+/// misses. Same name in several folders is legitimate
+/// (different versions, different sources), so filename
+/// alone never claims a binding. Only a unique content
+/// hash match auto-claims (the same file, moved); every
+/// other orphan candidate queues a user prompt.
+/// Returns the new key on hash auto-claim, else nil.
+- (nullable NSString *)migrateMovedBindingForRelativePath:
+    (NSString *)relativePath {
+    if (!LCTweakRelativePathIsSafe(relativePath) ||
+        LCTweakNameIsLoaderOrSelf(relativePath)) {
+        return nil;
+    }
+    NSString *root = [self tweaksRootPath];
+    if (!root.length) {
+        return nil;
+    }
+    [[self sharedStateLock] lock];
+    if (!_orphanCheckedPaths) {
+        _orphanCheckedPaths = [NSMutableSet set];
+        _pendingOrphanTransfers = [NSMutableArray array];
+    }
+    NSString *checkedKey = LCTweakNameKey(relativePath);
+    if ([_orphanCheckedPaths containsObject:checkedKey]) {
+        [[self sharedStateLock] unlock];
+        return nil;
+    }
+    [_orphanCheckedPaths addObject:checkedKey];
+    NSDictionary *registry = [self loadRegistry];
+    NSArray<NSString *> *candidates =
+        LCUpdaterRegistryBasenameKeys(registry, relativePath);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *orphans =
+        [NSMutableArray array];
+    for (NSString *oldKey in candidates) {
+        if (!LCTweakRelativePathIsSafe(oldKey)) {
+            continue;
+        }
+        // Old location must be gone (enabled and disabled
+        // spellings), else this is a second copy with its
+        // own identity, not a move.
+        BOOL oldGone = YES;
+        for (NSString *variant in @[oldKey,
+                 [LCUpdaterTweakPathByStrippingDisabled(oldKey)
+                     stringByAppendingString:@".disabled"]]) {
+            if ([fm fileExistsAtPath:
+                    [root stringByAppendingPathComponent:variant]]) {
+                oldGone = NO;
+            }
+        }
+        if (oldGone) {
+            [orphans addObject:oldKey];
+        }
+    }
+    NSString *result = nil;
+    if (orphans.count) {
+        // Hash auto-claim: on-disk SHA equals the orphan's
+        // recorded installed/original payload SHA, and
+        // exactly one orphan matches.
+        NSString *fileSHA = nil;
+        if (LCTweakPathHasNoSymlinkComponents(root,
+                                              relativePath)) {
+            NSData *data = LCTweakReadFileCapped(
+                [root stringByAppendingPathComponent:relativePath],
+                kLCTweakMaxExtractedBytes, NO, NO);
+            if (data.length) {
+                fileSHA = LCSHA256HexOfData(data);
+            }
+        }
+        NSMutableArray<NSString *> *hashMatches =
+            [NSMutableArray array];
+        if (fileSHA.length) {
+            NSDictionary *hashes =
+                [self mutableOriginalPayloadHashes];
+            for (NSString *oldKey in orphans) {
+                LCUpdaterTweakSource *source =
+                    [LCUpdaterTweakSource
+                        fromDictionary:registry[oldKey]];
+                NSString *recorded =
+                    source.installedSHA256.length
+                        ? source.installedSHA256
+                        : hashes[oldKey];
+                if (recorded.length &&
+                    [recorded.lowercaseString
+                        isEqualToString:fileSHA.lowercaseString]) {
+                    [hashMatches addObject:oldKey];
+                }
+            }
+        }
+        if (hashMatches.count == 1) {
+            if ([self transferOrphanBindingLockedFrom:
+                        hashMatches.firstObject
+                                                   to:relativePath]) {
+                LCUpdaterLog(@"Binding auto-claimed by hash "
+                             @"after manual move: %@ -> %@",
+                             hashMatches.firstObject,
+                             relativePath);
+                result = relativePath;
+            }
+        } else {
+            // Queue prompts (skip dismissed pairs and
+            // duplicates); the Tweaks UI asks per pair.
+            NSSet *dismissed = [NSSet setWithArray:
+                [[NSUserDefaults standardUserDefaults]
+                    stringArrayForKey:
+                        @"LCUpdaterOrphanTransferDismissed"]
+                    ?: @[]];
+            for (NSString *oldKey in orphans) {
+                NSString *dismissKey =
+                    LCUpdaterOrphanTransferDismissKey(
+                        oldKey, relativePath);
+                if ([dismissed containsObject:dismissKey]) {
+                    continue;
+                }
+                BOOL queued = NO;
+                for (NSDictionary *entry in
+                         _pendingOrphanTransfers) {
+                    if ([entry[@"orphan"] isEqualToString:oldKey] &&
+                        [entry[@"target"]
+                            isEqualToString:relativePath]) {
+                        queued = YES;
+                    }
+                }
+                if (!queued) {
+                    [_pendingOrphanTransfers addObject:@{
+                        @"orphan": oldKey,
+                        @"target": relativePath}];
+                }
+            }
+        }
+    }
+    [[self sharedStateLock] unlock];
+    return result;
+}
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)
+    pendingOrphanBindingTransfers {
+    [[self sharedStateLock] lock];
+    NSArray *result =
+        [_pendingOrphanTransfers copy] ?: @[];
+    [[self sharedStateLock] unlock];
+    return result;
+}
+
+/// Caller holds sharedStateLock. Re-validates: orphan
+/// still bound, target still unbound, old file still
+/// gone — the prompt may have sat open while things
+/// changed underneath.
+- (BOOL)transferOrphanBindingLockedFrom:(NSString *)orphanKey
+                                     to:(NSString *)relativePath {
+    if (!LCTweakRelativePathIsSafe(orphanKey) ||
+        !LCTweakRelativePathIsSafe(relativePath) ||
+        LCTweakNameIsLoaderOrSelf(relativePath) ||
+        [self isSelfPluginRelativePath:relativePath]) {
+        return NO;
+    }
+    NSDictionary *registry = [self loadRegistry];
+    if (!registry[orphanKey] ||
+        [self registryKeyForRelativePath:relativePath]) {
+        return NO;
+    }
+    NSString *root = [self tweaksRootPath];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *variant in @[orphanKey,
+             [LCUpdaterTweakPathByStrippingDisabled(orphanKey)
+                 stringByAppendingString:@".disabled"]]) {
+        if (root.length && [fm fileExistsAtPath:
+                [root stringByAppendingPathComponent:variant]]) {
+            return NO;
+        }
+    }
+    NSMutableDictionary *moved = [registry mutableCopy];
+    id entry = moved[orphanKey];
+    [moved removeObjectForKey:orphanKey];
+    LCTweakDeletePathVariants(moved, relativePath);
+    moved[relativePath] = entry;
+    [self saveRegistry:moved];
+    // Original payload hash follows the binding.
+    NSMutableDictionary *hashes =
+        [self mutableOriginalPayloadHashes];
+    if (hashes[orphanKey]) {
+        id hash = hashes[orphanKey];
+        [hashes removeObjectForKey:orphanKey];
+        hashes[relativePath] = hash;
+        [[NSUserDefaults standardUserDefaults]
+            setObject:hashes
+               forKey:LCUpdaterTweakOriginalSHA256DefaultsKey];
+    }
+    [_pendingOrphanTransfers removeObject:@{
+        @"orphan": orphanKey, @"target": relativePath}];
+    LCUpdaterLog(@"Orphan binding transferred: %@ -> %@",
+                 orphanKey, relativePath);
+    return YES;
+}
+
+- (BOOL)transferOrphanBindingFrom:(NSString *)orphanKey
+                               to:(NSString *)relativePath {
+    [[self sharedStateLock] lock];
+    BOOL ok = [self transferOrphanBindingLockedFrom:orphanKey
+                                                 to:relativePath];
+    [[self sharedStateLock] unlock];
+    return ok;
+}
+
+- (void)dismissOrphanBindingFrom:(NSString *)orphanKey
+                               to:(NSString *)relativePath {
+    [[self sharedStateLock] lock];
+    NSString *dismissKey = LCUpdaterOrphanTransferDismissKey(
+        orphanKey, relativePath);
+    NSMutableArray *dismissed = [[[[NSUserDefaults
+        standardUserDefaults]
+        stringArrayForKey:@"LCUpdaterOrphanTransferDismissed"]
+        ?: @[] mutableCopy];
+    if (![dismissed containsObject:dismissKey]) {
+        [dismissed addObject:dismissKey];
+        // Cap: oldest pairs fall off, worst case the
+        // prompt returns once.
+        while (dismissed.count > 200) {
+            [dismissed removeObjectAtIndex:0];
+        }
+        [[NSUserDefaults standardUserDefaults]
+            setObject:dismissed
+               forKey:@"LCUpdaterOrphanTransferDismissed"];
+    }
+    [_pendingOrphanTransfers removeObject:@{
+        @"orphan": orphanKey ?: @"",
+        @"target": relativePath ?: @""}];
+    [[self sharedStateLock] unlock];
 }
 
 - (void)saveSource:(LCUpdaterTweakSource *)source forRelativePath:(NSString *)relativePath {

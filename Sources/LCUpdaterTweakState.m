@@ -83,6 +83,70 @@ NSString *LCUpdaterRegistryKeyForPath(NSDictionary *registry,
     return match;
 }
 
+static NSString *LCTweakStateBasenameKey(NSString *path) {
+    NSString *name = path.lastPathComponent ?: @"";
+    if ([name.lowercaseString hasSuffix:@".disabled"]) {
+        name = [name substringToIndex:name.length - 9];
+    }
+    return LCTweakStateNameKey(name);
+}
+
+NSString *LCUpdaterRegistryUniqueBasenameKey(NSDictionary *registry,
+                                             NSString *relativePath) {
+    if (![registry isKindOfClass:[NSDictionary class]] ||
+        !relativePath.length ||
+        LCUpdaterRegistryKeyForPath(registry, relativePath)) {
+        return nil;
+    }
+    NSString *wanted = LCTweakStateBasenameKey(relativePath);
+    if (!wanted.length) {
+        return nil;
+    }
+    NSString *match = nil;
+    for (id key in registry) {
+        if ([key isKindOfClass:[NSString class]] &&
+            [LCTweakStateBasenameKey((NSString *)key)
+                isEqualToString:wanted]) {
+            if (match) {
+                return nil; // same name twice: never guess
+            }
+            match = (NSString *)key;
+        }
+    }
+    return match;
+}
+
+NSArray<NSString *> *LCUpdaterRegistryBasenameKeys(
+    NSDictionary *registry, NSString *relativePath) {
+    if (![registry isKindOfClass:[NSDictionary class]] ||
+        !relativePath.length ||
+        LCUpdaterRegistryKeyForPath(registry, relativePath)) {
+        return @[];
+    }
+    NSString *wanted = LCTweakStateBasenameKey(relativePath);
+    if (!wanted.length) {
+        return @[];
+    }
+    NSMutableArray<NSString *> *matches =
+        [NSMutableArray array];
+    for (id key in registry) {
+        if ([key isKindOfClass:[NSString class]] &&
+            [LCTweakStateBasenameKey((NSString *)key)
+                isEqualToString:wanted]) {
+            [matches addObject:(NSString *)key];
+        }
+    }
+    return [matches sortedArrayUsingSelector:
+        @selector(caseInsensitiveCompare:)];
+}
+
+NSString *LCUpdaterOrphanTransferDismissKey(
+    NSString *orphanKey, NSString *relativePath) {
+    return [NSString stringWithFormat:@"%@\n%@",
+        LCTweakStateNameKey(orphanKey ?: @""),
+        LCTweakStateNameKey(relativePath ?: @"")];
+}
+
 static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     return value ?: @"";
 }

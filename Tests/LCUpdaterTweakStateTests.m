@@ -838,6 +838,53 @@ int main(void) {
             @{@"Foo.dylib": @1, @"foo.dylib": @2}, @"FOO.dylib") == nil,
         @"registry key case-only lookup");
 
+    // Manual move root/global/UIAddOns: unique basename
+    // fallback, ambiguous same-name never guesses, exact
+    // path hit means no fallback needed.
+    failures += LCExpect(
+        [LCUpdaterRegistryUniqueBasenameKey(
+            @{@"LCFloatingMenu.dylib": @1},
+            @"UIAddOns/LCFloatingMenu.dylib")
+            isEqualToString:@"LCFloatingMenu.dylib"] &&
+        [LCUpdaterRegistryUniqueBasenameKey(
+            @{@"global/Foo.dylib.disabled": @1}, @"Foo.dylib")
+            isEqualToString:@"global/Foo.dylib.disabled"] &&
+        LCUpdaterRegistryUniqueBasenameKey(
+            @{@"Foo.dylib": @1, @"global/Foo.dylib": @2},
+            @"UIAddOns/Foo.dylib") == nil &&
+        LCUpdaterRegistryUniqueBasenameKey(
+            @{@"UIAddOns/Foo.dylib": @1},
+            @"UIAddOns/Foo.dylib") == nil &&
+        LCUpdaterRegistryUniqueBasenameKey(
+            @{@"Bar.dylib": @1}, @"UIAddOns/Foo.dylib") == nil,
+        @"registry unique basename fallback for manual moves");
+
+    // Orphan transfer candidates: all same-name keys
+    // listed for the user to pick (never auto-claimed by
+    // filename), exact-bound path yields none, dismiss
+    // key stable per pair.
+    failures += LCExpect(
+        [LCUpdaterRegistryBasenameKeys(
+            @{@"Foo.dylib": @1, @"global/Foo.dylib": @2,
+              @"Bar.dylib": @3},
+            @"UIAddOns/Foo.dylib")
+            isEqualToArray:@[@"Foo.dylib",
+                             @"global/Foo.dylib"]] &&
+        LCUpdaterRegistryBasenameKeys(
+            @{@"UIAddOns/Foo.dylib": @1},
+            @"UIAddOns/Foo.dylib").count == 0 &&
+        [LCUpdaterOrphanTransferDismissKey(
+            @"Foo.dylib", @"UIAddOns/Foo.dylib")
+            isEqualToString:
+            LCUpdaterOrphanTransferDismissKey(
+                @"foo.DYLIB", @"uiaddons/foo.dylib")] &&
+        ![LCUpdaterOrphanTransferDismissKey(
+            @"Foo.dylib", @"UIAddOns/Foo.dylib")
+            isEqualToString:
+            LCUpdaterOrphanTransferDismissKey(
+                @"global/Foo.dylib", @"UIAddOns/Foo.dylib")],
+        @"orphan transfer candidates and dismiss key");
+
     // B10: unbalanced unmark reports underflow, balanced pairs OK.
     LCUpdaterTweakBackupMarkInUse(tempRoot, @"B10.dylib");
     LCUpdaterTweakBackupMarkInUse(tempRoot, @"B10.dylib");
