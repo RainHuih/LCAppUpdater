@@ -274,20 +274,27 @@ int main(void) {
         CHECK(Contains(tweaks, @"LCTweakDebMemberRootKey") &&
               Contains(tweaks, @"digits.integerValue < 2"),
               "E-M2 root key strips extractor -2 suffix only");
-        // E-m3: backup migration failure cancels rename/toggle
-        // (file move rolled back, error surfaced), backups move
-        // before the registry migration.
+        // E-m3: backup migration failure cancels toggle/rename/
+        // move-to-folder (file move rolled back, error surfaced
+        // once per entry point), backups move before the
+        // registry migration.
         CHECK(Count(tweaks,
                     @"backups could not be moved, so the change "
-                    @"was cancelled") == 2 &&
-              Count(tweaks, @"Backup migration failed for") == 2,
-              "E-m3 backup migration failure surfaces twice");
+                    @"was cancelled") == 3 &&
+              Count(tweaks, @"Backup migration failed for") == 3,
+              "E-m3 backup migration failure surfaces in toggle/rename/move");
         NSString *rename = Slice(tweaks,
             @"- (nullable LCUpdaterTweakItem *)renameItem:",
-            @"// Signing (same LCUtils selectors");
+            @"- (nullable LCUpdaterTweakItem *)moveItem:");
         CHECK(Ordered(rename, @"LCUpdaterMoveTweakBackups",
                       @"migrateRegistryFromPrefix"),
               "E-m3 rename moves backups before registry");
+        NSString *move = Slice(tweaks,
+            @"- (nullable LCUpdaterTweakItem *)moveItem:",
+            @"// Signing (same LCUtils selectors");
+        CHECK(Ordered(move, @"LCUpdaterMoveTweakBackups",
+                      @"migrateRegistryFromPrefix"),
+              "E-m3 move moves backups before registry");
         // E-m4: sidecar capped reads, entries pruned to files
         // present and count-capped.
         CHECK(Count(tweaks, @"kLCTweakMaxBackupMetadataBytes") >= 3 &&
