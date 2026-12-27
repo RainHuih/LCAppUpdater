@@ -587,21 +587,14 @@ static BOOL LCUpdaterActualIdentityMatchesDeclared(
             NSOrderedSame) {
         return NO;
     }
-    NSString *wantVersion =
-        [declaredVersion stringByTrimmingCharactersInSet:ws];
-    if (wantVersion.length &&
-        ![wantVersion isEqualToString:@"unknown"] &&
-        [version caseInsensitiveCompare:wantVersion] !=
-            NSOrderedSame) {
-        return NO;
-    }
-    NSString *wantBuild =
-        [declaredBuild stringByTrimmingCharactersInSet:ws];
-    if (wantBuild.length &&
-        [build caseInsensitiveCompare:wantBuild] !=
-            NSOrderedSame) {
-        return NO;
-    }
+    // Declared version/build are source-side labels (a GitHub
+    // tag like 3.8.15.6-ultimate), not the package version
+    // (3.8.15): a mismatch is an alias to record, not a
+    // rejection. Bundle identity above is the hard gate;
+    // declared SHA-256, when present, is enforced at commit.
+    (void)declaredVersion;
+    (void)declaredBuild;
+    (void)build;
     return YES;
 }
 
@@ -8163,6 +8156,14 @@ didFinishDownloadingToURL:(NSURL *)location {
     // matches itself, so lookup would reuse it forever.
     // Also catches HTML error pages past the status check.
     if (!LCUpdaterFileLooksLikeIPAArchive(path)) {
+        unsigned char magic[4] = {0};
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
+        NSData *head = [fh readDataOfLength:4];
+        [fh closeFile];
+        [head getBytes:magic length:MIN(head.length, 4)];
+        LCUpdaterLog(@"Download IPA structure reject: size=%lld magic=%02x%02x%02x%02x %@ %@",
+                     size, magic[0], magic[1], magic[2], magic[3],
+                     download.appName ?: @"", download.version ?: @"");
         download.finishError = LCUpdaterDownloadErrorWithKey(@"The download is not a valid IPA file (it may be a login or error page). Not saved.", nil);
         return NO;
     }
