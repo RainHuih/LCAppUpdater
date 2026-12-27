@@ -3874,6 +3874,39 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     return sawETag || (sawModified && sawLength);
 }
 
+/// A binding made without installing (manual bind, Search
+/// GitHub, orphan transfer of such a binding) records the
+/// payload SHA but no installedVersion. When a check then
+/// proves the installed bytes ARE the latest release (SHA
+/// match), the latest version is the installed version:
+/// backfill it, or Manage reads "Up to Date" up top and
+/// "Unknown Version" below forever. Same identity guard as
+/// the HEAD baseline: never resurrect/overwrite a rebind.
+- (void)backfillInstalledVersion:(NSString *)version
+                       forSource:(LCUpdaterTweakSource *)source
+                    relativePath:(NSString *)relativePath {
+    if (!version.length || !source || !relativePath.length ||
+        source.installedVersion.length) {
+        return;
+    }
+    [[self sharedStateLock] lock];
+    LCUpdaterTweakSource *current =
+        [self sourceForRelativePath:relativePath];
+    NSString *root = [self tweaksRootPath];
+    if (current && !current.installedVersion.length &&
+        [current hasSameIdentityAsSource:source] &&
+        root.length &&
+        LCTweakRelativePathIsSafe(relativePath) &&
+        LCTweakPathHasNoSymlinkComponents(root, relativePath)) {
+        current.installedVersion = version;
+        [self saveSource:current forRelativePath:relativePath
+          fillMissingSHA:NO];
+        LCUpdaterLog(@"Backfilled installed version %@ for %@",
+                     version, relativePath);
+    }
+    [[self sharedStateLock] unlock];
+}
+
 /// Records whatever the server sent (missing fields keep their old value)
 /// and persists the source, so the next HEAD has something to compare
 /// against. Called after a successful check that produced a result.
@@ -3958,6 +3991,11 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             LCUpdaterTweakUpdateInfo *result = [[LCUpdaterTweakUpdateInfo alloc] init];
             result.available = NO;
             result.version = LCUpdaterVersionFromFileName(url.lastPathComponent);
+            // Baseline was recorded on a SHA-equal check, so
+            // unchanged + filename version = installed version.
+            [strongSelf backfillInstalledVersion:result.version
+                                       forSource:source
+                                    relativePath:item.relativePath];
             result.sha256 = source.installedSHA256;
             result.size = source.headContentLength;
             result.downloadURL = url;
@@ -4078,11 +4116,20 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             // the tag is newer but this asset's bytes are unchanged
             // (GitHub's digest matches the recorded payload SHA), there is
             // nothing to install for this tweak.
-            if (result.available && info.assetSHA256.length && source.installedSHA256.length &&
-                [info.assetSHA256 caseInsensitiveCompare:source.installedSHA256] == NSOrderedSame) {
+            BOOL shaMatched = info.assetSHA256.length && source.installedSHA256.length &&
+                [info.assetSHA256 caseInsensitiveCompare:source.installedSHA256] == NSOrderedSame;
+            if (result.available && shaMatched) {
                 result.available = NO;
             }
-            result.unknownInstalled = installed.length == 0;
+            if (shaMatched && !result.available) {
+                // Installed bytes are this release: its version
+                // is the installed version (backfill + known).
+                [self backfillInstalledVersion:info.version
+                                     forSource:source
+                                  relativePath:item.relativePath];
+            }
+            result.unknownInstalled = installed.length == 0 &&
+                !(shaMatched && !result.available && info.version.length);
             result.version = info.version;
             result.size = info.size;
             result.downloadURL = info.apiAssetURL ?: info.browserDownloadURL;
@@ -4137,6 +4184,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 // "unchanged" and hide the pending update until the
                 // remote changes again.
                 if (!result.available) {
+                    [self backfillInstalledVersion:result.version forSource:source relativePath:item.relativePath];
                     [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
                 }
                 done(result, nil);
@@ -4193,6 +4241,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             // record the baseline while an update is still pending, or
             // the next HEAD check would hide it.
             if (!result.available) {
+                [self backfillInstalledVersion:result.version forSource:source relativePath:item.relativePath];
                 [self updateHeadBaselineForSource:source fromResponse:headResponse relativePath:item.relativePath];
             }
             done(result, nil);

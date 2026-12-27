@@ -3243,7 +3243,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         LCUpdaterTweakDisplayParts(item.displayName, nil, &fileVersion);
         NSString *version = LCUpdaterTweakVersionLabel(
             source.installedVersion.length ? source.installedVersion
-                                           : fileVersion);
+            : (info && !info.available && info.version.length)
+                ? info.version
+                : fileVersion);
         if (version.length) {
             [parts addObject:version];
         }
@@ -7541,11 +7543,25 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             detail = _item.isEnabled
                 ? LCLocalized(@"Enabled") : LCLocalized(@"Disabled");
             break;
-        case LCUpdaterTweakManageInfoVersion:
+        case LCUpdaterTweakManageInfoVersion: {
             symbol = @"tag";
             title = LCLocalized(@"Current Version");
-            detail = _source.installedVersion.length ? _source.installedVersion : LCLocalized(@"Unknown Version");
+            // Up to Date + known latest = that IS the current
+            // version, even if the binding never recorded one
+            // (manual bind / orphan transfer); filename suffix
+            // next, Unknown only when nothing knows.
+            NSString *fileVersion = nil;
+            LCUpdaterTweakDisplayParts(_item.displayName, nil,
+                                       &fileVersion);
+            NSString *known = _source.installedVersion.length
+                ? _source.installedVersion
+                : ((_updateInfo && !_updateInfo.available &&
+                    _updateInfo.version.length)
+                       ? _updateInfo.version : fileVersion);
+            detail = known.length ? known
+                                  : LCLocalized(@"Unknown Version");
             break;
+        }
         case LCUpdaterTweakManageInfoSize:
             symbol = @"internaldrive";
             title = LCLocalized(@"File Size");
