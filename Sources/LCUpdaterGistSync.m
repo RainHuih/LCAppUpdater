@@ -1690,6 +1690,12 @@ didCompleteWithError:(NSError *_Nullable)error {
                 value[field] = source[field];
             }
         }
+        // Follow/Ignore are mutually exclusive; a legacy
+        // both-true store must not propagate (follow wins).
+        if ([value[@"followed"] isKindOfClass:[NSNumber class]] &&
+            [value[@"followed"] boolValue]) {
+            [value removeObjectForKey:@"ignored"];
+        }
         // Lowercase id: the registry binds paths
         // case-insensitively, and the sanitizer lowercases
         // tweak ids, so collect/meta/apply must agree on the
@@ -2613,6 +2619,10 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             NSString *path = entry[@"id"];
             NSMutableDictionary *source = [value mutableCopy];
+            if ([source[@"followed"] isKindOfClass:[NSNumber class]] &&
+                [source[@"followed"] boolValue]) {
+                [source removeObjectForKey:@"ignored"];
+            }
             NSDictionary *local = LCSyncSafeDictionary(current[path]);
             if (!local) {
                 local = currentByLower[path.lowercaseString];
@@ -2620,11 +2630,30 @@ didCompleteWithError:(NSError *_Nullable)error {
                     local = nil;
                 }
             }
+            // Installed baseline belongs to the identity it
+            // was recorded against: a cloud rebind (repo/url/
+            // asset changed) must not inherit the old
+            // source's version/SHA/HEAD state, or the next
+            // check reads the new source as up to date.
+            BOOL sameIdentity = local &&
+                [LCSyncSafeString(local[@"kind"]) ?: @""
+                    isEqualToString:kind] &&
+                [(LCSyncSafeString(local[@"repo"]) ?: @"")
+                        .lowercaseString
+                    isEqualToString:
+                        (LCSyncSafeString(source[@"repo"]) ?: @"")
+                            .lowercaseString] &&
+                [LCSyncSafeString(local[@"url"]) ?: @""
+                    isEqualToString:
+                        LCSyncSafeString(source[@"url"]) ?: @""] &&
+                [LCSyncSafeString(local[@"assetName"]) ?: @""
+                    isEqualToString:
+                        LCSyncSafeString(source[@"assetName"]) ?: @""];
             for (NSString *field in @[
                      @"installedVersion", @"installedSHA256", @"headETag",
                      @"headLastModified", @"headContentLength",
                  ]) {
-                if (local[field]) {
+                if (sameIdentity && local[field]) {
                     source[field] = local[field];
                 } else {
                     [source removeObjectForKey:field];
@@ -2641,7 +2670,12 @@ didCompleteWithError:(NSError *_Nullable)error {
             [syncedLower addObject:path.lowercaseString];
         }
         for (NSString *path in current) {
-            NSString *key = LCEntryKey(LCUpdaterSyncKindTweakSource, path);
+            // Tombstone ids are lowercase (collect/sanitizer);
+            // looking up the local path's original case missed
+            // the tombstone and preserved (resurrected) an
+            // unlinked binding whose file name has capitals.
+            NSString *key = LCEntryKey(LCUpdaterSyncKindTweakSource,
+                                       path.lowercaseString);
             BOOL synced = [syncedPaths containsObject:path] ||
                 [syncedLower containsObject:path.lowercaseString];
             // A live entry with an unusable kind was skipped
