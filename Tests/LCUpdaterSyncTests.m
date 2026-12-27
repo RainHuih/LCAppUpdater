@@ -1899,8 +1899,8 @@ static void TestSyncHardening20261227(void) {
     // Dictionary keys carrying credentials are stripped;
     // innocent keys survive.
     NSDictionary *dirty = @{
-        @"kind" : @"source",
-        @"id" : @"s1",
+        @"kind" : @"binding",
+        @"id" : @"com.example.app",
         @"updatedAt" : @(kSyncTestNow - 100),
         @"deviceId" : @"device-a",
         @"value" : @{
