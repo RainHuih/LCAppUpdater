@@ -516,7 +516,7 @@ static void TestSanitize(void) {
 
     NSDictionary *authDirty = Entry(
         @"tweakSource", @"t1", kSyncTestNow - 100, @"device-a",
-        @{@"kind" : @"direct", @"author" : @"kept", @"path" : @"kept",
+        @{@"kind" : @"direct", @"url" : @"https://example.com/t.dylib", @"author" : @"kept", @"path" : @"kept",
           @"auth" : @"secret", @"bearer" : @"secret",
           @"sessionId" : @"secret", @"jwt" : @"secret",
           @"accessKey" : @"secret", @"pat" : @"secret",
