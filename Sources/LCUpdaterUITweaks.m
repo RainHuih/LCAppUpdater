@@ -3582,8 +3582,9 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 // search completion presents on main).
                 static NSDateFormatter *formatter;
                 static NSString *formatterLocaleID;
-                NSString *localeID =
-                    [NSLocale currentLocale].localeIdentifier;
+                NSString *localeID = [NSString stringWithFormat:@"%@|%@",
+                    [NSLocale currentLocale].localeIdentifier,
+                    [NSTimeZone localTimeZone].name];
                 if (!formatter ||
                     ![formatterLocaleID isEqualToString:localeID]) {
                     formatter = [[NSDateFormatter alloc] init];
