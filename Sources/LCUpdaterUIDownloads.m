@@ -245,6 +245,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
     NSString *_shownTitle;
     BOOL _shownEnglish;
     CGFloat _statusMeasuredHeight;
+    CGFloat _statusMeasuredWidth;
 }
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];

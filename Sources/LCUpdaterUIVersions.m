@@ -3007,7 +3007,7 @@ typedef struct {
         _notesRenderCache = [NSMutableDictionary dictionary];
     }
     NSValue *key = [NSValue valueWithNonretainedObject:text];
-    NSMutableDictionary *entry = _notesRenderCache[key];
+    NSMutableDictionary *entry = (NSMutableDictionary *)_notesRenderCache[key];
     if (entry[@"text"] != text) {
         if (_notesRenderCache.count > 48) {
             [_notesRenderCache removeAllObjects];
