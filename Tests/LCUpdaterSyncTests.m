@@ -2007,7 +2007,7 @@ static void TestSyncMajorMinor20261227(void) {
     };
     NSDictionary *projected = LCUpdaterSyncKnownFieldsValue(
         @"translation", grafted,
-        [NSSet setWithObject:@"openai"]);
+        @[@"openai"]);
     CHECK(projected[@"futureFlag"] == nil &&
               projected[@"providers"][@"futureProvider"] == nil &&
               projected[@"providers"][@"openai"][@"future"] == nil &&
