@@ -153,6 +153,21 @@ long long LCUpdaterSyncCollectStamp(
 long long LCUpdaterSyncCappedCollectStamp(long long stamp,
                                           long long now);
 
+/// YES when a pending translation purge has landed (or been
+/// superseded) in a pushed merge: the translation entry is
+/// absent or a tombstone, a live entry stamped after the
+/// toggle (re-added after the purge), or — when the layer
+/// has been re-included — a live entry stamped in the same
+/// second as the toggle, which is the re-inclusion itself.
+/// A live same-second entry while still excluded means the
+/// merge collected before the toggle and pushed the keys
+/// back; the purge stays pending for the follow-up round,
+/// whose recorded purge tombstone wins the same-second tie.
+BOOL LCUpdaterSyncPurgeLanded(BOOL translationIncluded,
+                              BOOL hasTranslationEntry,
+                              BOOL entryDeleted, long long entryStamp,
+                              long long purgeAt);
+
 /// Stamp for the translation-purge tombstone: the fixed
 /// toggle-time stamp, capped like every other collect stamp.
 /// The stored toggle stamp bypassed the cap, so a device whose
@@ -169,10 +184,24 @@ long long LCUpdaterSyncPurgeStamp(long long purgeAt, long long now);
 /// items apply appends). That recollected order is the local
 /// truth and must converge-push, not read as an apply mismatch
 /// deferring to the cloud order forever. A reordering of the
-/// common ids, or a malformed list, is not convergent.
+/// common ids, an id moving between the json/repos lists
+/// (cross-field total-set check), or a malformed list, is
+/// not convergent.
 BOOL LCUpdaterSyncOrderRecollectConverges(
     NSDictionary<NSString *, id> *_Nullable mergedValue,
     NSDictionary<NSString *, id> *_Nullable recollectedValue);
+
+/// Order value with the given ids removed from the json /
+/// repos lists (other fields preserved). Used to compare
+/// merged vs recollected orders modulo quarantined entries:
+/// a quarantined source/repo is preserved locally and apply
+/// appends it, so its id appearing/moving in the recollected
+/// order must not converge-push an order naming an entry
+/// that cannot sync, ping-ponging with devices that drop it.
+NSDictionary<NSString *, id> *LCUpdaterSyncOrderValueRemovingIDs(
+    NSDictionary<NSString *, id> *_Nullable value,
+    NSSet<NSString *> *_Nullable jsonIDs,
+    NSSet<NSString *> *_Nullable repoIDs);
 
 /// Bool from a defaults/meta value of untrusted type: only
 /// NSNumber and NSString answer boolValue safely (an NSArray
@@ -181,23 +210,24 @@ BOOL LCUpdaterSyncOrderRecollectConverges(
 BOOL LCUpdaterSyncSafeBoolValue(id _Nullable value, BOOL fallback);
 
 /// YES when `candidate` should survive over `existing` for two
-/// spellings of one canonical JSON source: a direct https
-/// spelling replaces an http one, so collecting duplicates
-/// never syncs the weaker transport just because it was
-/// stored first. A proxy-prefixed https spelling does not
-/// replace a direct http one (the proxy is transport, not
-/// the source).
+/// spellings of one canonical JSON source, by survivor rank:
+/// direct https > proxy https > direct http > proxy http.
+/// Collecting duplicates never syncs the weaker transport
+/// just because it was stored first; a proxy spelling ranks
+/// below the direct spelling of its scheme but an https
+/// proxy still beats a direct http spelling.
 BOOL LCUpdaterSyncHTTPSURLReplacesHTTP(NSString *_Nullable existing,
                                        NSString *_Nullable candidate);
 
 /// YES when a freshly collected entry that differs from the
-/// merged snapshot must be re-stamped "now" before the final
-/// merge: under deferUnseen/deferChanged its deferral stamp
-/// (epoch 1 / last-synced+1) is for pre-existing local state,
-/// not for an edit made during the round-trip. A differing
-/// entry with NO merged snapshot is new since the merge and
-/// must re-stamp too; comparing its epoch-1 stamp against a
-/// missing snapshot's 0 left it stamped epoch 1 in the cloud.
+/// merged snapshot must be re-stamped before the final merge
+/// (to MAX(now, snapshot + 1), capped, by the caller): under
+/// deferUnseen/deferChanged its deferral stamp (epoch 1 /
+/// last-synced+1) is for pre-existing local state, not for an
+/// edit made during the round-trip. That holds even when the
+/// deferral stamp already beats the snapshot — it is still
+/// not the edit's real time — and for a differing entry with
+/// NO merged snapshot, which is new since the merge.
 BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
                                          BOOL hasSnapshot,
                                          BOOL deferring,

@@ -357,7 +357,13 @@ static NSString *LCTruncatedString(NSString *value,
     NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
                                @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.-_"];
     NSCharacterSet *invalid = [allowed invertedSet];
-    if (ownerValue.length == 0 || repoValue.length == 0 ||
+    // Same length caps fromDictionary enforces on stored
+    // repos (GitHub caps owner at 39, repo at 100): without
+    // them parseInput accepted a repo that dictionaryValue
+    // then persisted and fromDictionary silently dropped on
+    // reload.
+    if (ownerValue.length == 0 || ownerValue.length > 39 ||
+        repoValue.length == 0 || repoValue.length > 100 ||
         [ownerValue isEqualToString:@"."] ||
         [ownerValue isEqualToString:@".."] ||
         [repoValue isEqualToString:@"."] ||

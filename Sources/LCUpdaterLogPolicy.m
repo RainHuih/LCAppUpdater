@@ -47,10 +47,17 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
             // Assignments, quoted value first (spaces inside),
             // then bare value with ':' or '='. A comma inside
             // the value is part of it (token=abc,def), while
-            // ", " still ends it for prose.
-            @[@"(?i)\\b(token|password|passwd|secret|api[_-]?key|session[_-]?id|udid|code)(\\s*[:=]\\s*)([\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
+            // ", " still ends it for prose. The name may be a
+            // compound carrying the credential core anywhere
+            // (access_token, client_secret, x_api_key,
+            // accessToken), mirroring the JSON-field rule
+            // above: \b before the bare core never matched
+            // inside a compound, so those values leaked.
+            // Bare "code" stays standalone-only, so decode=/
+            // barcode= assignments stay readable.
+            @[@"(?i)\\b([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential)[A-Za-z0-9_-]*|code)(\\s*[:=]\\s*)([\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
               @"$1$2$3***$3"],
-            @[@"(?i)\\b(token|password|passwd|secret|api[_-]?key|session[_-]?id|udid|code)(\\s*[:=]\\s*)[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
+            @[@"(?i)\\b([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential)[A-Za-z0-9_-]*|code)(\\s*[:=]\\s*)[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
               @"$1$2***"],
             // E-mail addresses.
             @[@"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",

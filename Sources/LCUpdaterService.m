@@ -20,7 +20,9 @@
 #import "LCUpdaterTargetAdapter.h"
 #import "LCUpdaterTokenStore.h"
 #import "LCUpdaterUnlockPolicy.h"
+#import "LCUpdaterVersionOrder.h"
 #import <UIKit/UIKit.h>
+#import <errno.h>
 #import <ImageIO/ImageIO.h>
 
 NSString * const LCUpdaterSnapshotDidRefreshNotification =
@@ -463,10 +465,171 @@ static NSString *LCUpdaterTruncatedString(NSString *value,
     if (value.length <= maxLength) {
         return value;
     }
-    NSRange range = [value
-        rangeOfComposedCharacterSequencesForRange:
-            NSMakeRange(0, maxLength)];
-    return [value substringWithRange:range];
+    // rangeOfComposedCharacterSequencesForRange: EXPANDS to
+    // whole sequences, so a cap landing inside a grapheme
+    // returned MORE than maxLength (a 128-char version cap
+    // could retain an unbounded combining sequence). Drop
+    // the boundary sequence whole instead: the result is
+    // always <= maxLength and never splits a sequence.
+    NSUInteger end = maxLength;
+    while (end > 0) {
+        NSRange sequence = [value
+            rangeOfComposedCharacterSequenceAtIndex:end - 1];
+        if (NSMaxRange(sequence) <= maxLength) {
+            break;
+        }
+        end = sequence.location;
+    }
+    return [value substringToIndex:end];
+}
+
+/// Size-capped plist-dictionary reader. Bundle/container
+/// plists are attacker-/corruption-controlled files on the
+/// scan and uninstall paths; dictionaryWithContentsOfFile:
+/// read them unbounded. The state distinguishes a missing
+/// plist (no recorded identity) from a present but
+/// unreadable / malformed / over-limit one (identity
+/// unknown) — uninstall ownership treats only the former
+/// as "no reference" and fails closed on the latter.
+typedef NS_ENUM(NSInteger, LCPlistReadState) {
+    LCPlistReadStateMissing = 0,
+    LCPlistReadStateOK,
+    LCPlistReadStateUnreadable,
+};
+static const unsigned long long kLCPlistMaxBytes =
+    4ULL * 1024 * 1024;
+static NSDictionary *LCReadPlistDictionaryCapped(
+        NSString *path, LCPlistReadState *state) {
+    if (state) {
+        *state = LCPlistReadStateMissing;
+    }
+    if (!path.length) {
+        return nil;
+    }
+    // Only ENOENT is "missing": fileExistsAtPath: also
+    // returns NO for EACCES/ELOOP/EIO, and classifying
+    // those as missing failed ownership checks open.
+    NSError *statError = nil;
+    NSDictionary *attributes = [[NSFileManager defaultManager]
+        attributesOfItemAtPath:path error:&statError];
+    if (!attributes) {
+        BOOL missing =
+            (statError.domain == NSCocoaErrorDomain &&
+             statError.code == NSFileReadNoSuchFileError) ||
+            (statError.domain == NSPOSIXErrorDomain &&
+             statError.code == ENOENT);
+        if (state && !missing) {
+            *state = LCPlistReadStateUnreadable;
+        }
+        return nil;
+    }
+    if (state) {
+        *state = LCPlistReadStateUnreadable;
+    }
+    // Bounded handle read, not size-check-then-read:
+    // attributesOfItemAtPath: is lstat, so a symlink to a
+    // huge file reports the link length and the old
+    // dataWithContentsOfFile: then read it whole before
+    // the post-read cap check. Reading at most cap+1
+    // bytes bounds memory whatever the path resolves to.
+    NSFileHandle *handle =
+        [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) {
+        return nil;
+    }
+    NSData *data = nil;
+    @try {
+        data = [handle readDataOfLength:
+                    (NSUInteger)kLCPlistMaxBytes + 1];
+    } @catch (__unused NSException *exception) {
+        data = nil;
+    }
+    [handle closeFile];
+    if (!data || data.length > kLCPlistMaxBytes) {
+        return nil;
+    }
+    id plist = [NSPropertyListSerialization
+        propertyListWithData:data
+                     options:NSPropertyListImmutable
+                      format:NULL
+                       error:nil];
+    if (![plist isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    if (state) {
+        *state = LCPlistReadStateOK;
+    }
+    return plist;
+}
+
+/// Descending total order for source versions, shared by
+/// the JSON versions sort and the aggregate allVersions
+/// sort. LCCompareVersions alone is not transitive across
+/// build classes: a numeric-zero build ties a non-numeric
+/// build (both parse to 0), two non-numeric builds compare
+/// canonically, and a raw-spelling tie-break then closes a
+/// 3-cycle (builds "0" / "a" / ".z"). The build-class rank
+/// (empty < numeric < non-numeric) is a per-element key
+/// applied only where LCCompareVersions already tied —
+/// which, for a numeric build, means its value is 0 — so
+/// numeric magnitude still decides every pair it decided
+/// before, and the remaining order is a strict weak order.
+static NSComparisonResult LCCompareSourceVersionsDescending(
+        LCSourceVersion *a, LCSourceVersion *b) {
+    NSDate *da = a.releaseDate ?: [NSDate distantPast];
+    NSDate *db = b.releaseDate ?: [NSDate distantPast];
+    NSComparisonResult date = [db compare:da];
+    if (date != NSOrderedSame) {
+        return date;
+    }
+    NSComparisonResult bundle =
+        LCCompareVersions(b.version, b.buildVersion,
+                          a.version, a.buildVersion);
+    if (bundle != NSOrderedSame) {
+        return bundle;
+    }
+    NSComparisonResult absolute =
+        LCCompareVersions(b.absoluteVersion, nil,
+                          a.absoluteVersion, nil);
+    if (absolute != NSOrderedSame) {
+        return absolute;
+    }
+    NSInteger (^buildClass)(NSString *) =
+        ^NSInteger(NSString *build) {
+            NSString *trimmed = [build
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]];
+            if (!trimmed.length) {
+                return 0;
+            }
+            return LCUpdaterVersionIsNumeric(trimmed) ? 1 : 2;
+        };
+    NSInteger classA = buildClass(a.buildVersion);
+    NSInteger classB = buildClass(b.buildVersion);
+    if (classA != classB) {
+        // Higher class is newer; newest sorts first.
+        return classB > classA ? NSOrderedDescending
+                                : NSOrderedAscending;
+    }
+    NSComparisonResult byVersion =
+        [b.version ?: @"" compare:a.version ?: @""];
+    if (byVersion != NSOrderedSame) {
+        return byVersion;
+    }
+    NSComparisonResult byBuild =
+        [b.buildVersion ?: @"" compare:a.buildVersion ?: @""];
+    if (byBuild != NSOrderedSame) {
+        return byBuild;
+    }
+    NSComparisonResult byAbsolute =
+        [b.absoluteVersion ?: @""
+            compare:a.absoluteVersion ?: @""];
+    if (byAbsolute != NSOrderedSame) {
+        return byAbsolute;
+    }
+    return [b.downloadURL.absoluteString ?: @""
+        compare:a.downloadURL.absoluteString ?: @""];
 }
 
 static UIImage *LCDownsampledIconAtPath(NSString *path) {
@@ -525,7 +688,14 @@ static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
     // Deduped, order-preserving: a plist repeating one name
     // must not burn the whole candidate budget on it.
     void (^addCandidate)(NSString *) = ^(NSString *name) {
-        if (name.length && ![seen containsObject:name]) {
+        // Invalid names are rejected HERE, before the cap:
+        // filtering only at probe time let 29 slash/dotdot
+        // names burn the whole declared budget and squeeze
+        // out every valid declared icon.
+        if (name.length &&
+            ![name containsString:@"/"] &&
+            ![name containsString:@".."] &&
+            ![seen containsObject:name]) {
             [seen addObject:name];
             [candidates addObject:name];
         }
@@ -566,22 +736,42 @@ static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *suffixes = @[@"@2x.png", @"@3x.png", @".png", @"@2x~iphone.png", @""];
     for (NSString *name in candidates) {
-        // Plist-controlled names must stay inside the bundle.
+        // Plist-controlled names must stay inside the bundle
+        // (addCandidate already filtered declared names; the
+        // conventional defaults are clean by construction).
         if ([name containsString:@"/"] ||
             [name containsString:@".."]) {
             continue;
         }
+        // A name already carrying .png (any case) probes
+        // exactly one file: appending no suffix for every
+        // entry re-probed (and re-decoded a corrupt file)
+        // five times, and "Icon.PNG" never matched the
+        // lowercase extension test, so it probed
+        // Icon.PNG@2x.png … before the bare name last.
+        BOOL hasPNGExtension =
+            [name.pathExtension.lowercaseString
+                isEqualToString:@"png"];
+        NSMutableSet<NSString *> *probed =
+            [NSMutableSet set];
         for (NSString *suffix in suffixes) {
             NSString *fileName = name;
-            if (suffix.length && ![name.pathExtension isEqualToString:@"png"]) {
+            if (suffix.length && !hasPNGExtension) {
                 fileName = [name stringByAppendingString:suffix];
             }
+            if ([probed containsObject:fileName]) {
+                continue;
+            }
+            [probed addObject:fileName];
             NSString *path = [bundlePath stringByAppendingPathComponent:fileName];
             if ([fm fileExistsAtPath:path]) {
                 UIImage *image = LCDownsampledIconAtPath(path);
                 if (image) {
                     return image;
                 }
+            }
+            if (hasPNGExtension) {
+                break;
             }
         }
     }
@@ -639,8 +829,10 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             if ([seen containsObject:canonical]) {
                 continue;
             }
-            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"Info.plist"]];
-            NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+            NSDictionary *info = LCReadPlistDictionaryCapped(
+                [folder stringByAppendingPathComponent:@"Info.plist"], NULL);
+            NSDictionary *lc = LCReadPlistDictionaryCapped(
+                [folder stringByAppendingPathComponent:@"LCAppInfo.plist"], NULL);
             if (!LCSafeDictionary(info)) {
                 continue;
             }
@@ -749,30 +941,61 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
     return app.isShared;
 }
 
-/// YES when another installed bundle in the same
+/// Three-state clone-reference verdict. Unknown is NOT
+/// "unreferenced": an enumeration failure, a present but
+/// unreadable/over-limit LCAppInfo.plist, or a hidden .app
+/// whose identity cannot be read means another copy MAY
+/// reference the container, and a destructive caller must
+/// fail closed (ambiguous/retained) instead of deleting
+/// on a fail-open NO.
+typedef NS_ENUM(NSInteger, LCCloneReferenceState) {
+    LCCloneReferenceStateUnreferenced = 0,
+    LCCloneReferenceStateReferenced,
+    LCCloneReferenceStateUnknown,
+};
+
+/// Whether another installed bundle in the same
 /// Applications root records `dataUUID` as its LCDataUUID
 /// (a copied/cloned .app folder): the container is shared
 /// with that copy and deleting it here would wipe the
-/// other copy's data too.
-- (BOOL)dataUUID:(NSString *)dataUUID
-    referencedByOtherBundleInRoot:(NSString *)applicationsRoot
-              excludingBundlePath:(NSString *)bundlePath {
-    if (!dataUUID.length || !applicationsRoot.length) {
-        return NO;
+/// other copy's data too. Hidden .app folders count —
+/// skipping dot-prefixed entries let a hidden clone's
+/// reference go unseen. When `bundleIdentifier` is given
+/// (the no-UUID path), another same-bundle bundle with no
+/// recorded LCDataUUID of its own is also Unknown: the
+/// single bundle-matched container may be that clone's,
+/// and nothing distinguishes the two copies. A same-bundle
+/// clone recording a DIFFERENT UUID is provably not the
+/// owner of this container and does not block.
+- (LCCloneReferenceState)cloneReferenceStateForDataUUID:
+        (NSString *)dataUUID
+    bundleIdentifier:(NSString *)bundleIdentifier
+                inRoot:(NSString *)applicationsRoot
+    excludingBundlePath:(NSString *)bundlePath {
+    if (!applicationsRoot.length) {
+        return LCCloneReferenceStateUnknown;
     }
     NSString *selfCanonical = bundlePath.length
         ? bundlePath.stringByStandardizingPath
               .stringByResolvingSymlinksInPath
         : nil;
+    NSString *wantedBundle = [LCSafeString(bundleIdentifier)
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *entries =
-        [fm contentsOfDirectoryAtPath:applicationsRoot error:nil];
+    NSError *enumError = nil;
+    NSArray *entries = [fm
+        contentsOfDirectoryAtPath:applicationsRoot
+                            error:&enumError];
     if (![entries isKindOfClass:[NSArray class]]) {
-        return NO;
+        // The app's own bundle supposedly lives here; a
+        // root we cannot enumerate proves nothing about
+        // other clones.
+        return LCCloneReferenceStateUnknown;
     }
+    BOOL unknown = NO;
     for (NSString *entry in entries) {
         if (![entry isKindOfClass:[NSString class]] ||
-            [entry hasPrefix:@"."] ||
             [entry containsString:@"/"] ||
             ![entry.pathExtension.lowercaseString
                 isEqualToString:@"app"]) {
@@ -786,22 +1009,68 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
             [canonical isEqualToString:selfCanonical]) {
             continue;
         }
-        NSDictionary *lc = [NSDictionary
-            dictionaryWithContentsOfFile:
-                [folder stringByAppendingPathComponent:
-                            @"LCAppInfo.plist"]];
+        LCPlistReadState lcState = LCPlistReadStateMissing;
+        NSDictionary *lc = LCReadPlistDictionaryCapped(
+            [folder stringByAppendingPathComponent:
+                        @"LCAppInfo.plist"],
+            &lcState);
+        if (lcState == LCPlistReadStateUnreadable) {
+            unknown = YES;
+            continue;
+        }
         NSString *otherUUID = [LCSafeString(
             LCSafeDictionary(lc)[@"LCDataUUID"])
             stringByTrimmingCharactersInSet:
                 [NSCharacterSet
                     whitespaceAndNewlineCharacterSet]];
-        if (otherUUID.length &&
+        if (dataUUID.length && otherUUID.length &&
             [otherUUID caseInsensitiveCompare:dataUUID] ==
                 NSOrderedSame) {
-            return YES;
+            return LCCloneReferenceStateReferenced;
+        }
+        if (wantedBundle.length && !otherUUID.length) {
+            // Same-bundle clone check (no-UUID path only):
+            // identity from LCAppInfo's original-bundle
+            // override when set, else Info.plist, mirroring
+            // scanInstalledApps.
+            NSString *otherBundle = nil;
+            if (LCSafeBool(LCSafeDictionary(lc)
+                               [@"doUseLCBundleId"], NO)) {
+                otherBundle = LCSafeString(
+                    LCSafeDictionary(lc)
+                        [@"LCOrignalBundleIdentifier"]);
+            }
+            if (!otherBundle.length) {
+                LCPlistReadState infoState =
+                    LCPlistReadStateMissing;
+                NSDictionary *info =
+                    LCReadPlistDictionaryCapped(
+                        [folder stringByAppendingPathComponent:
+                                    @"Info.plist"],
+                        &infoState);
+                if (infoState ==
+                        LCPlistReadStateUnreadable) {
+                    unknown = YES;
+                    continue;
+                }
+                otherBundle = LCSafeString(
+                    LCSafeDictionary(info)
+                        [@"CFBundleIdentifier"]);
+            }
+            otherBundle = [LCSafeString(otherBundle)
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]];
+            if (otherBundle.length &&
+                [otherBundle caseInsensitiveCompare:
+                                 wantedBundle] ==
+                    NSOrderedSame) {
+                unknown = YES;
+            }
         }
     }
-    return NO;
+    return unknown ? LCCloneReferenceStateUnknown
+                   : LCCloneReferenceStateUnreferenced;
 }
 
 - (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app {
@@ -813,7 +1082,23 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
     if (resolution) {
         *resolution = LCUpdaterDataContainerResolutionNone;
     }
-    if (!app.bundleIdentifier.length) {
+    void (^markAmbiguous)(void) = ^{
+        if (resolution) {
+            *resolution =
+                LCUpdaterDataContainerResolutionAmbiguousRetained;
+        }
+    };
+    NSString *wantedBundle = [LCSafeString(app.bundleIdentifier)
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!wantedBundle.length) {
+        return @[];
+    }
+    if (!app.bundlePath.length) {
+        // No bundle to read LCDataUUID from: ownership is
+        // unknown, not "no UUID" — bundle-ID matching here
+        // could delete a clone's container.
+        markAmbiguous();
         return @[];
     }
     // One root only: the app's own side. Searching both
@@ -826,27 +1111,47 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
     if (!root.length || !applicationsRoot.length) {
         // Shared app but no App Group path: its data may
         // exist where we cannot look — retained, not "none".
-        if (resolution) {
-            *resolution =
-                LCUpdaterDataContainerResolutionAmbiguousRetained;
-        }
+        markAmbiguous();
         return @[];
     }
-    // The app's own data UUID, from LCAppInfo.plist in the .app folder.
-    NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:[app.bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    // The app's own data UUID, from LCAppInfo.plist in the
+    // .app folder. A present but unreadable/over-limit
+    // plist means the UUID is UNKNOWN, not absent: falling
+    // through to bundle-ID matching could delete a clone's
+    // container, so fail closed as ambiguous.
+    LCPlistReadState ownState = LCPlistReadStateMissing;
+    NSDictionary *lc = LCReadPlistDictionaryCapped(
+        [app.bundlePath stringByAppendingPathComponent:
+                            @"LCAppInfo.plist"],
+        &ownState);
+    if (ownState == LCPlistReadStateUnreadable) {
+        markAmbiguous();
+        return @[];
+    }
     NSString *dataUUID = [LCSafeString(LCSafeDictionary(lc)[@"LCDataUUID"])
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *entries = [fm contentsOfDirectoryAtPath:root error:nil];
+    NSError *enumError = nil;
+    NSArray *entries = [fm contentsOfDirectoryAtPath:root
+                                               error:&enumError];
     if (![entries isKindOfClass:[NSArray class]]) {
+        // A data root that does not exist yet is genuinely
+        // "no data"; a root that exists but cannot be
+        // enumerated is unknown, never None.
+        if ([fm fileExistsAtPath:root]) {
+            markAmbiguous();
+        }
         return @[];
     }
     NSMutableArray<NSString *> *folders = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSNumber *> *seen =
+        [NSMutableDictionary dictionary];
     for (NSString *entry in entries) {
+        // Hidden container folders count too: a dot-prefixed
+        // folder claiming this bundle is still candidate
+        // data whose ownership must be resolved.
         if (![entry isKindOfClass:[NSString class]] ||
-            [entry hasPrefix:@"."] ||
             [entry containsString:@"/"]) {
             continue;
         }
@@ -854,35 +1159,63 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
             [root stringByAppendingPathComponent:entry];
         NSString *canonical = folder.stringByStandardizingPath
                                   .stringByResolvingSymlinksInPath;
-        if ([seen containsObject:canonical]) {
+        NSNumber *existing = seen[canonical];
+        if (existing) {
+            // Symlink alias of an already-seen folder: keep
+            // one entry, but prefer the spelling that IS
+            // the data UUID — keeping whichever came first
+            // in directory order hid the real <UUID> folder
+            // behind an alias and missed the UUID match.
+            NSString *kept = folders[existing.unsignedIntegerValue];
+            if (dataUUID.length &&
+                [entry caseInsensitiveCompare:dataUUID] ==
+                    NSOrderedSame &&
+                [kept.lastPathComponent
+                    caseInsensitiveCompare:dataUUID] !=
+                    NSOrderedSame) {
+                folders[existing.unsignedIntegerValue] = folder;
+            }
             continue;
         }
-        [seen addObject:canonical];
+        seen[canonical] = @(folders.count);
         [folders addObject:folder];
     }
     // Containers in this root whose LCContainerInfo.plist
-    // claims this bundle ID.
+    // claims this bundle ID (trimmed, case-insensitive —
+    // bundle IDs are case-insensitive identities, and a
+    // padded/case-variant appIdentifier is the same claim,
+    // not a different app). A present but unreadable/
+    // over-limit container plist is an unknown candidate:
+    // it may claim this bundle, so "no matches" beside one
+    // is ambiguous, not None.
+    __block BOOL unknownContainer = NO;
     NSArray<NSString *> *(^bundleMatches)(void) = ^{
         NSMutableArray<NSString *> *matches =
             [NSMutableArray array];
         for (NSString *folder in folders) {
-            NSDictionary *container = [NSDictionary
-                dictionaryWithContentsOfFile:
+            LCPlistReadState state = LCPlistReadStateMissing;
+            NSDictionary *container =
+                LCReadPlistDictionaryCapped(
                     [folder stringByAppendingPathComponent:
-                                @"LCContainerInfo.plist"]];
-            if ([LCSafeString(LCSafeDictionary(container)
-                                  [@"appIdentifier"])
-                    isEqualToString:app.bundleIdentifier]) {
+                                @"LCContainerInfo.plist"],
+                    &state);
+            if (state == LCPlistReadStateUnreadable) {
+                unknownContainer = YES;
+                continue;
+            }
+            NSString *appIdentifier = [LCSafeString(
+                LCSafeDictionary(container)[@"appIdentifier"])
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]];
+            if (appIdentifier.length &&
+                [appIdentifier caseInsensitiveCompare:
+                                   wantedBundle] ==
+                    NSOrderedSame) {
                 [matches addObject:folder];
             }
         }
         return matches;
-    };
-    void (^markAmbiguous)(void) = ^{
-        if (resolution) {
-            *resolution =
-                LCUpdaterDataContainerResolutionAmbiguousRetained;
-        }
     };
     if (dataUUID.length) {
         // Known UUID: match ONLY that container. Falling
@@ -916,27 +1249,37 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
             // appIdentifier does not veto: LCDataUUID in
             // this bundle, in its own root, unreferenced by
             // any other bundle is ownership enough, and
-            // older containers may lack the plist.)
-            NSDictionary *container = [NSDictionary
-                dictionaryWithContentsOfFile:
+            // older containers may lack the plist. A present
+            // but unreadable plist DOES veto: its claim is
+            // unknown.)
+            LCPlistReadState state = LCPlistReadStateMissing;
+            NSDictionary *container =
+                LCReadPlistDictionaryCapped(
                     [folder stringByAppendingPathComponent:
-                                @"LCContainerInfo.plist"]];
+                                @"LCContainerInfo.plist"],
+                    &state);
+            if (state == LCPlistReadStateUnreadable) {
+                markAmbiguous();
+                return @[];
+            }
             NSString *appIdentifier = [LCSafeString(
                 LCSafeDictionary(container)[@"appIdentifier"])
                 stringByTrimmingCharactersInSet:
                     [NSCharacterSet
                         whitespaceAndNewlineCharacterSet]];
             if (appIdentifier.length &&
-                ![appIdentifier
-                    isEqualToString:app.bundleIdentifier]) {
+                [appIdentifier caseInsensitiveCompare:
+                                   wantedBundle] !=
+                    NSOrderedSame) {
                 markAmbiguous();
                 return @[];
             }
-            if ([self dataUUID:dataUUID
-                    referencedByOtherBundleInRoot:
-                        applicationsRoot
-                              excludingBundlePath:
-                                  app.bundlePath]) {
+            if ([self cloneReferenceStateForDataUUID:dataUUID
+                                    bundleIdentifier:nil
+                                              inRoot:applicationsRoot
+                                  excludingBundlePath:
+                                      app.bundlePath] !=
+                LCCloneReferenceStateUnreferenced) {
                 markAmbiguous();
                 return @[];
             }
@@ -953,37 +1296,49 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
         // The one provable exception: the only match is
         // referenced by another bundle, so it is that
         // copy's data and this app truly has none here.
+        // Unknown (unreadable clone plist, enumeration
+        // failure, unknown container) is not that proof.
         NSArray<NSString *> *matches = bundleMatches();
-        if (matches.count == 1 &&
-            [self dataUUID:matches.firstObject.lastPathComponent
-                referencedByOtherBundleInRoot:applicationsRoot
-                          excludingBundlePath:app.bundlePath]) {
+        if (matches.count == 1 && !unknownContainer &&
+            [self cloneReferenceStateForDataUUID:
+                      matches.firstObject.lastPathComponent
+                                bundleIdentifier:nil
+                                          inRoot:applicationsRoot
+                              excludingBundlePath:
+                                  app.bundlePath] ==
+                LCCloneReferenceStateReferenced) {
             return @[];
         }
-        if (matches.count) {
+        if (matches.count || unknownContainer) {
             markAmbiguous();
         }
         return @[];
     }
     // No UUID to disambiguate clones: bundle-ID matching
     // is only safe when exactly one container claims the
-    // bundle AND no other installed bundle references that
-    // container's UUID (then it is that copy's data, not
-    // this one's). With several, deleting all of them
-    // destroys other clones' data; deleting none keeps
-    // this app's data, which the user can still remove by
-    // hand — the safe side for a destructive operation,
-    // reported as retained instead of deleted.
+    // bundle, no other installed bundle references that
+    // container's UUID, and no other same-bundle bundle
+    // without a recorded UUID could own it instead. With
+    // several, deleting all of them destroys other clones'
+    // data; deleting none keeps this app's data, which the
+    // user can still remove by hand — the safe side for a
+    // destructive operation, reported as retained instead
+    // of deleted.
     NSArray<NSString *> *matches = bundleMatches();
     if (matches.count != 1) {
-        if (matches.count > 1) {
+        if (matches.count > 1 || unknownContainer) {
             markAmbiguous();
         }
         return @[];
     }
-    if ([self dataUUID:matches.firstObject.lastPathComponent
-            referencedByOtherBundleInRoot:applicationsRoot
-                      excludingBundlePath:app.bundlePath]) {
+    if (unknownContainer ||
+        [self cloneReferenceStateForDataUUID:
+                  matches.firstObject.lastPathComponent
+                            bundleIdentifier:wantedBundle
+                                      inRoot:applicationsRoot
+                          excludingBundlePath:
+                              app.bundlePath] !=
+            LCCloneReferenceStateUnreferenced) {
         markAmbiguous();
         return @[];
     }
@@ -2787,6 +3142,9 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         }
         NSArray *releases = LCSafeArray(
             [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+        if (releases) {
+            [self noteGitHubSuccessCompletion];
+        }
         if (!releases) {
             done(LCUpdaterRepoAssetNone,
                  [self errorWithCode:4 message:LCLocalized(@"Unable to parse GitHub Releases.")]);
@@ -3163,16 +3521,20 @@ static void LCUpdaterClearSeedPendingForBundleIdentifiers(
         NSDictionary *remaining =
             LCUpdaterFollowedAppsRemovingBundleKeys(
                 all, bundleIdentifiers);
-        if (remaining.count == all.count) {
-            return;
+        if (remaining.count != all.count) {
+            if (remaining.count) {
+                [[self defaults] setObject:remaining
+                                    forKey:LCUpdaterFollowedAppsDefaultsKey];
+            } else {
+                [[self defaults] removeObjectForKey:
+                    LCUpdaterFollowedAppsDefaultsKey];
+            }
         }
-        if (remaining.count) {
-            [[self defaults] setObject:remaining
-                                forKey:LCUpdaterFollowedAppsDefaultsKey];
-        } else {
-            [[self defaults] removeObjectForKey:
-                LCUpdaterFollowedAppsDefaultsKey];
-        }
+        // No early return when none of these identities is
+        // currently followed: a residue baseline (like the
+        // seed-pending entry above) must still be cleared,
+        // or a later re-follow inherits the stale floor and
+        // versions published while unfollowed never alert.
         // The follow baselines go with the follows, under every
         // equivalent identity: re-following a not-installed app
         // later baselines at the then-current version instead of
@@ -3489,13 +3851,39 @@ static NSString * const kSourceHealthDefaultsKey =
         }
     }
 }
-/// Whether any GitHub source recorded a health success
-/// from a fetch that started after `fetchStart` (the stamp
-/// field; legacy entries fall back to lastSuccess). Used to
-/// suppress a stale rate-limit pause.
+/// Completion stamp of the most recent GitHub API success
+/// observed by this process (candidate release checks,
+/// search, repo-asset detection, source loads). Health
+/// stamps record fetch START and candidate/search checks
+/// record no health at all, so a slow candidate 403
+/// landing after an overlapping sibling succeeded still
+/// paused every core check: the sibling's success was
+/// invisible to gitHubSuccessRecordedSince:. Completion
+/// time is the right stamp — a success that COMPLETED
+/// after the failing fetch started proves the API was
+/// answering inside its window.
+static NSTimeInterval LCLastGitHubSuccessCompletion;
+- (void)noteGitHubSuccessCompletion {
+    @synchronized ([LCUpdaterService class]) {
+        LCLastGitHubSuccessCompletion =
+            [NSDate date].timeIntervalSince1970;
+    }
+}
+
+/// Whether any GitHub success completed after `fetchStart`,
+/// or any GitHub source recorded a health success from a
+/// fetch that started after it (the stamp field; legacy
+/// entries fall back to lastSuccess). Used to suppress a
+/// stale rate-limit pause.
 - (BOOL)gitHubSuccessRecordedSince:(NSDate * _Nullable)fetchStart {
     if (!fetchStart) {
         return NO;
+    }
+    @synchronized ([LCUpdaterService class]) {
+        if (LCLastGitHubSuccessCompletion >
+            fetchStart.timeIntervalSince1970) {
+            return YES;
+        }
     }
     NSDictionary *all = LCSafeDictionary(
         [[self defaults] dictionaryForKey:kSourceHealthDefaultsKey]);
@@ -4022,6 +4410,157 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     return nil;
 }
 
+static NSString *LCStripQueryMarker(NSString *text) {
+    NSRange marker =
+        [text rangeOfString:@"?__lc_query_sha256="];
+    return marker.location == NSNotFound
+        ? text : [text substringToIndex:marker.location];
+}
+
+/// Indexes for bound-source resolution over one library:
+/// GitHub source key -> first listing, canonical JSON URL
+/// -> listings, and canonical JSON source key (marker kept
+/// / stripped) -> listings, every bucket in library order.
+/// Bound resolution was a full library scan per installed
+/// app (canonicalizing every listing's URL each time), so
+/// every fill — including 0.7 s progressive partials — was
+/// O(installed x library) whenever bindings existed.
+- (NSDictionary *)boundSourceIndexForLibrary:
+        (NSArray<LCSourceApp *> *)library {
+    NSMutableDictionary<NSString *, LCSourceApp *> *github =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,
+                        NSMutableArray<LCSourceApp *> *>
+        *jsonByCanonical = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,
+                        NSMutableArray<LCSourceApp *> *>
+        *jsonByJSONKey = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,
+                        NSMutableArray<LCSourceApp *> *>
+        *jsonByStrippedJSONKey =
+            [NSMutableDictionary dictionary];
+    void (^add)(NSMutableDictionary *, NSString *,
+                LCSourceApp *) =
+        ^(NSMutableDictionary *index, NSString *key,
+          LCSourceApp *app) {
+            if (!key.length) {
+                return;
+            }
+            if (!index[key]) {
+                index[key] = [NSMutableArray array];
+            }
+            [index[key] addObject:app];
+        };
+    for (LCSourceApp *sourceApp in library) {
+        if (sourceApp.isGitHub) {
+            NSString *key = LCUpdaterGitHubSourceKey(
+                sourceApp.gitHubFullName);
+            if (key.length && !github[key]) {
+                github[key] = sourceApp;
+            }
+            continue;
+        }
+        NSString *canonical =
+            LCUpdaterCanonicalArchiveURLString(
+                sourceApp.sourceURL);
+        add(jsonByCanonical, canonical, sourceApp);
+        add(jsonByJSONKey,
+            LCUpdaterCanonicalJSONSourceKey(canonical),
+            sourceApp);
+        add(jsonByStrippedJSONKey,
+            LCUpdaterCanonicalJSONSourceKey(
+                LCStripQueryMarker(canonical ?: @"")),
+            sourceApp);
+    }
+    return @{@"github": github,
+             @"jsonByCanonical": jsonByCanonical,
+             @"jsonByJSONKey": jsonByJSONKey,
+             @"jsonByStrippedJSONKey":
+                 jsonByStrippedJSONKey};
+}
+
+/// Indexed twin of boundSourceAppForInstalledApp:inLibrary:
+/// withBinding: — identical verdicts (same predicates,
+/// buckets preserve library order, first match wins), but
+/// only the binding's own bucket is scanned. The linear
+/// variant stays for one-off callers.
+- (nullable LCSourceApp *)boundSourceAppForInstalledApp:
+        (LCInstalledApp *)app
+    withBinding:(nullable NSDictionary *)binding
+          index:(NSDictionary *)index {
+    if (!app.bundleIdentifier.length || !binding) {
+        return nil;
+    }
+    NSString *boundAppName = [binding[@"appName"]
+        isKindOfClass:[NSString class]] ? binding[@"appName"] : @"";
+    if ([binding[@"kind"] isEqualToString:@"github"]) {
+        NSString *boundKey = [binding[@"repo"]
+            isKindOfClass:[NSString class]]
+            ? LCUpdaterGitHubSourceKey(binding[@"repo"]) : nil;
+        LCSourceApp *candidate =
+            boundKey.length ? index[@"github"][boundKey] : nil;
+        return candidate &&
+                LCUpdaterBindingMatchesSource(
+                    binding, candidate.isGitHub,
+                    candidate.gitHubFullName,
+                    candidate.sourceURL, candidate.name)
+            ? candidate : nil;
+    }
+    if (![binding[@"kind"] isEqualToString:@"json"] ||
+        ![binding[@"url"] isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *boundCanonical =
+        LCUpdaterCanonicalArchiveURLStringFromString(
+            binding[@"url"]);
+    for (LCSourceApp *sourceApp in
+         index[@"jsonByCanonical"][boundCanonical ?: @""] ?: @[]) {
+        if (boundAppName.length == 0 &&
+            !(LCTrimmedBundleIdentifier(sourceApp.bundleIdentifier)
+                  .length &&
+              [LCTrimmedBundleIdentifier(sourceApp.bundleIdentifier)
+                  caseInsensitiveCompare:
+                      LCTrimmedBundleIdentifier(
+                          app.bundleIdentifier)] ==
+                  NSOrderedSame)) {
+            continue;
+        }
+        if (LCUpdaterBindingMatchesSource(binding, sourceApp.isGitHub,
+                                          sourceApp.gitHubFullName,
+                                          sourceApp.sourceURL,
+                                          sourceApp.name)) {
+            return sourceApp;
+        }
+    }
+    // Duplicate-spelling passes, as in the linear variant.
+    NSString *boundBundle =
+        LCTrimmedBundleIdentifier(app.bundleIdentifier).lowercaseString;
+    for (NSUInteger pass = 0; pass < 2; pass++) {
+        NSString *boundURL = pass == 0
+            ? binding[@"url"] : LCStripQueryMarker(binding[@"url"]);
+        NSString *boundKey = LCUpdaterCanonicalJSONSourceKey(boundURL);
+        if (!boundKey.length) {
+            continue;
+        }
+        NSDictionary *bucketIndex = pass == 0
+            ? index[@"jsonByJSONKey"]
+            : index[@"jsonByStrippedJSONKey"];
+        for (LCSourceApp *sourceApp in
+             bucketIndex[boundKey] ?: @[]) {
+            BOOL bundleMatches = boundBundle.length &&
+                [LCTrimmedBundleIdentifier(sourceApp.bundleIdentifier)
+                    .lowercaseString isEqualToString:boundBundle];
+            if (bundleMatches ||
+                (boundAppName.length > 0 && sourceApp.name.length &&
+                 [sourceApp.name caseInsensitiveCompare:boundAppName] ==
+                     NSOrderedSame)) {
+                return sourceApp;
+            }
+        }
+    }
+    return nil;
+}
+
 - (NSArray<NSArray<NSString *> *> *)followBindingPairsForSnapshot:
     (nullable LCUpdaterSnapshot *)snapshot {
     if (!snapshot) {
@@ -4037,6 +4576,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     // for matching then), keeping uninstalled pairs.
     NSMutableArray<NSArray<NSString *> *> *resolved =
         [NSMutableArray array];
+    NSDictionary *boundIndex =
+        [self boundSourceIndexForLibrary:library];
     NSDictionary *bindings = [self sanitizedStoredAppBindings];
     NSArray<NSString *> *bindingKeys =
         [bindings.allKeys sortedArrayUsingSelector:
@@ -4049,10 +4590,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // the whole store for every binding key.
         LCSourceApp *bound =
             [self boundSourceAppForInstalledApp:probe
-                                      inLibrary:library
                                     withBinding:
                                         LCSafeDictionary(
-                                            bindings[bindingKey])];
+                                            bindings[bindingKey])
+                                          index:boundIndex];
         if (bound) {
             [resolved addObject:
                 @[bindingKey, bound.bundleIdentifier ?: @""]];
@@ -4840,55 +5381,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
     }
     [versions sortUsingComparator:^NSComparisonResult(LCSourceVersion *a, LCSourceVersion *b) {
-        {
-            // Missing date sorts as distantPast for every pair:
-            // comparing dates only when both exist is
-            // non-transitive and sortedArrayUsingComparator
-            // behaviour is then undefined.
-            NSDate *da = a.releaseDate ?: [NSDate distantPast];
-            NSDate *db = b.releaseDate ?: [NSDate distantPast];
-            NSComparisonResult date = [db compare:da];
-            if (date != NSOrderedSame) {
-                return date;
-            }
-        }
-        NSComparisonResult bundle =
-            LCCompareVersions(b.version, b.buildVersion, a.version, a.buildVersion);
-        if (bundle != NSOrderedSame) {
-            return bundle;
-        }
-        // Same bundle version/build: a tweak-only bump is visible
-        // only in absoluteVersion, so it breaks the tie.
-        NSComparisonResult absolute =
-            LCCompareVersions(b.absoluteVersion, nil, a.absoluteVersion, nil);
-        if (absolute != NSOrderedSame) {
-            return absolute;
-        }
-        // Deterministic total order: incomparable versions
-        // (non-numeric) compared Same made sort order depend
-        // on input permutation (review 2026-12-26).
-        NSComparisonResult byVersion =
-            [b.version ?: @"" compare:a.version ?: @""];
-        if (byVersion != NSOrderedSame) {
-            return byVersion;
-        }
-        // Build/absolute spellings the numeric comparator
-        // collapses ("20a" vs "20b") still differ on screen;
-        // without these the order of such a pair depended
-        // on input permutation.
-        NSComparisonResult byBuild =
-            [b.buildVersion ?: @"" compare:a.buildVersion ?: @""];
-        if (byBuild != NSOrderedSame) {
-            return byBuild;
-        }
-        NSComparisonResult byAbsolute =
-            [b.absoluteVersion ?: @""
-                compare:a.absoluteVersion ?: @""];
-        if (byAbsolute != NSOrderedSame) {
-            return byAbsolute;
-        }
-        return [b.downloadURL.absoluteString ?: @""
-            compare:a.downloadURL.absoluteString ?: @""];
+        return LCCompareSourceVersionsDescending(a, b);
     }];
     // Some sources declare the size only at app level (size /
     // fileSize / downloadSize beside `versions`). It may describe
@@ -6018,6 +6511,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     status.lastRefresh = [NSDate date];
     if (validated304) {
         status.lastSuccessAt = status.lastRefresh;
+        [self noteGitHubSuccessCompletion];
         [self recordHealthForStatus:status success:YES
                                date:status.lastRefresh
                unlessDeadlinePassed:deadline
@@ -6039,6 +6533,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             [self modificationDateOfFileAtURL:cacheURL] ?: status.lastSuccessAt;
         [self applyStoredHealthToStatus:status];
     } else {
+        [self noteGitHubSuccessCompletion];
         [self recordHealthForStatus:status success:YES
                                date:status.lastRefresh
                unlessDeadlinePassed:deadline
@@ -6064,7 +6559,21 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                                        deadline:(NSDate * _Nullable)deadline
                                      fetchStart:(NSDate * _Nullable)fetchStart {
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
+    // Hostile/corrupt-payload caps, mirroring the JSON
+    // source path (200 accepted versions, truncated
+    // fields): the fetch window is per_page=30 (100 for
+    // detection), but a cached or proxied payload is not
+    // bound by that, and every retained release/asset
+    // version is copied into snapshots and signatures.
+    // Caps count ACCEPTED entries so junk cannot hide real
+    // releases behind it; scanning itself is linear in an
+    // already size-capped payload.
+    NSUInteger acceptedReleases = 0;
     for (id item in releases) {
+        if (acceptedReleases >= 100 ||
+            versions.count >= 200) {
+            break;
+        }
         NSDictionary *release = LCSafeDictionary(item);
         if (!release) {
             continue;
@@ -6081,10 +6590,21 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         if (tag.length == 0) {
             continue;
         }
-        NSString *body = LCSafeString(release[@"body"]);
+        NSString *body = LCUpdaterTruncatedString(
+            LCSafeString(release[@"body"]), 65536);
+        tag = LCUpdaterTruncatedString(tag, 128);
+        if (!tag.length) {
+            // One composed sequence longer than the cap
+            // truncates to empty; an empty version entry
+            // would sort/match as a real release.
+            continue;
+        }
         NSDate *date = LCSafeDate(release[@"published_at"]);
         NSMutableArray<NSDictionary *> *ipas = [NSMutableArray array];
         for (id assetObj in LCSafeArray(release[@"assets"]) ?: @[]) {
+            if (ipas.count >= 50) {
+                break;
+            }
             NSDictionary *asset = LCSafeDictionary(assetObj);
             if (!asset) {
                 continue;
@@ -6101,12 +6621,31 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                                     !downloadPolicy.allowed;
             // 1.5.17: keep the asset digest so the app download can be
             // verified by SHA-256, like the tweak self-update already is.
+            // Digest is only retained as a validated
+            // SHA-256 hex string (normalized lowercase):
+            // an arbitrary-length/garbage digest retained
+            // verbatim could never verify, and comparing
+            // against it would fail every download of an
+            // otherwise good asset instead of skipping
+            // verification like a missing digest.
             NSString *digest = LCSafeString(asset[@"digest"]);
             NSString *sha = nil;
             if ([digest hasPrefix:@"sha256:"]) {
-                sha = [digest substringFromIndex:@"sha256:".length];
+                NSString *hex = [[digest
+                    substringFromIndex:@"sha256:".length]
+                    lowercaseString];
+                BOOL valid = hex.length == 64;
+                for (NSUInteger i = 0; valid && i < hex.length; i++) {
+                    unichar c = [hex characterAtIndex:i];
+                    valid = (c >= '0' && c <= '9') ||
+                            (c >= 'a' && c <= 'f');
+                }
+                if (valid) {
+                    sha = hex;
+                }
             }
-            NSMutableDictionary *ipa = [@{@"name": assetName,
+            NSMutableDictionary *ipa = [@{@"name":
+                LCUpdaterTruncatedString(assetName, 512),
                                           @"size": LCSafeNumber(asset[@"size"]) ?: [NSNull null],
                                           @"sha256": sha ?: [NSNull null],
                                           @"rejected": @(downloadRejected)} mutableCopy];
@@ -6118,8 +6657,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         if (ipas.count == 0) {
             continue;
         }
+        acceptedReleases++;
         BOOL multiple = ipas.count > 1;
         for (NSDictionary *ipa in ipas) {
+            if (versions.count >= 200) {
+                break;
+            }
             LCSourceVersion *entry = [[LCSourceVersion alloc] init];
             entry.version = tag;
             entry.releaseDate = date;
@@ -6149,7 +6692,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     // a repo that gains/loses tweak assets follows its latest
     // fetched Releases.
     status.hasTweakReleaseAssets =
-        (LCUpdaterRepoAssetsInReleases(releases) &
+        (LCUpdaterRepoAssetsInReleases(
+             releases.count > 100
+                 ? [releases subarrayWithRange:
+                       NSMakeRange(0, 100)]
+                 : releases) &
          LCUpdaterRepoAssetTweak) != 0;
     // A fetch that was in flight while the user removed
     // this repo must not resurrect its marker (removal
@@ -6834,6 +7381,24 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     // it inside the installed loop made alias evidence
     // O(installed x library) when many apps carry aliases.
     NSMutableDictionary<NSValue *, NSNumber *> *libraryIndex = nil;
+    // Per-fill caches, all bounded by the installed set
+    // (evidence by an explicit cap): alias lookups re-read
+    // and re-scan the alias store per call, bound
+    // resolution scanned the library, and exact-asset
+    // candidate construction re-canonicalized every
+    // version URL — each repeated for every clone sharing
+    // a bundle ID and on every progressive partial fill.
+    // One fill is one consistent snapshot (a mid-fill
+    // binding/alias change bumps the generation and
+    // discards the build), so caching within it cannot
+    // change verdicts.
+    NSDictionary *boundIndex = nil;
+    NSMutableDictionary<NSString *, id> *boundCache =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableDictionary *>
+        *aliasCache = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSArray *> *evidenceCache =
+        [NSMutableDictionary dictionary];
     for (LCInstalledApp *app in installed) {
         NSMutableArray<LCSourceApp *> *matches = [NSMutableArray array];
         // Attribution priority (#32): a manual binding wins;
@@ -6856,20 +7421,42 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // freshest JSON listing whose exact asset was
         // proven-installed (a JSON source key alone is shared
         // by every listing and never reverse-matches).
-        NSTimeInterval aliasRecordedAt = 0;
+        NSMutableDictionary *aliasEntry = aliasCache[bundleKey];
+        if (!aliasEntry) {
+            NSTimeInterval recordedAt = 0;
+            NSString *mostRecent =
+                LCUpdaterInstalledReleaseAliasMostRecentSourceKeyWithRecordedAt(
+                    app.bundleIdentifier, &recordedAt);
+            aliasEntry = [@{
+                @"mostRecent": mostRecent ?: [NSNull null],
+                @"recordedAt": @(recordedAt),
+            } mutableCopy];
+            if (bundleKey.length) {
+                aliasCache[bundleKey] = aliasEntry;
+            }
+        }
+        NSTimeInterval aliasRecordedAt =
+            [aliasEntry[@"recordedAt"] doubleValue];
         NSString *aliasSourceKey =
-            LCUpdaterInstalledReleaseAliasMostRecentSourceKeyWithRecordedAt(
-                app.bundleIdentifier, &aliasRecordedAt);
+            [aliasEntry[@"mostRecent"] isKindOfClass:
+                 [NSString class]]
+                ? aliasEntry[@"mostRecent"] : nil;
         LCSourceApp *aliasApp = nil;
         if (aliasSourceKey.length) {
             aliasApp = firstBySourceKey[aliasSourceKey];
         }
         if (!manualBinding) {
+            NSArray<NSString *> *aliasSourceKeys =
+                aliasEntry[@"sourceKeys"];
+            if (!aliasSourceKeys) {
+                aliasSourceKeys =
+                    LCUpdaterInstalledReleaseAliasSourceKeys(
+                        app.bundleIdentifier) ?: @[];
+                aliasEntry[@"sourceKeys"] = aliasSourceKeys;
+            }
             NSMutableSet<NSString *> *jsonAliasSources =
                 [NSMutableSet set];
-            for (NSString *source in
-                 LCUpdaterInstalledReleaseAliasSourceKeys(
-                     app.bundleIdentifier)) {
+            for (NSString *source in aliasSourceKeys) {
                 if (![source hasPrefix:@"gh:"]) {
                     [jsonAliasSources addObject:source];
                 }
@@ -6882,12 +7469,24 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 // an older GitHub alias and vice versa, and
                 // the exact proven listing wins over another
                 // listing sharing the source.
+                NSString *evidenceKey =
+                    [[jsonAliasSources.allObjects
+                        sortedArrayUsingSelector:
+                            @selector(compare:)]
+                        componentsJoinedByString:@"\n"];
+                NSArray *cachedEvidence =
+                    evidenceCache[evidenceKey];
                 NSMutableArray<NSDictionary *> *candidates =
-                    [NSMutableArray array];
+                    cachedEvidence
+                        ? cachedEvidence[0]
+                        : [NSMutableArray array];
                 NSMutableArray<LCSourceApp *> *candidateApps =
-                    [NSMutableArray array];
+                    cachedEvidence
+                        ? cachedEvidence[1]
+                        : [NSMutableArray array];
                 NSMutableArray<LCSourceApp *> *jsonCandidates =
                     [NSMutableArray array];
+                if (!cachedEvidence) {
                 for (NSString *k in jsonAliasSources) {
                     [jsonCandidates addObjectsFromArray:
                         jsonBySourceKey[k] ?: @[]];
@@ -6948,6 +7547,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                         [candidateApps addObject:sourceApp];
                     }
                 }
+                if (evidenceCache.count < 256) {
+                    evidenceCache[evidenceKey] =
+                        @[candidates, candidateApps];
+                }
+                }
                 NSDictionary *evidence =
                     LCUpdaterInstalledReleaseAliasExactAssetEvidence(
                         app.bundleIdentifier, candidates);
@@ -6973,12 +7577,30 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             LCUpdaterAttributionPrefersAlias(
                 binding, aliasSourceKey, aliasRecordedAt);
         if (binding && !preferAlias) {
-            // Pass the snapshot binding in: the two-argument
-            // variant re-reads/re-sanitizes the store.
-            LCSourceApp *bound =
-                [self boundSourceAppForInstalledApp:app
-                                          inLibrary:library
-                                        withBinding:binding];
+            // Indexed + cached per bundle key (the binding
+            // itself comes from the per-fill snapshot, so
+            // the bundle key identifies it within the fill).
+            id cachedBound = boundCache[bundleKey];
+            LCSourceApp *bound = nil;
+            if (cachedBound) {
+                bound = [cachedBound isKindOfClass:
+                             [LCSourceApp class]]
+                    ? cachedBound : nil;
+            } else {
+                if (!boundIndex) {
+                    boundIndex = [self
+                        boundSourceIndexForLibrary:library];
+                }
+                bound = [self
+                    boundSourceAppForInstalledApp:app
+                                      withBinding:binding
+                                            index:boundIndex];
+                if (bundleKey.length &&
+                    boundCache.count < 2048) {
+                    boundCache[bundleKey] =
+                        bound ?: [NSNull null];
+                }
+            }
             if (bound) {
                 [matches addObject:bound];
                 boundDerived = YES;
@@ -7053,18 +7675,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             }
         }
         [allVersions sortUsingComparator:^NSComparisonResult(LCSourceVersion *a, LCSourceVersion *b) {
-            {
-                NSDate *da = a.releaseDate ?: [NSDate distantPast];
-                NSDate *db = b.releaseDate ?: [NSDate distantPast];
-                NSComparisonResult date = [db compare:da];
-                if (date != NSOrderedSame) {
-                    return date;
-                }
-            }
-            if (LCVersionsAreComparable(a.version, b.version)) {
-                return LCCompareVersions(b.version, b.buildVersion, a.version, a.buildVersion);
-            }
-            return NSOrderedSame;
+            return LCCompareSourceVersionsDescending(a, b);
         }];
         NSMutableArray<LCUpdaterTargetSource *> *targetSources = [NSMutableArray array];
         for (LCSourceApp *sourceApp in matches) {
@@ -7889,6 +8500,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 ? [self disabledStatusForGitHubRepo:
                       [[LCGitHubRepo alloc] init]]
                 : [self disabledStatusForJSONURL:status.url];
+            // Preserve the tile icon the disabled placeholder
+            // cannot know (JSON source icon / GitHub avatar):
+            // replacing the status dropped it until the next
+            // enabled fetch.
+            fresh.iconURL = status.iconURL;
             if (status.isGitHub) {
                 // Preserve identity the placeholder repo cannot know.
                 fresh.name = status.name;
@@ -7898,6 +8514,20 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 fresh.hasTweakReleaseAssets =
                     [self storedHasTweakAssetsForGitHubFullName:
                         status.gitHubFullName];
+                // Health only resolves once gitHubFullName
+                // is set: disabledStatusForGitHubRepo: ran
+                // applyStoredHealthToStatus: against the
+                // placeholder repo's empty health key, so
+                // stored success/failure times were lost.
+                // Re-apply, then re-clear the failure state
+                // a disabled source must not carry.
+                [self applyStoredHealthToStatus:fresh];
+                fresh.errorMessage = nil;
+                fresh.error = nil;
+                fresh.errorMessageKey = nil;
+                fresh.errorMessageArguments = nil;
+                fresh.usedCache = NO;
+                fresh.payloadSuccessfullyFetched = NO;
             }
         } else if (status.isGitHub) {
             LCGitHubRepo *repo = nil;
@@ -8198,6 +8828,9 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     }
     NSDictionary *json = LCSafeDictionary(
         [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+    if (json) {
+        [self noteGitHubSuccessCompletion];
+    }
     NSMutableArray<LCUpdaterGitHubCandidate *> *candidates = [NSMutableArray array];
     for (id item in LCSafeArray(json[@"items"]) ?: @[]) {
         LCUpdaterGitHubCandidate *candidate =
@@ -8386,6 +9019,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                                                     options:0
                                                       error:nil]);
                 if (releases) {
+                    [self noteGitHubSuccessCompletion];
                     LCUpdaterApplyGitHubReleasesToCandidate(
                         candidate, releases);
                 }

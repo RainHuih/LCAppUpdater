@@ -48,6 +48,8 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterSyncPasswordIssue) {
     LCUpdaterSyncPasswordIssueCommonPassword = 1 << 5,
     /// Longer than 1024 characters (rejected before key derivation).
     LCUpdaterSyncPasswordIssueTooLong = 1 << 6,
+    /// No UTF-8 form (unpaired surrogate); can never derive a key.
+    LCUpdaterSyncPasswordIssueInvalidCharacters = 1 << 7,
 };
 
 /// Result of assessing a candidate sync password.
@@ -57,7 +59,8 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterSyncPasswordIssue) {
 @property (nonatomic, readonly) LCUpdaterSyncPasswordIssue issues;
 /// Stable machine-readable issue codes, e.g. @"tooShort",
 /// @"insufficientClasses", @"pureDigits", @"sequence",
-/// @"repeated", @"commonPassword", @"tooLong". UI localizes these.
+/// @"repeated", @"commonPassword", @"tooLong",
+/// @"invalidCharacters". UI localizes these.
 @property (nonatomic, readonly) NSArray<NSString *> *issueCodes;
 /// YES when the password may be used for a new envelope:
 /// (>= 12 characters with 3 of 4 classes) or >= 16 characters,

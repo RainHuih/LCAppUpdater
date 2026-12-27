@@ -159,6 +159,7 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     UIStackView *_buttonsStack;
     UIStackView *_contentStack;
     BOOL _resolved;
+    BOOL _didFocusTextField;
     NSLayoutConstraint *_buttonsBottom;
 }
 + (instancetype)alertControllerWithTitle:(NSString *)title
@@ -374,15 +375,30 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)keyboardFrameChanged:(NSNotification *)note {
     CGRect frame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-    CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) -
-        [self.view convertRect:frame fromView:nil].origin.y);
+    CGRect keyboardInView = [self.view convertRect:frame fromView:nil];
+    // A floating keyboard beside the card (no x-overlap) or
+    // one already below it must not move the buttons at all.
+    BOOL overlapsHorizontally =
+        CGRectGetMaxX(keyboardInView) > CGRectGetMinX(self.view.bounds) &&
+        CGRectGetMinX(keyboardInView) < CGRectGetMaxX(self.view.bounds);
+    CGFloat overlap = overlapsHorizontally
+        ? MAX(0, CGRectGetMaxY(self.view.bounds) -
+              keyboardInView.origin.y)
+        : 0;
     // _buttonsBottom anchors to the safe area, whose bottom
     // already sits safeAreaInsets.bottom above the view
     // bottom: only the overlap above the safe area moves
     // the buttons. Subtracting the full overlap floated
     // them an extra home-indicator height (~34pt) too high.
-    CGFloat overlapAboveSafeArea =
-        MAX(0, overlap - self.view.safeAreaInsets.bottom);
+    // Clamp: a keyboard frame taller than the card (split /
+    // floating frame reporting past the card top) would push
+    // the button row off the top and break its constraints.
+    // Keep the row's top at/inside the card top.
+    CGFloat maxOverlap = MAX(0, CGRectGetHeight(self.view.bounds) -
+        self.view.safeAreaInsets.bottom - 16 -
+        CGRectGetHeight(_buttonsStack.bounds));
+    CGFloat overlapAboveSafeArea = MIN(maxOverlap,
+        MAX(0, overlap - self.view.safeAreaInsets.bottom));
     // Container layer: 16 above the keyboard / safe area.
     _buttonsBottom.constant = -16 - overlapAboveSafeArea;
     [UIView animateWithDuration:0.25 animations:^{
@@ -430,7 +446,13 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (_textFields.count) {
+    // Focus once, on first appearance only: re-appearing after
+    // a covering sheet / picker must not steal first responder
+    // back (reopening the keyboard the user had dismissed, or
+    // yanking focus from the field they were editing).
+    if (!_didFocusTextField && _textFields.count &&
+        self.view.window) {
+        _didFocusTextField = YES;
         [_textFields.firstObject becomeFirstResponder];
     }
 }
@@ -570,18 +592,50 @@ UIViewController *LCUpdaterPresentableHost(UIViewController *host) {
     return controller;
 }
 
-/// Transient cards (waiting / download / confirm): presenting
-/// on one loses the new sheet when the card is cancelled,
-/// times out, or is dismissed by its own completion. Every
-/// presenter below treats them as busy and retries instead.
-static BOOL LCUpdaterPresenterIsTransientCard(
+/// Transient cards (waiting / download / confirm / card
+/// alert / unlock / onboarding): presenting on one loses the
+/// new sheet when the card is cancelled, times out, or is
+/// dismissed by its own completion — and stacking a result /
+/// confirm / waiting / download card over one the user is
+/// mid-answer on (unlock code, onboarding step, alert text
+/// field) buries that answer. Every presenter treats them as
+/// busy and retries / queues instead. Card alert was covered
+/// only incidentally (the UIAlertController macro check at
+/// some sites); unlock and onboarding were covered nowhere.
+BOOL LCUpdaterPresenterIsTransientCard(
         UIViewController *presenter) {
     return [presenter isKindOfClass:
+                [LCUpdaterCardAlertController class]] ||
+        [presenter isKindOfClass:
                 NSClassFromString(@"LCUpdaterWaitingViewController")] ||
         [presenter isKindOfClass:NSClassFromString(
             @"LCUpdaterDownloadProgressViewController")] ||
         [presenter isKindOfClass:NSClassFromString(
-            @"LCUpdaterConfirmInstallViewController")];
+            @"LCUpdaterConfirmInstallViewController")] ||
+        [presenter isKindOfClass:NSClassFromString(
+            @"LCUpdaterUnlockViewController")] ||
+        [presenter isKindOfClass:NSClassFromString(
+            @"LCUpdaterOnboardingViewController")];
+}
+
+/// The one busy verdict every presenter shares (see the
+/// internal header). Transition lookup walks the host and
+/// presenter ancestor/presenting chains, so a sheet or
+/// container transition above the page counts too.
+BOOL LCUpdaterPresentationBusy(UIViewController *host,
+                               UIViewController *presenter) {
+    if (!presenter || LCUpdaterPresenterIsTransientCard(presenter) ||
+        presenter.presentedViewController != nil ||
+        presenter.isBeingPresented || presenter.isBeingDismissed ||
+        !presenter.isViewLoaded || !presenter.view.window) {
+        return YES;
+    }
+    if (UIApplication.sharedApplication.applicationState !=
+            UIApplicationStateActive) {
+        return YES;
+    }
+    return LCUpdaterHostTransitionCoordinator(host) != nil ||
+        LCUpdaterHostTransitionCoordinator(presenter) != nil;
 }
 
 /// Host page covered inside its own container: pushed over in
@@ -612,17 +666,20 @@ static BOOL LCUpdaterHostIsCoveredByContainer(
 /// page). Direct [leaf presentViewController:] made every
 /// sheet's background the host Apps page. A transiently busy
 /// presenter (mid-dismissal, an alert or a waiting/download/
-/// confirm card on top — the same busy definition as
-/// LCUpdaterPresentResult, presenting on a transient card
-/// would lose this sheet when the card goes away) retries
+/// confirm / unlock / onboarding card on top, a running
+/// transition, or a non-active app — the unified busy
+/// definition, presenting on a transient card would lose
+/// this sheet when the card goes away) retries
 /// briefly (0.2s x 8) instead of dropping on the first busy
 /// tick; a controller already presented/presenting is never
 /// presented twice, and the completion verifies the sheet
 /// actually landed before giving up.
-static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
-                                            UIViewController *controller,
-                                            NSUInteger attempt,
-                                            BOOL hostWasProvided) {
+static void LCUpdaterPresentFromHostAttempt(
+        UIViewController *host,
+        UIViewController *controller,
+        NSUInteger attempt,
+        BOOL hostWasProvided,
+        void (^onResolved)(BOOL presented)) {
     // Retry budget only covers a busy presenter. A sheet
     // whose host page is gone must not land on whatever
     // page replaced it (global review 2026-12-26). A nil
@@ -631,6 +688,7 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
     if (hostWasProvided && !host) {
         LCUpdaterLog(@"Presentation dropped (host gone): %@",
                      NSStringFromClass([controller class]));
+        if (onResolved) { onResolved(NO); }
         return;
     }
     if (![NSThread isMainThread]) {
@@ -640,12 +698,17 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterPresentFromHostAttempt(weakHost, controller,
                                             attempt,
-                                            hostWasProvided);
+                                            hostWasProvided,
+                                            onResolved);
         });
         return;
     }
     if (!controller || controller.presentingViewController ||
         controller.isBeingPresented) {
+        if (onResolved) {
+            onResolved(controller.presentingViewController != nil ||
+                       controller.isBeingPresented);
+        }
         return;
     }
     if (controller.isBeingDismissed) {
@@ -659,11 +722,13 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentFromHostAttempt(weakHost, controller,
                                                 attempt + 1,
-                                                hostWasProvided);
+                                                hostWasProvided,
+                                                onResolved);
             });
         } else {
             LCUpdaterLog(@"Presentation dropped (controller dismissing): %@",
                          NSStringFromClass([controller class]));
+            if (onResolved) { onResolved(NO); }
         }
         return;
     }
@@ -680,22 +745,23 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentFromHostAttempt(weakHost, controller,
                                                 attempt + 1,
-                                                hostWasProvided);
+                                                hostWasProvided,
+                                                onResolved);
             });
         } else {
             LCUpdaterLog(@"Presentation dropped (host covered): %@",
                          NSStringFromClass([controller class]));
+            if (onResolved) { onResolved(NO); }
         }
         return;
     }
     UIViewController *presenter = LCUpdaterPresentableHost(host);
-    BOOL transientCard =
-        LCUpdaterPresenterIsTransientCard(presenter);
-    BOOL busy = !presenter || transientCard ||
-        [presenter isKindOfClass:[UIAlertController class]] ||
-        presenter.presentedViewController != nil ||
-        presenter.isBeingPresented || presenter.isBeingDismissed ||
-        !presenter.view.window;
+    // Unified busy: transient cards (incl. unlock /
+    // onboarding), a running transition, and a non-active
+    // app all retry here instead of presenting into them
+    // (this path used to check neither transition nor
+    // app state, unlike PresentResult / waiting).
+    BOOL busy = LCUpdaterPresentationBusy(host, presenter);
     if (busy) {
         if (attempt < 8) {
             __weak UIViewController *weakHost = host;
@@ -704,11 +770,13 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentFromHostAttempt(weakHost, controller,
                                                 attempt + 1,
-                                                hostWasProvided);
+                                                hostWasProvided,
+                                                onResolved);
             });
         } else {
             LCUpdaterLog(@"Presentation dropped (presenter busy): %@",
                          NSStringFromClass([controller class]));
+            if (onResolved) { onResolved(NO); }
         }
         return;
     }
@@ -718,6 +786,7 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                           completion:^{
         if (controller.presentingViewController ||
             weakPresenter.presentedViewController == controller) {
+            if (onResolved) { onResolved(YES); }
             return;
         }
         // UIKit silently refused (presenter left the window
@@ -725,22 +794,32 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
         // of losing the sheet. A dismissal already running
         // is the user closing it, not a refusal.
         if (controller.isBeingDismissed) {
+            // It landed and the user is already closing it.
+            if (onResolved) { onResolved(YES); }
             return;
         }
         if (attempt < 8) {
             LCUpdaterPresentFromHostAttempt(weakHost, controller,
                                             attempt + 1,
-                                            hostWasProvided);
+                                            hostWasProvided,
+                                            onResolved);
         } else {
             LCUpdaterLog(@"Presentation dropped (not landed): %@",
                          NSStringFromClass([controller class]));
+            if (onResolved) { onResolved(NO); }
         }
     }];
 }
+void LCUpdaterPresentFromHostWithResolution(
+        UIViewController *host,
+        UIViewController *controller,
+        void (^onResolved)(BOOL presented)) {
+    LCUpdaterPresentFromHostAttempt(host, controller, 0,
+                                    host != nil, onResolved);
+}
 void LCUpdaterPresentFromHost(UIViewController *host,
                               UIViewController *controller) {
-    LCUpdaterPresentFromHostAttempt(host, controller, 0,
-                                    host != nil);
+    LCUpdaterPresentFromHostWithResolution(host, controller, nil);
 }
 
 /// In-flight registry for waiting-alert operations. The waiting alert
@@ -835,8 +914,9 @@ void LCUpdaterEndWaitingOperation(id alert) {
 /// opened another modal or alert: presenting from the covered page
 /// silently fails and the result is lost. Resolve the topmost
 /// presentable host (descends the presented chain, so the result
-/// lands on top of a sheet) — but NEVER on a waiting/download/
-/// confirm card: those are transient, and presenting on one means
+/// lands on top of a sheet) — but NEVER on a transient card
+/// (waiting/download/confirm/card alert/unlock/onboarding):
+/// those are transient, and presenting on one means
 /// the result is killed when the card is cancelled, times out, or
 /// is dismissed by its own completion. Queue until a non-transient
 /// host frees up (up to ~10 minutes; a card the user left up or an
@@ -866,14 +946,29 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
                                           UIViewController *result,
                                           NSUInteger attempt,
                                           BOOL requireVisibleTop,
+                                          NSDate *deadline,
                                           void (^onPresented)(void),
                                           void (^onDrop)(void)) {
     if (![NSThread isMainThread]) {
+        __weak UIViewController *weakHost = host;
         dispatch_async(dispatch_get_main_queue(), ^{
-            LCUpdaterPresentResultAttempt(host, result, attempt,
-                                          requireVisibleTop,
+            LCUpdaterPresentResultAttempt(weakHost, result, attempt,
+                                          requireVisibleTop, deadline,
                                           onPresented, onDrop);
         });
+        return;
+    }
+    // Wall-clock expiry, not just the attempt count: dispatch
+    // timers do not run while the app is suspended, so an
+    // attempt-counted queue could surface a result hours
+    // later over an unrelated page. Past the deadline the
+    // result is stale and drops (onDrop rolls back).
+    if (deadline && attempt > 0 &&
+        [[NSDate date] compare:deadline] != NSOrderedAscending &&
+        !result.presentingViewController) {
+        LCUpdaterLog(@"Result dropped (stale, past deadline): %@",
+                     result.title ?: NSStringFromClass([result class]));
+        if (onDrop) { onDrop(); }
         return;
     }
     if (!result) {
@@ -905,12 +1000,13 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     }
     if (result.isBeingDismissed &&
         attempt < LCUpdaterPresentResultMaxAttempt(requireVisibleTop)) {
+        __weak UIViewController *weakHost = host;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
             (int64_t)(LCUpdaterPresentResultRetryDelay(
                           requireVisibleTop, attempt) * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            LCUpdaterPresentResultAttempt(host, result, attempt + 1,
-                                          requireVisibleTop,
+            LCUpdaterPresentResultAttempt(weakHost, result, attempt + 1,
+                                          requireVisibleTop, deadline,
                                           onPresented, onDrop);
         });
         return;
@@ -925,36 +1021,22 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     }
     UIViewController *presenter = LCUpdaterPresentableHost(host) ?:
         LCUpdaterPresentableHost(nil);
-    // NSClassFromString: these card classes are only forward
-    // declared here, and a class message to a forward declaration
-    // is a compile error.
-    BOOL transientCard =
-        LCUpdaterPresenterIsTransientCard(presenter);
-    // A transition on the host/presenter/nav or a backgrounded
-    // app is busy too: presenting into a running push/pop (or
-    // while inactive) is silently refused or lands under the
-    // transition (#38). Visible-top results retry these with
-    // backoff up to their cap, then drop + roll back.
-    BOOL transitioning = host.transitionCoordinator != nil ||
-        host.navigationController.transitionCoordinator != nil ||
-        presenter.transitionCoordinator != nil ||
-        presenter.navigationController.transitionCoordinator != nil;
-    BOOL appActive = UIApplication.sharedApplication.applicationState ==
-        UIApplicationStateActive;
-    BOOL busy = !presenter || transientCard || transitioning ||
-        !appActive ||
-        [presenter isKindOfClass:[UIAlertController class]] ||
-        presenter.presentedViewController != nil ||
-        presenter.isBeingPresented || presenter.isBeingDismissed ||
-        !presenter.view.window;
+    // Unified busy (transient card incl. unlock/onboarding,
+    // transition, non-active app, ...): presenting into a
+    // running push/pop (or while inactive) is silently
+    // refused or lands under the transition (#38).
+    BOOL busy = LCUpdaterPresentationBusy(host, presenter);
     if (busy) {
         if (attempt < LCUpdaterPresentResultMaxAttempt(requireVisibleTop)) {
+            __weak UIViewController *weakHost = host;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                 (int64_t)(LCUpdaterPresentResultRetryDelay(
                               requireVisibleTop, attempt) * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                LCUpdaterPresentResultAttempt(host, result, attempt + 1,
+                LCUpdaterPresentResultAttempt(weakHost, result,
+                                              attempt + 1,
                                               requireVisibleTop,
+                                              deadline,
                                               onPresented, onDrop);
             });
         } else {
@@ -977,6 +1059,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         }
     }
     __weak UIViewController *weakPresenter = presenter;
+    __weak UIViewController *weakHost = host;
     [presenter presentViewController:result animated:YES completion:^{
         if (result.presentingViewController) {
             if (onPresented) { onPresented(); }
@@ -987,8 +1070,9 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         } else if (weakPresenter.presentedViewController != result &&
                    attempt < LCUpdaterPresentResultMaxAttempt(
                                  requireVisibleTop)) {
-            LCUpdaterPresentResultAttempt(host, result, attempt + 1,
-                                          requireVisibleTop,
+            LCUpdaterPresentResultAttempt(weakHost, result,
+                                          attempt + 1,
+                                          requireVisibleTop, deadline,
                                           onPresented, onDrop);
         } else if (onDrop) {
             onDrop();
@@ -1000,16 +1084,21 @@ void LCUpdaterPresentResultWithHandlers(UIViewController *host,
                                                void (^onPresented)(void),
                                                void (^onDrop)(void)) {
     LCUpdaterPresentResultAttempt(host, result, 0, NO,
+                                  [NSDate dateWithTimeIntervalSinceNow:600],
                                   onPresented, onDrop);
 }
 void LCUpdaterPresentResult(UIViewController *host,
                                    UIViewController *result) {
-    LCUpdaterPresentResultAttempt(host, result, 0, NO, nil, nil);
+    LCUpdaterPresentResultAttempt(host, result, 0, NO,
+                                  [NSDate dateWithTimeIntervalSinceNow:600],
+                                  nil, nil);
 }
 void LCUpdaterPresentResultIfVisibleTop(UIViewController *host,
                                         UIViewController *result,
                                         void (^onDrop)(void)) {
-    LCUpdaterPresentResultAttempt(host, result, 0, YES, nil, onDrop);
+    LCUpdaterPresentResultAttempt(host, result, 0, YES,
+                                  [NSDate dateWithTimeIntervalSinceNow:35],
+                                  nil, onDrop);
 }
 
 /// Present a waiting alert and only then start its work. If the host
@@ -1050,25 +1139,14 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
         return; // already up; its start block already ran
     }
     UIViewController *presenter = LCUpdaterPresentableHost(host);
-    // Same busy definition as LCUpdaterPresentResult: never
-    // present onto a transient waiting/download/confirm
-    // card (this card would die with it, and its start
-    // block would already have run), a card alert, a
-    // running transition, or a backgrounded app. Retry
-    // within the existing budget instead.
-    BOOL transitioning = host.transitionCoordinator != nil ||
-        host.navigationController.transitionCoordinator != nil ||
-        presenter.transitionCoordinator != nil ||
-        presenter.navigationController.transitionCoordinator != nil;
-    BOOL appActive = UIApplication.sharedApplication.applicationState ==
-        UIApplicationStateActive;
-    BOOL busy = !presenter ||
-        LCUpdaterPresenterIsTransientCard(presenter) ||
-        transitioning || !appActive ||
-        [presenter isKindOfClass:[UIAlertController class]] ||
-        presenter.presentedViewController != nil ||
-        presenter.isBeingPresented || presenter.isBeingDismissed ||
-        !presenter.view.window || alert.isBeingDismissed;
+    // Unified busy: never present onto a transient card
+    // (waiting/download/confirm/card alert/unlock/
+    // onboarding — this card would die with it, and its
+    // start block would already have run), into a running
+    // transition, or while backgrounded. Retry within the
+    // existing budget instead.
+    BOOL busy = LCUpdaterPresentationBusy(host, presenter) ||
+        alert.isBeingDismissed;
     if (busy) {
         if (attempt < 50) {
             __weak UIViewController *weakHost = host;
@@ -1130,13 +1208,46 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
         alert.sheetPresentationController.preferredCornerRadius = 28;
         LCUpdaterApplySolidSheetBackground(alert);
     }
+    __weak UIViewController *weakHost = host;
+    __weak UIViewController *weakPresenter = presenter;
     [presenter presentViewController:alert animated:YES completion:^{
         if (alert.presentingViewController) {
             if (start) { start(); }
-        } else {
-            LCUpdaterEndWaitingOperation(alert);
-            if (onFailure) { onFailure(); }
+            return;
         }
+        // UIKit refused the presentation (a transition the
+        // busy check could not see, presenter leaving the
+        // window mid-flight): retry within the same budget
+        // instead of failing the operation on the first
+        // refusal. Wait out the running transition when
+        // there is one; the start block still runs exactly
+        // once, only on a presentation that landed. A card
+        // already being dismissed is not resurrected.
+        if (!alert.isBeingDismissed && attempt < 50) {
+            void (^retry)(void) = ^{
+                LCUpdaterPresentWaitingAlertAttempt(
+                    weakHost, alert, start, onFailure,
+                    attempt + 1, hostWasProvided);
+            };
+            id<UIViewControllerTransitionCoordinator> coordinator =
+                LCUpdaterHostTransitionCoordinator(weakPresenter) ?:
+                LCUpdaterHostTransitionCoordinator(alert);
+            if (coordinator) {
+                [coordinator animateAlongsideTransition:nil
+                    completion:^(__unused
+                        id<UIViewControllerTransitionCoordinatorContext> context) {
+                        retry();
+                    }];
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.2 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), retry);
+            }
+            return;
+        }
+        LCUpdaterLog(@"Waiting card not presented (refused)");
+        LCUpdaterEndWaitingOperation(alert);
+        if (onFailure) { onFailure(); }
     }];
 }
 void LCUpdaterPresentWaitingAlert(UIViewController *host,
@@ -1157,6 +1268,15 @@ void LCUpdaterArmWaitingAlert(UIViewController *alert) {
     if (!alert) {
         return;
     }
+    // Arm once: a refused presentation retries through here,
+    // and stacked timers would dismiss the card 120s after
+    // the first attempt instead of after it landed.
+    static const void *kArmedKey = &kArmedKey;
+    if (objc_getAssociatedObject(alert, kArmedKey)) {
+        return;
+    }
+    objc_setAssociatedObject(alert, kArmedKey, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     // The card carries its own small Cancel button; this is only
     // the two-minute timeout so a stuck operation cannot trap the UI.
     __weak UIViewController *weakAlert = alert;
@@ -1176,6 +1296,18 @@ void LCUpdaterArmWaitingAlert(UIViewController *alert) {
 /// never happen. Run the completion immediately in that case.
 void LCUpdaterDismissWaitingAlert(UIViewController *alert,
                                          void (^completion)(void)) {
+    if (![NSThread isMainThread]) {
+        // UIKit dismissal + the chained completion (which
+        // presents the next step) are main-thread work;
+        // download / signing completions can land off-main.
+        // Strong capture, briefly: the guard release below
+        // reads the alert's associations, so it must outlive
+        // the hop to the main queue.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterDismissWaitingAlert(alert, completion);
+        });
+        return;
+    }
     // The operation finished (this is its completion path): release
     // the in-flight guard even if the user already cancelled the
     // alert, so the action becomes available again exactly now.
@@ -1243,12 +1375,23 @@ void LCUpdaterDismissWaitingAlert(UIViewController *alert,
 /// not visible. Non-clipping ancestors do not clip: the
 /// expansion exists precisely to reach past a one-row-tall
 /// toolbar container's hit bounds.
-void LCUpdaterCollectExpandedButtons(UIView *root, UIView *space,
-                                            CGRect clip,
-                                            NSMutableArray<UIView *> *buttons,
-                                            NSMutableArray<NSValue *> *frames) {
+static void LCUpdaterCollectExpandedButtonsAtPoint(
+        UIView *root, UIView *space, CGRect clip, CGPoint point,
+        NSMutableArray<UIView *> *buttons,
+        NSMutableArray<NSValue *> *frames) {
     for (UIView *subview in root.subviews) {
         if (subview.hidden || subview.alpha < 0.01 || !subview.userInteractionEnabled) {
+            continue;
+        }
+        // Never descend into a table/collection: this walk
+        // runs on every touch on the page root, and the list
+        // subtree is thousands of cell views. It cannot
+        // contribute a reroute anyway — a touch inside the
+        // list is scrollable content (never rerouted), and a
+        // touch outside it cannot match a hit frame clipped
+        // to the list bounds.
+        if ([subview isKindOfClass:[UITableView class]] ||
+            [subview isKindOfClass:[UICollectionView class]]) {
             continue;
         }
         if ([subview isKindOfClass:[LCUpdaterExpandedHitButton class]] &&
@@ -1267,38 +1410,62 @@ void LCUpdaterCollectExpandedButtons(UIView *root, UIView *space,
         if (subview.clipsToBounds) {
             childClip = CGRectIntersection(clip,
                 [subview convertRect:subview.bounds toView:space]);
-            if (CGRectIsEmpty(childClip)) {
+            // Prune clipped subtrees the point cannot reach:
+            // every descendant hit frame is clipped inside
+            // childClip, so none can contain the point.
+            if (CGRectIsEmpty(childClip) ||
+                !CGRectContainsPoint(childClip, point)) {
                 continue;
             }
         }
-        LCUpdaterCollectExpandedButtons(subview, space, childClip,
-                                        buttons, frames);
+        LCUpdaterCollectExpandedButtonsAtPoint(
+            subview, space, childClip, point, buttons, frames);
     }
 }
 
-UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
+static UIView *LCUpdaterExpandedButtonHitInAncestor(
+        UIView *root, CGPoint point, UIView *requiredAncestor) {
     NSMutableArray<UIView *> *buttons = [NSMutableArray array];
     NSMutableArray<NSValue *> *frames = [NSMutableArray array];
     // Frames arrive expanded + clipped; test them directly
     // (the policy index would re-expand past the clip).
-    LCUpdaterCollectExpandedButtons(root, root, root.bounds,
-                                    buttons, frames);
-    for (NSUInteger i = 0; i < frames.count; i++) {
-        if (CGRectContainsPoint(
-                LCUpdaterHitFrameFromValue(frames[i]), point)) {
-            return buttons[i];
+    LCUpdaterCollectExpandedButtonsAtPoint(root, root, root.bounds,
+                                          point, buttons, frames);
+    // Front-to-back: subview order is back-to-front, so the
+    // last collected match is the topmost button. First-match
+    // let a covered button steal touches from the one
+    // visibly on top where expanded frames overlap.
+    for (NSInteger i = (NSInteger)frames.count - 1; i >= 0; i--) {
+        if (!CGRectContainsPoint(
+                LCUpdaterHitFrameFromValue(frames[(NSUInteger)i]),
+                point)) {
+            continue;
         }
+        UIView *button = buttons[(NSUInteger)i];
+        if (requiredAncestor &&
+            ![button isDescendantOfView:requiredAncestor]) {
+            continue;
+        }
+        return button;
     }
     return nil;
+}
+
+UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
+    return LCUpdaterExpandedButtonHitInAncestor(root, point, nil);
 }
 
 
 @implementation LCUpdaterExpandedHitRootView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hit = [super hitTest:point withEvent:event];
+    if (!hit || !CGRectContainsPoint(self.bounds, point)) {
+        return hit;
+    }
     // Never steal a touch that landed on a real control, cell, or
     // scrollable content; only plain container/label areas reroute.
     LCUpdaterHitKind kind = LCUpdaterHitKindPlainArea;
+    UIView *scrollAncestor = nil;
     for (UIView *view = hit; view && view != self; view = view.superview) {
         if ([view isKindOfClass:[UIControl class]]) {
             kind = LCUpdaterHitKindControl;
@@ -1309,11 +1476,20 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
             kind = LCUpdaterHitKindScrollableList;
             break;
         }
+        if (!scrollAncestor &&
+            [view isKindOfClass:[UIScrollView class]]) {
+            scrollAncestor = view;
+        }
     }
     if (!LCUpdaterHitShouldReroute(kind)) {
         return hit;
     }
-    return LCUpdaterExpandedButtonHit(self, point) ?: hit;
+    // Blank area inside a plain scroll view (pill row, notes):
+    // only that scroll view's own expanded buttons may claim
+    // the touch. Rerouting to a button outside it stole the
+    // scroll gesture's starting touch.
+    return LCUpdaterExpandedButtonHitInAncestor(
+               self, point, scrollAncestor) ?: hit;
 }
 @end
 
@@ -1871,11 +2047,30 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
 }
 - (CGFloat)bottomInset {
     CGFloat keyboardOverlap = 0;
-    if (_keyboardUp && _hostView.window) {
+    // Relevance is re-checked here, not only in the keyboard
+    // notification: refreshMetrics / applyInsets run on every
+    // layout pass of every page, so an offscreen / covered /
+    // unselected page used to apply the (stale) keyboard inset
+    // anyway, shifting its scroll content under the page the
+    // keyboard actually belongs to. A page that becomes
+    // relevant applies the current frame on its next layout.
+    if (_keyboardUp && _hostView.window &&
+        [self hostIsKeyboardRelevant]) {
         CGRect keyboardInHost =
             [_hostView convertRect:_keyboardFrame fromView:nil];
-        keyboardOverlap = CGRectGetHeight(_hostView.bounds) -
-            CGRectGetMinY(keyboardInHost);
+        // Floating / split keyboard beside the host (no
+        // x-overlap) reserves no bottom inset.
+        BOOL overlapsHorizontally =
+            CGRectGetMaxX(keyboardInHost) >
+                CGRectGetMinX(_hostView.bounds) &&
+            CGRectGetMinX(keyboardInHost) <
+                CGRectGetMaxX(_hostView.bounds);
+        if (overlapsHorizontally) {
+            keyboardOverlap = MIN(
+                CGRectGetHeight(_hostView.bounds),
+                MAX(0, CGRectGetHeight(_hostView.bounds) -
+                    CGRectGetMinY(keyboardInHost)));
+        }
     }
     return LCUpdaterCollapseBottomInset(_hostView.safeAreaInsets.bottom,
                                         [self tabBarOverlap],
@@ -1994,6 +2189,13 @@ void LCUpdaterInstallSearch(UIViewController *host, BOOL embedded,
     CGFloat shown = presentation
         ? CGRectGetHeight(presentation.bounds)
         : CGRectGetHeight(_searchRow.bounds);
+    if (_searchAnimating) {
+        // Reversing mid-flight (incl. near the collapsed end,
+        // shown ~0): report where the row actually is. The
+        // expanded-height fallback snapped it full-height for
+        // the first reversed frame, then animated from there.
+        return MIN(MAX(shown, 0), _searchExpandedHeight);
+    }
     return shown > 0.5 ? shown : _searchExpandedHeight;
 }
 - (void)collapseSearchAnimated {
@@ -3752,6 +3954,18 @@ void LCApplyIcon(UIImageView *view, UIImage *icon) {
     // rows waited FIFO behind rows already scrolled past.
     NSMutableArray<NSDictionary *> *_waitingDecodeJobs;
     NSUInteger _decodeInFlightCount;
+    // _queue only: bytes retained by waiting decode jobs
+    // (network bodies / disk file sizes). Count alone let
+    // 128 jobs x the 5 MiB body cap pin ~640 MB.
+    NSUInteger _waitingDecodeBytes;
+    // _queue only: key -> failure date. Without a negative
+    // cache every redisplay of a 404 / undecodable icon
+    // re-downloaded it, competing with visible icons.
+    NSMutableDictionary<NSString *, NSDate *> *_negativeCache;
+    // Disk prune enumerates/stats up to the file cap; on the
+    // serial _queue it stalled admission and delivery.
+    dispatch_queue_t _pruneQueue;
+    BOOL _pruneScheduled; // _queue only
     // Delegate-queue only: in-flight download buffers/keys
     // by task identifier, so the body can be capped while
     // streaming instead of after it is fully buffered.
@@ -3806,6 +4020,9 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
         _waitingKeys = [NSMutableArray array];
         _waitingURLs = [NSMutableDictionary dictionary];
         _waitingDecodeJobs = [NSMutableArray array];
+        _negativeCache = [NSMutableDictionary dictionary];
+        _pruneQueue = dispatch_queue_create(
+            "com.lcappupdater.icons.prune", DISPATCH_QUEUE_SERIAL);
         _decodeQueue = [[NSOperationQueue alloc] init];
         _decodeQueue.maxConcurrentOperationCount =
             (NSInteger)kIconMaxConcurrentDecodes;
@@ -3830,7 +4047,7 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
         _diskDirectory = directory;
         // Legacy caches hold full-size originals with no cap.
         dispatch_async(_queue, ^{
-            [self pruneDiskCache];
+            [self schedulePruneDiskCache];
         });
     }
     return self;
@@ -3840,8 +4057,28 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
     return [_diskDirectory stringByAppendingPathComponent:[LCSHA256Hex(key) stringByAppendingString:@".img"]];
 }
 
+/// Coalesced prune scheduling. _queue only; the prune
+/// itself runs on _pruneQueue so enumerating/statting the
+/// cache never stalls icon admission on the serial queue.
+- (void)schedulePruneDiskCache {
+    if (_pruneScheduled) {
+        return;
+    }
+    _pruneScheduled = YES;
+    dispatch_async(_pruneQueue, ^{
+        [self pruneDiskCache];
+        dispatch_async(self->_queue, ^{
+            self->_pruneScheduled = NO;
+            if (self->_writesSincePrune >= 32) {
+                self->_writesSincePrune = 0;
+                [self schedulePruneDiskCache];
+            }
+        });
+    });
+}
+
 /// Oldest-first prune to the disk byte/file caps. Runs on
-/// _queue (init + after each write).
+/// _pruneQueue (init + after writes).
 - (void)pruneDiskCache {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *names =
@@ -3874,10 +4111,20 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
             return [a[@"date"] compare:b[@"date"]];
         }];
     NSUInteger remaining = files.count;
+    NSDate *recentCutoff =
+        [NSDate dateWithTimeIntervalSinceNow:-60];
     for (NSDictionary *file in files) {
         if (total <= kIconDiskMaxBytes &&
             remaining <= kIconDiskMaxFiles) {
             break;
+        }
+        // Never delete a just-written file (or an atomic
+        // write's temp file, now that prune no longer
+        // serializes with writes on _queue); the next prune
+        // collects it if it is still over cap then.
+        if ([file[@"date"] compare:recentCutoff] ==
+                NSOrderedDescending) {
+            continue;
         }
         if ([fm removeItemAtPath:file[@"path"] error:nil]) {
             total -= [file[@"size"] unsignedLongLongValue];
@@ -3954,6 +4201,9 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
            _waitingDecodeJobs.count) {
         NSDictionary *job = _waitingDecodeJobs.firstObject;
         [_waitingDecodeJobs removeObjectAtIndex:0];
+        NSUInteger jobBytes = [job[@"bytes"] unsignedIntegerValue];
+        _waitingDecodeBytes = _waitingDecodeBytes >= jobBytes
+            ? _waitingDecodeBytes - jobBytes : 0;
         void (^work)(void) = job[@"work"];
         _decodeInFlightCount++;
         [_decodeQueue addOperationWithBlock:^{
@@ -3970,28 +4220,88 @@ static const NSUInteger kIconMaxConcurrentDecodes = 2;
 
 /// Queue one decode job (disk read+decode, or network
 /// decode+PNG encode) under the same cap/LIFO discipline
-/// as downloads. Past the cap the oldest waiting job is
-/// dropped and its waiters resolve nil (placeholder
+/// as downloads. Past either cap the oldest waiting job
+/// is dropped and its waiters resolve nil (placeholder
 /// stays; a later display retries) instead of the queue
-/// growing without bound. _queue only; work runs on the
-/// decode queue, drop runs here on _queue.
+/// growing without bound. The byte budget is the real
+/// bound: a network job retains its body (up to the
+/// 5 MiB cap) while it waits, so the old count-only cap
+/// (128) could pin ~640 MB behind two decode slots.
+/// _queue only; work runs on the decode queue, drop runs
+/// here on _queue.
 static const NSUInteger kIconMaxWaitingDecodeJobs = 128;
+static const NSUInteger kIconMaxWaitingDecodeBytes =
+    24 * 1024 * 1024;
 - (void)enqueueDecodeJobForKey:(NSString *)key
+                         bytes:(NSUInteger)bytes
                           work:(void (^)(void))work
                           drop:(void (^)(void))drop {
     [_waitingDecodeJobs insertObject:@{
         @"key": key ?: @"",
+        @"bytes": @(bytes),
         @"work": [work copy],
         @"drop": [drop copy],
     } atIndex:0];
-    while (_waitingDecodeJobs.count >
-           kIconMaxWaitingDecodeJobs) {
+    _waitingDecodeBytes += bytes;
+    // Drop oldest (tail of the LIFO queue) until both caps
+    // fit; never drop the job just admitted (a single job
+    // is at most the 5 MiB body cap, under the budget).
+    while (_waitingDecodeJobs.count > 1 &&
+           (_waitingDecodeJobs.count >
+                kIconMaxWaitingDecodeJobs ||
+            _waitingDecodeBytes >
+                kIconMaxWaitingDecodeBytes)) {
         NSDictionary *dropped = _waitingDecodeJobs.lastObject;
         [_waitingDecodeJobs removeLastObject];
+        NSUInteger droppedBytes =
+            [dropped[@"bytes"] unsignedIntegerValue];
+        _waitingDecodeBytes =
+            _waitingDecodeBytes >= droppedBytes
+                ? _waitingDecodeBytes - droppedBytes : 0;
         void (^dropBlock)(void) = dropped[@"drop"];
         if (dropBlock) { dropBlock(); }
     }
     [self pumpDecodeJobs];
+}
+
+/// Negative cache: a failed icon (404, undecodable body,
+/// oversized source) is not retried for a few minutes.
+/// Every redisplay used to re-download it, and a list full
+/// of dead icon URLs kept the download slots busy with
+/// known failures ahead of visible icons. Queue-cap drops
+/// are NOT failures and never land here. _queue only.
+static const NSTimeInterval kIconNegativeCacheTTL = 300;
+static const NSUInteger kIconNegativeCacheMaxEntries = 512;
+- (BOOL)iconNegativelyCachedForKey:(NSString *)key {
+    NSDate *failedAt = _negativeCache[key];
+    if (!failedAt) {
+        return NO;
+    }
+    if ([[NSDate date] timeIntervalSinceDate:failedAt] <
+            kIconNegativeCacheTTL) {
+        return YES;
+    }
+    [_negativeCache removeObjectForKey:key];
+    return NO;
+}
+- (void)recordIconFailureForKey:(NSString *)key {
+    if (!key.length) {
+        return;
+    }
+    _negativeCache[key] = [NSDate date];
+    if (_negativeCache.count > kIconNegativeCacheMaxEntries) {
+        NSArray<NSString *> *oldestFirst =
+            [_negativeCache keysSortedByValueUsingComparator:
+                ^NSComparisonResult(id a, id b) {
+                    return [(NSDate *)a compare:(NSDate *)b];
+                }];
+        NSUInteger excess = _negativeCache.count -
+            kIconNegativeCacheMaxEntries;
+        for (NSUInteger i = 0; i < excess &&
+             i < oldestFirst.count; i++) {
+            [_negativeCache removeObjectForKey:oldestFirst[i]];
+        }
+    }
 }
 
 - (void)resolveKey:(NSString *)key
@@ -4005,7 +4315,9 @@ static const NSUInteger kIconMaxWaitingDecodeJobs = 128;
     // the job retains the body (already capped) only
     // while it waits within the cap.
     dispatch_async(_queue, ^{
-        [self enqueueDecodeJobForKey:key work:^{
+        [self enqueueDecodeJobForKey:key
+                               bytes:data.length
+                                work:^{
             UIImage *image = error ? nil
                 : [self decodedIconFromData:data];
             // Only the downsampled thumbnail reaches disk
@@ -4015,23 +4327,25 @@ static const NSUInteger kIconMaxWaitingDecodeJobs = 128;
                 ? UIImagePNGRepresentation(image) : nil;
             dispatch_async(self->_queue, ^{
                 if (image) {
+                    [self->_negativeCache removeObjectForKey:key];
                     [self->_memory setObject:image forKey:key
                         cost:(NSUInteger)(image.size.width *
                             image.scale * image.size.height *
                             image.scale * 4)];
+                } else {
+                    [self recordIconFailureForKey:key];
                 }
                 if (thumbnailData.length) {
                     [thumbnailData
                         writeToFile:[self diskPathForKey:key]
                          atomically:YES];
-                    // Prune enumerates+stats up to 512 files on
-                    // this serial queue; doing it per icon write
-                    // stalled admission/delivery during an
-                    // 8000-icon fling. Every 32 writes bounds the
-                    // cap overshoot to 32 files.
+                    // Prune enumerates+stats the cache; it runs
+                    // coalesced on its own queue (see
+                    // schedulePruneDiskCache), requested every
+                    // 32 writes to bound cap overshoot.
                     if (++self->_writesSincePrune >= 32) {
                         self->_writesSincePrune = 0;
-                        [self pruneDiskCache];
+                        [self schedulePruneDiskCache];
                     }
                 }
                 NSArray *blocks = [self->_pending[key] copy];
@@ -4170,6 +4484,11 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
             [self deliverImage:cached toBlocks:completion ? @[completion] : @[]];
             return;
         }
+        if ([self iconNegativelyCachedForKey:key]) {
+            [self deliverImage:nil
+                      toBlocks:completion ? @[completion] : @[]];
+            return;
+        }
         // Coalesce before the disk check: the disk decode
         // below is asynchronous now, and repeat displays
         // of the same icon must join this load instead of
@@ -4201,14 +4520,20 @@ static const NSUInteger kIconMaxWaitingKeys = 128;
         if (diskSize > 0) {
             // Read + decode under decode admission (cap +
             // LIFO), not on _queue (which admits downloads)
-            // and not on the delegate queue.
-            [self enqueueDecodeJobForKey:key work:^{
+            // and not on the delegate queue. Bytes 0: the
+            // waiting job retains only the path; the data is
+            // read once a decode slot admits it.
+            [self enqueueDecodeJobForKey:key
+                                   bytes:0
+                                    work:^{
                 NSData *diskData =
                     [NSData dataWithContentsOfFile:diskPath];
                 UIImage *diskImage =
                     [self decodedIconFromData:diskData];
                 dispatch_async(self->_queue, ^{
                     if (diskImage) {
+                        [self->_negativeCache
+                            removeObjectForKey:key];
                         [self->_memory
                             setObject:diskImage forKey:key
                             cost:(NSUInteger)(
@@ -5030,6 +5355,18 @@ void LCUpdaterConfirmEnableDespiteConflicts(
 - (void)updateManualReceived:(int64_t)received
                     expected:(int64_t)expected
                       status:(NSString *)status {
+    if (![NSThread isMainThread]) {
+        // Download delegates can fire off-main; the ivars and
+        // refreshProgress (UIKit) are main-thread state, also
+        // touched by the refresh timer.
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf updateManualReceived:received
+                                  expected:expected
+                                    status:status];
+        });
+        return;
+    }
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (_manualSampleTime > 0 && now - _manualSampleTime >= 0.25 && received >= _manualSampleBytes) {
         _manualSpeed = LCUpdaterSmoothedSpeed(_manualSpeed, (double)(received - _manualSampleBytes) / (now - _manualSampleTime));
@@ -5177,7 +5514,16 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _userDismissed = YES;
     _finished = YES;
     [_timer invalidate];
-    [self dismissViewControllerAnimated:YES completion:block];
+    _timer = nil;
+    // Run Pause/Cancel synchronously, before the dismissal
+    // animation (same as Background below): as a dismiss
+    // completion the download kept running through the
+    // animation — it could finish and hand off after the
+    // user tapped Pause — and a card whose presenter was
+    // already gone might never call the completion at all,
+    // losing the pause/cancel and the flow-guard release.
+    if (block) { block(); }
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)backgroundTapped {
     if (_backgrounded || _userDismissed) { return; }
@@ -5281,24 +5627,13 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
         return;
     }
     UIViewController *presenter = LCUpdaterPresentableHost(host);
-    // Same busy definition as LCUpdaterPresentResult: never
-    // present onto a transient waiting/download/confirm
-    // card or a card alert (the download card would die
-    // with it), into a running transition, or while the
-    // app is backgrounded. Cards never stack.
-    BOOL transitioning = host.transitionCoordinator != nil ||
-        host.navigationController.transitionCoordinator != nil ||
-        presenter.transitionCoordinator != nil ||
-        presenter.navigationController.transitionCoordinator != nil;
-    BOOL appActive = UIApplication.sharedApplication.applicationState ==
-        UIApplicationStateActive;
-    BOOL busy = !presenter ||
-        LCUpdaterPresenterIsTransientCard(presenter) ||
-        transitioning || !appActive ||
-        [presenter isKindOfClass:[UIAlertController class]] ||
-        presenter.presentedViewController != nil ||
-        presenter.isBeingPresented || presenter.isBeingDismissed ||
-        !presenter.view.window || card.isBeingDismissed;
+    // Unified busy: never present onto a transient card
+    // (waiting/download/confirm/card alert/unlock/
+    // onboarding — the download card would die with it),
+    // into a running transition, or while backgrounded.
+    // Cards never stack.
+    BOOL busy = LCUpdaterPresentationBusy(host, presenter) ||
+        card.isBeingDismissed;
     if (busy) {
         // Host busy/covered right now (e.g. confirm sheet still
         // dismissing, or another card already up): retry for a
@@ -5350,7 +5685,32 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
         card.sheetPresentationController.preferredCornerRadius = 28;
         LCUpdaterApplySolidSheetBackground(card);
     }
-    [presenter presentViewController:card animated:YES completion:nil];
+    __weak UIViewController *weakHost = host;
+    __weak UIViewController *weakPresenter = presenter;
+    [presenter presentViewController:card animated:YES completion:^{
+        if (card.presentingViewController ||
+            weakPresenter.presentedViewController == card ||
+            card.userDismissed || card.finished ||
+            card.isBeingDismissed) {
+            return;
+        }
+        // Presentation silently refused: retry within the
+        // same budget instead of leaving the download with
+        // no card (and no Pause/Cancel) for its whole run.
+        if (attempt < 30) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.2 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                    LCUpdaterPresentDownloadProgressAttemptImpl(
+                        weakHost, card, attempt + 1,
+                        hostWasProvided);
+                });
+        } else {
+            LCUpdaterLog(
+                @"Download progress card not presented (refused): %@",
+                card.manualTitle ?: card.download.appName);
+        }
+    }];
 }
 void LCUpdaterPresentDownloadProgressAttempt(UIViewController *host,
                                                     LCUpdaterDownloadProgressViewController *card,
@@ -7739,17 +8099,41 @@ static void LCUpdaterPushTranslationSettings(UIViewController *host) {
 }
 @end
 
-// Full release notes in a scrollable view — never truncated to a footer.
+// Full release notes in a scrollable view — never truncated to a
+// footer (only the 60k-grapheme safety cap below applies).
 // markdown=YES renders GitHub release bodies as Markdown (headings,
 // bold, lists, links); NO keeps plain prose (e.g. the Token help).
+/// One full-notes sheet at a time: a double tap (or a tap
+/// while the first sheet is still in PresentFromHost's busy
+/// retry) used to queue a second identical sheet behind the
+/// first. The presenting flag covers the retry window; the
+/// weak nav covers the presented lifetime.
+static __weak UINavigationController *LCUpdaterFullNotesNav;
+static BOOL LCUpdaterFullNotesPresenting;
 void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString *notes, BOOL markdown) {
+    if (![NSThread isMainThread]) {
+        __weak UIViewController *weakHost = host;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterPresentFullNotes(weakHost, title, notes,
+                                      markdown);
+        });
+        return;
+    }
+    if (LCUpdaterFullNotesPresenting ||
+        (LCUpdaterFullNotesNav.presentingViewController &&
+         !LCUpdaterFullNotesNav.isBeingDismissed)) {
+        LCUpdaterLog(@"Full notes dropped (already presenting)");
+        return;
+    }
     // Presentation goes through LCUpdaterPresentFromHost
     // below (busy/transient/covered-host retry); resolving
     // a presenter here and presenting directly silently
     // failed on a covered page and could land on a
     // transient card. Host may be nil (current top).
     UIViewController *page = [[UIViewController alloc] init];
-    page.title = title.length ? title : LCLocalized(@"Release Notes");
+    page.title = title.length
+        ? LCUpdaterBoundedTextPrefix(title, 512, 200, @"…", NULL)
+        : LCLocalized(@"Release Notes");
     UITextView *textView = [[UITextView alloc] initWithFrame:CGRectZero];
     textView.translatesAutoresizingMaskIntoConstraints = NO;
     textView.editable = NO;
@@ -7758,7 +8142,15 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
     textView.textColor = [UIColor labelColor];
     textView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     textView.textContainerInset = UIEdgeInsetsMake(16, 16, 16, 16);
-    NSString *plain = notes.length ? notes : LCLocalized(@"This release did not include update notes.");
+    // Cap source-controlled notes before the text view,
+    // the Markdown parser, and any translation request:
+    // an unbounded body stalled layout and was sent whole
+    // to the translation API. 60k graphemes is far past
+    // any real release notes.
+    NSString *plain = notes.length
+        ? LCUpdaterBoundedTextPrefix(notes, 120000, 60000,
+                                     @"\n\n…", NULL)
+        : LCLocalized(@"This release did not include update notes.");
     if (markdown) {
         // Past LCMarkdownMaxParseLength this is nil and the
         // full notes show as plain text, never truncated.
@@ -7787,6 +8179,7 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
         [weakPage dismissViewControllerAnimated:YES completion:nil];
     }];
     page.navigationItem.rightBarButtonItem = doneItem;
+    void (^autoTranslate)(void) = nil;
     if (markdown && notes.length && LCUpdaterTranslationEnabled()) {
         __block BOOL showingTranslation = NO;
         __block BOOL translating = NO;
@@ -7796,6 +8189,8 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
             if (!weakText) {
                 return;
             }
+            text = LCUpdaterBoundedTextPrefix(
+                text, 120000, 60000, @"\n\n…", NULL);
             NSAttributedString *parsed =
                 LCMarkdownAttributedString(text, 0, [UIColor labelColor], YES);
             if (parsed) {
@@ -7896,15 +8291,34 @@ void LCUpdaterPresentFullNotes(UIViewController *host, NSString *title, NSString
         if (LCUpdaterTextNeedsTranslation(
                 plain, LCUpdaterTranslationTargetLanguage()) &&
             LCUpdaterTranslationAPIKeyRead()) {
-            // Auto-translate on open; the button then toggles
+            // Auto-translate on open — but only once the
+            // sheet actually landed (see the presentation
+            // resolution below): starting it here spent a
+            // translation request on a sheet that busy-retry
+            // might still drop, and applied text to a page
+            // nobody saw. The button then toggles
             // Original/Translate like a manual tap would.
-            dispatch_async(dispatch_get_main_queue(), ^{
-                toggleTranslation(NO);
-            });
+            autoTranslate = ^{
+                // Window presence is the landed check (the
+                // page is the nav's root; its own
+                // presentingViewController is the nav's).
+                if (weakPage.view.window) {
+                    toggleTranslation(NO);
+                }
+            };
         }
     }
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:page];
-    LCUpdaterPresentFromHost(host, nav);
+    LCUpdaterFullNotesNav = nav;
+    LCUpdaterFullNotesPresenting = YES;
+    LCUpdaterPresentFromHostWithResolution(host, nav,
+        ^(BOOL presented) {
+            LCUpdaterFullNotesPresenting = NO;
+            if (presented && autoTranslate) {
+                dispatch_async(dispatch_get_main_queue(),
+                               autoTranslate);
+            }
+        });
 }
 
 static char kLCUpdaterTableHeaderHostAssociation;
@@ -9407,16 +9821,75 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       NSUInteger generation);
 static CGFloat LCUpdaterToastSheetBottomConstant(UIView *sheetView,
                                                  UIView *window);
+/// Topmost presented controller in the window, or nil
+/// when nothing is presented above the root.
+static UIViewController *LCUpdaterToastTopPresentedController(
+        UIWindow *window) {
+    UIViewController *root = window.rootViewController;
+    UIViewController *top = root;
+    while (top.presentedViewController) {
+        top = top.presentedViewController;
+    }
+    return top == root ? nil : top;
+}
+/// Controllers a toast must never float over: card alert /
+/// waiting / download / confirm cards and system pickers.
+/// One list for the attach check and the covered-toast
+/// recheck. Unlock and onboarding are deliberately NOT
+/// here (unlike the presentation-busy transient list): a
+/// toast is non-modal, the sheet-Y logic floats it clear
+/// of their bottom buttons, and the unlock double-tap
+/// feedback toast must be visible over the active unlock
+/// card instead of retrying behind it and surfacing stale
+/// after it dismisses.
+static BOOL LCUpdaterToastBlockedByController(
+        UIViewController *controller) {
+    return [controller isKindOfClass:
+                [LCUpdaterCardAlertController class]] ||
+        [controller isKindOfClass:
+            NSClassFromString(@"LCUpdaterWaitingViewController")] ||
+        [controller isKindOfClass:NSClassFromString(
+            @"LCUpdaterDownloadProgressViewController")] ||
+        [controller isKindOfClass:NSClassFromString(
+            @"LCUpdaterConfirmInstallViewController")] ||
+        [controller isKindOfClass:
+            NSClassFromString(@"UIDocumentPickerViewController")] ||
+        [controller isKindOfClass:
+            NSClassFromString(@"UIImagePickerController")] ||
+        [controller isKindOfClass:
+            NSClassFromString(@"UIActivityViewController")];
+}
 void LCUpdaterRefreshToastBottomConstant(void) {
     UIView *toast = LCUpdaterCurrentToast;
     if (!toast || !toast.superview ||
         !LCUpdaterCurrentToastBottomConstraint) {
         return;
     }
-    UIView *sheetView = LCUpdaterCurrentToastSheetView;
-    if (sheetView && !sheetView.window) {
-        LCUpdaterCurrentToastSheetView = nil;
-        sheetView = nil;
+    // Recheck what is presented NOW, not only the sheet
+    // captured when the toast appeared: a sheet presented
+    // afterwards covered the toast (window subview under
+    // the presentation) or left its Y computed for the
+    // capsule behind the sheet, over the sheet's buttons.
+    UIViewController *topPresented =
+        LCUpdaterToastTopPresentedController(toast.window);
+    if (topPresented && !topPresented.isBeingDismissed &&
+        LCUpdaterToastBlockedByController(topPresented)) {
+        // A transient card / picker took the screen: the
+        // toast ends instead of floating over (or hiding
+        // under) it and resurfacing stale afterwards.
+        LCUpdaterFinishCurrentToast();
+        return;
+    }
+    UIView *sheetView = topPresented &&
+        !topPresented.isBeingDismissed &&
+        ![topPresented isKindOfClass:[UISearchController class]] &&
+        ![topPresented.restorationIdentifier
+            isEqualToString:@"LCUpdaterRoot"] &&
+        topPresented.view.window
+        ? topPresented.view : nil;
+    LCUpdaterCurrentToastSheetView = sheetView;
+    if (toast.superview.subviews.lastObject != toast) {
+        [toast.superview bringSubviewToFront:toast];
     }
     CGFloat constant = sheetView
         ? LCUpdaterToastSheetBottomConstant(sheetView,
@@ -9426,6 +9899,28 @@ void LCUpdaterRefreshToastBottomConstant(void) {
              constant) > 0.5) {
         LCUpdaterCurrentToastBottomConstraint.constant = constant;
     }
+}
+/// While a toast shows, recheck coverage periodically:
+/// container layout (the other Refresh caller) does not
+/// run when a sheet presents over the toast, so without
+/// this the recheck above would never fire for exactly
+/// the case it exists for. Generation-scoped: finishing
+/// or replacing the toast stops the chain.
+static void LCUpdaterToastScheduleCoverRecheck(
+        NSUInteger generation) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.25 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+            if (generation != LCUpdaterToastGeneration ||
+                !LCUpdaterCurrentToast) {
+                return;
+            }
+            LCUpdaterRefreshToastBottomConstant();
+            if (generation == LCUpdaterToastGeneration &&
+                LCUpdaterCurrentToast) {
+                LCUpdaterToastScheduleCoverRecheck(generation);
+            }
+        });
 }
 static void LCUpdaterToastAdvanceQueue(void) {
     if (LCUpdaterToastShowing || !LCUpdaterToastQueue.count) {
@@ -9458,19 +9953,7 @@ static UIView *LCUpdaterToastHostView(UIView *hostView) {
     while (top.presentedViewController) {
         UIViewController *presented = top.presentedViewController;
         if (presented.isBeingDismissed ||
-            [presented isKindOfClass:[UIAlertController class]] ||
-            [presented isKindOfClass:
-                NSClassFromString(@"UIDocumentPickerViewController")] ||
-            [presented isKindOfClass:
-                NSClassFromString(@"UIImagePickerController")] ||
-            [presented isKindOfClass:
-                NSClassFromString(@"UIActivityViewController")] ||
-            [presented isKindOfClass:
-                NSClassFromString(@"LCUpdaterWaitingViewController")] ||
-            [presented isKindOfClass:NSClassFromString(
-                @"LCUpdaterDownloadProgressViewController")] ||
-            [presented isKindOfClass:NSClassFromString(
-                @"LCUpdaterConfirmInstallViewController")]) {
+            LCUpdaterToastBlockedByController(presented)) {
             return nil;
         }
         top = presented;
@@ -9483,18 +9966,6 @@ static UIView *LCUpdaterToastHostView(UIView *hostView) {
         return top.view;
     }
     return hostView;
-}
-
-/// Topmost presented controller in the window, or nil
-/// when nothing is presented above the root.
-static UIViewController *LCUpdaterToastTopPresentedController(
-        UIWindow *window) {
-    UIViewController *root = window.rootViewController;
-    UIViewController *top = root;
-    while (top.presentedViewController) {
-        top = top.presentedViewController;
-    }
-    return top == root ? nil : top;
 }
 
 /// Toast bottom constant (against the window safe-area
@@ -9518,30 +9989,39 @@ static CGFloat LCUpdaterToastSheetBottomConstant(UIView *sheetView,
     return toastBottomY - safeBottomY;
 }
 
-/// Key window to rehost a toast whose host page is gone,
-/// or nil when no normal-level window can take it.
+/// Window to rehost a toast whose host page is gone, or
+/// nil when no normal-level window can take it. Prefer
+/// the foreground-active scene's key window, then any
+/// foreground-active window, then any key window: the
+/// first window enumerated can belong to a background
+/// scene, where the toast would show nowhere (or on the
+/// wrong display) while blocking the queue.
 static UIView *LCUpdaterToastFallbackHostView(void) {
-    UIView *fallback = nil;
+    UIView *best = nil;
+    NSInteger bestScore = -1;
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) {
             continue;
         }
+        BOOL foregroundActive =
+            scene.activationState ==
+                UISceneActivationStateForegroundActive;
         for (UIWindow *window in
              ((UIWindowScene *)scene).windows) {
             if (window.hidden || !window.rootViewController ||
                 window.windowLevel != UIWindowLevelNormal) {
                 continue;
             }
-            if (window.isKeyWindow) {
-                return window;
-            }
-            if (!fallback) {
-                fallback = window;
+            NSInteger score = (foregroundActive ? 2 : 0) +
+                (window.isKeyWindow ? 1 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                best = window;
             }
         }
     }
-    return fallback;
+    return best;
 }
 
 void LCUpdaterShowToast(UIView *hostView, NSString *text) {
@@ -9552,6 +10032,16 @@ void LCUpdaterShowToastOnController(UIViewController *controller,
                                     NSString *text,
                                     LCUpdaterToastStyle style) {
     if (!controller) { return; }
+    if (![NSThread isMainThread]) {
+        // Resolving navigationController/view is UIKit work;
+        // callers include background completions.
+        __weak UIViewController *weakController = controller;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterShowToastOnController(weakController, text,
+                                           style);
+        });
+        return;
+    }
     UIView *host = controller.navigationController.view
         ?: controller.view;
     LCUpdaterShowToastStyled(host, text, style);
@@ -9890,22 +10380,21 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         attachView = LCUpdaterToastHostView(hostView);
     } else {
         // Dead host (page gone while queued / retrying):
-        // rehost to the key window immediately, or drop
-        // fast when even that is blocked. Waiting out the
-        // retry budget against a view in no window jammed
-        // the queue for 8s behind a toast that could
-        // never appear.
+        // rehost to the fallback window immediately. Only
+        // drop fast when there is no window at all; a
+        // fallback window momentarily blocked by a modal /
+        // picker retries below like any blocked host,
+        // instead of dropping a toast that would have
+        // shown a moment later.
         UIView *fallback = LCUpdaterToastFallbackHostView();
-        if (fallback) {
-            attachView = LCUpdaterToastHostView(fallback);
-        }
-        if (!attachView) {
+        if (!fallback) {
             LCUpdaterLog(@"Toast dropped (host gone): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterToastShowing = NO;
             LCUpdaterToastAdvanceQueue();
             return;
         }
+        attachView = LCUpdaterToastHostView(fallback);
         hostView = fallback;
     }
     if (!attachView) {
@@ -10018,8 +10507,13 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     toast.layer.shadowOffset = CGSizeMake(0, 4);
     toast.accessibilityLabel = text;
     toast.accessibilityHint = LCLocalized(@"Tap to dismiss");
+    // Weak toast: finish is captured by the toast's own
+    // UIAction handler, and the button retains that action
+    // — a strong capture cycled toast -> action -> finish
+    // -> toast and leaked every toast after dismissal.
+    __weak UIButton *weakToast = toast;
     void (^finish)(void) = ^{
-        if (LCUpdaterCurrentToast == toast) {
+        if (weakToast && LCUpdaterCurrentToast == weakToast) {
             LCUpdaterFinishCurrentToast();
         }
     };
@@ -10027,6 +10521,9 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         finish();
     }] forControlEvents:UIControlEventTouchUpInside];
     toast.alpha = 0;
+    // Invisible during fade-in: must not intercept (or be
+    // dismissed by) a tap aimed at the page underneath.
+    toast.userInteractionEnabled = NO;
     [hostView addSubview:toast];
     LCUpdaterCurrentToast = toast;
     LCUpdaterPendingToastText = nil;
@@ -10072,7 +10569,13 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],
     ]];
-    [UIView animateWithDuration:0.18 animations:^{ toast.alpha = 1; }];
+    [UIView animateWithDuration:0.18 animations:^{ toast.alpha = 1; }
+        completion:^(__unused BOOL done) {
+            if (LCUpdaterCurrentToast == toast) {
+                toast.userInteractionEnabled = YES;
+            }
+        }];
+    LCUpdaterToastScheduleCoverRecheck(toastGeneration);
     // One geometry line per toast (next runloop, frames
     // laid out): the toast overlapped the capsule on
     // device with no numbers to show why. Capsule rect is

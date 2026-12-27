@@ -24,13 +24,18 @@ NSTimeInterval LCUpdaterSourceCacheTTL(void);
 FOUNDATION_EXPORT NSString * const LCUpdaterSnapshotDidRefreshNotification;
 
 /// How an app's data containers resolved for deletion.
-/// Ambiguous means candidate data exists but ownership could
-/// not be proven for this clone alone (several same-bundle
-/// containers with no LCDataUUID to disambiguate, a container
-/// whose appIdentifier names another bundle, or another
-/// installed bundle referencing the same data UUID): nothing
-/// is returned for deletion and the data stays on disk, so
-/// callers must not report it as deleted.
+/// Ambiguous means candidate data exists (or may exist) but
+/// ownership could not be proven for this clone alone
+/// (several same-bundle containers with no LCDataUUID to
+/// disambiguate, a container whose appIdentifier names
+/// another bundle, another installed bundle referencing the
+/// same data UUID, a same-bundle clone with no recorded
+/// UUID, or ownership evidence that could not be read —
+/// enumeration failure, hidden clone, present but
+/// unreadable/over-limit plist): nothing is returned for
+/// deletion and the data stays on disk, so callers must not
+/// report it as deleted. Unknown evidence is ambiguous,
+/// never "none".
 typedef NS_ENUM(NSInteger, LCUpdaterDataContainerResolution) {
     /// No candidate container in the app's own root.
     LCUpdaterDataContainerResolutionNone = 0,

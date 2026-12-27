@@ -141,6 +141,16 @@ static NSString *const kSyncGistTranslationKeyHostKeyPrefix =
     @"LCAppUpdaterTranslationKeyHost.";
 static NSString *const kSyncGistTranslationKeyStoreKeyPrefix =
     @"LCAppUpdaterTranslationKeyStore.";
+/// Per-provider translation key storage, for the provider-
+/// bound fingerprint hashes. Must match LCUpdaterTranslation:
+/// Keychain account "TranslationAPIKey.<provider>" under the
+/// LCAppUpdater service, plaintext fallback defaults key
+/// "LCAppUpdaterTranslationAPIKey.<provider>", plus the
+/// legacy single-account pair without the provider suffix.
+static NSString *const kSyncGistTranslationKeychainAccountPrefix =
+    @"TranslationAPIKey.";
+static NSString *const kSyncGistTranslationFallbackKeyPrefix =
+    @"LCAppUpdaterTranslationAPIKey.";
 /// Must match LCUpdaterSourcesDidChangeNotification in
 /// LCUpdaterUI.m; the constant is declared in the UI-internal
 /// header, which this engine deliberately does not import.
@@ -1321,8 +1331,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
         };
 
+    // Quarantined entries (unchanged invalid local values)
+    // stay out of the order lists: naming a quarantined id
+    // in the synced order ping-pongs with devices that drop
+    // the absent entry from their recollected order and push
+    // it back without the id, while this device's preserved
+    // local item appends it again every round.
+    NSDictionary *quarantine = LCSyncSafeDictionary(
+        [[self defaults] dictionaryForKey:kSyncGistQuarantineKey]);
     // JSON sources (LCAltStoreSourceURLs), in configured order.
     NSMutableArray<NSString *> *jsonOrder = [NSMutableArray array];
+    NSMutableSet<NSString *> *jsonOrderSeen = [NSMutableSet set];
     for (id item in LCSyncSafeArray(
              [defaults arrayForKey:LCUpdaterJSONSourceDefaultsKey]) ?: @[]) {
         NSString *url = LCSyncSafeString(item);
@@ -1333,22 +1352,36 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *entryID =
             LCSHA256Hex(canonical ?: [@"raw:" stringByAppendingString:url]);
         NSString *key = LCEntryKey(LCUpdaterSyncKindSource, entryID);
+        BOOL quarantined =
+            [LCSyncSafeString(quarantine[key])
+                isEqualToString:LCValueHash(@{@"url" : url}) ?: @""];
         if (!values[key]) {
-            [jsonOrder addObject:entryID];
+            if (!quarantined && ![jsonOrderSeen containsObject:entryID]) {
+                [jsonOrder addObject:entryID];
+                [jsonOrderSeen addObject:entryID];
+            }
         } else if (LCUpdaterSyncHTTPSURLReplacesHTTP(
                        LCSyncSafeDictionary(
                            values[key][@"value"])[@"url"],
                        url)) {
-            // http/https spellings of one source share the
-            // canonical id; first-wins in add() synced the
-            // http spelling when it was stored first, silently
-            // downgrading the other device. The https spelling
-            // survives in place (order position unchanged).
+            // Duplicate spellings of one source share the
+            // canonical id; the survivor rank (direct https >
+            // proxy https > direct http > proxy http) decides
+            // in place, so first-wins in add() never syncs the
+            // weaker transport just because it was stored
+            // first (order position unchanged).
             values[key] = @{
                 @"kind" : LCUpdaterSyncKindSource,
                 @"id" : entryID,
                 @"value" : @{@"url" : url},
             };
+            if (quarantined) {
+                [jsonOrder removeObject:entryID];
+                [jsonOrderSeen removeObject:entryID];
+            } else if (![jsonOrderSeen containsObject:entryID]) {
+                [jsonOrder addObject:entryID];
+                [jsonOrderSeen addObject:entryID];
+            }
             continue;
         }
         add(LCUpdaterSyncKindSource, entryID, @{@"url" : url});
@@ -1377,7 +1410,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         NSString *entryID =
             [NSString stringWithFormat:@"%@/%@", owner, name].lowercaseString;
-        if (!values[LCEntryKey(LCUpdaterSyncKindRepo, entryID)]) {
+        NSString *repoKey = LCEntryKey(LCUpdaterSyncKindRepo, entryID);
+        BOOL quarantined =
+            [LCSyncSafeString(quarantine[repoKey])
+                isEqualToString:LCValueHash(value) ?: @""];
+        if (!values[repoKey] && !quarantined &&
+            ![repoOrder containsObject:entryID]) {
             [repoOrder addObject:entryID];
         }
         add(LCUpdaterSyncKindRepo, entryID, value);
@@ -1390,7 +1428,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         @"installedVersion", @"installedSHA256", @"headETag",
         @"headLastModified", @"headContentLength",
     ]];
-    for (NSString *path in tweakSources) {
+    // Sorted keys: dictionary iteration order is unspecified,
+    // and case-variant duplicate ids must bind to the same
+    // surviving value on every collect instead of flipping
+    // with hash order.
+    for (NSString *path in
+         [tweakSources.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         NSDictionary *source = LCSyncSafeDictionary(tweakSources[path]);
         NSString *kind = LCSyncSafeString(source[@"kind"]);
         if (!source ||
@@ -1415,7 +1458,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     for (NSString *kind in stores) {
         NSDictionary *store =
             LCSyncSafeDictionary([defaults dictionaryForKey:stores[kind]]);
-        for (NSString *bundleID in store) {
+        for (NSString *bundleID in
+             [store.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             NSDictionary *value = LCSyncSafeDictionary(store[bundleID]);
             if (value) {
                 add(kind, bundleID.lowercaseString, value);
@@ -1689,6 +1733,28 @@ didCompleteWithError:(NSError *_Nullable)error {
     // collect runs over every local entry (thousands of apps).
     NSDictionary *quarantine = LCSyncSafeDictionary(
         [[self defaults] dictionaryForKey:kSyncGistQuarantineKey]);
+    // A quarantined source/repo is stripped from the
+    // collected order lists (collectRawValues), so the local
+    // order value can differ from a merged order that names
+    // the id (valid on another device) by that id alone.
+    // Carrying the stripped order at the meta stamp would
+    // tie-break against the merged order and push the id
+    // out, then the other device appends its live entry and
+    // pushes it back: ping-pong. An unchanged order defers
+    // to the merged order instead (epoch 1, not dirty, like
+    // the quarantined entry itself); a genuine reorder
+    // changes the hash and still stamps now below.
+    BOOL hasQuarantinedIdentity = NO;
+    for (NSString *key in values) {
+        NSDictionary *raw = values[key];
+        if (([raw[@"kind"] isEqualToString:LCUpdaterSyncKindSource] ||
+             [raw[@"kind"] isEqualToString:LCUpdaterSyncKindRepo]) &&
+            [LCSyncSafeString(quarantine[key])
+                isEqualToString:LCValueHash(raw[@"value"]) ?: @""]) {
+            hasQuarantinedIdentity = YES;
+            break;
+        }
+    }
 
     for (NSString *key in values) {
         NSDictionary *raw = values[key];
@@ -1697,7 +1763,13 @@ didCompleteWithError:(NSError *_Nullable)error {
         long long updatedAt;
         NSString *entryDevice = device;
         BOOL genuineEdit = NO;
-        if (record && ![record[@"del"] boolValue] &&
+        if (hasQuarantinedIdentity &&
+            [raw[@"kind"] isEqualToString:LCUpdaterSyncKindOrder] &&
+            record && ![record[@"del"] boolValue] &&
+            [record[@"h"] isEqualToString:hash ?: @""] &&
+            ![record[@"a"] boolValue]) {
+            updatedAt = 1;
+        } else if (record && ![record[@"del"] boolValue] &&
             [record[@"h"] isEqualToString:hash ?: @""] &&
             ![record[@"a"] boolValue]) {
             updatedAt = LCUpdaterSyncCappedCollectStamp(
@@ -2009,10 +2081,69 @@ didCompleteWithError:(NSError *_Nullable)error {
     // Translation key rotation for the same origin changes no
     // defaults marker; include a hash of each stored key (never
     // the key itself) so rotating a key triggers the debounce.
+    // Each hash is bound to its provider: an unbound sorted
+    // set cannot see two providers swapping keys, or a key
+    // moving between providers, and the debounce would never
+    // schedule the sync that carries the change. Read the
+    // per-provider stores directly instead of switching the
+    // selected provider, which writes defaults and would
+    // retrigger this fingerprint on a loop.
     NSMutableArray<NSString *> *keyHashes = [NSMutableArray array];
-    for (NSString *apiKey in LCUpdaterTranslationAllStoredAPIKeys()) {
-        if (apiKey.length) {
-            [keyHashes addObject:LCSHA256Hex(apiKey)];
+    NSMutableArray<NSArray<NSString *> *> *keyStores =
+        [NSMutableArray array];
+    for (NSString *provider in LCUpdaterTranslationProviders()) {
+        [keyStores addObject:@[
+            provider,
+            [kSyncGistTranslationKeychainAccountPrefix
+                stringByAppendingString:provider],
+            [kSyncGistTranslationFallbackKeyPrefix
+                stringByAppendingString:provider],
+        ]];
+    }
+    [keyStores addObject:@[
+        @"legacy", @"TranslationAPIKey",
+        @"LCAppUpdaterTranslationAPIKey",
+    ]];
+    for (NSArray<NSString *> *store in keyStores) {
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSMutableArray<NSString *> *storedKeys = [NSMutableArray array];
+        NSString *fallback = [defaults stringForKey:store[2]];
+        if (fallback.length) {
+            [storedKeys addObject:fallback];
+        }
+        NSDictionary *query = @{
+            (__bridge id)kSecClass :
+                (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService : kSyncGistKeychainService,
+            (__bridge id)kSecAttrAccount : store[1],
+            (__bridge id)kSecReturnData : @YES,
+            (__bridge id)kSecMatchLimit :
+                (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef result = NULL;
+        OSStatus status =
+            SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+        if (status == errSecSuccess && result) {
+            NSData *data = CFBridgingRelease(result);
+            NSString *key = [data isKindOfClass:[NSData class]]
+                ? [[NSString alloc] initWithData:data
+                                        encoding:NSUTF8StringEncoding]
+                : nil;
+            if (key.length) {
+                [storedKeys addObject:key];
+            }
+        } else if (result) {
+            CFRelease(result);
+        }
+        for (NSString *storedKey in storedKeys) {
+            NSString *trimmed = [storedKey
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length && ![seen containsObject:trimmed]) {
+                [seen addObject:trimmed];
+                [keyHashes addObject:LCSHA256Hex([NSString
+                    stringWithFormat:@"%@\n%@", store[0], trimmed])];
+            }
         }
     }
     [keyHashes sortUsingSelector:@selector(compare:)];
@@ -2925,10 +3056,67 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *recollectedHash =
             raw ? LCValueHash(raw[@"value"]) : nil;
         if (![recollectedHash isEqualToString:record[@"h"] ?: @""]) {
+            // Compare orders modulo quarantined ids: collect
+            // strips them locally, so a merged order naming a
+            // quarantined id (valid elsewhere) recollected
+            // without it is the same order, not a new one to
+            // converge-push at stamp+1 every round.
+            NSDictionary *mergedOrderValue =
+                LCSyncSafeDictionary(entry[@"value"]);
+            NSDictionary *recollectedOrderValue =
+                LCSyncSafeDictionary(raw[@"value"]);
+            BOOL orderOnlyQuarantinedDiffers = NO;
+            BOOL orderConverges = NO;
+            if ([kind isEqualToString:LCUpdaterSyncKindOrder] && raw) {
+                NSDictionary *quarantine = LCSyncSafeDictionary(
+                    [[self defaults]
+                        dictionaryForKey:kSyncGistQuarantineKey]);
+                NSMutableSet<NSString *> *jsonIDs = [NSMutableSet set];
+                NSMutableSet<NSString *> *repoIDs = [NSMutableSet set];
+                for (NSString *quarantineKey in quarantine) {
+                    NSRange separator =
+                        [quarantineKey rangeOfString:@"\n"];
+                    if (separator.location == NSNotFound) {
+                        continue;
+                    }
+                    NSString *quarantineKind = [quarantineKey
+                        substringToIndex:separator.location];
+                    NSString *quarantineID = [quarantineKey
+                        substringFromIndex:separator.location + 1];
+                    if ([quarantineKind
+                            isEqualToString:LCUpdaterSyncKindSource]) {
+                        [jsonIDs addObject:quarantineID];
+                    } else if ([quarantineKind
+                                   isEqualToString:
+                                       LCUpdaterSyncKindRepo]) {
+                        [repoIDs addObject:quarantineID];
+                    }
+                }
+                NSDictionary *strippedMerged =
+                    LCUpdaterSyncOrderValueRemovingIDs(
+                        mergedOrderValue, jsonIDs, repoIDs);
+                NSDictionary *strippedRecollected =
+                    LCUpdaterSyncOrderValueRemovingIDs(
+                        recollectedOrderValue, jsonIDs, repoIDs);
+                orderOnlyQuarantinedDiffers =
+                    [LCCanonicalJSONString(strippedMerged)
+                        isEqualToString:
+                            LCCanonicalJSONString(strippedRecollected)
+                                ?: @""];
+                orderConverges = LCUpdaterSyncOrderRecollectConverges(
+                    strippedMerged, strippedRecollected);
+            }
+            if (orderOnlyQuarantinedDiffers) {
+                // Record the recollected (stripped) hash at
+                // the merged stamp/device, no +1 bump: collect
+                // then defers the unchanged order to the
+                // merged order instead of pushing the
+                // quarantined id out and back.
+                record[@"h"] = recollectedHash ?: @"";
+                continue;
+            }
             if ([kind isEqualToString:LCUpdaterSyncKindOrder] &&
-                (!raw || LCUpdaterSyncOrderRecollectConverges(
-                             LCSyncSafeDictionary(entry[@"value"]),
-                             LCSyncSafeDictionary(raw[@"value"])))) {
+                (!raw || orderConverges)) {
                 // Apply legitimately produces a different
                 // order than the merged one: ids naming
                 // tombstoned/absent entries drop out, preserved
@@ -3356,13 +3544,18 @@ didCompleteWithError:(NSError *_Nullable)error {
             bestUpdated = updated;
         }
     }
-    if (privateCount > 1 || publicFound || (truncated && bestId)) {
-        _duplicateGistsFound = YES;
-        // A public copy is never adopted or deleted by a
-        // normal sync round; the warning must say so instead
-        // of the generic duplicate message, which reads as
-        // if every copy found were private and handled.
-        _publicGistsFound = publicFound;
+    // Live state, not a latch: a public/duplicate copy the
+    // user deleted by hand must stop warning on the next
+    // listing instead of staying latched until some other
+    // path happens to clear it.
+    _duplicateGistsFound =
+        privateCount > 1 || publicFound || (truncated && bestId);
+    // A public copy is never adopted or deleted by a
+    // normal sync round; the warning must say so instead
+    // of the generic duplicate message, which reads as
+    // if every copy found were private and handled.
+    _publicGistsFound = publicFound;
+    if (_duplicateGistsFound) {
         LCUpdaterLog(@"Cloud Sync found %lu private and %@ public sync "
                      @"Gists%@; using the most recently updated private copy",
                      (unsigned long)privateCount,
@@ -3523,7 +3716,12 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         return NO;
     }
-    if ([file[@"truncated"] boolValue]) {
+    // Type-guarded: a junk-typed truncated field (array /
+    // dictionary from a hostile or corrupted response) must
+    // not crash on boolValue; anything present that is not a
+    // readable false fails closed as truncated.
+    if (LCUpdaterSyncSafeBoolValue(file[@"truncated"],
+                                   file[@"truncated"] != nil)) {
         if (message) {
             *message = kSyncGistMsgTooLarge;
         }
@@ -4368,8 +4566,19 @@ didCompleteWithError:(NSError *_Nullable)error {
                 isEqualToString:LCUpdaterSyncKindTranslation]) {
             continue;
         }
-        if (![entry[@"deleted"] boolValue] &&
-            [entry[@"updatedAt"] longLongValue] <= purgeAt) {
+        // Same-second tie: the recorded purge tombstone wins
+        // the merge tie, so a live entry stamped purgeAt in
+        // the pushed merge collected before the toggle. It
+        // keeps the purge pending while excluded, but once
+        // the layer is re-included that live entry is the
+        // re-inclusion and clears the purge instead of
+        // leaving it pending forever (pure decision in
+        // LCUpdaterSyncPurgeLanded, host-tested).
+        if (!LCUpdaterSyncPurgeLanded(
+                [[self currentIncludedKinds]
+                    containsObject:LCUpdaterSyncKindTranslation],
+                YES, [entry[@"deleted"] boolValue],
+                [entry[@"updatedAt"] longLongValue], purgeAt)) {
             return; // purge has not landed yet
         }
         break;

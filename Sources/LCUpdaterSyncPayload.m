@@ -113,6 +113,7 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
         exact = [NSSet setWithArray:@[
             @"auth", @"bearer", @"session", @"jwt", @"pat", @"otp",
             @"totp", @"csrf", @"xsrf", @"pin", @"seed",
+            @"pwd", @"pass", @"passcode",
         ]];
         fragments = @[
             @"token", @"udid", @"unlock", @"password", @"passwd", @"secret",
@@ -133,10 +134,13 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
             return YES;
         }
     }
-    // Short credential names with a value/data/code suffix:
-    // authValue, bearerValue, sessionData, jwtValue, otpCode,
-    // pinCode (and siblings). Anchored at both ends, so
-    // "author" (auth+or) and "path" stay innocent.
+    // Short credential names with a value/data/code/text/
+    // content suffix (singular or plural where listed):
+    // authValue, bearerValues, sessionData, jwtText, otpCode,
+    // pinContent, pwdText, passValues, passcodeContent (and
+    // siblings). Anchored at both ends, so "author"
+    // (auth+or), "authorText" and "path"/"pathText" (pat+h…)
+    // stay innocent.
     for (NSString *prefix in exact) {
         if (![normalized hasPrefix:prefix] ||
             normalized.length <= prefix.length) {
@@ -145,8 +149,12 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
         NSString *suffix =
             [normalized substringFromIndex:prefix.length];
         if ([suffix isEqualToString:@"value"] ||
+            [suffix isEqualToString:@"values"] ||
             [suffix isEqualToString:@"data"] ||
-            [suffix isEqualToString:@"code"]) {
+            [suffix isEqualToString:@"code"] ||
+            [suffix isEqualToString:@"strings"] ||
+            [suffix isEqualToString:@"text"] ||
+            [suffix isEqualToString:@"content"]) {
             return YES;
         }
     }
@@ -177,13 +185,14 @@ static BOOL LCStringContainsURLCredentialDepth(NSString *string,
                                                NSString *kind,
                                                NSUInteger depth);
 
-/// Authority text after a "://" (or a leading "//"), up to the
-/// first path/query/fragment/whitespace delimiter.
+/// Authority text after a scheme delimiter (or a leading
+/// "//"), up to the first path/query/fragment/whitespace
+/// delimiter.
 static NSString *LCAuthorityAfterDelimiter(NSString *text,
                                            NSUInteger start) {
     NSUInteger end = text.length;
     NSCharacterSet *delimiters = [NSCharacterSet
-        characterSetWithCharactersInString:@"/?# \t\r\n\"'<>\\"];
+        characterSetWithCharactersInString:@"/?# \t\r\n\"'<>"];
     NSRange range = [text rangeOfCharacterFromSet:delimiters
                                           options:0
                                             range:NSMakeRange(
@@ -195,7 +204,7 @@ static NSString *LCAuthorityAfterDelimiter(NSString *text,
     return [text substringWithRange:NSMakeRange(start, end - start)];
 }
 
-/// YES when the token immediately before a "://" at `location`
+/// YES when the token immediately before a ":/" at `location`
 /// is a plausible scheme (letter, then scheme characters), so
 /// prose or a path segment containing "://" is not mistaken
 /// for an authority. An embedded URL after "/" or "=" passes:
@@ -228,21 +237,44 @@ static BOOL LCHasSchemeBeforeDelimiter(NSString *text,
 static BOOL LCStringContainsURLCredentialDepth(NSString *string,
                                                NSString *kind,
                                                NSUInteger depth) {
+    // Fail closed past the rescan budget: a credential buried
+    // under more layers of percent-encoding / nested redirect
+    // parameters than this is not proven innocent, so the
+    // entry is rejected instead of waved through unscanned.
     if (depth > 4) {
-        return NO;
+        return YES;
     }
     NSString *text = [string
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Backslash spellings browsers and URL parsers normalize
+    // to slashes: https:\\user:pass@host, https:\/user@host
+    // and the escaped-at form user:pass\@host must scan as
+    // the authority they become, not as an innocent path.
+    text = [text stringByReplacingOccurrencesOfString:@"\\@"
+                                            withString:@"@"];
+    text = [text stringByReplacingOccurrencesOfString:@"\\"
+                                            withString:@"/"];
     // Scheme-relative form: //user:pass@host/...
-    if ([text hasPrefix:@"//"] &&
-        [LCAuthorityAfterDelimiter(text, 2) containsString:@"@"]) {
-        return YES;
+    if ([text hasPrefix:@"//"]) {
+        NSUInteger authorityStart = 0;
+        while (authorityStart < text.length &&
+               [text characterAtIndex:authorityStart] == '/') {
+            authorityStart++;
+        }
+        if ([LCAuthorityAfterDelimiter(text, authorityStart)
+                containsString:@"@"]) {
+            return YES;
+        }
     }
     // Every authority in the string, embedded ones included.
+    // One slash is enough (https:/user:pass@host normalizes
+    // to the same authority in browsers), as are three or
+    // more; the scheme token before the colon must still be
+    // plausible so prose containing ":/" is not an authority.
     NSUInteger searchFrom = 0;
     while (searchFrom < text.length) {
-        NSRange schemeEnd = [text rangeOfString:@"://"
+        NSRange schemeEnd = [text rangeOfString:@":/"
                                         options:0
                                           range:NSMakeRange(
                                               searchFrom,
@@ -251,13 +283,18 @@ static BOOL LCStringContainsURLCredentialDepth(NSString *string,
             break;
         }
         if (LCHasSchemeBeforeDelimiter(text, schemeEnd.location)) {
-            NSString *authority = LCAuthorityAfterDelimiter(
-                text, schemeEnd.location + 3);
+            NSUInteger authorityStart = schemeEnd.location + 1;
+            while (authorityStart < text.length &&
+                   [text characterAtIndex:authorityStart] == '/') {
+                authorityStart++;
+            }
+            NSString *authority =
+                LCAuthorityAfterDelimiter(text, authorityStart);
             if ([authority containsString:@"@"]) {
                 return YES; // userinfo, whatever the scheme
             }
         }
-        searchFrom = schemeEnd.location + 3;
+        searchFrom = schemeEnd.location + 2;
     }
     // A wholly percent-encoded URL (https%3A%2F%2Fuser%40host)
     // has no literal authority to scan; decode and rescan.
@@ -270,11 +307,12 @@ static BOOL LCStringContainsURLCredentialDepth(NSString *string,
                                            depth + 1)) {
         return YES;
     }
-    // Query and fragment parameters, & or ; separated, wherever
-    // they appear (an embedded URL's parameters included). Only
-    // in a URL-shaped string: a display name containing
-    // "?token=" is prose, not a parameter.
-    if (![text containsString:@"://"] && ![text hasPrefix:@"//"]) {
+    // Query, fragment and matrix parameters: ?token=, #token=
+    // and the path matrix form /feed;token= (which rides
+    // before any ?/#, so starting the scan at ?/# missed it).
+    // Only in a URL-shaped string: a display name containing
+    // ";token=" is prose, not a parameter.
+    if (![text containsString:@":/"] && ![text hasPrefix:@"//"]) {
         return NO;
     }
     // Names are percent-decoded repeatedly so api%6bey /
@@ -282,7 +320,7 @@ static BOOL LCStringContainsURLCredentialDepth(NSString *string,
     // check; values are decoded and rescanned as strings of
     // their own, so an encoded embedded URL is inspected too.
     NSUInteger paramsStart = text.length;
-    for (NSString *separator in @[ @"?", @"#" ]) {
+    for (NSString *separator in @[ @"?", @"#", @";" ]) {
         NSRange range = [text rangeOfString:separator];
         if (range.location != NSNotFound &&
             range.location < paramsStart) {
@@ -295,8 +333,17 @@ static BOOL LCStringContainsURLCredentialDepth(NSString *string,
     NSString *tail = [text substringFromIndex:paramsStart];
     NSCharacterSet *paramSeparators =
         [NSCharacterSet characterSetWithCharactersInString:@"?#&;"];
+    BOOL firstPair = YES;
     for (NSString *pair in
          [tail componentsSeparatedByCharactersInSet:paramSeparators]) {
+        // The tail starts at a separator, so the first
+        // component is empty (or, for a matrix parameter in an
+        // embedded URL, never the URL itself): only the
+        // name=value pairs after a separator are parameters.
+        if (firstPair) {
+            firstPair = NO;
+            continue;
+        }
         NSRange equals = [pair rangeOfString:@"="];
         NSString *name = equals.location == NSNotFound
                              ? pair
@@ -327,7 +374,6 @@ static BOOL LCStringContainsURLCredentialDepth(NSString *string,
             if ([normalized isEqualToString:@"key"] ||
                 [normalized isEqualToString:@"code"] ||
                 [normalized isEqualToString:@"sig"] ||
-                [normalized isEqualToString:@"pwd"] ||
                 [normalized rangeOfString:@"signature"].location !=
                     NSNotFound) {
                 return YES;
@@ -668,7 +714,20 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
 
     NSMutableDictionary<NSString *, id> *sanitized = [NSMutableDictionary dictionary];
     sanitized[@"kind"] = kind;
-    sanitized[@"id"] = LCSingletonIDForKind(kind) ?: entryID;
+    // Bind the id to the identity collect derives from the
+    // value, so apply -> recollect reproduces the same id
+    // instead of tombstoning the remote spelling and
+    // re-adding the entry under a new id every round:
+    // repo ids are lowercase owner/repo (derived from the
+    // value below for live entries), binding/follow/ignored
+    // ids are the lowercase bundle id.
+    BOOL lowercaseID =
+        [kind isEqualToString:LCUpdaterSyncKindRepo] ||
+        [kind isEqualToString:LCUpdaterSyncKindBinding] ||
+        [kind isEqualToString:LCUpdaterSyncKindFollow] ||
+        [kind isEqualToString:LCUpdaterSyncKindIgnored];
+    sanitized[@"id"] = LCSingletonIDForKind(kind) ?:
+        (lowercaseID ? entryID.lowercaseString : entryID);
     sanitized[@"updatedAt"] = @(updatedAt);
     sanitized[@"deviceId"] = deviceID;
     if (deleted) {
@@ -684,6 +743,12 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
     id cleanValue = LCSanitizedValue(dictionary[@"value"], kind, 1, &ok);
     if (!ok || !LCValueMatchesKindSchema(cleanValue, kind)) {
         return nil;
+    }
+    if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
+        NSDictionary *repoValue = (NSDictionary *)cleanValue;
+        sanitized[@"id"] = [NSString
+            stringWithFormat:@"%@/%@", repoValue[@"owner"],
+                             repoValue[@"repo"]].lowercaseString;
     }
     sanitized[@"value"] = cleanValue ?: [NSNull null];
     return [sanitized copy];
@@ -728,6 +793,10 @@ static NSString *LCDroppedEntryDescriptor(id _Nullable rawEntry) {
     return [NSString stringWithFormat:@"%@/%@", kind, cleanID];
 }
 
+static NSDictionary *_Nullable LCSyncSafeDictionaryForKey(id _Nullable value) {
+    return [value isKindOfClass:[NSDictionary class]] ? value : nil;
+}
+
 /// Exact "kind\nid" key of a dropped entry, or nil when kind/id
 /// were not readable strings (overlap then cannot be proven and
 /// the caller must fail closed).
@@ -751,7 +820,8 @@ static NSString *_Nullable LCDroppedEntryKey(id _Nullable rawEntry) {
         return nil;
     }
     // Singleton kinds are forced to their fixed ids during
-    // sanitization; mirror that so overlap checks compare the
+    // sanitization; mirror that (and the repo/bundle-id
+    // identity binding) so overlap checks compare the
     // identity the entry would have synced under.
     if ([kind isEqualToString:LCUpdaterSyncKindOrder]) {
         entryID = @"order";
@@ -759,6 +829,20 @@ static NSString *_Nullable LCDroppedEntryKey(id _Nullable rawEntry) {
         entryID = @"translation";
     } else if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
         entryID = @"uiPrefs";
+    } else if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
+        NSDictionary *value = LCSyncSafeDictionaryForKey(entry[@"value"]);
+        NSString *owner = [value[@"owner"] isKindOfClass:[NSString class]]
+                              ? value[@"owner"] : nil;
+        NSString *repo = [value[@"repo"] isKindOfClass:[NSString class]]
+                             ? value[@"repo"] : nil;
+        entryID = (owner.length && repo.length)
+            ? [NSString stringWithFormat:@"%@/%@", owner, repo]
+                  .lowercaseString
+            : entryID.lowercaseString;
+    } else if ([kind isEqualToString:LCUpdaterSyncKindBinding] ||
+               [kind isEqualToString:LCUpdaterSyncKindFollow] ||
+               [kind isEqualToString:LCUpdaterSyncKindIgnored]) {
+        entryID = entryID.lowercaseString;
     }
     return [NSString stringWithFormat:@"%@\n%@", kind, entryID];
 }
@@ -840,14 +924,51 @@ long long LCUpdaterSyncCappedCollectStamp(long long stamp,
 long long LCUpdaterSyncCollectStamp(
     NSDictionary<NSString *, id> *_Nullable metaRecord,
     BOOL deferChanged, long long now) {
-    long long last = [metaRecord[@"t"] longLongValue];
+    // A junk-typed meta record / t (array, dictionary, bool
+    // from a tampered or migrated defaults store) must not
+    // crash on longLongValue: only a non-bool NSNumber stamp
+    // counts, anything else reads as no stamp.
+    NSDictionary *record =
+        [metaRecord isKindOfClass:[NSDictionary class]] ? metaRecord : nil;
+    id stampValue = record[@"t"];
+    long long last =
+        ([stampValue isKindOfClass:[NSNumber class]] &&
+         !LCSyncPayloadIsBoolNumber((NSNumber *)stampValue))
+            ? MAX([(NSNumber *)stampValue longLongValue], 0)
+            : 0;
+    long long limit = now + (long long)LCUpdaterSyncMaxClockSkew;
+    if (record && last >= limit) {
+        return limit; // capped; also keeps last + 1 from overflowing
+    }
     long long stamp;
-    if (metaRecord && deferChanged) {
+    if (record && deferChanged) {
         stamp = last + 1;
     } else {
-        stamp = metaRecord ? MAX(now, last + 1) : now;
+        stamp = record ? MAX(now, last + 1) : now;
     }
     return LCUpdaterSyncCappedCollectStamp(stamp, now);
+}
+
+BOOL LCUpdaterSyncPurgeLanded(BOOL translationIncluded,
+                              BOOL hasTranslationEntry,
+                              BOOL entryDeleted, long long entryStamp,
+                              long long purgeAt) {
+    if (!hasTranslationEntry || entryDeleted) {
+        return YES;
+    }
+    if (entryStamp > purgeAt) {
+        return YES; // re-added after the purge was requested
+    }
+    // Same second: a live entry in a merge the purge
+    // tombstone was recorded in would have lost the tie to
+    // the tombstone, so a live same-second entry means the
+    // merge collected before the toggle. While the layer is
+    // still excluded the purge stays pending for the
+    // follow-up round; once the user has re-included the
+    // layer, the same-second live entry is the re-inclusion
+    // itself and the purge is superseded, not pending
+    // forever.
+    return entryStamp == purgeAt && translationIncluded;
 }
 
 long long LCUpdaterSyncPurgeStamp(long long purgeAt, long long now) {
@@ -867,6 +988,34 @@ static NSArray<NSString *> *LCDedupedIDs(NSArray<NSString *> *ids) {
     return result;
 }
 
+NSDictionary<NSString *, id> *LCUpdaterSyncOrderValueRemovingIDs(
+    NSDictionary<NSString *, id> *_Nullable value,
+    NSSet<NSString *> *_Nullable jsonIDs,
+    NSSet<NSString *> *_Nullable repoIDs) {
+    if (![value isKindOfClass:[NSDictionary class]]) {
+        return @{};
+    }
+    NSMutableDictionary *result = [value mutableCopy];
+    NSDictionary<NSString *, NSSet<NSString *> *> *removals = @{
+        @"json" : jsonIDs ?: [NSSet set],
+        @"repos" : repoIDs ?: [NSSet set],
+    };
+    for (NSString *field in removals) {
+        id list = value[field];
+        if (!LCIsStringArray(list)) {
+            continue;
+        }
+        NSMutableArray<NSString *> *kept = [NSMutableArray array];
+        for (NSString *entryID in (NSArray<NSString *> *)list) {
+            if (![removals[field] containsObject:entryID]) {
+                [kept addObject:entryID];
+            }
+        }
+        result[field] = [kept copy];
+    }
+    return [result copy];
+}
+
 BOOL LCUpdaterSyncOrderRecollectConverges(
     NSDictionary<NSString *, id> *_Nullable mergedValue,
     NSDictionary<NSString *, id> *_Nullable recollectedValue) {
@@ -874,6 +1023,16 @@ BOOL LCUpdaterSyncOrderRecollectConverges(
         ![recollectedValue isKindOfClass:[NSDictionary class]]) {
         return NO;
     }
+    // Cross-field total-set check: an id both sides name
+    // must stay in the same list(s). Per-field common-order
+    // alone let an id move json -> repos (or swap fields
+    // with another id, leaving no common ids per field) and
+    // read as convergent, so apply kept moving it back and
+    // the order ping-ponged between devices.
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *>
+        *mergedFields = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *>
+        *recollectedFields = [NSMutableDictionary dictionary];
     for (NSString *field in @[ @"json", @"repos" ]) {
         id mergedList = mergedValue[field];
         id recollectedList = recollectedValue[field];
@@ -881,6 +1040,29 @@ BOOL LCUpdaterSyncOrderRecollectConverges(
             (recollectedList && !LCIsStringArray(recollectedList))) {
             return NO;
         }
+        for (NSString *entryID in mergedList ?: @[]) {
+            if (!mergedFields[entryID]) {
+                mergedFields[entryID] = [NSMutableSet set];
+            }
+            [mergedFields[entryID] addObject:field];
+        }
+        for (NSString *entryID in recollectedList ?: @[]) {
+            if (!recollectedFields[entryID]) {
+                recollectedFields[entryID] = [NSMutableSet set];
+            }
+            [recollectedFields[entryID] addObject:field];
+        }
+    }
+    for (NSString *entryID in mergedFields) {
+        NSSet<NSString *> *recollected = recollectedFields[entryID];
+        if (recollected &&
+            ![mergedFields[entryID] isEqualToSet:recollected]) {
+            return NO;
+        }
+    }
+    for (NSString *field in @[ @"json", @"repos" ]) {
+        id mergedList = mergedValue[field];
+        id recollectedList = recollectedValue[field];
         NSArray<NSString *> *mergedIDs =
             LCDedupedIDs(mergedList ?: @[]);
         NSArray<NSString *> *recollectedIDs =
@@ -918,21 +1100,35 @@ BOOL LCUpdaterSyncSafeBoolValue(id _Nullable value, BOOL fallback) {
     return fallback;
 }
 
+/// Survivor rank for duplicate spellings of one canonical
+/// source, higher wins: direct https > proxy https > direct
+/// http > proxy http. A proxy spelling is transport for an
+/// embedded source (a second authority in the path), so it
+/// ranks below the direct spelling of the same scheme, but
+/// an https proxy still beats a direct http spelling: the
+/// weaker transport must not survive just because it was
+/// stored first. Non-http(s) spellings rank below all.
+static NSInteger LCSyncSpellingRank(NSString *_Nullable url) {
+    NSString *lower = [url lowercaseString];
+    BOOL https = [lower hasPrefix:@"https://"];
+    BOOL http = [lower hasPrefix:@"http://"];
+    if (!https && !http) {
+        return -1;
+    }
+    NSString *rest = [lower substringFromIndex:
+                                 (https ? @"https://" : @"http://").length];
+    BOOL proxy = [rest containsString:@"://"];
+    if (https) {
+        return proxy ? 2 : 3;
+    }
+    return proxy ? 0 : 1;
+}
+
 BOOL LCUpdaterSyncHTTPSURLReplacesHTTP(NSString *_Nullable existing,
                                        NSString *_Nullable candidate) {
-    NSString *existingLower = [existing lowercaseString];
-    NSString *candidateLower = [candidate lowercaseString];
-    if (![existingLower hasPrefix:@"http://"] ||
-        ![candidateLower hasPrefix:@"https://"]) {
-        return NO;
-    }
-    // Proxy-prefixed candidate (https://proxy/https://...):
-    // a second authority in the path means the https spelling
-    // is transport for an embedded source, not a direct
-    // upgrade of the http spelling.
-    NSString *candidateRest =
-        [candidateLower substringFromIndex:@"https://".length];
-    return ![candidateRest containsString:@"://"];
+    NSInteger candidateRank = LCSyncSpellingRank(candidate);
+    return candidateRank >= 0 &&
+           candidateRank > LCSyncSpellingRank(existing);
 }
 
 BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
@@ -940,8 +1136,20 @@ BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
                                          BOOL deferring,
                                          long long entryStamp,
                                          long long snapshotStamp) {
-    return differs && deferring &&
-           (!hasSnapshot || entryStamp <= snapshotStamp);
+    // Any differing fresh entry under deferral re-stamps,
+    // even when its deferral stamp already beats the merged
+    // snapshot: that stamp is last-synced+1 (deferChanged)
+    // or epoch 1 (deferUnseen), not the edit's real time.
+    // Keeping it when it happened to exceed the snapshot
+    // pushed a stale or far-future stamp for an edit made
+    // during the round-trip, losing to (or forever beating)
+    // intervening edits. The caller re-stamps to
+    // MAX(now, snapshot + 1), capped. hasSnapshot / stamps
+    // stay in the signature for the caller's snapshot math.
+    (void)hasSnapshot;
+    (void)entryStamp;
+    (void)snapshotStamp;
+    return differs && deferring;
 }
 
 NSInteger LCUpdaterSyncHTTPStatusForDelegate(NSInteger status,

@@ -660,6 +660,27 @@ int main(void) {
               !LCContains(compoundCode, @"leakD4"),
               "camel code, array values, camel plural scrubbed");
 
+        // Nested object values: the scalar passes stopped at
+        // the "{" and left every member readable.
+        NSString *nestedObject = LCUpdaterDiagnosticsScrubbedText(
+            @"{\"token\":{\"value\":\"leakObj1\"},\"x\":2} "
+            @"{\"access_token\": {\"value\": \"leakObj2\"}} "
+            @"{\"refreshToken\":{\"a\":{\"b\":\"leakObj3\"}}}");
+        CHECK(!LCContains(nestedObject, @"leakObj1") &&
+              !LCContains(nestedObject, @"leakObj2") &&
+              !LCContains(nestedObject, @"leakObj3") &&
+              LCContains(nestedObject, @"\"x\":2"),
+              "nested object credential values scrubbed whole");
+        NSString *nestedKept = LCUpdaterDiagnosticsScrubbedText(
+            @"{\"author\":{\"name\":\"Jane\"},"
+            @"\"note\":{\"value\":\"keepme\"}}");
+        CHECK(LCContains(nestedKept, @"Jane") &&
+              LCContains(nestedKept, @"keepme"),
+              "non-credential object values preserved");
+        CHECK([LCUpdaterDiagnosticsScrubbedText(nestedObject)
+                  isEqualToString:nestedObject],
+              "nested object scrub idempotent");
+
         if (failures) {
             fprintf(stderr, "%d diagnostics policy test(s) failed\n",
                     failures);

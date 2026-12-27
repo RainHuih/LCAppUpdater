@@ -83,6 +83,41 @@ int main(void) {
                   @"token: abc123secret end", nil, nil)
                   isEqualToString:@"token: *** end"],
               @"colon assignment redacted");
+        // Compound credential names: the core is not at a word
+        // boundary inside access_token/accessToken, so the
+        // bare-core pattern leaked every one of these.
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"access_token=leakvalue1 end", nil, nil)
+                  isEqualToString:@"access_token=*** end"],
+              @"access_token assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"client_secret=leakvalue2 end", nil, nil)
+                  isEqualToString:@"client_secret=*** end"],
+              @"client_secret assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"auth_token: leakvalue3 end", nil, nil)
+                  isEqualToString:@"auth_token: *** end"],
+              @"auth_token assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"x_api_key=leakvalue4 end", nil, nil)
+                  isEqualToString:@"x_api_key=*** end"],
+              @"x_api_key assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"accessToken=leakvalue5 end", nil, nil)
+                  isEqualToString:@"accessToken=*** end"],
+              @"accessToken assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"x-api-key: leakvalue6 end", nil, nil)
+                  isEqualToString:@"x-api-key: *** end"],
+              @"x-api-key assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"accessToken=\"leak value7\" end", nil, nil)
+                  isEqualToString:@"accessToken=*** end"],
+              @"quoted compound assignment redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"decode=DEC123456 barcode=123456 end", nil, nil)
+                  isEqualToString:@"decode=DEC123456 barcode=123456 end"],
+              @"decode/barcode assignments preserved");
         CHECK([LCUpdaterLogRedactedLine(@"id 00008030-001234567890ABCD end",
                                         nil, nil)
                   isEqualToString:@"id *** end"],

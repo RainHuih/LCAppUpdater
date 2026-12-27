@@ -209,6 +209,18 @@ int main(void) {
               LCUpdaterTranslationKeyWriteFailed !=
                   LCUpdaterTranslationKeyWriteNeedsPlaintextConsent,
               "key write failure result is distinct");
+        // A saved-but-stale-item write is likewise its own
+        // result, distinct from clean keychain/plaintext
+        // success and from failure (the new key IS saved).
+        CHECK(LCUpdaterTranslationKeyWriteStaleKeychainItem !=
+                  LCUpdaterTranslationKeyWriteKeychain &&
+              LCUpdaterTranslationKeyWriteStaleKeychainItem !=
+                  LCUpdaterTranslationKeyWritePlaintextConsented &&
+              LCUpdaterTranslationKeyWriteStaleKeychainItem !=
+                  LCUpdaterTranslationKeyWriteNeedsPlaintextConsent &&
+              LCUpdaterTranslationKeyWriteStaleKeychainItem !=
+                  LCUpdaterTranslationKeyWriteFailed,
+              "stale keychain item result is distinct");
 
         // --- Request body: reasoning vs ordinary models ---
         NSDictionary *reasoningBody =
@@ -351,6 +363,34 @@ int main(void) {
               downgradedBack[@"max_completion_tokens"] == nil,
               "downgrade swaps back when gateway rejects "
               "max_completion_tokens");
+        // Both names in one rejection ("X is not supported,
+        // use Y instead") swaps in BOTH directions: the
+        // carried parameter decides, not which names the
+        // error happens to mention.
+        NSDictionary *downgradedBackBoth =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unsupported parameter: "
+                @"'max_completion_tokens' is not supported "
+                @"with this model. Use 'max_tokens' instead.",
+                downgradedTokens);
+        CHECK(downgradedBackBoth &&
+              [downgradedBackBoth[@"max_tokens"]
+                  isEqual:downgradedTokens[
+                      @"max_completion_tokens"]] &&
+              downgradedBackBoth[@"max_completion_tokens"] == nil,
+              "downgrade swaps back when error names both "
+              "token parameters");
+        NSDictionary *downgradedForwardBoth =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unsupported parameter: 'max_tokens' is not "
+                @"supported with this model. Use "
+                @"'max_completion_tokens' instead.",
+                customBody);
+        CHECK(downgradedForwardBoth &&
+              downgradedForwardBoth[@"max_tokens"] == nil &&
+              downgradedForwardBoth[@"max_completion_tokens"] != nil,
+              "downgrade swaps forward when error names both "
+              "token parameters");
         // Budget is 3: one per parameter a body can carry.
         // A gateway rejecting temperature, reasoning_effort
         // and max_tokens one at a time must negotiate all
@@ -1239,6 +1279,54 @@ int main(void) {
                      forKey:@"LCAppUpdaterTranslationKeyHost.deepseek"];
         CHECK(LCUpdaterTranslationAPIKeyRead() == nil,
               "preset key bound to foreign origin is unreadable");
+
+        // Provider isolation under direct defaults writes
+        // (backup restore: no setter, no epoch bump): the
+        // memoized key must follow the snapshot identity,
+        // never serve one provider's key under another.
+        [defaults setObject:@"deepseek-key"
+                     forKey:@"LCAppUpdaterTranslationAPIKey.deepseek"];
+        [defaults setObject:@"https://api.deepseek.com:443"
+                     forKey:@"LCAppUpdaterTranslationKeyHost.deepseek"];
+        [defaults setObject:@"fallback"
+                     forKey:@"LCAppUpdaterTranslationKeyStore.deepseek"];
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"deepseek-key"],
+              "deepseek key readable on deepseek origin");
+        [defaults setObject:@"custom"
+                     forKey:@"LCAppUpdaterTranslationProvider"];
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"stale-fallback"],
+              "direct provider write reads custom key, "
+              "not memoized deepseek key");
+        [defaults setObject:@"deepseek"
+                     forKey:@"LCAppUpdaterTranslationProvider"];
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"deepseek-key"],
+              "direct provider write back reads deepseek key");
+        // Fallback rotation by direct write: identity hash
+        // changes, memo must not serve the old copy.
+        [defaults setObject:@"rotated-key"
+                     forKey:@"LCAppUpdaterTranslationAPIKey.deepseek"];
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"rotated-key"],
+              "direct fallback rotation is read, not memoized");
+        // Config batch: a provider switch inside a batch
+        // (and back after it) must not leave a mid-batch
+        // memo entry serving the wrong provider's key.
+        LCUpdaterTranslationBeginConfigBatch();
+        LCUpdaterTranslationSetProvider(@"custom");
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"stale-fallback"],
+              "in-batch provider switch reads custom key");
+        LCUpdaterTranslationEndConfigBatch();
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"stale-fallback"],
+              "after batch, custom key still reads custom");
+        LCUpdaterTranslationSetProvider(@"deepseek");
+        CHECK([LCUpdaterTranslationAPIKeyRead()
+                  isEqualToString:@"rotated-key"],
+              "after batch, deepseek key reads deepseek");
 
         // --- Needs-translation heuristic ---
         CHECK(LCUpdaterTextNeedsTranslation(

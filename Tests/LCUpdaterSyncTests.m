@@ -445,7 +445,7 @@ static void TestMerge(void) {
                                        @"device-b",
                                        @{@"owner" : @"z", @"repo" : @"r1"});
     result = LCUpdaterSyncMergeEntries(nil, @[ futureRemote ], now);
-    winner = FindEntry(result.entries, @"repo", @"r1");
+    winner = FindEntry(result.entries, @"repo", @"z/r1");
     CHECK(result.clockClamped && result.clampedEntryCount == 1,
           "remote clock clamp flagged");
     CHECK([winner[@"updatedAt"] longLongValue] == kSyncTestNow + 60 * 60,
@@ -462,7 +462,7 @@ static void TestMerge(void) {
     CHECK(!result.clockClamped, "remote inside skew bound not clamped");
 
     result = LCUpdaterSyncMergeEntries(@[ futureRemote ], nil, now);
-    winner = FindEntry(result.entries, @"repo", @"r1");
+    winner = FindEntry(result.entries, @"repo", @"z/r1");
     CHECK(!result.clockClamped &&
               [winner[@"updatedAt"] longLongValue] == kSyncTestNow + 48 * 60 * 60,
           "local timestamp not clamped");
@@ -1389,10 +1389,10 @@ static void TestReviewFixes20261227(void) {
               @"https://example.com/feed.json",
               @"http://example.com/feed.json"),
           "http spelling does not replace https");
-    CHECK(!LCUpdaterSyncHTTPSURLReplacesHTTP(
+    CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
               @"http://example.com/feed.json",
               @"https://proxy.example/https://example.com/feed.json"),
-          "proxy https does not replace direct http");
+          "proxy https replaces direct http (rank)");
     CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
               @"http://proxy.example/https://example.com/feed.json",
               @"https://example.com/feed.json"),
@@ -1405,9 +1405,9 @@ static void TestReviewFixes20261227(void) {
     CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(
               YES, YES, YES, 1, kSyncTestNow),
           "deferring differing entry restamps");
-    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(
+    CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(
               YES, YES, YES, kSyncTestNow + 10, kSyncTestNow),
-          "already-newer fresh entry keeps stamp");
+          "deferChanged stamp past snapshot still restamps");
     CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, NO, 1, 0),
           "non-deferring new entry keeps stamp");
     CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(NO, NO, YES, 1, 0),
@@ -1443,6 +1443,236 @@ static void TestReviewFixes20261227(void) {
 }
 
 
+static void TestReviewFixesRound2(void) {
+    // URL credential scan bypasses: single-slash scheme,
+    // backslash authorities, escaped-at userinfo, matrix
+    // parameters, and fail-closed rescan depth.
+    for (NSString *url in @[
+             @"https:/user:pass@example.com/feed.json",
+             @"https:///user:pass@example.com/feed.json",
+             @"https:\\\\user:pass@example.com/feed.json",
+             @"https:\\/user:pass@example.com/feed.json",
+             @"https:/\\user:pass@example.com/feed.json",
+             @"\\\\user:pass@example.com/feed.json",
+             @"https://user:pass\\@example.com/feed.json",
+             @"https://example.com/feed.json;token=secret",
+             @"https://example.com/feed.json;token=secret?page=2",
+             @"https://example.com/feed.json;jsessionid=secret",
+             @"https://example.com/feed.json;pass=secret",
+             @"//example.com/feed.json;token=secret",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"source", @"s1", kSyncTestNow, @"device-a",
+                  @{@"url" : url})) == nil,
+              ([[NSString stringWithFormat:
+                    @"bypass credential URL rejected: %@", url]
+                  UTF8String]));
+    }
+    for (NSString *url in @[
+             @"https:/example.com/feed.json",
+             @"https://example.com/@user/feed.json",
+             @"https://example.com/feed.json;page=2",
+             @"https://example.com/feed.json;author=me",
+             @"https://example.com/foo\\@bar/feed.json",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"source", @"s1", kSyncTestNow, @"device-a",
+                  @{@"url" : url})) != nil,
+              ([[NSString stringWithFormat:
+                    @"innocent bypass-shaped URL allowed: %@", url]
+                  UTF8String]));
+    }
+    // Percent-encoding nested past the rescan budget fails
+    // closed even when the innermost URL is innocent: it is
+    // not proven credential-free.
+    NSString *deepURL = @"https://example.com/feed.json";
+    for (NSUInteger i = 0; i < 6; i++) {
+        NSString *encoded = [deepURL
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                [NSCharacterSet alphanumericCharacterSet]];
+        deepURL = [NSString
+            stringWithFormat:@"https://example.com/feed.json?next=%@",
+                             encoded];
+    }
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"source", @"s1", kSyncTestNow, @"device-a",
+              @{@"url" : deepURL})) == nil,
+          "over-deep encoded URL fails closed");
+
+    // Sensitive keys: pwd/pass/passcode exact, plus
+    // values/strings/text/content suffixes, without hurting
+    // author/path-style innocent names.
+    NSDictionary *dirty = Entry(
+        @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+        @{@"kind" : @"direct",
+          @"url" : @"https://example.com/t.dylib",
+          @"pwd" : @"secret", @"pass" : @"secret",
+          @"passcode" : @"secret", @"authValues" : @"secret",
+          @"authStrings" : @"secret", @"authText" : @"secret",
+          @"sessionContent" : @"secret", @"pwdText" : @"secret",
+          @"passValues" : @"secret",
+          @"passcodeContent" : @"secret",
+          @"author" : @"kept", @"authorText" : @"kept",
+          @"authorContent" : @"kept", @"path" : @"kept",
+          @"pathText" : @"kept", @"passage" : @"kept"});
+    NSDictionary *clean = LCUpdaterSyncSanitizedEntry(dirty);
+    CHECK(clean != nil, "pwd/pass/passcode entry sanitizes");
+    for (NSString *field in @[
+             @"pwd", @"pass", @"passcode", @"authValues",
+             @"authStrings", @"authText", @"sessionContent",
+             @"pwdText", @"passValues", @"passcodeContent",
+         ]) {
+        CHECK(clean[@"value"][field] == nil,
+              ([[NSString stringWithFormat:@"%@ stripped", field]
+                  UTF8String]));
+    }
+    for (NSString *field in @[
+             @"author", @"authorText", @"authorContent", @"path",
+             @"pathText", @"passage",
+         ]) {
+        CHECK([clean[@"value"][field] isEqualToString:@"kept"],
+              ([[NSString stringWithFormat:@"%@ kept", field]
+                  UTF8String]));
+    }
+
+    // Purge landed decision, same-second tie included.
+    CHECK(LCUpdaterSyncPurgeLanded(NO, NO, NO, 0, kSyncTestNow),
+          "purge landed when translation absent");
+    CHECK(LCUpdaterSyncPurgeLanded(NO, YES, YES, kSyncTestNow,
+                                  kSyncTestNow),
+          "purge landed on same-second tombstone");
+    CHECK(LCUpdaterSyncPurgeLanded(NO, YES, NO, kSyncTestNow + 1,
+                                  kSyncTestNow),
+          "purge superseded by later live entry");
+    CHECK(!LCUpdaterSyncPurgeLanded(NO, YES, NO, kSyncTestNow,
+                                   kSyncTestNow),
+          "same-second live entry keeps purge pending excluded");
+    CHECK(LCUpdaterSyncPurgeLanded(YES, YES, NO, kSyncTestNow,
+                                  kSyncTestNow),
+          "same-second live entry clears purge when included");
+    CHECK(!LCUpdaterSyncPurgeLanded(YES, YES, NO, kSyncTestNow - 1,
+                                   kSyncTestNow),
+          "older live entry keeps purge pending");
+
+    // Order convergence cross-field total-set check and
+    // quarantined-id removal.
+    NSDictionary *mergedOrder =
+        @{@"json" : @[ @"s1", @"s2" ], @"repos" : @[ @"r1" ]};
+    CHECK(!LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder,
+              @{@"json" : @[ @"s1" ], @"repos" : @[ @"r1", @"s2" ]}),
+          "order id moving json to repos does not converge");
+    CHECK(!LCUpdaterSyncOrderRecollectConverges(
+              @{@"json" : @[ @"s1" ], @"repos" : @[ @"r1" ]},
+              @{@"json" : @[ @"r1" ], @"repos" : @[ @"s1" ]}),
+          "order ids swapping fields do not converge");
+    CHECK(LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder,
+              @{@"json" : @[ @"s1", @"s2", @"s9" ],
+                @"repos" : @[ @"r1" ]}),
+          "order new id in its own field still converges");
+    NSDictionary *stripped = LCUpdaterSyncOrderValueRemovingIDs(
+        @{@"json" : @[ @"s1", @"q1", @"s2" ],
+          @"repos" : @[ @"q2", @"r1" ], @"extra" : @1},
+        [NSSet setWithObject:@"q1"], [NSSet setWithObject:@"q2"]);
+    CHECK([stripped[@"json"] isEqualToArray:@[ @"s1", @"s2" ]] &&
+              [stripped[@"repos"] isEqualToArray:@[ @"r1" ]] &&
+              [stripped[@"extra"] isEqual:@1],
+          "order value removing quarantined ids");
+
+    // Survivor rank: direct https > proxy https > direct
+    // http > proxy http.
+    CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"https://proxy.example/https://example.com/feed.json",
+              @"https://example.com/feed.json"),
+          "direct https replaces proxy https");
+    CHECK(!LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"https://example.com/feed.json",
+              @"https://proxy.example/https://example.com/feed.json"),
+          "proxy https does not replace direct https");
+    CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"http://proxy.example/https://example.com/feed.json",
+              @"http://example.com/feed.json"),
+          "direct http replaces proxy http");
+    CHECK(!LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"http://example.com/feed.json",
+              @"http://proxy.example/https://example.com/feed.json"),
+          "proxy http does not replace direct http");
+    CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"http://proxy.example/https://example.com/feed.json",
+              @"https://proxy.example/https://example.com/feed.json"),
+          "proxy https replaces proxy http");
+
+    // CollectStamp junk-typed meta guard.
+    CHECK(LCUpdaterSyncCollectStamp(@{@"t" : @[ @1 ]}, YES,
+                                    kSyncTestNow) == 1,
+          "collect stamp array t defers to epoch 1");
+    CHECK(LCUpdaterSyncCollectStamp(@{@"t" : @{@"x" : @1}}, NO,
+                                    kSyncTestNow) == kSyncTestNow,
+          "collect stamp dictionary t stamps now");
+    CHECK(LCUpdaterSyncCollectStamp(@{@"t" : @YES}, NO,
+                                    kSyncTestNow) == kSyncTestNow,
+          "collect stamp bool t stamps now");
+    CHECK(LCUpdaterSyncCollectStamp(
+              (NSDictionary *)@[ @1 ], YES, kSyncTestNow) ==
+              kSyncTestNow,
+          "collect stamp non-dictionary record stamps now");
+
+    // Entry id/value identity binding: repo id derives from
+    // owner/repo, bundle-id kinds lowercase, so apply ->
+    // recollect reproduces the same id instead of churn.
+    NSDictionary *repoClean = LCUpdaterSyncSanitizedEntry(Entry(
+        @"repo", @"WRONG/ID", kSyncTestNow, @"device-a",
+        @{@"owner" : @"Owner", @"repo" : @"Repo"}));
+    CHECK([repoClean[@"id"] isEqualToString:@"owner/repo"],
+          "repo id bound to owner/repo value");
+    NSDictionary *bindingClean = LCUpdaterSyncSanitizedEntry(Entry(
+        @"binding", @"Com.Example.App", kSyncTestNow, @"device-a",
+        @{@"name" : @"x"}));
+    CHECK([bindingClean[@"id"] isEqualToString:@"com.example.app"],
+          "binding id lowercased");
+    NSDictionary *repoTomb = LCUpdaterSyncSanitizedEntry(
+        Tombstone(@"repo", @"Owner/Repo", kSyncTestNow, @"device-a"));
+    CHECK([repoTomb[@"id"] isEqualToString:@"owner/repo"],
+          "repo tombstone id lowercased");
+
+    // Crypto unpaired-surrogate guard: no crash, rejected.
+    unichar surrogateChars[] = {'T', 'r', '7', '!', 0xD800, 'q',
+                                'm', 'z', 'X', '9', '#', 'L', 'p'};
+    NSString *surrogate = [NSString
+        stringWithCharacters:surrogateChars
+                      length:sizeof(surrogateChars) / sizeof(unichar)];
+    if (surrogate) {
+        LCUpdaterSyncPasswordAssessment *assessment =
+            LCUpdaterSyncAssessPassword(surrogate);
+        CHECK(!assessment.isAcceptable &&
+                  (assessment.issues &
+                   LCUpdaterSyncPasswordIssueInvalidCharacters),
+              "unpaired surrogate password rejected");
+        NSError *error = nil;
+        NSDictionary *envelope = LCUpdaterSyncEncryptDataWithIterations(
+            [@"{}" dataUsingEncoding:NSUTF8StringEncoding],
+            kSyncTestPassword, surrogate,
+            [NSDate dateWithTimeIntervalSince1970:kSyncTestNow],
+            LCUpdaterSyncMinPBKDF2Iterations, &error);
+        CHECK(envelope == nil && error != nil,
+              "unpaired surrogate device rejected on encrypt");
+        NSDictionary *valid = LCUpdaterSyncEncryptDataWithIterations(
+            [@"{}" dataUsingEncoding:NSUTF8StringEncoding],
+            kSyncTestPassword, @"device-a",
+            [NSDate dateWithTimeIntervalSince1970:kSyncTestNow],
+            LCUpdaterSyncMinPBKDF2Iterations, NULL);
+        NSMutableDictionary *hostile = [valid mutableCopy];
+        hostile[@"device"] = surrogate;
+        CHECK(!LCUpdaterSyncValidateEnvelope(hostile, NULL),
+              "unpaired surrogate device envelope invalid");
+        CHECK(LCUpdaterSyncDecryptEnvelope(hostile, kSyncTestPassword,
+                                           NULL) == nil,
+              "unpaired surrogate device decrypt fails closed");
+    }
+}
+
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -1455,6 +1685,7 @@ int main(void) {
         TestDroppedSplitAndPolicyHelpers();
         TestDroppedDecisionAndPendingCleanup();
         TestReviewFixes20261227();
+        TestReviewFixesRound2();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

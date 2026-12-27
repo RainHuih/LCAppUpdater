@@ -51,6 +51,12 @@ typedef id (*LCIdImp)(id, SEL);
 typedef id (*LCSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *));
 typedef BOOL (*LCLaunchClassicImp)(id, SEL, BOOL);
 
+/// Mach-O dylib ceiling LCUpdaterDataIsMachODylib enforces
+/// (kMaxDylibBytes there). A declared asset size above it
+/// can never validate, so it must not raise the streaming
+/// download ceiling above it either.
+static const int64_t LCUpdaterMaxMachODylibBytes =
+    32LL * 1024 * 1024;
 static const NSUInteger LCUpdaterReleasePageSize = 100;
 static const NSUInteger LCUpdaterReleaseMaxPages = 5;
 static const NSTimeInterval LCUpdaterReleasePageCacheTTL = 60;
@@ -231,6 +237,15 @@ static BOOL LCUpdaterInitialDownloadURLAllowed(NSURL *url) {
     }
     NSString *scheme = url.scheme.lowercaseString;
     NSString *host = url.host.lowercaseString;
+    // A trailing dot is the same host to DNS ("github.com."
+    // resolves as github.com) but matched none of the GitHub
+    // names below, so a cleartext/userinfo/non-443 GitHub URL
+    // slipped through as a generic source URL. Strip it
+    // before judging, as LCUpdaterGitHubAssetURLAllowed's
+    // host normalization does.
+    while ([host hasSuffix:@"."]) {
+        host = [host substringToIndex:host.length - 1];
+    }
     if (!host.length ||
         (![scheme isEqualToString:@"http"] &&
          ![scheme isEqualToString:@"https"])) {
@@ -422,11 +437,9 @@ static NSString *LCNormalizeRepo(NSString *input) {
 static const NSTimeInterval LCUpdaterRollbackStaleAge = 60 * 60;
 
 /// YES when `path` is a stale `<destination>.<UUID>.rollback`
-/// regular file; *outDestination receives the destination it
-/// was backing up. Anything else (fresh file, non-UUID name,
+/// regular file. Anything else (fresh file, non-UUID name,
 /// symlink, directory) is left strictly alone.
-static BOOL LCUpdaterIsStaleRollbackFile(NSString *path,
-                                         NSString **outDestination) {
+static BOOL LCUpdaterIsStaleRollbackFile(NSString *path) {
     NSString *name = path.lastPathComponent;
     if (![name hasSuffix:@".rollback"]) {
         return NO;
@@ -448,33 +461,26 @@ static BOOL LCUpdaterIsStaleRollbackFile(NSString *path,
             LCUpdaterRollbackStaleAge) {
         return NO;
     }
-    if (outDestination) {
-        *outDestination = [[path stringByDeletingLastPathComponent]
-            stringByAppendingPathComponent:
-                [stem substringToIndex:dot.location]];
-    }
     return YES;
 }
 
-/// Sweep one stale rollback: restore it only when its
-/// destination is missing (the crash took the destination
-/// with it); when the destination exists the rollback is
-/// residue and is deleted. A fresh rollback — a replace/sign
-/// possibly still in flight in another process — is never
-/// touched (see the age check above).
+/// Sweep one stale rollback: delete it, never restore it.
+/// Restoring when the destination was missing resurrected
+/// tweaks the user had deliberately deleted (the rollback
+/// outlived the tweak by an hour and then brought it back);
+/// a missing destination is indistinguishable from a
+/// deleted one, so the sweep must not recreate it. Crash
+/// recovery for a live replace is the sign-failure restore
+/// in replaceAndSignData, which still has its claim and
+/// backup — not this sweep. A fresh rollback — a
+/// replace/sign possibly still in flight in another
+/// process — is never touched (see the age check above).
 static void LCUpdaterSweepStaleRollbackAtPath(NSString *path) {
-    NSString *destination = nil;
-    if (!LCUpdaterIsStaleRollbackFile(path, &destination)) {
+    if (!LCUpdaterIsStaleRollbackFile(path)) {
         return;
     }
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if ([fm fileExistsAtPath:destination]) {
-        [fm removeItemAtPath:path error:nil];
-    } else if (rename(path.fileSystemRepresentation,
-                      destination.fileSystemRepresentation) == 0) {
-        LCUpdaterLog(@"Restored stale rollback for %@",
-                     destination.lastPathComponent);
-    }
+    [[NSFileManager defaultManager] removeItemAtPath:path
+                                               error:nil];
 }
 
 static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
@@ -748,8 +754,9 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         // Crash residue: a replace/sign killed mid-flight
         // leaves a .<UUID>.rollback beside the tweak. Sweep
         // the Tweaks roots off the launch path; only stale
-        // files are touched, and one is restored only when
-        // its destination is missing.
+        // files are touched, and they are deleted, never
+        // restored (a missing destination may be a tweak the
+        // user deleted on purpose).
         dispatch_async(dispatch_get_global_queue(
                            QOS_CLASS_UTILITY, 0), ^{
             LCUpdaterSweepStaleRollbacksInDirectory(
@@ -1059,8 +1066,21 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             [NSDate timeIntervalSinceReferenceDate];
         NSTimeInterval sinceAttempt = self->_lastCheckAttemptTime > 0
             ? attemptNow - self->_lastCheckAttemptTime : -1;
+        // A channel switch since the last finished check must
+        // not take the floor path: it drains every waiter
+        // with the cached offer, which latestInfo already
+        // withholds as belonging to the old channel, so
+        // waiters got (nil, nil) — "no update, no error" —
+        // and no check under the new channel ever ran. Treat
+        // it like the mid-check channel re-run (one bounded
+        // check; its attempt stamp re-arms the floor), but
+        // only when a waiter would actually be drained.
+        BOOL channelSwitched = self->_pending.count > 0 &&
+            self->_lastCheckAttemptTime > 0 &&
+            self->_lastCheckChannel != LCUpdaterSelfUpdateChannel();
         if (!LCUpdaterSelfUpdateCheckShouldStart(
-                force, completion != nil, channelRerun, sinceAttempt)) {
+                force, completion != nil,
+                channelRerun || channelSwitched, sinceAttempt)) {
             LCUpdaterSelfUpdateInfo *cached = self.latestInfo;
             NSArray *blocks = [self->_pending copy];
             [self->_pending removeAllObjects];
@@ -1797,22 +1817,28 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     }];
 }
 
-- (BOOL)beginInstallForDestination:(NSString *)destination {
-    if (!destination.length) { return NO; }
-    destination = destination.stringByStandardizingPath
+/// Claim `destination` for an install, resolving symlinks
+/// exactly once and returning the resolved key the claim is
+/// stored under (nil when already claimed). The caller must
+/// release that exact key: re-resolving at release time
+/// leaked the claim forever when the symlink was repointed
+/// mid-install (release resolved to the new target, the
+/// stored key was never removed, and the destination stayed
+/// "busy" for the life of the process).
+- (NSString *)beginInstallClaimForDestination:(NSString *)destination {
+    if (!destination.length) { return nil; }
+    NSString *key = destination.stringByStandardizingPath
         .stringByResolvingSymlinksInPath;
     [_stateLock lock];
-    BOOL busy = [_installDestinations containsObject:destination];
-    if (!busy) { [_installDestinations addObject:destination]; }
+    BOOL busy = [_installDestinations containsObject:key];
+    if (!busy) { [_installDestinations addObject:key]; }
     [_stateLock unlock];
-    return !busy;
+    return busy ? nil : key;
 }
-- (void)endInstallForDestination:(NSString *)destination {
-    if (!destination.length) { return; }
-    destination = destination.stringByStandardizingPath
-        .stringByResolvingSymlinksInPath;
+- (void)endInstallClaim:(NSString *)claimKey {
+    if (!claimKey.length) { return; }
     [_stateLock lock];
-    [_installDestinations removeObject:destination];
+    [_installDestinations removeObject:claimKey];
     [_stateLock unlock];
 }
 
@@ -1821,16 +1847,16 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 - (void)installInfo:(LCUpdaterSelfUpdateInfo *)info
            progress:(void (^)(int64_t, int64_t))progress
          completion:(void (^)(BOOL, NSString *, BOOL))completion {
-    __block NSString *installDestination = nil;
+    __block NSString *installClaim = nil;
     __block BOOL installReleased = NO;
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
         // done can fire from the download queue and the main
         // queue; releasing twice could drop a later install's
         // claim on the same destination.
         @synchronized (self) {
-            if (installDestination && !installReleased) {
+            if (installClaim && !installReleased) {
                 installReleased = YES;
-                [self endInstallForDestination:installDestination];
+                [self endInstallClaim:installClaim];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1852,11 +1878,15 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         done(NO, LCLocalized(@"LCAppUpdater.dylib was not found in Documents/Tweaks. Import it once from the Tweaks page first."), NO);
         return;
     }
-    if (![self beginInstallForDestination:destination]) {
+    installClaim = [self beginInstallClaimForDestination:destination];
+    if (!installClaim) {
         done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
         return;
     }
-    installDestination = destination;
+    // Operate on the resolved file the claim protects, so a
+    // symlink repointed mid-install cannot redirect the
+    // replace onto a different (unclaimed) target.
+    destination = installClaim;
     Class utils = NSClassFromString(@"LCUtils");
     Class shared = NSClassFromString(@"LCSharedUtils");
     SEL signSel = NULL;
@@ -1876,6 +1906,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // the digest was absent).
     if (!LCUpdaterIsSHA256HexString(info.assetSHA256)) {
         done(NO, LCLocalized(@"The GitHub Release does not provide a SHA-256 digest for this update, so it cannot be verified. Replacement was cancelled."), NO);
+        return;
+    }
+    // A declared size above the Mach-O ceiling can never
+    // pass validation; refuse before it can raise the
+    // streaming cap (a tampered persisted size otherwise
+    // set the download ceiling to itself).
+    if (info.size.longLongValue > LCUpdaterMaxMachODylibBytes) {
+        done(NO, LCLocalized(@"The download size does not match the GitHub Release metadata. Replacement was cancelled."), NO);
         return;
     }
     // A05: known asset size must fit before downloading; the
@@ -2037,10 +2075,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     delegate.progress = progress;
     // Declared size is exact for GitHub assets (enforced again
     // after download); undeclared falls back to the 32 MB
-    // Mach-O ceiling validation would apply anyway.
+    // Mach-O ceiling validation would apply anyway. The
+    // declared size never raises the ceiling past that cap.
     delegate.maxBytes = info.size.longLongValue > 0
-        ? info.size.longLongValue
-        : 32LL * 1024 * 1024;
+        ? MIN(info.size.longLongValue, LCUpdaterMaxMachODylibBytes)
+        : LCUpdaterMaxMachODylibBytes;
     NSURLSession *downloadSession = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
     _installSession = downloadSession;
     __weak typeof(self) weakSelf = self;
@@ -2133,12 +2172,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             versionLabel:(NSString *)version
             needsRestart:(BOOL)needsRestart
               completion:(void (^)(BOOL, NSString *, BOOL))completion {
+    __block NSString *installClaim = nil;
     __block BOOL installReleased = YES; // until claim acquired
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
         @synchronized (self) {
             if (!installReleased) {
                 installReleased = YES;
-                [self endInstallForDestination:destination];
+                [self endInstallClaim:installClaim];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2151,10 +2191,16 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         done(NO, LCLocalized(@"Update the tweak from LiveContainer's host UI."), NO);
         return;
     }
-    if (destination.length &&
-        ![self beginInstallForDestination:destination]) {
-        done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
-        return;
+    if (destination.length) {
+        installClaim =
+            [self beginInstallClaimForDestination:destination];
+        if (!installClaim) {
+            done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
+            return;
+        }
+        // Operate on the resolved file the claim protects
+        // (see installInfo).
+        destination = installClaim;
     }
     installReleased = NO;
     if (!data.length || !LCUpdaterDataIsMachODylib(data)) {
@@ -2322,13 +2368,57 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         return;
     }
 
+    // Signing timeouts. The soft bound decides the outcome
+    // (failure + restore) but must not act on it while the
+    // signer may still be operating on the destination path:
+    // restoring over it and releasing the install claim let
+    // the late signer write signed new bytes over the
+    // restored old file, or race the next install of the
+    // same destination. So the soft timeout only marks the
+    // attempt timed out; restore and completion (which is
+    // what releases the claim and the backup-use hold) are
+    // deferred to the signer callback. Signing one dylib
+    // takes seconds; three minutes is generous even with a
+    // slow certificate check.
+    static const NSTimeInterval LCUpdaterSignSoftTimeout = 180;
+    // Hard cap for a signer that never calls back: waiting
+    // forever would hold the claim (and the rollback copy)
+    // for the life of the process. At the cap the
+    // destination is isolated — renamed aside so a signer
+    // holding that inode open/mapped no longer writes the
+    // live path — before the old file is restored onto the
+    // destination as a different inode. Well under the
+    // one-hour rollback-stale age, so the sweep cannot
+    // delete the backup while this wait is live.
+    static const NSTimeInterval LCUpdaterSignHardCap = 15 * 60;
     __block BOOL finished = NO;
+    __block BOOL timedOut = NO;
+    // Restore the backup over the destination and complete
+    // as a signing failure. Main queue, finished already set.
+    void (^restoreAndComplete)(NSError *) = ^(NSError *signError) {
+        BOOL restored = rename(backup.fileSystemRepresentation, destination.fileSystemRepresentation) == 0;
+        if (!restored) {
+            completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
+            return;
+        }
+        [fm removeItemAtPath:backup error:nil];
+        completion(NO, LCLocalizedFormat(@"Automatic signing failed. The old plugin was restored. %@", LCUpdaterLocalizedErrorMessage(signError) ?: LCLocalized(@"Check LiveContainer's signing certificate.")), NO);
+    };
     void (^signedResult)(BOOL, NSError *) = ^(BOOL success, NSError *signError) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (finished) {
                 return;
             }
             finished = YES;
+            if (timedOut) {
+                // The signer is done touching the path now,
+                // so the deferred restore is safe. The
+                // timeout outcome stands even if it
+                // eventually succeeded.
+                restoreAndComplete(LCUpdateError(LCLocalized(
+                    @"Signing did not finish in time.")));
+                return;
+            }
             NSData *onDisk = [NSData dataWithContentsOfFile:destination options:NSDataReadingMappedIfSafe error:nil];
             BOOL valid = success && LCUpdaterDataIsMachODylib(onDisk);
             if (valid) {
@@ -2336,26 +2426,50 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 completion(YES, successMessage, needsRestart);
                 return;
             }
-            BOOL restored = rename(backup.fileSystemRepresentation, destination.fileSystemRepresentation) == 0;
-            if (!restored) {
-                completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
-                return;
-            }
-            [fm removeItemAtPath:backup error:nil];
-            completion(NO, LCLocalizedFormat(@"Automatic signing failed. The old plugin was restored. %@", LCUpdaterLocalizedErrorMessage(signError) ?: LCLocalized(@"Check LiveContainer's signing certificate.")), NO);
+            restoreAndComplete(signError);
         });
     };
-    // A signer that never calls back would hold the install
-    // claim (and the rollback copy) forever. Bound it: on
-    // timeout the old file is restored exactly as for a
-    // signing failure, and a late callback is dropped by the
-    // finished guard. Signing one dylib takes seconds; three
-    // minutes is generous even with a slow certificate check.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 180 * NSEC_PER_SEC),
+                                 (int64_t)(LCUpdaterSignSoftTimeout *
+                                           NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        signedResult(NO, LCUpdateError(LCLocalized(
-            @"Signing did not finish in time.")));
+        if (finished || timedOut) {
+            return;
+        }
+        timedOut = YES;
+        LCUpdaterLog(@"Signing %@ did not finish in time; "
+                     @"waiting for the signer before restoring",
+                     destination.lastPathComponent);
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(LCUpdaterSignHardCap *
+                                           NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (finished) {
+            return;
+        }
+        finished = YES;
+        NSString *quarantine = [destination
+            stringByAppendingFormat:@".%@.signing-quarantine",
+                                    NSUUID.UUID.UUIDString];
+        if (rename(destination.fileSystemRepresentation,
+                   quarantine.fileSystemRepresentation) != 0) {
+            // Cannot isolate the path the signer may still
+            // hold: do not restore over it.
+            completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
+            return;
+        }
+        if (rename(backup.fileSystemRepresentation,
+                   destination.fileSystemRepresentation) != 0) {
+            // Put the isolated file back rather than leave
+            // the destination missing.
+            rename(quarantine.fileSystemRepresentation,
+                   destination.fileSystemRepresentation);
+            completion(NO, LCLocalizedFormat(@"Automatic signing failed and rollback did not succeed. Backup remains at: %@", backup), NO);
+            return;
+        }
+        [fm removeItemAtPath:quarantine error:nil];
+        completion(NO, LCLocalizedFormat(@"Automatic signing failed. The old plugin was restored. %@", LCLocalized(@"Signing did not finish in time.")), NO);
     });
     if (!utils || !signSel || ![utils respondsToSelector:signSel]) {
         signedResult(NO, LCUpdateError(LCLocalized(@"LiveContainer's signing API is unavailable.")));

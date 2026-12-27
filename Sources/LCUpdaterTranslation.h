@@ -94,6 +94,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterTranslationKeyWriteResult) {
     /// but the key was NOT proven deleted and callers must
     /// not report it cleared.
     LCUpdaterTranslationKeyWriteFailed,
+    /// The new key WAS saved and is authoritative
+    /// (Keychain, or consented plaintext fallback), but a
+    /// stale Keychain item — the old provider item on the
+    /// fallback path, or legacy single-account storage —
+    /// could not be deleted (SecItemDelete failed other
+    /// than item-not-found). The store marker hides it
+    /// from reads, but a secret the user replaced still
+    /// exists and callers must not report a clean write.
+    LCUpdaterTranslationKeyWriteStaleKeychainItem,
 };
 /// Plaintext fallback requires explicit consent, same gate as
 /// the GitHub token: with allowPlaintext NO and a Keychain

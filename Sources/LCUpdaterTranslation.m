@@ -169,6 +169,26 @@ static NSLock *LCConfigLock(void) {
     dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
     return lock;
 }
+/// Serializes config capture against config mutation:
+/// provider/base setters and the API-key write hold it
+/// across capture+commit, and the key-read snapshot holds
+/// it across its defaults reads, so a snapshot can never
+/// mix provider A's bound origin with provider B's
+/// effective origin (the non-atomic capture that let a
+/// key be memoized/returned under the wrong provider).
+/// Recursive: setters/write trigger LCConfigDidChange,
+/// whose cancellation checks re-enter the key read on the
+/// same thread. Direct defaults writes (backup restore)
+/// bypass it; the snapshot's consistency re-read and the
+/// write's provider/origin recheck cover those.
+static NSRecursiveLock *LCConfigCaptureLock(void) {
+    static NSRecursiveLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        lock = [[NSRecursiveLock alloc] init];
+    });
+    return lock;
+}
 static uint64_t LCConfigEpoch;
 static uint64_t LCCacheEpoch;
 static NSUInteger LCConfigBatchDepth;
@@ -1120,15 +1140,16 @@ NSString *LCUpdaterTranslationAuthoritativeKeyStore(NSString *marker,
     return fallbackPresent ? @"fallback" : @"keychain";
 }
 
-NSString *LCUpdaterTranslationProvider(void) {
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSString *saved = LCTrimmed([defaults stringForKey:kProviderKey]);
+/// Provider derivation from already-read stored values, so
+/// a config snapshot derives provider + base from ONE pair
+/// of defaults reads instead of re-reading each in turn.
+static NSString *LCProviderFromStoredValues(NSString *saved,
+                                            NSString *storedBase) {
     if (saved) {
         return LCValidatedProvider(saved);
     }
     // Nothing stored (pre-provider build or fresh install): derive
     // from a stored base if there is one, else default to openai.
-    NSString *storedBase = LCTrimmed([defaults stringForKey:kBaseURLKey]);
     if (!storedBase) {
         return @"openai";
     }
@@ -1141,12 +1162,34 @@ NSString *LCUpdaterTranslationProvider(void) {
     return @"custom";
 }
 
+NSString *LCUpdaterTranslationProvider(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    return LCProviderFromStoredValues(
+        LCTrimmed([defaults stringForKey:kProviderKey]),
+        LCTrimmed([defaults stringForKey:kBaseURLKey]));
+}
+
+/// Effective base URL for an already-derived provider and
+/// already-read stored base (snapshot twin of
+/// LCUpdaterTranslationBaseURL).
+static NSString *LCBaseURLForProvider(NSString *provider,
+                                      NSString *storedBase) {
+    NSString *preset = LCUpdaterTranslationProviderBaseURL(provider);
+    if (preset) {
+        return preset; // stored base is ignored for presets
+    }
+    // Custom: only the explicitly stored base, and only if valid.
+    // Empty/invalid means no endpoint — never another host.
+    return LCValidatedBaseURL(storedBase) ? storedBase : nil;
+}
+
 void LCUpdaterTranslationSetProvider(NSString *provider) {
     // Only the selection changes. The stored custom base is left
     // untouched: presets ignore it, and switching back to custom
     // restores the user's own custom endpoint (whose key is bound
     // to that host, so nothing leaks in either direction).
     NSString *validated = LCValidatedProvider(provider);
+    [LCConfigCaptureLock() lock];
     BOOL changed =
         ![validated isEqualToString:LCUpdaterTranslationProvider()];
     [[NSUserDefaults standardUserDefaults]
@@ -1154,22 +1197,20 @@ void LCUpdaterTranslationSetProvider(NSString *provider) {
     if (changed) {
         LCConfigDidChange();
     }
+    [LCConfigCaptureLock() unlock];
 }
 
 NSString *LCUpdaterTranslationBaseURL(void) {
-    NSString *provider = LCUpdaterTranslationProvider();
-    NSString *preset = LCUpdaterTranslationProviderBaseURL(provider);
-    if (preset) {
-        return preset; // stored base is ignored for presets
-    }
-    NSString *stored = LCTrimmed([[NSUserDefaults standardUserDefaults]
-        stringForKey:kBaseURLKey]);
-    // Custom: only the explicitly stored base, and only if valid.
-    // Empty/invalid means no endpoint — never another host.
-    return LCValidatedBaseURL(stored) ? stored : nil;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *storedBase =
+        LCTrimmed([defaults stringForKey:kBaseURLKey]);
+    NSString *provider = LCProviderFromStoredValues(
+        LCTrimmed([defaults stringForKey:kProviderKey]),
+        storedBase);
+    return LCBaseURLForProvider(provider, storedBase);
 }
 
-BOOL LCUpdaterTranslationSetBaseURL(NSString *url) {
+static BOOL LCSetBaseURLLocked(NSString *url) {
     url = LCTrimmed(url);
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *provider = LCUpdaterTranslationProvider();
@@ -1213,6 +1254,13 @@ BOOL LCUpdaterTranslationSetBaseURL(NSString *url) {
     return YES;
 }
 
+BOOL LCUpdaterTranslationSetBaseURL(NSString *url) {
+    [LCConfigCaptureLock() lock];
+    BOOL result = LCSetBaseURLLocked(url);
+    [LCConfigCaptureLock() unlock];
+    return result;
+}
+
 NSURL *LCUpdaterTranslationEndpoint(NSString *baseURL) {
     if (!LCValidatedBaseURL(baseURL)) {
         return nil;
@@ -1243,6 +1291,12 @@ NSString *LCUpdaterTranslationModel(void) {
 }
 
 void LCUpdaterTranslationSetModel(NSString *model) {
+    // Capture lock like the provider/base setters: the
+    // before/key/after reads below must all name the same
+    // provider, or a concurrent provider switch writes the
+    // model under one provider while comparing against
+    // another's.
+    [LCConfigCaptureLock() lock];
     // Normalize on STORAGE: models/gemini-… is stored as the
     // bare id, so every later read/cache/fingerprint agrees.
     model = LCTrimmed(model);
@@ -1265,6 +1319,7 @@ void LCUpdaterTranslationSetModel(NSString *model) {
              LCUpdaterTranslationModel() ?: @""]) {
         LCConfigDidChange();
     }
+    [LCConfigCaptureLock() unlock];
 }
 
 #pragma mark - API key (origin-bound)
@@ -1303,17 +1358,20 @@ static NSString *LCEffectiveOrigin(void) {
 /// Memoized API-key read (#38): cell configuration, the
 /// description auto-translate check, and every config
 /// fingerprint used to hit the Keychain per row. The read
-/// is cached per config epoch + identity (provider,
-/// effective origin, bound origin, authoritative store,
-/// fallback-copy hash), so a direct defaults write that
-/// changes any of those (config-backup restore) misses the
-/// memo even though it bumps no epoch. Every setter-driven
-/// change invalidates via LCConfigDidChange, and key writes
-/// invalidate explicitly; a generation counter keeps a
-/// read that raced an invalidation from re-storing the
-/// stale key afterwards. A Keychain item changed outside
-/// this process under an unchanged identity is picked up
-/// at the next epoch/identity change.
+/// is cached per config epoch + batch generation +
+/// identity (provider, effective origin, bound origin,
+/// authoritative store, fallback-copy hash), so a direct
+/// defaults write that changes any of those (config-backup
+/// restore) misses the memo even though it bumps no epoch,
+/// and a config batch that began+ended (transient provider/
+/// base pairing inside it) cannot leave a memo entry
+/// captured mid-batch serving afterwards. Every setter-
+/// driven change invalidates via LCConfigDidChange, and
+/// key writes invalidate explicitly; a generation counter
+/// keeps a read that raced an invalidation from re-storing
+/// the stale key afterwards. A Keychain item changed
+/// outside this process under an unchanged identity is
+/// picked up at the next epoch/identity change.
 static NSLock *LCAPIKeyMemoLock(void) {
     static NSLock *lock;
     static dispatch_once_t once;
@@ -1323,6 +1381,7 @@ static NSLock *LCAPIKeyMemoLock(void) {
 static NSString *LCAPIKeyMemoIdentity;
 static NSString *LCAPIKeyMemoKey;
 static uint64_t LCAPIKeyMemoEpoch;
+static uint64_t LCAPIKeyMemoBatchGeneration;
 static uint64_t LCAPIKeyMemoGeneration;
 static BOOL LCAPIKeyMemoValid;
 static void LCInvalidateAPIKeyMemo(void) {
@@ -1333,53 +1392,142 @@ static void LCInvalidateAPIKeyMemo(void) {
     LCAPIKeyMemoGeneration++;
     [LCAPIKeyMemoLock() unlock];
 }
-static NSString *LCUpdaterTranslationAPIKeyReadUncached(void);
-static NSString *LCAPIKeyMemoIdentityNow(void) {
-    NSString *provider = LCUpdaterTranslationProvider();
+
+/// One atomic config snapshot for a key read: provider,
+/// effective origin, bound origin, fallback copy and
+/// authoritative store all derive from a single capture
+/// under LCConfigCaptureLock (setters and the key write
+/// hold the same lock across capture+commit), with a
+/// consistency re-read that retries when a direct
+/// defaults write (backup restore, which bypasses the
+/// lock) moved provider/base/binding mid-capture. The
+/// uncached read is parameterized by this snapshot and
+/// re-reads NOTHING, so the key it returns belongs to
+/// the snapshot's provider/origin even if the config
+/// flips A->B->A during the Keychain read — the old
+/// identity-then-reread shape could return (and memoize)
+/// B's key under A's identity in exactly that window.
+/// Nil when the config keeps flapping through the retries.
+static NSDictionary *LCAPIKeyConfigSnapshot(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSString *effectiveOrigin = LCEffectiveOrigin();
-    NSString *boundOrigin = LCTrimmed([defaults
-        stringForKey:LCKeyHostKeyForProvider(provider)]);
-    NSString *fallback = LCTrimmed([defaults
-        stringForKey:LCFallbackKeyForProvider(provider)]);
-    NSString *store = LCUpdaterTranslationAuthoritativeKeyStore(
-        LCTrimmed([defaults
-            stringForKey:LCKeyStoreKeyForProvider(provider)]),
-        fallback != nil);
-    return [NSString stringWithFormat:
-        @"%@|%@|%@|%@|%@", provider ?: @"",
-        effectiveOrigin ?: @"", boundOrigin ?: @"",
-        store ?: @"",
-        fallback ? LCUpdaterTranslationCacheKey(
-            fallback, provider, effectiveOrigin, @"memo", @"")
-                 : @""];
+    [LCConfigCaptureLock() lock];
+    NSDictionary *snapshot = nil;
+    for (NSUInteger attempt = 0; attempt < 3 && !snapshot;
+         attempt++) {
+        uint64_t epoch = LCCurrentConfigEpoch();
+        uint64_t batchGeneration = LCCurrentBatchGeneration();
+        NSString *savedProvider =
+            LCTrimmed([defaults stringForKey:kProviderKey]);
+        NSString *storedBase =
+            LCTrimmed([defaults stringForKey:kBaseURLKey]);
+        NSString *provider = LCProviderFromStoredValues(
+            savedProvider, storedBase);
+        NSString *effectiveOrigin =
+            LCUpdaterTranslationOriginForBaseURL(
+                LCBaseURLForProvider(provider, storedBase));
+        NSString *boundOrigin = LCTrimmed([defaults
+            stringForKey:LCKeyHostKeyForProvider(provider)]);
+        NSString *fallback = LCTrimmed([defaults
+            stringForKey:LCFallbackKeyForProvider(provider)]);
+        NSString *storeMarker = LCTrimmed([defaults
+            stringForKey:LCKeyStoreKeyForProvider(provider)]);
+        NSString *store =
+            LCUpdaterTranslationAuthoritativeKeyStore(
+                storeMarker, fallback != nil);
+        // Consistency re-read: every input must still hold
+        // the captured value, and no batch/epoch boundary
+        // may have intervened.
+        BOOL consistent =
+            epoch == LCCurrentConfigEpoch() &&
+            batchGeneration == LCCurrentBatchGeneration() &&
+            [savedProvider ?: @"" isEqualToString:
+                LCTrimmed([defaults stringForKey:kProviderKey])
+                    ?: @""] &&
+            [storedBase ?: @"" isEqualToString:
+                LCTrimmed([defaults stringForKey:kBaseURLKey])
+                    ?: @""] &&
+            [boundOrigin ?: @"" isEqualToString:
+                LCTrimmed([defaults stringForKey:
+                    LCKeyHostKeyForProvider(provider)]) ?: @""] &&
+            [fallback ?: @"" isEqualToString:
+                LCTrimmed([defaults stringForKey:
+                    LCFallbackKeyForProvider(provider)])
+                    ?: @""] &&
+            [storeMarker ?: @"" isEqualToString:
+                LCTrimmed([defaults stringForKey:
+                    LCKeyStoreKeyForProvider(provider)])
+                    ?: @""];
+        if (!consistent) {
+            continue;
+        }
+        NSString *identity = [NSString stringWithFormat:
+            @"%@|%@|%@|%@|%@|%llu|%llu", provider ?: @"",
+            effectiveOrigin ?: @"", boundOrigin ?: @"",
+            store ?: @"",
+            fallback ? LCUpdaterTranslationCacheKey(
+                fallback, provider, effectiveOrigin,
+                @"memo", @"")
+                     : @"",
+            (unsigned long long)epoch,
+            (unsigned long long)batchGeneration];
+        NSMutableDictionary *captured =
+            [NSMutableDictionary dictionary];
+        captured[@"provider"] = provider ?: @"";
+        captured[@"identity"] = identity;
+        captured[@"epoch"] = @(epoch);
+        captured[@"batchGeneration"] = @(batchGeneration);
+        captured[@"store"] = store ?: @"";
+        if (effectiveOrigin) {
+            captured[@"effectiveOrigin"] = effectiveOrigin;
+        }
+        if (boundOrigin) {
+            captured[@"boundOrigin"] = boundOrigin;
+        }
+        if (fallback) {
+            captured[@"fallback"] = fallback;
+        }
+        snapshot = captured;
+    }
+    [LCConfigCaptureLock() unlock];
+    return snapshot;
 }
+
+static NSString *LCUpdaterTranslationAPIKeyReadUncached(
+    NSDictionary *snapshot);
 NSString *LCUpdaterTranslationAPIKeyRead(void) {
     for (NSUInteger attempt = 0; attempt < 3; attempt++) {
-        NSString *identity = LCAPIKeyMemoIdentityNow();
-        uint64_t epoch = LCCurrentConfigEpoch();
+        NSDictionary *snapshot = LCAPIKeyConfigSnapshot();
+        if (!snapshot) {
+            continue;
+        }
+        NSString *identity = snapshot[@"identity"];
+        uint64_t epoch =
+            [snapshot[@"epoch"] unsignedLongLongValue];
+        uint64_t batchGeneration =
+            [snapshot[@"batchGeneration"]
+                unsignedLongLongValue];
         uint64_t generation;
         [LCAPIKeyMemoLock() lock];
         generation = LCAPIKeyMemoGeneration;
         if (LCAPIKeyMemoValid && LCAPIKeyMemoEpoch == epoch &&
+            LCAPIKeyMemoBatchGeneration == batchGeneration &&
             [LCAPIKeyMemoIdentity isEqualToString:identity]) {
             NSString *memoized = LCAPIKeyMemoKey;
             [LCAPIKeyMemoLock() unlock];
             return memoized;
         }
         [LCAPIKeyMemoLock() unlock];
-        NSString *key = LCUpdaterTranslationAPIKeyReadUncached();
-        // Identity re-check: a direct defaults write (backup
-        // restore) racing the uncached read bumps neither
-        // epoch nor memo generation, and the read may have
-        // returned the OTHER provider's key. Memoizing it
-        // under the pre-read identity poisoned the memo:
-        // switching back served that key against this
-        // provider's endpoint. Retry under the new identity
-        // instead; never store or return a mismatched key.
-        if (![identity isEqualToString:
-                  LCAPIKeyMemoIdentityNow()] ||
-            epoch != LCCurrentConfigEpoch()) {
+        NSString *key =
+            LCUpdaterTranslationAPIKeyReadUncached(snapshot);
+        // Freshness re-check: the key provably belongs to
+        // the snapshot (parameterized read), but returning
+        // it after the config moved on would pair it with
+        // the new provider/origin in the caller. Retry
+        // under the new snapshot instead; never return a
+        // key for a config that is no longer current.
+        NSDictionary *now = LCAPIKeyConfigSnapshot();
+        if (!now ||
+            ![identity isEqualToString:now[@"identity"]]) {
             continue;
         }
         [LCAPIKeyMemoLock() lock];
@@ -1387,6 +1535,7 @@ NSString *LCUpdaterTranslationAPIKeyRead(void) {
             LCAPIKeyMemoIdentity = identity;
             LCAPIKeyMemoKey = key;
             LCAPIKeyMemoEpoch = epoch;
+            LCAPIKeyMemoBatchGeneration = batchGeneration;
             LCAPIKeyMemoValid = YES;
         }
         [LCAPIKeyMemoLock() unlock];
@@ -1394,28 +1543,24 @@ NSString *LCUpdaterTranslationAPIKeyRead(void) {
     }
     return nil; // config flapping: no key is the safe answer
 }
-static NSString *LCUpdaterTranslationAPIKeyReadUncached(void) {
-    NSString *provider = LCUpdaterTranslationProvider();
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+static NSString *LCUpdaterTranslationAPIKeyReadUncached(
+        NSDictionary *snapshot) {
+    NSString *provider = snapshot[@"provider"];
     // Origin gate first: a key is usable only for the exact
     // scheme/host/port/path it was entered for. No binding
     // (legacy host-only/unbound key) or a different current origin
     // (provider/base changed, backup restored with a downgraded
     // scheme, moved port or new path on the same host) means no
-    // key — the user re-enters it for this origin.
-    NSString *effectiveOrigin = LCEffectiveOrigin();
-    NSString *boundOrigin = LCTrimmed([defaults
-        stringForKey:LCKeyHostKeyForProvider(provider)]);
+    // key — the user re-enters it for this origin. Every
+    // input comes from the snapshot; nothing is re-read.
+    NSString *effectiveOrigin = snapshot[@"effectiveOrigin"];
+    NSString *boundOrigin = snapshot[@"boundOrigin"];
     if (!effectiveOrigin.length || !boundOrigin.length ||
         ![boundOrigin isEqualToString:effectiveOrigin]) {
         return nil;
     }
-    NSString *fallback = LCTrimmed([defaults
-        stringForKey:LCFallbackKeyForProvider(provider)]);
-    NSString *store = LCUpdaterTranslationAuthoritativeKeyStore(
-        LCTrimmed([defaults stringForKey:LCKeyStoreKeyForProvider(provider)]),
-        fallback != nil);
-    if ([store isEqualToString:@"fallback"]) {
+    NSString *fallback = snapshot[@"fallback"];
+    if ([snapshot[@"store"] isEqualToString:@"fallback"]) {
         // The last save could not reach the Keychain; the fallback
         // copy is the current key and any Keychain item is stale.
         return fallback;
@@ -1600,15 +1745,34 @@ BOOL LCUpdaterTranslationAPIKeyStoredInFallback(void) {
                LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext;
 }
 
-LCUpdaterTranslationKeyWriteResult
-LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
+static LCUpdaterTranslationKeyWriteResult
+LCAPIKeyWriteLocked(NSString *key, BOOL allowPlaintext) {
     key = LCTrimmed(key);
+    // Capture provider + origin once, under
+    // LCConfigCaptureLock (the public wrapper holds it
+    // across the whole capture+commit, and the provider/
+    // base setters take the same lock, so neither can move
+    // mid-write). stillCurrent rechecks before each commit
+    // for direct defaults writes, which bypass the lock:
+    // committing a binding captured for provider A after a
+    // restore switched to B would resurrect A's key under
+    // a config the user no longer has selected.
     NSString *provider = LCUpdaterTranslationProvider();
+    NSString *capturedOrigin = LCEffectiveOrigin();
+    BOOL (^stillCurrent)(void) = ^{
+        return [provider isEqualToString:
+                    LCUpdaterTranslationProvider()] &&
+            [capturedOrigin ?: @"" isEqualToString:
+                LCEffectiveOrigin() ?: @""];
+    };
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *fallbackKey = LCFallbackKeyForProvider(provider);
     NSString *keyHostKey = LCKeyHostKeyForProvider(provider);
     NSString *keyStoreKey = LCKeyStoreKeyForProvider(provider);
     if (!key) {
+        if (!stillCurrent()) {
+            return LCUpdaterTranslationKeyWriteFailed;
+        }
         BOOL hadStored = LCUpdaterTranslationAPIKeyHasStored() ||
             LCTrimmed([defaults stringForKey:keyHostKey]).length > 0;
         OSStatus deleteStatus = SecItemDelete(
@@ -1644,13 +1808,40 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
             : LCUpdaterTranslationKeyWriteFailed;
     }
     NSString *previousKey = LCUpdaterTranslationAPIKeyRead();
-    // Bind to the origin effective right now. With no effective
+    // Bind to the captured origin. With no effective
     // base (custom, none set) the key is stored unbound and stays
     // unreadable until re-entered after a base exists — binding
     // lazily on first read would let a restored base claim it.
-    NSString *effectiveOrigin = LCEffectiveOrigin();
+    NSString *effectiveOrigin = capturedOrigin;
     NSMutableDictionary *query = LCKeychainQueryForAccount(
         LCKeychainAccountForProvider(provider));
+    // Raw previous item, for rollback if the config moves
+    // mid-write: previousKey is the READABLE key (nil for
+    // an other-origin item, the fallback copy when the
+    // fallback store is authoritative), and rolling back
+    // to it would delete an other-origin item or persist
+    // the fallback copy into the Keychain.
+    NSData *previousItemData = nil;
+    BOOL previousItemKnown = NO;
+    {
+        NSMutableDictionary *readQuery = [query mutableCopy];
+        readQuery[(__bridge id)kSecReturnData] = @YES;
+        readQuery[(__bridge id)kSecMatchLimit] =
+            (__bridge id)kSecMatchLimitOne;
+        CFTypeRef result = NULL;
+        OSStatus readStatus = SecItemCopyMatching(
+            (__bridge CFDictionaryRef)readQuery, &result);
+        if (readStatus == errSecSuccess && result) {
+            previousItemData = CFBridgingRelease(result);
+            previousItemKnown = YES;
+        } else {
+            if (result) {
+                CFRelease(result);
+            }
+            previousItemKnown =
+                readStatus == errSecItemNotFound;
+        }
+    }
     NSDictionary *attributes = @{
         (__bridge id)kSecValueData: [key dataUsingEncoding:NSUTF8StringEncoding],
         (__bridge id)kSecAttrAccessible:
@@ -1664,6 +1855,29 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
     }
     if (status == errSecSuccess) {
+        if (!stillCurrent()) {
+            // Config moved under the write (direct defaults
+            // write): roll the item back to the previous
+            // readable key, or remove it, and commit
+            // nothing — no binding/marker for a provider/
+            // origin that is no longer current.
+            if (previousItemKnown && previousItemData) {
+                NSDictionary *rollback = @{
+                    (__bridge id)kSecValueData:
+                        previousItemData,
+                };
+                SecItemUpdate((__bridge CFDictionaryRef)query,
+                              (__bridge CFDictionaryRef)rollback);
+            } else {
+                // No previous item (or it was unreadable):
+                // removing the just-written item is the
+                // fail-closed side — the new key must not
+                // become readable under a moved config.
+                SecItemDelete((__bridge CFDictionaryRef)query);
+            }
+            LCInvalidateAPIKeyMemo();
+            return LCUpdaterTranslationKeyWriteFailed;
+        }
         if (effectiveOrigin.length) {
             [defaults setObject:effectiveOrigin forKey:keyHostKey];
         } else {
@@ -1671,9 +1885,11 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         }
         [defaults setObject:@"keychain" forKey:keyStoreKey];
         [defaults removeObjectForKey:fallbackKey];
-        // Best-effort on write (failure logged inside):
-        // the new key is already authoritative.
-        (void)LCCleanLegacyKeyStores(defaults);
+        // A legacy item that could not be deleted is a
+        // surviving stale secret: the new key IS saved and
+        // authoritative, but the result must say so
+        // distinctly instead of reading as a clean write.
+        BOOL legacyClean = LCCleanLegacyKeyStores(defaults);
         LCInvalidateAPIKeyMemo();
         if (![key isEqualToString:previousKey ?: @""]) {
             // Rotating (or first binding) the key aborts work
@@ -1681,18 +1897,34 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
             // key (cloud-sync apply) does not.
             LCConfigDidChange();
         }
-        return LCUpdaterTranslationKeyWriteKeychain;
+        return legacyClean
+            ? LCUpdaterTranslationKeyWriteKeychain
+            : LCUpdaterTranslationKeyWriteStaleKeychainItem;
     }
     if (!allowPlaintext) {
         // Consent gate: touch nothing — binding, marker, old
         // Keychain item and old fallback all stay as they were,
         // so declining cannot rebind the old key to a new host.
-        return LCUpdaterTranslationKeyWriteNeedsPlaintextConsent;
+        return stillCurrent()
+            ? LCUpdaterTranslationKeyWriteNeedsPlaintextConsent
+            : LCUpdaterTranslationKeyWriteFailed;
+    }
+    if (!stillCurrent()) {
+        return LCUpdaterTranslationKeyWriteFailed;
     }
     // Consented plaintext fallback, authoritative: delete the
     // old Keychain item so it cannot shadow the new key, and
-    // record the store in case the delete also fails.
-    SecItemDelete((__bridge CFDictionaryRef)query);
+    // record the store in case the delete also fails. The
+    // delete result is surfaced distinctly: a surviving
+    // old item is a stale secret the marker merely hides.
+    OSStatus deleteStatus =
+        SecItemDelete((__bridge CFDictionaryRef)query);
+    BOOL staleItem = deleteStatus != errSecSuccess &&
+        deleteStatus != errSecItemNotFound;
+    if (staleItem) {
+        LCUpdaterLog(@"Translation key Keychain delete failed: %d",
+                     (int)deleteStatus);
+    }
     if (effectiveOrigin.length) {
         [defaults setObject:effectiveOrigin forKey:keyHostKey];
     } else {
@@ -1700,13 +1932,27 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
     }
     [defaults setObject:key forKey:fallbackKey];
     [defaults setObject:@"fallback" forKey:keyStoreKey];
-    (void)LCCleanLegacyKeyStores(defaults);
+    staleItem = !LCCleanLegacyKeyStores(defaults) || staleItem;
     LCInvalidateAPIKeyMemo();
     if (![key isEqualToString:previousKey ?: @""]) {
         LCConfigDidChange();
     }
     NSLog(@"LCAppUpdater: Translation API key: Keychain write failed (OSStatus %d); saved to UserDefaults fallback with consent", (int)status);
-    return LCUpdaterTranslationKeyWritePlaintextConsented;
+    return staleItem
+        ? LCUpdaterTranslationKeyWriteStaleKeychainItem
+        : LCUpdaterTranslationKeyWritePlaintextConsented;
+}
+
+LCUpdaterTranslationKeyWriteResult
+LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
+    // Serialize capture+commit against provider/base
+    // setters and config snapshots (see LCAPIKeyWriteLocked
+    // for the direct-write recheck).
+    [LCConfigCaptureLock() lock];
+    LCUpdaterTranslationKeyWriteResult result =
+        LCAPIKeyWriteLocked(key, allowPlaintext);
+    [LCConfigCaptureLock() unlock];
+    return result;
 }
 
 #pragma mark - Redirect-safe, size-capped requests
@@ -3389,8 +3635,14 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         [downgraded removeObjectForKey:@"max_tokens"];
         changed = YES;
     } else if (body[@"max_completion_tokens"] &&
-               [lower containsString:@"max_completion_tokens"] &&
-               ![lower containsString:@"max_tokens"]) {
+               [lower containsString:@"max_completion_tokens"]) {
+        // No "and max_tokens unnamed" guard: the rejection
+        // that names BOTH ("max_completion_tokens is not
+        // supported, use max_tokens instead") is exactly
+        // the swap-back signal, mirroring the max_tokens
+        // branch above. The carried parameter decides the
+        // direction; the retry budget bounds a gateway
+        // that rejects both shapes in turn.
         downgraded[@"max_tokens"] = body[@"max_completion_tokens"];
         [downgraded removeObjectForKey:@"max_completion_tokens"];
         changed = YES;

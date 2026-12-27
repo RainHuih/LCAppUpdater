@@ -79,6 +79,13 @@ static BOOL LCIsValidDevice(id _Nullable value) {
                     [NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
         return NO;
     }
+    // An unpaired surrogate (hostile envelope JSON, tampered
+    // defaults) has no UTF-8 form: dataUsingEncoding: returns
+    // nil and inserting that into the MAC component array
+    // crashed. Such a device name is simply invalid.
+    if (![device dataUsingEncoding:NSUTF8StringEncoding]) {
+        return NO;
+    }
     return [device rangeOfCharacterFromSet:
                        [NSCharacterSet controlCharacterSet]].location == NSNotFound;
 }
@@ -128,12 +135,12 @@ static NSData *LCMACInput(NSUInteger iterations, NSData *salt, NSData *iv,
         [kSyncCryptoKDFName dataUsingEncoding:NSUTF8StringEncoding],
         [[NSString stringWithFormat:@"%llu", (unsigned long long)iterations]
             dataUsingEncoding:NSUTF8StringEncoding],
-        salt,
-        iv,
+        salt ?: [NSData data],
+        iv ?: [NSData data],
         [[NSString stringWithFormat:@"%lld", updatedAt]
             dataUsingEncoding:NSUTF8StringEncoding],
-        [device dataUsingEncoding:NSUTF8StringEncoding],
-        ciphertext,
+        [device dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data],
+        ciphertext ?: [NSData data],
     ];
     for (NSData *component in components) {
         LCAppendLengthPrefixed(input, component);
@@ -608,6 +615,17 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
         return assessment;
     }
 
+    // An unpaired surrogate has no UTF-8 form and can never
+    // derive a key; reject it up front instead of letting
+    // the substring/append scans below split surrogate pairs
+    // or assessing a password encryption would refuse.
+    if (![password dataUsingEncoding:NSUTF8StringEncoding]) {
+        assessment.score = 0;
+        assessment.issues = LCUpdaterSyncPasswordIssueInvalidCharacters;
+        assessment.issueCodes = @[ @"invalidCharacters" ];
+        assessment.acceptable = NO;
+        return assessment;
+    }
     NSUInteger length = password.length;
     if (length > kSyncCryptoMaxPasswordCharacters) {
         // Reject before the O(n^2) repeat scan and set building:
