@@ -481,6 +481,27 @@ int main(void) {
             [NSString stringWithFormat:@"redirect %@ -> %@",
                 hops[i].from, hops[i].to]);
     }
+    // DNS answers: public passes, proxy fake-IP pool
+    // (198.18.0.0/15, every answer) passes, mixed
+    // fake-IP + private (rebinding shape) and plain
+    // private refuse. GitHub asset redirect hop itself
+    // is policy-allowed (api -> signed asset host).
+    failures += LCCheck(
+        LCUpdaterDNSAnswersAllowed(@[@"140.82.112.3"]) &&
+        LCUpdaterDNSAnswersAllowed(@[@"198.18.0.23"]) &&
+        LCUpdaterDNSAnswersAllowed(
+            @[@"198.18.0.23", @"198.19.255.1"]) &&
+        !LCUpdaterDNSAnswersAllowed(
+            @[@"198.18.0.23", @"192.168.1.1"]) &&
+        !LCUpdaterDNSAnswersAllowed(@[@"192.168.1.1"]) &&
+        !LCUpdaterDNSAnswersAllowed(@[]) &&
+        !LCUpdaterDNSAnswersAllowed(@[@"not-an-ip"]) &&
+        LCUpdaterHTTPRedirectAllowed(
+            [NSURL URLWithString:
+                @"https://api.github.com/repos/o/r/releases/assets/1"],
+            [NSURL URLWithString:
+                @"https://release-assets.githubusercontent.com/x?sig=y"]),
+        @"dns answers public/fake-ip/mixed and github asset hop");
     failures += LCCheck(!LCUpdaterHTTPRedirectAllowed(nil,
         [NSURL URLWithString:@"https://cdn.example.com/a"]),
         @"redirect nil from rejected");

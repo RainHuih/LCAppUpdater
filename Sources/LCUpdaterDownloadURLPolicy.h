@@ -141,9 +141,32 @@ FOUNDATION_EXPORT BOOL LCUpdaterHTTPRedirectAllowed(
 /// connect time, so a TTL-0 rebinding between this check
 /// and the connect cannot be pinned away with the public
 /// session API; this closes the steady-state and
-/// redirect-hop cases.
+/// redirect-hop cases. One exemption: https GitHub asset
+/// hosts (LCUpdaterGitHubAssetURLAllowed) skip resolution —
+/// the TLS certificate binds the hostname, GitHub does not
+/// certify LAN addresses, and proxy fake-IP answers
+/// (198.18.0.0/15) otherwise fail-closed every release-asset
+/// redirect (self-update HTTP 302, 2026-12-27).
 FOUNDATION_EXPORT BOOL LCUpdaterURLHostResolvesOnlyPublic(
     NSURL * _Nullable url);
+
+/// Pure verdict over resolved A/AAAA answer literals (the
+/// resolver front end above feeds it): YES when every answer
+/// is public, or when EVERY answer sits in 198.18.0.0/15 —
+/// the benchmarking range proxy TUNs (Clash/Loon fake-IP)
+/// answer with, where the connection is intercepted by the
+/// proxy and never dials a LAN service. A mixed fake-IP +
+/// private answer set is refused: that is a rebinding shape,
+/// not a fake-IP pool. Empty/unparseable answers refuse.
+FOUNDATION_EXPORT BOOL LCUpdaterDNSAnswersAllowed(
+    NSArray<NSString *> * _Nullable answers);
+
+/// Redirect hop budget shared by every redirect delegate:
+/// counts hops on the task (associated object) and returns
+/// NO past 10, so a redirect loop dies with our log line
+/// instead of NSURLSession's opaque cap. Call once per hop.
+FOUNDATION_EXPORT BOOL LCUpdaterRedirectHopWithinLimit(
+    NSURLSessionTask * _Nullable task);
 
 /// YES when two http/https URLs share scheme, normalized
 /// host, and effective port (explicit port, else the

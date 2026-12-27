@@ -265,12 +265,18 @@ didCompleteWithError:(NSError *)error {
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
-    if (!LCUpdaterUnlockRedirectIsAllowed(task.originalRequest.URL,
-                                          request.URL) ||
-        !LCUpdaterHTTPRedirectAllowed(
-            response.URL ?: task.originalRequest.URL,
-            request.URL) ||
-        !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
+    BOOL unlockOK = LCUpdaterUnlockRedirectIsAllowed(
+        task.originalRequest.URL, request.URL);
+    BOOL hopOK = LCUpdaterHTTPRedirectAllowed(
+        response.URL ?: task.originalRequest.URL, request.URL);
+    BOOL dnsOK = LCUpdaterURLHostResolvesOnlyPublic(request.URL);
+    BOOL limitOK = LCUpdaterRedirectHopWithinLimit(task);
+    LCUpdaterLog(@"Redirect %ld %@ -> %@ unlock=%d hop=%d dns=%d limit=%d",
+                 (long)response.statusCode,
+                 response.URL.host ?: @"?",
+                 request.URL.host ?: @"?",
+                 unlockOK, hopOK, dnsOK, limitOK);
+    if (!unlockOK || !hopOK || !dnsOK || !limitOK) {
         // UDID/code must not follow a downgrade or (for redeem) a
         // cross-host redirect to an undisclosed host; and no
         // source fetch may be bounced at a private / loopback

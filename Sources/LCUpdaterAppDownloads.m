@@ -2127,10 +2127,16 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             download = self->_byDataTask[(NSURLSessionDataTask *)task].download;
         }
     });
-    if (!LCUpdaterHTTPRedirectAllowed(
-            response.URL ?: task.originalRequest.URL,
-            request.URL) ||
-        !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
+    BOOL hopOK = LCUpdaterHTTPRedirectAllowed(
+        response.URL ?: task.originalRequest.URL, request.URL);
+    BOOL dnsOK = LCUpdaterURLHostResolvesOnlyPublic(request.URL);
+    BOOL limitOK = LCUpdaterRedirectHopWithinLimit(task);
+    LCUpdaterLog(@"Redirect %ld %@ -> %@ hop=%d dns=%d limit=%d",
+                 (long)response.statusCode,
+                 response.URL.host ?: @"?",
+                 request.URL.host ?: @"?",
+                 hopOK, dnsOK, limitOK);
+    if (!hopOK || !dnsOK || !limitOK) {
         // A public download must not bounce at a private /
         // loopback target, downgrade https -> http, or land
         // on a public name that resolves into the LAN (DNS

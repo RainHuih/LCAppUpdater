@@ -6,6 +6,7 @@
 #import <netdb.h>
 #import <string.h>
 #import <sys/socket.h>
+#import <objc/runtime.h>
 
 @interface LCUpdaterDownloadURLPolicyResult ()
 @property (nonatomic, assign, readwrite) BOOL allowed;
@@ -715,6 +716,57 @@ BOOL LCUpdaterIconURLAllowed(NSURL *url) {
     return LCUpdaterIconHostAllowed(absolute.host);
 }
 
+
+BOOL LCUpdaterDNSAnswersAllowed(NSArray<NSString *> *answers) {
+    if (![answers isKindOfClass:[NSArray class]] ||
+        answers.count == 0) {
+        return NO;
+    }
+    BOOL allPublic = YES;
+    BOOL allFakeIP = YES;
+    for (id raw in answers) {
+        if (![raw isKindOfClass:[NSString class]]) {
+            return NO;
+        }
+        NSString *answer = (NSString *)raw;
+        struct in_addr v4;
+        struct in6_addr v6;
+        BOOL isV4 = inet_pton(AF_INET, answer.UTF8String,
+                              &v4) == 1;
+        BOOL isV6 = !isV4 &&
+            inet_pton(AF_INET6, answer.UTF8String, &v6) == 1;
+        if (!isV4 && !isV6) {
+            return NO;
+        }
+        if (!LCUpdaterIconHostAllowed(answer)) {
+            allPublic = NO;
+        }
+        const uint8_t *bytes = (const uint8_t *)&v4.s_addr;
+        BOOL fakeIP = isV4 && bytes[0] == 198 &&
+            (bytes[1] & 0xFE) == 18;
+        if (!fakeIP) {
+            allFakeIP = NO;
+        }
+    }
+    return allPublic || allFakeIP;
+}
+
+BOOL LCUpdaterRedirectHopWithinLimit(NSURLSessionTask *task) {
+    if (![task isKindOfClass:[NSURLSessionTask class]]) {
+        return NO;
+    }
+    static const void *kHopCountKey = &kHopCountKey;
+    @synchronized (task) {
+        NSNumber *count = objc_getAssociatedObject(
+            task, kHopCountKey);
+        NSUInteger hops = count.unsignedIntegerValue + 1;
+        objc_setAssociatedObject(
+            task, kHopCountKey, @(hops),
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return hops <= 10;
+    }
+}
+
 static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
     if (![url isKindOfClass:[NSURL class]]) {
         return NO;
@@ -726,6 +778,14 @@ static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
     // IP literals were judged by the host policy already;
     // non-public names are a configured LAN choice. Only a
     // public NAME can rebind, so only it is resolved.
+    // https GitHub asset hosts: TLS binds the hostname and
+    // GitHub certifies no LAN address, so resolution adds
+    // only fake-IP false positives (198.18.0.0/15 proxy
+    // answers fail-closed the api.github.com -> signed
+    // asset redirect; self-update surfaced HTTP 302).
+    if (LCUpdaterGitHubAssetURLAllowed(url)) {
+        return YES;
+    }
     struct in_addr v4;
     struct in6_addr v6;
     if (inet_pton(AF_INET, host.UTF8String, &v4) == 1 ||
@@ -744,41 +804,31 @@ static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
         if (answers) { freeaddrinfo(answers); }
         return NO; // unresolvable public name: fail closed
     }
-    BOOL onlyPublic = YES;
-    BOOL sawAnswer = NO;
+    NSMutableArray<NSString *> *literals =
+        [NSMutableArray array];
     for (struct addrinfo *answer = answers; answer;
          answer = answer->ai_next) {
+        char text[INET6_ADDRSTRLEN];
+        const void *addr = NULL;
         if (answer->ai_family == AF_INET &&
             answer->ai_addrlen >= sizeof(struct sockaddr_in)) {
-            sawAnswer = YES;
-            const uint8_t *bytes = (const uint8_t *)&(
-                ((struct sockaddr_in *)answer->ai_addr)
-                    ->sin_addr.s_addr);
-            if (!LCUpdaterIconIPv4BytesAllowed(bytes)) {
-                onlyPublic = NO;
-                break;
-            }
+            addr = &((struct sockaddr_in *)answer->ai_addr)
+                        ->sin_addr;
         } else if (answer->ai_family == AF_INET6 &&
                    answer->ai_addrlen >=
                        sizeof(struct sockaddr_in6)) {
-            sawAnswer = YES;
-            // Judge the resolved IPv6 by the literal rules
-            // (mapped/NAT64/ULA/link-local/... all covered).
-            char text[INET6_ADDRSTRLEN];
-            const struct in6_addr *addr =
-                &((struct sockaddr_in6 *)answer->ai_addr)
-                     ->sin6_addr;
-            if (!inet_ntop(AF_INET6, addr, text,
-                           sizeof(text)) ||
-                !LCUpdaterIconHostAllowed(
-                    [NSString stringWithUTF8String:text])) {
-                onlyPublic = NO;
-                break;
-            }
+            addr = &((struct sockaddr_in6 *)answer->ai_addr)
+                        ->sin6_addr;
+        }
+        if (addr &&
+            inet_ntop(answer->ai_family, addr, text,
+                      sizeof(text))) {
+            [literals addObject:
+                [NSString stringWithUTF8String:text]];
         }
     }
     freeaddrinfo(answers);
-    return sawAnswer && onlyPublic;
+    return LCUpdaterDNSAnswersAllowed(literals);
 }
 
 /// Timed + cached front end. getaddrinfo has no timeout of

@@ -104,12 +104,20 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
     // is TOCTOU (NSURLSession re-resolves at connect);
     // https hops stay bound by the TLS hostname, http
     // hops by the same-host rule.
-    if (!LCUpdaterSelfRedirectOriginAllowed(
-            task.originalRequest.URL, request.URL) ||
-        !LCUpdaterHTTPRedirectAllowed(
-            response.URL ?: task.originalRequest.URL,
-            request.URL) ||
-        !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
+    BOOL originOK = LCUpdaterSelfRedirectOriginAllowed(
+        task.originalRequest.URL, request.URL);
+    BOOL hopOK = LCUpdaterHTTPRedirectAllowed(
+        response.URL ?: task.originalRequest.URL, request.URL);
+    BOOL dnsOK = LCUpdaterURLHostResolvesOnlyPublic(request.URL);
+    BOOL limitOK = LCUpdaterRedirectHopWithinLimit(task);
+    // Host + status only: the signed asset URL query is a
+    // credential and never reaches the log.
+    LCUpdaterLog(@"Redirect %ld %@ -> %@ origin=%d hop=%d dns=%d limit=%d",
+                 (long)response.statusCode,
+                 response.URL.host ?: @"?",
+                 request.URL.host ?: @"?",
+                 originOK, hopOK, dnsOK, limitOK);
+    if (!originOK || !hopOK || !dnsOK || !limitOK) {
         completionHandler(nil);
         return;
     }
