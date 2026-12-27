@@ -873,6 +873,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
 - (nullable NSString *)registryKeyForRelativePath:(NSString *)relativePath;
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                   reinstall:(BOOL)reinstall
             operationClaimed:(BOOL)operationClaimed
                   completion:(void (^)(BOOL, NSString *, BOOL))completion;
 - (void)importDylibData:(NSData *)data
