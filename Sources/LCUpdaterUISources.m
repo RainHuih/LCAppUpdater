@@ -3,12 +3,6 @@
 
 #import "LCUpdaterUIInternal.h"
 
-// Prefetch reads the VM's installed app to skip remote-icon
-// loads the cell would never show; the VM class itself is
-// private to Browse, so declare just that getter here.
-@interface LCUpdaterBrowseCellVM (LCUpdaterSourceDetailPrefetch)
-@property (nonatomic, strong, readonly) LCInstalledApp *installed;
-@end
 
 #pragma mark - Sources tab
 
@@ -1616,7 +1610,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         // cell, so prefetching the remote icon for such a
         // row is pure waste (Browse parity). Pending rows
         // show the remote icon in the placeholder: keep it.
-        if (!vm.installed.icon && indexPath.row >= 0 &&
+        LCInstalledApp *vmInstalled = [vm valueForKey:@"installed"];
+        if (!vmInstalled.icon && indexPath.row >= 0 &&
             indexPath.row < (NSInteger)_displayedApps.count) {
             NSURL *iconURL = _displayedApps[indexPath.row].iconURL;
             if (iconURL &&

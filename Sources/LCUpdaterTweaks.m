@@ -5975,7 +5975,9 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
          importedPaths:(NSMutableArray<NSString *> *)importedPaths
   deleteDisabledCopies:(BOOL)deleteDisabledCopies
             completion:(void (^)(NSArray<LCUpdaterTweakItem *> *, NSError *))completion {
-    __block void (^finish)(NSError *) = ^(NSError *error) {
+    __block void (^finish)(NSError *) = nil;
+    __weak __typeof__(finish) weakFinish = nil;
+    finish = ^(NSError *error) {
         if (error) {
             // Roll the whole plan back: earlier members return
             // to their original bytes, created files are
@@ -6018,7 +6020,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         // be written fails into the rollback path above,
         // unrecorded, conflicts intact.
         if (![self markJournalCommitted:plan.installJournal]) {
-            finish(LCTweakError(LCLocalized(
+            weakFinish(LCTweakError(LCLocalized(
                 @"Unable to back up the current tweak. Update cancelled.")));
             return;
         }
@@ -6063,6 +6065,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             }
         });
     };
+    weakFinish = finish;
     if (index >= plan.extractedPaths.count) {
         finish(nil);
         return;
