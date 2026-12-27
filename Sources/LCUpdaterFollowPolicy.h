@@ -34,7 +34,12 @@ NSString * _Nullable LCUpdaterFollowBundleKey(id _Nullable bundleIdentifier);
 /// string); a string value is read as the app name. Case-variant
 /// duplicates collapse to one entry, preferring one that carries
 /// a name and merging their repo identities. Non-dictionary input
-/// yields an empty dictionary.
+/// yields an empty dictionary. Field lengths are capped (bundle
+/// key and app name 256, source repos as below): oversized fields
+/// drop — an over-long name drops alone, an over-long bundle key
+/// drops the entry — so a crafted backup cannot bloat defaults.
+/// Oversized identity fields are never truncated into a
+/// different identity.
 NSDictionary<NSString *, NSDictionary *> *
 LCUpdaterSanitizedFollowedApps(id _Nullable raw);
 
@@ -44,7 +49,11 @@ LCUpdaterSanitizedFollowedApps(id _Nullable raw);
 /// a later version alerts. Entries without a non-empty string
 /// version are dropped; case-variant duplicates collapse to
 /// the newest baseline (never merely the spelling that sorts
-/// first — that could lower the floor and re-alert).
+/// first — that could lower the floor and re-alert). Bundle
+/// keys cap at 256 and version/build at 128 (the upstream
+/// source-version cap); an oversized version or build drops
+/// the entry whole — dropping only an oversized build would
+/// widen the floor to the whole version.
 NSDictionary<NSString *, NSDictionary *> *
 LCUpdaterSanitizedFollowBaselines(id _Nullable raw);
 
@@ -146,21 +155,39 @@ NSArray<NSArray<NSString *> *> *LCUpdaterRestoreBindingPairs(
     BOOL snapshotStale,
     NSArray<NSArray<NSString *> *> * _Nullable bindingPairs);
 
-/// Seed-pending keys after a manual follow. A follow tapped
-/// while a sources/bindings restore is still waiting for its
-/// refresh (`snapshotPredatesDeferredRestore`) must not seed
-/// its baseline from the pre-restore snapshot — the restored
-/// sources may list a different version, and seeding the
-/// stale one would alert for the version current at follow
-/// time once the refresh lands. The app joins seed-pending
-/// instead (canonicalized, deduped) and seeds from the
-/// post-restore snapshot like a restored follow. Otherwise
-/// the pending set is unchanged (the caller seeds now).
+/// Whether a manual follow must join seed-pending instead of
+/// seeding its baseline now: whenever the version current at
+/// follow time is not known from a successfully fetched
+/// payload — no snapshot yet, a downloadable version known
+/// only from a cache/error payload, or the app absent /
+/// known only from cache/error with nothing downloadable.
+/// The first known version then seeds as the floor instead
+/// of alerting as if new. The two no-join answers: a seedable
+/// downloadable version (the caller seeds now), and
+/// present-but-locked in a fetched payload (a fetched
+/// answer — the version alerts once unlocking makes it
+/// downloadable, exactly like a restored follow clearing
+/// pending without a baseline).
+BOOL LCUpdaterFollowManualFollowJoinsSeedPending(
+    BOOL hasSnapshot,
+    BOOL hasSeedableDownloadable,
+    BOOL hasDownloadable,
+    BOOL presentWithoutDownloadableInFetchedPayload);
+
+/// Seed-pending keys after a manual follow whose baseline is
+/// unknown (`baselineUnknown`: a pre-restore snapshot, or
+/// LCUpdaterFollowManualFollowJoinsSeedPending above): the app
+/// joins seed-pending (canonicalized, deduped, capped at
+/// 1000 with the new key always admitted) and seeds from the
+/// first snapshot that knows its current version, like a
+/// restored follow. Otherwise the pending set is unchanged
+/// apart from canonicalization/capping (the caller seeds
+/// now, or the fetched locked answer needs no seed).
 NSArray<NSString *> *
 LCUpdaterFollowSeedPendingKeysAfterManualFollow(
     NSArray<NSString *> * _Nullable pendingKeys,
     NSString * _Nullable bundleIdentifier,
-    BOOL snapshotPredatesDeferredRestore);
+    BOOL baselineUnknown);
 
 /// YES when any seed-pending key names one of `bundleKeys`
 /// (the followed key plus its binding equivalents): that

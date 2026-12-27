@@ -52,11 +52,14 @@ static NSDate *LCGHSearchSafeDate(id value) {
 /// search item from smuggling path segments ("../", "a/b") into the
 /// token-bearing releases URL, and keeps the repo shown in the
 /// confirm dialog identical to the repo that gets bound.
-static BOOL LCGHSearchValidRepoComponent(NSString *value) {
-    // GitHub caps owner at 39 and repo at 100 characters; a
-    // longer component is crafted metadata, and letting it
-    // through builds an absurd releases URL.
-    if (!value.length || value.length > 100 ||
+static BOOL LCGHSearchValidRepoComponent(NSString *value,
+                                         NSUInteger maxLength) {
+    // GitHub caps owner at 39 and repo at 100 characters —
+    // the same caps LCGitHubRepo parseInput/fromDictionary
+    // enforce, so a candidate shown here can always be bound
+    // and reloaded. A longer component is crafted metadata,
+    // and letting it through builds an absurd releases URL.
+    if (!value.length || value.length > maxLength ||
         [value isEqualToString:@"."] ||
         [value isEqualToString:@".."]) {
         return NO;
@@ -320,8 +323,8 @@ LCUpdaterGitHubCandidate *LCUpdaterGitHubCandidateFromSearchItem(
             return nil;
         }
     }
-    if (!LCGHSearchValidRepoComponent(owner) ||
-        !LCGHSearchValidRepoComponent(name)) {
+    if (!LCGHSearchValidRepoComponent(owner, 39) ||
+        !LCGHSearchValidRepoComponent(name, 100)) {
         return nil;
     }
     LCUpdaterGitHubCandidate *candidate = [[LCUpdaterGitHubCandidate alloc] init];
@@ -729,8 +732,8 @@ NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
     NSArray<NSString *> *parts =
         [text componentsSeparatedByString:@"/"];
     if (parts.count != 2 ||
-        !LCGHSearchValidRepoComponent(parts[0]) ||
-        !LCGHSearchValidRepoComponent(parts[1])) {
+        !LCGHSearchValidRepoComponent(parts[0], 39) ||
+        !LCGHSearchValidRepoComponent(parts[1], 100)) {
         return nil;
     }
     return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];

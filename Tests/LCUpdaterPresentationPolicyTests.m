@@ -609,5 +609,29 @@ int main(void) {
                         grouped[202].collisionMarked,
                         @"B06 indexed grouping unions transitively");
 
+    // Non-NSString input must not crash on the outTruncated
+    // branch (it has no length to ask), and a non-NSString
+    // ellipsis is ignored instead of crashing.
+    {
+        BOOL badTruncated = YES;
+        NSString *badOut = LCUpdaterBoundedTextPrefix(
+            (NSString *)@42, 64, 10, @"…", &badTruncated);
+        BOOL badArrayTruncated = YES;
+        NSString *badArrayOut = LCUpdaterBoundedTextPrefix(
+            (NSString *)@[@"x"], 64, 10, nil, &badArrayTruncated);
+        BOOL badDictTruncated = YES;
+        NSString *badDictOut = LCUpdaterBoundedTextPrefix(
+            (NSString *)@{@"x": @1}, 0, 0, nil, &badDictTruncated);
+        BOOL ellipsisTruncated = NO;
+        NSString *ellipsisOut = LCUpdaterBoundedTextPrefix(
+            @"abcdef", 3, 3, (NSString *)@42, &ellipsisTruncated);
+        failures += LCCheck(
+            [badOut isEqualToString:@""] && !badTruncated &&
+            [badArrayOut isEqualToString:@""] && !badArrayTruncated &&
+            [badDictOut isEqualToString:@""] && !badDictTruncated &&
+            ellipsisOut.length > 0 && ellipsisTruncated,
+            @"BoundedTextPrefix tolerates non-NSString input");
+    }
+
     return failures == 0 ? 0 : 1;
 }

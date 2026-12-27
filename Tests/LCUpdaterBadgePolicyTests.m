@@ -539,6 +539,24 @@ int main(void) {
             [pollBuild isEqualToString:@"7"],
             @"badge poll blank actual falls back to declared");
 
+        // Self exclusion is case-insensitive on the resolved
+        // path too: a cached key spelled differently (or with
+        // a .DISABLED suffix) still names this plugin.
+        failures += LCExpect(
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"lcappupdater.dylib", @"LCAppUpdater.dylib") &&
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"LCAppUpdater.dylib.DISABLED",
+                @"lcappupdater.dylib") &&
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"someapp/lcappupdater.dylib",
+                @"SomeApp/LCAppUpdater.dylib") &&
+            !LCUpdaterBadgeKeyIsSelfPlugin(
+                @"other.dylib", @"LCAppUpdater.dylib") &&
+            LCUpdaterIsSelfPluginRelativePath(
+                @"lcappupdater.dylib", @"LCAppUpdater.dylib"),
+            @"badge self exclusion ignores case");
+
         if (failures) {
             fprintf(stderr, "badge policy tests failed: %d\n", failures);
             return 1;

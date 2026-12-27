@@ -1872,6 +1872,102 @@ int main(void) {
         CHECK(LCUpdaterFetchDispatchCount(0, 0, 6) == 0,
               "dispatcher idle with empty queue");
 
+        // Dirty-suffix canonical identity matches the
+        // comparator: case, "v" prefix, zero padding,
+        // separator edges and +metadata respellings are one
+        // version, distinct dirty suffixes stay distinct.
+        CHECK([LCUpdaterVersionCanonicalComponent(@"1.0-Beta!", NO)
+                  isEqualToString:@"1.0-beta!"] &&
+              [LCUpdaterVersionCanonicalComponent(@"v1.00-beta!", NO)
+                  isEqualToString:@"1.0-beta!"] &&
+              [LCUpdaterVersionCanonicalComponent(@"1.0--beta!+meta", NO)
+                  isEqualToString:@"1.0-beta!"] &&
+              [LCUpdaterVersionCanonicalComponent(@"1.0.0-BETA!", NO)
+                  isEqualToString:@"1.0-beta!"] &&
+              ![LCUpdaterVersionCanonicalComponent(@"1.0-beta?", NO)
+                  isEqualToString:@"1.0-beta!"] &&
+              LCUpdaterVersionCompare(@"1.0-Beta!", nil,
+                                      @"v1.00-beta!", nil) ==
+                  NSOrderedSame,
+              "dirty suffix identity matches comparator");
+        CHECK([LCUpdaterVersionCanonicalComponent(@"-Beta!", NO)
+                  isEqualToString:@"beta!"] &&
+              [LCUpdaterVersionCanonicalComponent(@"Beta!+meta", NO)
+                  isEqualToString:@"beta!"] &&
+              [LCUpdaterFollowNotificationIdentifier(
+                  @"com.example.app", @"1.0-Beta!", nil)
+                  isEqualToString:LCUpdaterFollowNotificationIdentifier(
+                      @"com.example.app", @"v1.0-beta!", nil)],
+              "non-numeric dirty identity and follow dedupe agree");
+
+        // Manual-follow seed-pending decision: unknown current
+        // version joins, seedable seeds now, fetched-locked
+        // stays out.
+        CHECK(LCUpdaterFollowManualFollowJoinsSeedPending(
+                  NO, NO, NO, NO),
+              "manual follow without snapshot joins seed-pending");
+        CHECK(LCUpdaterFollowManualFollowJoinsSeedPending(
+                  YES, NO, NO, NO),
+              "manual follow absent from sources joins seed-pending");
+        CHECK(LCUpdaterFollowManualFollowJoinsSeedPending(
+                  YES, NO, YES, NO),
+              "cache-only downloadable joins seed-pending");
+        CHECK(!LCUpdaterFollowManualFollowJoinsSeedPending(
+                  YES, YES, YES, NO),
+              "seedable downloadable seeds now");
+        CHECK(!LCUpdaterFollowManualFollowJoinsSeedPending(
+                  YES, NO, NO, YES),
+              "fetched locked does not join seed-pending");
+
+        // Store length caps: oversized name drops alone,
+        // oversized bundle key / baseline version / build
+        // drop the entry, seed-pending caps at 1000.
+        {
+            NSString *longName = [@"" stringByPaddingToLength:300
+                withString:@"n" startingAtIndex:0];
+            NSString *longKey = [@"" stringByPaddingToLength:300
+                withString:@"k" startingAtIndex:0];
+            NSString *longVersion = [@"" stringByPaddingToLength:200
+                withString:@"9" startingAtIndex:0];
+            NSDictionary *cappedFollows =
+                LCUpdaterSanitizedFollowedApps(@{
+                    @"com.example.app": @{@"appName": longName},
+                    longKey: @{@"appName": @"App"},
+                });
+            CHECK(cappedFollows.count == 1 &&
+                  cappedFollows[@"com.example.app"] != nil &&
+                  cappedFollows[@"com.example.app"][@"appName"] == nil,
+                  "oversized app name drops, oversized key drops entry");
+            NSDictionary *cappedBaselines =
+                LCUpdaterSanitizedFollowBaselines(@{
+                    @"com.example.a": @{@"version": longVersion},
+                    @"com.example.b": @{@"version": @"1.0",
+                                        @"build": longVersion},
+                    @"com.example.c": @{@"version": @"1.0",
+                                        @"build": @"42"},
+                    longKey: @{@"version": @"1.0"},
+                });
+            CHECK(cappedBaselines.count == 1 &&
+                  cappedBaselines[@"com.example.c"] != nil,
+                  "oversized baseline version/build/key drop entry");
+            NSMutableArray *manyPending = [NSMutableArray array];
+            for (NSUInteger i = 0; i < 1005; i++) {
+                [manyPending addObject:[NSString stringWithFormat:
+                    @"com.example.app%lu", (unsigned long)i]];
+            }
+            NSArray *cappedPending =
+                LCUpdaterFollowSeedPendingKeysAfterManualFollow(
+                    manyPending, @"com.example.new", YES);
+            CHECK(cappedPending.count == 1000 &&
+                  [cappedPending containsObject:@"com.example.new"],
+                  "seed-pending caps at 1000, new key admitted");
+            NSDictionary *appliedOversized =
+                LCUpdaterFollowBaselinesByApplyingBaseline(
+                    @{}, @[@"com.example.app"], longVersion, nil);
+            CHECK(appliedOversized.count == 0,
+                  "oversized proposed baseline ignored");
+        }
+
         if (failures) {
             NSLog(@"%d follow policy test(s) failed", failures);
             return 1;

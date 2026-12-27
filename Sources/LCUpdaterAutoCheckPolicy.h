@@ -54,6 +54,27 @@ BOOL LCUpdaterAutoCheckIsDue(NSTimeInterval interval,
 NSDate *LCUpdaterAutoCheckFailureStampDate(NSTimeInterval interval,
                                            NSDate *now);
 
+/// How an unconfirmed attempt marker (persisted by
+/// MarkChecked at attempt start) resolves when a leg's due
+/// state is consulted. `startedThisProcess` distinguishes an
+/// attempt this process began (running, or finished without
+/// a failure re-stamp) from one a previous process left
+/// behind (the process died mid-check, or after it).
+typedef NS_ENUM(NSInteger, LCUpdaterAutoCheckAttemptResolution) {
+    /// No marker: the persisted stamp stands as-is.
+    LCUpdaterAutoCheckAttemptNone = 0,
+    /// The attempt counts as a check at its start.
+    LCUpdaterAutoCheckAttemptConfirmed,
+    /// The attempt counts as interrupted: the leg is due
+    /// again one retry delay after the attempt start.
+    LCUpdaterAutoCheckAttemptInterrupted,
+};
+LCUpdaterAutoCheckAttemptResolution
+LCUpdaterAutoCheckResolveAttempt(NSTimeInterval interval,
+                                 NSDate * _Nullable attemptStart,
+                                 NSDate *now,
+                                 BOOL startedThisProcess);
+
 /// The three background-check legs, each with its own persisted
 /// last-check date.
 typedef NS_ENUM(NSInteger, LCUpdaterAutoCheckLeg) {
@@ -68,8 +89,24 @@ NSTimeInterval LCUpdaterAutoCheckInterval(void);
 void LCUpdaterSetAutoCheckInterval(NSTimeInterval interval);
 
 /// Persisted last-check date for a leg, or nil if it never ran.
+/// While an attempt is unconfirmed (see MarkChecked) this is
+/// the provisional failure stamp, not the attempt start.
 NSDate * _Nullable LCUpdaterAutoCheckLastCheckDate(LCUpdaterAutoCheckLeg leg);
-/// Stamp a leg as checked now (automatic or manual network check).
+/// Stamp a leg as checked now (automatic or manual network
+/// check), at attempt START so concurrent triggers do not
+/// double-start. The stamp is provisional — the failure
+/// stamp, due again after the retry delay — and an attempt
+/// marker records the start: if the process dies mid-check,
+/// the next process resolves the unconfirmed attempt as
+/// interrupted (retry after the delay, not a full interval
+/// later) instead of the start stamp silently suppressing
+/// checks for up to 24 hours. Within the starting process
+/// the attempt counts as checked at its start, and an
+/// attempt first seen by a later process after the retry
+/// window counts as completed (checks are deadline-bounded
+/// well inside it), so a successful check followed by a
+/// relaunch does not re-check early. A failed completion
+/// re-stamps via MarkFailed, which clears the marker.
 void LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLeg leg);
 /// Re-stamp a leg after its check failed outright, so the next
 /// automatic attempt is one retry delay later (see
@@ -77,7 +114,9 @@ void LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLeg leg);
 /// stamp forwards: a stamp already older than the failure stamp
 /// (already due sooner) is left alone.
 void LCUpdaterAutoCheckMarkFailed(LCUpdaterAutoCheckLeg leg);
-/// Whether a leg's automatic check is due right now.
+/// Whether a leg's automatic check is due right now. Also
+/// settles a previous process's unconfirmed attempt marker
+/// (see MarkChecked) the first time it is seen.
 BOOL LCUpdaterAutoCheckDueForLeg(LCUpdaterAutoCheckLeg leg);
 
 /// In-memory floor between plugin self-update network attempts,

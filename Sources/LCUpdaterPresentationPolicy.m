@@ -526,7 +526,7 @@ LCUpdaterResolveSourceDisplayIdentitiesForSurfacesWithGridMarkerBudgets(
 }
 
 static NSUInteger LCUpdaterPresentationGraphemeCount(NSString *text) {
-    if (text.length == 0) {
+    if (![text isKindOfClass:[NSString class]] || text.length == 0) {
         return 0;
     }
     __block NSUInteger count = 0;
@@ -553,9 +553,16 @@ NSString *LCUpdaterBoundedTextPrefix(NSString *text,
     if (![text isKindOfClass:[NSString class]] || text.length == 0 ||
         rawUTF16Ceiling == 0 || graphemeCeiling == 0) {
         if (outTruncated) {
-            *outTruncated = text.length > 0;
+            // Only a real string can have been truncated; a
+            // non-NSString input has no length to ask (sending
+            // it `length` crashed on NSNumber/NSArray/...).
+            *outTruncated = [text isKindOfClass:[NSString class]] &&
+                text.length > 0;
         }
         return @"";
+    }
+    if (![ellipsis isKindOfClass:[NSString class]]) {
+        ellipsis = nil;
     }
     // Fast path: UTF-16 length within BOTH ceilings means the
     // grapheme count (never above the UTF-16 length) also fits,
@@ -764,6 +771,9 @@ BOOL LCUpdaterDefaultsIndicateExistingUser(
             @"LCAppUpdaterLastAutoCheckApps",
             @"LCAppUpdaterLastAutoCheckSelfUpdate",
             @"LCAppUpdaterLastAutoCheckTweaks",
+            @"LCAppUpdaterLastAutoCheckAppsAttempt",
+            @"LCAppUpdaterLastAutoCheckSelfUpdateAttempt",
+            @"LCAppUpdaterLastAutoCheckTweaksAttempt",
             @"LCAppUpdaterGitHubRateLimitedUntil",
             @"LCAppUpdaterSourceHealth",
             @"LCAppUpdaterLastNotifiedUpdateSet",

@@ -252,5 +252,23 @@ int main(void) {
         ? LCPass(@"A04 malformed prerelease not stable")
         : LCFail(@"A04 malformed prerelease not stable");
 
+    // A04 in the newest-release selector too: malformed
+    // prerelease is excluded from the stable channel and
+    // flagged prerelease when prereleases are included.
+    failures += LCUpdaterSelectNewestRelease(malformedPre, @"T.dylib", NO) == nil
+        ? LCPass(@"A04 malformed prerelease excluded from stable")
+        : LCFail(@"A04 malformed prerelease excluded from stable");
+    failures += LCUpdaterSelectNewestRelease(malformedPre, @"T.dylib", YES)
+                    .isPrerelease
+        ? LCPass(@"A04 malformed prerelease flagged in beta channel")
+        : LCFail(@"A04 malformed prerelease flagged in beta channel");
+    NSArray *malformedDictPre = @[@{@"tag_name": @"2.0.0", @"draft": @NO,
+        @"prerelease": @{}, @"assets": @[@{@"name": @"T.dylib"}]}];
+    failures += LCUpdaterSelectNewestRelease(malformedDictPre, @"T.dylib", NO) == nil &&
+                LCUpdaterSelectReleaseForTweakAsset(malformedDictPre, @"T.dylib")
+                    .isPrerelease
+        ? LCPass(@"A04 dictionary prerelease never stable")
+        : LCFail(@"A04 dictionary prerelease never stable");
+
     return failures == 0 ? 0 : 1;
 }

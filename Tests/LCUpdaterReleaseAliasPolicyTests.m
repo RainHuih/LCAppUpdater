@@ -350,5 +350,29 @@ int main(void){ @autoreleasepool{
   LCUpdaterRestoreInstalledReleaseAliasStore(@"LCAppUpdaterInstalledReleaseAliases", nil);
   Expect(LCUpdaterInstalledReleaseAliasGeneration()==restoreGeneration+2,
       @"restore remove absent keeps generation");
+  // Unknown actual build: matches only an equally unknown
+  // installed build. A known installed build of the same
+  // version (rollback/repack) must not be suppressed forever.
+  NSDictionary *unknownBuild=LCUpdaterReleaseAliasDictionaryRecording(
+      nil,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,
+      @"1.2.0",nil,now);
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(unknownBuild,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,@"1.2.0",nil,now),@"unknown-build alias matches unknown installed build");
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(unknownBuild,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,@"1.2.0",@"  ",now),@"unknown-build alias matches blank installed build");
+  Expect(!LCUpdaterReleaseAliasDictionaryMatches(unknownBuild,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,@"1.2.0",@"42",now),@"unknown-build alias does not suppress known build");
+  // A pre-existing no-actualBuild record (written before the
+  // semantics change) resolves the same way, no migration.
+  NSString *unknownKey=LCUpdaterReleaseAliasKey(@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA);
+  NSDictionary *legacyUnknown=@{unknownKey:@{@"actualVersion":@"1.2.0",
+      @"recordedAt":@(now),@"expiresAt":@(now+365*24*60*60)}};
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(legacyUnknown,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,@"1.2.0",nil,now) &&
+      !LCUpdaterReleaseAliasDictionaryMatches(legacyUnknown,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,@"1.2.0",@"42",now),
+      @"legacy no-build record matches unknown build only");
+  // Re-recording with an unreadable build must not downgrade
+  // a live record that knows the build for the same version.
+  NSDictionary *downgraded=LCUpdaterReleaseAliasDictionaryRecording(
+      aliases,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,
+      @"1.1.5",nil,now+120);
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(downgraded,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.5",@"42",now+120),@"unknown-build re-record preserves known build");
+  Expect(!LCUpdaterReleaseAliasDictionaryMatches(downgraded,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.5",nil,now+120),@"preserved build still fail-closed on unknown installed");
   if(failures) return 1; NSLog(@"alias tests passed"); return 0;
 }}

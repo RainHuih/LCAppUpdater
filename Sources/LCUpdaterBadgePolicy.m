@@ -23,10 +23,22 @@ BOOL LCUpdaterBadgeEntryIsStale(LCUpdaterBadgePolicyEntry *entry) {
 
 BOOL LCUpdaterBadgeKeyIsSelfPlugin(NSString *relativePath,
                                    NSString *ownRelativePath) {
-    if (ownRelativePath.length) {
-        return [relativePath isEqualToString:ownRelativePath] ||
-            [relativePath isEqualToString:
-                [ownRelativePath stringByAppendingString:@".disabled"]];
+    if (![relativePath isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    if ([ownRelativePath isKindOfClass:[NSString class]] &&
+        ownRelativePath.length) {
+        // Case-insensitive, like the unresolved branch below
+        // and LCUpdaterTweakPathByStrippingDisabled: a cached
+        // key whose spelling drifted in case (including a
+        // ".DISABLED" suffix) still names this plugin, and
+        // counting it double-counts the self-update in the
+        // badge.
+        return [relativePath caseInsensitiveCompare:
+                    ownRelativePath] == NSOrderedSame ||
+            [relativePath caseInsensitiveCompare:
+                [ownRelativePath stringByAppendingString:
+                    @".disabled"]] == NSOrderedSame;
     }
     if ([relativePath containsString:@"/"]) {
         return NO;

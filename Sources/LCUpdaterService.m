@@ -308,6 +308,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // A build that started before the bump must not be published
     // or joined as if it reflected the new state.
     NSUInteger _stateGeneration;
+    // Bumped on every app-bindings store write (all of them
+    // go through this service: save/auto-save/remove/restore
+    // and the sanitizer writeback). The follow binding-pairs
+    // cache fingerprints on it instead of re-sanitizing the
+    // whole store and hashing its description on every call.
+    NSUInteger _appBindingsGeneration;
     // Bumped on every latestSnapshot assignment (full,
     // single-source, disk-cache), under _persistLock. A
     // full build captures it with the base snapshot; if a
@@ -1847,13 +1853,23 @@ static NSArray<NSString *> *LCUpdaterCappedKeyArray(
 }
 
 - (NSString *)deviceUDID {
-    NSString *stored = LCSafeString(LCUpdaterDeviceUDIDRead());
-    if (stored.length) { return stored; }
+    // C7: every value leaving here is sent (?udid=) and used
+    // as cache identity, so it must pass UDIDIsValid first —
+    // the probe below previously returned any >=20-char
+    // string (whitespace / non-hex / wrong length included),
+    // bypassing the redeem/recovery gate. Trim, validate,
+    // and keep probing past an invalid candidate.
+    NSCharacterSet *space =
+        [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *stored = [LCSafeString(LCUpdaterDeviceUDIDRead())
+        stringByTrimmingCharactersInSet:space];
+    if (LCUpdaterUDIDIsValid(stored)) { return stored; }
     // LiveContainer may already know the UDID (signing/JIT setup);
     // read-only probe of its defaults, never written back.
     for (NSString *key in @[@"LCUDID", @"UDID", @"DeviceUDID", @"deviceUDID"]) {
-        NSString *value = LCSafeString([[self defaults] stringForKey:key]);
-        if (value.length >= 20) { return value; }
+        NSString *value = [LCSafeString([[self defaults] stringForKey:key])
+            stringByTrimmingCharactersInSet:space];
+        if (LCUpdaterUDIDIsValid(value)) { return value; }
     }
     return nil;
 }
@@ -3402,9 +3418,24 @@ static void LCUpdaterClearSeedPendingForBundleIdentifiers(
 
 - (NSDictionary<NSString *, NSDictionary *> *)followedApps {
     @synchronized (_persistLock) {
-        return LCUpdaterSanitizedFollowedApps(
-            [[self defaults] objectForKey:
-                LCUpdaterFollowedAppsDefaultsKey]);
+        id stored = [[self defaults] objectForKey:
+            LCUpdaterFollowedAppsDefaultsKey];
+        NSDictionary *sanitized =
+            LCUpdaterSanitizedFollowedApps(stored);
+        if (stored && ![sanitized isEqual:stored]) {
+            // Write the sanitized store back once: a crafted
+            // import's oversized fields otherwise stay in
+            // defaults and are re-parsed on every read, even
+            // though no read ever returns them.
+            if (sanitized.count) {
+                [[self defaults] setObject:sanitized
+                                    forKey:LCUpdaterFollowedAppsDefaultsKey];
+            } else {
+                [[self defaults] removeObjectForKey:
+                    LCUpdaterFollowedAppsDefaultsKey];
+            }
+        }
+        return sanitized;
     }
 }
 
@@ -3429,22 +3460,19 @@ static void LCUpdaterClearSeedPendingForBundleIdentifiers(
         }
     }
     NSMutableArray<NSString *> *repos = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (LCSourceApp *app in snapshot.library ?: @[]) {
-        NSString *key =
-            LCUpdaterFollowBundleKey(app.bundleIdentifier);
-        if (!app.isGitHub || !app.gitHubFullName.length ||
-            !key || ![wanted containsObject:key]) {
+        if (!app.isGitHub || !app.gitHubFullName.length) {
             continue;
         }
-        BOOL seen = NO;
-        for (NSString *repo in repos) {
-            if ([repo caseInsensitiveCompare:app.gitHubFullName] ==
-                    NSOrderedSame) {
-                seen = YES;
-                break;
-            }
+        NSString *key =
+            LCUpdaterFollowBundleKey(app.bundleIdentifier);
+        if (!key || ![wanted containsObject:key]) {
+            continue;
         }
-        if (!seen) {
+        NSString *folded = app.gitHubFullName.lowercaseString;
+        if (![seen containsObject:folded]) {
+            [seen addObject:folded];
             [repos addObject:app.gitHubFullName];
         }
     }
@@ -3513,19 +3541,65 @@ static void LCUpdaterClearSeedPendingForBundleIdentifiers(
     if (!followed.count) {
         return;
     }
-    NSMutableDictionary<NSString *, NSArray<NSString *> *> *
-        observed = [NSMutableDictionary dictionary];
+    // One binding-pairs resolution and ONE library scan for
+    // every follow: the per-follow rescan was O(follows x
+    // library) with a trim/lowercase allocation per library
+    // entry per follow (50 follows x 8000 apps a round).
+    // Reverse-map each equivalent bundle key to the follows
+    // it can feed, then walk the library once, preserving
+    // library order (and first spelling) per follow exactly
+    // as the per-follow scan did.
+    NSArray<NSArray<NSString *> *> *bindingPairs =
+        [self followBindingPairsForSnapshot:snapshot];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *>
+        *followsByEquivalentKey = [NSMutableDictionary dictionary];
     for (NSString *key in followed) {
-        NSArray<NSString *> *equivalents =
-            [self followEquivalentBundleKeysForBundleIdentifier:key
-                                                     inSnapshot:snapshot];
-        NSArray<NSString *> *repos =
-            [self followSourceReposForBundleKeys:equivalents
-                                      inSnapshot:snapshot];
-        if (repos.count) {
-            observed[key] = repos;
+        for (NSString *equivalent in
+             LCUpdaterFollowEquivalentBundleKeys(key,
+                                                bindingPairs)) {
+            NSMutableArray<NSString *> *keys =
+                followsByEquivalentKey[equivalent];
+            if (!keys) {
+                keys = [NSMutableArray array];
+                followsByEquivalentKey[equivalent] = keys;
+            }
+            [keys addObject:key];
         }
     }
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *>
+        *observedRepos = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *>
+        *observedSeen = [NSMutableDictionary dictionary];
+    for (LCSourceApp *app in snapshot.library ?: @[]) {
+        if (!app.isGitHub || !app.gitHubFullName.length) {
+            continue;
+        }
+        NSString *key =
+            LCUpdaterFollowBundleKey(app.bundleIdentifier);
+        NSArray<NSString *> *followKeys =
+            key ? followsByEquivalentKey[key] : nil;
+        if (!followKeys.count) {
+            continue;
+        }
+        NSString *folded = app.gitHubFullName.lowercaseString;
+        for (NSString *followKey in followKeys) {
+            NSMutableSet<NSString *> *seen =
+                observedSeen[followKey];
+            if (!seen) {
+                seen = [NSMutableSet set];
+                observedSeen[followKey] = seen;
+                observedRepos[followKey] =
+                    [NSMutableArray array];
+            }
+            if (![seen containsObject:folded]) {
+                [seen addObject:folded];
+                [observedRepos[followKey]
+                    addObject:app.gitHubFullName];
+            }
+        }
+    }
+    NSDictionary<NSString *, NSArray<NSString *> *> *observed =
+        observedRepos;
     if (!observed.count) {
         return;
     }
@@ -4142,6 +4216,16 @@ static NSTimeInterval LCLastGitHubSuccessCompletion;
 /// runs under _persistLock (recursive, so binding mutations below can
 /// hold it across their whole check-and-write): unlocked, a sanitized
 /// writeback racing a save/remove resurrected the pre-save dictionary.
+- (void)noteAppBindingsChanged {
+    @synchronized (_persistLock) {
+        _appBindingsGeneration++;
+    }
+}
+- (NSUInteger)appBindingsGeneration {
+    @synchronized (_persistLock) {
+        return _appBindingsGeneration;
+    }
+}
 - (NSDictionary *)sanitizedStoredAppBindings {
     @synchronized (_persistLock) {
         NSDictionary *stored = LCSafeDictionary(
@@ -4150,6 +4234,7 @@ static NSTimeInterval LCLastGitHubSuccessCompletion;
         if (stored && ![sanitized isEqualToDictionary:stored]) {
             [[self defaults] setObject:sanitized
                                 forKey:LCUpdaterAppBindingsDefaultsKey];
+            [self noteAppBindingsChanged];
         }
         return sanitized;
     }
@@ -4196,6 +4281,7 @@ static NSTimeInterval LCLastGitHubSuccessCompletion;
         [[self defaults]
             setObject:LCUpdaterSanitizedAppBindings(all)
                forKey:LCUpdaterAppBindingsDefaultsKey];
+        [self noteAppBindingsChanged];
         // Explicit Link ends the unlink tombstone for the linked
         // source only: clearing the whole bundle revived every
         // other source the user had unlinked.
@@ -4264,6 +4350,7 @@ static NSTimeInterval LCLastGitHubSuccessCompletion;
         [[self defaults]
             setObject:LCUpdaterSanitizedAppBindings(all)
                forKey:LCUpdaterAppBindingsDefaultsKey];
+        [self noteAppBindingsChanged];
         [self bumpStateGeneration];
         return YES;
     }
@@ -4327,6 +4414,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         NSMutableDictionary *all = [stored mutableCopy];
         [all removeObjectForKey:key];
         [[self defaults] setObject:all forKey:LCUpdaterAppBindingsDefaultsKey];
+        [self noteAppBindingsChanged];
         // See saveAppBinding: an in-flight build still matching
         // through this binding must not publish over its removal.
         [self bumpStateGeneration];
@@ -4336,9 +4424,11 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
 /// Config-restore entry point: replace the whole bindings
 /// store under _persistLock (sanitized here as well as by the
 /// caller), instead of the restore path writing defaults
-/// directly and racing a concurrent save/remove. No
+/// directly and racing a concurrent save/remove. No state
 /// generation bump: restore owns the deferred-evaluation /
-/// bump timing for the whole configuration.
+/// bump timing for the whole configuration. (The bindings
+/// generation still moves, so cached binding pairs cannot
+/// outlive the restore.)
 - (void)restoreAppBindings:(nullable NSDictionary *)bindings {
     // nil = the backup's absent-key sentinel: remove the
     // store under the same lock instead of writing an
@@ -4356,6 +4446,7 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             [[self defaults]
                 removeObjectForKey:LCUpdaterAppBindingsDefaultsKey];
         }
+        [self noteAppBindingsChanged];
     }
 }
 
@@ -4620,17 +4711,22 @@ static NSString *LCStripQueryMarker(NSString *text) {
     // Cache per snapshot: notification evaluation called this
     // once per follow on the main queue, rebuilding the full
     // bound-source index (8879 canonicalizations) every time.
-    // Validated by generation/counts/signature + bindings hash
-    // (bindings can change without a new snapshot).
-    NSDictionary *bindingsForCache =
-        [self sanitizedStoredAppBindings];
-    NSString *pairsFingerprint = [NSString stringWithFormat:
-        @"%lu|%lu|%lu|%@|%lu",
-        (unsigned long)snapshot.stateGeneration,
-        (unsigned long)snapshot.library.count,
-        (unsigned long)snapshot.installedApps.count,
-        snapshot.displaySignature ?: @"",
-        (unsigned long)bindingsForCache.description.hash];
+    // Validated by generation/counts/signature + the bindings
+    // generation (bindings can change without a new snapshot;
+    // every bindings write goes through this service and bumps
+    // it). Fingerprinting on the generation keeps a cache hit
+    // from re-sanitizing the whole bindings store and hashing
+    // its description just to prove nothing changed.
+    NSString *(^fingerprint)(void) = ^NSString * {
+        return [NSString stringWithFormat:
+            @"%lu|%lu|%lu|%@|%lu",
+            (unsigned long)snapshot.stateGeneration,
+            (unsigned long)snapshot.library.count,
+            (unsigned long)snapshot.installedApps.count,
+            snapshot.displaySignature ?: @"",
+            (unsigned long)[self appBindingsGeneration]];
+    };
+    NSString *pairsFingerprint = fingerprint();
     static const char kPairsKey;
     NSDictionary *cachedPairs =
         objc_getAssociatedObject(snapshot, &kPairsKey);
@@ -4638,6 +4734,12 @@ static NSString *LCStripQueryMarker(NSString *text) {
             isEqualToString:pairsFingerprint]) {
         return cachedPairs[@"pairs"] ?: @[];
     }
+    NSDictionary *bindingsForCache =
+        [self sanitizedStoredAppBindings];
+    // The sanitizer writeback may have bumped the bindings
+    // generation; fingerprint the state actually resolved
+    // below so the next call hits instead of missing once.
+    pairsFingerprint = fingerprint();
     NSArray<LCSourceApp *> *library = snapshot.library ?: @[];
     // Resolve every stored binding, not only bound matches:
     // after X is uninstalled no match remains, but its
@@ -6309,11 +6411,15 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                   deadline:(NSDate * _Nullable)deadline
                                 fetchStart:(NSDate * _Nullable)fetchStart {
     [self prepareStatus:status forGitHubRepo:repo];
-    // Newest 30 releases: enough for latest .ipa + history,
-    // a third of the payload of the import-detection window.
-    NSURL *api = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/%@/releases?per_page=30",
+    // The shared newest-100 window, identical to import
+    // detection and the search-binding check (see
+    // LCUpdaterService.h): a narrower load window made a repo
+    // whose only .ipa sits in releases 31-100 pass detection
+    // and then report "no .ipa" once added.
+    NSURL *api = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/%@/releases?per_page=%lu",
                                        LCUpdaterEncodedPathComponent(repo.owner),
-                                       LCUpdaterEncodedPathComponent(repo.repo)]];
+                                       LCUpdaterEncodedPathComponent(repo.repo),
+                                       (unsigned long)LCUpdaterRepoImportWindowReleases]];
     NSMutableDictionary *headers = [@{
         @"Accept": @"application/vnd.github+json",
         @"X-GitHub-Api-Version": @"2022-11-28"
@@ -6677,8 +6783,8 @@ static NSString *LCStripQueryMarker(NSString *text) {
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     // Hostile/corrupt-payload caps, mirroring the JSON
     // source path (200 accepted versions, truncated
-    // fields): the fetch window is per_page=30 (100 for
-    // detection), but a cached or proxied payload is not
+    // fields): the fetch window is the shared newest-100
+    // window, but a cached or proxied payload is not
     // bound by that, and every retained release/asset
     // version is copied into snapshots and signatures.
     // Caps count ACCEPTED entries so junk cannot hide real

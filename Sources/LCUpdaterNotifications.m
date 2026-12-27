@@ -108,10 +108,40 @@ void LCUpdaterSetDownloadNotificationTapHandler(
 @interface LCUpdaterNotificationDelegate
     : NSObject <UNUserNotificationCenterDelegate>
 @property (nonatomic, weak, nullable) id<UNUserNotificationCenterDelegate> hostDelegate;
+/// Notifications/responses currently being forwarded to the
+/// host delegate. A chaining delegate on the other side can
+/// form a cycle (theirs chains ours, ours chains theirs);
+/// re-entering with the same notification/response breaks
+/// the cycle instead of recursing to a stack overflow.
+@property (nonatomic, strong) NSMutableSet *forwarding;
 + (instancetype)sharedDelegate;
 @end
 
 @implementation LCUpdaterNotificationDelegate
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _forwarding = [NSMutableSet set];
+    }
+    return self;
+}
+/// YES (and records the object) when forwarding may proceed;
+/// NO when this exact notification/response is already being
+/// forwarded — a delegate cycle re-entering us.
+- (BOOL)beginForwarding:(id)object {
+    @synchronized (self) {
+        if ([self.forwarding containsObject:object]) {
+            return NO;
+        }
+        [self.forwarding addObject:object];
+        return YES;
+    }
+}
+- (void)endForwarding:(id)object {
+    @synchronized (self) {
+        [self.forwarding removeObject:object];
+    }
+}
 + (instancetype)sharedDelegate {
     static LCUpdaterNotificationDelegate *instance;
     static dispatch_once_t once;
@@ -134,14 +164,19 @@ void LCUpdaterSetDownloadNotificationTapHandler(
         UNNotificationPresentationOptionList |
         UNNotificationPresentationOptionSound;
     id<UNUserNotificationCenterDelegate> host = self.hostDelegate;
+    if (host == self) {
+        host = nil;
+    }
     if ([host respondsToSelector:
-            @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:)]) {
+            @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:)] &&
+        [self beginForwarding:notification]) {
         __block BOOL completed = NO;
         [host userNotificationCenter:center
              willPresentNotification:notification
                withCompletionHandler:^(UNNotificationPresentationOptions options) {
             if (!completed) {
                 completed = YES;
+                [self endForwarding:notification];
                 completionHandler(ours ? (options | oursOptions) : options);
             }
         }];
@@ -155,6 +190,12 @@ void LCUpdaterSetDownloadNotificationTapHandler(
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
     didReceiveNotificationResponse:(UNNotificationResponse *)response
              withCompletionHandler:(void (^)(void))completionHandler {
+    if (![self beginForwarding:response]) {
+        // Delegate cycle re-entering us: complete without
+        // re-running the tap handler or forwarding again.
+        completionHandler();
+        return;
+    }
     NSString *identifier = response.notification.request.identifier;
     BOOL downloadTap =
         [identifier hasPrefix:@"LCAppUpdater.download."] &&
@@ -176,6 +217,9 @@ void LCUpdaterSetDownloadNotificationTapHandler(
         });
     }
     id<UNUserNotificationCenterDelegate> host = self.hostDelegate;
+    if (host == self) {
+        host = nil;
+    }
     if ([host respondsToSelector:
             @selector(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:)]) {
         __block BOOL completed = NO;
@@ -184,20 +228,27 @@ void LCUpdaterSetDownloadNotificationTapHandler(
                      withCompletionHandler:^{
             if (!completed) {
                 completed = YES;
+                [self endForwarding:response];
                 completionHandler();
             }
         }];
         return;
     }
+    [self endForwarding:response];
     completionHandler();
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
     openSettingsForNotification:(UNNotification *)notification {
     id<UNUserNotificationCenterDelegate> host = self.hostDelegate;
+    if (host == self) {
+        host = nil;
+    }
     if ([host respondsToSelector:
-            @selector(userNotificationCenter:openSettingsForNotification:)]) {
+            @selector(userNotificationCenter:openSettingsForNotification:)] &&
+        [self beginForwarding:notification]) {
         [host userNotificationCenter:center
             openSettingsForNotification:notification];
+        [self endForwarding:notification];
     }
 }
 @end
@@ -210,11 +261,23 @@ void LCUpdaterInstallUpdateNotificationDelegate(void) {
     if (center.delegate == delegate) {
         return;
     }
-    if (center.delegate != nil) {
-        // Chain the host delegate; never clobber it.
-        delegate.hostDelegate = center.delegate;
+    // Install once, chaining whoever held the slot then.
+    // If another delegate has since taken the slot, it may
+    // already chain us; stealing the slot back and chaining
+    // it in return forms A->B->A, and two such delegates
+    // re-installing on every evaluation ping-pong forever.
+    // The successor owns the slot now — background delivery
+    // is unaffected, and if it chains us we still present.
+    // Only a cleared (nil) slot is reclaimed.
+    static BOOL installedOnce = NO;
+    if (installedOnce && center.delegate != nil) {
+        return;
     }
+    // Chain the host delegate; never clobber it. A nil slot
+    // clears any stale chain from a previous install.
+    delegate.hostDelegate = center.delegate;
     center.delegate = delegate;
+    installedOnce = YES;
 }
 
 /// Shared presentable check: authorized AND a presentation
@@ -666,9 +729,24 @@ static void LCUpdaterRecordFollowNotifiedIdentifier(
 
 static NSDictionary<NSString *, NSDictionary *> *
 LCUpdaterFollowBaselines(void) {
-    return LCUpdaterSanitizedFollowBaselines(
-        [[NSUserDefaults standardUserDefaults]
-            objectForKey:LCUpdaterFollowBaselinesDefaultsKey]);
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id stored = [defaults
+        objectForKey:LCUpdaterFollowBaselinesDefaultsKey];
+    NSDictionary *sanitized =
+        LCUpdaterSanitizedFollowBaselines(stored);
+    if (stored && ![sanitized isEqual:stored]) {
+        // One-time writeback, as in followedApps: oversized
+        // imported fields must not stay in defaults being
+        // re-parsed on every read.
+        if (sanitized.count) {
+            [defaults setObject:sanitized
+                         forKey:LCUpdaterFollowBaselinesDefaultsKey];
+        } else {
+            [defaults removeObjectForKey:
+                LCUpdaterFollowBaselinesDefaultsKey];
+        }
+    }
+    return sanitized;
 }
 
 static void LCUpdaterStoreFollowBaselines(
@@ -1085,6 +1163,15 @@ static NSArray<NSString *> *LCUpdaterBaselineSeedPendingKeys(void);
 static void LCUpdaterStoreBaselineSeedPendingKeys(
     NSArray<NSString *> *keys);
 
+/// Join seed-pending (synchronized, so a relaunch before the
+/// seeding snapshot keeps the entry).
+static void LCUpdaterJoinBaselineSeedPending(NSString *key) {
+    LCUpdaterStoreBaselineSeedPendingKeys(
+        LCUpdaterFollowSeedPendingKeysAfterManualFollow(
+            LCUpdaterBaselineSeedPendingKeys(), key, YES));
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
 void LCUpdaterSeedFollowBaselineForBundleIdentifier(
     NSString *bundleIdentifier) {
     NSString *key = LCUpdaterFollowBundleKey(bundleIdentifier);
@@ -1106,13 +1193,19 @@ void LCUpdaterSeedFollowBaselineForBundleIdentifier(
         // untrusted — and seed from the post-restore
         // snapshot like a restored follow. Synchronized so
         // a relaunch before that refresh keeps the entry.
-        LCUpdaterStoreBaselineSeedPendingKeys(
-            LCUpdaterFollowSeedPendingKeysAfterManualFollow(
-                LCUpdaterBaselineSeedPendingKeys(), key, YES));
-        [[NSUserDefaults standardUserDefaults] synchronize];
+        LCUpdaterJoinBaselineSeedPending(key);
         return;
     }
     if (!snapshot) {
+        // Followed before the first snapshot published: the
+        // current version is unknown, so join seed-pending
+        // like a restored follow instead of leaving no
+        // baseline for the version current at follow time to
+        // alert against once a source lists it.
+        if (LCUpdaterFollowManualFollowJoinsSeedPending(
+                NO, NO, NO, NO)) {
+            LCUpdaterJoinBaselineSeedPending(key);
+        }
         return;
     }
     // Seed even when installed: the policy only applies the
@@ -1151,11 +1244,18 @@ void LCUpdaterSeedFollowBaselineForBundleIdentifier(
     LCUpdaterFollowSourceVersion *newest =
         selection.newestSeedableDownloadable;
     if (!newest) {
-        if (selection.newestDownloadable) {
-            LCUpdaterStoreBaselineSeedPendingKeys(
-                LCUpdaterFollowSeedPendingKeysAfterManualFollow(
-                    LCUpdaterBaselineSeedPendingKeys(), key, YES));
-            [[NSUserDefaults standardUserDefaults] synchronize];
+        // Cache/error-only downloadable, absent, and
+        // cache/error-only locked are all "current version
+        // unknown": join seed-pending so the first known
+        // version seeds as the floor. Only present-but-locked
+        // in a fetched payload stays out — that fetched
+        // answer means the version alerts once unlocking
+        // makes it downloadable.
+        if (LCUpdaterFollowManualFollowJoinsSeedPending(
+                YES, NO, selection.newestDownloadable != nil,
+                selection
+                    .presentWithoutDownloadableInFetchedPayload)) {
+            LCUpdaterJoinBaselineSeedPending(key);
         }
         return;
     }
@@ -1208,11 +1308,24 @@ static NSArray<NSString *> *LCUpdaterBaselineSeedPendingKeys(void) {
         return @[];
     }
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id entry in (NSArray *)stored) {
         NSString *key = LCUpdaterFollowBundleKey(entry);
-        if (key && ![keys containsObject:key]) {
+        // Same caps the policy layer enforces on write: a
+        // crafted store cannot make every evaluation walk an
+        // unbounded pending list.
+        if (key.length && key.length <= 256 &&
+            ![seen containsObject:key]) {
+            [seen addObject:key];
             [keys addObject:key];
+            if (keys.count >= 1000) {
+                break;
+            }
         }
+    }
+    if (![keys isEqual:stored]) {
+        // Canonicalize/cap on disk once (see baselines).
+        LCUpdaterStoreBaselineSeedPendingKeys(keys);
     }
     return keys;
 }
@@ -1220,6 +1333,10 @@ static NSArray<NSString *> *LCUpdaterBaselineSeedPendingKeys(void) {
 static void LCUpdaterStoreBaselineSeedPendingKeys(
     NSArray<NSString *> *keys) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (keys.count > 1000) {
+        keys = [keys subarrayWithRange:
+            NSMakeRange(keys.count - 1000, 1000)];
+    }
     if (keys.count) {
         [defaults setObject:keys forKey:LCUpdaterFollowBaselineSeedPendingDefaultsKey];
     } else {
@@ -2130,12 +2247,13 @@ static void LCUpdaterEvaluateUpdateNotificationNow(void) {
     __block NSArray<NSString *> *visibleAppIdentifiers =
         LCUpdaterOrdinaryVisibleAppIdentifiers(candidates,
                                                followedApps);
-    NSArray<NSString *> *tweakIdentifiers =
+    __block NSArray<NSString *> *tweakIdentifiers =
         [[LCUpdaterTweakManager sharedManager]
             availableTweakUpdateIdentifiers];
-    LCUpdaterSelfUpdateInfo *plugin =
+    __block LCUpdaterSelfUpdateInfo *plugin =
         [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
-    BOOL pluginUpdate = plugin.isNewer && plugin.version.length;
+    __block BOOL pluginUpdate =
+        plugin.isNewer && plugin.version.length;
     __block NSMutableArray<NSString *> *visibleIdentifiers =
         [visibleAppIdentifiers mutableCopy];
     [visibleIdentifiers addObjectsFromArray:tweakIdentifiers];
@@ -2146,7 +2264,7 @@ static void LCUpdaterEvaluateUpdateNotificationNow(void) {
     // Pending includes source-only candidates, unavailable
     // (locked) ones too, so pruning keeps their ordinary seen
     // marks while they are current or merely locked.
-    NSMutableArray<NSString *> *pendingIdentifiers =
+    __block NSMutableArray<NSString *> *pendingIdentifiers =
         [LCUpdaterPendingAppIdentifiers(candidates) mutableCopy];
     [pendingIdentifiers addObjectsFromArray:tweakIdentifiers];
     if (pluginUpdate) {
@@ -2257,31 +2375,55 @@ static void LCUpdaterEvaluateUpdateNotificationNow(void) {
                     BOOL ignoredChanged =
                         LCUpdaterRefreshCandidateIgnoredState(
                             candidates);
+                    if (followsChanged) {
+                        kNotificationEvaluationPending = YES;
+                    }
                     if (followsChanged || ignoredChanged) {
-                        if (followsChanged) {
-                            kNotificationEvaluationPending = YES;
-                        }
                         visibleAppIdentifiers =
                             LCUpdaterOrdinaryVisibleAppIdentifiers(
                                 candidates, currentFollowedApps);
-                        visibleIdentifiers =
-                            [visibleAppIdentifiers mutableCopy];
-                        [visibleIdentifiers
-                            addObjectsFromArray:tweakIdentifiers];
-                        if (pluginUpdate) {
-                            [visibleIdentifiers addObject:
-                                LCUpdaterPluginUpdateIdentifier(
-                                    plugin.version)];
-                        }
-                        ordinaryShouldNotify =
-                            LCUpdaterShouldNotifyOrdinarySetWithFollowNotified(
-                                LCUpdaterNotifyUpdatesEnabled(),
-                                visibleIdentifiers,
-                                LCUpdaterOrdinarySeenIdentifiers(),
-                                LCUpdaterFollowNotifiedIdentifiers());
-                        ordinaryBody = ordinaryBodyForVisibleApps(
-                            visibleAppIdentifiers);
                     }
+                    // The tweak/plugin legs are recomputed
+                    // unconditionally, like follow/ignored: a
+                    // tweak update installed away (or a plugin
+                    // check landing) during the settings /
+                    // priority-post window must not leave the
+                    // ordinary body counting a vanished update,
+                    // nor mark a just-appeared plugin version
+                    // seen without announcing it.
+                    tweakIdentifiers =
+                        [[LCUpdaterTweakManager sharedManager]
+                            availableTweakUpdateIdentifiers];
+                    plugin = [LCUpdaterSelfUpdate
+                        sharedUpdater].latestInfo;
+                    pluginUpdate =
+                        plugin.isNewer && plugin.version.length;
+                    visibleIdentifiers =
+                        [visibleAppIdentifiers mutableCopy];
+                    [visibleIdentifiers
+                        addObjectsFromArray:tweakIdentifiers];
+                    pendingIdentifiers =
+                        [LCUpdaterPendingAppIdentifiers(candidates)
+                            mutableCopy];
+                    [pendingIdentifiers
+                        addObjectsFromArray:tweakIdentifiers];
+                    if (pluginUpdate) {
+                        NSString *pluginIdentifier =
+                            LCUpdaterPluginUpdateIdentifier(
+                                plugin.version);
+                        [visibleIdentifiers
+                            addObject:pluginIdentifier];
+                        [pendingIdentifiers
+                            addObject:pluginIdentifier];
+                    }
+                    ordinaryShouldNotify =
+                        LCUpdaterShouldNotifyOrdinarySetWithFollowNotified(
+                            LCUpdaterNotifyUpdatesEnabled(),
+                            visibleIdentifiers,
+                            LCUpdaterOrdinarySeenIdentifiers(),
+                            LCUpdaterFollowNotifiedIdentifiers());
+                    ordinaryBody = ordinaryBodyForVisibleApps(
+                        visibleAppIdentifiers);
                     if (!ordinaryShouldNotify) {
                         LCUpdaterFinishNotificationEvaluation();
                         return;

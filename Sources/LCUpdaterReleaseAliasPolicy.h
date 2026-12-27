@@ -14,7 +14,16 @@ NS_ASSUME_NONNULL_BEGIN
 /// reintroduced #32); a later
 /// proven install of the same asset overwrites the record and
 /// extends the expiry (a repack's new actual version/build is what
-/// must be suppressed, not the first one seen). A proven install
+/// must be suppressed, not the first one seen). A record made
+/// while the actual build was unknown carries no actualBuild
+/// and matches only an installed app whose build is likewise
+/// unknown: a known installed build may be a different build
+/// of the same version, which the unknown-build record proves
+/// nothing about (this also governs pre-existing no-build
+/// records — no migration, they simply stop matching known
+/// builds). Re-recording with an unreadable build never
+/// downgrades a live record that knows the build for the same
+/// actual version. A proven install
 /// whose actual version and build equal the declared ones clears
 /// the record; actual == declared with a different build records
 /// that build instead. Legacy records without source/asset/expiry

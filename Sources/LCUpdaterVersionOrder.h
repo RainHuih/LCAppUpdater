@@ -39,8 +39,11 @@ FOUNDATION_EXPORT BOOL LCUpdaterVersionMatchesInstalled(NSString * _Nullable ver
 /// suffix is dropped entirely ("20a" and "20b" are both "20"),
 /// because the comparator ignores it. A suffix carrying
 /// punctuation outside the comparator's separator set keeps its
-/// exact trimmed spelling (lowercased when non-numeric), so
-/// crafted components neither collide nor change shape.
+/// exact spelling lowercased with separator edges trimmed —
+/// the comparator's own dirty-suffix shape — over the same
+/// normalized numeric components, so "1.0-Beta!", "v1.00-beta!"
+/// and "1.0--beta!" are one identity and distinct dirty
+/// suffixes never collide.
 FOUNDATION_EXPORT NSString *LCUpdaterVersionCanonicalComponent(
     NSString * _Nullable value, BOOL isBuild);
 

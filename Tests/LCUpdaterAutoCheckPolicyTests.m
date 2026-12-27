@@ -120,6 +120,47 @@ int main(void) {
         failures += LCExpect(LCUpdaterSelfUpdateCheckShouldStart(YES, NO, YES, 1),
                              @"channel-flip re-run always starts");
 
+        // Unconfirmed attempt resolution: a previous process's
+        // attempt inside the retry window is interrupted
+        // (retry after the delay, not a full interval), past
+        // it counts as completed, and this process's own
+        // attempt always counts as checked at its start.
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(
+                86400, [now dateByAddingTimeInterval:-60], now, NO) ==
+                LCUpdaterAutoCheckAttemptInterrupted,
+            @"previous-process attempt inside retry window interrupted");
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(
+                86400, [now dateByAddingTimeInterval:-899], now, NO) ==
+                LCUpdaterAutoCheckAttemptInterrupted,
+            @"attempt at 899s still interrupted");
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(
+                86400, [now dateByAddingTimeInterval:-900], now, NO) ==
+                LCUpdaterAutoCheckAttemptConfirmed,
+            @"attempt past retry window counts completed");
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(
+                86400, [now dateByAddingTimeInterval:-60], now, YES) ==
+                LCUpdaterAutoCheckAttemptConfirmed,
+            @"own-process attempt counts checked");
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(86400, nil, now, NO) ==
+                LCUpdaterAutoCheckAttemptNone,
+            @"no attempt marker resolves none");
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(
+                LCUpdaterAutoCheckManualInterval,
+                [now dateByAddingTimeInterval:-60], now, NO) ==
+                LCUpdaterAutoCheckAttemptConfirmed,
+            @"manual attempt counts checked, no auto retry");
+        failures += LCExpect(
+            LCUpdaterAutoCheckResolveAttempt(
+                86400, [now dateByAddingTimeInterval:60], now, NO) ==
+                LCUpdaterAutoCheckAttemptConfirmed,
+            @"future attempt (clock skew) counts checked");
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;

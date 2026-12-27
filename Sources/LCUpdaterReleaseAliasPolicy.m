@@ -677,6 +677,34 @@ NSDictionary *LCUpdaterReleaseAliasDictionaryRecording(
         }
         return [result copy];
     }
+    // A re-record whose actual build could not be read must
+    // not downgrade a live record that already knows the
+    // build for this same actual version: dropping it would
+    // stop the alias matching the very install it was
+    // recorded from (known build vs unknown-build record).
+    // Expired records were swept above, so anything left in
+    // `result` is live.
+    NSString *preservedBuild = nil;
+    if (!actualBuildClean.length) {
+        for (NSString *existingKey in
+             @[key, legacyKey ?: @""]) {
+            id existing = result[existingKey];
+            if (![existing isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSString *existingVersion =
+                LCUpdaterAliasCleanVersion(
+                    ((NSDictionary *)existing)[@"actualVersion"]);
+            NSString *existingBuild =
+                LCUpdaterAliasCleanField(
+                    ((NSDictionary *)existing)[@"actualBuild"]);
+            if ([existingVersion isEqualToString:actual] &&
+                existingBuild.length) {
+                preservedBuild = existingBuild;
+                break;
+            }
+        }
+    }
     if (legacyKey.length && ![legacyKey isEqualToString:key]) {
         // Supersede the pre-normalization spelling's record.
         [result removeObjectForKey:legacyKey];
@@ -688,8 +716,10 @@ NSDictionary *LCUpdaterReleaseAliasDictionaryRecording(
     // only record uniquely attributed proven installs.)
     NSMutableDictionary *record = [NSMutableDictionary dictionary];
     record[@"actualVersion"] = actual;
-    if (actualBuildClean.length) {
-        record[@"actualBuild"] = actualBuildClean;
+    NSString *recordBuild = actualBuildClean.length
+        ? actualBuildClean : preservedBuild;
+    if (recordBuild.length) {
+        record[@"actualBuild"] = recordBuild;
     }
     record[@"recordedAt"] = @(now);
     record[@"expiresAt"] = @(now + LCUpdaterReleaseAliasLifetime);
@@ -731,8 +761,20 @@ BOOL LCUpdaterReleaseAliasDictionaryMatches(
     }
     NSString *recordedBuild = LCUpdaterAliasCleanField(
         ((NSDictionary *)record)[@"actualBuild"]);
-    if (!recordedBuild.length) return YES;
     NSString *build = LCUpdaterAliasCleanField(installedBuild);
+    if (!recordedBuild.length) {
+        // Recorded with the actual build unknown (no
+        // actualBuild field — including every pre-existing
+        // record written that way): it proves the installed
+        // version only while the installed build is equally
+        // unknown. A known installed build might be a
+        // different build of the same version (rollback,
+        // sideload, same-tag repack), and an unknown build on
+        // one side proves nothing about the other — matching
+        // any build here suppressed that update effectively
+        // forever (100-year record life).
+        return !build.length;
+    }
     return build.length && [build isEqualToString:recordedBuild];
 }
 /// Parse a length-prefixed alias key back into its fields

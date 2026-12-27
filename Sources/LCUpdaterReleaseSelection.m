@@ -32,6 +32,19 @@ static BOOL LCRSBool(id value) {
     return NO;
 }
 
+/// A04: a malformed (non-NSNumber/NSString) prerelease value
+/// reads as prerelease, never stable — every selector shares
+/// this, so a crafted payload cannot slip a prerelease into
+/// the stable channel through one selector's private parse.
+static BOOL LCRSPrerelease(NSDictionary *release) {
+    id value = release[@"prerelease"];
+    if (value && ![value isKindOfClass:[NSNumber class]] &&
+        ![value isKindOfClass:[NSString class]]) {
+        return YES;
+    }
+    return LCRSBool(value);
+}
+
 static BOOL LCRSIsRelease(NSDictionary *release) {
     if (![release isKindOfClass:[NSDictionary class]]) { return NO; }
     id draft = release[@"draft"];
@@ -177,10 +190,7 @@ LCUpdaterReleaseSelection * _Nullable LCUpdaterSelectReleaseForDylib(
         selection.releaseJSON = release;
         selection.asset = asset;
         selection.assetName = LCRSString(asset[@"name"]) ?: wanted;
-        selection.prerelease = release[@"prerelease"] &&
-            ![release[@"prerelease"] isKindOfClass:[NSNumber class]] &&
-            ![release[@"prerelease"] isKindOfClass:[NSString class]]
-            ? YES : LCRSBool(release[@"prerelease"]);
+        selection.prerelease = LCRSPrerelease(release);
         NSString *tag = LCRSString(release[@"tag_name"]);
         if (!selection.prerelease) {
             if (LCRSIsNewerTag(tag, bestStableTag)) { newestStable = selection; bestStableTag = tag; }
@@ -217,10 +227,7 @@ LCUpdaterReleaseSelection * _Nullable LCUpdaterSelectReleaseForTweakAsset(
         selection.releaseJSON = release;
         selection.asset = asset;
         selection.assetName = LCRSString(asset[@"name"]) ?: assetName;
-        selection.prerelease = release[@"prerelease"] &&
-            ![release[@"prerelease"] isKindOfClass:[NSNumber class]] &&
-            ![release[@"prerelease"] isKindOfClass:[NSString class]]
-            ? YES : LCRSBool(release[@"prerelease"]);
+        selection.prerelease = LCRSPrerelease(release);
         NSString *tag = LCRSString(release[@"tag_name"]);
         if (!selection.prerelease) {
             if (LCRSIsNewerTag(tag, bestStableTag)) { newestStable = selection; bestStableTag = tag; }
@@ -245,7 +252,7 @@ LCUpdaterReleaseSelection * _Nullable LCUpdaterSelectNewestRelease(
         if (!LCRSIsRelease(release)) {
             continue;
         }
-        BOOL prerelease = LCRSBool(release[@"prerelease"]);
+        BOOL prerelease = LCRSPrerelease(release);
         if (prerelease && !includePrereleases) {
             continue;
         }

@@ -23,6 +23,35 @@ static NSString *LCUpdaterFollowTrimmedName(id value) {
     return trimmed.length ? trimmed : nil;
 }
 
+/// Store-field length caps, matching the shapes the writers
+/// produce (source versions are capped at 128 upstream, names
+/// and bundle IDs far below 256): a crafted backup/sync entry
+/// with megabyte strings must not bloat defaults or every
+/// followedApps parse. Oversized identity fields drop rather
+/// than truncate — a truncated version/build/bundle key is a
+/// different identity, not a shorter spelling of the same one.
+static const NSUInteger kFollowMaxBundleKeyLength = 256;
+static const NSUInteger kFollowMaxAppNameLength = 256;
+static const NSUInteger kFollowMaxVersionLength = 128;
+static const NSUInteger kFollowMaxSeedPendingKeys = 1000;
+
+static NSString *LCUpdaterFollowTrimmedNameCapped(id value,
+                                                  NSUInteger maxLength) {
+    if (![value isKindOfClass:[NSString class]] ||
+        [(NSString *)value length] > maxLength + 1024) {
+        // The slack only absorbs whitespace padding; beyond it
+        // the trimmed value cannot fit either, and trimming a
+        // megabyte string just to reject it is wasted work.
+        return nil;
+    }
+    NSString *trimmed = LCUpdaterFollowTrimmedName(value);
+    return trimmed.length <= maxLength ? trimmed : nil;
+}
+
+static BOOL LCUpdaterFollowBundleKeyFitsStore(NSString *key) {
+    return key.length && key.length <= kFollowMaxBundleKeyLength;
+}
+
 /// Keys of a raw store in a deterministic order (canonical key,
 /// then original spelling) so case-variant dedupe never depends
 /// on dictionary enumeration order.
@@ -92,19 +121,21 @@ LCUpdaterSanitizedFollowedApps(id raw) {
         [NSMutableDictionary dictionary];
     for (id rawKey in LCUpdaterFollowSortedRawKeys(store)) {
         NSString *key = LCUpdaterFollowBundleKey(rawKey);
-        if (!key) {
+        if (!LCUpdaterFollowBundleKeyFitsStore(key)) {
             continue;
         }
         id entry = store[rawKey];
         NSString *name = nil;
         NSArray<NSString *> *sourceRepos = @[];
         if ([entry isKindOfClass:[NSDictionary class]]) {
-            name = LCUpdaterFollowTrimmedName(
-                ((NSDictionary *)entry)[@"appName"]);
+            name = LCUpdaterFollowTrimmedNameCapped(
+                ((NSDictionary *)entry)[@"appName"],
+                kFollowMaxAppNameLength);
             sourceRepos = LCUpdaterFollowSanitizedSourceRepos(
                 ((NSDictionary *)entry)[@"sourceRepos"]);
         } else if ([entry isKindOfClass:[NSString class]]) {
-            name = LCUpdaterFollowTrimmedName(entry);
+            name = LCUpdaterFollowTrimmedNameCapped(
+                entry, kFollowMaxAppNameLength);
         } else {
             // Malformed entry (number/array/null): dropped, never
             // resurrected as a nameless follow.
@@ -229,17 +260,24 @@ LCUpdaterSanitizedFollowBaselines(id raw) {
     for (id rawKey in LCUpdaterFollowSortedRawKeys(store)) {
         NSString *key = LCUpdaterFollowBundleKey(rawKey);
         id entry = store[rawKey];
-        if (!key ||
+        if (!LCUpdaterFollowBundleKeyFitsStore(key) ||
             ![entry isKindOfClass:[NSDictionary class]]) {
             continue;
         }
-        NSString *version = LCUpdaterFollowTrimmedName(
-            ((NSDictionary *)entry)[@"version"]);
+        NSString *version = LCUpdaterFollowTrimmedNameCapped(
+            ((NSDictionary *)entry)[@"version"],
+            kFollowMaxVersionLength);
         if (!version) {
             continue;
         }
-        NSString *build = LCUpdaterFollowTrimmedName(
-            ((NSDictionary *)entry)[@"build"]);
+        id rawBuild = ((NSDictionary *)entry)[@"build"];
+        NSString *build = LCUpdaterFollowTrimmedNameCapped(
+            rawBuild, kFollowMaxVersionLength);
+        if (!build && LCUpdaterFollowTrimmedName(rawBuild)) {
+            // Present but oversized: dropping only the build
+            // would widen the floor to the whole version.
+            continue;
+        }
         NSDictionary *baseline = build
             ? @{@"version": version, @"build": build}
             : @{@"version": version};
@@ -344,7 +382,8 @@ static NSArray<NSString *> *LCUpdaterCanonicalBundleKeys(
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id entry in bundleKeys ?: @[]) {
         NSString *key = LCUpdaterFollowBundleKey(entry);
-        if (key && ![seen containsObject:key]) {
+        if (LCUpdaterFollowBundleKeyFitsStore(key) &&
+            ![seen containsObject:key]) {
             [seen addObject:key];
             [keys addObject:key];
         }
@@ -430,7 +469,8 @@ LCUpdaterFollowSeedPendingKeysRemovingBundleKeys(
     NSMutableArray<NSString *> *result = [NSMutableArray array];
     for (NSString *key in
          LCUpdaterCanonicalBundleKeys(pendingKeys)) {
-        if (![removing containsObject:key]) {
+        if (![removing containsObject:key] &&
+            result.count < kFollowMaxSeedPendingKeys) {
             [result addObject:key];
         }
     }
@@ -462,7 +502,8 @@ LCUpdaterFollowSeedPendingKeysStillAwaitingSeed(
                 hasBaseline = YES;
             }
         }
-        if (followed && !hasBaseline) {
+        if (followed && !hasBaseline &&
+            result.count < kFollowMaxSeedPendingKeys) {
             [result addObject:key];
         }
     }
@@ -479,21 +520,56 @@ NSArray<NSArray<NSString *> *> *LCUpdaterRestoreBindingPairs(
     return snapshotStale ? @[] : (bindingPairs ?: @[]);
 }
 
+BOOL LCUpdaterFollowManualFollowJoinsSeedPending(
+    BOOL hasSnapshot,
+    BOOL hasSeedableDownloadable,
+    BOOL hasDownloadable,
+    BOOL presentWithoutDownloadableInFetchedPayload) {
+    if (!hasSnapshot) {
+        // Nothing is known about the current version yet.
+        return YES;
+    }
+    if (hasSeedableDownloadable) {
+        return NO; // the caller seeds the baseline now
+    }
+    if (hasDownloadable) {
+        // Known only from a cache/error payload: seeding it
+        // could floor below the version current at follow
+        // time and alert for that version on the first fetch.
+        return YES;
+    }
+    // Nothing downloadable: present-but-locked in a fetched
+    // payload is a fetched answer (never joins — the version
+    // alerts once unlocking makes it downloadable); absent,
+    // cache-only or error-only is still unknown, so the first
+    // known version must seed instead of alerting.
+    return !presentWithoutDownloadableInFetchedPayload;
+}
+
 NSArray<NSString *> *
 LCUpdaterFollowSeedPendingKeysAfterManualFollow(
     NSArray<NSString *> * _Nullable pendingKeys,
     NSString * _Nullable bundleIdentifier,
-    BOOL snapshotPredatesDeferredRestore) {
+    BOOL baselineUnknown) {
     NSMutableArray<NSString *> *result =
         [LCUpdaterCanonicalBundleKeys(pendingKeys) mutableCopy];
-    if (!snapshotPredatesDeferredRestore) {
+    if (result.count > kFollowMaxSeedPendingKeys) {
+        [result removeObjectsInRange:
+            NSMakeRange(0, result.count -
+                            kFollowMaxSeedPendingKeys)];
+    }
+    if (!baselineUnknown) {
         return [result copy];
     }
-    // The snapshot predates the restored configuration, so
-    // its version must not seed the baseline: wait for the
-    // post-restore snapshot like a restored follow.
+    // The baseline cannot seed now (see the header): wait
+    // for a snapshot that knows the current version, like a
+    // restored follow.
     NSString *key = LCUpdaterFollowBundleKey(bundleIdentifier);
-    if (key && ![result containsObject:key]) {
+    if (LCUpdaterFollowBundleKeyFitsStore(key) &&
+        ![result containsObject:key]) {
+        if (result.count >= kFollowMaxSeedPendingKeys) {
+            [result removeObjectAtIndex:0];
+        }
         [result addObject:key];
     }
     return [result copy];
@@ -678,9 +754,12 @@ static NSDictionary *LCUpdaterNewestBaselineEntry(
     NSArray<NSDictionary *> *entries) {
     NSDictionary *newest = nil;
     for (NSDictionary *entry in entries ?: @[]) {
-        NSString *version =
-            LCUpdaterFollowTrimmedName(entry[@"version"]);
-        if (!version) {
+        NSString *version = LCUpdaterFollowTrimmedNameCapped(
+            entry[@"version"], kFollowMaxVersionLength);
+        if (!version ||
+            (!LCUpdaterFollowTrimmedNameCapped(
+                 entry[@"build"], kFollowMaxVersionLength) &&
+             LCUpdaterFollowTrimmedName(entry[@"build"]))) {
             continue;
         }
         if (!newest ||
@@ -696,9 +775,10 @@ static NSDictionary *LCUpdaterNewestBaselineEntry(
     if (!newest) {
         return nil;
     }
-    NSString *version =
-        LCUpdaterFollowTrimmedName(newest[@"version"]);
-    NSString *build = LCUpdaterFollowTrimmedName(newest[@"build"]);
+    NSString *version = LCUpdaterFollowTrimmedNameCapped(
+        newest[@"version"], kFollowMaxVersionLength);
+    NSString *build = LCUpdaterFollowTrimmedNameCapped(
+        newest[@"build"], kFollowMaxVersionLength);
     return build ? @{@"version": version, @"build": build}
                  : @{@"version": version};
 }
@@ -723,10 +803,14 @@ LCUpdaterFollowBaselinesByApplyingBaseline(
         }
     }
     NSString *proposedVersion =
-        LCUpdaterFollowTrimmedName(version);
-    if (proposedVersion) {
-        NSString *proposedBuild =
-            LCUpdaterFollowTrimmedName(buildVersion);
+        LCUpdaterFollowTrimmedNameCapped(
+            version, kFollowMaxVersionLength);
+    NSString *proposedBuild =
+        LCUpdaterFollowTrimmedNameCapped(
+            buildVersion, kFollowMaxVersionLength);
+    if (proposedVersion &&
+        (proposedBuild ||
+         !LCUpdaterFollowTrimmedName(buildVersion))) {
         [entries addObject:proposedBuild
             ? @{@"version": proposedVersion,
                 @"build": proposedBuild}

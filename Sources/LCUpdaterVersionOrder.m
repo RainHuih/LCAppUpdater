@@ -221,22 +221,30 @@ NSString *LCUpdaterVersionCanonicalComponent(NSString *value,
     }
     if (!components.count) {
         // Non-numeric component ("Beta01"): the whole text is
-        // the suffix. Clean spellings tokenize like a suffix;
-        // dirty ones keep their lowercased exact spelling.
-        return LCUpdaterSuffixIsClean(body)
-            ? LCUpdaterCanonicalSuffix(body)
-            : text.lowercaseString;
+        // the suffix, canonicalized exactly as the comparator
+        // canonicalizes it — clean spellings tokenize, dirty
+        // ones keep their lowercased exact spelling with
+        // separator edges trimmed, and a version's "+..."
+        // build metadata is dropped (already stripped from
+        // `rest` above; here the whole body is the rest).
+        return LCUpdaterCanonicalSuffix(isBuild ? body : rest);
     }
     if (isBuild) {
         // The comparator ignores a numeric build's suffix
         // entirely ("20a" == "20b" == "20"), so identity must
         // too, or the respelling re-alerts.
         rest = @"";
-    } else if (rest.length && !LCUpdaterSuffixIsClean(rest)) {
-        // Crafted punctuation in a version suffix: exact
-        // trimmed spelling, never a collapsed identity.
-        return text;
     }
+    // A dirty version suffix falls through to the normalized
+    // components + canonical suffix below: the comparator
+    // lowercases it and trims its separator edges, and the
+    // numeric part de-zeroes / drops trailing zeros / drops
+    // the "v" prefix, so "1.0-Beta!", "v1.00-beta!" and
+    // "1.0--beta!+meta" are one identity exactly as they are
+    // one ordering. Returning the raw text here made each
+    // respelling re-alert. Distinct dirty suffixes stay
+    // distinct: the canonical suffix keeps their exact
+    // (lowercased) punctuation.
     NSUInteger minimum = isBuild ? 1 : 2;
     while (components.count > minimum &&
            [components.lastObject isEqualToString:@"0"]) {

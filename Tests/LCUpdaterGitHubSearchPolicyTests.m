@@ -606,6 +606,39 @@ int main(void) {
                 @"merge tag fill, junk releases unchecked");
         }
 
+        // Owner cap is GitHub's 39 (the bind/reload cap), repo
+        // cap 100: a 40-100 char owner must not be shown as a
+        // bindable candidate, a 100-char repo still parses.
+        {
+            NSString *owner39 = [@"" stringByPaddingToLength:39
+                withString:@"a" startingAtIndex:0];
+            NSString *owner40 = [@"" stringByPaddingToLength:40
+                withString:@"a" startingAtIndex:0];
+            NSString *repo100 = [@"" stringByPaddingToLength:100
+                withString:@"b" startingAtIndex:0];
+            NSString *repo101 = [@"" stringByPaddingToLength:101
+                withString:@"b" startingAtIndex:0];
+            failures += LCExpect(
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    LCItem(owner39, repo100, nil, 1, nil, NO, NO),
+                    LCUpdaterGitHubMatchViaTopic) != nil &&
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    LCItem(owner40, @"repo", nil, 1, nil, NO, NO),
+                    LCUpdaterGitHubMatchViaTopic) == nil &&
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    LCItem(@"alice", repo101, nil, 1, nil, NO, NO),
+                    LCUpdaterGitHubMatchViaTopic) == nil,
+                @"owner cap 39 and repo cap 100 at candidate parse");
+            failures += LCExpect(
+                LCUpdaterGitHubExactRepoFromInput(
+                    [NSString stringWithFormat:@"%@/repo", owner39]) != nil &&
+                LCUpdaterGitHubExactRepoFromInput(
+                    [NSString stringWithFormat:@"%@/repo", owner40]) == nil &&
+                LCUpdaterGitHubExactRepoFromInput(
+                    [NSString stringWithFormat:@"alice/%@", repo101]) == nil,
+                @"owner cap 39 and repo cap 100 at exact-repo parse");
+        }
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;
