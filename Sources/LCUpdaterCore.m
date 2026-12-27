@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterCore.h"
+#import "LCUpdaterHostAppsPolicy.h"
 #import "LCUpdaterAppDownloads.h"
 #import "LCUpdaterDisplayPolicy.h"
 #import "LCUpdaterAutoCheckPolicy.h"
@@ -383,28 +384,34 @@ NSString *LCUpdaterHomePath(void) {
     // expose it; no guard then).
     LCUpdaterLog(@"multiLCStatus=%ld",
                  (long)LCUpdaterMultiLCStatus());
-    // LCAppModel alignment probe (migration doc PR3):
-    // log whether the host exposes apps/hiddenApps and
-    // their counts. Not consumed yet: element shape is
-    // unverified on device, and our installed scan needs
-    // fields (container path, version, hidden state)
-    // the probe must confirm before replacing the scan.
+    // LCAppModel alignment (migration doc PR3): parse host
+    // apps/hiddenApps defensively and log element class +
+    // field hits once; consumption happens in scanInstalledApps
+    // (hidden-state annotation + supplement), scan stays fallback.
     {
         Class helper = objc_getClass("LCUITweakHelper");
         for (NSString *name in @[@"apps", @"hiddenApps"]) {
             SEL sel = NSSelectorFromString(name);
             if (helper && [helper respondsToSelector:sel]) {
-                id value = ((id (*)(id, SEL))objc_msgSend)(
-                    helper, sel);
-                LCUpdaterLog(@"Host %@ probe: class=%@ "
-                             @"count=%ld", name,
-                             NSStringFromClass([value class]),
-                             [value respondsToSelector:
-                                 @selector(count)]
-                                 ? (long)[value count] : -1L);
+                id value = nil;
+                @try {
+                    value = ((id (*)(id, SEL))objc_msgSend)(
+                        helper, sel);
+                } @catch (__unused NSException *exception) {
+                    value = nil;
+                }
+                NSMutableDictionary *stats =
+                    [NSMutableDictionary dictionary];
+                NSArray *records =
+                    LCUpdaterHostAppRecordsFromValue(
+                        value,
+                        [name isEqualToString:@"hiddenApps"],
+                        stats);
+                LCUpdaterLog(@"Host %@ probe: records=%lu "
+                             @"stats=%@", name,
+                             (unsigned long)records.count, stats);
             } else {
-                LCUpdaterLog(@"Host %@ probe: unavailable",
-                             name);
+                LCUpdaterLog(@"Host %@ probe: unavailable", name);
             }
         }
     }

@@ -9,6 +9,7 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterDownloadURLPolicy.h"
 #import "LCUpdaterFollowPolicy.h"
+#import "LCUpdaterHostAppsPolicy.h"
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterNotifications.h"
 #import "LCUpdaterPreferenceStorage.h"
@@ -862,7 +863,161 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return LCIconFromInfo(bundlePath, info);
 }
 
+
+/// Host app-list consumption (migration doc PR3): annotate the
+/// filesystem scan with LCUITweakHelper apps/hiddenApps records
+/// (hidden state), and supplement apps the scan missed (e.g.
+/// dot-prefixed folders) when the host gives an absolute .app
+/// path that is a direct child of an Applications root. Any
+/// shape surprise leaves the scan untouched.
+static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
+                                  NSMutableSet<NSString *> *seen,
+                                  NSArray<NSDictionary *> *roots) {
+    Class helper = objc_getClass("LCUITweakHelper");
+    if (!helper) {
+        return;
+    }
+    NSMutableArray<LCUpdaterHostAppRecord *> *records =
+        [NSMutableArray array];
+    NSMutableDictionary *stats = [NSMutableDictionary dictionary];
+    for (NSString *name in @[@"apps", @"hiddenApps"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (![helper respondsToSelector:sel]) {
+            continue;
+        }
+        id value = nil;
+        @try {
+            value = ((id (*)(id, SEL))objc_msgSend)(helper, sel);
+        } @catch (__unused NSException *exception) {
+            value = nil;
+        }
+        NSMutableDictionary *one = [NSMutableDictionary dictionary];
+        [records addObjectsFromArray:
+            LCUpdaterHostAppRecordsFromValue(
+                value, [name isEqualToString:@"hiddenApps"], one)];
+        stats[name] = one;
+    }
+    if (!records.count) {
+        return;
+    }
+    // Log shape once per distinct signature, not per scan.
+    static NSString *lastSignature = nil;
+    NSString *signature = [NSString stringWithFormat:@"%@",
+        stats];
+    @synchronized ([LCUpdaterService class]) {
+        if (![signature isEqualToString:lastSignature]) {
+            lastSignature = [signature copy];
+            LCUpdaterLog(@"Host apps consumed: records=%lu stats=%@",
+                         (unsigned long)records.count, stats);
+        }
+    }
+    // Bundle-id uniqueness for the non-strict fallback.
+    NSMutableDictionary<NSString *, NSNumber *> *bundleCounts =
+        [NSMutableDictionary dictionary];
+    for (LCInstalledApp *app in list) {
+        bundleCounts[app.bundleIdentifier] =
+            @([bundleCounts[app.bundleIdentifier] integerValue] + 1);
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (LCUpdaterHostAppRecord *record in records) {
+        LCInstalledApp *match = nil;
+        for (LCInstalledApp *app in list) {
+            if (LCUpdaterHostRecordMatchesInstalled(
+                    record, app.bundleIdentifier, app.folderName,
+                    app.bundlePath)) {
+                match = app;
+                break;
+            }
+        }
+        if (!match && record.bundleIdentifier.length &&
+            [bundleCounts[record.bundleIdentifier] integerValue] == 1) {
+            for (LCInstalledApp *app in list) {
+                if ([app.bundleIdentifier
+                        isEqualToString:record.bundleIdentifier]) {
+                    match = app;
+                    break;
+                }
+            }
+        }
+        if (match) {
+            if (record.hidden || record.hasHiddenValue) {
+                match.isHidden = record.hidden;
+            }
+            continue;
+        }
+        // Supplement: only an absolute .app path directly under
+        // a known Applications root, not already scanned.
+        NSString *path = record.bundlePath;
+        if (!path.length || ![path hasSuffix:@".app"]) {
+            continue;
+        }
+        NSString *canonical =
+            path.stringByStandardizingPath
+                .stringByResolvingSymlinksInPath;
+        if ([seen containsObject:canonical]) {
+            continue;
+        }
+        BOOL shared = NO;
+        BOOL underRoot = NO;
+        for (NSDictionary *rootInfo in roots) {
+            NSString *root = rootInfo[@"path"];
+            if ([path.stringByDeletingLastPathComponent
+                    isEqualToString:root] ||
+                [canonical.stringByDeletingLastPathComponent
+                    isEqualToString:
+                        root.stringByStandardizingPath
+                            .stringByResolvingSymlinksInPath]) {
+                underRoot = YES;
+                shared = [rootInfo[@"shared"] boolValue];
+                break;
+            }
+        }
+        BOOL isDir = NO;
+        if (!underRoot ||
+            ![fm fileExistsAtPath:path isDirectory:&isDir] || !isDir) {
+            continue;
+        }
+        NSDictionary *info = LCReadPlistDictionaryCapped(
+            [path stringByAppendingPathComponent:@"Info.plist"],
+            NULL);
+        if (!LCSafeDictionary(info)) {
+            continue;
+        }
+        NSString *bundle = record.bundleIdentifier.length
+            ? record.bundleIdentifier
+            : LCSafeString(info[@"CFBundleIdentifier"]);
+        if (!bundle.length) {
+            continue;
+        }
+        LCInstalledApp *app = [[LCInstalledApp alloc] init];
+        app.displayName = record.displayName.length
+            ? record.displayName
+            : (LCSafeString(info[@"CFBundleDisplayName"]).length
+                ? LCSafeString(info[@"CFBundleDisplayName"])
+                : path.lastPathComponent
+                      .stringByDeletingPathExtension);
+        app.bundleIdentifier = bundle;
+        app.version = record.version.length
+            ? record.version
+            : (LCSafeString(info[@"CFBundleShortVersionString"])
+                   .length
+                ? LCSafeString(info[@"CFBundleShortVersionString"])
+                : @"Unknown");
+        app.buildVersion = LCSafeString(info[@"CFBundleVersion"]);
+        app.folderName = path.lastPathComponent;
+        app.bundlePath = path;
+        app.isShared = shared;
+        app.isHidden = record.hidden;
+        app.icon = LCLoadAppIcon(path, info);
+        [seen addObject:canonical];
+        [list addObject:app];
+        LCUpdaterLog(@"Host apps supplemented: %@ (%@)",
+                     app.displayName, app.bundleIdentifier);
+    }
+}
+
 #pragma mark - Installed apps
+
 
 - (NSArray<LCInstalledApp *> *)scanInstalledApps {
     NSMutableArray<LCInstalledApp *> *list = [NSMutableArray array];
@@ -943,6 +1098,7 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
             [list addObject:app];
         }
     }
+    LCApplyHostAppRecords(list, seen, roots);
     [list sortUsingComparator:^NSComparisonResult(LCInstalledApp *a, LCInstalledApp *b) {
         NSComparisonResult r = [a.displayName localizedStandardCompare:b.displayName];
         if (r != NSOrderedSame) {
