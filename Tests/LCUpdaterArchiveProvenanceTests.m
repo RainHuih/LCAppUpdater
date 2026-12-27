@@ -205,6 +205,62 @@ int main(void) {
             isEqualToString:
             @"https://example.com/apps/monkey/app.ipa"],
         @"non-credential path segments untouched");
+    // A3-07: empty segments must not clear the keyword
+    // state — /unlock//SECRET/ persisted the secret.
+    NSString *pathEmptySeg = LCUpdaterCanonicalArchiveURLString(
+        [NSURL URLWithString:
+            @"https://example.com/unlock//FAKESECRET9/app.ipa"]);
+    NSString *pathEmptySegs = LCUpdaterCanonicalArchiveURLString(
+        [NSURL URLWithString:
+            @"https://example.com/token///FAKESECRET10/app.ipa"]);
+    failures += LCCheck(
+        ![pathEmptySeg containsString:@"FAKESECRET9"] &&
+        [pathEmptySeg containsString:@"__lc_path_sha256="] &&
+        ![pathEmptySegs containsString:@"FAKESECRET10"] &&
+        [LCUpdaterCanonicalArchiveURLStringFromString(pathEmptySeg)
+            isEqualToString:pathEmptySeg],
+        @"A3-07 empty segment does not bypass path redaction");
+    // A3-11: non-"://" credential shapes never persist
+    // verbatim as source keys or binding values; plain
+    // identities pass through untouched.
+    NSDictionary *opaqueBinding = LCUpdaterSanitizedFreshAppBinding(@{
+        @"kind": @"json",
+        @"url": @"//user:FAKEPASS11@example.com/apps.json?sig=FAKESECRET11",
+        @"sourceName": @"//user:FAKEPASS11@example.com/apps.json",
+        @"appName": @"App",
+        @"nested": @{@"mirror": @"/unlock/FAKESECRET12/app.ipa",
+                     @"note": @"token=FAKESECRET13",
+                     @"plain": @"owner/repo"},
+    });
+    NSString *opaqueText = [opaqueBinding description];
+    failures += LCCheck(
+        ![opaqueText containsString:@"FAKEPASS11"] &&
+        ![opaqueText containsString:@"FAKESECRET11"] &&
+        ![opaqueText containsString:@"FAKESECRET12"] &&
+        ![opaqueText containsString:@"FAKESECRET13"] &&
+        [opaqueBinding[@"sourceName"] isEqualToString:@"example.com"] &&
+        [opaqueBinding[@"nested"][@"plain"]
+            isEqualToString:@"owner/repo"] &&
+        [LCUpdaterSanitizedAppBinding(opaqueBinding)
+            isEqualToDictionary:opaqueBinding],
+        @"A3-11 protocol-relative/relative/assignment binding scrubbed");
+    failures += LCCheck(
+        ![LCUpdaterNormalizedFreshSourceKey(
+              @"//example.com/unlock/FAKESECRET14/apps.json")
+            containsString:@"FAKESECRET14"] &&
+        ![LCUpdaterNormalizedFreshSourceKey(
+              @"example.com/apps.json?sig=FAKESECRET15")
+            containsString:@"FAKESECRET15"] &&
+        ![LCUpdaterNormalizedFreshSourceKey(
+              @"https:example.com/unlock/FAKESECRET16/apps.json")
+            containsString:@"FAKESECRET16"] &&
+        ![LCUpdaterNormalizedFreshSourceKey(@"token:FAKESECRET17")
+            containsString:@"FAKESECRET17"] &&
+        [LCUpdaterNormalizedFreshSourceKey(@"owner/repo")
+            isEqualToString:@"owner/repo"] &&
+        [LCUpdaterNormalizedFreshSourceKey(@"example.com/apps.json")
+            isEqualToString:@"example.com/apps.json"],
+        @"A3-11 opaque source keys hashed, plain keys untouched");
 
     failures += LCCheck([LCUpdaterGitHubSourceKey(@"Owner/Repo")
                             isEqualToString:@"gh:owner/repo"] &&
@@ -1520,12 +1576,27 @@ int main(void) {
                 @"recover.part"];
         LCWriteData(staged, @"OLD_BACKUP");
         NSURL *committed = nil;
-        [recoverStore commitStagedFileAtPath:staged
-                                    identity:identity
-                                declaredSize:nil
-                              declaredSHA256:nil
-                                    finalURL:&committed
-                                       error:nil];
+        NSError *recoverCommitError = nil;
+        BOOL recoverCommitted =
+            [recoverStore commitStagedFileAtPath:staged
+                                        identity:identity
+                                    declaredSize:nil
+                                  declaredSHA256:nil
+                                        finalURL:&committed
+                                           error:&recoverCommitError];
+        // Setup proof: the index must describe OLD_BACKUP
+        // before the crash simulation, or the recovery
+        // assertion below tests nothing.
+        failures += LCCheck(
+            recoverCommitted &&
+            [LCPersistedRecord(recoverStorage,
+                               @"recoverIndex",
+                               slot)[@"actualSHA256"]
+                isEqualToString:LCSHA256(
+                    [@"OLD_BACKUP"
+                        dataUsingEncoding:
+                            NSUTF8StringEncoding])],
+            @"commit-backup setup index describes backup");
         NSString *otherBackup = [recoverDir
             stringByAppendingPathComponent:
                 [NSString stringWithFormat:
@@ -1539,6 +1610,8 @@ int main(void) {
                                         expectedSHA256:nil];
         failures += LCCheck(
             [LCReadText(slotPath) isEqualToString:@"OLD_BACKUP"] &&
+            ![[NSFileManager defaultManager]
+                fileExistsAtPath:backupPath] &&
             [[NSFileManager defaultManager]
                 fileExistsAtPath:otherBackup],
             @"commit-backup restores only indexed backup");

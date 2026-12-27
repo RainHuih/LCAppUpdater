@@ -129,6 +129,35 @@ int main(void) {
         CHECK([LCUpdaterLogRedactedLine(@"version 1.5.25", nil, nil)
                   isEqualToString:@"version 1.5.25"],
               @"plain line untouched");
+        // B3-M3 unified table: sig / bare key / signature
+        // (X-Amz-Signature) / unlockCode / lowercase bearer.
+        CHECK([LCUpdaterLogRedactedLine(@"sig=FAKEVALUE1 end", nil, nil)
+                  isEqualToString:@"sig=*** end"] &&
+              [LCUpdaterLogRedactedLine(@"key=FAKEVALUE2 end", nil, nil)
+                  isEqualToString:@"key=*** end"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"dl https://h.example/a?X-Amz-Signature=FAKEVALUE3&x=1",
+                  nil, nil)
+                  isEqualToString:
+                      @"dl https://h.example/a?X-Amz-Signature=***&x=1"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"unlockCode=FAKEVALUE4 end", nil, nil)
+                  isEqualToString:@"unlockCode=*** end"] &&
+              [LCUpdaterLogRedactedLine(@"bearer FAKEVALUE5 end", nil, nil)
+                  isEqualToString:@"*** end"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"{\"sig\": \"FAKEVALUE6\", \"key\": \"FAKEVALUE7\", "
+                  @"\"unlockCode\": \"FAKEVALUE8\"}", nil, nil)
+                  isEqualToString:
+                      @"{\"sig\": \"***\", \"key\": \"***\", "
+                      @"\"unlockCode\": \"***\"}"],
+              @"B3-M3 sig/key/signature/unlockCode/bearer redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"signal=keep1 monkey=keep2 keyboard=keep3 author=Jane",
+                  nil, nil)
+                  isEqualToString:
+                      @"signal=keep1 monkey=keep2 keyboard=keep3 author=Jane"],
+              @"B3-M3 lookalike assignments preserved");
         // Trimming: fits / exact fit keep everything.
         NSData *log = [@"aaaa\nbbbb\ncccc\ndddd\n"
             dataUsingEncoding:NSUTF8StringEncoding];

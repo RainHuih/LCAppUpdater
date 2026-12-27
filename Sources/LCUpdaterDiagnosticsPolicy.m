@@ -128,20 +128,29 @@ static NSString *LCDiagnosticsCredentialNamePattern(void) {
            @"login|sms|one[_-]?time)[_-]?code|udid)s?(?:[._-][A-Za-z0-9]+)*";
 }
 
-/// Scrub object values of credential assignments:
+/// Scrub container values of credential assignments:
 /// {"token":{"value":"leak"}}. The quoted/unquoted passes stop
 /// at the "{" (or eat it alone), leaving every nested member
 /// readable, and a regex cannot balance nested braces — so
 /// find each credential-assignment prefix ending at a "{" and
 /// replace the whole balanced object (quotes and escapes
 /// honoured, so a "}" inside a string does not end it early)
-/// with {***}. An unterminated object (truncated log) scrubs
-/// to end of text: its members are credential material however
-/// much of it survived. Idempotent: {***} re-scrubs to itself.
-static NSString *LCDiagnosticsScrubObjectValues(
+/// with {***} (arrays likewise with [***], B3-m4: the old
+/// array regex stopped at the first ']', so
+/// {"tokens":[["a"],["SECRET"]]} leaked the second
+/// sub-array). An unterminated container (truncated log)
+/// scrubs to end of text: its members are credential
+/// material however much of it survived. Idempotent:
+/// {***} / [***] re-scrub to themselves. Note the depth
+/// counter tracks only the container's own bracket pair;
+/// a mismatched closer of the other kind inside is just
+/// content, and quotes are honoured either way.
+static NSString *LCDiagnosticsScrubContainerValues(
         NSString *text, NSString *prefixPattern,
-        NSRegularExpressionOptions options) {
-    if (![text containsString:@"{"]) {
+        NSRegularExpressionOptions options,
+        unichar open, unichar close, NSString *replacement) {
+    if (![text containsString:
+            [NSString stringWithFormat:@"%C", open]]) {
         return text;
     }
     NSRegularExpression *regex =
@@ -183,9 +192,9 @@ static NSString *LCDiagnosticsScrubObjectValues(
             }
             if (c == '"' || c == '\'') {
                 quote = c;
-            } else if (c == '{') {
+            } else if (c == open) {
                 depth++;
-            } else if (c == '}') {
+            } else if (c == close) {
                 depth--;
                 if (depth == 0) {
                     end = i + 1;
@@ -196,7 +205,7 @@ static NSString *LCDiagnosticsScrubObjectValues(
         }
         [result appendString:[text substringWithRange:
             NSMakeRange(cursor, objectStart - cursor)]];
-        [result appendString:@"{***}"];
+        [result appendString:replacement];
         cursor = end;
         if (!closed) {
             break;
@@ -867,24 +876,32 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // Object values ({"token":{"value":"leak"}}): balanced
     // whole-object replacement, before the passes below can
     // eat the "{" alone and strand the nested members.
-    result = LCDiagnosticsScrubObjectValues(result,
+    result = LCDiagnosticsScrubContainerValues(result,
         [NSString stringWithFormat:
             @"[\"']?[_-]*(?:%@|(?:[A-Za-z0-9]+[_-])*codes?|%@)[\"']?\\s*[:=]\\s*(?=\\{)",
             name, explicitName],
-        NSRegularExpressionCaseInsensitive);
-    result = LCDiagnosticsScrubObjectValues(result,
+        NSRegularExpressionCaseInsensitive, '{', '}', @"{***}");
+    result = LCDiagnosticsScrubContainerValues(result,
         [NSString stringWithFormat:
             @"[\"']?[_-]*(?:%@|[a-z][A-Za-z0-9]*Codes?)[\"']?\\s*[:=]\\s*(?=\\{)",
             camelName],
-        0);
-    // Array values ("tokens": ["a", "b"], "codes": [...]):
-    // the quoted/unquoted passes below stop at the bracket
-    // or first quote and left every element readable.
-    result = LCDiagnosticsReplace(result,
+        0, '{', '}', @"{***}");
+    // Array values ("tokens": ["a", "b"], "codes": [...]): the
+    // quoted/unquoted passes below stop at the bracket or
+    // first quote and left every element readable. Balanced
+    // like objects (B3-m4), for the same three name tables —
+    // the old first-']' regex also missed explicit/camel
+    // names entirely.
+    result = LCDiagnosticsScrubContainerValues(result,
         [NSString stringWithFormat:
-            @"([\"']?[_-]*(?:%@|codes?)[\"']?\\s*[:=]\\s*)\\[[^\\]]*\\]",
-            name],
-        @"$1[***]");
+            @"[\"']?[_-]*(?:%@|(?:[A-Za-z0-9]+[_-])*codes?|%@)[\"']?\\s*[:=]\\s*(?=\\[)",
+            name, explicitName],
+        NSRegularExpressionCaseInsensitive, '[', ']', @"[***]");
+    result = LCDiagnosticsScrubContainerValues(result,
+        [NSString stringWithFormat:
+            @"[\"']?[_-]*(?:%@|[a-z][A-Za-z0-9]*Codes?)[\"']?\\s*[:=]\\s*(?=\\[)",
+            camelName],
+        0, '[', ']', @"[***]");
     // Quoted credential fields, either quote style for the name
     // and the value: "access_token": 'value with spaces'.
     result = LCDiagnosticsReplace(result,

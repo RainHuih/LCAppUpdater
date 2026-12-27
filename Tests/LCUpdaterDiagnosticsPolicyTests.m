@@ -682,6 +682,30 @@ int main(void) {
                   isEqualToString:nestedObject],
               "nested object scrub idempotent");
 
+        // B3-m4: nested arrays scrub whole (balanced), for
+        // snake, explicit and camel credential names; the
+        // old first-']' regex leaked the second sub-array.
+        NSString *nestedArray = LCUpdaterDiagnosticsScrubbedText(
+            @"{\"tokens\":[[\"a\"],[\"FAKEARRAY1\"]],\"x\":2} "
+            @"{\"codes\":[[[\"FAKEARRAY2\"]]]} "
+            @"{\"refreshToken\":[[\"FAKEARRAY3\"]]} "
+            @"{\"author\":[\"Jane\",[\"keepme\"]]}");
+        CHECK(!LCContains(nestedArray, @"FAKEARRAY1") &&
+              !LCContains(nestedArray, @"FAKEARRAY2") &&
+              !LCContains(nestedArray, @"FAKEARRAY3") &&
+              LCContains(nestedArray, @"\"x\":2") &&
+              LCContains(nestedArray, @"Jane") &&
+              LCContains(nestedArray, @"keepme"),
+              "nested array credential values scrubbed whole");
+        CHECK([LCUpdaterDiagnosticsScrubbedText(nestedArray)
+                  isEqualToString:nestedArray],
+              "nested array scrub idempotent");
+        NSString *unterminatedArray =
+            LCUpdaterDiagnosticsScrubbedText(
+                @"log {\"tokens\":[[\"FAKEARRAY4\"");
+        CHECK(!LCContains(unterminatedArray, @"FAKEARRAY4"),
+              "unterminated credential array scrubbed to end");
+
         if (failures) {
             fprintf(stderr, "%d diagnostics policy test(s) failed\n",
                     failures);

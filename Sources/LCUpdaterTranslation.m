@@ -88,6 +88,13 @@ static const NSUInteger kMaxPendingTranslationRequests = 24;
 // identical texts coalesce onto one entry (below) and cache
 // hits never occupy a slot.
 static const NSUInteger kMaxInFlightTopLevelTranslations = 12;
+// Waiters on the one-time disk-cache load: each retains its
+// text + completion, and this queue sat before every other
+// bound (coalesce/top-level/gate), so a first-launch burst
+// retained without limit. Same bound as coalesced waiters;
+// excess fails queue-full like the other caps (auto rows
+// retry on their stamp, manual can re-tap).
+static const NSUInteger kMaxCacheLoadWaiters = 64;
 // Translated-output bounds. The 512 KiB streamed body cap is
 // per response; 48 chunks could still aggregate ~24 MiB of
 // retained/rendered text. A faithful translation of a
@@ -1492,8 +1499,82 @@ static NSDictionary *LCAPIKeyConfigSnapshot(void) {
     return snapshot;
 }
 
+BOOL LCUpdaterTranslationKeychainReadIsRetryable(NSInteger status) {
+    return status != errSecSuccess &&
+           status != errSecItemNotFound;
+}
+
+/// B2-M2: a consented plaintext fallback is not permanent.
+/// On read, retry the Keychain write; on success flip the
+/// marker to keychain and delete the plaintext copy, so it
+/// stops riding UserDefaults/backups. The snapshot value
+/// is re-verified under the capture lock before AND after
+/// the Keychain write (a rotation / direct defaults write
+/// in between must not have its newer fallback deleted or
+/// its marker flipped); on any mismatch or write failure
+/// the fallback stays authoritative and the next memo-miss
+/// read retries. Returns YES only when the plaintext copy
+/// is gone.
+static BOOL LCAttemptFallbackKeyMigration(NSDictionary *snapshot,
+                                          NSString *fallback) {
+    if (!fallback.length) {
+        return NO;
+    }
+    NSString *provider = snapshot[@"provider"];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [LCConfigCaptureLock() lock];
+    BOOL (^stillFallback)(void) = ^BOOL {
+        NSString *current = LCTrimmed([defaults
+            stringForKey:LCFallbackKeyForProvider(provider)]);
+        NSString *marker = LCTrimmed([defaults
+            stringForKey:LCKeyStoreKeyForProvider(provider)]);
+        NSString *bound = LCTrimmed([defaults
+            stringForKey:LCKeyHostKeyForProvider(provider)]);
+        return [current isEqualToString:fallback] &&
+            [LCUpdaterTranslationAuthoritativeKeyStore(
+                marker, current != nil)
+                isEqualToString:@"fallback"] &&
+            [bound ?: @"" isEqualToString:
+                snapshot[@"boundOrigin"] ?: @""];
+    };
+    if (!stillFallback()) {
+        [LCConfigCaptureLock() unlock];
+        return NO;
+    }
+    NSMutableDictionary *query = LCKeychainQueryForAccount(
+        LCKeychainAccountForProvider(provider));
+    NSDictionary *attributes = @{
+        (__bridge id)kSecValueData:
+            [fallback dataUsingEncoding:NSUTF8StringEncoding],
+        (__bridge id)kSecAttrAccessible:
+            (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    };
+    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query,
+                                    (__bridge CFDictionaryRef)attributes);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *item = [query mutableCopy];
+        [item addEntriesFromDictionary:attributes];
+        status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
+    }
+    if (status != errSecSuccess || !stillFallback()) {
+        // Write still failing (or the config moved): the
+        // fallback copy remains authoritative; a Keychain
+        // item written for a moved config stays hidden
+        // behind the fallback marker / origin gate.
+        [LCConfigCaptureLock() unlock];
+        return NO;
+    }
+    [defaults setObject:@"keychain"
+                 forKey:LCKeyStoreKeyForProvider(provider)];
+    [defaults removeObjectForKey:LCFallbackKeyForProvider(provider)];
+    LCInvalidateAPIKeyMemo();
+    [LCConfigCaptureLock() unlock];
+    LCUpdaterLog(@"Translation key migrated UserDefaults -> Keychain");
+    return YES;
+}
+
 static NSString *LCUpdaterTranslationAPIKeyReadUncached(
-    NSDictionary *snapshot);
+    NSDictionary *snapshot, BOOL *outRetryable);
 NSString *LCUpdaterTranslationAPIKeyRead(void) {
     for (NSUInteger attempt = 0; attempt < 3; attempt++) {
         NSDictionary *snapshot = LCAPIKeyConfigSnapshot();
@@ -1517,8 +1598,9 @@ NSString *LCUpdaterTranslationAPIKeyRead(void) {
             return memoized;
         }
         [LCAPIKeyMemoLock() unlock];
-        NSString *key =
-            LCUpdaterTranslationAPIKeyReadUncached(snapshot);
+        BOOL retryable = NO;
+        NSString *key = LCUpdaterTranslationAPIKeyReadUncached(
+            snapshot, &retryable);
         // Freshness re-check: the key provably belongs to
         // the snapshot (parameterized read), but returning
         // it after the config moved on would pair it with
@@ -1531,7 +1613,11 @@ NSString *LCUpdaterTranslationAPIKeyRead(void) {
             continue;
         }
         [LCAPIKeyMemoLock() lock];
-        if (LCAPIKeyMemoGeneration == generation) {
+        // B2-M1: a transient Keychain failure reads as nil
+        // but must not memoize — identity/epoch do not
+        // change on unlock, so a memoized nil reported
+        // "no key" until a config change or restart.
+        if (!retryable && LCAPIKeyMemoGeneration == generation) {
             LCAPIKeyMemoIdentity = identity;
             LCAPIKeyMemoKey = key;
             LCAPIKeyMemoEpoch = epoch;
@@ -1544,7 +1630,10 @@ NSString *LCUpdaterTranslationAPIKeyRead(void) {
     return nil; // config flapping: no key is the safe answer
 }
 static NSString *LCUpdaterTranslationAPIKeyReadUncached(
-        NSDictionary *snapshot) {
+        NSDictionary *snapshot, BOOL *outRetryable) {
+    if (outRetryable) {
+        *outRetryable = NO;
+    }
     NSString *provider = snapshot[@"provider"];
     // Origin gate first: a key is usable only for the exact
     // scheme/host/port/path it was entered for. No binding
@@ -1563,6 +1652,13 @@ static NSString *LCUpdaterTranslationAPIKeyReadUncached(
     if ([snapshot[@"store"] isEqualToString:@"fallback"]) {
         // The last save could not reach the Keychain; the fallback
         // copy is the current key and any Keychain item is stale.
+        // B2-M2: opportunistically migrate it back — consent
+        // covered the downgrade at save time, not plaintext
+        // residence forever. The returned key is the same
+        // either way; a successful migration changes the
+        // identity, so the caller's freshness re-check
+        // re-reads from the Keychain and memoizes that.
+        LCAttemptFallbackKeyMigration(snapshot, fallback);
         return fallback;
     }
     NSMutableDictionary *query = LCKeychainQueryForAccount(
@@ -1582,8 +1678,16 @@ static NSString *LCUpdaterTranslationAPIKeyReadUncached(
     } else if (result) {
         CFRelease(result);
     }
-    if (status != errSecSuccess && status != errSecItemNotFound) {
+    if (LCUpdaterTranslationKeychainReadIsRetryable(status)) {
         LCUpdaterLog(@"Translation key Keychain read failed: %d", (int)status);
+        if (outRetryable) {
+            *outRetryable = YES;
+        }
+    } else if (status == errSecSuccess && outRetryable) {
+        // Item exists but held no usable key (empty/corrupt):
+        // not a definitive "no key" either — do not memoize
+        // the nil over a later repair/rotation.
+        *outRetryable = YES;
     }
     // Keychain is authoritative but unreadable/empty right now.
     // A fallback copy here would be stale (a successful Keychain
@@ -1644,6 +1748,11 @@ LCUpdaterTranslationStoredKeyState
 LCUpdaterTranslationAPIKeyStoredState(void) {
     NSString *provider = LCUpdaterTranslationProvider();
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    // Read first: an origin-matching fallback read migrates
+    // the plaintext copy into the Keychain (B2-M2), and the
+    // state must reflect the post-migration disk, not the
+    // copy that was there a moment ago.
+    BOOL usable = LCUpdaterTranslationAPIKeyRead().length > 0;
     // Any plaintext copy counts, authoritative or stale/legacy:
     // it is on disk in the clear and must stay visible (and
     // clearable) instead of hiding behind a Keychain key.
@@ -1651,7 +1760,6 @@ LCUpdaterTranslationAPIKeyStoredState(void) {
         LCTrimmed([defaults stringForKey:
             LCFallbackKeyForProvider(provider)]).length > 0 ||
         LCTrimmed([defaults stringForKey:kFallbackKey]).length > 0;
-    BOOL usable = LCUpdaterTranslationAPIKeyRead().length > 0;
     if (plaintext) {
         return usable
             ? LCUpdaterTranslationStoredKeyStateUsablePlaintext
@@ -1748,12 +1856,64 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
         for (NSString *candidate in
              LCUpdaterTranslationProviders()) {
             NSDictionary *entry = captured[candidate];
-            NSString *apiKey =
-                LCUpdaterTranslationAPIKeyReadUncached(entry);
-            BOOL hasStored = apiKey.length > 0 ||
+            // ONE authoritative read per provider, deriving
+            // apiKey, storedKeyHash and hasStored from it:
+            // the old shape read the Keychain twice (usable
+            // key, then hash) plus an existence probe, so a
+            // same-origin rotation landing between the reads
+            // produced a mixed snapshot (old apiKey, new
+            // hash, incomplete=NO) that sync could apply
+            // back over the rotation.
+            BOOL fallbackStore =
+                [entry[@"store"] isEqualToString:@"fallback"];
+            NSString *storedKey = nil;
+            OSStatus keychainStatus = errSecItemNotFound;
+            if (fallbackStore) {
+                storedKey = entry[@"fallback"];
+            } else {
+                NSMutableDictionary *query =
+                    LCKeychainQueryForAccount(
+                        LCKeychainAccountForProvider(candidate));
+                query[(__bridge id)kSecReturnData] = @YES;
+                query[(__bridge id)kSecMatchLimit] =
+                    (__bridge id)kSecMatchLimitOne;
+                CFTypeRef result = NULL;
+                keychainStatus = SecItemCopyMatching(
+                    (__bridge CFDictionaryRef)query, &result);
+                if (keychainStatus == errSecSuccess && result) {
+                    NSData *data = CFBridgingRelease(result);
+                    storedKey = [data isKindOfClass:[NSData class]]
+                        ? LCTrimmed([[NSString alloc]
+                              initWithData:data
+                                  encoding:NSUTF8StringEncoding])
+                        : nil;
+                } else if (result) {
+                    CFRelease(result);
+                }
+            }
+            NSString *effectiveOrigin = entry[@"effectiveOrigin"];
+            NSString *boundOrigin = entry[@"boundOrigin"];
+            BOOL originMatches = effectiveOrigin.length &&
+                boundOrigin.length &&
+                [boundOrigin isEqualToString:effectiveOrigin];
+            if (fallbackStore && originMatches &&
+                storedKey.length) {
+                // B2-M2 opportunistic migration, as the
+                // uncached read did: a successful flip moves
+                // the defaults marker/fallback, so the
+                // consistency re-read below retries against
+                // the Keychain store.
+                LCAttemptFallbackKeyMigration(entry, storedKey);
+            }
+            NSString *apiKey = originMatches && storedKey.length
+                ? storedKey : nil;
+            BOOL hasStored = storedKey.length > 0 ||
                 entry[@"fallback"] != nil ||
-                LCKeychainItemExists(
-                    LCKeychainAccountForProvider(candidate));
+                (!fallbackStore &&
+                 keychainStatus != errSecItemNotFound) ||
+                (fallbackStore && !entry[@"fallback"] &&
+                 LCKeychainItemExists(
+                     LCKeychainAccountForProvider(candidate)));
             if (!apiKey.length && hasStored) {
                 incomplete = YES;
             }
@@ -1771,30 +1931,6 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
             // The hash distinguishes rotation (hash changes)
             // from origin recovery of the same key (hash
             // unchanged) without exposing the key.
-            NSString *storedKey = nil;
-            if ([entry[@"store"] isEqualToString:@"fallback"]) {
-                storedKey = entry[@"fallback"];
-            } else {
-                NSMutableDictionary *query =
-                    LCKeychainQueryForAccount(
-                        LCKeychainAccountForProvider(candidate));
-                query[(__bridge id)kSecReturnData] = @YES;
-                query[(__bridge id)kSecMatchLimit] =
-                    (__bridge id)kSecMatchLimitOne;
-                CFTypeRef result = NULL;
-                OSStatus status = SecItemCopyMatching(
-                    (__bridge CFDictionaryRef)query, &result);
-                if (status == errSecSuccess && result) {
-                    NSData *data = CFBridgingRelease(result);
-                    storedKey = [data isKindOfClass:[NSData class]]
-                        ? LCTrimmed([[NSString alloc]
-                              initWithData:data
-                                  encoding:NSUTF8StringEncoding])
-                        : nil;
-                } else if (result) {
-                    CFRelease(result);
-                }
-            }
             if (storedKey.length) {
                 providerEntry[@"storedKeyHash"] =
                     LCUpdaterTranslationCacheKey(
@@ -2576,14 +2712,52 @@ static NSString *LCTruncatedProviderError(NSString *detail) {
     return LCTruncatedText(detail, kMaxProviderErrorCharacters);
 }
 
+NSString *LCUpdaterTranslationScrubbedProviderErrorText(
+        NSString *text, NSArray<NSString *> *secrets) {
+    if (!text.length) {
+        return text ?: @"";
+    }
+    NSString *result = text;
+    for (id secret in secrets ?: @[]) {
+        if (![secret isKindOfClass:[NSString class]] ||
+            [(NSString *)secret length] < 4) {
+            continue;
+        }
+        result = [result stringByReplacingOccurrencesOfString:secret
+                                                   withString:@"***"];
+        // Percent-encoded echo (key in a reflected URL):
+        // encode everything outside the unreserved set.
+        NSString *encoded = [(NSString *)secret
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    @"abcdefghijklmnopqrstuvwxyz0123456789-._~"]];
+        if (encoded.length && ![encoded isEqualToString:secret]) {
+            result = [result
+                stringByReplacingOccurrencesOfString:encoded
+                                          withString:@"***"];
+        }
+    }
+    return result;
+}
+
 /// One provider error metadata field (code/status/type) as
 /// bounded text, or nil. Strings and numbers only (Gemini
 /// sends a numeric code plus a string status; OpenAI sends
 /// string code/type); nested/array values are not detail.
-static NSString *LCProviderErrorField(id value) {
+static NSString *LCProviderErrorField(id value,
+                                      NSArray<NSString *> *secrets) {
     if ([value isKindOfClass:[NSString class]]) {
         NSString *trimmed = LCTrimmed(value);
-        return trimmed ? LCTruncatedText(trimmed, 128) : nil;
+        if (!trimmed) {
+            return nil;
+        }
+        // B2-m4: scrub before the 128-char cut, or a key
+        // straddling it leaks its prefix.
+        return LCTruncatedText(
+            LCUpdaterTranslationScrubbedProviderErrorText(
+                trimmed, secrets),
+            128);
     }
     if ([value isKindOfClass:[NSNumber class]]) {
         return ((NSNumber *)value).stringValue;
@@ -2643,10 +2817,21 @@ static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
     } else {
         return LCLocalized(@"API error");
     }
+    // B2-m4: a provider/gateway error echoing the user's
+    // own key verbatim must not carry it into UI alerts,
+    // breaker storage, or alert coalescing keys. Scrub
+    // every stored key (all providers + legacy) from the
+    // detail and metadata before any truncation.
+    NSArray<NSString *> *ownKeys =
+        LCUpdaterTranslationAllStoredAPIKeys();
+    if (detail) {
+        detail = LCUpdaterTranslationScrubbedProviderErrorText(
+            detail, ownKeys);
+    }
     NSMutableArray<NSString *> *meta = [NSMutableArray array];
     for (NSString *key in @[@"code", @"status", @"type"]) {
-        NSString *value = LCProviderErrorField(fields[key]) ?:
-            LCProviderErrorField(parsed[key]);
+        NSString *value = LCProviderErrorField(fields[key], ownKeys) ?:
+            LCProviderErrorField(parsed[key], ownKeys);
         // A field repeating the message adds nothing.
         if (value.length && ![value isEqualToString:detail]) {
             [meta addObject:[NSString stringWithFormat:
@@ -3392,8 +3577,11 @@ static BOOL LCCacheIsLoaded(void) {
 /// Ensure the disk cache is loaded (off-main), then run
 /// `completion` on the main queue. Concurrent callers share
 /// one load. A clear during the load wins: the loaded
-/// entries are discarded, never resurrected.
-static void LCEnsureCacheLoaded(void (^completion)(void)) {
+/// entries are discarded, never resurrected. Waiters are
+/// bounded (kMaxCacheLoadWaiters): past the cap `reject`
+/// runs on the main queue instead of queueing.
+static void LCEnsureCacheLoaded(void (^completion)(void),
+                                void (^reject)(void)) {
     [LCTranslationCacheLock() lock];
     if (LCCacheLoaded) {
         [LCTranslationCacheLock() unlock];
@@ -3404,6 +3592,14 @@ static void LCEnsureCacheLoaded(void (^completion)(void)) {
     }
     if (!LCCacheLoadWaiters) {
         LCCacheLoadWaiters = [NSMutableArray array];
+    }
+    if (completion &&
+        LCCacheLoadWaiters.count >= kMaxCacheLoadWaiters) {
+        [LCTranslationCacheLock() unlock];
+        if (reject) {
+            dispatch_async(dispatch_get_main_queue(), reject);
+        }
+        return;
     }
     if (completion) {
         [LCCacheLoadWaiters addObject:[completion copy]];
@@ -3515,7 +3711,7 @@ static void LCStoreTranslation(NSString *text, NSString *targetLanguage,
         // file): deliver without caching.
         [LCTranslationCacheLock() unlock];
         if (!LCCacheIsLoaded()) {
-            LCEnsureCacheLoaded(nil);
+            LCEnsureCacheLoaded(nil, nil);
         }
         return;
     }
@@ -3752,7 +3948,14 @@ NSDictionary *LCUpdaterTranslationRequestBody(
         LCIsOpenAIReasoningModel(model)) {
         // Reasoning models: no temperature (only the default
         // is accepted), max_completion_tokens not max_tokens.
-        body[@"max_completion_tokens"] = @4096;
+        // Reasoning tokens count against that budget (same
+        // as Gemini below): low effort plus a doubled budget
+        // keeps one request per chunk instead of truncating
+        // into billed split-retries. A model/gateway that
+        // rejects reasoning_effort downgrades by stripping
+        // it (remembered per config below).
+        body[@"reasoning_effort"] = @"low";
+        body[@"max_completion_tokens"] = @8192;
     } else if (LCIsGeminiModel(model)) {
         // Gemini thinking counts against max_tokens: at the
         // ordinary 4096 budget a reasoning-heavy chunk reports
@@ -4175,26 +4378,6 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
             @"Translation configuration changed"));
         return;
     }
-    NSDictionary *body = LCBodyWithChunk(
-        LCApplyDowngradeShape(configFingerprint, bodyTemplate),
-        chunk);
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:endpoint];
-    request.HTTPMethod = @"POST";
-    request.timeoutInterval = 120;
-    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [request setValue:[@"Bearer " stringByAppendingString:apiKey]
-        forHTTPHeaderField:@"Authorization"];
-    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body
-                                                       options:0 error:nil];
-    if (!request.HTTPBody.length) {
-        // Serialization failed (e.g. a field still carrying
-        // an unencodable character): fail invalid instead
-        // of sending an empty POST the provider would bill
-        // or reject as a malformed request. No slot taken,
-        // no breaker trip.
-        completion(nil, LCLocalized(@"Invalid response"));
-        return;
-    }
     // Breaker already open (an earlier/concurrent row hit an
     // account error): fail fast, no slot, no request.
     NSString *breakerMessage =
@@ -4257,6 +4440,31 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
     if (queuedBreaker) {
         LCReleaseTranslationSlot();
         completion(nil, queuedBreaker);
+        return;
+    }
+    // Body/request built at the actual start, not at entry:
+    // a chunk that queued in the gate must pick up a
+    // downgrade shape another row proved (and remembered
+    // before freeing its slot) while it waited, instead of
+    // re-paying the rejected shape it was queued with.
+    NSDictionary *body = LCBodyWithChunk(
+        LCApplyDowngradeShape(configFingerprint, bodyTemplate),
+        chunk);
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:endpoint];
+    request.HTTPMethod = @"POST";
+    request.timeoutInterval = 120;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [request setValue:[@"Bearer " stringByAppendingString:apiKey]
+        forHTTPHeaderField:@"Authorization"];
+    request.HTTPBody = [NSJSONSerialization dataWithJSONObject:body
+                                                       options:0 error:nil];
+    if (!request.HTTPBody.length) {
+        // Serialization failed (e.g. a field still carrying
+        // an unencodable character): fail invalid instead
+        // of sending an empty POST the provider would bill
+        // or reject as a malformed request. No breaker trip.
+        LCReleaseTranslationSlot();
+        completion(nil, LCLocalized(@"Invalid response"));
         return;
     }
     // Chunk start for the breaker success-clear gate: only a
@@ -4575,12 +4783,26 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
         finish(nil, LCLocalized(@"Nothing to translate"));
         return;
     }
+    // Length before the cache-load queue too: a waiter
+    // retains its text, so an over-limit input must never
+    // enqueue (the check below stays as the backstop for
+    // the loaded path). Nothing over the limit was ever
+    // stored, so no cache hit is lost.
+    if (!LCUpdaterTranslationTextWithinLimit(text)) {
+        finish(nil, [NSString stringWithFormat:
+            LCLocalized(@"Text is too long to translate (%lu character limit)"),
+            (unsigned long)kMaxTranslationCharacters]);
+        return;
+    }
     if (!LCCacheIsLoaded()) {
         // First translation this launch: load the cache file
         // off-main, then re-enter (config captured after the
         // load, cache hit still served, nothing billed).
         LCEnsureCacheLoaded(^{
             LCUpdaterTranslateText(text, targetLanguage, completion);
+        }, ^{
+            finish(nil, LCLocalized(
+                @"Translation queue is full, try again later"));
         });
         return;
     }

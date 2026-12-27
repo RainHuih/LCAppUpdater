@@ -136,6 +136,10 @@
                                                text:nil
                                  autocapitalization:UITextAutocapitalizationTypeNone];
         _codeField.returnKeyType = UIReturnKeyDone;
+        // E-m11: an unconsumed unlock code is a credential;
+        // never show it in clear (shoulder-surfing / screenshot),
+        // matching the Sync password field.
+        _codeField.secureTextEntry = YES;
         [rows addObject:_udidField];
         [rows addObject:_codeField];
     }
@@ -303,8 +307,12 @@
     // recovery check instead of redeeming. Without an HTTPS
     // unlock address only that blank-code check is available,
     // so a typed code disables Unlock until cleared.
-    BOOL hasUDID =
-        [_udidField.text stringByTrimmingCharactersInSet:space].length > 0;
+    // E-m12: enable only for a VALID UDID. Enabling on any
+    // non-empty text dismissed the card before the caller's
+    // UDIDIsValid check ran, losing the pasted code on a
+    // format typo; now the card (and code) stay until fixed.
+    BOOL hasUDID = LCUpdaterUDIDIsValid(
+        [_udidField.text stringByTrimmingCharactersInSet:space]);
     BOOL hasCode =
         [_codeField.text stringByTrimmingCharactersInSet:space].length > 0;
     _unlockButton.enabled = hasUDID &&
@@ -337,6 +345,18 @@
 }
 - (void)unlockTapped {
     if (_resolved || !_unlockButton.enabled) {
+        return;
+    }
+    if (self.showsFields && !LCUpdaterUDIDIsValid(
+            [_udidField.text stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]])) {
+        // Defense in depth (fieldChanged already gates the
+        // button): refuse in place, never dismiss-and-lose
+        // the entered code (E-m12).
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"That UDID does not look valid. Check it and try again."),
+            LCUpdaterToastStyleWarning);
+        [_udidField becomeFirstResponder];
         return;
     }
     _resolved = YES;

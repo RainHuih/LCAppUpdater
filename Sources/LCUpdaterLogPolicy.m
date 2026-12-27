@@ -32,14 +32,14 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
               @"$1***"],
             // JSON fields: "token": "value" (either quote
             // style), including compound names.
-            @[@"(?i)([\"'][^\"'\\r\\n]*(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|session[_-]?id|udid)[^\"'\\r\\n]*[\"']\\s*:\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*\\2",
+            @[@"(?i)([\"'](?:[^\"'\\r\\n]*(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|session[_-]?id|udid|signature|unlock[_-]?code)[^\"'\\r\\n]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key)(?:[_-][A-Za-z0-9]+)*)[\"']\\s*:\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*\\2",
               @"$1$2***$2"],
             // URL userinfo: scheme://user:pass@host.
             @[@"\\b([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s@]+@",
               @"$1***@"],
             @[@"(//)[^/\\s@]+@", @"$1***@"],
             // Bare credential shapes.
-            @[@"Bearer\\s+\\S+", @"***"],
+            @[@"(?i)\\bBearer\\s+\\S+", @"***"],
             @[@"sk-[A-Za-z0-9_-]{8,}", @"***"],
             @[@"gh[pousr]_[A-Za-z0-9]{8,}", @"***"],
             @[@"github_pat_[A-Za-z0-9_]{8,}", @"***"],
@@ -54,10 +54,16 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
             // above: \b before the bare core never matched
             // inside a compound, so those values leaked.
             // Bare "code" stays standalone-only, so decode=/
-            // barcode= assignments stay readable.
-            @[@"(?i)\\b([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential)[A-Za-z0-9_-]*|code)(\\s*[:=]\\s*)([\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
+            // barcode= assignments stay readable. B3-M3:
+            // sig / bare key join as separator-bounded
+            // components (signal=/monkey= stay readable),
+            // signature (X-Amz-Signature) and unlockCode as
+            // compound cores, Bearer case-insensitive — the
+            // Diagnostics table already covered all of
+            // these; the log table did not.
+            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential|signature|unlock[_-]?code)[A-Za-z0-9_-]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key)(?:[_-][A-Za-z0-9]+)*|code))(\\s*[:=]\\s*)([\\\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
               @"$1$2$3***$3"],
-            @[@"(?i)\\b([A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential)[A-Za-z0-9_-]*|code)(\\s*[:=]\\s*)[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
+            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential|signature|unlock[_-]?code)[A-Za-z0-9_-]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key)(?:[_-][A-Za-z0-9]+)*|code))(\\s*[:=]\\s*)[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
               @"$1$2***"],
             // E-mail addresses.
             @[@"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",

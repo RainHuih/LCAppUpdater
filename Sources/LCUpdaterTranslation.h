@@ -285,6 +285,27 @@ NSString * _Nullable LCUpdaterTranslationOriginForBaseURL(
 NSString *LCUpdaterTranslationAuthoritativeKeyStore(
     NSString * _Nullable marker, BOOL fallbackPresent);
 
+/// Whether a Keychain read status is transient (locked
+/// device, entitlement, …) rather than a definitive
+/// "no item": errSecSuccess and errSecItemNotFound are
+/// definitive, everything else is retryable. A retryable
+/// nil must never be memoized as "no key" (B2-M1) — the
+/// next read retries, so unlocking recovers without a
+/// config change or restart. Status is OSStatus passed
+/// as NSInteger so this header needs no Security import.
+BOOL LCUpdaterTranslationKeychainReadIsRetryable(NSInteger status);
+
+/// Provider error text with every one of `secrets` (the
+/// user's own stored API keys) replaced by "***", exact
+/// and percent-encoded spellings, secrets shorter than 4
+/// characters ignored. Applied before truncation, so a
+/// key straddling the length cap cannot leak its prefix
+/// (B2-m4: a gateway echoing the full key in its error
+/// message must not reach UI/breaker/alert storage).
+NSString *LCUpdaterTranslationScrubbedProviderErrorText(
+    NSString * _Nullable text,
+    NSArray<NSString *> * _Nullable secrets);
+
 /// Normalized chat-completions endpoint for a base URL (adds
 /// /chat/completions unless already present; nil when invalid:
 /// non-http(s), no host, or userinfo/query/fragment present).

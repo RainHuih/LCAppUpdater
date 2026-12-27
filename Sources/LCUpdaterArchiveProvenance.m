@@ -205,8 +205,14 @@ static NSString *LCUpdaterRedactCanonicalPath(
             result = [cleanParts componentsJoinedByString:@";"];
         }
         [out addObject:result];
-        previousWasKeyword =
-            LCUpdaterPathSegmentIsCredentialKeyword(segment);
+        // A3-07: an empty segment must not clear the keyword
+        // state — /unlock//SECRET/ otherwise persisted the
+        // secret in clear, bypassed by a single extra slash.
+        // The next non-empty segment is still the value.
+        if (segment.length) {
+            previousWasKeyword =
+                LCUpdaterPathSegmentIsCredentialKeyword(segment);
+        }
     }
     return [out componentsJoinedByString:@"/"];
 }
@@ -426,6 +432,173 @@ NSString *LCUpdaterCanonicalArchiveURLStringFromString(NSString *string) {
     return LCUpdaterCanonicalArchiveURLStringFromPersistedString(string);
 }
 
+
+/// A3-11: credential-bearing strings WITHOUT "://" — the
+/// sanitizers below used to return them verbatim, persisting
+/// protocol-relative (//user:pass@host/…), opaque-scheme
+/// (https:host/unlock/…, token:…), relative-path
+/// (/unlock/<secret>/…) and bare assignment (…?sig=…)
+/// credentials in clear. Detection is deliberately narrow:
+/// plain names, bundle ids, owner/repo and schemeless
+/// host/path identities carry none of these shapes and pass
+/// through untouched.
+static BOOL LCUpdaterOpaqueStringCarriesCredentials(NSString *text) {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) {
+        return NO;
+    }
+    NSString *lower = trimmed.lowercaseString;
+    if ([lower hasPrefix:@"bearer "] ||
+        [lower containsString:@" bearer "]) {
+        return YES;
+    }
+    // Credential assignment anywhere: token=…, ?sig=…,
+    // #access_token=…, ;unlockCode=… (name judged by the
+    // same keyword table as path segments).
+    NSCharacterSet *separators = [NSCharacterSet
+        characterSetWithCharactersInString:@"&;?# \t"];
+    for (NSString *pair in
+         [trimmed componentsSeparatedByCharactersInSet:separators]) {
+        NSRange eq = [pair rangeOfString:@"="];
+        if (eq.location != NSNotFound && eq.location > 0 &&
+            eq.location + 1 < pair.length) {
+            NSString *name = [pair substringToIndex:eq.location];
+            // Last path component of the name (host/token=…).
+            name = [name componentsSeparatedByString:@"/"].lastObject;
+            if (LCUpdaterPathSegmentIsCredentialKeyword(name)) {
+                return YES;
+            }
+        }
+    }
+    // Path-carried: a credential keyword segment followed by
+    // a non-empty value segment (empty segments skipped,
+    // mirroring the A3-07 redaction rule).
+    NSArray<NSString *> *segments =
+        [trimmed componentsSeparatedByString:@"/"];
+    for (NSUInteger i = 0; i < segments.count; i++) {
+        if (!LCUpdaterPathSegmentIsCredentialKeyword(segments[i])) {
+            continue;
+        }
+        for (NSUInteger j = i + 1; j < segments.count; j++) {
+            if ([segments[j] length]) {
+                return YES;
+            }
+        }
+    }
+    // Userinfo shape: user:pass@host (a bare e-mail has no
+    // colon before the @ and is not a credential).
+    NSRange at = [trimmed rangeOfString:@"@"];
+    if (at.location != NSNotFound && at.location > 0) {
+        NSString *beforeAt = [trimmed substringToIndex:at.location];
+        if ([beforeAt containsString:@":"] &&
+            ![beforeAt containsString:@"/"]) {
+            return YES;
+        }
+    }
+    // Opaque scheme: scheme:rest with no "//". Known URL
+    // schemes are URL-shaped whatever follows; any other
+    // scheme counts only when the scheme itself names a
+    // credential or the rest carries @/?/#/= structure
+    // (so "gh:owner/repo"-style identities and prose
+    // "note: text" stay untouched — gh: is validated by
+    // its own entry point before reaching here).
+    NSRange colon = [trimmed rangeOfString:@":"];
+    if (colon.location != NSNotFound && colon.location > 0 &&
+        colon.location + 1 < trimmed.length) {
+        NSString *scheme =
+            [trimmed substringToIndex:colon.location].lowercaseString;
+        NSCharacterSet *schemeChars = [NSCharacterSet
+            characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyz0123456789+-."];
+        BOOL schemeShaped =
+            [scheme rangeOfCharacterFromSet:
+                [schemeChars invertedSet]].location == NSNotFound &&
+            scheme.length >= 2;
+        if (schemeShaped) {
+            static NSSet<NSString *> *urlSchemes;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                urlSchemes = [NSSet setWithArray:@[
+                    @"http", @"https", @"ftp", @"ws", @"wss",
+                    @"file", @"mailto", @"data", @"blob",
+                    @"git", @"ssh"]];
+            });
+            NSString *rest =
+                [trimmed substringFromIndex:colon.location + 1];
+            if ([urlSchemes containsObject:scheme] ||
+                LCUpdaterPathSegmentIsCredentialKeyword(scheme) ||
+                [rest rangeOfCharacterFromSet:
+                    [NSCharacterSet characterSetWithCharactersInString:
+                        @"@?#="]].location != NSNotFound) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+/// Already-hashed opaque form (idempotent re-sanitize).
+static BOOL LCUpdaterIsHashedOpaqueString(NSString *text) {
+    NSString *prefix = @"invalid-url-sha256:";
+    if (![text hasPrefix:prefix]) {
+        return NO;
+    }
+    NSString *candidate = [text substringFromIndex:prefix.length];
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdef"];
+    return candidate.length == 64 &&
+        [candidate rangeOfCharacterFromSet:
+            [hex invertedSet]].location == NSNotFound;
+}
+
+static NSString *LCUpdaterHashedOpaqueString(NSString *text) {
+    if (LCUpdaterIsHashedOpaqueString(text)) {
+        return text;
+    }
+    NSString *digest = LCUpdaterArchiveHexDigest(text);
+    return digest.length
+        ? [@"invalid-url-sha256:" stringByAppendingString:digest]
+        : @"";
+}
+
+/// Canonical form for the two non-"://" URL shapes that have
+/// one: protocol-relative //host/… and opaque http(s):host/…
+/// (read as https/http respectively, so userinfo/query/path
+/// credentials hash exactly like the "://" form). Nil for
+/// every other shape — callers hash those whole.
+static NSString *LCUpdaterCanonicalOpaqueURLString(NSString *text,
+                                                   BOOL fresh) {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *candidate = nil;
+    if ([trimmed hasPrefix:@"//"]) {
+        candidate = [@"https:" stringByAppendingString:trimmed];
+    } else {
+        for (NSString *scheme in @[@"https", @"http"]) {
+            NSString *prefix = [scheme stringByAppendingString:@":"];
+            if ([trimmed.lowercaseString hasPrefix:prefix]) {
+                NSString *rest =
+                    [trimmed substringFromIndex:prefix.length];
+                while ([rest hasPrefix:@"/"]) {
+                    rest = [rest substringFromIndex:1];
+                }
+                if (rest.length) {
+                    candidate = [NSString stringWithFormat:
+                        @"%@://%@", scheme, rest];
+                }
+                break;
+            }
+        }
+    }
+    if (!candidate) {
+        return nil;
+    }
+    return fresh
+        ? LCUpdaterCanonicalArchiveURLStringFromFreshString(candidate)
+        : LCUpdaterCanonicalArchiveURLStringFromPersistedString(candidate);
+}
+
 NSString *LCUpdaterGitHubSourceKey(NSString *fullName) {
     if (![fullName isKindOfClass:[NSString class]]) {
         return nil;
@@ -498,6 +671,17 @@ static NSString *LCUpdaterNormalizedSourceKeyInternal(
         // persisted identity verbatim.
         NSString *digest = LCUpdaterArchiveHexDigest(trimmed);
         return digest.length ? [@"invalid-url-sha256:" stringByAppendingString:digest] : nil;
+    }
+    // A3-11: protocol-relative / opaque / relative-path /
+    // bare-assignment credentials have no "://" yet must
+    // never persist verbatim as a source identity.
+    NSString *opaque = LCUpdaterCanonicalOpaqueURLString(trimmed, fresh);
+    if (opaque.length) {
+        return opaque;
+    }
+    if (LCUpdaterOpaqueStringCarriesCredentials(trimmed)) {
+        NSString *hashed = LCUpdaterHashedOpaqueString(trimmed);
+        return hashed.length ? hashed : nil;
     }
     return trimmed;
 }
@@ -707,6 +891,16 @@ BOOL LCUpdaterBindingMatchesSource(NSDictionary *binding,
 static NSString *LCUpdaterSanitizedBindingString(NSString *text,
                                                  BOOL fresh) {
     if ([text rangeOfString:@"://"].location == NSNotFound) {
+        // A3-11: no "://" is not proof of no credential
+        // (//user:pass@host, /unlock/<secret>/, ?sig=…).
+        NSString *opaque =
+            LCUpdaterCanonicalOpaqueURLString(text, fresh);
+        if (opaque.length) {
+            return opaque;
+        }
+        if (LCUpdaterOpaqueStringCarriesCredentials(text)) {
+            return LCUpdaterHashedOpaqueString(text);
+        }
         return text;
     }
     NSString *canonical = fresh
@@ -820,6 +1014,18 @@ static id LCUpdaterSanitizedBindingValue(id value, NSUInteger depth,
 static NSString *LCUpdaterSanitizedBindingSourceName(
     NSString *sourceName, BOOL fresh) {
     if ([sourceName rangeOfString:@"://"].location == NSNotFound) {
+        // A3-11: a display name carrying credentials in a
+        // non-"://" shape reduces to its host (protocol-
+        // relative / opaque http(s)) or to nothing, never
+        // to the verbatim string.
+        NSString *opaque =
+            LCUpdaterCanonicalOpaqueURLString(sourceName, fresh);
+        if (opaque.length) {
+            return [NSURL URLWithString:opaque].host ?: @"";
+        }
+        if (LCUpdaterOpaqueStringCarriesCredentials(sourceName)) {
+            return @"";
+        }
         return sourceName;
     }
     NSString *canonical = fresh

@@ -4,8 +4,10 @@
 // The defaults-based tests snapshot every defaults key they touch
 // and restore it afterwards. Key-binding tests seed the
 // UserDefaults fallback copy + bound-host directly instead of
-// writing a key, so they never touch the host Keychain (the
-// mismatch/missing-binding gate runs before any Keychain read).
+// writing a key. Mismatch/missing-binding reads never touch
+// the host Keychain (gate first); an origin-matching fallback
+// read may migrate the copy into the Keychain (B2-M2), so
+// plaintext-state assertions accept the migrated state too.
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #import <string.h>
@@ -227,16 +229,24 @@ int main(void) {
         NSDictionary *reasoningBody =
             LCUpdaterTranslationRequestBody(
                 @"openai", @"o3-mini", @"English", @"notes");
+        // Reasoning tokens count against the completion
+        // budget (like Gemini thinking): low effort +
+        // doubled budget, no temperature.
         CHECK(reasoningBody[@"temperature"] == nil &&
               reasoningBody[@"max_tokens"] == nil &&
+              [reasoningBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
               [reasoningBody[@"max_completion_tokens"]
-                  isEqual:@4096],
+                  isEqual:@8192],
               "openai reasoning body omits temperature, uses "
-              "max_completion_tokens");
+              "max_completion_tokens 8192 + reasoning_effort low");
         NSDictionary *gpt5Body = LCUpdaterTranslationRequestBody(
             @"openai", @"gpt-5", @"English", @"notes");
         CHECK(gpt5Body[@"temperature"] == nil &&
-              gpt5Body[@"max_completion_tokens"] != nil,
+              [gpt5Body[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [gpt5Body[@"max_completion_tokens"]
+                  isEqual:@8192],
               "gpt-5 body is reasoning-shaped");
         NSDictionary *ordinaryBody =
             LCUpdaterTranslationRequestBody(
@@ -1045,6 +1055,34 @@ int main(void) {
                   isEqualToString:@"fallback"],
               "unknown marker treated as no marker");
 
+        // --- B2-M1 retryable Keychain read classification ---
+        // errSecSuccess=0, errSecItemNotFound=-25300 are
+        // definitive; locked/entitlement/etc. are transient
+        // and their nil must never be memoized.
+        CHECK(!LCUpdaterTranslationKeychainReadIsRetryable(0) &&
+              !LCUpdaterTranslationKeychainReadIsRetryable(-25300) &&
+              LCUpdaterTranslationKeychainReadIsRetryable(-25308) &&
+              LCUpdaterTranslationKeychainReadIsRetryable(-34018) &&
+              LCUpdaterTranslationKeychainReadIsRetryable(-50),
+              "transient keychain statuses are retryable, definitive are not");
+
+        // --- B2-m4 provider error scrub of own keys ---
+        CHECK([LCUpdaterTranslationScrubbedProviderErrorText(
+                  @"bad key FAKEKEY-1234+abc rejected",
+                  @[@"FAKEKEY-1234+abc"])
+                  isEqualToString:@"bad key *** rejected"] &&
+              [LCUpdaterTranslationScrubbedProviderErrorText(
+                  @"see https://h.example/?k=FAKEKEY-1234%2Babc",
+                  @[@"FAKEKEY-1234+abc"])
+                  isEqualToString:@"see https://h.example/?k=***"] &&
+              [LCUpdaterTranslationScrubbedProviderErrorText(
+                  @"nothing to hide", @[@"FAKEKEY-1234+abc"])
+                  isEqualToString:@"nothing to hide"] &&
+              [LCUpdaterTranslationScrubbedProviderErrorText(
+                  @"short abc stays", @[@"abc"])
+                  isEqualToString:@"short abc stays"],
+              "provider error text scrubs own key exact+encoded");
+
         // --- Defaults-based behaviour (snapshot + restore) ---
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         NSArray<NSString *> *touchedKeys = @[
@@ -1247,11 +1285,21 @@ int main(void) {
         // "Not configured". Seeded copy is plaintext fallback.
         CHECK(LCUpdaterTranslationAPIKeyHasStored(),
               "other-origin key still counts as stored");
-        CHECK(LCUpdaterTranslationAPIKeyStoredState() ==
-                  LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext,
-              "other-origin plaintext key state");
-        CHECK(LCUpdaterTranslationAPIKeyStoredInFallback(),
-              "other-origin plaintext key reports fallback");
+        // B2-M2: the earlier origin-matching reads may have
+        // migrated the fallback copy into the Keychain
+        // (host-dependent), so plaintext-or-migrated are
+        // both correct here; stored-ness is not optional.
+        LCUpdaterTranslationStoredKeyState otherOriginState =
+            LCUpdaterTranslationAPIKeyStoredState();
+        CHECK(otherOriginState ==
+                  LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext ||
+              otherOriginState ==
+                  LCUpdaterTranslationStoredKeyStateOtherOrigin,
+              "other-origin key state (plaintext or migrated)");
+        CHECK(LCUpdaterTranslationAPIKeyStoredInFallback() ==
+                  (otherOriginState ==
+                   LCUpdaterTranslationStoredKeyStateOtherOriginPlaintext),
+              "fallback report matches plaintext state");
         // Clearing the base makes the key unreadable too (no
         // fallback host ever receives it).
         LCUpdaterTranslationSetBaseURL(nil);
@@ -1275,9 +1323,13 @@ int main(void) {
         CHECK([LCUpdaterTranslationAPIKeyRead()
                   isEqualToString:@"stale-fallback"],
               "fallback marker: fallback copy is the current key");
-        CHECK(LCUpdaterTranslationAPIKeyStoredState() ==
-                  LCUpdaterTranslationStoredKeyStateUsablePlaintext,
-              "usable plaintext key state");
+        LCUpdaterTranslationStoredKeyState usableState =
+            LCUpdaterTranslationAPIKeyStoredState();
+        CHECK(usableState ==
+                  LCUpdaterTranslationStoredKeyStateUsablePlaintext ||
+              usableState ==
+                  LCUpdaterTranslationStoredKeyStateUsable,
+              "usable key state (plaintext or migrated, B2-M2)");
 
         // A preset key seeded for a foreign origin (backup-restore
         // scenario) is unreadable on the preset.
