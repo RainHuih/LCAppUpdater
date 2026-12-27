@@ -358,7 +358,7 @@ static NSString *LCNormalizeRepo(NSString *input) {
         ![parts[0] isEqualToString:@".."] &&
         ![parts[1] isEqualToString:@"."] &&
         ![parts[1] isEqualToString:@".."] &&
-        parts[0].length <= 39 && parts[1].length <= 100 &&
+        [parts[0] length] <= 39 && [parts[1] length] <= 100 &&
         [ok numberOfMatchesInString:parts[0] options:0 range:NSMakeRange(0, [parts[0] length])] > 0 &&
         [ok numberOfMatchesInString:parts[1] options:0 range:NSMakeRange(0, [parts[1] length])] > 0) {
         return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
@@ -1686,7 +1686,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             // the path out of the bound repo after the prefix
             // check (…/download/%2e%2e%2fOtherRepo/…).
             NSString *encodedPath =
-                candidate.percentEncodedPath.lowercaseString ?: @"";
+                [[NSURLComponents componentsWithURL:candidate
+                            resolvingAgainstBaseURL:NO]
+                    .percentEncodedPath.lowercaseString] ?: @"";
             if ([encodedPath containsString:@"%2f"] ||
                 [encodedPath containsString:@"%5c"] ||
                 [encodedPath containsString:@"%2e"] ||
