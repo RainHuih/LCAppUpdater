@@ -74,25 +74,25 @@ int main(void) {
               "registration failure keeps overlay");
         CHECK(!LCUpdaterHostTabSuppressesOverlay(NO, NO),
               "old LC keeps overlay");
-        CHECK([LCUpdaterHiddenTabsByApplying(YES, @[@"apps"])
+        CHECK(([LCUpdaterHiddenTabsByApplying(YES, @[@"apps"])
                   isEqualToArray:
-                      @[@"apps", @"sources", @"tweaks"]],
+                      @[@"apps", @"sources", @"tweaks"]]),
               "hide merges keeping user tabs");
-        CHECK([LCUpdaterHiddenTabsByApplying(
+        CHECK(([LCUpdaterHiddenTabsByApplying(
                   YES, @[@"tweaks", @"sources", @"tweaks"])
-                  isEqualToArray:@[@"tweaks", @"sources"]],
+                  isEqualToArray:@[@"tweaks", @"sources"]]),
               "hide dedupes");
-        CHECK([LCUpdaterHiddenTabsByApplying(
+        CHECK(([LCUpdaterHiddenTabsByApplying(
                   NO, @[@"apps", @"sources", @"tweaks"])
-                  isEqualToArray:@[@"apps"]],
+                  isEqualToArray:@[@"apps"]]),
               "unhide removes only ours");
-        CHECK([LCUpdaterHiddenTabsByApplying(NO, nil)
-                  isEqualToArray:@[]],
+        CHECK(([LCUpdaterHiddenTabsByApplying(NO, nil)
+                  isEqualToArray:@[]]),
               "unhide nil empty");
-        CHECK([LCUpdaterHiddenTabsByApplying(
+        CHECK(([LCUpdaterHiddenTabsByApplying(
                   YES, @[@1, @"apps"])
                   isEqualToArray:
-                      @[@"apps", @"sources", @"tweaks"]],
+                      @[@"apps", @"sources", @"tweaks"]]),
               "hide drops non-strings");
         CHECK(LCUpdaterRelativePathIsSelfPluginCopy(
                   @"LCAppUpdater.dylib"),
