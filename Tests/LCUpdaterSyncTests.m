@@ -1954,6 +1954,92 @@ static void TestSyncHardening20261227(void) {
 }
 
 
+static void TestSyncMajorMinor20261227(void) {
+    // Entry ids bind to identity: a crafted id cannot squat
+    // on another source / repo / disabled source, and case
+    // variants of one tweak source are one entry.
+    NSDictionary *sourceValue = @{
+        @"url" : @"https://example.com/apps.json",
+        @"name" : @"Example",
+    };
+    LCUpdaterSyncMergeResult *sourceMerge =
+        LCUpdaterSyncMergeEntries(
+            @[Entry(@"source", @"crafted-id", kSyncTestNow,
+                    @"dev-a", sourceValue)],
+            @[], [NSDate dateWithTimeIntervalSince1970:kSyncTestNow]);
+    NSDictionary *sourceEntry =
+        FindEntry(sourceMerge.entries, @"source",
+                  sourceMerge.entries.firstObject[@"id"]);
+    CHECK(sourceEntry &&
+              ![sourceEntry[@"id"] isEqualToString:@"crafted-id"] &&
+              [sourceEntry[@"id"] length] == 64,
+          "source id derived from source identity");
+
+    LCUpdaterSyncMergeResult *repoMerge =
+        LCUpdaterSyncMergeEntries(
+            @[Entry(@"repo", @"crafted", kSyncTestNow, @"dev-a",
+                    @{@"owner" : @"OctoCat", @"repo" : @"Hello"})],
+            @[], [NSDate dateWithTimeIntervalSince1970:kSyncTestNow]);
+    CHECK(FindEntry(repoMerge.entries, @"repo",
+                    @"octocat/hello") != nil,
+          "repo id derived from owner/repo");
+
+    LCUpdaterSyncMergeResult *tweakMerge =
+        LCUpdaterSyncMergeEntries(
+            @[Entry(@"tweakSource", @"Example.COM/Repo", kSyncTestNow,
+                    @"dev-a", @{@"url" : @"https://example.com/repo"})],
+            @[], [NSDate dateWithTimeIntervalSince1970:kSyncTestNow]);
+    CHECK(FindEntry(tweakMerge.entries, @"tweakSource",
+                    @"example.com/repo") != nil,
+          "tweak source id lowercased");
+
+    // Future-field graft projection: what local collect can
+    // reproduce from a grafted value, so saveMeta no longer
+    // reports a permanent apply mismatch.
+    NSDictionary *grafted = @{
+        @"enabled" : @YES,
+        @"provider" : @"openai",
+        @"futureFlag" : @YES,
+        @"providers" : @{
+            @"openai" : @{@"apiKey" : @"k", @"future" : @"x"},
+            @"futureProvider" : @{@"apiKey" : @"k2"},
+        },
+    };
+    NSDictionary *projected = LCUpdaterSyncKnownFieldsValue(
+        @"translation", grafted,
+        [NSSet setWithObject:@"openai"]);
+    CHECK(projected[@"futureFlag"] == nil &&
+              projected[@"providers"][@"futureProvider"] == nil &&
+              projected[@"providers"][@"openai"][@"future"] == nil &&
+              [projected[@"providers"][@"openai"][@"apiKey"]
+                  isEqualToString:@"k"],
+          "translation projection drops future fields");
+    NSDictionary *prefsProjected = LCUpdaterSyncKnownFieldsValue(
+        @"uiPrefs",
+        @{@"language" : @"", @"futurePref" : @1,
+          @"archiveKeep" : @3},
+        nil);
+    CHECK(prefsProjected[@"language"] == nil &&
+              prefsProjected[@"futurePref"] == nil &&
+              [prefsProjected[@"archiveKeep"] isEqual:@3],
+          "uiPrefs projection drops future and empty fields");
+
+    // Probe-404 proof: manual deletion of every copy is
+    // provable in the proven sync account, never on a
+    // truncated or failed listing, and not in an unproven
+    // account with nothing listed.
+    CHECK(LCUpdaterGistSyncProbe404ProvesGone(YES, 0, NO, YES),
+          "probe 404 proves gone in proven account");
+    CHECK(LCUpdaterGistSyncProbe404ProvesGone(NO, 1, NO, YES),
+          "probe 404 proves gone with listed candidates");
+    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(NO, 0, NO, YES),
+          "probe 404 unproven account empty listing");
+    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(YES, 0, YES, YES),
+          "probe 404 truncated listing proves nothing");
+    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(YES, 1, NO, NO),
+          "probe 404 failed listing proves nothing");
+}
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -1969,6 +2055,7 @@ int main(void) {
         TestReviewFixesRound2();
         TestGistSyncEngineDecisions();
         TestSyncHardening20261227();
+        TestSyncMajorMinor20261227();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

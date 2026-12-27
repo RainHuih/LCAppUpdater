@@ -111,6 +111,16 @@ int main(void) {
         [decoded.headLastModified isEqualToString:@"Wed, 09 Dec 2026 00:00:00 GMT"] &&
         [decoded.headContentLength isEqualToNumber:@(4096)];
     failures += LCExpect(roundTripOK, @"source dictionary round-trips installed and HEAD state");
+    roundTrip.followed = YES;
+    LCUpdaterTweakSource *flagDecoded =
+        [LCUpdaterTweakSource fromDictionary:roundTrip.dictionaryValue];
+    failures += LCExpect(flagDecoded.followed && !flagDecoded.ignored,
+                         @"follow flag round-trips, ignore stays off");
+    LCUpdaterTweakSource *repointed =
+        LCMakeSource(@"github", @"other/repo", nil, nil);
+    LCUpdaterPrepareTweakSourceForSave(repointed, flagDecoded);
+    failures += LCExpect(repointed.followed,
+                         @"follow survives source re-point");
     failures += LCExpect([LCUpdaterTweakSource fromDictionary:@{@"kind": @"unknown"}] == nil,
                          @"unknown source kind is rejected");
     // Fingerprint fields cannot collide across boundaries, and
