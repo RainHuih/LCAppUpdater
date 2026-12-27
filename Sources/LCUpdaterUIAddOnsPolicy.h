@@ -117,12 +117,14 @@ FOUNDATION_EXPORT BOOL LCUpdaterAtomicCopyFile(
 FOUNDATION_EXPORT BOOL LCUpdaterHostTabSuppressesOverlay(
     BOOL helperPresent, BOOL tabRegistered);
 
-/// YES for our own dylib copy at either load location:
-/// "LCAppUpdater.dylib" (legacy Tweaks root) or
-/// "UIAddOns/LCAppUpdater.dylib", each with optional
-/// ".disabled" suffix, any letter case. Used so the
-/// Tweaks list never double-counts the plugin and
-/// disable/delete of the UIAddOns copy warns first.
+/// YES for our own dylib copy at any load location:
+/// "LCAppUpdater.dylib" (legacy Tweaks root),
+/// "UIAddOns/LCAppUpdater.dylib" (new-LC host plugin) or
+/// "global/LCAppUpdater.dylib" (new-LC global folder),
+/// each with optional ".disabled" suffix, any letter
+/// case. Used so the Tweaks list never double-counts
+/// the plugin and disable/delete of the UIAddOns copy
+/// warns first.
 FOUNDATION_EXPORT BOOL LCUpdaterRelativePathIsSelfPluginCopy(
     NSString * _Nullable relativePath);
 

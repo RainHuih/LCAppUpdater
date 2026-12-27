@@ -83,6 +83,12 @@ int main(void) {
         CHECK(LCUpdaterRelativePathIsSelfPluginCopy(
                   @"uiaddons/lcappupdater.dylib"),
               "self copy any case");
+        CHECK(LCUpdaterRelativePathIsSelfPluginCopy(
+                  @"global/LCAppUpdater.dylib"),
+              "self global copy");
+        CHECK(LCUpdaterRelativePathIsSelfPluginCopy(
+                  @"Global/LCAppUpdater.dylib.disabled"),
+              "self global disabled copy any case");
         CHECK(!LCUpdaterRelativePathIsSelfPluginCopy(
                   @"UIAddOns/Other.dylib"),
               "other plugin not self");

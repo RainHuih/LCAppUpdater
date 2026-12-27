@@ -44,3 +44,60 @@ BOOL LCUpdaterTweakMoveNameConflicts(NSString *fileName,
     }
     return NO;
 }
+
+NSString * const LCUpdaterGlobalTweakFolderName = @"global";
+
+BOOL LCUpdaterIsGlobalTweakFolderName(NSString *name) {
+    return [name.lowercaseString
+        isEqualToString:LCUpdaterGlobalTweakFolderName];
+}
+
+BOOL LCUpdaterRelativePathIsInGlobalFolder(NSString *relativePath) {
+    if (!relativePath.length) {
+        return NO;
+    }
+    NSString *prefix = [LCUpdaterGlobalTweakFolderName
+        stringByAppendingString:@"/"];
+    return [relativePath.lowercaseString hasPrefix:prefix] &&
+        relativePath.length > prefix.length;
+}
+
+NSString *LCUpdaterNormalizedImportFolder(NSString *folder,
+                                          BOOL newHost) {
+    if (folder.length) {
+        return folder;
+    }
+    return newHost ? LCUpdaterGlobalTweakFolderName : nil;
+}
+
+NSString *LCUpdaterGlobalMoveTargetFolder(BOOL newHost) {
+    return newHost ? LCUpdaterGlobalTweakFolderName : nil;
+}
+
+BOOL LCUpdaterRootItemIsGlobalMigrationCandidate(
+        NSString *fileName, BOOL isDirectory, BOOL isSymlink) {
+    if (!fileName.length || isSymlink ||
+        [fileName hasPrefix:@"."] ||
+        [fileName containsString:@"/"]) {
+        return NO;
+    }
+    NSString *base = fileName.lowercaseString;
+    if ([base hasSuffix:@".disabled"]) {
+        base = [base substringToIndex:
+            base.length - @".disabled".length];
+    }
+    // The loader and the plugin itself keep their root /
+    // UIAddOns load locations; migrating either into
+    // global/ would change what the host injects where.
+    if ([base isEqualToString:@"tweakloader.dylib"] ||
+        [base isEqualToString:@"lcappupdater.dylib"]) {
+        return NO;
+    }
+    if ([base hasSuffix:@".dylib"]) {
+        return !isDirectory && base.length > @".dylib".length;
+    }
+    if ([base hasSuffix:@".framework"]) {
+        return isDirectory && base.length > @".framework".length;
+    }
+    return NO;
+}

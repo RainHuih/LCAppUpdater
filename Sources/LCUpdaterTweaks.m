@@ -866,10 +866,13 @@ static void LCTweakTryPatchRPath(NSString *path) {
     // effect: Tweaks root (old LC), global/ and UIAddOns/
     // (new LC). Root-only check lost the restart prompt
     // after the UIAddOns migration (Hui 2026-12-27).
+    // Folder spelling is case-insensitive on APFS, so
+    // "Global/Foo.dylib" is the same load location.
     NSString *path = self.relativePath ?: @"";
+    NSString *lower = path.lowercaseString;
     return [path rangeOfString:@"/"].location == NSNotFound ||
-        [path hasPrefix:@"global/"] ||
-        [path hasPrefix:@"UIAddOns/"];
+        LCUpdaterRelativePathIsInGlobalFolder(path) ||
+        [lower hasPrefix:@"uiaddons/"];
 }
 @end
 
@@ -959,6 +962,27 @@ static void LCTweakTryPatchRPath(NSString *path) {
 
 @interface LCUpdaterTweakManager ()
 - (nullable NSString *)ownRelativePath;
+/// New LC (host tab API present): global tweaks live in
+/// Tweaks/global, root dylibs never load. Old LC: the
+/// root itself is the global set, behavior unchanged.
+- (BOOL)usesGlobalTweakFolder;
+/// Import destination normalization: nil/empty folder
+/// (Global) lands in global/ on new LC, root on old LC.
+- (nullable NSString *)normalizedImportFolder:
+    (nullable NSString *)folder;
+/// Creates Tweaks/global when missing. NO when the path
+/// exists as a symlink or non-directory (never write
+/// through a planted link at the global load path).
+- (BOOL)ensureGlobalTweakFolder:(NSString *)root;
+/// Move-to-folder with the disabled-twin allowance the
+/// root->global auto-migration needs: an enabled/disabled
+/// conflict pair at the root migrates together, so the
+/// second half must not refuse against the twin that
+/// just landed. Public moveItem: never allows it.
+- (nullable LCUpdaterTweakItem *)moveItem:(LCUpdaterTweakItem *)item
+                                 toFolder:(nullable NSString *)folder
+                       allowDisabledTwin:(BOOL)allowDisabledTwin
+                                    error:(NSError **)error;
 /// Claims in-flight operation keys (relative paths, normalized
 /// by LCTweakOperationKey). NO when any key — or a parent/child
 /// path of it — is already claimed: the caller must refuse
@@ -1078,6 +1102,16 @@ static void LCTweakTryPatchRPath(NSString *path) {
     BOOL _journalRecoveryDone;
     BOOL _residueSweepDone;
     NSLock *_journalRecoveryLock;
+    // Root->global auto-migration (new LC): serialized,
+    // re-checked only when the Tweaks root mtime moved
+    // since the last check (a host-page import landing a
+    // stray in the root moves it; our own moves are
+    // recorded after the fact so conflicts left in place
+    // do not retry + log on every scan).
+    NSRecursiveLock *_globalMigrationLock;
+    NSDate *_globalMigrationRootMtime;
+    BOOL _globalMigrationChecked;
+    BOOL _globalMigrationInProgress;
 }
 
 static NSString * const kLastTweakCheckResultKey =
@@ -1973,13 +2007,228 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     return items;
 }
 
+- (BOOL)usesGlobalTweakFolder {
+    return LCUpdaterHostTabAPIPresent();
+}
+
+- (nullable NSString *)normalizedImportFolder:
+    (nullable NSString *)folder {
+    return LCUpdaterNormalizedImportFolder(
+        folder, [self usesGlobalTweakFolder]);
+}
+
+- (BOOL)ensureGlobalTweakFolder:(NSString *)root {
+    if (!root.length) {
+        return NO;
+    }
+    NSString *globalDir = [root stringByAppendingPathComponent:
+        LCUpdaterGlobalTweakFolderName];
+    struct stat globalStat;
+    if (lstat(globalDir.fileSystemRepresentation,
+              &globalStat) == 0) {
+        // lstat: a symlink to a directory is S_ISLNK, not
+        // S_ISDIR — never write through a planted link at
+        // the global load path.
+        if (S_ISDIR(globalStat.st_mode)) {
+            return YES;
+        }
+        LCUpdaterLog(@"Global tweak folder %@ is not a "
+                     @"directory; leaving it alone",
+                     globalDir.lastPathComponent);
+        return NO;
+    }
+    NSError *createError = nil;
+    if ([[NSFileManager defaultManager]
+            createDirectoryAtPath:globalDir
+      withIntermediateDirectories:NO
+                       attributes:nil
+                            error:&createError]) {
+        return YES;
+    }
+    // Raced creation: accept a real directory that
+    // appeared meanwhile, refuse anything else.
+    if (lstat(globalDir.fileSystemRepresentation,
+              &globalStat) == 0 &&
+        S_ISDIR(globalStat.st_mode)) {
+        return YES;
+    }
+    LCUpdaterLog(@"Could not create global tweak folder: %@",
+                 createError);
+    return NO;
+}
+
+/// New LC loads global tweaks only from Tweaks/global;
+/// the host's own Tweaks page still imports into the root
+/// (upstream lag), and pre-upgrade installs sit there too.
+/// Move root strays into global/ before scanning, reusing
+/// moveItem so bindings/Follow/Ignore/backups migrate
+/// with rollback. Conflicts (same name, disabled variant,
+/// case variant already in global/) stay in the root and
+/// stay visible in the list for the user to resolve; a
+/// failure never blocks the scan. Idempotent: re-checked
+/// only when the root mtime moved since the last check.
+- (void)migrateRootTweaksToGlobalFolderIfNeeded:(NSString *)root {
+    if (!root.length || ![self usesGlobalTweakFolder]) {
+        return;
+    }
+    @synchronized (self) {
+        if (!_globalMigrationLock) {
+            _globalMigrationLock = [[NSRecursiveLock alloc] init];
+        }
+    }
+    // Recursive + in-progress flag: moveItem discards
+    // cached results, which posts a change notification
+    // whose badge recount scans the root synchronously on
+    // this thread. The nested scan must skip migration
+    // (partial state is fine for a count), not deadlock.
+    [_globalMigrationLock lock];
+    if (_globalMigrationInProgress) {
+        [_globalMigrationLock unlock];
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDate *rootMtime = [fm attributesOfItemAtPath:root
+                                             error:nil]
+        [NSFileModificationDate];
+    if (!rootMtime) {
+        // No Tweaks root yet: nothing to migrate, and
+        // recording a check would only retry (and log)
+        // on every scan until the host creates it.
+        [_globalMigrationLock unlock];
+        return;
+    }
+    if (_globalMigrationChecked && rootMtime &&
+        [rootMtime isEqualToDate:_globalMigrationRootMtime]) {
+        [_globalMigrationLock unlock];
+        return;
+    }
+    _globalMigrationInProgress = YES;
+    NSUInteger moved = 0;
+    NSUInteger left = 0;
+    if ([self ensureGlobalTweakFolder:root]) {
+        NSString *globalDir = [root stringByAppendingPathComponent:
+            LCUpdaterGlobalTweakFolderName];
+        NSMutableArray<NSString *> *globalNames =
+            [[fm contentsOfDirectoryAtPath:globalDir
+                                     error:nil] mutableCopy]
+            ?: [NSMutableArray array];
+        NSArray<NSString *> *names =
+            [[fm contentsOfDirectoryAtPath:root error:nil]
+                sortedArrayUsingSelector:
+                    @selector(caseInsensitiveCompare:)];
+        NSMutableSet<NSString *> *movedBaseKeys =
+            [NSMutableSet set];
+        for (NSString *name in names ?: @[]) {
+            NSString *fullPath =
+                [root stringByAppendingPathComponent:name];
+            struct stat itemStat;
+            if (lstat(fullPath.fileSystemRepresentation,
+                      &itemStat) != 0) {
+                continue;
+            }
+            if (!LCUpdaterRootItemIsGlobalMigrationCandidate(
+                    name, S_ISDIR(itemStat.st_mode),
+                    S_ISLNK(itemStat.st_mode))) {
+                continue;
+            }
+            LCUpdaterTweakItem *item =
+                [self itemForFileName:name
+                             fullPath:fullPath
+                         relativePath:name];
+            if (!item) {
+                continue;
+            }
+            NSString *baseKey = LCTweakNameKey(item.displayName);
+            BOOL twinMoved =
+                [movedBaseKeys containsObject:baseKey];
+            if (!twinMoved &&
+                LCUpdaterTweakMoveNameConflicts(name,
+                                                globalNames)) {
+                LCUpdaterLog(@"Global migration: %@ already "
+                             @"exists in global/, leaving "
+                             @"the root copy in place", name);
+                left++;
+                continue;
+            }
+            NSError *moveError = nil;
+            LCUpdaterTweakItem *movedItem =
+                [self moveItem:item
+                      toFolder:LCUpdaterGlobalTweakFolderName
+            allowDisabledTwin:twinMoved
+                         error:&moveError];
+            if (movedItem) {
+                moved++;
+                [globalNames addObject:name];
+                [movedBaseKeys addObject:baseKey];
+            } else {
+                left++;
+                LCUpdaterLog(@"Global migration: could not "
+                             @"move %@ into global/: %@",
+                             name, moveError);
+            }
+        }
+    }
+    if (moved) {
+        // Directory mtimes moved too, but a scan cached
+        // inside the same mtime tick must not serve the
+        // pre-migration listing.
+        @synchronized (self) {
+            [_scanCache removeAllObjects];
+        }
+        LCUpdaterLog(@"Global migration: moved %lu root "
+                     @"tweak(s) into global/, %lu left in "
+                     @"place", (unsigned long)moved,
+                     (unsigned long)left);
+    }
+    _globalMigrationChecked = YES;
+    _globalMigrationRootMtime =
+        [fm attributesOfItemAtPath:root error:nil]
+            [NSFileModificationDate];
+    _globalMigrationInProgress = NO;
+    [_globalMigrationLock unlock];
+}
+
 - (NSArray<LCUpdaterTweakItem *> *)scanRootItems {
     [self recoverStaleJournalsAndResidueIfNeeded];
     NSString *root = [self tweaksRootPath];
     if (!root.length) {
         return @[];
     }
-    return [self scanItemsInDirectory:root relativePrefix:@""];
+    if (![self usesGlobalTweakFolder]) {
+        // Old LC: the root itself is the global set.
+        return [self scanItemsInDirectory:root relativePrefix:@""];
+    }
+    [self migrateRootTweaksToGlobalFolderIfNeeded:root];
+    // New LC "Global Tweaks" = global/ contents. Root
+    // strays that could not migrate (conflict/failure,
+    // TweakLoader, the legacy self copy) stay listed so
+    // they remain manageable; folders list as before
+    // except global itself, which must not also expand
+    // as a folder or every global tweak counts twice in
+    // all-tweaks scans (check-all, badge, recommended).
+    NSMutableArray<LCUpdaterTweakItem *> *tweaks =
+        [NSMutableArray array];
+    NSMutableArray<LCUpdaterTweakItem *> *folders =
+        [NSMutableArray array];
+    for (LCUpdaterTweakItem *item in
+         [self scanItemsInDirectory:root relativePrefix:@""]) {
+        if (!item.isFolder) {
+            [tweaks addObject:item];
+        } else if (!LCUpdaterIsGlobalTweakFolderName(
+                       item.relativePath)) {
+            [folders addObject:item];
+        }
+    }
+    [tweaks addObjectsFromArray:
+        [self scanFolderItems:LCUpdaterGlobalTweakFolderName]];
+    [tweaks sortUsingComparator:
+        ^NSComparisonResult(LCUpdaterTweakItem *a,
+                            LCUpdaterTweakItem *b) {
+            return [a.displayName
+                caseInsensitiveCompare:b.displayName];
+        }];
+    [tweaks addObjectsFromArray:folders];
+    return tweaks;
 }
 
 - (NSArray<LCUpdaterTweakItem *> *)scanFolderItems:(NSString *)relativeFolderPath {
@@ -2557,6 +2806,13 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         }
         return NO;
     }
+    if (item.isFolder &&
+        LCUpdaterIsGlobalTweakFolderName(item.relativePath)) {
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"The global folder is LiveContainer's global tweak storage and cannot be renamed or deleted."));
+        }
+        return NO;
+    }
     // Claim first, validate inside (when the caller does not
     // already hold the claim): validating first left a window
     // where the file could be swapped before the delete.
@@ -2642,7 +2898,12 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         // scans as something it is not.
         [trimmed.lowercaseString hasSuffix:@".dylib"] ||
         [trimmed.lowercaseString hasSuffix:@".framework"] ||
-        [trimmed.lowercaseString hasSuffix:@".disabled"]) {
+        [trimmed.lowercaseString hasSuffix:@".disabled"] ||
+        // Reserved load locations: a user folder with
+        // either name becomes host plugin / global
+        // storage, not a per-app folder.
+        [trimmed.lowercaseString isEqualToString:@"uiaddons"] ||
+        LCUpdaterIsGlobalTweakFolderName(trimmed)) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"Enter a valid folder name (cannot be empty, cannot contain /, cannot start with .)."));
         }
@@ -2723,12 +2984,21 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         }
         return nil;
     }
-    if ((item.isFolder &&
-         [item.relativePath.lowercaseString
-             isEqualToString:@"uiaddons"]) ||
-        [clean.lowercaseString isEqualToString:@"uiaddons"]) {
+    BOOL protectedFolder = item.isFolder &&
+        ([item.relativePath.lowercaseString
+             isEqualToString:@"uiaddons"] ||
+         LCUpdaterIsGlobalTweakFolderName(item.relativePath));
+    BOOL protectedName =
+        [clean.lowercaseString isEqualToString:@"uiaddons"] ||
+        LCUpdaterIsGlobalTweakFolderName(clean);
+    if (protectedFolder || protectedName) {
+        BOOL globalName = protectedFolder
+            ? LCUpdaterIsGlobalTweakFolderName(item.relativePath)
+            : LCUpdaterIsGlobalTweakFolderName(clean);
         if (error) {
-            *error = LCTweakError(LCLocalized(@"The UIAddOns folder is LiveContainer's plugin storage and cannot be renamed or deleted."));
+            *error = LCTweakError(LCLocalized(globalName
+                ? @"The global folder is LiveContainer's global tweak storage and cannot be renamed or deleted."
+                : @"The UIAddOns folder is LiveContainer's plugin storage and cannot be renamed or deleted."));
         }
         return nil;
     }
@@ -2891,6 +3161,16 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
 - (nullable LCUpdaterTweakItem *)moveItem:(LCUpdaterTweakItem *)item
                                  toFolder:(NSString *)folder
                                     error:(NSError **)error {
+    return [self moveItem:item
+                 toFolder:folder
+       allowDisabledTwin:NO
+                    error:error];
+}
+
+- (nullable LCUpdaterTweakItem *)moveItem:(LCUpdaterTweakItem *)item
+                                 toFolder:(NSString *)folder
+                       allowDisabledTwin:(BOOL)allowDisabledTwin
+                                    error:(NSError **)error {
     if (!item || item.isFolder ||
         !LCUpdaterTweakMoveFolderIsValid(folder)) {
         if (error) {
@@ -2918,7 +3198,11 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         }
         return nil;
     }
-    if ([newRelativePath isEqualToString:item.relativePath]) {
+    if ([newRelativePath caseInsensitiveCompare:
+            item.relativePath] == NSOrderedSame) {
+        // Already there (folder spelling case may differ,
+        // e.g. Global/ vs global/): a move onto itself
+        // would only conflict with its own name.
         return item;
     }
     if (![self claimOperationKeys:@[item.relativePath, newRelativePath]]) {
@@ -2929,6 +3213,14 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     }
     NSString *fullPath = [self validatedFullPathForItem:item];
     NSString *root = [self tweaksRootPath];
+    // Global target on new LC: the folder is host
+    // storage, create it when missing (a fresh install
+    // may not have one yet). A symlink/file there makes
+    // ensure fail and the checks below refuse the move.
+    if (root.length && [self usesGlobalTweakFolder] &&
+        LCUpdaterIsGlobalTweakFolderName(folder)) {
+        [self ensureGlobalTweakFolder:root];
+    }
     NSString *targetDir = folder.length
         ? [root stringByAppendingPathComponent:folder] : root;
     BOOL isDir = NO;
@@ -2938,9 +3230,12 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     BOOL targetSafe = !folder.length ||
         LCTweakPathHasNoSymlinkComponents(root, folder);
     // A non-self LCAppUpdater.dylib must not move into
-    // UIAddOns and impersonate the plugin.
-    BOOL fakeSelf = [folder isEqualToString:@"UIAddOns"] &&
-        [item.fileName.lowercaseString
+    // UIAddOns or global/ and impersonate the plugin
+    // (both locations read as self in list/badge).
+    BOOL fakeSelf =
+        ([folder.lowercaseString isEqualToString:@"uiaddons"] ||
+         LCUpdaterIsGlobalTweakFolderName(folder)) &&
+        [item.displayName.lowercaseString
             isEqualToString:@"lcappupdater.dylib"] &&
         !item.isSelfPlugin;
     if (!fullPath || !root.length || !targetSafe || fakeSelf ||
@@ -2961,7 +3256,30 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         }
         return nil;
     }
-    if (LCUpdaterTweakMoveNameConflicts(item.fileName, existing)) {
+    NSArray<NSString *> *conflictNames = existing;
+    if (allowDisabledTwin) {
+        // Auto-migration only: the enabled/disabled twin
+        // that just landed is this tweak's other half,
+        // not a conflict. An exact same-state namesake
+        // still conflicts.
+        NSMutableArray<NSString *> *filtered =
+            [NSMutableArray array];
+        NSString *baseKey = LCTweakNameKey(item.displayName);
+        for (NSString *name in existing) {
+            BOOL isTwin =
+                [LCTweakNameKey(
+                    LCUpdaterTweakPathByStrippingDisabled(name))
+                    isEqualToString:baseKey] &&
+                [name caseInsensitiveCompare:item.fileName] !=
+                    NSOrderedSame;
+            if (!isTwin) {
+                [filtered addObject:name];
+            }
+        }
+        conflictNames = filtered;
+    }
+    if (LCUpdaterTweakMoveNameConflicts(item.fileName,
+                                        conflictNames)) {
         [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
         if (error) {
             *error = LCTweakError(LCLocalized(@"A file with the same name already exists in that folder."));
@@ -6604,9 +6922,15 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                fileName:(NSString *)fileName
              intoFolder:(NSString *)relativeFolderPath
              completion:(void (^)(LCUpdaterTweakItem *, NSError *))completion {
+    // Public entry: nil/empty folder is Global — global/
+    // on new LC (root dylibs never load there), root on
+    // old LC. The claimOperation: variant stays literal:
+    // internal .deb installs pass the target's real
+    // folder, root included, for in-place updates.
     [self importDylibData:data
                  fileName:fileName
-               intoFolder:relativeFolderPath
+               intoFolder:[self normalizedImportFolder:
+                               relativeFolderPath]
            claimOperation:YES
                completion:completion];
 }
@@ -6795,10 +7119,25 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 isEqualToString:LCTweakNameKey(displayName)]) {
             continue;
         }
+        // Root scan on new LC merges global/ items with
+        // root strays: the global copy is the loaded one,
+        // so it wins the slot over a same-name root stray
+        // (replace must update the copy that loads).
+        BOOL itemIsGlobal =
+            LCUpdaterRelativePathIsInGlobalFolder(
+                item.relativePath);
         if (item.isEnabled) {
-            enabled = enabled ?: item;
+            if (!enabled || (itemIsGlobal &&
+                !LCUpdaterRelativePathIsInGlobalFolder(
+                    enabled.relativePath))) {
+                enabled = item;
+            }
         } else {
-            disabled = disabled ?: item;
+            if (!disabled || (itemIsGlobal &&
+                !LCUpdaterRelativePathIsInGlobalFolder(
+                    disabled.relativePath))) {
+                disabled = item;
+            }
         }
     }
     if (enabledOut) { *enabledOut = enabled; }
@@ -6905,6 +7244,8 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 fileName:(NSString *)fileName
               intoFolder:(nullable NSString *)relativeFolderPath
               completion:(void (^)(LCUpdaterTweakItem *, NSError *))completion {
+    relativeFolderPath =
+        [self normalizedImportFolder:relativeFolderPath];
     // Resolve the actual matched copy first (exact filename and
     // state preserved; conflict pair -> enabled copy). Only a
     // genuinely new name falls back to a plain import.
@@ -6977,6 +7318,14 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             }
         });
     };
+    if (!targetItem) {
+        // Fresh import: nil/empty folder is Global
+        // (global/ on new LC). With a targetItem the
+        // folder stays literal — matched copies replace
+        // in place at their real path.
+        relativeFolderPath =
+            [self normalizedImportFolder:relativeFolderPath];
+    }
     if (targetItem && (targetItem.isFolder || targetItem.isFramework ||
         targetItem.isTweakLoader || targetItem.isSelfPlugin ||
         [self isSelfPluginRelativePath:targetItem.relativePath] ||
@@ -7635,6 +7984,13 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
            targetItem:(nullable LCUpdaterTweakItem *)targetItem
       replaceExisting:(BOOL)replaceExisting
            completion:(void (^)(NSArray<LCUpdaterTweakItem *> *, NSString *, NSError *))completion {
+    if (!targetItem) {
+        // Fresh import: nil/empty folder is Global
+        // (global/ on new LC). A targetItem replaces in
+        // place; its folder stays literal.
+        relativeFolderPath =
+            [self normalizedImportFolder:relativeFolderPath];
+    }
     void (^done)(NSArray<LCUpdaterTweakItem *> *, NSString *, NSError *) = ^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -8075,6 +8431,10 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
 - (void)importLocalFileAtURL:(NSURL *)fileURL
                   intoFolder:(NSString *)relativeFolderPath
                   completion:(void (^)(NSArray<LCUpdaterTweakItem *> *, NSString *, NSError *))completion {
+    // nil/empty folder is Global (global/ on new LC);
+    // covers .dylib, .deb and .framework alike.
+    relativeFolderPath =
+        [self normalizedImportFolder:relativeFolderPath];
     void (^done)(NSArray<LCUpdaterTweakItem *> *, NSString *, NSError *) = ^(NSArray<LCUpdaterTweakItem *> *items, NSString *kind, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {

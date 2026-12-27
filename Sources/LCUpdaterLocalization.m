@@ -677,6 +677,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"This is LCAppUpdater itself. After restarting LiveContainer its Update tab will disappear. Re-enable it in LiveContainer's plugin manager to get it back.": @"这是 LCAppUpdater 本身。重启 LiveContainer 后 Update 标签会消失，需在 LiveContainer 插件管理中重新启用才能恢复。",
             @"This is LCAppUpdater itself. After restarting LiveContainer its Update tab will disappear. You will need to import it again to get it back.": @"这是 LCAppUpdater 本身。重启 LiveContainer 后 Update 标签会消失，需重新导入才能恢复。",
             @"The UIAddOns folder is LiveContainer's plugin storage and cannot be renamed or deleted.": @"UIAddOns 是 LiveContainer 的插件目录，不能重命名或删除。",
+            @"The global folder is LiveContainer's global tweak storage and cannot be renamed or deleted.": @"global 是 LiveContainer 的全局插件目录，不能重命名或删除。",
             @"Restoring the backup and re-signing…": @"正在恢复备份并重新签名…",
             @"Roll Back": @"回退",
             // 1.5.16 (item 5): backup before update + rollback.

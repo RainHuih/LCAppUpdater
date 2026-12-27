@@ -6701,6 +6701,11 @@ LCUpdaterConflictRebuildDescriptors(NSString *root) {
     // Empty folders hold no items above, but an item
     // landing in one must still invalidate: track every
     // root folder's mtime too (scan is manager-cached).
+    // global/ never lists as a root folder on new LC
+    // (its items are the Global list), so track it by
+    // name or an external add into an empty global/
+    // would not invalidate until the 15s bound.
+    [folders addObject:@"global"];
     for (LCUpdaterTweakItem *item in
              [[LCUpdaterTweakManager sharedManager]
                  scanRootItems]) {

@@ -43,9 +43,15 @@ BOOL LCUpdaterRelativePathIsSelfPluginCopy(
         lower = [lower substringToIndex:
             lower.length - @".disabled".length];
     }
+    // global/ too: a copy there (host Tweaks page import
+    // or a manual move) injects into host + every guest
+    // on new LC, and must still read as self so checks /
+    // badge never count the plugin twice.
     return [lower isEqualToString:@"lcappupdater.dylib"] ||
         [lower isEqualToString:
-            @"uiaddons/lcappupdater.dylib"];
+            @"uiaddons/lcappupdater.dylib"] ||
+        [lower isEqualToString:
+            @"global/lcappupdater.dylib"];
 }
 
 BOOL LCUpdaterHostTabSuppressesOverlay(BOOL helperPresent,

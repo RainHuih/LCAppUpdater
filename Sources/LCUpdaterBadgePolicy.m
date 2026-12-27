@@ -26,9 +26,9 @@ BOOL LCUpdaterBadgeKeyIsSelfPlugin(NSString *relativePath,
     if (![relativePath isKindOfClass:[NSString class]]) {
         return NO;
     }
-    // Either load location is us: legacy Tweaks root or
-    // UIAddOns (new LC). With both copies on disk the
-    // non-loaded one must not double-count either.
+    // Any load location is us: legacy Tweaks root,
+    // UIAddOns or global/ (new LC). With several copies
+    // on disk the non-loaded ones must not double-count.
     NSString *lower = relativePath.lowercaseString;
     if ([lower hasSuffix:@".disabled"]) {
         lower = [lower substringToIndex:
@@ -37,6 +37,9 @@ BOOL LCUpdaterBadgeKeyIsSelfPlugin(NSString *relativePath,
     if ([lower isEqualToString:kSelfDylibName] ||
         [lower isEqualToString:
             [@"uiaddons/" stringByAppendingString:
+                kSelfDylibName]] ||
+        [lower isEqualToString:
+            [@"global/" stringByAppendingString:
                 kSelfDylibName]]) {
         return YES;
     }

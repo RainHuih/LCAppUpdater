@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterUIInternal.h"
+#import "LCUpdaterTweakMovePolicy.h"
 
 /// Our own copy inside UIAddOns (new LC load location).
 /// Only this copy may be disabled/deleted from here,
@@ -559,7 +560,11 @@ static void LCUpdaterPerformTweakMove(UIViewController *host,
                            item.relativePath]]) {
             staleMessage = LCLocalized(
                 @"The tweak file to replace was not found.");
-        } else if (folder.length) {
+        } else if (folder.length &&
+                   !(LCUpdaterIsGlobalTweakFolderName(folder) &&
+                     LCUpdaterHostTabAPIPresent())) {
+            // Global on new LC is exempt: the manager
+            // creates global/ when missing.
             BOOL isDirectory = NO;
             NSString *targetDir =
                 [root stringByAppendingPathComponent:folder];
@@ -604,8 +609,9 @@ static void LCUpdaterPerformTweakMove(UIViewController *host,
             }
             NSString *message = LCLocalizedFormat(
                 @"Moved to %@. Restart to apply.",
-                folder.length ? folder
-                              : LCLocalized(@"Global Tweaks"));
+                (!folder.length ||
+                 LCUpdaterIsGlobalTweakFolderName(folder))
+                    ? LCLocalized(@"Global Tweaks") : folder);
             // A moved self copy only takes effect (or
             // disappears) on restart, and a rescan before
             // then still cannot re-mark it (see above):
@@ -683,10 +689,22 @@ static void LCUpdaterPresentTweakMovePicker(UIViewController *host,
         action.enabled = !current;
         [sheet addAction:action];
     };
-    addChoice(LCLocalized(@"Global Tweaks"), nil);
+    // Global is global/ on new LC (root dylibs never
+    // load there), the Tweaks root on old LC. Current
+    // location compares the item's parent folder, so a
+    // global/ item checks this row and a root stray
+    // does not.
+    addChoice(LCLocalized(@"Global Tweaks"),
+              LCUpdaterGlobalMoveTargetFolder(
+                  LCUpdaterHostTabAPIPresent()));
     for (LCUpdaterTweakItem *folderItem in folders) {
         if ([folderItem.relativePath.lowercaseString
-                isEqualToString:@"uiaddons"]) {
+                isEqualToString:@"uiaddons"] ||
+            LCUpdaterIsGlobalTweakFolderName(
+                folderItem.relativePath)) {
+            // UIAddOns is added separately below; global
+            // is the Global Tweaks row above, never a
+            // duplicate folder row.
             continue;
         }
         NSUInteger count =
@@ -5396,10 +5414,24 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         if (!match) {
             continue;
         }
+        // Root scan on new LC merges global/ items with
+        // root strays: prefer the loaded global copy
+        // over a same-name root stray, like the manager.
+        BOOL itemIsGlobal =
+            LCUpdaterRelativePathIsInGlobalFolder(
+                item.relativePath);
         if (item.isEnabled) {
-            enabled = enabled ?: item;
+            if (!enabled || (itemIsGlobal &&
+                !LCUpdaterRelativePathIsInGlobalFolder(
+                    enabled.relativePath))) {
+                enabled = item;
+            }
         } else {
-            disabled = disabled ?: item;
+            if (!disabled || (itemIsGlobal &&
+                !LCUpdaterRelativePathIsInGlobalFolder(
+                    disabled.relativePath))) {
+                disabled = item;
+            }
         }
     }
     // A renamed bound copy may be one half of a conflict pair
@@ -7457,8 +7489,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (moveRow) {
         NSString *parent =
             [_item.relativePath stringByDeletingLastPathComponent];
-        cell.detailTextLabel.text = parent.length
-            ? parent : LCLocalized(@"Global Tweaks");
+        cell.detailTextLabel.text =
+            (!parent.length ||
+             LCUpdaterIsGlobalTweakFolderName(parent))
+                ? LCLocalized(@"Global Tweaks") : parent;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         // Warnings live in the confirmation alerts, not repeated here.

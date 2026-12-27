@@ -143,7 +143,13 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// Documents/Tweaks (or the App Group LiveContainer/Tweaks fallback).
 - (nullable NSString *)tweaksRootPath;
 
-/// Items directly under the root: tweaks, frameworks and subfolders.
+/// Root page items. Old LC: tweaks, frameworks and
+/// subfolders directly under the root. New LC (host tab
+/// API present): global/ contents (relativePath
+/// "global/…") plus unmigrated root strays, and
+/// subfolders except global itself — root strays
+/// auto-migrate into global/ before the scan, since
+/// new LC never loads root dylibs.
 - (NSArray<LCUpdaterTweakItem *> *)scanRootItems;
 /// Items inside one subfolder (relative path, e.g. @"YouTube").
 - (NSArray<LCUpdaterTweakItem *> *)scanFolderItems:(NSString *)relativeFolderPath;
@@ -212,14 +218,17 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 - (nullable LCUpdaterTweakItem *)createFolderWithName:(NSString *)name
                                                error:(NSError **)error;
 
-/// Moves a tweak/framework to another folder (nil/empty = Global
-/// root). Same-name conflicts (incl. .disabled) are refused, never
+/// Moves a tweak/framework to another folder (nil/empty =
+/// Tweaks root; pass @"global" for Global on new LC).
+/// Same-name conflicts (incl. .disabled) are refused, never
 /// overwritten. Bindings/Follow/Ignore/backups migrate with it.
 - (nullable LCUpdaterTweakItem *)moveItem:(LCUpdaterTweakItem *)item
                                  toFolder:(nullable NSString *)folder
                                     error:(NSError **)error;
 
-/// Signs every enabled .dylib directly in the folder (nil = Tweaks root).
+/// Signs every enabled .dylib directly in the folder
+/// (nil = root page: root on old LC, global/ + root
+/// strays on new LC).
 - (void)signAllInFolder:(nullable NSString *)relativeFolderPath
              completion:(void (^)(BOOL success, NSString * _Nullable message))completion;
 
@@ -354,7 +363,8 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 - (void)autoMatchSHAForItem:(LCUpdaterTweakItem *)item
                  completion:(void (^)(BOOL success, NSString * _Nullable message))completion;
 
-/// Imports one validated .dylib into a folder (nil = root): rpath patch is
+/// Imports one validated .dylib into a folder (nil/empty =
+/// Global: global/ on new LC, root on old LC): rpath patch is
 /// attempted, then the file is signed. Returns the new item; a signing
 /// failure still returns the item together with an error.
 - (void)importDylibData:(NSData *)data
@@ -363,7 +373,7 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
              completion:(void (^)(LCUpdaterTweakItem * _Nullable item, NSError * _Nullable error))completion;
 
 /// Installs the .dylib(s) extracted from .deb data into a folder
-/// (nil = root). Used by the unified GitHub import for a .deb
+/// (nil/empty = Global, as above). Used by the unified GitHub import for a .deb
 /// Release asset, whose bytes arrive through the token-aware
 /// GitHub download instead of a plain URL fetch.
 - (void)importDebData:(NSData *)data

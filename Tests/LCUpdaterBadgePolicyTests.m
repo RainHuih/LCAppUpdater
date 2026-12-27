@@ -566,10 +566,17 @@ int main(void) {
             LCUpdaterBadgeKeyIsSelfPlugin(
                 @"UIAddOns/LCAppUpdater.dylib.disabled",
                 @"LCAppUpdater.dylib") &&
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"global/LCAppUpdater.dylib",
+                @"UIAddOns/LCAppUpdater.dylib") &&
+            LCUpdaterBadgeKeyIsSelfPlugin(
+                @"Global/LCAppUpdater.dylib.disabled", nil) &&
             !LCUpdaterBadgeKeyIsSelfPlugin(
                 @"UIAddOns/Other.dylib",
-                @"UIAddOns/LCAppUpdater.dylib"),
-            @"badge self exclusion covers both copies");
+                @"UIAddOns/LCAppUpdater.dylib") &&
+            !LCUpdaterBadgeKeyIsSelfPlugin(
+                @"global/Other.dylib", nil),
+            @"badge self exclusion covers all copies");
 
         if (failures) {
             fprintf(stderr, "badge policy tests failed: %d\n", failures);
