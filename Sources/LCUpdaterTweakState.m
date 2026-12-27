@@ -1518,24 +1518,24 @@ static NSString *LCTweakNewestBackupName(int directoryFd,
     if (!scanOK || !all || all.count == 0) {
         return nil;
     }
-    // Newest REGULAR backup: a symlink/directory with a
-    // newer stamp must not shadow the real backups
-    // behind it into "no usable backup".
-    for (NSString *candidate in all.reverseObjectEnumerator) {
-        struct stat entryStat;
-        memset(&entryStat, 0, sizeof(entryStat));
-        if (fstatat(directoryFd,
-                    candidate.fileSystemRepresentation,
-                    &entryStat, AT_SYMLINK_NOFOLLOW) != 0 ||
-            !S_ISREG(entryStat.st_mode)) {
-            continue;
-        }
-        if (outExpectedStat) {
-            *outExpectedStat = entryStat;
-        }
-        return candidate;
+    // Fail closed (SEC-6): if the newest candidate is a
+    // symlink/FIFO/other non-regular entry, report no
+    // usable backup instead of silently falling back to
+    // an older one — a planted entry must not redirect
+    // or mask rollback state.
+    NSString *candidate = all.lastObject;
+    struct stat entryStat;
+    memset(&entryStat, 0, sizeof(entryStat));
+    if (fstatat(directoryFd,
+                candidate.fileSystemRepresentation,
+                &entryStat, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(entryStat.st_mode)) {
+        return nil;
     }
-    return nil;
+    if (outExpectedStat) {
+        *outExpectedStat = entryStat;
+    }
+    return candidate;
 }
 
 static NSString *LCTweakCanonicalBackupPath(const char *canonicalRoot,
