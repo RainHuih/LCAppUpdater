@@ -10,6 +10,9 @@
               atIndexPath:(NSIndexPath *)indexPath;
 - (void)configureGridCell:(LCUpdaterBrowseGridCell *)cell
               atIndexPath:(NSIndexPath *)indexPath;
+- (void)retryFailedSources:(NSArray<LCSourceStatus *> *)failed
+                     index:(NSUInteger)index
+                generation:(NSUInteger)generation;
 @end
 
 static void LCUpdaterFlushBrowseCellTiming(void);
@@ -3673,64 +3676,56 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     [self armRetryWatchdogGeneration:generation
                            startedAt:[NSDate date]
                                delay:120];
+    [self retryFailedSources:failed index:0
+                  generation:generation];
+}
+- (void)retryFailedSources:(NSArray<LCSourceStatus *> *)failed
+                     index:(NSUInteger)index
+                generation:(NSUInteger)generation {
+    if (_retryGeneration != generation || !_retrying) {
+        return;
+    }
+    if (index >= failed.count) {
+        BOOL anyFailed = NO;
+        for (LCSourceStatus *status in _sources) {
+            if (status.errorMessage.length) {
+                anyFailed = YES;
+                break;
+            }
+        }
+        _retrying = NO;
+        _retrySourceKey = nil;
+        _retryGeneration++;
+        [self applyFilter];
+        LCUpdaterNotifyHaptic(!anyFailed);
+        LCUpdaterShowToastOnController(self,
+            !anyFailed ? LCLocalized(@"Refreshed")
+               : LCUpdaterSourceWarningText(
+                     _snapshot, _displayMap) ?:
+                     LCLocalized(@"Refresh failed"),
+            !anyFailed ? LCUpdaterToastStyleSuccess
+               : LCUpdaterToastStyleWarning);
+        return;
+    }
+    LCSourceStatus *status = failed[index];
+    _retrySourceKey =
+        [LCUpdaterSourceKeyForStatus(status) copy];
     __weak typeof(self) weakSelf = self;
-    __block void (^step)(NSUInteger) = nil;
-    void (^finish)(BOOL) = ^(BOOL ok) {
+    [[LCUpdaterService sharedService]
+        refreshSingleSourceWithStatus:status
+        completion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterBrowseViewController *controller = weakSelf;
         if (!controller ||
             controller->_retryGeneration != generation) {
             return;
         }
-        controller->_retrying = NO;
-        controller->_retrySourceKey = nil;
-        controller->_retryGeneration++;
-        [controller applyFilter];
-        LCUpdaterNotifyHaptic(ok);
-        LCUpdaterShowToastOnController(controller,
-            ok ? LCLocalized(@"Refreshed")
-               : LCUpdaterSourceWarningText(
-                     controller->_snapshot,
-                     controller->_displayMap) ?:
-                     LCLocalized(@"Refresh failed"),
-            ok ? LCUpdaterToastStyleSuccess
-               : LCUpdaterToastStyleWarning);
-    };
-    step = ^(NSUInteger index) {
-        LCUpdaterBrowseViewController *controller = weakSelf;
-        if (!controller ||
-            controller->_retryGeneration != generation ||
-            !controller->_retrying) {
-            return;
-        }
-        if (index >= failed.count) {
-            BOOL anyFailed = NO;
-            for (LCSourceStatus *status in controller->_sources) {
-                if (status.errorMessage.length) {
-                    anyFailed = YES;
-                    break;
-                }
-            }
-            finish(!anyFailed);
-            return;
-        }
-        LCSourceStatus *status = failed[index];
-        controller->_retrySourceKey =
-            [LCUpdaterSourceKeyForStatus(status) copy];
-        [[LCUpdaterService sharedService]
-            refreshSingleSourceWithStatus:status
-            completion:^(LCUpdaterSnapshot *snapshot) {
-            LCUpdaterBrowseViewController *inner = weakSelf;
-            if (!inner ||
-                inner->_retryGeneration != generation) {
-                return;
-            }
-            [[LCUpdaterUI sharedUI]
-                updateBadgeWithSnapshot:snapshot];
-            [inner applySnapshot:snapshot];
-            step(index + 1);
-        }];
-    };
-    step(0);
+        [[LCUpdaterUI sharedUI]
+            updateBadgeWithSnapshot:snapshot];
+        [controller applySnapshot:snapshot];
+        [controller retryFailedSources:failed
+                                 index:index + 1
+                            generation:generation];
+    }];
 }
 - (void)retrySelectedSource {
     if (_retrying || !_snapshot) {

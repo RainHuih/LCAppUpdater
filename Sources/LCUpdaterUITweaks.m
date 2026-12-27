@@ -7273,6 +7273,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         actionWithTitle:LCLocalized(@"Cancel")
                   style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
+    NSString *fallbackInput = _item.displayName;
     [prompt addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"Search GitHub")
                   style:UIAlertActionStyleDefault
@@ -7281,7 +7282,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             stringByTrimmingCharactersInSet:
                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         [weakSelf runGitHubSearchToBindWithInput:
-            input.length ? input : weakSelf->_item.displayName];
+            input.length ? input : fallbackInput];
     }]];
     LCUpdaterPresentFromHost(self, prompt);
 }
