@@ -2079,19 +2079,83 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 }
 
 - (void)removeSourceForRelativePath:(NSString *)relativePath {
+    [self removeSourceForRelativePath:relativePath
+                expectedFingerprint:nil];
+}
+
+- (BOOL)removeSourceForRelativePath:(NSString *)relativePath
+              expectedFingerprint:(nullable NSString *)expectedFingerprint {
     if (!relativePath.length ||
         [self isSelfPluginRelativePath:relativePath]) {
         // #34: the official self source cannot be unbound.
-        return;
+        return NO;
     }
     [[self sharedStateLock] lock];
-    NSMutableDictionary *registry = [[self loadRegistry] mutableCopy];
-    NSString *key = LCUpdaterRegistryKeyForPath(registry, relativePath);
-    if (key) {
-        [registry removeObjectForKey:key];
+    if (expectedFingerprint.length) {
+        LCUpdaterTweakSource *current =
+            [self sourceForRelativePath:relativePath];
+        if (!current ||
+            ![expectedFingerprint isEqualToString:
+                  [LCUpdaterTweakManager
+                      fingerprintForSource:current]]) {
+            [[self sharedStateLock] unlock];
+            return NO;
+        }
     }
+    NSMutableDictionary *registry = [[self loadRegistry] mutableCopy];
+    // Delete every case/normalization variant, ambiguous
+    // ones included: removing only the unique match (or
+    // nothing, when ambiguous) left a variant binding that
+    // resurrected the source on the next read/sync collect.
+    LCTweakDeletePathVariants(registry, relativePath);
+    [registry removeObjectForKey:relativePath];
     [self saveRegistry:registry];
     [[self sharedStateLock] unlock];
+    return YES;
+}
+
+/// Atomically flip Follow/Ignore on the CURRENT bound
+/// source. The Manage page used to mutate its whole-source
+/// snapshot and save it back, rolling back any installed
+/// version/SHA/HEAD baseline (or rebind) that landed since
+/// the page loaded. `expectedFingerprint` pins the identity
+/// the user saw: a rebind in between refuses instead of
+/// toggling the new source. Returns the updated source,
+/// or nil when unbound/rebound/self.
+- (nullable LCUpdaterTweakSource *)
+    setFollowed:(BOOL)followed
+        ignored:(BOOL)ignored
+    forRelativePath:(NSString *)relativePath
+    expectedFingerprint:(nullable NSString *)expectedFingerprint {
+    if (!relativePath.length ||
+        [self isSelfPluginRelativePath:relativePath]) {
+        return nil;
+    }
+    [[self sharedStateLock] lock];
+    LCUpdaterTweakSource *current =
+        [self sourceForRelativePath:relativePath];
+    if (!current ||
+        (expectedFingerprint.length &&
+         ![expectedFingerprint isEqualToString:
+               [LCUpdaterTweakManager fingerprintForSource:current]])) {
+        [[self sharedStateLock] unlock];
+        return nil;
+    }
+    current.followed = followed;
+    current.ignored = followed ? NO : ignored;
+    // fillMissingSHA:NO — flag flip only; never hash the
+    // file or infer a baseline under the lock.
+    [self saveSource:current forRelativePath:relativePath
+      fillMissingSHA:NO];
+    // saveSource can refuse (public HTTP): only report
+    // success when the flags actually persisted.
+    LCUpdaterTweakSource *saved =
+        [self sourceForRelativePath:relativePath];
+    BOOL persisted = saved && saved.followed == current.followed &&
+        saved.ignored == current.ignored &&
+        [saved hasSameIdentityAsSource:current];
+    [[self sharedStateLock] unlock];
+    return persisted ? saved : nil;
 }
 
 - (void)migrateRegistryFromPrefix:(NSString *)oldPrefix toPrefix:(NSString *)newPrefix {
@@ -2539,13 +2603,39 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 
 - (void)signFileURLs:(NSArray<NSURL *> *)urls
           completion:(void (^)(BOOL success, NSString * _Nullable message))completion {
+    // Bounded wait: a signer that never calls back used to
+    // hold the caller's operation claim (and the UI) for
+    // the life of the process. The timeout completes as
+    // failure once; a late signer callback is ignored.
+    // Callers here are import/sign-all (no rollback over
+    // the signed path), so completing on timeout cannot
+    // race a restore — the replace pipeline has its own
+    // soft/hard timeout in LCUpdaterSelfUpdate.
+    __block BOOL finished = NO;
     void (^done)(BOOL, NSString *) = ^(BOOL ok, NSString *message) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (finished) {
+                return;
+            }
+            finished = YES;
             if (completion) {
                 completion(ok, message);
             }
         });
     };
+    NSTimeInterval signTimeout =
+        MIN(180.0 + 60.0 * (NSTimeInterval)MAX(urls.count, 1) - 60.0,
+            15.0 * 60.0);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(signTimeout *
+                                           NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!finished) {
+            LCUpdaterLog(@"Tweak signing timed out (%lu files)",
+                         (unsigned long)urls.count);
+            done(NO, LCLocalized(@"Signing did not finish in time."));
+        }
+    });
     Class utils = NSClassFromString(@"LCUtils");
     Class shared = NSClassFromString(@"LCSharedUtils");
     SEL signSel = NULL;
@@ -3298,7 +3388,15 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         LCUpdaterTweakSource *boundSource =
             [self sourceForRelativePath:key];
         BOOL followed = boundSource.followed;
+        // Follow means "always alert": a followed tweak
+        // counts even while disabled (background check
+        // includes it too), but never after deletion.
+        NSString *baseKey = LCTweakNameKey(
+            LCUpdaterTweakPathByStrippingDisabled(key));
+        BOOL exists = [enabled containsObject:baseKey] ||
+            [disabled containsObject:baseKey];
         if (!info.available || LCUpdaterBadgeKeyIsSelfPlugin(key, own) ||
+            !boundSource || !exists ||
             (boundSource.ignored && !followed) ||
             (!followed &&
              [self pathIsDisabled:key enabledPaths:enabled
@@ -3321,15 +3419,23 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     for (NSString *identifier in _restoredTweakUpdateIdentifiers ?: @[]) {
         NSString *rest = [identifier substringFromIndex:@"tweak:".length];
         NSString *path = [rest componentsSeparatedByString:@"|"].firstObject ?: @"";
+        // Identifiers strip ".disabled": the binding may
+        // live under the disabled spelling.
         LCUpdaterTweakSource *restoredSource =
-            [self sourceForRelativePath:path];
+            [self sourceForRelativePath:path] ?:
+            [self sourceForRelativePath:
+                      [path stringByAppendingString:@".disabled"]];
+        NSString *restoredBase = LCTweakNameKey(
+            LCUpdaterTweakPathByStrippingDisabled(path));
+        BOOL restoredExists =
+            [enabled containsObject:restoredBase] ||
+            [disabled containsObject:restoredBase];
         if (LCUpdaterBadgeKeyIsSelfPlugin(path, own) ||
+            !restoredSource || !restoredExists ||
             (restoredSource.ignored && !restoredSource.followed) ||
             (!restoredSource.followed &&
-             ([self pathIsDisabled:path enabledPaths:enabled
-                         disabledPaths:disabled] ||
-              ![enabled containsObject:LCTweakNameKey(path)])) ||
-            !restoredSource) {
+             [self pathIsDisabled:path enabledPaths:enabled
+                         disabledPaths:disabled])) {
             // Disabled, deleted, or source removed since the
             // persisted check: not a live update anymore.
             continue;
@@ -3387,13 +3493,18 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 [all addObject:item];
             }
         }
-        // Disabled tweaks are not checked in the background: their
-        // updates neither count nor notify until re-enabled.
+        // Disabled tweaks are not checked in the background
+        // unless followed: Follow promises "always alert",
+        // and the badge counts a followed disabled tweak,
+        // so skipping it here left that promise unkept
+        // (stale result counted, fresh updates never seen).
         NSMutableArray<LCUpdaterTweakItem *> *checkable = [NSMutableArray array];
         for (LCUpdaterTweakItem *item in all) {
-            if (item.isEnabled && !item.isFramework && !item.isTweakLoader &&
-                !item.isSelfPlugin &&
-                [self sourceForRelativePath:item.relativePath]) {
+            LCUpdaterTweakSource *source =
+                [self sourceForRelativePath:item.relativePath];
+            if ((item.isEnabled || source.followed) &&
+                !item.isFramework && !item.isTweakLoader &&
+                !item.isSelfPlugin && source) {
                 [checkable addObject:item];
             }
         }
@@ -4109,10 +4220,26 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             if (lstat(path.fileSystemRepresentation, &entryStat) != 0 ||
                 !S_ISREG(entryStat.st_mode) ||
                 S_ISLNK(entryStat.st_mode) ||
+                entryStat.st_nlink != 1 ||
+                entryStat.st_uid != getuid() ||
+                entryStat.st_size <= 0 ||
                 [[NSDate dateWithTimeIntervalSince1970:
                       entryStat.st_mtime] compare:cutoff] !=
                     NSOrderedAscending) {
                 continue;
+            }
+            if (base.length) {
+                // A rollback whose destination is gone may be
+                // the only surviving copy: name+age alone
+                // must not delete it.
+                NSString *destinationPath = [directory
+                    stringByAppendingPathComponent:base];
+                struct stat destinationStat;
+                if (lstat(destinationPath.fileSystemRepresentation,
+                          &destinationStat) != 0 ||
+                    !S_ISREG(destinationStat.st_mode)) {
+                    continue;
+                }
             }
             if (base.length
                     ? [self operationKeyIsClaimed:
@@ -4125,7 +4252,16 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                 // old its mtime looks.
                 continue;
             }
-            [fm removeItemAtPath:path error:nil];
+            // Unlink only the inode just judged stale.
+            struct stat nowStat;
+            if (lstat(path.fileSystemRepresentation, &nowStat) == 0 &&
+                S_ISREG(nowStat.st_mode) &&
+                nowStat.st_dev == entryStat.st_dev &&
+                nowStat.st_ino == entryStat.st_ino &&
+                nowStat.st_mtime == entryStat.st_mtime &&
+                nowStat.st_size == entryStat.st_size) {
+                unlink(path.fileSystemRepresentation);
+            }
         }
     }
     // Backup staging directories (".lcXXXXXX") under the
@@ -4439,14 +4575,43 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         [stagingDir stringByAppendingPathComponent:createdName];
     NSString *finalDir =
         [backupsRoot stringByAppendingPathComponent:key];
-    void (^fsyncPath)(NSString *) = ^(NSString *path) {
-        int fd = open(path.fileSystemRepresentation, O_RDONLY);
-        if (fd >= 0) {
-            fsync(fd);
-            close(fd);
+    // Real durability barrier, result enforced: the old
+    // O_RDONLY fsync fails on Darwin and its result was
+    // ignored, so a "published" backup could be truncated
+    // after power loss. Files open O_RDWR, directories
+    // O_RDONLY|O_DIRECTORY, both no-follow.
+    BOOL (^fsyncPath)(NSString *, BOOL) =
+        ^BOOL(NSString *path, BOOL isDirectory) {
+        int fd = open(path.fileSystemRepresentation,
+                      (isDirectory
+                           ? (O_RDONLY | O_DIRECTORY)
+                           : O_RDWR) |
+                          O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
+            return NO;
         }
+        BOOL ok = NO;
+#if defined(F_FULLFSYNC)
+        ok = fcntl(fd, F_FULLFSYNC) == 0;
+#endif
+        if (!ok) {
+            ok = fsync(fd) == 0;
+        }
+        close(fd);
+        return ok;
     };
-    fsyncPath(stagingFile);
+    if (!fsyncPath(stagingFile, NO) ||
+        !fsyncPath(stagingDir, YES)) {
+        struct stat stagingStat;
+        if (lstat(stagingDir.fileSystemRepresentation,
+                  &stagingStat) == 0 &&
+            S_ISDIR(stagingStat.st_mode) &&
+            !S_ISLNK(stagingStat.st_mode)) {
+            [fm removeItemAtPath:stagingDir error:nil];
+        }
+        LCUpdaterLog(@"Backup sync failed for %@", relativePath);
+        return NO;
+    }
     struct stat finalStat;
     BOOL finalExists =
         lstat(finalDir.fileSystemRepresentation, &finalStat) == 0;
@@ -4461,8 +4626,17 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                            finalDir.fileSystemRepresentation) == 0;
         if (published) {
             publishedName = createdName;
-            fsyncPath(finalDir);
-            fsyncPath(finalDir.stringByDeletingLastPathComponent);
+            if (!fsyncPath(finalDir, YES) ||
+                !fsyncPath(
+                    finalDir.stringByDeletingLastPathComponent,
+                    YES)) {
+                // Published but not durable: undo rather
+                // than report a backup power loss can take.
+                [fm removeItemAtPath:finalDir error:nil];
+                published = NO;
+                publishedName = nil;
+                finalExists = NO;
+            }
         } else {
             finalExists =
                 lstat(finalDir.fileSystemRepresentation,
@@ -4493,8 +4667,12 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                 break;
             }
         }
-        if (published) {
-            fsyncPath(finalDir);
+        if (published && !fsyncPath(finalDir, YES)) {
+            unlink([finalDir
+                stringByAppendingPathComponent:publishedName]
+                       .fileSystemRepresentation);
+            published = NO;
+            publishedName = nil;
         }
     }
     if (!published) {
@@ -4581,7 +4759,14 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     // the older complete backups behind it.
     NSString *backupName = nil;
     NSData *data = nil;
-    for (NSUInteger attempt = 0; attempt < 4; attempt++) {
+    // Quarantine every incomplete backup shadowing a
+    // complete one (4 attempts stopped short when several
+    // truncated copies stacked up), quarantining exactly
+    // the file that was read: name must match, inode is
+    // rechecked, and the quarantine name is a full UUID
+    // that must not already exist (rename would overwrite
+    // a previous quarantine).
+    for (NSUInteger attempt = 0; attempt < 64; attempt++) {
         backupName = nil;
         data = LCUpdaterTweakReadLatestBackupData(
             [self tweakBackupsRootPath], item.relativePath, &backupName);
@@ -4594,13 +4779,30 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         }
         NSString *latestPath = LCUpdaterTweakLatestBackupPath(
             [self tweakBackupsRootPath], item.relativePath);
+        struct stat latestInfo;
+        memset(&latestInfo, 0, sizeof(latestInfo));
         NSString *quarantine = latestPath.length
             ? [latestPath stringByAppendingFormat:@".incomplete-%@",
-                  [NSUUID.UUID.UUIDString substringToIndex:6]]
+                  NSUUID.UUID.UUIDString]
             : nil;
+        struct stat quarantineInfo;
         if (!quarantine.length ||
+            ![latestPath.lastPathComponent
+                isEqualToString:backupName] ||
+            lstat(latestPath.fileSystemRepresentation,
+                  &latestInfo) != 0 ||
+            !S_ISREG(latestInfo.st_mode) ||
+            lstat(quarantine.fileSystemRepresentation,
+                  &quarantineInfo) == 0 ||
             rename(latestPath.fileSystemRepresentation,
                    quarantine.fileSystemRepresentation) != 0) {
+            break;
+        }
+        struct stat quarantinedInfo;
+        if (lstat(quarantine.fileSystemRepresentation,
+                  &quarantinedInfo) != 0 ||
+            quarantinedInfo.st_dev != latestInfo.st_dev ||
+            quarantinedInfo.st_ino != latestInfo.st_ino) {
             break;
         }
         LCUpdaterLog(@"Quarantined incomplete backup %@ for %@",
@@ -4925,6 +5127,14 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
 - (void)prepareUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL, NSString *))completion {
+    [self prepareUpdateForItem:item updateInfo:info
+                     reinstall:NO completion:completion];
+}
+
+- (void)prepareUpdateForItem:(LCUpdaterTweakItem *)item
+                  updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                   reinstall:(BOOL)reinstall
+                  completion:(void (^)(BOOL, NSString *))completion {
     void (^done)(BOOL, NSString *) = ^(BOOL ok, NSString *message) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -4932,7 +5142,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             }
         });
     };
-    if (!item || !info || !info.available) {
+    if (!item || !info || (!info.available && !reinstall)) {
         done(NO, LCLocalized(@"No installable update is available. Check for an update first."));
         return;
     }
@@ -4950,6 +5160,87 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     LCUpdaterTweakSource *source = [self sourceForRelativePath:item.relativePath];
     if (LCTweakSourceIsPublicHTTP(source)) {
         done(NO, LCTweakPublicHTTPMessage());
+        return;
+    }
+    // Reinstall of an up-to-date direct/.deb tweak: the
+    // check discarded the unchanged payload (HEAD hit or
+    // same SHA), so download it again here — otherwise
+    // install has no bytes and Reinstall always fails.
+    if (reinstall && !info.downloadedData.length &&
+        ([source.kind isEqualToString:@"direct"] ||
+         [source.kind isEqualToString:@"deb"])) {
+        NSURL *url = LCSafeURL(source.urlString, nil);
+        if (!LCTweakURLIsWeb(url)) {
+            done(NO, LCLocalized(@"That is not a valid URL."));
+            return;
+        }
+        if (LCTweakURLIsPublicHTTP(url)) {
+            done(NO, LCTweakPublicHTTPMessage());
+            return;
+        }
+        if (LCTweakURLIsLocalHTTP(url)) {
+            LCTweakLogLocalHTTP(url, @"reinstall");
+        }
+        BOOL debKind = [source.kind isEqualToString:@"deb"];
+        [[LCUpdaterSelfUpdate sharedUpdater]
+            downloadDataFromURL:url accept:@"*/*"
+            completion:^(NSData *data, NSInteger status,
+                         NSError *error) {
+            if (error || status >= 400 || !data.length) {
+                done(NO, LCUpdaterLocalizedErrorMessage(error) ?:
+                    LCLocalizedFormat(@"Download failed (HTTP %ld).",
+                                      (long)status));
+                return;
+            }
+            if (![self updateInfo:info
+                matchesCurrentSourceForRelativePath:
+                    item.relativePath]) {
+                done(NO, LCLocalized(@"This tweak's update source changed. Please check for updates again."));
+                return;
+            }
+            if (!debKind) {
+                if (!LCUpdaterDataIsMachODylib(data)) {
+                    done(NO, LCLocalized(@"The download is not a valid arm64 Mach-O tweak (it may be a login page or error JSON). Replacement was cancelled to avoid damaging LiveContainer."));
+                    return;
+                }
+                info.sha256 = LCSHA256HexOfData(data);
+                info.size = @(data.length);
+                info.downloadedData = data;
+                done(YES, nil);
+                return;
+            }
+            NSError *debError = nil;
+            NSArray<NSString *> *extracted =
+                LCUpdaterDebExtractDylibs(data, &debError);
+            if (!extracted) {
+                done(NO, LCUpdaterLocalizedErrorMessage(debError) ?:
+                    LCLocalized(@"Could not extract the .deb file."));
+                return;
+            }
+            NSString *tempDir = [[extracted.firstObject
+                stringByDeletingLastPathComponent] copy];
+            NSString *match = LCTweakMatchedDebDylibPath(
+                extracted, item.displayName);
+            NSData *dylibData = match
+                ? LCTweakReadFileCapped(match,
+                      kLCTweakMaxExtractedBytes, NO, NO)
+                : nil;
+            if (!match || !dylibData.length ||
+                !LCUpdaterDataIsMachODylib(dylibData)) {
+                [[NSFileManager defaultManager]
+                    removeItemAtPath:tempDir error:nil];
+                done(NO, match
+                    ? LCLocalized(@"The .dylib in this .deb is not a valid arm64 Mach-O tweak.")
+                    : LCLocalized(@"This .deb contains no .dylib with the same name as the installed file."));
+                return;
+            }
+            info.sha256 = LCSHA256HexOfData(dylibData);
+            info.size = @(dylibData.length);
+            info.downloadedData = data;
+            info.extractedDylibPaths = @[match];
+            info.extractionTempDir = tempDir;
+            done(YES, nil);
+        }];
         return;
     }
     BOOL githubDebAsset = [source.kind isEqualToString:@"github"] &&
@@ -5053,14 +5344,24 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL, NSString *, BOOL))completion {
+    [self installUpdateForItem:item updateInfo:info
+                     reinstall:NO completion:completion];
+}
+
+- (void)installUpdateForItem:(LCUpdaterTweakItem *)item
+                  updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                   reinstall:(BOOL)reinstall
+                  completion:(void (^)(BOOL, NSString *, BOOL))completion {
     [self installUpdateForItem:item
                     updateInfo:info
+                     reinstall:reinstall
               operationClaimed:NO
                     completion:completion];
 }
 
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                   reinstall:(BOOL)reinstall
             operationClaimed:(BOOL)operationClaimed
                   completion:(void (^)(BOOL, NSString *, BOOL))completion {
     __block BOOL claimHeld = operationClaimed;
@@ -5078,7 +5379,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             }
         });
     };
-    if (!item || !info || !info.available || item.isTweakLoader ||
+    if (!item || !info || (!info.available && !reinstall) ||
+        item.isTweakLoader ||
         [item.displayName.lowercaseString isEqualToString:@"tweakloader.dylib"]) {
         done(NO, LCLocalized(@"No installable update is available. Check for an update first."), NO);
         return;
@@ -5121,6 +5423,7 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             }];
         }
         [[LCUpdaterSelfUpdate sharedUpdater] installInfo:info.releaseInfo
+                                               reinstall:reinstall
                                                 progress:nil
                                               completion:^(BOOL success,
                                                            NSString *message,
@@ -5162,12 +5465,13 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         if (!info.downloadedData.length) {
             // Back-compat path (no prepare step): download, then retry.
             [self prepareUpdateForItem:item updateInfo:info
+                             reinstall:reinstall
                             completion:^(BOOL prepared, NSString *message) {
                 if (!prepared) {
                     done(NO, message, NO);
                     return;
                 }
-                [self installUpdateForItem:item updateInfo:info operationClaimed:claimHeld completion:completion];
+                [self installUpdateForItem:item updateInfo:info reinstall:reinstall operationClaimed:claimHeld completion:completion];
             }];
             return;
         }
@@ -5197,7 +5501,17 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     if ([source.kind isEqualToString:@"direct"]) {
         NSData *data = info.downloadedData;
         if (!data.length) {
-            done(NO, LCLocalized(@"No installable update is available. Check for an update first."), NO);
+            // Reinstall (or a payload lost since check):
+            // prepare re-downloads, then retry once.
+            [self prepareUpdateForItem:item updateInfo:info
+                             reinstall:YES
+                            completion:^(BOOL prepared, NSString *message) {
+                if (!prepared || !info.downloadedData.length) {
+                    done(NO, message ?: LCLocalized(@"No installable update is available. Check for an update first."), NO);
+                    return;
+                }
+                [self installUpdateForItem:item updateInfo:info reinstall:reinstall operationClaimed:claimHeld completion:completion];
+            }];
             return;
         }
         [self installDylibData:data
@@ -5222,20 +5536,18 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     if ([source.kind isEqualToString:@"deb"] || githubDebAsset) {
         NSArray<NSString *> *extracted = info.extractedDylibPaths;
         if (extracted.count == 0) {
-            if (githubDebAsset) {
-                // Back-compat path (no prepare step): download,
-                // extract, then retry.
-                [self prepareUpdateForItem:item updateInfo:info
-                                completion:^(BOOL prepared, NSString *message) {
-                    if (!prepared) {
-                        done(NO, message, NO);
-                        return;
-                    }
-                    [self installUpdateForItem:item updateInfo:info operationClaimed:claimHeld completion:completion];
-                }];
-                return;
-            }
-            done(NO, LCLocalized(@"No installable update is available. Check for an update first."), NO);
+            // Back-compat / reinstall path (no prepare step,
+            // or the unchanged .deb was discarded): download,
+            // extract, then retry once.
+            [self prepareUpdateForItem:item updateInfo:info
+                             reinstall:YES
+                            completion:^(BOOL prepared, NSString *message) {
+                if (!prepared || !info.extractedDylibPaths.count) {
+                    done(NO, message ?: LCLocalized(@"No installable update is available. Check for an update first."), NO);
+                    return;
+                }
+                [self installUpdateForItem:item updateInfo:info reinstall:reinstall operationClaimed:claimHeld completion:completion];
+            }];
             return;
         }
         NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
@@ -5856,7 +6168,34 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         return;
     }
     chmod(temporary.fileSystemRepresentation, 0755);
+    struct stat prePatchStat;
+    memset(&prePatchStat, 0, sizeof(prePatchStat));
+    BOOL prePatchKnown =
+        lstat(temporary.fileSystemRepresentation,
+              &prePatchStat) == 0;
     LCTweakTryPatchRPath(temporary);
+    // Recompute after the patch: it rewrites bytes after
+    // the payload validation, so a corrupting patch (or a
+    // swap during it) must not publish on the old check.
+    struct stat postPatchStat;
+    memset(&postPatchStat, 0, sizeof(postPatchStat));
+    NSData *patchedData = LCTweakReadFileCapped(
+        temporary, kLCTweakMaxDylibBytes, NO, NO);
+    if (!prePatchKnown ||
+        lstat(temporary.fileSystemRepresentation,
+              &postPatchStat) != 0 ||
+        !S_ISREG(postPatchStat.st_mode) ||
+        postPatchStat.st_nlink != 1 ||
+        postPatchStat.st_dev != prePatchStat.st_dev ||
+        postPatchStat.st_ino != prePatchStat.st_ino ||
+        !patchedData.length ||
+        !LCUpdaterDataIsMachODylib(patchedData) ||
+        !LCTweakMachODataIsComplete(patchedData)) {
+        [[NSFileManager defaultManager] removeItemAtPath:temporary
+                                                   error:nil];
+        done(nil, LCTweakError(LCLocalized(@"The download is not a valid arm64 Mach-O tweak (it may be a login page or error JSON). Replacement was cancelled to avoid damaging LiveContainer.")));
+        return;
+    }
     if (link(temporary.fileSystemRepresentation,
              destination.fileSystemRepresentation) != 0) {
         int linkError = errno;
@@ -7116,7 +7455,31 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
         return;
     }
     chmod(destinationExecutable.fileSystemRepresentation, 0755);
+    struct stat prePatchStat;
+    memset(&prePatchStat, 0, sizeof(prePatchStat));
+    BOOL prePatchKnown =
+        lstat(canonicalDestination.fileSystemRepresentation,
+              &prePatchStat) == 0;
     LCTweakTryPatchRPath(destinationExecutable);
+    // Recompute after the patch (same inode, complete
+    // Mach-O) before signing/publishing the bundle.
+    struct stat postPatchStat;
+    memset(&postPatchStat, 0, sizeof(postPatchStat));
+    NSData *patchedData = LCTweakReadFileCapped(
+        canonicalDestination, kLCTweakMaxDylibBytes, NO, NO);
+    if (!prePatchKnown ||
+        lstat(canonicalDestination.fileSystemRepresentation,
+              &postPatchStat) != 0 ||
+        !S_ISREG(postPatchStat.st_mode) ||
+        postPatchStat.st_dev != prePatchStat.st_dev ||
+        postPatchStat.st_ino != prePatchStat.st_ino ||
+        !patchedData.length ||
+        !LCUpdaterDataIsMachODylib(patchedData) ||
+        !LCTweakMachODataIsComplete(patchedData)) {
+        [fm removeItemAtPath:destination error:nil];
+        done(nil, LCTweakError(LCLocalized(@"This .framework does not contain a valid arm64 Mach-O executable.")));
+        return;
+    }
     NSString *relativePath = relativeFolderPath.length
         ? [relativeFolderPath stringByAppendingFormat:@"/%@", bundleName]
         : bundleName;

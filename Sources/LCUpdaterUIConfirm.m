@@ -886,6 +886,7 @@ static void LCUpdaterPresentConfirmSheetAttempt(
     }
     __weak UIViewController *weakPresenter = presenter;
     __weak UIViewController *weakHost = host;
+    LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:sheet animated:YES completion:^{
         if (weakPresenter.presentedViewController != sheet &&
             !sheet.presentingViewController) {

@@ -119,10 +119,13 @@ static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     if (self.headContentLength) {
         dict[@"headContentLength"] = self.headContentLength;
     }
+    // Follow and Ignore are mutually exclusive user intent
+    // (the Manage toggles clear the other). A stored/synced
+    // both-true value must never round-trip: follow wins,
+    // matching badge/notification semantics.
     if (self.followed) {
         dict[@"followed"] = @YES;
-    }
-    if (self.ignored) {
+    } else if (self.ignored) {
         dict[@"ignored"] = @YES;
     }
     return dict;
@@ -151,7 +154,8 @@ static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     source.followed = [followed isKindOfClass:[NSNumber class]] &&
         [(NSNumber *)followed boolValue];
     id ignored = d[@"ignored"];
-    source.ignored = [ignored isKindOfClass:[NSNumber class]] &&
+    source.ignored = !source.followed &&
+        [ignored isKindOfClass:[NSNumber class]] &&
         [(NSNumber *)ignored boolValue];
     return source;
 }
@@ -199,6 +203,9 @@ BOOL LCUpdaterPrepareTweakSourceForSave(LCUpdaterTweakSource *source,
     if (!source) {
         return NO;
     }
+    if (source.followed) {
+        source.ignored = NO;
+    }
     if (!existing) {
         return YES;
     }
@@ -206,7 +213,7 @@ BOOL LCUpdaterPrepareTweakSourceForSave(LCUpdaterTweakSource *source,
     // source identity: editing/re-pointing the source
     // must not silently drop them.
     source.followed = existing.followed;
-    source.ignored = existing.ignored;
+    source.ignored = existing.followed ? NO : existing.ignored;
     if (![source hasSameIdentityAsSource:existing]) {
         [source resetInstalledState];
         return NO;

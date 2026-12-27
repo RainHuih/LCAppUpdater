@@ -1146,6 +1146,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    // Push / tab switch / close: the search keyboard must
+    // not ride over the next page. Query and (modal)
+    // active search stay; only first responder goes.
+    [_searchBar resignFirstResponder];
     LCUpdaterSyncRootNavigationBar(self, NO, animated);
 }
 
@@ -3463,8 +3467,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
     if (searchBar == _embeddedSearchBar) {
         [searchBar setShowsCancelButton:NO animated:YES];
-        LCUpdaterRecordSearchQuery(searchBar.text);
     }
+    // Record in both modes (deduped in the recorder):
+    // modal blank-tap / Search-key resign used to skip
+    // this and only record on search dismissal, which a
+    // following Cancel cleared first.
+    LCUpdaterRecordSearchQuery(searchBar.text);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
@@ -3480,8 +3488,17 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     CGPoint point = [tap locationInView:view];
     BOOL onRow = NO;
     if ([view isKindOfClass:[UITableView class]]) {
-        onRow = [(UITableView *)view
-            indexPathForRowAtPoint:point] != nil;
+        UITableView *tableView = (UITableView *)view;
+        NSIndexPath *indexPath =
+            [tableView indexPathForRowAtPoint:point];
+        // The empty-state row is a row, so it used to count
+        // as onRow and tapping "No matching apps" never
+        // resigned. It has no navigation of its own (its
+        // action buttons still fire: this tap never
+        // consumes touches), so treat it as blank area.
+        onRow = indexPath != nil &&
+            ![[tableView cellForRowAtIndexPath:indexPath]
+                isKindOfClass:[LCUpdaterEmptyCell class]];
     } else if ([view isKindOfClass:[UICollectionView class]]) {
         onRow = [(UICollectionView *)view
             indexPathForItemAtPoint:point] != nil;
@@ -3512,9 +3529,11 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (_search) {
         LCUpdaterApplySearchSuggestions(_search);
     }
-    if (searchBar == _embeddedSearchBar) {
-        [searchBar resignFirstResponder];
-    }
+    // Both modes: modal (search controller) used to keep
+    // the keyboard up on the Search key, unlike embedded
+    // here and SourceDetail. Resigning keeps the search
+    // active with its query; only the keyboard goes.
+    [searchBar resignFirstResponder];
 }
 - (void)didDismissSearchController:(UISearchController *)searchController {
     LCUpdaterRecordSearchQuery(searchController.searchBar.text);
@@ -3527,6 +3546,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if ([query isKindOfClass:[NSString class]]) {
         searchController.searchBar.text = query;
         [self updateSearchResultsForSearchController:searchController];
+        // Picking a suggestion is a finished search, like
+        // the Search key: record it and drop the keyboard.
+        LCUpdaterRecordSearchQuery(query);
+        [searchController.searchBar resignFirstResponder];
     }
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
@@ -4089,6 +4112,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         [NSDate timeIntervalSinceReferenceDate];
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row >= (NSInteger)_entries.count) {
+        // Empty-state row (also the VoiceOver path, where
+        // the blank-area tap gesture never fires).
+        [_searchBar resignFirstResponder];
         return;
     }
     // Pending placeholder selection is a no-op (chosen
@@ -4105,6 +4131,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
                      @"pending vm-gate=%.1fms library=%lu",
             vmGateMs, (unsigned long)_snapshot.library.count);
+        // No-op tap: at least drop the search keyboard so
+        // the tap is not swallowed with nothing changing.
+        [_searchBar resignFirstResponder];
         return;
     }
     [self openVersionsForApp:_entries[indexPath.row]
@@ -4143,6 +4172,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         [NSDate timeIntervalSinceReferenceDate];
     [collectionView deselectItemAtIndexPath:indexPath animated:YES];
     if (indexPath.item >= (NSInteger)_entries.count) {
+        [_searchBar resignFirstResponder];
         return;
     }
     // Pending placeholder: no-op, as in the list.
@@ -4155,6 +4185,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         LCUpdaterLog(@"DetailTiming browse-tap-to-push: "
                      @"pending vm-gate=%.1fms library=%lu",
             vmGateMs, (unsigned long)_snapshot.library.count);
+        [_searchBar resignFirstResponder];
         return;
     }
     [self openVersionsForApp:_entries[indexPath.item]

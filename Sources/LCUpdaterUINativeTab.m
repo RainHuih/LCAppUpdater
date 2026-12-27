@@ -5975,6 +5975,7 @@ static void *LCUpdaterPluginTabsKVOContext =
             tabs.sheetPresentationController.prefersGrabberVisible = YES;
         }
     }
+    LCUpdaterDismissKeyboardForPresentation(host);
     [host presentViewController:tabs animated:YES completion:^{
         [self prepareManagerForDisplay:tabs];
     }];
@@ -6021,6 +6022,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     // Mark seen only once it actually landed: a presentation
     // UIKit refused (host left the window mid-flight) must
     // not silently consume the one-time guide.
+    LCUpdaterDismissKeyboardForPresentation(tabs);
     [tabs presentViewController:onboarding animated:YES completion:^{
         if (onboarding.presentingViewController) {
             [defaults setBool:YES forKey:kOnboardingSeenKey];

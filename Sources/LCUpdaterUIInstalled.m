@@ -665,6 +665,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    // Push / tab switch / close: the search keyboard must
+    // not ride over the next page. Query and (modal)
+    // active search stay; only first responder goes.
+    [_searchBar resignFirstResponder];
     LCUpdaterSyncRootNavigationBar(self, NO, animated);
 }
 
@@ -2114,8 +2118,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
     if (searchBar == _embeddedSearchBar) {
         [searchBar setShowsCancelButton:NO animated:YES];
-        LCUpdaterRecordSearchQuery(searchBar.text);
     }
+    // Record in both modes (deduped in the recorder):
+    // modal blank-tap / Search-key resign used to skip
+    // this and only record on search dismissal, which a
+    // following Cancel cleared first.
+    LCUpdaterRecordSearchQuery(searchBar.text);
 }
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
@@ -2131,8 +2139,17 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     CGPoint point = [tap locationInView:view];
     BOOL onRow = NO;
     if ([view isKindOfClass:[UITableView class]]) {
-        onRow = [(UITableView *)view
-            indexPathForRowAtPoint:point] != nil;
+        UITableView *tableView = (UITableView *)view;
+        NSIndexPath *indexPath =
+            [tableView indexPathForRowAtPoint:point];
+        // The empty-state row is a row, so it used to count
+        // as onRow and tapping "No matching apps" never
+        // resigned. It has no navigation of its own (its
+        // action buttons still fire: this tap never
+        // consumes touches), so treat it as blank area.
+        onRow = indexPath != nil &&
+            ![[tableView cellForRowAtIndexPath:indexPath]
+                isKindOfClass:[LCUpdaterEmptyCell class]];
     } else if ([view isKindOfClass:[UICollectionView class]]) {
         onRow = [(UICollectionView *)view
             indexPathForItemAtPoint:point] != nil;
@@ -2163,9 +2180,11 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     if (_search) {
         LCUpdaterApplySearchSuggestions(_search);
     }
-    if (searchBar == _embeddedSearchBar) {
-        [searchBar resignFirstResponder];
-    }
+    // Both modes: modal (search controller) used to keep
+    // the keyboard up on the Search key, unlike embedded
+    // here and SourceDetail. Resigning keeps the search
+    // active with its query; only the keyboard goes.
+    [searchBar resignFirstResponder];
 }
 - (void)didDismissSearchController:(UISearchController *)searchController {
     LCUpdaterRecordSearchQuery(searchController.searchBar.text);
@@ -2178,6 +2197,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     if ([query isKindOfClass:[NSString class]]) {
         searchController.searchBar.text = query;
         [self updateSearchResultsForSearchController:searchController];
+        // Picking a suggestion is a finished search, like
+        // the Search key: record it and drop the keyboard.
+        LCUpdaterRecordSearchQuery(query);
+        [searchController.searchBar resignFirstResponder];
     }
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
@@ -2729,6 +2752,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     id item = [self itemAtTableIndexPath:indexPath];
     if (item) {
         [self openVersionsForItem:item];
+    } else {
+        // Empty-state row (also the VoiceOver path, where
+        // the blank-area tap gesture never fires).
+        [_searchBar resignFirstResponder];
     }
 }
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView

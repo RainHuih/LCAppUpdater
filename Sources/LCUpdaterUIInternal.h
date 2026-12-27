@@ -408,6 +408,16 @@ BOOL LCUpdaterPresenterIsTransientCard(
 /// shared, so the definitions cannot drift apart again.
 BOOL LCUpdaterPresentationBusy(UIViewController * _Nullable host,
                                UIViewController * _Nullable presenter);
+/// Resign whatever is editing in the presenter's window
+/// (embedded search bar, nav-bar search controller, text
+/// field) right before a sheet/card presents, so the
+/// keyboard never floats over / traps the sheet. Call
+/// only at the actual presentation, after busy checks:
+/// a queued/dropped sheet must not dismiss the keyboard
+/// the user is still typing in. A sheet with its own
+/// field re-focuses it on appearance.
+void LCUpdaterDismissKeyboardForPresentation(
+    UIViewController * _Nullable presenter);
 void LCUpdaterPresentFromHost(UIViewController *host, UIViewController *controller);
 /// Same, reporting whether the sheet actually landed (exactly
 /// once; NO on every drop path). Callers holding in-flight /

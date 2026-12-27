@@ -162,6 +162,21 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
     forRelativePath:(NSString *)relativePath
     fillMissingSHA:(BOOL)fillMissingSHA;
 - (void)removeSourceForRelativePath:(NSString *)relativePath;
+/// Unlink only if the bound source still matches
+/// `expectedFingerprint` (a rebind while the confirm card
+/// was up must not be deleted). Returns YES when removed.
+- (BOOL)removeSourceForRelativePath:(NSString *)relativePath
+              expectedFingerprint:(nullable NSString *)expectedFingerprint;
+/// Atomically set Follow/Ignore on the currently bound
+/// source (mutually exclusive; follow wins), refusing when
+/// the binding was removed or rebound since
+/// `expectedFingerprint` was captured. Returns the updated
+/// source, or nil when nothing was written.
+- (nullable LCUpdaterTweakSource *)
+    setFollowed:(BOOL)followed
+        ignored:(BOOL)ignored
+    forRelativePath:(NSString *)relativePath
+    expectedFingerprint:(nullable NSString *)expectedFingerprint;
 
 /// Enable/disable = rename adding/removing ".disabled". NO for TweakLoader.
 - (BOOL)setItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled error:(NSError **)error;
@@ -199,7 +214,7 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// Stable identifiers ("tweak:<path>|<version>|<sha256>", path
 /// with ".disabled" stripped) for the same set
 /// availableTweakUpdateCount counts, for notification dedupe.
-/// Disabled tweaks are excluded from both.
+/// Disabled tweaks are excluded unless followed.
 - (NSArray<NSString *> *)availableTweakUpdateIdentifiers;
 /// Advisory background-check state for notification coalescing:
 /// running now, and whether the last finished background check
@@ -227,6 +242,14 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 - (void)prepareUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
                   completion:(void (^)(BOOL success, NSString * _Nullable message))completion;
+/// Reinstall variant: a not-available (up-to-date) result is
+/// installable, and direct/.deb payloads the check discarded
+/// as unchanged are downloaded again. Without this the
+/// Manage Reinstall row always failed in the core.
+- (void)prepareUpdateForItem:(LCUpdaterTweakItem *)item
+                  updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                   reinstall:(BOOL)reinstall
+                  completion:(void (^)(BOOL success, NSString * _Nullable message))completion;
 
 /// Installs an available update (github/direct/deb, incl. multi-dylib debs).
 /// On success the registry is updated. `needsRestart` in the completion is
@@ -234,6 +257,13 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// (effective at the next launch of the app using that folder).
 - (void)installUpdateForItem:(LCUpdaterTweakItem *)item
                   updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                  completion:(void (^)(BOOL success, NSString *message, BOOL needsRestart))completion;
+/// Reinstall variant of the above (see prepare…reinstall:).
+/// A self-plugin reinstall only installs the same version,
+/// never a downgrade.
+- (void)installUpdateForItem:(LCUpdaterTweakItem *)item
+                  updateInfo:(LCUpdaterTweakUpdateInfo *)info
+                   reinstall:(BOOL)reinstall
                   completion:(void (^)(BOOL success, NSString *message, BOOL needsRestart))completion;
 
 /// Persistent update backups (1.5.16, Livebox idea): before a tweak dylib

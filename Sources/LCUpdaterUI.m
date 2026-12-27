@@ -765,6 +765,23 @@ static BOOL LCUpdaterHostIsCoveredByContainer(
     return NO;
 }
 
+void LCUpdaterDismissKeyboardForPresentation(
+        UIViewController *presenter) {
+    // Window-wide, not presenter.view: a nav-bar search
+    // controller's bar lives outside the page view, so
+    // [presenter.view endEditing:] left the modal-mode
+    // search keyboard up over the sheet.
+    if (!presenter.isViewLoaded) {
+        return; // never force-load a presenter's view here
+    }
+    UIWindow *window = presenter.view.window;
+    if (window) {
+        [window endEditing:YES];
+    } else {
+        [presenter.view endEditing:YES];
+    }
+}
+
 /// Present a sheet/alert from the correct presenter for the
 /// host (the overlay container, else the resolved visible
 /// page). Direct [leaf presentViewController:] made every
@@ -886,6 +903,7 @@ static void LCUpdaterPresentFromHostAttempt(
     }
     __weak UIViewController *weakHost = host;
     __weak UIViewController *weakPresenter = presenter;
+    LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:controller animated:YES
                           completion:^{
         if (controller.presentingViewController ||
@@ -1164,6 +1182,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     }
     __weak UIViewController *weakPresenter = presenter;
     __weak UIViewController *weakHost = host;
+    LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:result animated:YES completion:^{
         if (result.presentingViewController) {
             if (onPresented) { onPresented(); }
@@ -1314,6 +1333,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
     }
     __weak UIViewController *weakHost = host;
     __weak UIViewController *weakPresenter = presenter;
+    LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:alert animated:YES completion:^{
         if (alert.presentingViewController) {
             if (start) { start(); }
@@ -6754,7 +6774,14 @@ void LCUpdaterConfirmEnableDespiteConflicts(
                 handler:^(__unused UIAlertAction *action) {
         if (proceed) { proceed(); }
     }]];
-    LCUpdaterPresentResult(host, card);
+    // onDrop (queue window exhausted) must roll back like
+    // Cancel: callers hold in-flight state until a callback,
+    // and their old 35s timers cleared it while this card
+    // was still queued/presented (queue window is ~10min),
+    // letting a second toggle race the first confirm.
+    LCUpdaterPresentResultWithHandlers(host, card, nil, ^{
+        if (onCancel) { onCancel(); }
+    });
 }
 
 
@@ -7571,6 +7598,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
     }
     __weak UIViewController *weakHost = host;
     __weak UIViewController *weakPresenter = presenter;
+    LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:card animated:YES completion:^{
         if (card.presentingViewController ||
             weakPresenter.presentedViewController == card ||
