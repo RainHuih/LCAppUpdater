@@ -18,7 +18,17 @@ BOOL LCUpdaterUsesEnglish(void) {
     NSString *override = [[NSUserDefaults standardUserDefaults]
         stringForKey:LCUpdaterLanguageDefaultsKey];
     if (override.length) {
-        return [override.lowercaseString hasPrefix:@"en"];
+        // Only en/zh overrides are honoured; an unknown
+        // value (synced/restored garbage like "fr") falls
+        // through to the system language instead of being
+        // read as Chinese.
+        NSString *lower = override.lowercaseString;
+        if ([lower hasPrefix:@"en"]) {
+            return YES;
+        }
+        if ([lower hasPrefix:@"zh"]) {
+            return NO;
+        }
     }
     static BOOL systemEnglish = NO;
     static dispatch_once_t once;
@@ -247,9 +257,12 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Invalid entries: %lu": @"无效条目：%lu",
             @"JSON Source": @"JSON 软件源",
             @"JSON source or GitHub repository": @"JSON 软件源或 GitHub 仓库",
+            @"GitHub repositories": @"GitHub 仓库",
+            @"JSON sources": @"JSON 软件源",
             @"JSON sources · %lu": @"JSON 软件源 · %lu",
             @"JSON sources: %lu · GitHub repos: %lu": @"JSON 软件源：%lu · GitHub 仓库：%lu",
             @"Last Failure": @"上次失败",
+            @"Last refresh": @"上次刷新",
             @"Last refresh: %@": @"上次刷新：%@",
             @"Last Success": @"上次成功",
             @"Last success: %@": @"上次成功：%@",
@@ -306,6 +319,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Selected": @"已选择",
             @"Shows version history and app details": @"显示版本历史与应用详情",
             @"Sort": @"排序",
+            @"Source apps": @"软件源应用",
             @"Source apps: %lu · Updates: %lu": @"软件源应用：%lu · 可更新：%lu",
             @"Source Details": @"软件源详情",
             @"Source Information": @"软件源信息",
@@ -398,6 +412,11 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"App information unavailable": @"应用信息不可用",
             @"App uninstalled, but these data folders could not be deleted: %@. Keychain leftovers cannot be removed from the plugin.": @"应用已卸载，但以下数据目录删除失败：%@。钥匙串里的残留项无法从插件中清除。",
             @"App uninstalled, data kept. LiveContainer's app list refreshes on next open.": @"应用已卸载，数据已保留。LiveContainer 的应用列表在下次打开时刷新。",
+            @"A previous signing attempt for this tweak has not finished. Restart LiveContainer or try again later.": @"该插件上一次签名尝试尚未结束。请重启 LiveContainer 或稍后再试。",
+            @"App uninstalled, but app data was kept because it could not be verified as belonging to this copy alone. Keychain leftovers cannot be removed from the plugin; LiveContainer's app list refreshes on next open.": @"应用已卸载，但因无法确认数据仅属于此副本，应用数据已保留。钥匙串残留无法从插件中清除；LiveContainer 应用列表将在下次打开时刷新。",
+            @"Automatic signing failed. The old plugin was restored but could not be synced to disk; it may not survive a power loss.": @"自动签名失败。旧插件已恢复，但未能同步到磁盘；断电后可能无法保留。",
+            @"Failed to replace the tweak and rollback did not succeed. Backup remains at: %@": @"插件替换失败，回滚也未成功。备份保留在：%@",
+            @"Failed to replace the tweak. The old plugin was restored but could not be synced to disk; it may not survive a power loss.": @"插件替换失败。旧插件已恢复，但未能同步到磁盘；断电后可能无法保留。",
             @"Already added": @"已添加",
             @"Archived": @"已归档",
             @"Auto-matched": @"自动匹配",
@@ -707,6 +726,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Signing": @"正在签名",
             @"Signing Complete": @"签名完成",
             @"Signing Failed": @"签名失败",
+            @"Signing did not finish in time.": @"签名未在时限内完成。",
             @"Signing failed.": @"签名失败。",
             @"Signing tweaks in this folder…": @"正在为当前文件夹的插件签名…",
             @"Takes effect the next time the app launches.": @"下次启动对应应用时生效。",
@@ -1049,6 +1069,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"New Password": @"新密码",
             @"Confirm New Password": @"确认新密码",
             @"Password changed.": @"密码已修改。",
+            @"Changing the password writes the cloud copy to a new private Gist under the new password and deletes the old cloud copy. Other devices will stop syncing until you enter the new password on each of them.": @"修改密码会将云端副本在新密码下写入新的私有 Gist 并删除旧云端副本。其他设备将停止同步，需在每台设备上输入新密码后才能继续。",
             @"Forgot Password": @"忘记密码",
             @"Reset Password": @"重置密码",
             @"Resetting replaces the cloud copy with this device's data under the new password. The old cloud copy can no longer be recovered.": @"重置会用本机数据在新密码下覆盖云端副本，旧云端副本将无法恢复。",

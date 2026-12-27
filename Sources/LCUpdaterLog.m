@@ -89,6 +89,31 @@ static void LCUpdaterLogCloseHandle(void) {
     LCUpdaterLogHandleSize = 0;
 }
 
+/// Whether the cached handle still names the file at
+/// `path`: Caches reclaimed by the system or the file
+/// deleted/replaced externally leaves the handle writing
+/// into an unlinked inode — appends succeed, the export
+/// (opened by path) reads empty, and nothing self-heals
+/// until the 256KB trim. lstat (not stat): a symlink
+/// swapped in at the path must not match either.
+static BOOL LCUpdaterLogHandleMatchesPath(NSString *path) {
+    if (!LCUpdaterLogHandle) {
+        return NO;
+    }
+    struct stat handleInfo;
+    struct stat pathInfo;
+    if (fstat(LCUpdaterLogHandle.fileDescriptor,
+              &handleInfo) != 0 ||
+        lstat(path.fileSystemRepresentation, &pathInfo) != 0) {
+        return NO;
+    }
+    return S_ISREG(handleInfo.st_mode) &&
+        S_ISREG(pathInfo.st_mode) &&
+        handleInfo.st_nlink > 0 &&
+        handleInfo.st_dev == pathInfo.st_dev &&
+        handleInfo.st_ino == pathInfo.st_ino;
+}
+
 /// Open the log file no-follow: a planted symlink at the
 /// log path must never redirect appends (or the export
 /// read) onto another file. A symlink leaf is unlinked
@@ -189,6 +214,10 @@ void LCUpdaterLog(NSString *format, ...) {
         // queue and any synchronous contents read behind it.
         // Only a line that would cross the cap pays the
         // read+trim+rewrite.
+        if (LCUpdaterLogHandle &&
+            !LCUpdaterLogHandleMatchesPath(url.path)) {
+            LCUpdaterLogCloseHandle();
+        }
         if (!LCUpdaterLogHandle) {
             LCUpdaterLogHandle =
                 LCUpdaterLogOpenHandle(url.path, YES);

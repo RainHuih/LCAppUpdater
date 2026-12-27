@@ -333,6 +333,23 @@ static NSString *LCUpdaterFittingCacheKey(
                                  (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
 }
+/// Break the alert -> actions -> handler -> alert cycle
+/// without running any handler: a dropped presentation
+/// (busy/host-gone/deadline) never reaches actionTapped's
+/// finish, so text-field handlers capturing the alert
+/// leaked it (secret field included) forever.
+- (void)lc_discardWithoutResolving {
+    if (_resolved) {
+        return;
+    }
+    _resolved = YES;
+    for (LCUpdaterCardAction *each in _actions) {
+        each.handler = nil;
+    }
+    _actions = nil;
+    // Text fields/buttons stay: they hold no cycle back to
+    // the alert, and a drop callback may still read a field.
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
@@ -631,6 +648,21 @@ LCUpdaterHostTransitionCoordinator(UIViewController *host) {
     return nil;
 }
 
+/// Terminal-drop cleanup for a card alert that will never
+/// present: clear its action handlers (see
+/// lc_discardWithoutResolving). No-op for other controllers
+/// and for an alert already presented/resolved.
+static void LCUpdaterDiscardDroppedCardAlert(
+        UIViewController *controller) {
+    if ([controller isKindOfClass:
+            [LCUpdaterCardAlertController class]] &&
+        !controller.presentingViewController &&
+        !controller.isBeingPresented) {
+        [(LCUpdaterCardAlertController *)controller
+            lc_discardWithoutResolving];
+    }
+}
+
 /// Resolve a caller-supplied host to the controller that can actually
 /// present right now: descend tab/navigation containers to their
 /// visible page and follow the presented chain. Presenting from a
@@ -696,16 +728,61 @@ UIViewController *LCUpdaterPresentableHost(UIViewController *host) {
     return controller;
 }
 
+/// System controllers that own the screen transiently:
+/// presenting on one loses the new sheet when it is
+/// dismissed (its whole presented stack goes with it), and
+/// stacking over one buries the answer the user is giving
+/// it. One list shared by the presentation-busy verdict
+/// and the toast blocked-host check, so the two cannot
+/// drift apart again (the busy list used to miss every
+/// system class the toast list had). Resolved by name:
+/// UIAlertController is macro-replaced by the card alert
+/// in this file, and the picker/preview/compose classes
+/// are not linked by every host.
+static BOOL LCUpdaterPresenterIsSystemTransient(
+        UIViewController *presenter) {
+    if (!presenter) {
+        return NO;
+    }
+    static NSArray<Class> *systemClasses;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray<Class> *classes = [NSMutableArray array];
+        for (NSString *name in @[
+                 @"UIDocumentPickerViewController",
+                 @"UIImagePickerController",
+                 @"UIActivityViewController",
+                 @"UIAlertController",
+                 @"PHPickerViewController",
+                 @"SFSafariViewController",
+                 @"QLPreviewController",
+                 @"CNContactPickerViewController",
+                 @"MFMailComposeViewController",
+                 @"MFMessageComposeViewController"]) {
+            Class cls = NSClassFromString(name);
+            if (cls) {
+                [classes addObject:cls];
+            }
+        }
+        systemClasses = classes;
+    });
+    for (Class cls in systemClasses) {
+        if ([presenter isKindOfClass:cls]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 /// Transient cards (waiting / download / confirm / card
-/// alert / unlock / onboarding): presenting on one loses the
+/// alert / unlock / onboarding) and system alert/picker/
+/// activity controllers: presenting on one loses the
 /// new sheet when the card is cancelled, times out, or is
 /// dismissed by its own completion — and stacking a result /
 /// confirm / waiting / download card over one the user is
 /// mid-answer on (unlock code, onboarding step, alert text
 /// field) buries that answer. Every presenter treats them as
-/// busy and retries / queues instead. Card alert was covered
-/// only incidentally (the UIAlertController macro check at
-/// some sites); unlock and onboarding were covered nowhere.
+/// busy and retries / queues instead.
 BOOL LCUpdaterPresenterIsTransientCard(
         UIViewController *presenter) {
     return [presenter isKindOfClass:
@@ -719,7 +796,8 @@ BOOL LCUpdaterPresenterIsTransientCard(
         [presenter isKindOfClass:NSClassFromString(
             @"LCUpdaterUnlockViewController")] ||
         [presenter isKindOfClass:NSClassFromString(
-            @"LCUpdaterOnboardingViewController")];
+            @"LCUpdaterOnboardingViewController")] ||
+        LCUpdaterPresenterIsSystemTransient(presenter);
 }
 
 /// The one busy verdict every presenter shares (see the
@@ -809,6 +887,7 @@ static void LCUpdaterPresentFromHostAttempt(
     if (hostWasProvided && !host) {
         LCUpdaterLog(@"Presentation dropped (host gone): %@",
                      NSStringFromClass([controller class]));
+        LCUpdaterDiscardDroppedCardAlert(controller);
         if (onResolved) { onResolved(NO); }
         return;
     }
@@ -849,6 +928,7 @@ static void LCUpdaterPresentFromHostAttempt(
         } else {
             LCUpdaterLog(@"Presentation dropped (controller dismissing): %@",
                          NSStringFromClass([controller class]));
+            LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
         }
         return;
@@ -872,6 +952,7 @@ static void LCUpdaterPresentFromHostAttempt(
         } else {
             LCUpdaterLog(@"Presentation dropped (host covered): %@",
                          NSStringFromClass([controller class]));
+            LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
         }
         return;
@@ -897,6 +978,7 @@ static void LCUpdaterPresentFromHostAttempt(
         } else {
             LCUpdaterLog(@"Presentation dropped (presenter busy): %@",
                          NSStringFromClass([controller class]));
+            LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
         }
         return;
@@ -928,6 +1010,7 @@ static void LCUpdaterPresentFromHostAttempt(
         } else {
             LCUpdaterLog(@"Presentation dropped (not landed): %@",
                          NSStringFromClass([controller class]));
+            LCUpdaterDiscardDroppedCardAlert(controller);
             if (onResolved) { onResolved(NO); }
         }
     }];
@@ -1090,6 +1173,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         !result.presentingViewController) {
         LCUpdaterLog(@"Result dropped (stale, past deadline): %@",
                      result.title ?: NSStringFromClass([result class]));
+        LCUpdaterDiscardDroppedCardAlert(result);
         if (onDrop) { onDrop(); }
         return;
     }
@@ -1117,6 +1201,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
     if (requireVisibleTop && !LCUpdaterHostIsVisibleTop(host)) {
         LCUpdaterLog(@"Result dropped (host no longer visible top): %@",
                      result.title ?: NSStringFromClass([result class]));
+        LCUpdaterDiscardDroppedCardAlert(result);
         if (onDrop) { onDrop(); }
         return;
     }
@@ -1134,6 +1219,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         return;
     }
     if (result.isBeingDismissed) {
+        LCUpdaterDiscardDroppedCardAlert(result);
         if (onDrop) { onDrop(); }
         return;
     }
@@ -1164,6 +1250,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         } else {
             LCUpdaterLog(@"Result not presented (host busy): %@",
                          result.title ?: NSStringFromClass([result class]));
+            LCUpdaterDiscardDroppedCardAlert(result);
             if (onDrop) { onDrop(); }
         }
         return;
@@ -1189,6 +1276,7 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
         } else if (result.isBeingDismissed) {
             // User swipe-dismissed during presentation:
             // not a refusal, never resurrect.
+            LCUpdaterDiscardDroppedCardAlert(result);
             if (onDrop) { onDrop(); }
         } else if (weakPresenter.presentedViewController != result &&
                    attempt < LCUpdaterPresentResultMaxAttempt(
@@ -1197,8 +1285,9 @@ void LCUpdaterPresentResultAttempt(UIViewController *host,
                                           attempt + 1,
                                           requireVisibleTop, deadline,
                                           onPresented, onDrop);
-        } else if (onDrop) {
-            onDrop();
+        } else {
+            LCUpdaterDiscardDroppedCardAlert(result);
+            if (onDrop) { onDrop(); }
         }
     }];
 }
@@ -1316,8 +1405,11 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                         CGFloat height =
                             weakAlert.preferredContentSize.height;
                         if (ringCard) {
+                            CGFloat safeBottom = weakAlert.isViewLoaded
+                                ? weakAlert.view.safeAreaInsets.bottom
+                                : 0;
                             return MIN(height > 0 ? height : LCScaledValue(200),
-                                       MIN(LCScaledValue(260),
+                                       MIN(LCScaledValue(260) + safeBottom,
                                            context.maximumDetentValue));
                         }
                         return MIN(height > 0 ? height : LCScaledValue(240),
@@ -6472,8 +6564,15 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     [super viewDidLayoutSubviews];
     CGFloat width = CGRectGetWidth(self.view.bounds);
     if (width <= 0 || !_stack) { return; }
-    NSString *fittingKey = LCUpdaterFittingCacheKey(
-        @[_stack], width, self.traitCollection);
+    // Safe-area bottom in the key and the total (like the
+    // card alert): the stack anchors to the safe area, whose
+    // bottom inset only exists once presented; without it
+    // the detent cached one home-indicator short and the
+    // stack's bottom ceiling compressed the card.
+    NSString *fittingKey = [LCUpdaterFittingCacheKey(
+        @[_stack], width, self.traitCollection)
+        stringByAppendingFormat:@"|safe%.1f",
+            self.view.safeAreaInsets.bottom];
     CGFloat total;
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
@@ -6482,7 +6581,8 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
             CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        total = 24 + ceil(fitting.height) + 24;
+        total = 24 + ceil(fitting.height) + 24 +
+            self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
     }
@@ -7207,8 +7307,11 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         // (the generic key) missed every timer tick and
         // re-ran full text layout. Width, Dynamic Type,
         // hidden flags and font sizes are what move height.
+        // Safe-area bottom joins key/total/cap (like the
+        // card alert): the stack anchors to the safe area,
+        // whose bottom inset only exists once presented.
         NSString *fittingKey = [NSString stringWithFormat:
-            @"%.1f|%@|%d%d%d|%.1f/%.1f/%.1f",
+            @"%.1f|%@|%d%d%d|%.1f/%.1f/%.1f|safe%.1f",
             width,
             self.traitCollection
                 .preferredContentSizeCategory ?: @"",
@@ -7217,7 +7320,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             _detailLabel.hidden ? 1 : 0,
             _titleLabel.font.pointSize,
             _versionLabel.font.pointSize,
-            _detailLabel.font.pointSize];
+            _detailLabel.font.pointSize,
+            self.view.safeAreaInsets.bottom];
         CGFloat total;
         if ([fittingKey isEqualToString:_fittingCacheKey]) {
             total = _fittingCacheTotal;
@@ -7226,8 +7330,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
                 CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
                 withHorizontalFittingPriority:UILayoutPriorityRequired
                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-            total = MIN(20 + ceil(fitting.height) + 16,
-                        LCScaledValue(260));
+            total = MIN(20 + ceil(fitting.height) + 16 +
+                            self.view.safeAreaInsets.bottom,
+                        LCScaledValue(260) +
+                            self.view.safeAreaInsets.bottom);
             _fittingCacheKey = fittingKey;
             _fittingCacheTotal = total;
         }
@@ -7597,8 +7703,12 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                         if (height <= 0) {
                             return LCScaledValue(240);
                         }
-                        return MIN(height, MIN(LCScaledValue(320),
-                                               context.maximumDetentValue));
+                        CGFloat safeBottom = weakCard.isViewLoaded
+                            ? weakCard.view.safeAreaInsets.bottom
+                            : 0;
+                        return MIN(height,
+                                   MIN(LCScaledValue(320) + safeBottom,
+                                       context.maximumDetentValue));
                     }];
             card.sheetPresentationController.detents = @[detent];
         } else {
@@ -12243,6 +12353,15 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
                                       LCUpdaterToastStyle style,
                                       NSUInteger attempt,
                                       NSUInteger generation);
+/// YES while an outcome callback is running. Outcomes fire
+/// synchronously (callers record bookkeeping on YES), but a
+/// callback that re-enters the toast API mid-fire used to
+/// mutate queue/pending state the firing path had not
+/// settled yet (purge enumeration, attach generation,
+/// evict index). Re-entrant toast calls defer to the next
+/// main-queue turn instead (see the entry points); the
+/// outcome itself still runs exactly once, synchronously.
+static BOOL LCUpdaterToastFiringOutcomes;
 /// Fire every outcome once with `shown`, then empty the
 /// list. Main queue only (all toast state is).
 static void LCUpdaterToastFireOutcomes(
@@ -12251,9 +12370,18 @@ static void LCUpdaterToastFireOutcomes(
     if (!outcomes.count) { return; }
     NSArray<LCUpdaterToastOutcome> *fire = [outcomes copy];
     [outcomes removeAllObjects];
+    BOOL wasFiring = LCUpdaterToastFiringOutcomes;
+    LCUpdaterToastFiringOutcomes = YES;
     for (LCUpdaterToastOutcome outcome in fire) {
         outcome(shown);
     }
+    LCUpdaterToastFiringOutcomes = wasFiring;
+}
+static void LCUpdaterToastFireOutcome(
+        LCUpdaterToastOutcome outcome, BOOL shown) {
+    if (!outcome) { return; }
+    LCUpdaterToastFireOutcomes(
+        [NSMutableArray arrayWithObject:outcome], shown);
 }
 /// Queue-wait TTL by style: progress goes stale fast;
 /// warnings stay true until the next snapshot, so they
@@ -12339,44 +12467,36 @@ static BOOL LCUpdaterToastBlockedByController(
     if (!controller) {
         return NO;
     }
-    // Resolved once: this runs on every cover recheck
-    // (4/s while a toast shows) and NSClassFromString
-    // walks the class table per call.
-    static NSArray<Class> *blockedClasses;
+    // Own transient cards (minus unlock/onboarding, see
+    // above) plus the shared system list the busy verdict
+    // uses — one system list, no drift. Own classes
+    // resolved once: this runs on every cover recheck
+    // (4/s while a toast shows).
+    static NSArray<Class> *ownClasses;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSMutableArray<Class> *classes = [NSMutableArray array];
         for (NSString *name in @[
                  @"LCUpdaterWaitingViewController",
                  @"LCUpdaterDownloadProgressViewController",
-                 @"LCUpdaterConfirmInstallViewController",
-                 @"UIDocumentPickerViewController",
-                 @"UIImagePickerController",
-                 @"UIActivityViewController",
-                 @"UIAlertController",
-                 @"PHPickerViewController",
-                 @"SFSafariViewController",
-                 @"QLPreviewController",
-                 @"CNContactPickerViewController",
-                 @"MFMailComposeViewController",
-                 @"MFMessageComposeViewController"]) {
+                 @"LCUpdaterConfirmInstallViewController"]) {
             Class cls = NSClassFromString(name);
             if (cls) {
                 [classes addObject:cls];
             }
         }
-        blockedClasses = classes;
+        ownClasses = classes;
     });
     if ([controller isKindOfClass:
             [LCUpdaterCardAlertController class]]) {
         return YES;
     }
-    for (Class cls in blockedClasses) {
+    for (Class cls in ownClasses) {
         if ([controller isKindOfClass:cls]) {
             return YES;
         }
     }
-    return NO;
+    return LCUpdaterPresenterIsSystemTransient(controller);
 }
 /// The sheet whose bottom buttons the toast must clear:
 /// the topmost presented controller that is a real sheet,
@@ -12476,12 +12596,24 @@ void LCUpdaterRefreshToastBottomConstant(void) {
     {
         // Never push the toast off the top (tall keyboard /
         // small window): its bottom stays low enough that
-        // the whole pill is below the safe-area top. Height
-        // is estimated before first layout.
+        // the whole pill is below the safe-area top. Before
+        // first layout bounds height is 0 and a flat 32pt
+        // estimate under-clamped a multi-line warning (up
+        // to 4 lines) off the top for its whole showing;
+        // measure the fitting height at the capped width.
         CGFloat safeBottomY =
             CGRectGetHeight(toast.superview.bounds) -
             toast.superview.safeAreaInsets.bottom;
-        CGFloat height = MAX(CGRectGetHeight(toast.bounds), 32);
+        CGFloat height = CGRectGetHeight(toast.bounds);
+        if (height <= 0) {
+            CGFloat hostWidth =
+                CGRectGetWidth(toast.superview.bounds);
+            CGFloat maxWidth = MIN(300.0,
+                hostWidth > 48 ? hostWidth - 48 : 300.0);
+            height = ceil([toast sizeThatFits:
+                CGSizeMake(maxWidth, CGFLOAT_MAX)].height);
+        }
+        height = MAX(height, 32);
         CGFloat minConstant =
             toast.superview.safeAreaInsets.top + 16 + height -
             safeBottomY;
@@ -12537,6 +12669,7 @@ static __weak UIViewController *LCUpdaterToastRecheckLastTop;
 static CGRect LCUpdaterToastRecheckLastSheetFrame;
 static CGRect LCUpdaterToastRecheckLastHostBounds;
 static CGFloat LCUpdaterToastRecheckLastHostSafeBottom;
+static CGFloat LCUpdaterToastRecheckLastToastHeight;
 static BOOL LCUpdaterToastRecheckLastDismissing;
 static NSUInteger LCUpdaterToastRecheckLastGeneration;
 static void LCUpdaterToastScheduleCoverRecheck(
@@ -12580,6 +12713,8 @@ static void LCUpdaterToastScheduleCoverRecheck(
                                       LCUpdaterToastRecheckLastHostBounds) &&
                     toast.superview.safeAreaInsets.bottom ==
                         LCUpdaterToastRecheckLastHostSafeBottom &&
+                    CGRectGetHeight(toast.bounds) ==
+                        LCUpdaterToastRecheckLastToastHeight &&
                     toast.superview.subviews.lastObject == toast;
             }
             if (!gated) {
@@ -12591,6 +12726,9 @@ static void LCUpdaterToastScheduleCoverRecheck(
                 LCUpdaterToastRecheckLastHostBounds = toast.superview.bounds;
                 LCUpdaterToastRecheckLastHostSafeBottom =
                     toast.superview.safeAreaInsets.bottom;
+                LCUpdaterToastRecheckLastToastHeight =
+                    toast.superview
+                        ? CGRectGetHeight(toast.bounds) : 0;
             }
             if (generation == LCUpdaterToastGeneration &&
                 LCUpdaterCurrentToast) {
@@ -12814,32 +12952,48 @@ void LCUpdaterShowToastGlobal(NSString *text,
 /// retrying against a blocked host: cancel it so the
 /// result is not stuck behind its retry budget. Other
 /// operations' progress is untouched.
-static void LCUpdaterToastPurgeQueuedProgress(NSString *operationID) {
+/// Returns YES when the pending (blocked-host retry)
+/// progress toast was purged: that frees the showing slot,
+/// so the result that purged it must take the queue head
+/// (the showing-progress preempt condition cannot see it —
+/// purging already cleared Showing/current).
+static BOOL LCUpdaterToastPurgeQueuedProgress(NSString *operationID) {
     NSMutableArray<NSMutableDictionary *> *kept =
+        [NSMutableArray array];
+    NSMutableArray<LCUpdaterToastOutcome> *purgedOutcomes =
         [NSMutableArray array];
     for (NSMutableDictionary *queued in LCUpdaterToastQueue) {
         if ([queued[@"style"] integerValue] ==
                 LCUpdaterToastStyleProgress &&
             LCUpdaterToastSameOperation(queued[@"operation"],
                                         operationID)) {
-            LCUpdaterToastFireOutcomes(queued[@"outcomes"], NO);
+            [purgedOutcomes addObjectsFromArray:
+                queued[@"outcomes"] ?: @[]];
+            [queued[@"outcomes"] removeAllObjects];
         } else {
             [kept addObject:queued];
         }
     }
     LCUpdaterToastQueue = kept;
+    BOOL purgedPending = NO;
     if (LCUpdaterPendingToastText &&
         !LCUpdaterCurrentToast &&
         LCUpdaterPendingToastStyle == LCUpdaterToastStyleProgress &&
         LCUpdaterToastSameOperation(LCUpdaterPendingToastOperation,
                                     operationID)) {
+        purgedPending = YES;
         LCUpdaterPendingToastGeneration++;
         LCUpdaterPendingToastText = nil;
         LCUpdaterPendingToastOperation = nil;
-        LCUpdaterToastFireOutcomes(LCUpdaterPendingToastOutcomes, NO);
+        [purgedOutcomes addObjectsFromArray:
+            LCUpdaterPendingToastOutcomes ?: @[]];
         LCUpdaterPendingToastOutcomes = nil;
         LCUpdaterToastShowing = NO;
     }
+    // State settled first, outcomes last: a callback must
+    // never observe (or mutate) a half-purged queue.
+    LCUpdaterToastFireOutcomes(purgedOutcomes, NO);
+    return purgedPending;
 }
 
 /// A result preempts its own operation's showing progress
@@ -12866,6 +13020,14 @@ void LCUpdaterToastEndProgress(NSString *operationID) {
         });
         return;
     }
+    if (LCUpdaterToastFiringOutcomes) {
+        // Re-entrant call from an outcome callback: defer
+        // until the firing path has settled its state.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterToastEndProgress(operationID);
+        });
+        return;
+    }
     if (!LCUpdaterToastQueue) {
         LCUpdaterToastQueue = [NSMutableArray array];
     }
@@ -12887,7 +13049,7 @@ void LCUpdaterShowToastStyledWithOperation(
     if (!hostView || !text.length) {
         if (outcome) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                outcome(NO);
+                LCUpdaterToastFireOutcome(outcome, NO);
             });
         }
         return;
@@ -12900,7 +13062,22 @@ void LCUpdaterShowToastStyledWithOperation(
                 LCUpdaterShowToastStyledWithOperation(
                     strongHost, text, style, operationID, outcome);
             } else if (outcome) {
-                outcome(NO);
+                LCUpdaterToastFireOutcome(outcome, NO);
+            }
+        });
+        return;
+    }
+    if (LCUpdaterToastFiringOutcomes) {
+        // Re-entrant call from an outcome callback: defer
+        // until the firing path has settled its state.
+        __weak UIView *weakHost = hostView;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *strongHost = weakHost;
+            if (strongHost) {
+                LCUpdaterShowToastStyledWithOperation(
+                    strongHost, text, style, operationID, outcome);
+            } else if (outcome) {
+                LCUpdaterToastFireOutcome(outcome, NO);
             }
         });
         return;
@@ -13019,7 +13196,7 @@ void LCUpdaterShowToastStyledWithOperation(
                 : style == LCUpdaterToastStyleWarning ? 3.5 : 2.5;
             LCUpdaterCurrentToastDeadline =
                 MAX(LCUpdaterCurrentToastDeadline, now + renew);
-            if (outcome) { outcome(YES); }
+            LCUpdaterToastFireOutcome(outcome, YES);
         } else if (dedupePending) {
             LCUpdaterPendingToastDeadline =
                 MAX(LCUpdaterPendingToastDeadline,
@@ -13055,9 +13232,9 @@ void LCUpdaterShowToastStyledWithOperation(
         }
         return;
     }
-    if (style != LCUpdaterToastStyleProgress) {
+    BOOL purgedPendingProgress =
+        style != LCUpdaterToastStyleProgress &&
         LCUpdaterToastPurgeQueuedProgress(operationID);
-    }
     if (LCUpdaterToastQueue.count >= 5) {
         if (style == LCUpdaterToastStyleWarning) {
             // Warnings jump the queue but do not grow it
@@ -13076,16 +13253,19 @@ void LCUpdaterShowToastStyledWithOperation(
             if (evict == NSNotFound) {
                 LCUpdaterLog(@"Toast dropped (queue full): %@",
                              text);
-                if (outcome) { outcome(NO); }
+                LCUpdaterToastFireOutcome(outcome, NO);
                 LCUpdaterToastAdvanceQueue();
                 return;
             }
-            LCUpdaterToastFireOutcomes(
-                LCUpdaterToastQueue[evict][@"outcomes"], NO);
+            // Remove before firing: the evict index must not
+            // be re-read after a callback ran.
+            NSMutableArray<LCUpdaterToastOutcome> *evicted =
+                LCUpdaterToastQueue[evict][@"outcomes"];
             [LCUpdaterToastQueue removeObjectAtIndex:evict];
+            LCUpdaterToastFireOutcomes(evicted, NO);
         } else {
             LCUpdaterLog(@"Toast dropped (queue full): %@", text);
-            if (outcome) { outcome(NO); }
+            LCUpdaterToastFireOutcome(outcome, NO);
             LCUpdaterToastAdvanceQueue();
             return;
         }
@@ -13101,7 +13281,12 @@ void LCUpdaterShowToastStyledWithOperation(
         @"style": @(style), @"enqueuedAt": @(now),
         @"outcomes": outcomes} mutableCopy];
     if (operationID) { entry[@"operation"] = operationID; }
-    if (style == LCUpdaterToastStyleWarning) {
+    if (purgedPendingProgress) {
+        // The purge freed the showing slot: this result is
+        // next, not behind older queued toasts (it used to
+        // append to the tail and could TTL-expire there).
+        [LCUpdaterToastQueue insertObject:entry atIndex:0];
+    } else if (style == LCUpdaterToastStyleWarning) {
         NSUInteger insertAt = LCUpdaterToastQueue.count;
         for (NSUInteger i = 0; i < LCUpdaterToastQueue.count; i++) {
             if ([LCUpdaterToastQueue[i][@"style"] integerValue] !=
@@ -13343,9 +13528,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         LCUpdaterLog(@"Toast dropped (blocked past TTL): %@", text);
         LCUpdaterPendingToastText = nil;
         LCUpdaterPendingToastOperation = nil;
-        LCUpdaterToastFireOutcomes(LCUpdaterPendingToastOutcomes, NO);
+        NSMutableArray<LCUpdaterToastOutcome> *dropped =
+            LCUpdaterPendingToastOutcomes;
         LCUpdaterPendingToastOutcomes = nil;
         LCUpdaterToastShowing = NO;
+        LCUpdaterToastFireOutcomes(dropped, NO);
         LCUpdaterToastAdvanceQueue();
         return;
     }
@@ -13365,10 +13552,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             LCUpdaterLog(@"Toast dropped (host gone): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterPendingToastOperation = nil;
-            LCUpdaterToastFireOutcomes(
-                LCUpdaterPendingToastOutcomes, NO);
+            NSMutableArray<LCUpdaterToastOutcome> *dropped =
+                LCUpdaterPendingToastOutcomes;
             LCUpdaterPendingToastOutcomes = nil;
             LCUpdaterToastShowing = NO;
+            LCUpdaterToastFireOutcomes(dropped, NO);
             LCUpdaterToastAdvanceQueue();
             return;
         }
@@ -13397,10 +13585,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             LCUpdaterLog(@"Toast dropped (host blocked): %@", text);
             LCUpdaterPendingToastText = nil;
             LCUpdaterPendingToastOperation = nil;
-            LCUpdaterToastFireOutcomes(
-                LCUpdaterPendingToastOutcomes, NO);
+            NSMutableArray<LCUpdaterToastOutcome> *dropped =
+                LCUpdaterPendingToastOutcomes;
             LCUpdaterPendingToastOutcomes = nil;
             LCUpdaterToastShowing = NO;
+            LCUpdaterToastFireOutcomes(dropped, NO);
             LCUpdaterToastAdvanceQueue();
         }
         return;
@@ -13523,7 +13712,11 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     LCUpdaterCurrentToastText = text;
     LCUpdaterCurrentToastOperation = LCUpdaterPendingToastOperation;
     LCUpdaterPendingToastOperation = nil;
-    LCUpdaterToastFireOutcomes(LCUpdaterPendingToastOutcomes, YES);
+    // Outcomes fire at the end, once generation/constraints/
+    // deadline are settled (a callback re-entering here used
+    // to race all three).
+    NSMutableArray<LCUpdaterToastOutcome> *shownOutcomes =
+        LCUpdaterPendingToastOutcomes;
     LCUpdaterPendingToastOutcomes = nil;
     NSUInteger toastGeneration = ++LCUpdaterToastGeneration;
     // Sit exactly 24 above the capsule resting top the
@@ -13611,6 +13804,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         NSDate.timeIntervalSinceReferenceDate + toastDuration;
     LCUpdaterToastScheduleExpiry(toastGeneration, toastDuration);
     LCUpdaterRefreshToastBottomConstant();
+    LCUpdaterToastFireOutcomes(shownOutcomes, YES);
 }
 
 // First-open reopen hint only; the failed/cached-source

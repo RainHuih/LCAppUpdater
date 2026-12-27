@@ -208,6 +208,12 @@ static void LCUpdaterStorageDeleteItems(
     BOOL _loaded;
     BOOL _loading;
     BOOL _cleaning;
+    /// Confirm card presented (or retrying to present):
+    /// the deletion set is frozen, so selection is locked
+    /// until Cancel/Clean/drop resolves it.
+    BOOL _confirmingClean;
+    __weak UIViewController *_confirmAlert;
+    BOOL _confirmAlertPresented;
     NSUInteger _generation;
     NSDate *_lastReload;
     /// Token of the in-flight scan; a newer reload cancels
@@ -411,6 +417,16 @@ static void LCUpdaterStorageDeleteItems(
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    if (_confirmingClean && _confirmAlertPresented &&
+        !_confirmAlert.presentingViewController &&
+        !_confirmAlert.isBeingPresented) {
+        // The confirm card was dismissed with its host
+        // (neither action ran): unlock selection instead
+        // of leaving it frozen for the page's lifetime.
+        _confirmingClean = NO;
+        _confirmAlertPresented = NO;
+        [self updateCleanButton];
+    }
     [self refreshActiveDownloadFlag];
     // A snapshot deferred for scrolling must land on
     // re-entry even inside the 3s throttle below, or the
@@ -879,7 +895,8 @@ static void LCUpdaterStorageDeleteItems(
     // Same condition categoryCleanable uses (eligible
     // count), not bytes: a selection of only 0-byte files
     // is tickable, so the button must be tappable too.
-    BOOL enabled = _selected.count > 0 && !_cleaning && _loaded &&
+    BOOL enabled = _selected.count > 0 && !_cleaning &&
+        !_confirmingClean && _loaded &&
         [self selectedEligibleCount] > 0;
     NSString *title;
     if (_cleaning) {
@@ -1538,6 +1555,13 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         [(NSUInteger)indexPath.row - 1];
     LCUpdaterStorageCategory category =
         (LCUpdaterStorageCategory)key.integerValue;
+    if (_cleaning || _confirmingClean) {
+        // The deletion set was frozen at confirm time;
+        // unticking now only lied about what will be
+        // deleted (the frozen set still cleaned, and the
+        // completion cleared the selection without trace).
+        return;
+    }
     // Deselect always works, even if the category is
     // momentarily uncleanable; select requires cleanable.
     // The pure toggle owns Downloaded/Duplicate exclusion
@@ -1561,9 +1585,12 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
 /// these numbers are an upper bound, never a promise to delete a
 /// file that has since become protected.
 - (void)confirmCleanSelected {
-    if (!_selected.count || _cleaning || !_loaded) {
+    if (!_selected.count || _cleaning || _confirmingClean ||
+        !_loaded) {
         return;
     }
+    _confirmingClean = YES;
+    [self updateCleanButton];
     NSArray<NSNumber *> *categories = [[self categoryOrder]
         filteredArrayUsingPredicate:
             [NSPredicate predicateWithBlock:
@@ -1614,20 +1641,50 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         alertControllerWithTitle:LCLocalized(@"Clean Selected?")
                          message:message
                   preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"Cancel")
                   style:UIAlertActionStyleCancel
-                handler:nil]];
-    __weak typeof(self) weakSelf = self;
+                handler:^(__unused UIAlertAction *action) {
+                    LCUpdaterStorageViewController *controller =
+                        weakSelf;
+                    if (controller) {
+                        controller->_confirmingClean = NO;
+                        [controller updateCleanButton];
+                    }
+                }]];
     [alert addAction:[UIAlertAction
         actionWithTitle:LCLocalized(@"Clean")
                   style:UIAlertActionStyleDestructive
                 handler:^(__unused UIAlertAction *action) {
+                    LCUpdaterStorageViewController *controller =
+                        weakSelf;
+                    if (controller) {
+                        controller->_confirmingClean = NO;
+                        [controller updateCleanButton];
+                    }
                     [weakSelf cleanCategories:categories
                                   frozenItems:frozenItems
                                   frozenRoots:frozenRoots];
                 }]];
-    LCUpdaterPresentFromHost(self, alert);
+    _confirmAlert = alert;
+    _confirmAlertPresented = NO;
+    // A dropped presentation (busy budget exhausted) must
+    // unlock selection again, not leave it frozen forever.
+    LCUpdaterPresentFromHostWithResolution(self, alert,
+        ^(BOOL presented) {
+            LCUpdaterStorageViewController *controller =
+                weakSelf;
+            if (!controller) {
+                return;
+            }
+            if (presented) {
+                controller->_confirmAlertPresented = YES;
+            } else {
+                controller->_confirmingClean = NO;
+                [controller updateCleanButton];
+            }
+        });
 }
 
 /// Clean the ticked categories one at a time through the exact

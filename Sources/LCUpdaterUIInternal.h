@@ -132,6 +132,9 @@ extern const CGFloat kCurrentBadgeHeight;
                           preferredStyle:(UIAlertControllerStyle)style;
 - (void)addAction:(LCUpdaterCardAction *)action;
 - (void)addTextFieldWithConfigurationHandler:(void (^ _Nonnull)(UITextField * _Nonnull textField))handler;
+/// Dropped presentation cleanup: clear action handlers
+/// without running them (breaks handler->alert cycles).
+- (void)lc_discardWithoutResolving;
 @end
 @interface LCUpdaterTweakSourceViewController : UITableViewController <UIAdaptivePresentationControllerDelegate>
 - (instancetype)initWithItem:(LCUpdaterTweakItem * _Nonnull)item
@@ -394,7 +397,8 @@ id<UIViewControllerTransitionCoordinator> _Nullable
     LCUpdaterHostTransitionCoordinator(
         UIViewController * _Nullable host);
 /// Transient card that must never become a presenter (waiting /
-/// download / confirm / card alert / unlock / onboarding): a
+/// download / confirm / card alert / unlock / onboarding, and
+/// system alert/picker/activity controllers): a
 /// sheet stacked on one dies with it. One definition for every
 /// presenter (result / confirm / waiting / download / unlock /
 /// generic sheet / toast host check).
@@ -812,7 +816,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterToastStyle) {
 /// showing toast counts), NO when it is dropped unseen
 /// (queue full / stale TTL / blocked host / purged
 /// progress / no host). Callers that keep "already
-/// warned" bookkeeping must record only on YES.
+/// warned" bookkeeping must record only on YES. The
+/// outcome fires synchronously with toast state settled;
+/// toast API calls made from inside it defer to the next
+/// main-queue turn instead of re-entering mid-fire.
 typedef void (^LCUpdaterToastOutcome)(BOOL shown);
 void LCUpdaterShowToast(UIView * _Nonnull hostView, NSString * _Nonnull text);
 void LCUpdaterShowToastStyled(UIView * _Nonnull hostView,

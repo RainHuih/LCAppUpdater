@@ -1296,6 +1296,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     BOOL _cachedGitHubTokenSummaryKnown;
     BOOL _cachedDevChannelRowVisible;
     BOOL _cachedDevChannelRowVisibleKnown;
+    // Dev-row flip staged until the reload that publishes
+    // the new row count actually runs: flipping the cache
+    // first left a window (scroll/transition-deferred
+    // reload) where settingsLogicalIndexPath mapped taps
+    // by the new layout against the still-displayed old
+    // rows (Dev row -> section 20, entry -> switch row).
+    BOOL _pendingDevChannelRowVisible;
+    BOOL _pendingDevChannelRowVisibleKnown;
     BOOL _entrySummariesRefreshInFlight;
     BOOL _entrySummariesRefreshPending;
     // Cell counts (followed/ignored, JSON/GitHub sources):
@@ -1440,6 +1448,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return;
     }
     if (!paths) {
+        if (_pendingDevChannelRowVisibleKnown) {
+            _pendingDevChannelRowVisibleKnown = NO;
+            _cachedDevChannelRowVisible =
+                _pendingDevChannelRowVisible;
+            _cachedDevChannelRowVisibleKnown = YES;
+        }
         [self.tableView reloadData];
         return;
     }
@@ -1712,8 +1726,23 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             page->_cachedGitHubTokenSummary = token;
             page->_cachedGitHubTokenFallback = tokenFallback;
             page->_cachedGitHubTokenSummaryKnown = YES;
-            page->_cachedDevChannelRowVisible = devVisible;
-            page->_cachedDevChannelRowVisibleKnown = YES;
+            BOOL stageDevFlip = devChanged &&
+                [page isTopSettingsPage] &&
+                page->_settingsPage == 0;
+            if (stageDevFlip) {
+                // Published by the deferred full reload
+                // below, atomically with the new row count.
+                page->_pendingDevChannelRowVisible = devVisible;
+                page->_pendingDevChannelRowVisibleKnown = YES;
+            } else {
+                // Covered/subpage: no displayed-row mapping
+                // to protect; the return path's count check
+                // reloads. A staged flip from an earlier
+                // landing that matches again is cancelled.
+                page->_pendingDevChannelRowVisibleKnown = NO;
+                page->_cachedDevChannelRowVisible = devVisible;
+                page->_cachedDevChannelRowVisibleKnown = YES;
+            }
             page->_cachedFollowedCount = followedCount;
             page->_cachedIgnoredCount = ignoredCount;
             page->_cachedJSONSourceCount = jsonCount;

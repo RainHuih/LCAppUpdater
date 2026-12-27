@@ -4102,9 +4102,26 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
     if (indexPath.row >= (NSInteger)_entries.count) {
         // Stale-count dequeue: never leave the previous
-        // app's action handler on a recycled cell.
+        // app's handler/title/meta on a recycled cell
+        // (prepareForReuse keeps label texts for the
+        // configure same-value gates, so blank explicitly,
+        // like the Installed grid stale path).
         cell.actionHandler = nil;
         cell.actionButton.hidden = YES;
+        [cell applyIconURL:nil];
+        [cell configureTitle:@""
+                 versionFrom:nil
+                   versionTo:nil
+               emphasizeNew:NO
+                  secondary:nil
+                     source:nil
+                actionTitle:nil
+                actionStyle:LCPillStyleNeutral];
+        [cell setBetaBadgeVisible:NO];
+        [cell setActionAccessibilityLabel:nil];
+        cell.accessibilityLabel = nil;
+        cell.accessibilityHint = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
     [self configureListCell:cell atIndexPath:indexPath];
@@ -4161,9 +4178,16 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView
                   cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.item >= (NSInteger)_entries.count) {
+        // Stale-count dequeue: blank name/meta/icon/badges,
+        // not just the handler (prepareForReuse keeps them
+        // for the configure same-value gates).
         LCUpdaterBrowseGridCell *stale =
             [collectionView dequeueReusableCellWithReuseIdentifier:@"grid"
                                                       forIndexPath:indexPath];
+        [stale configureName:@"" meta:nil metaColor:nil
+                 updateBadge:NO currentBadge:NO
+                     iconURL:nil icon:nil];
+        [stale setDetailsAccessibilityLabel:@""];
         stale.detailsHandler = nil;
         return stale;
     }

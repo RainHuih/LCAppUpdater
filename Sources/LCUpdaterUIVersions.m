@@ -3200,8 +3200,14 @@ typedef struct {
                     addEntriesFromDictionary:resolutions];
             }
             controller->_collapsedVersionIndexes = [result copy];
-            if (pinsBeyondHead && !controller->_showAllVersions &&
-                controller->_viewAppeared) {
+            if (pinsBeyondHead && !controller->_showAllVersions) {
+                // Schedule even while covered: the coalesced
+                // flush gates on appeared/visible-top and the
+                // pending flag survives until return, whose
+                // gate then rebuilds. Gating the schedule on
+                // _viewAppeared dropped the reload entirely,
+                // leaving pinned rows missing until an
+                // unrelated reload.
                 [controller scheduleCoalescedReloadData:YES
                                                  header:NO];
             }

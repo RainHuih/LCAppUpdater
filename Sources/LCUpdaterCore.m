@@ -445,22 +445,54 @@ NSString *LCUpdaterHomePath(void) {
 
 @end
 
-__attribute__((constructor))
-static void LCAppUpdaterEntry(void) {
+// B3-M2: the constructor is the only entry, and a single
+// host-UI check there lost the whole session when it raced
+// (LC API not ready yet, or a guest loaded before the main
+// queue ran start). Attempt start on foregrounding too:
+// -start re-checks LCUpdaterIsHostUI itself, so attempts
+// inside a guest are no-ops, and _started makes repeats
+// free. Legacy cleanup runs once, on the first attempt
+// that sees the host UI.
+static void LCAppUpdaterAttemptStart(void) {
+    static BOOL cleanupDone = NO;
     if (!LCUpdaterIsHostUI()) {
         return;
     }
-    // Entry is locked to Sources Overlay. Clear legacy floating
-    // preferences and remove the old virtual .app before
-    // LiveContainer scans Documents/Applications.
-    LCUpdaterClearLegacyFloatingButtonPreference();
-    LCUpdaterEntryModeMigrateIfNeeded();
-    LCUpdaterClearStaleEntrySelection();
-    LCUpdaterRemoveLegacyEntryApp();
+    if (!cleanupDone) {
+        cleanupDone = YES;
+        // Entry is locked to Sources Overlay. Clear legacy
+        // floating preferences and remove the old virtual
+        // .app before LiveContainer scans
+        // Documents/Applications.
+        LCUpdaterClearLegacyFloatingButtonPreference();
+        LCUpdaterEntryModeMigrateIfNeeded();
+        LCUpdaterClearStaleEntrySelection();
+        LCUpdaterRemoveLegacyEntryApp();
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!LCUpdaterIsHostUI()) {
             return;
         }
         [[LCUpdaterCore sharedCore] start];
     });
+}
+
+__attribute__((constructor))
+static void LCAppUpdaterEntry(void) {
+    LCAppUpdaterAttemptStart();
+    // Retry on every foregrounding until start lands.
+    // Registered unconditionally: in a guest process the
+    // attempt is gated out by LCUpdaterIsHostUI.
+    NSNotificationCenter *center =
+        [NSNotificationCenter defaultCenter];
+    for (NSNotificationName name in @[
+             UIApplicationDidBecomeActiveNotification,
+             UIApplicationWillEnterForegroundNotification]) {
+        [center addObserverForName:name
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(__unused NSNotification *note) {
+                            LCAppUpdaterAttemptStart();
+                        }];
+    }
 }
