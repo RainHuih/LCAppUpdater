@@ -270,7 +270,9 @@ int main(void) {
               Ordered(store, @"stagedSynced",
                       @"renameat(parentFd") &&
               Contains(store,
-                  @"published archive could not be synced"),
+                  @"staged archive could not be synced to disk") &&
+              Contains(store,
+                  @"Directory sync is best-effort"),
               "archive commit fsyncs file and directories");
         CHECK(Contains(prune, @"LCUpdaterPruneDeleteScannedFile") &&
               Contains(prune, @"item.fileInode") &&
