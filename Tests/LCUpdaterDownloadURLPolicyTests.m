@@ -240,7 +240,7 @@ int main(void) {
 
     NSString *sanitizedOrigin = LCUpdaterDiagnosticSourceOrigin(
         [NSURL URLWithString:@"https://user:pass@alpha.example/apps.json?signature=signed-secret#fragment"]);
-    failures += LCCheck([sanitizedOrigin isEqualToString:@"https://alpha.example/apps.json"] &&
+    failures += LCCheck([sanitizedOrigin isEqualToString:@"https://alpha.example"] &&
                         ![sanitizedOrigin containsString:@"user"] &&
                         ![sanitizedOrigin containsString:@"pass"] &&
                         ![sanitizedOrigin containsString:@"signed-secret"] &&
