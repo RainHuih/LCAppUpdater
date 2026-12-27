@@ -1928,9 +1928,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         BOOL isLog = (indexPath.row == 0);
         BOOL isStorage = (indexPath.row == 2);
         // Main entry named for its subpage scope
-        // (Storage + View Log + Export Diagnostics),
-        // summary = last scanned storage size (cached;
-        // nil until Storage page first scans).
+        // (Storage + View Log + Export Diagnostics).
+        // No size summary: cached storage total on a
+        // Diagnostics row reads as diagnostics size
+        // (Hui 2026-12-27, 140 MB).
         BOOL entryRow = _settingsPage == 0 && isStorage;
         NSString *identifier = isLog ? @"log"
             : (entryRow ? @"diagnosticsentry"
@@ -1945,13 +1946,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         }
         [self styleSettingsCell:cell];
         if (entryRow) {
-            NSNumber *total = [[NSUserDefaults
-                standardUserDefaults]
-                objectForKey:
-                    LCUpdaterStorageTotalBytesDefaultsKey];
-            cell.detailTextLabel.text = [total
-                isKindOfClass:[NSNumber class]]
-                ? LCFormatSize(total) : nil;
+            cell.detailTextLabel.text = nil;
         }
         [self setSettingsRowIcon:cell
                           symbol:isLog ? @"doc.text.magnifyingglass"
