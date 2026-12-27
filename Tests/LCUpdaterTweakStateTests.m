@@ -121,6 +121,20 @@ int main(void) {
     LCUpdaterPrepareTweakSourceForSave(repointed, flagDecoded);
     failures += LCExpect(repointed.followed,
                          @"follow survives source re-point");
+    LCUpdaterTweakSource *bothTrue = [LCUpdaterTweakSource fromDictionary:@{
+        @"kind": @"github", @"repo": @"owner/repo",
+        @"followed": @YES, @"ignored": @YES,
+    }];
+    failures += LCExpect(bothTrue.followed && !bothTrue.ignored &&
+                         bothTrue.dictionaryValue[@"ignored"] == nil,
+                         @"followed+ignored both-true normalizes to follow");
+    LCUpdaterTweakSource *bothSet =
+        LCMakeSource(@"github", @"owner/repo", nil, nil);
+    bothSet.followed = YES;
+    bothSet.ignored = YES;
+    LCUpdaterPrepareTweakSourceForSave(bothSet, nil);
+    failures += LCExpect(bothSet.followed && !bothSet.ignored,
+                         @"prepare clears ignore when followed");
     failures += LCExpect([LCUpdaterTweakSource fromDictionary:@{@"kind": @"unknown"}] == nil,
                          @"unknown source kind is rejected");
     // Fingerprint fields cannot collide across boundaries, and
