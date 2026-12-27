@@ -289,8 +289,19 @@ int main(void) {
         CHECK(Ordered(rename, @"LCUpdaterMoveTweakBackups",
                       @"migrateRegistryFromPrefix"),
               "E-m3 rename moves backups before registry");
+        // Anchor on the internal definition's full signature:
+        // the class-extension declaration of the
+        // allowDisabledTwin variant (global-folder migration)
+        // precedes rename/toggle, so a bare moveItem: anchor
+        // slices from the declaration and sees the
+        // migrateRegistry definition before any backup move.
         NSString *move = Slice(tweaks,
-            @"- (nullable LCUpdaterTweakItem *)moveItem:",
+            @"- (nullable LCUpdaterTweakItem *)moveItem:"
+            @"(LCUpdaterTweakItem *)item\n"
+            @"                                 toFolder:"
+            @"(NSString *)folder\n"
+            @"                       allowDisabledTwin:"
+            @"(BOOL)allowDisabledTwin",
             @"// Signing (same LCUtils selectors");
         CHECK(Ordered(move, @"LCUpdaterMoveTweakBackups",
                       @"migrateRegistryFromPrefix"),
