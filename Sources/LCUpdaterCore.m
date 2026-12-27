@@ -746,9 +746,12 @@ BOOL LCUpdaterHideHostTabsEnabled(void) {
 }
 
 static void LCAppUpdaterApplyHideHostTabs(void) {
-    if (!LCUpdaterHostTabAPIPresent()) {
-        return;
-    }
+    // No HostTabAPIPresent gate: at constructor time the
+    // Swift helper class may not be registered yet, and
+    // gating on it silently dropped the write (Hide
+    // switch "stopped working", 2026-12-27). The
+    // hide/everOn check below is the real opt-in gate;
+    // writing LCHiddenTabs on an old host is inert.
     BOOL hide = LCUpdaterHideHostTabsEnabled();
     NSUserDefaults *defaults =
         [NSUserDefaults standardUserDefaults];
@@ -959,11 +962,13 @@ static void LCAppUpdaterAttemptStart(void) {
         LCUpdaterClearStaleEntrySelection();
         LCUpdaterRemoveLegacyEntryApp();
         LCAppUpdaterMigrateToUIAddOns();
-        // Before the host builds its tab layout: our
-        // switch wins over a host-settings change back.
-        LCAppUpdaterApplyHideHostTabs();
         LCAppUpdaterRegisterHostTab();
     }
+    // Every attempt, not just first cleanup: if the
+    // constructor ran before host-UI was detectable, the
+    // foreground retry must still re-assert LCHiddenTabs
+    // before the next launch reads it.
+    LCAppUpdaterApplyHideHostTabs();
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!LCUpdaterIsHostUI()) {
             return;
@@ -974,6 +979,10 @@ static void LCAppUpdaterAttemptStart(void) {
 
 __attribute__((constructor))
 static void LCAppUpdaterEntry(void) {
+    // Before anything else: SharedModel reads
+    // LCHiddenTabs when the host builds its tab layout,
+    // which can precede our first host-UI detection.
+    LCAppUpdaterApplyHideHostTabs();
     LCAppUpdaterAttemptStart();
     // Retry on every foregrounding until start lands.
     // Registered unconditionally: in a guest process the
