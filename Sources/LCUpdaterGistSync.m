@@ -7948,8 +7948,8 @@ token:token
                 [expectedIds addObject:gistId];
                 [allowedIds addObject:gistId];
             }
-            [expectedIds unionSet:[strongSelf pendingCleanupGistIds]];
-            [expectedIds unionSet:[strongSelf knownSyncGistIds]];
+            [expectedIds addObjectsFromArray:[strongSelf pendingCleanupGistIds]];
+            [expectedIds addObjectsFromArray:[strongSelf knownSyncGistIds]];
             [expectedIds unionSet:candidateIds];
             for (NSString *marker in [strongSelf pendingCleanupGistIds]) {
                 [expectedIds unionSet:
