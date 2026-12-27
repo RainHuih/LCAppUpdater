@@ -836,6 +836,16 @@ int main(void) {
                  @[aliasA, otherTarget], @[aliasMarker], 3600)
                 containsObject:@"/a/alias-a.ipa"],
             @"different-target sibling does not block alias");
+        // Same version, unknown build: could have produced
+        // the marker, so it blocks (possibility semantics;
+        // the strict match would wrongly rule it out).
+        otherTarget.targetVersion = @"1.1.5";
+        otherTarget.targetBuild = nil;
+        failures += LCExpect(
+            LCUpdaterUniquelyProvenHandoffPaths(
+                @[aliasA, otherTarget], @[aliasMarker], 3600)
+                .count == 0,
+            @"unknown-build same-version sibling blocks alias");
         // No alias key: never eligible.
         aliasA.aliasKey = nil;
         failures += LCExpect(
@@ -1017,6 +1027,23 @@ int main(void) {
                 @"app.super", t0, @"2.0", @"20", YES,
                 @"1.0", @"10", @[rollback], @[]),
             @"rollback to backup version does not supersede");
+        // Same version as the actual target, unknown target
+        // build: the marker could be that install itself, so
+        // it never supersedes (possibility semantics).
+        LCUpdaterInstalledAppMarker *sameVersion =
+            [LCUpdaterInstalledAppMarker
+                markerWithBundleIdentifier:@"app.super"
+                         installationDate:
+                             [t0 dateByAddingTimeInterval:7200]
+                               bundlePath:nil
+                    installationSucceeded:YES];
+        sameVersion.installedVersion = @"2.0";
+        sameVersion.installedBuild = @"20";
+        failures += LCExpect(
+            !LCUpdaterHandedInstallSupersededByMarkers(
+                @"app.super", t0, @"2.0", nil, YES,
+                @"1.0", @"10", @[sameVersion], @[]),
+            @"unknown-build same-version marker does not supersede");
         LCUpdaterInstalledAppMarker *older =
             [LCUpdaterInstalledAppMarker
                 markerWithBundleIdentifier:@"app.super"
@@ -1399,6 +1426,13 @@ int main(void) {
                   @[update, earlyUnidentified], @[marker])
                  containsObject:@"/a/update.ipa"],
             @"blocker at/before marker still blocks auto-delete");
+        // Same unknown-build blocker: the update is finished
+        // but ambiguous, never unambiguous.
+        failures += LCExpect(
+            [LCUpdaterAmbiguousFinishedHandoffPaths(
+                 @[update, earlyBlocker], @[marker])
+                containsObject:@"/a/update.ipa"],
+            @"unknown-build blocker keeps finish ambiguous");
         // Co-proven retained pair: both finished+proven by the
         // same marker, neither blocks the other past grace.
         LCUpdaterPendingHandoffSummary *coProven =

@@ -1039,6 +1039,52 @@ BOOL LCUpdaterMarkerMatchesTargetVersion(NSString *targetVersion,
         [actualBuild isEqualToString:wantedBuild];
 }
 
+// Possibility semantics, the mirror of the strict match
+// above: could this recorded target have produced a marker
+// with the installed version/build? An unknown version or
+// build on either side could still be that install, so it
+// counts as possible. Only a known version mismatch, or two
+// known different builds, rules it out. Used where ruling a
+// handoff out releases a guard (blocker exemption); the
+// strict match stays for proving a handoff's own install.
+static BOOL LCUpdaterTargetCouldMatchMarker(
+    NSString *targetVersion, NSString *targetBuild,
+    NSString *installedVersion, NSString *installedBuild) {
+    NSString *targetSuffixBuild = nil;
+    NSString *targetClean =
+        LCUpdaterCleanVersionString(targetVersion,
+                                    &targetSuffixBuild);
+    // No suffix build from the installed side, matching the
+    // strict match: installedVersion is the raw
+    // CFBundleShortVersionString, so a parenthesised tail is
+    // part of the version, never a build to rule guards out
+    // on.
+    NSString *installedClean =
+        LCUpdaterCleanVersionString(installedVersion, NULL);
+    if (!targetClean.length || !installedClean.length) {
+        return YES;
+    }
+    if ([installedClean caseInsensitiveCompare:targetClean] !=
+        NSOrderedSame) {
+        return NO;
+    }
+    NSString *wantedBuild =
+        [targetBuild isKindOfClass:[NSString class]]
+        ? [targetBuild stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : nil;
+    if (!wantedBuild.length) {
+        wantedBuild = targetSuffixBuild;
+    }
+    NSString *actualBuild =
+        [installedBuild isKindOfClass:[NSString class]]
+        ? [installedBuild stringByTrimmingCharactersInSet:
+              [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : nil;
+    return !wantedBuild.length || !actualBuild.length ||
+        [actualBuild isEqualToString:wantedBuild];
+}
+
 static BOOL LCUpdaterInstallHandoffMatches(
     NSString *expectedBundleIdentifier,
     NSDate *handoffDate,
@@ -1387,18 +1433,20 @@ NSSet<NSString *> *LCUpdaterAutoDeleteHandoffPaths(
                         caseInsensitiveCompare:
                             summary.bundleIdentifier] ==
                         NSOrderedSame) {
-                    // A blocker whose recorded actual target is
-                    // known and does not match this proof marker
-                    // cannot have produced it (a different
-                    // version/build IPA), so it does not block:
-                    // a cancelled different-version handoff —
+                    // A blocker whose recorded actual target
+                    // cannot have produced this proof marker
+                    // (a known different version, or two known
+                    // different builds) does not block: a
+                    // cancelled different-version handoff —
                     // retained indefinitely while backup-linked —
                     // must not deadlock keep-0 cleanup of the
-                    // version that did install. An unknown
-                    // target still blocks (fail closed), as in
-                    // the alias/backup ambiguity rules.
-                    if (other.targetVersion.length > 0 &&
-                        !LCUpdaterMarkerMatchesTargetVersion(
+                    // version that did install. Possibility
+                    // semantics, not the strict match: an
+                    // unknown target version/build could still
+                    // be this install and still blocks (fail
+                    // closed), as in the alias/backup ambiguity
+                    // rules.
+                    if (!LCUpdaterTargetCouldMatchMarker(
                             other.targetVersion, other.targetBuild,
                             proof.installedVersion,
                             proof.installedBuild)) {
@@ -1637,8 +1685,7 @@ static NSSet<NSString *> *LCUpdaterUniquelyProvenPathsGroupedBy(
                     continue;
                 }
                 BOOL couldProduce =
-                    other.targetVersion.length == 0 ||
-                    LCUpdaterMarkerMatchesTargetVersion(
+                    LCUpdaterTargetCouldMatchMarker(
                         other.targetVersion, other.targetBuild,
                         proof.installedVersion,
                         proof.installedBuild);
@@ -1725,8 +1772,8 @@ BOOL LCUpdaterHandedInstallSupersededByMarkers(
                 NSOrderedDescending) {
             continue;
         }
-        if (targetIsActual && targetVersion.length > 0 &&
-            !LCUpdaterMarkerMatchesTargetVersion(
+        if (targetIsActual &&
+            !LCUpdaterTargetCouldMatchMarker(
                 targetVersion, targetBuild,
                 marker.installedVersion, marker.installedBuild) &&
             LCUpdaterVersionStrictlyNewerThanBackup(
@@ -2181,8 +2228,7 @@ NSSet<NSString *> *LCUpdaterAmbiguousFinishedHandoffPaths(
                         NSOrderedSame) {
                     continue;
                 }
-                if (other.targetVersion.length > 0 &&
-                    !LCUpdaterMarkerMatchesTargetVersion(
+                if (!LCUpdaterTargetCouldMatchMarker(
                         other.targetVersion, other.targetBuild,
                         marker.installedVersion,
                         marker.installedBuild)) {
