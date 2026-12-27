@@ -1575,8 +1575,10 @@ static void TestReviewFixesRound2(void) {
         @{@"json" : @[ @"s1", @"q1", @"s2" ],
           @"repos" : @[ @"q2", @"r1" ], @"extra" : @1},
         [NSSet setWithObject:@"q1"], [NSSet setWithObject:@"q2"]);
-    CHECK([stripped[@"json"] isEqualToArray:@[ @"s1", @"s2" ]] &&
-              [stripped[@"repos"] isEqualToArray:@[ @"r1" ]] &&
+    NSArray *strippedJSON = @[ @"s1", @"s2" ];
+    NSArray *strippedRepos = @[ @"r1" ];
+    CHECK([stripped[@"json"] isEqualToArray:strippedJSON] &&
+              [stripped[@"repos"] isEqualToArray:strippedRepos] &&
               [stripped[@"extra"] isEqual:@1],
           "order value removing quarantined ids");
 
