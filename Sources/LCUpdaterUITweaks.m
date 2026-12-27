@@ -1195,6 +1195,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL _loadFailed;
     NSUInteger _loadGeneration;
     BOOL _didOpenLatestReleaseNotes;
+    BOOL _readmeExpanded;
     BOOL _didScrollToInitialSection;
 }
 - (instancetype)initWithRepo:(NSString *)repo
@@ -1470,15 +1471,20 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     if (_onInstall) { _onInstall(self); }
 }
 - (NSArray<NSNumber *> *)sections {
+    // Bundle ID & Links first, under the header card
+    // (Hui 2026-12-28: it was buried under the README).
     NSMutableArray<NSNumber *> *sections =
-        [NSMutableArray arrayWithObject:
-            @(LCRecommendedSectionDescription)];
+        [NSMutableArray arrayWithObjects:
+            @(LCRecommendedSectionCopy),
+            @(LCRecommendedSectionDescription), nil];
     if (_releaseRows.count) {
         [sections addObject:@(LCRecommendedSectionReleases)];
     }
     [sections addObject:@(LCRecommendedSectionReadme)];
-    [sections addObject:@(LCRecommendedSectionCopy)];
     return sections;
+}
+- (BOOL)readmeIsLong {
+    return _readmeText.length > 600;
 }
 - (NSInteger)sectionKindAt:(NSInteger)section {
     NSArray<NSNumber *> *sections = [self sections];
@@ -1499,7 +1505,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         case LCRecommendedSectionReleases:
             return (NSInteger)_releaseRows.count;
         case LCRecommendedSectionReadme:
-            return _loadFailed ? 2 : 1;
+            return _loadFailed ? 2
+                : 1 + ([self readmeIsLong] ? 1 : 0);
         default:
             return 1;
     }
@@ -1578,6 +1585,29 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return cell;
     }
     if (kind == LCRecommendedSectionReadme &&
+        indexPath.row > 0 && !_loadFailed) {
+        // Show More/Less under the collapsed README
+        // (Hui 2026-12-28: default a few lines).
+        UITableViewCell *cell = [tableView
+            dequeueReusableCellWithIdentifier:@"rec-readme-toggle"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc]
+                initWithStyle:UITableViewCellStyleDefault
+              reuseIdentifier:@"rec-readme-toggle"];
+        }
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.numberOfLines = 1;
+        cell.textLabel.font =
+            LCScaledFont(15, UIFontWeightRegular);
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.textLabel.text = LCLocalized(
+            _readmeExpanded ? @"Show Less" : @"Show More");
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        return cell;
+    }
+    if (kind == LCRecommendedSectionReadme &&
         indexPath.row > 0) {
         UITableViewCell *cell = [tableView
             dequeueReusableCellWithIdentifier:@"rec-retry"];
@@ -1622,6 +1652,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             @"Could not load details. Check your connection and try again.");
     } else if (_readmeText) {
         cell.textLabel.attributedText = _readmeText;
+        if (!_readmeExpanded && [self readmeIsLong]) {
+            cell.textLabel.numberOfLines = 6;
+            cell.textLabel.lineBreakMode =
+                NSLineBreakByTruncatingTail;
+        }
     } else {
         cell.textLabel.attributedText = nil;
         cell.textLabel.text = _loading ? nil
@@ -1663,7 +1698,15 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
     } else if (kind == LCRecommendedSectionReadme &&
                indexPath.row > 0) {
-        [self loadForce:YES];
+        if (_loadFailed) {
+            [self loadForce:YES];
+        } else {
+            _readmeExpanded = !_readmeExpanded;
+            [tableView reloadSections:
+                [NSIndexSet indexSetWithIndex:
+                    (NSUInteger)indexPath.section]
+                withRowAnimation:UITableViewRowAnimationAutomatic];
+        }
     }
 }
 - (void)load {

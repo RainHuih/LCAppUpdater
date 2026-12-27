@@ -515,6 +515,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Update source: %@": @"更新来源：%@",
             @"Version %@ available": @"可安装 %@",
             @"Show All %lu Versions": @"显示全部 %lu 个版本",
+            @"Show More": @"展开",
+            @"Show Less": @"收起",
             @"Version History": @"历史版本",
             @"Version History · %lu": @"历史版本 · %lu",
 

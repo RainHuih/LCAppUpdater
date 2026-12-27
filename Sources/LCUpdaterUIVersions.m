@@ -358,6 +358,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     NSUInteger _translationGeneration;
     LCUpdaterDescriptionTranslator *_descriptionTranslator;
     BOOL _showAllVersions;
+    BOOL _descriptionExpanded;
     NSArray<NSNumber *> *_collapsedVersionIndexes;
     NSInteger _selectedSourceIndex;
     /// Archived IPAs scanned once per page load/reload, only when
@@ -3246,7 +3247,15 @@ typedef struct {
     [self scheduleCoalescedReloadData:YES header:NO];
 }
 - (LCUpdaterVersionsSectionKind)sectionKindAtIndex:(NSInteger)section {
+    // Bundle ID & Links first, under the header card
+    // (Hui 2026-12-28, same as recommended tweak detail).
     NSInteger index = section;
+    if ([self hasCopySection]) {
+        if (index == 0) {
+            return LCUpdaterVersionsSectionCopy;
+        }
+        index--;
+    }
     if ([self hasSourcePicker]) {
         if (index == 0) {
             return LCUpdaterVersionsSectionSources;
@@ -3256,10 +3265,10 @@ typedef struct {
     if (index == 0) {
         return LCUpdaterVersionsSectionVersions;
     }
-    if (index == 1 && [self hasAppDescription]) {
-        return LCUpdaterVersionsSectionDescription;
-    }
-    return LCUpdaterVersionsSectionCopy;
+    return LCUpdaterVersionsSectionDescription;
+}
+- (BOOL)descriptionIsLong {
+    return _descriptionTranslator.displayDescription.length > 500;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
@@ -3280,7 +3289,8 @@ typedef struct {
         case LCUpdaterVersionsSectionSources:
             return (NSInteger)_sourceApps.count;
         case LCUpdaterVersionsSectionDescription:
-            return 1 + (_descriptionTranslator.showsToggle ? 1 : 0);
+            return 1 + ([self descriptionIsLong] ? 1 : 0)
+                + (_descriptionTranslator.showsToggle ? 1 : 0);
         case LCUpdaterVersionsSectionCopy: {
             NSInteger rows = 0;
             if (_bundleIdentifier.length > 0) {
@@ -3384,6 +3394,8 @@ typedef struct {
         .displayDescription hash];
     hash *= 1099511628211ULL;
     hash ^= _descriptionTranslator.showsToggle ? 1 : 0;
+    hash *= 1099511628211ULL;
+    hash ^= _descriptionExpanded ? 1 : 0;
     hash *= 1099511628211ULL;
     hash ^= LCUpdaterUsesEnglish() ? 1 : 0;
     hash *= 1099511628211ULL;
@@ -3756,6 +3768,23 @@ typedef struct {
         return cell;
     }
     if (kind == LCUpdaterVersionsSectionDescription) {
+        if (indexPath.row == 1 && [self descriptionIsLong]) {
+            // Show More/Less under the collapsed
+            // description (Hui 2026-12-28).
+            UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"desc-expand"];
+            if (!toggle) {
+                toggle = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"desc-expand"];
+            }
+            toggle.selectionStyle = UITableViewCellSelectionStyleDefault;
+            toggle.textLabel.numberOfLines = 1;
+            toggle.textLabel.font = LCScaledFont(15, UIFontWeightRegular);
+            toggle.textLabel.textColor = [UIColor systemBlueColor];
+            toggle.textLabel.adjustsFontForContentSizeCategory = YES;
+            toggle.textLabel.text = LCLocalized(
+                _descriptionExpanded ? @"Show Less" : @"Show More");
+            toggle.accessoryType = UITableViewCellAccessoryNone;
+            return toggle;
+        }
         if (indexPath.row > 0) {
             UITableViewCell *toggle = [tableView dequeueReusableCellWithIdentifier:@"desc-translate"];
             if (!toggle) {
@@ -3775,7 +3804,11 @@ typedef struct {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"desc"];
         }
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.numberOfLines = 0;
+        cell.textLabel.numberOfLines =
+            (!_descriptionExpanded && [self descriptionIsLong])
+                ? 6 : 0;
+        cell.textLabel.lineBreakMode =
+            NSLineBreakByTruncatingTail;
         cell.textLabel.font = LCScaledFont(14, UIFontWeightRegular);
         cell.textLabel.textColor = [UIColor labelColor];
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
@@ -4378,6 +4411,11 @@ typedef struct {
         return;
     }
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionDescription) {
+        if (indexPath.row == 1 && [self descriptionIsLong]) {
+            _descriptionExpanded = !_descriptionExpanded;
+            [self scheduleCoalescedReloadData:YES header:NO];
+            return;
+        }
         if (indexPath.row > 0) {
             __weak typeof(self) weakSelf = self;
             [_descriptionTranslator toggleFromHost:self reload:^{
