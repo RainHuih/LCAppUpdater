@@ -1,6 +1,7 @@
 // LCAppUpdater — background download notification policy.
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 #import "LCUpdaterBackgroundDownloadPolicy.h"
+#import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 
 BOOL LCUpdaterShouldNotifyDownloadOutcome(BOOL backgrounded,
@@ -85,15 +86,31 @@ NSString *LCUpdaterDownloadNotificationIdentifier(
             clean, (unsigned long long)hash];
 }
 
+/// Genuine persisted Boolean true only (@YES). NSNumber
+/// 1/@2/@0.5 and strings are malformed for flags only ever
+/// written as @YES and must not pass through -boolValue.
+static BOOL LCUpdaterPendingOutcomeBoolIsTrue(id value) {
+    return [value isKindOfClass:[NSNumber class]] &&
+        CFGetTypeID((CFTypeRef)value) == CFBooleanGetTypeID() &&
+        [(NSNumber *)value boolValue];
+}
+
 static NSString *LCUpdaterPendingOutcomeStringField(
     NSDictionary *record, NSString *key) {
     if (![record isKindOfClass:[NSDictionary class]]) {
         return nil;
     }
     id value = record[key];
+    // sourceKey/assetKey align with the archive index cap
+    // (16384): the old flat 2048 cap silently dropped a
+    // long canonical source/asset key the index kept, so
+    // alias recording after relaunch lost its identity.
+    NSUInteger cap =
+        [key isEqualToString:@"sourceKey"] ||
+        [key isEqualToString:@"assetKey"] ? 16384 : 2048;
     if (![value isKindOfClass:[NSString class]] ||
         [(NSString *)value length] == 0 ||
-        [(NSString *)value length] > 2048) {
+        [(NSString *)value length] > cap) {
         return nil;
     }
     return value;
@@ -127,8 +144,7 @@ NSDictionary *LCUpdaterPendingDownloadOutcomeRecord(
     // getter still covers backup-guarded legacy records).
     id strict = [facts isKindOfClass:[NSDictionary class]]
         ? facts[@"strictIdentity"] : nil;
-    if ([strict isKindOfClass:[NSNumber class]] &&
-        [(NSNumber *)strict boolValue]) {
+    if (LCUpdaterPendingOutcomeBoolIsTrue(strict)) {
         record[@"strictIdentity"] = @YES;
     }
     // Direct fields get the same type discipline as facts:
@@ -191,9 +207,8 @@ BOOL LCUpdaterPendingOutcomeStrictIdentity(
     if (![record isKindOfClass:[NSDictionary class]]) {
         return NO;
     }
-    id strict = record[@"strictIdentity"];
-    if ([strict isKindOfClass:[NSNumber class]] &&
-        [(NSNumber *)strict boolValue]) {
+    if (LCUpdaterPendingOutcomeBoolIsTrue(
+            record[@"strictIdentity"])) {
         return YES;
     }
     // Legacy record: a persisted backup path means the flow
@@ -227,9 +242,10 @@ LCUpdaterPendingOutcomePathDatesForFields(
             ? record[@"success"] : nil;
         id createdAt = [record isKindOfClass:[NSDictionary class]]
             ? record[@"createdAt"] : nil;
-        if (![success isKindOfClass:[NSNumber class]] ||
-            ![success boolValue] ||
+        if (!LCUpdaterPendingOutcomeBoolIsTrue(success) ||
             ![createdAt isKindOfClass:[NSNumber class]] ||
+            CFGetTypeID((CFTypeRef)createdAt) ==
+                CFBooleanGetTypeID() ||
             LCUpdaterPendingDownloadOutcomeExpired(
                 [createdAt doubleValue], now)) {
             continue;
@@ -242,8 +258,15 @@ LCUpdaterPendingOutcomePathDatesForFields(
         NSTimeInterval created =
             MIN([createdAt doubleValue], now);
         for (NSString *field in fields) {
-            NSString *path =
+            NSString *rawPath =
                 LCUpdaterPendingOutcomeStringField(record, field);
+            if (!rawPath.length) continue;
+            // Normalize spelling (//, ./, ../, trailing
+            // slash, ~) so the same archive referenced by a
+            // variant spelling is still protected and two
+            // spellings merge onto one entry. Case is kept:
+            // consumers key by standardized path.
+            NSString *path = rawPath.stringByStandardizingPath;
             if (!path.length) continue;
             NSNumber *existing = dates[path];
             // Latest creation wins: a newer pending outcome

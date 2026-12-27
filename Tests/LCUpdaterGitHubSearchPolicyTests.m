@@ -542,6 +542,69 @@ int main(void) {
               LCUpdaterGitHubCandidateReasonLiveContainer),
             @"nameless candidate no LiveContainer mention");
 
+
+        // Global-review follow-ups.
+        {
+            // Bundle query fits GitHub's 256-char limit.
+            NSString *maxBundle = [@"com." stringByPaddingToLength:217
+                                                        withString:@"a"
+                                                   startingAtIndex:0];
+            NSString *overBundle = [@"com." stringByPaddingToLength:218
+                                                         withString:@"a"
+                                                    startingAtIndex:0];
+            failures += LCExpect(
+                LCUpdaterGitHubBundleIdentifierQuery(maxBundle).length ==
+                    256 &&
+                LCUpdaterGitHubBundleIdentifierQuery(overBundle) == nil,
+                @"bundle query capped at GitHub 256 chars");
+            // Pure-numeric colon word kept; C++ not degraded.
+            NSArray *numeric = LCUpdaterGitHubTweakQueries(@"12:30 grid");
+            NSArray *cpp = LCUpdaterGitHubTweakQueries(@"C++");
+            BOOL numericKept = numeric.count == 3;
+            for (NSString *q in numeric) {
+                numericKept = numericKept &&
+                    [q containsString:@"12:30"];
+            }
+            BOOL cppKept = cpp.count == 3;
+            for (NSString *q in cpp) {
+                cppKept = cppKept && [q containsString:@"C++"];
+            }
+            failures += LCExpect(numericKept && cppKept &&
+                [LCUpdaterGitHubAppNameQuery(@"C++")
+                    containsString:@"C++"],
+                @"qualifier numeric word and C++ kept");
+            // Merge fills a missing tag; junk releases do not
+            // mark checked.
+            LCUpdaterGitHubCandidate *tagless =
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    LCItem(@"alice", @"Tweak", @"d", 1, nil, NO, NO),
+                    LCUpdaterGitHubMatchViaTopic);
+            tagless.releasesChecked = YES;
+            tagless.hasIPAAsset = YES;
+            LCUpdaterGitHubCandidate *tagged =
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    LCItem(@"alice", @"Tweak", @"d", 1, nil, NO, NO),
+                    LCUpdaterGitHubMatchViaTopic);
+            tagged.releasesChecked = YES;
+            tagged.hasIPAAsset = YES;
+            tagged.latestIPATag = @"v9";
+            NSArray *tagMerged = LCUpdaterMergeGitHubCandidates(
+                @[tagless, tagged]);
+            LCUpdaterGitHubCandidate *junk =
+                LCUpdaterGitHubCandidateFromSearchItem(
+                    LCItem(@"bob", @"Junk", @"d", 1, nil, NO, NO),
+                    LCUpdaterGitHubMatchViaTopic);
+            LCUpdaterApplyGitHubReleasesToCandidate(junk,
+                @[@{@"tag_name": @42, @"assets": @"nope"},
+                  @{@"junk": @YES}]);
+            failures += LCExpect(
+                tagMerged.count == 1 &&
+                [((LCUpdaterGitHubCandidate *)tagMerged[0])
+                    .latestIPATag isEqualToString:@"v9"] &&
+                !junk.releasesChecked,
+                @"merge tag fill, junk releases unchecked");
+        }
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;

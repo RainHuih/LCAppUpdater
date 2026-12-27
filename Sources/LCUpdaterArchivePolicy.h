@@ -78,6 +78,19 @@ FOUNDATION_EXPORT BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
     int64_t expectedMtimeNsec,
     NSError * _Nullable * _Nullable error);
 
+/// Sweep stale quarantine orphans (`.lc-delete-<UUID>`) left
+/// in `directory` by a delete whose rename-back failed or a
+/// crash between quarantine rename and unlink. Only regular
+/// files whose ctime (set by the quarantine rename) is at
+/// least `olderThan` seconds old are removed, each through
+/// the same inode-verified quarantine delete; in-flight
+/// deletes are never touched. Returns the count removed.
+/// The contained-delete functions sweep their parent
+/// directory opportunistically with a one-hour threshold.
+FOUNDATION_EXPORT NSUInteger LCUpdaterCleanupQuarantineOrphans(
+    NSString * _Nullable directory,
+    NSTimeInterval olderThan);
+
 /// YES when `path` is a regular file holding a structurally
 /// complete ZIP (end-of-central-directory and central
 /// directory bounds exact, every central entry parses, zip64

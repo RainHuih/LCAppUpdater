@@ -212,6 +212,40 @@ int main(void) {
               [cappedRecord[@"message"] length] == 2048 &&
               [cappedRecord[@"token"] length] == 2048,
               "direct pending-outcome fields capped");
+
+        // Global-review follow-ups: strict bool, cap align,
+        // protected-path spelling normalization.
+        CHECK(!LCUpdaterPendingOutcomeStrictIdentity(
+                  @{@"strictIdentity": @2}), "strictIdentity @2 not strict");
+        CHECK(!LCUpdaterPendingOutcomeStrictIdentity(
+                  @{@"strictIdentity": @1}), "strictIdentity @1 not strict");
+        CHECK(LCUpdaterPendingOutcomeStrictIdentity(
+                  @{@"strictIdentity": @YES}), "strictIdentity @YES strict");
+        NSString *longKey = [@"" stringByPaddingToLength:5000
+                                              withString:@"k"
+                                         startingAtIndex:0];
+        NSDictionary *longRecord = LCUpdaterPendingDownloadOutcomeRecord(
+            @{@"sourceKey": longKey, @"assetKey": longKey,
+              @"strictIdentity": @2},
+            @"App", @"1.0", @"com.example.app", YES, @"ok", 1000, @"t");
+        CHECK([longRecord[@"sourceKey"] length] == 5000 &&
+              [longRecord[@"assetKey"] length] == 5000 &&
+              longRecord[@"strictIdentity"] == nil &&
+              [LCUpdaterPendingOutcomeSourceKey(longRecord) length] == 5000,
+              "pending source/asset key cap aligns with index");
+        NSDictionary *spellingRecords = @{
+            @"a": @{@"success": @YES, @"createdAt": @1000,
+                    @"archivePath": @"/tmp//dir/./App.ipa"},
+            @"b": @{@"success": @YES, @"createdAt": @2000,
+                    @"archivePath": @"/tmp/dir/App.ipa"},
+            @"c": @{@"success": @2, @"createdAt": @2000,
+                    @"archivePath": @"/tmp/dir/Other.ipa"}};
+        NSDictionary *spellingDates =
+            LCUpdaterPendingOutcomeProtectedPathDates(
+                spellingRecords, 3000);
+        CHECK(spellingDates.count == 1 &&
+              [spellingDates[@"/tmp/dir/App.ipa"] doubleValue] == 2000,
+              "protected path spelling normalized, strict success");
         if (failures) { NSLog(@"%d background download test(s) failed", failures); return 1; }
         NSLog(@"background download policy tests passed");
     }

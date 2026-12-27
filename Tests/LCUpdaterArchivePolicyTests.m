@@ -2250,6 +2250,80 @@ int main(void) {
                 [tempRoot stringByAppendingPathComponent:
                               @"missing.ipa"]),
             @"structural IPA check complete/truncated/garbage/CD-only");
+        // Encrypted flag, disk fields, overlapping locals.
+        NSUInteger nameLen = [@"Payload/Test.app/Info.plist" length];
+        NSUInteger cdStart = 30 + nameLen + 1;
+        NSMutableData *encrypted = [valid mutableCopy];
+        ((uint8_t *)encrypted.mutableBytes)[6] = 1;
+        ((uint8_t *)encrypted.mutableBytes)[cdStart + 8] = 1;
+        NSString *encryptedPath =
+            [tempRoot stringByAppendingPathComponent:@"enc.ipa"];
+        [encrypted writeToFile:encryptedPath atomically:YES];
+        NSMutableData *diskEOCD = [valid mutableCopy];
+        ((uint8_t *)diskEOCD.mutableBytes)[valid.length - 22 + 4] = 1;
+        NSString *diskPath =
+            [tempRoot stringByAppendingPathComponent:@"disk.ipa"];
+        [diskEOCD writeToFile:diskPath atomically:YES];
+        NSMutableData *diskCD = [valid mutableCopy];
+        ((uint8_t *)diskCD.mutableBytes)[cdStart + 34] = 1;
+        NSString *diskCDPath =
+            [tempRoot stringByAppendingPathComponent:@"diskcd.ipa"];
+        [diskCD writeToFile:diskCDPath atomically:YES];
+        // Second CD entry claiming the same local range.
+        NSMutableData *overlap = [NSMutableData data];
+        NSUInteger eocdStart = valid.length - 22;
+        [overlap appendData:
+            [valid subdataWithRange:NSMakeRange(0, eocdStart)]];
+        [overlap appendData:[valid subdataWithRange:
+            NSMakeRange(cdStart, eocdStart - cdStart)]];
+        NSMutableData *eocd = [[valid subdataWithRange:
+            NSMakeRange(eocdStart, 22)] mutableCopy];
+        uint8_t *eocdBytes = eocd.mutableBytes;
+        eocdBytes[8] = 2; eocdBytes[10] = 2;
+        uint32_t newCDSize =
+            (uint32_t)(2 * (eocdStart - cdStart));
+        eocdBytes[12] = (uint8_t)newCDSize;
+        eocdBytes[13] = (uint8_t)(newCDSize >> 8);
+        eocdBytes[14] = (uint8_t)(newCDSize >> 16);
+        eocdBytes[15] = (uint8_t)(newCDSize >> 24);
+        [overlap appendData:eocd];
+        NSString *overlapPath =
+            [tempRoot stringByAppendingPathComponent:@"overlap.ipa"];
+        [overlap writeToFile:overlapPath atomically:YES];
+        failures += LCExpect(
+            !LCUpdaterFileLooksLikeIPAArchive(encryptedPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(diskPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(diskCDPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(overlapPath),
+            @"ZIP encrypted/disk/overlap rejected");
+    }
+
+    // Quarantine orphan sweep + marker suffix handling.
+    {
+        NSString *orphan = [tempRoot stringByAppendingPathComponent:
+            @".lc-delete-12345678-1234-1234-1234-1234567890AB"];
+        NSString *notOrphan = [tempRoot
+            stringByAppendingPathComponent:@".lc-delete-keepme"];
+        LCWriteText(orphan, @"orphan");
+        LCWriteText(notOrphan, @"keep");
+        NSUInteger swept =
+            LCUpdaterCleanupQuarantineOrphans(tempRoot, 0);
+        failures += LCExpect(
+            swept == 1 &&
+            ![[NSFileManager defaultManager]
+                fileExistsAtPath:orphan] &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:notOrphan] &&
+            LCUpdaterCleanupQuarantineOrphans(tempRoot, 3600) == 0,
+            @"quarantine orphan sweep removes only stale orphans");
+        failures += LCExpect(
+            !LCUpdaterMarkerMatchesTargetVersion(
+                @"1.2", nil, @"1.2 (999)", nil) &&
+            LCUpdaterMarkerMatchesTargetVersion(
+                @"1.2 (999)", nil, @"1.2", @"999") &&
+            !LCUpdaterMarkerMatchesTargetVersion(
+                @"1.2 (999)", nil, @"1.2 (999)", @"999"),
+            @"marker installed suffix is not stripped as build");
     }
 
     [fm removeItemAtPath:tempRoot error:nil];

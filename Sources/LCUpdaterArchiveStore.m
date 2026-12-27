@@ -58,22 +58,59 @@ static BOOL LCUpdaterDeclaredSizeIsMalformed(NSNumber *value) {
 /// actually consumes survive, each in its expected type;
 /// URL fields are canonicalized (persisted-marker form) and
 /// a non-string URL drops instead of persisting.
-static BOOL LCUpdaterIndexNumberIsFinite(id value) {
-    return [value isKindOfClass:[NSNumber class]] &&
-        isfinite([(NSNumber *)value doubleValue]);
+/// Integral field in [min, LLONG_MAX]: fractional, Boolean,
+/// negative-where-forbidden and non-number values drop.
+static NSNumber *LCUpdaterIndexIntegralField(id value,
+                                             long long min) {
+    if (!LCUpdaterConfigNumberIsValid(value)) {
+        return nil;
+    }
+    NSNumber *number = (NSNumber *)value;
+    double d = number.doubleValue;
+    if (d != floor(d) || d < (double)min ||
+        d >= 9223372036854775808.0) {
+        return nil;
+    }
+    // Preserve exact unsigned inodes above LLONG_MAX? The
+    // fingerprint compares unsignedLongLongValue; keep the
+    // original object when it is integral-typed.
+    return CFNumberIsFloatType((CFNumberRef)number)
+        ? @((long long)d) : number;
 }
-static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entry) {
+static NSNumber *LCUpdaterIndexDateField(id value) {
+    if (!LCUpdaterConfigNumberIsValid(value)) {
+        return nil;
+    }
+    double d = [(NSNumber *)value doubleValue];
+    return d >= 0 ? (NSNumber *)value : nil;
+}
+/// freshURLs: the entry is caller-supplied (putIndexEntry),
+/// so URL/sourceKey fields are fresh-canonicalized (marker
+/// spellings hashed). Persisted entries (index read, commit
+/// record) keep their canonical marker identity.
+static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(
+    NSDictionary *entry, BOOL freshURLs) {
     if (![entry isKindOfClass:[NSDictionary class]]) {
         return @{};
     }
     NSMutableDictionary *copy = [NSMutableDictionary dictionary];
     NSDictionary<NSString *, NSNumber *> *stringCaps = @{
-        @"file": @512, @"appName": @2048,
-        @"bundleIdentifier": @512, @"version": @2048,
+        @"file": @(LCUpdaterArchiveIndexMaxFileLength),
+        @"appName": @(LCUpdaterArchiveIndexMaxAppNameLength),
+        @"bundleIdentifier":
+            @(LCUpdaterArchiveIndexMaxBundleIDLength),
+        @"version": @(LCUpdaterArchiveIndexMaxVersionLength),
         @"downloadScheme": @16,
-        @"declaredVersion": @512, @"declaredBuild": @512,
-        @"actualBundleIdentifier": @512,
-        @"actualVersion": @512, @"actualBuild": @512,
+        @"declaredVersion":
+            @(LCUpdaterArchiveIndexMaxDeclaredFieldLength),
+        @"declaredBuild":
+            @(LCUpdaterArchiveIndexMaxDeclaredFieldLength),
+        @"actualBundleIdentifier":
+            @(LCUpdaterArchiveIndexMaxBundleIDLength),
+        @"actualVersion":
+            @(LCUpdaterArchiveIndexMaxDeclaredFieldLength),
+        @"actualBuild":
+            @(LCUpdaterArchiveIndexMaxDeclaredFieldLength),
         @"preUpdateBackupForVersion": @512,
         @"preUpdateBackupForBuild": @512,
         @"preUpdateBackupUpdateFile": @512,
@@ -93,9 +130,11 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
         id value = entry[key];
         if ([value isKindOfClass:[NSString class]] &&
             [(NSString *)value length] > 0 &&
-            [(NSString *)value length] <= 16384) {
-            NSString *canonical =
-                LCUpdaterCanonicalArchiveURLStringFromString((NSString *)value);
+            [(NSString *)value length] <=
+                LCUpdaterArchiveIndexMaxURLLength) {
+            NSString *canonical = freshURLs
+                ? LCUpdaterCanonicalArchiveURLStringFromFreshString((NSString *)value)
+                : LCUpdaterCanonicalArchiveURLStringFromPersistedString((NSString *)value);
             if (canonical.length) {
                 copy[key] = canonical;
             }
@@ -104,33 +143,54 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     }
     id sourceKey = entry[@"sourceKey"];
     if ([sourceKey isKindOfClass:[NSString class]] &&
-        [(NSString *)sourceKey length] <= 16384) {
-        NSString *normalized =
-            LCUpdaterNormalizedSourceKey((NSString *)sourceKey);
+        [(NSString *)sourceKey length] <=
+            LCUpdaterArchiveIndexMaxSourceKeyLength) {
+        NSString *normalized = freshURLs
+            ? LCUpdaterNormalizedFreshSourceKey((NSString *)sourceKey)
+            : LCUpdaterNormalizedPersistedSourceKey((NSString *)sourceKey);
         if (normalized.length) {
             copy[@"sourceKey"] = normalized;
         }
     }
-    // Numeric fields: finite NSNumber only.
-    for (NSString *key in @[LCUpdaterArchiveIndexSchemaKey,
-                            @"fileInode", @"fileMtime", @"fileSize",
+    // Numeric fields, validated per field: integral inode/
+    // size, non-negative dates, non-Boolean finite numbers.
+    // A present-but-invalid schemaVersion keeps an NSNull
+    // sentinel: dropping it would reclassify a corrupt
+    // schema-2 record as a legacy entry.
+    if (entry[LCUpdaterArchiveIndexSchemaKey]) {
+        NSNumber *schema = LCUpdaterIndexIntegralField(
+            entry[LCUpdaterArchiveIndexSchemaKey], 0);
+        copy[LCUpdaterArchiveIndexSchemaKey] =
+            schema ?: [NSNull null];
+    }
+    NSNumber *fileInode =
+        LCUpdaterIndexIntegralField(entry[@"fileInode"], 1);
+    if (fileInode) {
+        copy[@"fileInode"] = fileInode;
+    }
+    NSNumber *fileSize =
+        LCUpdaterIndexIntegralField(entry[@"fileSize"], 0);
+    if (fileSize) {
+        copy[@"fileSize"] = fileSize;
+    }
+    for (NSString *key in @[@"fileMtime",
                             @"preUpdateBackupSince",
                             @"preUpdateBackupHandoffDate"]) {
-        if (LCUpdaterIndexNumberIsFinite(entry[key])) {
-            copy[key] = entry[key];
+        NSNumber *date = LCUpdaterIndexDateField(entry[key]);
+        if (date) {
+            copy[key] = date;
         }
     }
-    // actualSize is preserved even when malformed (bounded
-    // scalar only): dropping it here would turn a
-    // present-but-malformed recorded size into an absent
-    // one, and the fingerprint sweep would adopt instead
-    // of dropping the entry.
-    id actualSize = entry[@"actualSize"];
-    if ([actualSize isKindOfClass:[NSNumber class]] ||
-        [actualSize isKindOfClass:[NSNull class]] ||
-        ([actualSize isKindOfClass:[NSString class]] &&
-         [(NSString *)actualSize length] <= 64)) {
-        copy[@"actualSize"] = actualSize;
+    // actualSize: a valid integral size is kept; any other
+    // present value (NSNull, Boolean, fractional, string,
+    // container) becomes the NSNull sentinel. Dropping it
+    // would turn a present-but-malformed recorded size into
+    // an absent one, and the fingerprint sweep would adopt
+    // instead of dropping the entry.
+    if (entry[@"actualSize"]) {
+        NSNumber *actualSize =
+            LCUpdaterIndexIntegralField(entry[@"actualSize"], 1);
+        copy[@"actualSize"] = actualSize ?: [NSNull null];
     }
     NSString *actualSHA =
         LCUpdaterNormalizedDeclaredSHA256(entry[@"actualSHA256"]);
@@ -139,8 +199,11 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     }
     for (NSString *key in @[@"preUpdateBackup",
                             @"preUpdateBackupDeletePending"]) {
-        if ([entry[key] isKindOfClass:[NSNumber class]]) {
-            copy[key] = entry[key];
+        // Genuine Boolean or legacy 0/1 only; @2/@0.5/NSNull
+        // are malformed and drop, never pass -boolValue.
+        NSNumber *flag = LCUpdaterConfigNormalizedBool(entry[key]);
+        if (flag) {
+            copy[key] = flag;
         }
     }
     // Backup designations: bounded array of bounded records
@@ -172,13 +235,17 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
                     }
                 }
                 for (NSString *key in @[@"since", @"handoff"]) {
-                    if (LCUpdaterIndexNumberIsFinite(record[key])) {
-                        clean[key] = record[key];
+                    NSNumber *date =
+                        LCUpdaterIndexDateField(record[key]);
+                    if (date) {
+                        clean[key] = date;
                     }
                 }
-                if ([record[@"actualTarget"]
-                        isKindOfClass:[NSNumber class]]) {
-                    clean[@"actualTarget"] = record[@"actualTarget"];
+                NSNumber *actualTarget =
+                    LCUpdaterConfigNormalizedBool(
+                        record[@"actualTarget"]);
+                if (actualTarget) {
+                    clean[@"actualTarget"] = actualTarget;
                 }
                 if (clean.count) {
                     [kept addObject:clean];
@@ -194,7 +261,9 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
         copy[@"declaredSize"] = declaredSize;
         copy[@"size"] = declaredSize;
     } else if (!entry[LCUpdaterArchiveIndexSchemaKey]) {
-        // `size` is only a compatibility projection of declaredSize in
+        // No schema key at all = legacy (a present-but-invalid
+        // schema, incl. NSNull, is not legacy). `size` is only
+        // a compatibility projection of declaredSize in
         // schema-2 records; legacy entries keep their own size field
         // (normalized, never verbatim).
         NSNumber *legacySize =
@@ -254,6 +323,26 @@ LCUpdaterArchiveStoreCappedIndexEntries(
     return kept;
 }
 
+@interface LCUpdaterArchiveStore ()
+- (void)putIndexEntry:(NSDictionary *)entry freshURLs:(BOOL)freshURLs;
+- (LCUpdaterArchiveLookupResult *)
+    lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
+                        expectedSize:(NSNumber *)expectedSize
+                      expectedSHA256:(NSString *)expectedSHA256
+                         hashContent:(BOOL)hashContent;
+@end
+
+/// Index file-name identity is case-insensitive: the archive
+/// volume is, so a case-variant spelling is the same slot
+/// file and must find/dedupe/remove the same entry.
+static BOOL LCUpdaterIndexFileNameMatches(id file,
+                                          NSString *fileName) {
+    return [file isKindOfClass:[NSString class]] &&
+        [fileName isKindOfClass:[NSString class]] &&
+        [(NSString *)file caseInsensitiveCompare:fileName] ==
+            NSOrderedSame;
+}
+
 @implementation LCUpdaterArchiveStore
 - (instancetype)initWithArchiveDirectory:(NSString *)archiveDirectory
                                  storage:(id<LCUpdaterPreferenceStorage>)storage
@@ -284,19 +373,19 @@ LCUpdaterArchiveStoreCappedIndexEntries(
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
     for (id item in tail) {
         if ([item isKindOfClass:[NSDictionary class]]) {
-            [out addObject:LCUpdaterArchiveStoreSanitizedIndexEntry((NSDictionary *)item)];
+            [out addObject:LCUpdaterArchiveStoreSanitizedIndexEntry((NSDictionary *)item, NO)];
         }
     }
     return out;
 }
 
 - (nullable NSDictionary *)indexEntryForFileName:(NSString *)fileName {
-    if (fileName.length == 0) {
+    if (![fileName isKindOfClass:[NSString class]] ||
+        fileName.length == 0) {
         return nil;
     }
     for (NSDictionary *entry in [self indexEntries]) {
-        id file = entry[@"file"];
-        if ([file isKindOfClass:[NSString class]] && [(NSString *)file isEqualToString:fileName]) {
+        if (LCUpdaterIndexFileNameMatches(entry[@"file"], fileName)) {
             return entry;
         }
     }
@@ -316,7 +405,7 @@ LCUpdaterArchiveStoreCappedIndexEntries(
     }
     NSMutableArray<NSDictionary *> *sanitized = [NSMutableArray arrayWithCapacity:entries.count];
     for (NSDictionary *entry in entries) {
-        [sanitized addObject:LCUpdaterArchiveStoreSanitizedIndexEntry(entry)];
+        [sanitized addObject:LCUpdaterArchiveStoreSanitizedIndexEntry(entry, NO)];
     }
     [self.storage
         setObject:LCUpdaterArchiveStoreCappedIndexEntries(sanitized)
@@ -338,14 +427,14 @@ LCUpdaterArchiveStoreCappedIndexEntries(
 }
 
 - (void)removeIndexEntryForFileName:(NSString *)fileName {
-    if (fileName.length == 0) {
+    if (![fileName isKindOfClass:[NSString class]] ||
+        fileName.length == 0) {
         return;
     }
     NSMutableArray *kept = [NSMutableArray array];
     BOOL changed = NO;
     for (NSDictionary *entry in [self indexEntries]) {
-        id file = entry[@"file"];
-        if ([file isKindOfClass:[NSString class]] && [(NSString *)file isEqualToString:fileName]) {
+        if (LCUpdaterIndexFileNameMatches(entry[@"file"], fileName)) {
             changed = YES;
         } else {
             [kept addObject:entry];
@@ -359,15 +448,16 @@ LCUpdaterArchiveStoreCappedIndexEntries(
 - (BOOL)updateIndexEntryForFileName:(NSString *)fileName
                              fields:(NSDictionary *)fields
                        removingKeys:(NSArray<NSString *> *)removingKeys {
-    if (fileName.length == 0) {
+    if (![fileName isKindOfClass:[NSString class]] ||
+        fileName.length == 0) {
         return NO;
     }
     NSMutableArray<NSDictionary *> *next = [NSMutableArray array];
     BOOL found = NO;
     for (NSDictionary *old in [self indexEntries]) {
         id oldFile = old[@"file"];
-        if (!found && [oldFile isKindOfClass:[NSString class]] &&
-            [(NSString *)oldFile isEqualToString:fileName]) {
+        if (!found &&
+            LCUpdaterIndexFileNameMatches(oldFile, fileName)) {
             NSMutableDictionary *merged = [old mutableCopy];
             // Provenance/declared/actual facts are commit-time
             // record, never metadata: this merge must not
@@ -390,15 +480,23 @@ LCUpdaterArchiveStoreCappedIndexEntries(
                     @"sha256", @"actualSize", @"actualSHA256",
                     @"sourceKey", @"declaredVersion",
                     @"declaredBuild", @"assetKey",
+                    // Legacy URL aliases of the canonical
+                    // fields: rewriting/removing them through
+                    // metadata merge rebinds the slot just as
+                    // surely as rewriting the canonical keys.
+                    @"sourceURL", @"downloadURL", @"url",
                 ]];
             });
-            for (NSString *key in removingKeys ?: @[]) {
-                if (![provenanceKeys containsObject:key]) {
+            for (id key in removingKeys ?: @[]) {
+                if ([key isKindOfClass:[NSString class]] &&
+                    ![provenanceKeys containsObject:key]) {
                     [merged removeObjectForKey:key];
                 }
             }
-            for (NSString *key in fields ?: @{}) {
-                if (![provenanceKeys containsObject:key]) {
+            for (id key in fields ?: @{}) {
+                if ([key isKindOfClass:[NSString class]] &&
+                    ![provenanceKeys containsObject:key] &&
+                    fields[key]) {
                     merged[key] = fields[key];
                 }
             }
@@ -418,16 +516,32 @@ LCUpdaterArchiveStoreCappedIndexEntries(
 }
 
 - (void)putIndexEntry:(NSDictionary *)entry {
-    NSString *file = entry[@"file"];
+    // Caller-supplied entry: URL fields are fresh input.
+    [self putIndexEntry:entry freshURLs:YES];
+}
+
+- (void)putIndexEntry:(NSDictionary *)entry freshURLs:(BOOL)freshURLs {
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    id fileValue = entry[@"file"];
+    if (![fileValue isKindOfClass:[NSString class]] ||
+        [(NSString *)fileValue length] == 0 ||
+        [(NSString *)fileValue length] >
+            LCUpdaterArchiveIndexMaxFileLength) {
+        // No file identity: never append (a nil entry crashed
+        // addObject:, a file-less entry is unfindable junk).
+        return;
+    }
+    NSString *file = (NSString *)fileValue;
     NSMutableArray *next = [NSMutableArray array];
     for (NSDictionary *old in [self indexEntries]) {
-        id oldFile = old[@"file"];
-        if (![oldFile isKindOfClass:[NSString class]] ||
-            ![(NSString *)oldFile isEqualToString:file]) {
+        if (!LCUpdaterIndexFileNameMatches(old[@"file"], file)) {
             [next addObject:old];
         }
     }
-    [next addObject:entry];
+    [next addObject:LCUpdaterArchiveStoreSanitizedIndexEntry(
+                        entry, freshURLs)];
     [self setIndexEntries:next];
 }
 
@@ -441,6 +555,17 @@ LCUpdaterArchiveStoreCappedIndexEntries(
 - (LCUpdaterArchiveLookupResult *)lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
                                                       expectedSize:(NSNumber *)expectedSize
                                                     expectedSHA256:(NSString *)expectedSHA256 {
+    return [self lookupReusableArchiveForIdentity:identity
+                                     expectedSize:expectedSize
+                                   expectedSHA256:expectedSHA256
+                                      hashContent:YES];
+}
+
+- (LCUpdaterArchiveLookupResult *)
+    lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
+                        expectedSize:(NSNumber *)expectedSize
+                      expectedSHA256:(NSString *)expectedSHA256
+                         hashContent:(BOOL)hashContent {
     LCUpdaterArchiveLookupResult *result = [[LCUpdaterArchiveLookupResult alloc] init];
     result.status = LCUpdaterArchiveStoreLookupMiss;
     result.provenanceMatch = LCUpdaterArchiveProvenanceMatchMalformed;
@@ -506,13 +631,17 @@ LCUpdaterArchiveStoreCappedIndexEntries(
     // bytes: size alone let a same-size replacement/corruption
     // reuse (and install) under the recorded digest. Hash the
     // actual file before offering it (global review
-    // 2026-12-26).
-    NSString *actualSHA = [self SHA256OfContainedFileAtPath:path];
-    if (!actualSHA.length ||
-        [actualSHA caseInsensitiveCompare:record.actualSHA256] !=
-            NSOrderedSame) {
-        result.status = LCUpdaterArchiveStoreLookupContentConflict;
-        return result;
+    // 2026-12-26). verifyQueued passes hashContent:NO and
+    // hashes once itself, so the queued path does not hash
+    // the whole archive twice back to back.
+    if (hashContent) {
+        NSString *actualSHA = [self SHA256OfContainedFileAtPath:path];
+        if (!actualSHA.length ||
+            [actualSHA caseInsensitiveCompare:record.actualSHA256] !=
+                NSOrderedSame) {
+            result.status = LCUpdaterArchiveStoreLookupContentConflict;
+            return result;
+        }
     }
     result.status = LCUpdaterArchiveStoreLookupReusable;
     result.fileURL = [NSURL fileURLWithPath:path];
@@ -533,7 +662,8 @@ LCUpdaterArchiveStoreCappedIndexEntries(
     LCUpdaterArchiveLookupResult *lookup =
         [self lookupReusableArchiveForIdentity:identity
                                   expectedSize:expectedSize
-                                expectedSHA256:expectedSHA256];
+                                expectedSHA256:expectedSHA256
+                                   hashContent:NO];
     if (lookup.status != LCUpdaterArchiveStoreLookupReusable || !lookup.fileURL) {
         if (error) {
             *error = LCUpdaterArchiveStoreError(@"archive provenance miss");
@@ -817,6 +947,58 @@ LCUpdaterArchiveStoreCappedIndexEntries(
         }
         return NO;
     }
+    // Rehash the published inode before indexing it. The
+    // ctime baseline above is taken after the staged hash,
+    // so a same-size in-place tamper during hashing with
+    // mtime reset afterwards moved ctime before the baseline
+    // was captured and passed every stat check while the
+    // published bytes no longer matched the hashed record.
+    // Only the bytes themselves settle it.
+    int publishedFd = openat(rootFd,
+        slot.fileSystemRepresentation,
+        O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat publishedFdStat;
+    memset(&publishedFdStat, 0, sizeof(publishedFdStat));
+    NSString *publishedSHA = nil;
+    if (publishedFd >= 0 &&
+        fstat(publishedFd, &publishedFdStat) == 0 &&
+        S_ISREG(publishedFdStat.st_mode) &&
+        publishedFdStat.st_dev == info.st_dev &&
+        publishedFdStat.st_ino == info.st_ino &&
+        publishedFdStat.st_size == info.st_size) {
+        publishedSHA = LCSHA256HexOfFileDescriptor(publishedFd);
+    }
+    struct stat publishedAfter;
+    memset(&publishedAfter, 0, sizeof(publishedAfter));
+    BOOL publishedStillHashed = publishedSHA.length &&
+        [publishedSHA caseInsensitiveCompare:actualSHA] ==
+            NSOrderedSame &&
+        fstatat(rootFd, slot.fileSystemRepresentation,
+                &publishedAfter, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(publishedAfter.st_mode) &&
+        publishedAfter.st_dev == info.st_dev &&
+        publishedAfter.st_ino == info.st_ino &&
+        publishedAfter.st_size == info.st_size &&
+        publishedAfter.st_mtimespec.tv_sec ==
+            hashedStat.st_mtimespec.tv_sec &&
+        publishedAfter.st_mtimespec.tv_nsec ==
+            hashedStat.st_mtimespec.tv_nsec;
+    if (publishedFd >= 0) { close(publishedFd); }
+    if (!publishedStillHashed) {
+        struct stat trashCheck;
+        memset(&trashCheck, 0, sizeof(trashCheck));
+        if (fstatat(rootFd, slot.fileSystemRepresentation,
+                    &trashCheck, AT_SYMLINK_NOFOLLOW) == 0 &&
+            trashCheck.st_dev == info.st_dev &&
+            trashCheck.st_ino == info.st_ino) {
+            unlinkat(rootFd, slot.fileSystemRepresentation, 0);
+        }
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreError(@"published archive failed verification and was discarded");
+        }
+        return NO;
+    }
     close(rootFd);
     LCUpdaterArchiveRecord *record = [[LCUpdaterArchiveRecord alloc] init];
     record.schemaVersion = LCUpdaterArchiveProvenanceSchemaVersion;
@@ -846,7 +1028,7 @@ LCUpdaterArchiveStoreCappedIndexEntries(
         identity.actualBundleIdentifier;
     record.actualVersion = identity.actualVersion;
     record.actualBuild = identity.actualBuild;
-    [self putIndexEntry:[record dictionaryValue]];
+    [self putIndexEntry:[record dictionaryValue] freshURLs:NO];
     if (outFinalURL) {
         *outFinalURL = [NSURL fileURLWithPath:destination];
     }

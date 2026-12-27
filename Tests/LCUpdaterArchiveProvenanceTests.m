@@ -8,6 +8,7 @@
 #import "LCUpdaterDownloadURLPolicy.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <limits.h>
+#import <math.h>
 
 @interface LCMemoryStorage : NSObject <LCUpdaterPreferenceStorage>
 @property (nonatomic, strong) NSMutableDictionary *values;
@@ -1325,7 +1326,7 @@ int main(void) {
             evil[@"nested"] == nil &&
             evil[@"unknownKey"] == nil &&
             evil[@"appName"] == nil &&
-            [evil[@"actualSize"] isEqual:@0] &&
+            evil[@"actualSize"] == [NSNull null] &&
             ![evilText containsString:@"secret"] &&
             ![evilText containsString:@"pass"],
             @"index sanitizer whitelist drops nested/non-string/unknown");
@@ -1349,6 +1350,167 @@ int main(void) {
             [entries.lastObject[@"file"]
                 isEqualToString:@"fat0599.ipa"],
             @"archive index byte cap drops oldest");
+    }
+
+
+    // --- Global-review follow-up fixes ---
+    {
+        // Binding repo URL form: github.com only.
+        NSDictionary *evilRepo = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"github",
+            @"repo": @"https://evil.example/Owner/Repo"});
+        NSDictionary *spoofRepo = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"github",
+            @"repo": @"https://github.com@evil.example/Owner/Repo"});
+        NSDictionary *scpEvil = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"github",
+            @"repo": @"git@evil.example:Owner/Repo"});
+        NSDictionary *deepRepo = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"github",
+            @"repo": @"https://github.com/Owner/Repo/releases"});
+        NSDictionary *bareHost = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"github", @"repo": @"github.com/Owner/Repo"});
+        failures += LCCheck(evilRepo[@"repo"] == nil &&
+                            spoofRepo[@"repo"] == nil &&
+                            scpEvil[@"repo"] == nil &&
+                            [deepRepo[@"repo"]
+                                isEqualToString:@"Owner/Repo"] &&
+                            [bareHost[@"repo"]
+                                isEqualToString:@"Owner/Repo"],
+                            @"binding repo URL host must be github.com");
+        // Fresh vs persisted marker entry points.
+        NSString *markerURL = credentialA;
+        failures += LCCheck(
+            ![LCUpdaterCanonicalArchiveURLStringFromFreshString(markerURL)
+                isEqualToString:markerURL] &&
+            [LCUpdaterCanonicalArchiveURLStringFromPersistedString(markerURL)
+                isEqualToString:markerURL] &&
+            ![LCUpdaterNormalizedFreshSourceKey(markerURL)
+                isEqualToString:markerURL] &&
+            [LCUpdaterNormalizedPersistedSourceKey(markerURL)
+                isEqualToString:markerURL],
+            @"fresh marker hashed, persisted marker kept (split entry)");
+        NSDictionary *freshBinding = LCUpdaterSanitizedFreshAppBinding(@{
+            @"kind": @"json", @"url": markerURL, @"appName": @"App"});
+        failures += LCCheck(
+            ![freshBinding[@"url"] isEqualToString:markerURL] &&
+            !LCUpdaterBindingMatchesSource(
+                freshBinding, NO, nil,
+                [NSURL URLWithString:
+                    @"https://user:pass-a@example.com/apps.json?token=<redacted>"],
+                @"App"),
+            @"fresh binding marker cannot alias credential source");
+        // gh source key charset + https-only derivation.
+        failures += LCCheck(
+            LCUpdaterGitHubSourceKey(@"owner/repo?token=x") == nil &&
+            LCUpdaterGitHubSourceKey(@"-owner/repo") == nil &&
+            LCUpdaterGitHubSourceKey(@"own--er/repo") == nil &&
+            LCUpdaterGitHubSourceKey(@"owner/re po") == nil &&
+            LCUpdaterGitHubSourceKey(
+                [@"a" stringByPaddingToLength:40
+                                   withString:@"a"
+                              startingAtIndex:0]) == nil &&
+            ![LCUpdaterSourceKeyFromCanonicalSourceURL(
+                @"http://github.com/Owner/Repo")
+                isEqualToString:@"gh:owner/repo"] &&
+            [LCUpdaterSourceKeyFromCanonicalSourceURL(
+                @"https://github.com/Owner/Repo")
+                isEqualToString:@"gh:owner/repo"],
+            @"gh source key charset and https-only derivation");
+        // Identity caps align with index caps.
+        NSString *longName = [@"" stringByPaddingToLength:2049
+                                               withString:@"a"
+                                          startingAtIndex:0];
+        NSString *longBundle = [@"" stringByPaddingToLength:513
+                                                 withString:@"a"
+                                            startingAtIndex:0];
+        failures += LCCheck(
+            LCIdentity(longName, @"com.example.app", @"1.0",
+                       @"https://example.com/apps.json",
+                       @"https://example.com/app.ipa",
+                       @"https") == nil &&
+            LCIdentity(@"App", longBundle, @"1.0",
+                       @"https://example.com/apps.json",
+                       @"https://example.com/app.ipa",
+                       @"https") == nil &&
+            LCIdentity(@"App", @"com.example.app", longName,
+                       @"https://example.com/apps.json",
+                       @"https://example.com/app.ipa",
+                       @"https") == nil &&
+            LCIdentity([longName substringToIndex:2048],
+                       @"com.example.app", @"1.0",
+                       @"https://example.com/apps.json",
+                       @"https://example.com/app.ipa",
+                       @"https") != nil,
+            @"identity rejects fields over index caps");
+        // Binding byte budget charged once, NaN dropped.
+        NSString *fatValue = [@"" stringByPaddingToLength:60000
+                                               withString:@"x"
+                                          startingAtIndex:0];
+        NSDictionary *fatBinding = LCUpdaterSanitizedAppBinding(@{
+            @"a": fatValue, @"b": fatValue,
+            @"c": fatValue, @"d": fatValue});
+        NSDictionary *nanBinding = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"json", @"boundAt": @(NAN)});
+        failures += LCCheck(fatBinding.count == 4 &&
+                            nanBinding[@"boundAt"] == nil,
+                            @"binding budget single-charge, NaN dropped");
+        // Index sanitizer numeric/NSNull validation, case
+        // matching, put nil safety, legacy alias protection.
+        LCMemoryStorage *fixStorage = [[LCMemoryStorage alloc] init];
+        LCUpdaterArchiveStore *fixStore =
+            [[LCUpdaterArchiveStore alloc]
+                initWithArchiveDirectory:archiveDir
+                                 storage:fixStorage
+                         indexDefaultsKey:@"fixIndex"];
+        [fixStore putIndexEntry:nil];
+        [fixStore putIndexEntry:@{@"appName": @"NoFile"}];
+        [fixStore putIndexEntry:@{
+            @"file": @"Case.ipa",
+            @"schemaVersion": [NSNull null],
+            @"actualSize": @YES,
+            @"fileInode": @YES,
+            @"fileSize": @-5,
+            @"fileMtime": @-1,
+            @"preUpdateBackup": @2,
+            @"preUpdateBackupDeletePending": @1,
+            @"sourceURL": @"https://example.com/apps.json?token=<redacted>",
+        }];
+        NSDictionary *fixEntry =
+            [fixStore indexEntryForFileName:@"case.ipa"];
+        failures += LCCheck(
+            fixEntry != nil &&
+            fixEntry[@"schemaVersion"] == [NSNull null] &&
+            fixEntry[@"actualSize"] == [NSNull null] &&
+            fixEntry[@"fileInode"] == nil &&
+            fixEntry[@"fileSize"] == nil &&
+            fixEntry[@"fileMtime"] == nil &&
+            fixEntry[@"preUpdateBackup"] == nil &&
+            [fixEntry[@"preUpdateBackupDeletePending"]
+                isEqual:@YES] &&
+            ![fixEntry[@"sourceURL"] containsString:@"secret"],
+            @"index sanitizer numeric/NSNull/case/put-nil");
+        [fixStore putIndexEntry:@{@"file": @"CASE.ipa",
+                                  @"appName": @"New"}];
+        failures += LCCheck(
+            [fixStore indexEntries].count == 1 &&
+            [[fixStore indexEntryForFileName:@"case.IPA"][@"appName"]
+                isEqualToString:@"New"],
+            @"index put dedupes filename case variants");
+        [fixStore putIndexEntry:@{
+            @"file": @"Case.ipa",
+            @"sourceURL": @"https://example.com/apps.json"}];
+        [fixStore updateIndexEntryForFileName:@"case.ipa"
+            fields:@{@"sourceURL": @"https://evil.example/x.json",
+                     @"url": @"https://evil.example/y.json"}
+            removingKeys:@[@"sourceURL"]];
+        NSDictionary *afterAlias =
+            [fixStore indexEntryForFileName:@"Case.ipa"];
+        failures += LCCheck(
+            [afterAlias[@"sourceURL"]
+                isEqualToString:@"https://example.com/apps.json"] &&
+            afterAlias[@"url"] == nil,
+            @"updateIndexEntry cannot rewrite legacy URL aliases");
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:archiveDir error:nil];

@@ -188,6 +188,19 @@ static NSString *LCGHSearchNormalizedName(NSString *name) {
     return out;
 }
 
+/// A keyword is searchable when it carries at least two
+/// normalized characters, or a short symbolic name the
+/// alphanumeric normalization would erase ("C++", "C#":
+/// normalized "c", but a real search term). A lone letter
+/// or pure punctuation is not.
+static BOOL LCGHSearchKeywordIsMeaningful(NSString *text) {
+    NSString *normalized = LCGHSearchNormalizedName(text);
+    if (normalized.length >= 2) {
+        return YES;
+    }
+    return normalized.length == 1 && text.length >= 2;
+}
+
 #pragma mark - Queries
 
 /// Collapse every whitespace run (tabs/newlines included — a
@@ -230,7 +243,14 @@ NSString *LCUpdaterGitHubBundleIdentifierQuery(NSString *bundleIdentifier) {
         characterSetWithCharactersInString:
             @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
             @"0123456789._-"];
-    if (![trimmed containsString:@"."] || trimmed.length > 255 ||
+    // GitHub rejects search queries over 256 characters;
+    // the phrase + qualifiers overhead counts, so the
+    // bundle ID itself must fit what remains (a 255-char
+    // ID built a 297-char query that always failed).
+    NSUInteger overhead = [@"\"\" in:name,description,readme fork:true"
+        length];
+    if (![trimmed containsString:@"."] ||
+        trimmed.length > 256 - overhead ||
         [trimmed rangeOfCharacterFromSet:
             allowed.invertedSet].location != NSNotFound) {
         return nil;
@@ -246,7 +266,7 @@ NSString *LCUpdaterGitHubAppNameQuery(NSString *appName) {
     trimmed = [trimmed stringByReplacingOccurrencesOfString:@"\\"
                                                  withString:@""];
     trimmed = LCGHSearchCollapsedQueryText(trimmed);
-    if (LCGHSearchNormalizedName(trimmed).length < 2) {
+    if (!LCGHSearchKeywordIsMeaningful(trimmed)) {
         return nil;
     }
     return [NSString stringWithFormat:
@@ -387,16 +407,39 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterMergeGitHubCandidates(
                            compare:existing
                                        .latestIPAReleaseDate] ==
                            NSOrderedDescending)));
-                if (candidateNewer) {
+                if (candidateNewer &&
+                    candidate.latestIPATag.length) {
                     existing.latestIPATag = candidate.latestIPATag;
                     existing.latestIPAReleaseDate =
                         candidate.latestIPAReleaseDate;
+                } else if (!existing.latestIPATag.length &&
+                           candidate.latestIPATag.length) {
+                    // Fill a missing tag from the other copy
+                    // even when its release is not newer: a
+                    // checked copy whose tag/name were absent
+                    // otherwise presents no latest IPA at all.
+                    existing.latestIPATag = candidate.latestIPATag;
+                    if (!existing.latestIPAReleaseDate) {
+                        existing.latestIPAReleaseDate =
+                            candidate.latestIPAReleaseDate;
+                    }
                 }
                 existing.hasIPAAsset =
                     existing.hasIPAAsset || candidate.hasIPAAsset;
                 existing.hasTweakAsset =
                     existing.hasTweakAsset || candidate.hasTweakAsset;
             }
+        } else if (!existing.latestIPATag.length &&
+                   candidate.latestIPATag.length) {
+            existing.latestIPATag = candidate.latestIPATag;
+            if (!existing.latestIPAReleaseDate) {
+                existing.latestIPAReleaseDate =
+                    candidate.latestIPAReleaseDate;
+            }
+            existing.hasIPAAsset =
+                existing.hasIPAAsset || candidate.hasIPAAsset;
+            existing.hasTweakAsset =
+                existing.hasTweakAsset || candidate.hasTweakAsset;
         }
     }
     return merged;
@@ -422,13 +465,16 @@ void LCUpdaterApplyGitHubReleasesToCandidate(
         BOOL anyReleaseObject = NO;
         for (id item in releaseList) {
             NSDictionary *release = LCGHSearchSafeDictionary(item);
-            // An empty/junk-key dictionary is not a release
-            // object either; a real one carries at least one
-            // of these keys (values may still be malformed
-            // and are handled per-field below).
-            if (release[@"tag_name"] || release[@"name"] ||
-                release[@"assets"] || release[@"draft"] ||
-                release[@"published_at"]) {
+            // An empty/junk dictionary is not a release
+            // object either: a real one carries at least one
+            // of these keys with a well-typed value. Junk
+            // values (tag_name:@42, assets:@"x") previously
+            // marked the repo checked-with-no-IPA.
+            if (LCGHSearchSafeString(release[@"tag_name"]).length ||
+                LCGHSearchSafeString(release[@"name"]).length ||
+                LCGHSearchSafeArray(release[@"assets"]) ||
+                [release[@"draft"] isKindOfClass:[NSNumber class]] ||
+                LCGHSearchSafeDate(release[@"published_at"])) {
                 anyReleaseObject = YES;
                 break;
             }
@@ -697,6 +743,34 @@ NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
 /// query's own constraints, and OR/AND/NOT or parentheses
 /// would regroup it. Drop qualifier/operator tokens, strip
 /// grouping parentheses; plain terms pass through.
+static BOOL LCGHSearchSegmentIsQualifier(NSString *segment) {
+    // Qualifier shape: optional '-'/'+' operator, name, ':'
+    // — the name starts with a letter and stays in GitHub's
+    // qualifier charset (letters, digits, '-', '_'). A
+    // pure-numeric name ("12:30", "3:16") is a plain term,
+    // not a qualifier; dropping it lost the keyword word.
+    NSString *body = segment;
+    while ([body hasPrefix:@"-"] || [body hasPrefix:@"+"]) {
+        body = [body substringFromIndex:1];
+    }
+    NSRange colon = [body rangeOfString:@":"];
+    if (colon.location == NSNotFound || colon.location == 0) {
+        return NO;
+    }
+    NSString *name = [body substringToIndex:colon.location];
+    unichar first = [name characterAtIndex:0];
+    if (!((first >= 'A' && first <= 'Z') ||
+          (first >= 'a' && first <= 'z'))) {
+        return NO;
+    }
+    NSCharacterSet *qualifierChars = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            @"abcdefghijklmnopqrstuvwxyz0123456789-_"];
+    return [name rangeOfCharacterFromSet:
+        qualifierChars.invertedSet].location == NSNotFound;
+}
+
 static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
     NSString *text = LCGHSearchSafeString(keyword) ?: @"";
     text = [text stringByReplacingOccurrencesOfString:@"\""
@@ -704,14 +778,10 @@ static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
     text = [text stringByReplacingOccurrencesOfString:@"\\"
                                            withString:@""];
     NSMutableArray<NSString *> *kept = [NSMutableArray array];
-    // '+' separates too: at the query-encoding layer it
-    // decodes to a space, so "x+fork:true" would otherwise
-    // reach GitHub as the qualifier "fork:true".
-    NSMutableCharacterSet *separators = [[NSCharacterSet
-        whitespaceAndNewlineCharacterSet] mutableCopy];
-    [separators addCharactersInString:@"+"];
     for (NSString *token in [text
-             componentsSeparatedByCharactersInSet:separators]) {
+             componentsSeparatedByCharactersInSet:
+                 [NSCharacterSet
+                     whitespaceAndNewlineCharacterSet]]) {
         if (!token.length) {
             continue;
         }
@@ -720,42 +790,43 @@ static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
                                       withString:@""]
             stringByReplacingOccurrencesOfString:@")"
                                       withString:@""];
-        if (!word.length ||
-            [word caseInsensitiveCompare:@"OR"] == NSOrderedSame ||
-            [word caseInsensitiveCompare:@"AND"] == NSOrderedSame ||
-            [word caseInsensitiveCompare:@"NOT"] == NSOrderedSame) {
+        if (!word.length) {
             continue;
         }
-        // Qualifier shape: optional '-'/'+' operator, name,
-        // ':' — the name is GitHub's qualifier charset
-        // (letters, digits, '-', '_'). A colon later in a
-        // term ("12:30") or after other punctuation is not
-        // a qualifier. "+fork:true" must not slip past by
-        // hiding the qualifier behind the AND operator.
-        NSString *body = word;
-        while ([body hasPrefix:@"-"] || [body hasPrefix:@"+"]) {
-            body = [body substringFromIndex:1];
-        }
-        NSRange colon = [body rangeOfString:@":"];
-        if (colon.location != NSNotFound && colon.location > 0) {
-            NSString *name =
-                [body substringToIndex:colon.location];
-            NSCharacterSet *qualifierChars = [NSCharacterSet
-                characterSetWithCharactersInString:
-                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                    @"abcdefghijklmnopqrstuvwxyz0123456789-_"];
-            if ([name rangeOfCharacterFromSet:
-                    qualifierChars.invertedSet].location ==
-                NSNotFound) {
+        // '+' can separate terms at the query-encoding layer
+        // ("x+fork:true" would reach GitHub as the qualifier
+        // "fork:true"), so qualifier/operator segments
+        // behind a '+' drop. But '+' is also literal in
+        // names ("C++"): splitting on every '+' degraded it
+        // to "C" and lost the keyword. Drop only the
+        // offending segments and reassemble the rest with
+        // their pluses ("C++" stays "C++", "grid+fork:true"
+        // becomes "grid").
+        NSMutableArray<NSString *> *segments =
+            [NSMutableArray array];
+        for (NSString *segment in
+             [word componentsSeparatedByString:@"+"]) {
+            if ([segment caseInsensitiveCompare:@"OR"] ==
+                    NSOrderedSame ||
+                [segment caseInsensitiveCompare:@"AND"] ==
+                    NSOrderedSame ||
+                [segment caseInsensitiveCompare:@"NOT"] ==
+                    NSOrderedSame ||
+                LCGHSearchSegmentIsQualifier(segment)) {
                 continue;
             }
+            [segments addObject:segment];
         }
+        word = [segments componentsJoinedByString:@"+"];
         // A leading '-'/'+' is a search operator, not part
         // of a term.
         while ([word hasPrefix:@"-"] || [word hasPrefix:@"+"]) {
             word = [word substringFromIndex:1];
         }
-        if (word.length) {
+        if (word.length &&
+            [word caseInsensitiveCompare:@"OR"] != NSOrderedSame &&
+            [word caseInsensitiveCompare:@"AND"] != NSOrderedSame &&
+            [word caseInsensitiveCompare:@"NOT"] != NSOrderedSame) {
             [kept addObject:word];
         }
     }
@@ -766,7 +837,7 @@ static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
 NSArray<NSString *> *LCUpdaterGitHubTweakQueries(NSString *keyword) {
     NSString *trimmed = LCGHSearchSanitizedKeyword(keyword);
     NSString *base = @"archived:false fork:false";
-    if (LCGHSearchNormalizedName(trimmed).length < 2) {
+    if (!LCGHSearchKeywordIsMeaningful(trimmed)) {
         // Browse mode: no keyword, just LiveContainer tweaks.
         return @[
             [NSString stringWithFormat:

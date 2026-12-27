@@ -641,6 +641,11 @@ static BOOL LCTweakCollectEntryNames(int directoryFd,
     }
     BOOL ok = YES;
     struct dirent *entry = NULL;
+    // readdir returns NULL at end-of-directory AND on error;
+    // without the errno check a failed scan read as a
+    // complete (shorter) listing, and prune/merge then acted
+    // on entries it never saw.
+    errno = 0;
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
@@ -651,6 +656,10 @@ static BOOL LCTweakCollectEntryNames(int directoryFd,
             break;
         }
         [outNames addObject:name];
+        errno = 0;
+    }
+    if (ok && errno != 0) {
+        ok = NO;
     }
     closedir(directory);
     return ok;
@@ -1619,7 +1628,11 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
     }
     struct stat sourceStat;
     memset(&sourceStat, 0, sizeof(sourceStat));
-    if (fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode)) {
+    if (fstat(sourceFd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode) ||
+        sourceStat.st_size < 0 ||
+        sourceStat.st_size > 256 * 1024 * 1024) {
+        // Cap matches the .deb member ceiling: an unbounded
+        // source was copied whole however large it had grown.
         close(sourceFd);
         return NO;
     }
@@ -1688,6 +1701,7 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
     }
 
     BOOL copied = YES;
+    int64_t copiedBytes = 0;
     unsigned char buffer[65536];
     for (;;) {
         ssize_t readCount = read(sourceFd, buffer, sizeof(buffer));
@@ -1699,6 +1713,13 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
             break;
         }
         if (readCount == 0) {
+            break;
+        }
+        copiedBytes += readCount;
+        if (copiedBytes > sourceStat.st_size) {
+            // Source grew during the copy: the backup would
+            // be a torn mix of two versions.
+            copied = NO;
             break;
         }
         size_t offset = 0;
@@ -1724,6 +1745,27 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
     if (close(targetFd) != 0) {
         // A delayed write error surfacing at close must not
         // leave a truncated backup reported as created.
+        copied = NO;
+    }
+    // Size-verify the copy against the source as opened: a
+    // short copy (source truncated mid-read) or a source
+    // whose size changed under us is not a backup of any
+    // single version. The written file's size must match
+    // the byte count too.
+    struct stat sourceAfter;
+    struct stat targetAfter;
+    memset(&sourceAfter, 0, sizeof(sourceAfter));
+    memset(&targetAfter, 0, sizeof(targetAfter));
+    if (copied &&
+        (copiedBytes != sourceStat.st_size ||
+         fstat(sourceFd, &sourceAfter) != 0 ||
+         sourceAfter.st_dev != sourceStat.st_dev ||
+         sourceAfter.st_ino != sourceStat.st_ino ||
+         sourceAfter.st_size != sourceStat.st_size ||
+         fstatat(dirFd, candidateName.fileSystemRepresentation,
+                 &targetAfter, AT_SYMLINK_NOFOLLOW) != 0 ||
+         !S_ISREG(targetAfter.st_mode) ||
+         targetAfter.st_size != copiedBytes)) {
         copied = NO;
     }
     if (!copied) {
@@ -1896,7 +1938,20 @@ NSData *LCUpdaterTweakReadLatestBackupData(NSString *backupsRoot,
         *outFileName = [name copy];
     }
 
-    NSMutableData *data = [NSMutableData data];
+    // Cap the whole-file read (256 MB, the .deb member
+    // ceiling): a backup grown/swapped to multi-GB was read
+    // into memory whole before any validation. Oversize
+    // returns nil with the name set, i.e. "damaged backup",
+    // so rollback quarantines it instead of jetsamming.
+    if (openedStat.st_size < 0 ||
+        openedStat.st_size > 256 * 1024 * 1024) {
+        close(fileFd);
+        close(dirFd);
+        close(rootFd);
+        return nil;
+    }
+    NSMutableData *data =
+        [NSMutableData dataWithCapacity:(NSUInteger)openedStat.st_size];
     BOOL readOK = YES;
     unsigned char buffer[65536];
     for (;;) {
@@ -1911,7 +1966,21 @@ NSData *LCUpdaterTweakReadLatestBackupData(NSString *backupsRoot,
         if (readCount == 0) {
             break;
         }
+        if ((int64_t)data.length + readCount > openedStat.st_size) {
+            readOK = NO;
+            break;
+        }
         [data appendBytes:buffer length:(NSUInteger)readCount];
+    }
+    struct stat afterStat;
+    memset(&afterStat, 0, sizeof(afterStat));
+    if (readOK &&
+        ((int64_t)data.length != openedStat.st_size ||
+         fstat(fileFd, &afterStat) != 0 ||
+         afterStat.st_dev != openedStat.st_dev ||
+         afterStat.st_ino != openedStat.st_ino ||
+         afterStat.st_size != openedStat.st_size)) {
+        readOK = NO;
     }
     close(fileFd);
     close(dirFd);

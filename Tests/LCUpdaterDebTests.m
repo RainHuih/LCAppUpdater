@@ -1,6 +1,7 @@
 // LCAppUpdater — .deb extraction tests (D06).
 #import <Foundation/Foundation.h>
 #import "LCUpdaterDeb.h"
+#import <zlib.h>
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { failures++; NSLog(@"FAIL %d %s", __LINE__, #c); } } while (0)
 
@@ -57,6 +58,38 @@ static NSData *TarWithDylib(NSString *name, char typeflag) {
                    [@"macho" dataUsingEncoding:NSUTF8StringEncoding], nil);
     [tar appendData:[NSMutableData dataWithLength:1024]];
     return tar;
+}
+
+// One gzip member wrapping data (zlib gzip wrapper).
+static NSData *GzipMember(NSData *data) {
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                     15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return nil;
+    }
+    NSMutableData *out = [NSMutableData data];
+    uint8_t buffer[4096];
+    stream.next_in = (Bytef *)data.bytes;
+    stream.avail_in = (uInt)data.length;
+    int result;
+    do {
+        stream.next_out = buffer;
+        stream.avail_out = sizeof(buffer);
+        result = deflate(&stream, Z_FINISH);
+        NSUInteger produced = sizeof(buffer) - stream.avail_out;
+        if (produced) {
+            [out appendBytes:buffer length:produced];
+        }
+    } while (result == Z_OK);
+    deflateEnd(&stream);
+    return result == Z_STREAM_END ? out : nil;
+}
+
+static NSMutableData *DebWithGzip(NSData *gzip) {
+    NSMutableData *deb = [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+    AppendArMember(deb, @"data.tar.gz/", gzip, nil);
+    return deb;
 }
 
 static BOOL ExtractsOne(NSData *deb, NSString *baseName) {
@@ -236,6 +269,28 @@ int main(void) {
                     removeItemAtPath:[paths.firstObject
                         stringByDeletingLastPathComponent] error:nil];
             }
+        }
+        // Multi-member gzip: the tar split across two
+        // concatenated members must extract whole; stopping
+        // at the first member dropped the second half.
+        {
+            NSData *tar = TarWithDylib(@"Library/Tweaks/Foo.dylib",
+                                       '0');
+            NSUInteger split = tar.length / 2;
+            NSMutableData *gzip = [NSMutableData data];
+            [gzip appendData:GzipMember(
+                [tar subdataWithRange:NSMakeRange(0, split)])];
+            [gzip appendData:GzipMember(
+                [tar subdataWithRange:
+                    NSMakeRange(split, tar.length - split)])];
+            CHECK(ExtractsOne(DebWithGzip(gzip), @"Foo.dylib"));
+            // Trailing garbage after the last member is
+            // corrupt, not ignored.
+            [gzip appendBytes:"junk" length:4];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithGzip(gzip),
+                                            &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
         }
         if (failures) { NSLog(@"%d failures", failures); return 1; }
         NSLog(@"Deb tests passed");

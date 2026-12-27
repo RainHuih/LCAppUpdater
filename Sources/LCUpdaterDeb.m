@@ -255,6 +255,15 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
         dataWithCapacity:MIN(data.length * 3, (NSUInteger)1024 * 1024)];
     uint8_t buffer[32768];
     int result;
+    // Multi-member gzip: concatenated members are one logical
+    // stream (split tar payloads, pigz-style writers). Stopping
+    // at the first member's end silently dropped every later
+    // member — a truncated tar that still extracted, or hid
+    // entries past the split. After each member, reset and
+    // continue while input remains; trailing garbage then
+    // fails inflate instead of being ignored. Member count is
+    // capped so millions of empty members cannot burn CPU.
+    NSUInteger members = 1;
     do {
         stream.next_out = buffer;
         stream.avail_out = sizeof(buffer);
@@ -285,6 +294,19 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
         }
         if (produced > 0) {
             [out appendBytes:buffer length:produced];
+        }
+        if (result == Z_STREAM_END && stream.avail_in > 0) {
+            if (++members > 4096 ||
+                inflateReset(&stream) != Z_OK) {
+                inflateEnd(&stream);
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Could not decompress the .deb data.");
+                }
+                return nil;
+            }
+            result = Z_OK; // another member follows
         }
     } while (result != Z_STREAM_END);
     inflateEnd(&stream);

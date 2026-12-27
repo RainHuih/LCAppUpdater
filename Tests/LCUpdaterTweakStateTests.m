@@ -8,6 +8,8 @@ extern BOOL LCUpdaterTweakPruneBackupsExemptingFile(
     NSString *backupsRoot, NSString *relativePath,
     NSUInteger keepCount, NSString *exemptFileName);
 #import <sys/stat.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 static int LCFail(NSString *name) {
     fprintf(stderr, "FAIL: %s\n", name.UTF8String);
@@ -827,6 +829,53 @@ int main(void) {
         failures += LCExpect(pruned &&
             [names containsObject:exemptName] && names.count == 2,
             @"exempting prune keeps the just-published backup");
+    }
+
+    // Oversize backup handling (sparse files, no real IO):
+    // creating from a >256MB source is refused, and reading
+    // a >256MB latest backup reports damaged (name set, data
+    // nil) instead of loading it whole.
+    {
+        NSString *bigRoot =
+            [tempRoot stringByAppendingPathComponent:@"BigRoot"];
+        NSString *bigSource =
+            [tempRoot stringByAppendingPathComponent:@"big.dylib"];
+        int bigFd = open(bigSource.fileSystemRepresentation,
+                         O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        BOOL sparse = bigFd >= 0 &&
+            ftruncate(bigFd, 257 * 1024 * 1024) == 0;
+        if (bigFd >= 0) {
+            close(bigFd);
+        }
+        NSString *bigCreated = nil;
+        BOOL bigRefused = sparse &&
+            !LCUpdaterTweakCreateBackup(bigRoot, @"Foo.dylib",
+                bigSource, [NSDate date], 3, &bigCreated) &&
+            bigCreated == nil;
+        failures += LCExpect(bigRefused,
+            @"backup create refuses oversize source");
+
+        NSString *bigDir = [bigRoot
+            stringByAppendingPathComponent:@"Foo.dylib"];
+        [fm createDirectoryAtPath:bigDir
+      withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *bigBackup = [bigDir stringByAppendingPathComponent:
+            @"20260101-010000.dylib"];
+        int backupFd = open(bigBackup.fileSystemRepresentation,
+                            O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        sparse = backupFd >= 0 &&
+            ftruncate(backupFd, 257 * 1024 * 1024) == 0;
+        if (backupFd >= 0) {
+            close(backupFd);
+        }
+        NSString *bigReadName = nil;
+        NSData *bigData = sparse
+            ? LCUpdaterTweakReadLatestBackupData(bigRoot,
+                  @"Foo.dylib", &bigReadName)
+            : nil;
+        failures += LCExpect(sparse && bigData == nil &&
+            [bigReadName isEqualToString:@"20260101-010000.dylib"],
+            @"oversize latest backup reads as damaged, not whole");
     }
 
     [fm removeItemAtPath:tempRoot error:nil];

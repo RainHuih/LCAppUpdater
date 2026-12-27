@@ -588,6 +588,92 @@ static BOOL LCUpdaterQuarantineDeleteContained(
     return NO;
 }
 
+static BOOL LCUpdaterIsQuarantineOrphanName(NSString *name) {
+    // ".lc-delete-" + UUID (8-4-4-4-12 hex).
+    if (![name hasPrefix:@".lc-delete-"] ||
+        name.length != 11 + 36) {
+        return NO;
+    }
+    NSString *uuid = [name substringFromIndex:11];
+    for (NSUInteger i = 0; i < uuid.length; i++) {
+        unichar c = [uuid characterAtIndex:i];
+        BOOL dash = i == 8 || i == 13 || i == 18 || i == 23;
+        BOOL hex = (c >= '0' && c <= '9') ||
+            (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (dash ? c != '-' : !hex) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// Remove stale quarantine orphans in one directory. Age is
+/// judged by ctime, which the quarantine rename sets, so a
+/// just-orphaned file (possibly a swapped-in file that was
+/// never authorized for deletion) survives the grace period
+/// and an in-flight delete is never swept. Each removal
+/// re-verifies the inode through the quarantine delete.
+static NSUInteger LCUpdaterSweepQuarantineOrphans(
+    int parentFd, NSTimeInterval olderThan) {
+    int scanFd = dup(parentFd);
+    if (scanFd < 0) {
+        return 0;
+    }
+    DIR *dir = fdopendir(scanFd);
+    if (!dir) {
+        close(scanFd);
+        return 0;
+    }
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    struct dirent *entry;
+    NSUInteger scanned = 0;
+    while ((entry = readdir(dir)) != NULL && scanned < 20000) {
+        scanned++;
+        NSString *name =
+            [NSString stringWithUTF8String:entry->d_name];
+        if (name && LCUpdaterIsQuarantineOrphanName(name)) {
+            [names addObject:name];
+        }
+    }
+    closedir(dir);
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSUInteger removed = 0;
+    for (NSString *name in names) {
+        struct stat info;
+        memset(&info, 0, sizeof(info));
+        if (fstatat(parentFd, name.fileSystemRepresentation,
+                    &info, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(info.st_mode) ||
+            now - (NSTimeInterval)info.st_ctimespec.tv_sec <
+                olderThan) {
+            continue;
+        }
+        if (LCUpdaterQuarantineDeleteContained(
+                parentFd, name, info.st_dev, info.st_ino,
+                NO, 0, 0, 0, nil)) {
+            removed++;
+        }
+    }
+    return removed;
+}
+
+NSUInteger LCUpdaterCleanupQuarantineOrphans(
+    NSString *directory, NSTimeInterval olderThan) {
+    if (![directory isKindOfClass:[NSString class]] ||
+        !directory.length || olderThan < 0) {
+        return 0;
+    }
+    int fd = open(directory.fileSystemRepresentation,
+                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return 0;
+    }
+    NSUInteger removed =
+        LCUpdaterSweepQuarantineOrphans(fd, olderThan);
+    close(fd);
+    return removed;
+}
+
 BOOL LCUpdaterRemoveContainedRegularFile(NSString *path,
                                          NSString *rootDirectory,
                                          NSError **error) {
@@ -624,6 +710,7 @@ BOOL LCUpdaterRemoveContainedRegularFile(NSString *path,
     BOOL removed = LCUpdaterQuarantineDeleteContained(
         parentFd, leaf, leafStat.st_dev, leafStat.st_ino,
         NO, 0, 0, 0, error);
+    LCUpdaterSweepQuarantineOrphans(parentFd, 3600);
     close(parentFd);
     return removed;
 }
@@ -686,6 +773,7 @@ BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
         parentFd, leaf, leafStat.st_dev, leafStat.st_ino,
         YES, expectedSize, expectedMtimeSec,
         expectedMtimeNsec, error);
+    LCUpdaterSweepQuarantineOrphans(parentFd, 3600);
     close(parentFd);
     return removed;
 }
@@ -732,12 +820,19 @@ static BOOL LCUpdaterReadFullyAt(int fd, uint64_t offset,
 static BOOL LCUpdaterZipLocalHeaderMatches(
     int fd, uint64_t cdOffset, uint64_t localOffset,
     const uint8_t *name, uint16_t nameLength,
-    uint16_t method, uint16_t flags, uint64_t compressedSize) {
+    uint16_t method, uint16_t flags, uint64_t compressedSize,
+    uint64_t *outRangeEnd) {
+    // Encrypted entries (bit 0, strong encryption bit 6) are
+    // not installable IPAs, in either header.
+    if (flags & 0x41) {
+        return NO;
+    }
     uint8_t local[30];
     if (localOffset > cdOffset || cdOffset - localOffset < sizeof(local) ||
         !LCUpdaterReadFullyAt(fd, localOffset, local, sizeof(local)) ||
         LCUpdaterZipLE32(local) != 0x04034b50 ||
         LCUpdaterZipLE16(local + 8) != method ||
+        (LCUpdaterZipLE16(local + 6) & 0x41) != 0 ||
         (LCUpdaterZipLE16(local + 6) & 0x08) != (flags & 0x08) ||
         LCUpdaterZipLE16(local + 26) != nameLength) {
         return NO;
@@ -756,6 +851,9 @@ static BOOL LCUpdaterZipLocalHeaderMatches(
         (uint64_t)localCompressed != compressedSize) {
         return NO;
     }
+    if (outRangeEnd) {
+        *outRangeEnd = dataStart + compressedSize;
+    }
     if (nameLength == 0) {
         return YES;
     }
@@ -765,6 +863,16 @@ static BOOL LCUpdaterZipLocalHeaderMatches(
                                 localName.mutableBytes,
                                 nameLength) &&
         memcmp(localName.bytes, name, nameLength) == 0;
+}
+
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+} LCUpdaterZipRange;
+static int LCUpdaterZipRangeCompare(const void *a, const void *b) {
+    uint64_t sa = ((const LCUpdaterZipRange *)a)->start;
+    uint64_t sb = ((const LCUpdaterZipRange *)b)->start;
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
 }
 
 BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
@@ -809,6 +917,16 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         return NO;
     }
     uint64_t eocdOffset = fileSize - tailLength + (uint64_t)eocd;
+    // Single-disk only: disk number, CD-start disk and the
+    // entries-on-this-disk count must describe this file.
+    if (LCUpdaterZipLE16(tailBytes + eocd + 4) != 0 ||
+        LCUpdaterZipLE16(tailBytes + eocd + 6) != 0 ||
+        (LCUpdaterZipLE16(tailBytes + eocd + 10) != 0xFFFF &&
+         LCUpdaterZipLE16(tailBytes + eocd + 8) !=
+             LCUpdaterZipLE16(tailBytes + eocd + 10))) {
+        close(fd);
+        return NO;
+    }
     uint64_t entries = LCUpdaterZipLE16(tailBytes + eocd + 10);
     uint64_t cdSize = LCUpdaterZipLE32(tailBytes + eocd + 12);
     uint64_t cdOffset = LCUpdaterZipLE32(tailBytes + eocd + 16);
@@ -823,7 +941,9 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         if (eocdOffset < 20 ||
             !LCUpdaterReadFullyAt(fd, eocdOffset - 20, locator,
                                   sizeof(locator)) ||
-            LCUpdaterZipLE32(locator) != 0x07064b50) {
+            LCUpdaterZipLE32(locator) != 0x07064b50 ||
+            LCUpdaterZipLE32(locator + 4) != 0 ||
+            LCUpdaterZipLE32(locator + 16) != 1) {
             close(fd);
             return NO;
         }
@@ -834,7 +954,11 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                                   sizeof(record)) ||
             LCUpdaterZipLE32(record) != 0x06064b50 ||
             zip64Offset + LCUpdaterZipLE64(record + 4) + 12 !=
-                eocdOffset - 20) {
+                eocdOffset - 20 ||
+            LCUpdaterZipLE32(record + 16) != 0 ||
+            LCUpdaterZipLE32(record + 20) != 0 ||
+            LCUpdaterZipLE64(record + 24) !=
+                LCUpdaterZipLE64(record + 32)) {
             close(fd);
             return NO;
         }
@@ -855,12 +979,30 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
     BOOL foundPayloadApp = NO;
     uint64_t offset = cdOffset;
     uint64_t parsed = 0;
+    // Local ranges must not overlap each other: two CD
+    // entries claiming the same/overlapping local bytes is
+    // a crafted archive whose extracted content depends on
+    // which entry the installer believes.
+    LCUpdaterZipRange *ranges =
+        calloc((size_t)entries, sizeof(LCUpdaterZipRange));
+    if (!ranges) {
+        close(fd);
+        return NO;
+    }
     while (offset < cdEnd) {
         uint8_t header[46];
         if (cdEnd - offset < sizeof(header) ||
             !LCUpdaterReadFullyAt(fd, offset, header,
                                   sizeof(header)) ||
             LCUpdaterZipLE32(header) != 0x02014b50) {
+            free(ranges);
+            close(fd);
+            return NO;
+        }
+        if (LCUpdaterZipLE16(header + 34) != 0) {
+            // Entry starts on another disk (incl. the ZIP64
+            // sentinel): not a single-file IPA.
+            free(ranges);
             close(fd);
             return NO;
         }
@@ -869,6 +1011,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         uint64_t entryLength = 46 + (uint64_t)nameLength +
             extraLength + LCUpdaterZipLE16(header + 32);
         if (entryLength > cdEnd - offset) {
+            free(ranges);
             close(fd);
             return NO;
         }
@@ -929,11 +1072,13 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                 extraOffset += 4 + fieldSize;
             }
             if (!resolved) {
+                free(ranges);
                 close(fd);
                 return NO;
             }
         }
         if (localOffset >= cdOffset && cdOffset > 0) {
+            free(ranges);
             close(fd);
             return NO;
         }
@@ -943,14 +1088,18 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             !LCUpdaterReadFullyAt(fd, offset + 46,
                                   nameData.mutableBytes,
                                   nameLength)) {
+            free(ranges);
             close(fd);
             return NO;
         }
         const uint8_t *name = (const uint8_t *)nameData.bytes;
+        uint64_t rangeEnd = 0;
         if (!LCUpdaterZipLocalHeaderMatches(
                 fd, cdOffset, localOffset, name, nameLength,
                 LCUpdaterZipLE16(header + 10),
-                LCUpdaterZipLE16(header + 8), compressedSize)) {
+                LCUpdaterZipLE16(header + 8), compressedSize,
+                &rangeEnd)) {
+            free(ranges);
             close(fd);
             return NO;
         }
@@ -970,14 +1119,30 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                 foundPayloadApp = YES;
             }
         }
+        if (parsed < entries) {
+            ranges[parsed].start = localOffset;
+            ranges[parsed].end = rangeEnd;
+        }
         offset += entryLength;
         parsed++;
         if (parsed > entries) {
+            free(ranges);
             close(fd);
             return NO;
         }
     }
     looks = parsed == entries && foundPayloadApp;
+    if (looks) {
+        qsort(ranges, (size_t)parsed, sizeof(LCUpdaterZipRange),
+              LCUpdaterZipRangeCompare);
+        for (uint64_t i = 1; i < parsed; i++) {
+            if (ranges[i].start < ranges[i - 1].end) {
+                looks = NO;
+                break;
+            }
+        }
+    }
+    free(ranges);
     close(fd);
     return looks;
 }
@@ -1160,7 +1325,12 @@ static NSString *LCUpdaterCleanVersionString(NSString *version,
     }
     NSString *trimmed = [version stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([trimmed hasSuffix:@")"]) {
+    // The " (build)" suffix is extracted only when the
+    // caller asks for it (target side). The installed side
+    // passes outBuild=NULL: its parenthesised tail is part
+    // of CFBundleShortVersionString, and stripping it made
+    // installed "1.2 (999)" match target "1.2" with no build.
+    if (outBuild && [trimmed hasSuffix:@")"]) {
         NSRange open = [trimmed rangeOfString:@" ("
                                       options:NSBackwardsSearch];
         if (open.location != NSNotFound && open.location > 0) {
