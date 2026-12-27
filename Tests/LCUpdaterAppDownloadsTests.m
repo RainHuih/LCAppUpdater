@@ -400,7 +400,7 @@ int main(void) {
                   @"LCUpdaterURLsShareOrigin(effective,") &&
               !Contains(downloads,
                   @"![downloadHost isEqualToString:sourceHost]"),
-              @"first-hop DNS exemption is same-origin");
+              "first-hop DNS exemption is same-origin");
         CHECK(Contains(prune,
                   @"confirmPinActiveForPathKeyLocked") &&
               Contains(prune, @"Keep-0 archive kept (confirm pin)") &&
@@ -409,7 +409,7 @@ int main(void) {
                   @"DeferringOrphanSweep") &&
               Contains(prune,
                   @"LCUpdaterCleanupQuarantineOrphans("),
-              @"prune rechecks confirm pin before delete");
+              "prune rechecks confirm pin before delete");
 
         NSString *deb = ReadSource(@"LCUpdaterDeb.m");
         CHECK(Contains(deb, @"LCDebIdentityFromMembers") &&
