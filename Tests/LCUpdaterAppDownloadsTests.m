@@ -194,8 +194,15 @@ int main(void) {
             @"- (void)handleRangeTaskCompletion:");
         CHECK(Contains(drain, @"dispatch_sync(_writeQueue"),
               "drain waits writeQueue");
-        CHECK(Ordered(downloads,
-                  @"- (void)handleRangeTaskCompletion:",
+        NSString *rangeDone = Slice(downloads,
+            @"- (void)handleRangeTaskCompletion:",
+            @"- (void)handleMultiTaskCompletion:");
+        if (!rangeDone.length) {
+            rangeDone = [downloads substringFromIndex:
+                [downloads rangeOfString:
+                    @"- (void)handleRangeTaskCompletion:"].location];
+        }
+        CHECK(Contains(rangeDone,
                   @"[self drainMultiWritesOnQueue];"),
               "range completion drains writes first");
         // Confirm pin: synchronous under cacheLock, counted, expiring.
