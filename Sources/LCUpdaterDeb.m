@@ -43,9 +43,54 @@ static NSString *LCDebTrimField(const uint8_t *bytes, NSUInteger length) {
         if (c == ' ' || c == '\0' || c == '\n') {
             break;
         }
-        [out appendFormat:@"%c", c];
+        [out appendFormat:@"%c", (unsigned char)c];
     }
     return out;
+}
+
+/// Strict ar size field: decimal digits, then space/NUL padding
+/// only. Trimming at the first space first would read "12 34"
+/// as 12 and desync the member walk from the file; a sign is
+/// not part of the format either.
+static BOOL LCDebParseArSize(const uint8_t *bytes, NSUInteger length,
+                             long long *outSize) {
+    long long value = 0;
+    BOOL anyDigit = NO;
+    BOOL padding = NO;
+    for (NSUInteger i = 0; i < length; i++) {
+        uint8_t c = bytes[i];
+        if (c >= '0' && c <= '9' && !padding) {
+            value = value * 10 + (c - '0');
+            anyDigit = YES;
+        } else if (c == ' ' || c == '\0') {
+            padding = YES;
+        } else {
+            return NO;
+        }
+    }
+    if (!anyDigit) {
+        return NO;
+    }
+    *outSize = value;
+    return YES;
+}
+
+/// Strict unsigned decimal for "#1/<len>" and "/<offset>" name
+/// references: digits only ("12x" is corrupt, not 12).
+static BOOL LCDebParseNameNumber(NSString *text, long long *outValue) {
+    if (!text.length || text.length > 18) {
+        return NO;
+    }
+    long long value = 0;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c < '0' || c > '9') {
+            return NO;
+        }
+        value = value * 10 + (c - '0');
+    }
+    *outValue = value;
+    return YES;
 }
 
 static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
@@ -76,13 +121,9 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
         if (![rawName isEqualToString:@"//"] && [rawName hasSuffix:@"/"]) {
             rawName = [rawName substringToIndex:rawName.length - 1];
         }
-        // Strict decimal size: strtoll alone reads "12x" as 12
-        // and "" as 0, desyncing the member walk from the file.
-        NSString *sizeField = LCDebTrimField(header + 48, 10);
-        char *sizeEnd = NULL;
-        long long size = strtoll(sizeField.UTF8String, &sizeEnd, 10);
-        if (!sizeField.length || !sizeEnd || *sizeEnd != '\0' ||
-            size < 0 || (NSUInteger)size > kLCDebMaxMemberBytes || offset + 60 + (NSUInteger)size > length) {
+        long long size = 0;
+        if (!LCDebParseArSize(header + 48, 10, &size) ||
+            (NSUInteger)size > kLCDebMaxMemberBytes || offset + 60 + (NSUInteger)size > length) {
             if (error) {
                 *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
                                     @"Corrupt .deb file.");
@@ -94,8 +135,10 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
         NSString *name = rawName;
         NSUInteger nameLength = 0;
         if ([rawName hasPrefix:@"#1/"]) {
-            long long parsedNameLength = strtoll([[rawName substringFromIndex:3] UTF8String], NULL, 10);
-            if (parsedNameLength <= 0 ||
+            long long parsedNameLength = 0;
+            if (!LCDebParseNameNumber([rawName substringFromIndex:3],
+                                      &parsedNameLength) ||
+                parsedNameLength <= 0 ||
                 parsedNameLength > size) {
                 // A name length outside the member is corrupt,
                 // not a member to skip under its raw "#1/" name.
@@ -110,11 +153,26 @@ static NSData * _Nullable LCDebDataMember(NSData *debData, NSError **error) {
                                               length:nameLength
                                             encoding:NSUTF8StringEncoding] ?: rawName;
             dataOffset += nameLength;
-        } else if ([rawName hasPrefix:@"/"] && rawName.length > 1 && gnuNameTable) {
-            // GNU long name: "/<offset>" into the "//" string table.
-            long long parsedOffset = strtoll([[rawName substringFromIndex:1] UTF8String], NULL, 10);
-            NSUInteger tableOffset = parsedOffset >= 0 ? (NSUInteger)parsedOffset : NSUIntegerMax;
-            if (tableOffset < gnuNameTable.length) {
+        } else if ([rawName hasPrefix:@"/"] && rawName.length > 1) {
+            // GNU long name: "/<offset>" into the "//" string
+            // table. A non-numeric suffix ("/SYM64" symbol
+            // table) is an ordinary member to skip, never
+            // offset 0 of the table. A numeric reference
+            // without a table, or past its end, is corrupt —
+            // silently skipping it could skip the data member
+            // under a name nobody verified.
+            long long parsedOffset = 0;
+            if (LCDebParseNameNumber([rawName substringFromIndex:1],
+                                     &parsedOffset)) {
+                if (!gnuNameTable ||
+                    (NSUInteger)parsedOffset >= gnuNameTable.length) {
+                    if (error) {
+                        *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                            @"Corrupt .deb file.");
+                    }
+                    return nil;
+                }
+                NSUInteger tableOffset = (NSUInteger)parsedOffset;
                 const uint8_t *table = gnuNameTable.bytes;
                 NSUInteger end = tableOffset;
                 // Entries end "/\n"; a '/' inside the name is
@@ -232,18 +290,27 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
 // entry's full name in their data.
 
 static long long LCDebOctal(const uint8_t *bytes, NSUInteger length) {
+    // Octal digits with space/NUL padding on either side, but
+    // padding between digits ("1 2") is corrupt, not 10: the
+    // walk must not land somewhere the writer never pointed.
     long long value = 0;
+    BOOL anyDigit = NO;
+    BOOL trailingPadding = NO;
     for (NSUInteger i = 0; i < length; i++) {
         uint8_t c = bytes[i];
         if (c == '\0' || c == ' ') {
+            if (anyDigit) {
+                trailingPadding = YES;
+            }
             continue;
         }
-        if (c < '0' || c > '7') {
+        if (c < '0' || c > '7' || trailingPadding) {
             return -1;
         }
         value = value * 8 + (c - '0');
+        anyDigit = YES;
     }
-    return value;
+    return anyDigit ? value : -1;
 }
 
 /// NUL-terminated header field (name/prefix): read to the first

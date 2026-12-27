@@ -136,6 +136,106 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
     return NO;
 }
 
+
+/// YES when a string carries URL-embedded credentials: userinfo
+/// in the authority, or a sensitive query/fragment parameter.
+/// Parsed by hand, not NSURL: an invalid URL (bad escapes) parses
+/// to nil and would otherwise sail through with the credential
+/// still in the string, and NSURL.query misses fragment
+/// parameters (OAuth implicit flow) entirely. Any scheme counts
+/// (ftp/git/ssh source URLs carry userinfo too), as does a
+/// scheme-relative //host form and leading whitespace.
+static BOOL LCStringContainsURLCredential(NSString *string,
+                                          NSString *kind) {
+    NSString *text = [string
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRange schemeEnd = [text rangeOfString:@"://"];
+    NSUInteger authorityStart = NSNotFound;
+    if (schemeEnd.location != NSNotFound && schemeEnd.location > 0) {
+        NSString *scheme = [text substringToIndex:schemeEnd.location];
+        NSCharacterSet *schemeChars = [NSCharacterSet
+            characterSetWithCharactersInString:
+                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                 "0123456789+.-"];
+        if ([scheme rangeOfCharacterFromSet:[schemeChars invertedSet]]
+                .location == NSNotFound) {
+            authorityStart = schemeEnd.location + 3;
+        }
+    } else if ([text hasPrefix:@"//"]) {
+        authorityStart = 2;
+    }
+    if (authorityStart == NSNotFound ||
+        authorityStart >= text.length) {
+        return NO;
+    }
+    NSString *rest = [text substringFromIndex:authorityStart];
+    NSUInteger authorityEnd = rest.length;
+    for (NSString *separator in @[ @"/", @"?", @"#" ]) {
+        NSRange range = [rest rangeOfString:separator];
+        if (range.location != NSNotFound &&
+            range.location < authorityEnd) {
+            authorityEnd = range.location;
+        }
+    }
+    NSString *authority = [rest substringToIndex:authorityEnd];
+    if ([authority containsString:@"@"]) {
+        return YES; // userinfo, whatever the scheme
+    }
+    // Query and fragment parameters, & or ; separated. Names are
+    // percent-decoded repeatedly so api%6bey / api%256bey cannot
+    // smuggle a sensitive name past the check.
+    NSString *tail = [rest substringFromIndex:authorityEnd];
+    NSUInteger paramsStart = tail.length;
+    for (NSString *separator in @[ @"?", @"#" ]) {
+        NSRange range = [tail rangeOfString:separator];
+        if (range.location != NSNotFound &&
+            range.location < paramsStart) {
+            paramsStart = range.location;
+        }
+    }
+    if (paramsStart >= tail.length) {
+        return NO;
+    }
+    tail = [tail substringFromIndex:paramsStart];
+    NSCharacterSet *paramSeparators =
+        [NSCharacterSet characterSetWithCharactersInString:@"?#&;"];
+    for (NSString *pair in
+         [tail componentsSeparatedByCharactersInSet:paramSeparators]) {
+        NSString *name = [pair componentsSeparatedByString:@"="]
+            .firstObject;
+        for (NSUInteger i = 0; i < 3; i++) {
+            NSString *decoded =
+                [name stringByRemovingPercentEncoding];
+            if (!decoded || [decoded isEqualToString:name]) {
+                break;
+            }
+            name = decoded;
+        }
+        if (!name.length) {
+            continue;
+        }
+        if (LCIsSensitiveKey(name, kind)) {
+            return YES;
+        }
+        // Parameter-only names: exact "key"/"code" as dictionary
+        // fields are innocent (disabledSources carries {key:..}),
+        // but as URL parameters they are credentials (presigned
+        // URLs, OAuth codes). "signature" covers X-Amz-Signature
+        // and X-Goog-Signature after normalization.
+        NSString *normalized = LCNormalizedKey(name);
+        if ([normalized isEqualToString:@"key"] ||
+            [normalized isEqualToString:@"code"] ||
+            [normalized isEqualToString:@"sig"] ||
+            [normalized isEqualToString:@"pwd"] ||
+            [normalized rangeOfString:@"signature"].location !=
+                NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 /// Recursive JSON-value sanitizer. Sets *ok to NO (and returns nil)
 /// for non-JSON values or cap violations; sensitive dictionary keys
 /// are stripped silently at any depth.
@@ -155,30 +255,14 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
             return nil;
         }
         // URL-embedded credentials must not sync: userinfo or
-        // sensitive query params in any string value fail the
-        // entry closed (review 2026-12-26). Translation
-        // apiKey values are bare keys, not URLs, unaffected.
-        NSString *lower = string.lowercaseString;
-        if ([lower hasPrefix:@"http://"] ||
-            [lower hasPrefix:@"https://"]) {
-            NSURL *url = [NSURL URLWithString:string];
-            if (url.user.length || url.password.length) {
-                *ok = NO;
-                return nil;
-            }
-            for (NSString *pair in
-                 [url.query componentsSeparatedByString:@"&"]) {
-                NSString *name = [pair componentsSeparatedByString:@"="]
-                    .firstObject;
-                if (name.length && LCIsSensitiveKey(name, kind) &&
-                    !([kind isEqualToString:
-                           LCUpdaterSyncKindTranslation] &&
-                      [LCNormalizedKey(name)
-                          isEqualToString:@"apikey"])) {
-                    *ok = NO;
-                    return nil;
-                }
-            }
+        // sensitive query/fragment params in any string value
+        // fail the entry closed (review 2026-12-26). Translation
+        // apiKey values are bare keys, not URLs, unaffected; a
+        // translation baseURL may still carry ?apiKey= (the one
+        // credential the user chose to sync).
+        if (LCStringContainsURLCredential(string, kind)) {
+            *ok = NO;
+            return nil;
         }
         return value;
     }
@@ -291,30 +375,56 @@ static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
         return LCIsNonEmptyString(dict[@"url"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
-        return LCIsNonEmptyString(dict[@"owner"]) &&
-               LCIsNonEmptyString(dict[@"repo"]);
+        // Owner/repo are interpolated into api.github.com paths
+        // by consumers; anything outside GitHub's name charset
+        // (../, slashes, spaces) is path traversal, not a repo.
+        for (NSString *field in @[ @"owner", @"repo" ]) {
+            NSString *part = dict[field];
+            if (!LCIsNonEmptyString(part) || part.length > 100 ||
+                [part isEqualToString:@"."] ||
+                [part isEqualToString:@".."] ||
+                [part rangeOfCharacterFromSet:
+                    [[NSCharacterSet characterSetWithCharactersInString:
+                        @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                         "abcdefghijklmnopqrstuvwxyz0123456789._-"]
+                        invertedSet]].location != NSNotFound) {
+                return NO;
+            }
+        }
+        return YES;
     }
     if ([kind isEqualToString:LCUpdaterSyncKindTweakSource]) {
+        NSString *sourceKind = dict[@"kind"];
         if (![@[ @"github", @"direct", @"deb" ]
-                containsObject:dict[@"kind"] ?: @""]) {
+                containsObject:sourceKind ?: @""]) {
             return NO;
         }
-        // {kind:"github"} alone must not wipe the stored
-        // source; a real source carries identity fields.
-        return dict.count >= 2;
+        // {kind:"github"} (or {kind:.., x:1}) must not wipe the
+        // stored source; a real source carries its identity:
+        // repo for github, url for direct/deb (the fields
+        // LCUpdaterTweakSource.dictionaryValue writes).
+        return [sourceKind isEqualToString:@"github"]
+                   ? LCIsNonEmptyString(dict[@"repo"])
+                   : LCIsNonEmptyString(dict[@"url"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindDisabledSources]) {
         return LCIsNonEmptyString(dict[@"key"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindOrder]) {
-        return (dict[@"json"] || dict[@"repos"]) &&
-               (!dict[@"json"] || LCIsStringArray(dict[@"json"])) &&
-               (!dict[@"repos"] || LCIsStringArray(dict[@"repos"]));
+        // Collect only writes the order entry when at least one
+        // list is non-empty; an all-empty order is not a state.
+        return (!dict[@"json"] || LCIsStringArray(dict[@"json"])) &&
+               (!dict[@"repos"] || LCIsStringArray(dict[@"repos"])) &&
+               ([dict[@"json"] count] + [dict[@"repos"] count] > 0);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
-        // {} is not a state; clearing goes via tombstone.
-        if (!dict[@"enabled"] && !dict[@"provider"] &&
-            !dict[@"providers"]) {
+        // {} is not a state; clearing goes via tombstone. The
+        // collected blob always carries enabled+provider+
+        // providers together, so a partial blob ({enabled:@YES}
+        // alone) would apply as "clear every key/model/base"
+        // and must not pass as a state either.
+        if (!LCIsNonEmptyString(dict[@"provider"]) ||
+            ![dict[@"providers"] isKindOfClass:[NSDictionary class]]) {
             return NO;
         }
         if (dict[@"enabled"] &&

@@ -782,10 +782,15 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     void (^capturedOnFinished)(BOOL, BOOL, NSDictionary *,
                                NSString *) = _onFinished;
     __weak typeof(self) weakSelf = self;
+    __block BOOL finishDelivered = NO;
     void (^finish)(BOOL, BOOL, NSDictionary *, NSString *) =
         ^(BOOL success, BOOL needsConfirmation, NSDictionary *counts,
           NSString *messageKey) {
         dispatch_async(dispatch_get_main_queue(), ^{
+            // A double completion must not pop the parent
+            // page or deliver the result twice.
+            if (finishDelivered) { return; }
+            finishDelivered = YES;
             LCUpdaterSyncPasswordViewController *controller = weakSelf;
             if (!controller) {
                 // Form popped while busy: the result (merge

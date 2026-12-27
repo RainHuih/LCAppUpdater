@@ -33,10 +33,10 @@ extern const NSUInteger LCUpdaterSyncMaxValueDepth;       // 16
 extern const NSUInteger LCUpdaterSyncMaxArrayLength;      // 10000
 extern const NSUInteger LCUpdaterSyncMaxDictionaryKeys;   // 1000
 /// Tombstones are kept this long so deletions propagate, then pruned.
-extern const NSTimeInterval LCUpdaterSyncTombstoneRetention; // 90 days
+extern const NSTimeInterval LCUpdaterSyncTombstoneRetention; // 365 days
 /// Remote timestamps further than this ahead of local time are
 /// clamped to now + this interval instead of winning forever.
-extern const NSTimeInterval LCUpdaterSyncMaxClockSkew;    // 24 hours
+extern const NSTimeInterval LCUpdaterSyncMaxClockSkew;    // 1 hour
 
 extern NSString *const LCUpdaterSyncPayloadErrorDomain;
 

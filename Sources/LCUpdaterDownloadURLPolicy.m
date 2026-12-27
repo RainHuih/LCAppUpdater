@@ -83,9 +83,11 @@ LCUpdaterEvaluateArchiveDownloadURL(NSURL *downloadURL,
             NSString *sourceScheme =
                 [sourceURL isKindOfClass:[NSURL class]]
                     ? sourceURL.scheme.lowercaseString : nil;
+            // Scheme must match too: effective-port equality
+            // alone let an http LAN source name an https
+            // download on port 80 (a different service).
             BOOL sameOrigin = !sourceIsGitHub &&
-                ([sourceScheme isEqualToString:@"http"] ||
-                 [sourceScheme isEqualToString:@"https"]) &&
+                [sourceScheme isEqualToString:scheme] &&
                 [LCUpdaterRedirectNormalizedHost(sourceURL)
                     isEqualToString:
                         LCUpdaterRedirectNormalizedHost(absolute)] &&
@@ -105,6 +107,11 @@ LCUpdaterEvaluateArchiveDownloadURL(NSURL *downloadURL,
         if ([scheme isEqualToString:@"http"] && publicHost) {
             NSURLComponents *c = [NSURLComponents componentsWithURL:absolute resolvingAgainstBaseURL:NO];
             c.scheme = @"https";
+            if (c.port.integerValue == 80) {
+                // The http default port is not an https
+                // endpoint; keeping it broke the upgrade.
+                c.port = nil;
+            }
             if (c.URL) { absolute = c.URL; }
         }
         return LCUpdaterDownloadPolicyResult(LCUpdaterDownloadURLDecisionAllowed,
@@ -200,16 +207,23 @@ static BOOL LCUpdaterCredentialItemName(NSString *name) {
             @"sig", @"xamzsignature", @"xamzcredential",
             @"xgoogsignature", @"xgoogcredential", @"awsaccesskeyid",
             @"googleaccessid", @"keypairid", @"credential",
-            @"credentials", @"jwt", @"code", @"udid", @"session",
-            @"sessionid", @"policy", nil];
+            @"credentials", @"jwt", @"code", @"codes", @"udid",
+            @"session", @"sessions", @"sessionid", @"policy",
+            @"key", @"keys", @"privatekey", @"clientsecret",
+            @"tokens", @"secrets", @"passwords", @"apikeys",
+            @"cookies", @"signatures", @"authcode",
+            @"unlockcode", @"verificationcode", nil];
     });
     if ([exact containsObject:normalized]) {
         return YES;
     }
     // Compound spellings (download_token, authToken, fileSignature):
     // a credential word as the name's tail counts.
-    for (NSString *tail in @[@"token", @"signature", @"secret",
-                             @"password", @"apikey"]) {
+    for (NSString *tail in @[@"token", @"tokens", @"signature",
+                             @"secret", @"password", @"apikey",
+                             @"credential", @"credentials",
+                             @"privatekey", @"authcode",
+                             @"unlockcode"]) {
         if ([normalized hasSuffix:tail]) {
             return YES;
         }
@@ -218,7 +232,11 @@ static BOOL LCUpdaterCredentialItemName(NSString *name) {
 }
 
 static BOOL LCUpdaterCredentialPairsCarry(NSString *pairs) {
-    for (NSString *pair in [pairs componentsSeparatedByString:@"&"]) {
+    // Semicolon is a parameter separator to some servers;
+    // a credential after ';' is still persisted in the URL.
+    NSString *normalized = [pairs
+        stringByReplacingOccurrencesOfString:@";" withString:@"&"];
+    for (NSString *pair in [normalized componentsSeparatedByString:@"&"]) {
         NSRange eq = [pair rangeOfString:@"="];
         if (eq.location == NSNotFound ||
             eq.location + 1 >= pair.length) {
@@ -251,6 +269,13 @@ BOOL LCUpdaterURLCarriesCredentials(NSURL *url) {
             return YES;
         }
     }
+    // Semicolon-separated query pairs are invisible to
+    // queryItems; judge the raw query too.
+    NSString *rawQuery = components.percentEncodedQuery;
+    if (rawQuery.length &&
+        LCUpdaterCredentialPairsCarry(rawQuery)) {
+        return YES;
+    }
     // OAuth-implicit style fragment credentials ride in the
     // archived request URL just like query ones.
     NSString *fragment = components.percentEncodedFragment;
@@ -274,8 +299,19 @@ NSString *LCUpdaterDiagnosticSourceOrigin(NSURL *url) {
     // Origin means origin: path can embed secrets
     // (/unlock/<code>/apps.json) and this string is logged.
     components.path = @"";
-    if ([components.scheme.lowercaseString isEqualToString:@"file"]) {
+    NSString *scheme = components.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"file"]) {
         return @"file://<local>";
+    }
+    // Only http(s) with a host has an origin worth logging.
+    // Opaque schemes (mailto:, data:, custom:unlock/…) and
+    // hostless URLs reduce to a marker, never their payload.
+    if (!([scheme isEqualToString:@"http"] ||
+          [scheme isEqualToString:@"https"]) ||
+        components.host.length == 0) {
+        return scheme.length
+            ? [NSString stringWithFormat:@"%@://<redacted>", scheme]
+            : @"unknown source";
     }
     NSString *sanitized = components.string;
     return sanitized.length ? sanitized : @"unknown source";
@@ -539,6 +575,8 @@ BOOL LCUpdaterGitHubAssetURLAllowed(NSURL *url) {
         [host hasSuffix:@".githubusercontent.com"];
     return [absolute.scheme.lowercaseString
                isEqualToString:@"https"] &&
+        absolute.user.length == 0 &&
+        absolute.password.length == 0 &&
         githubHost &&
         (!absolute.port ||
          absolute.port.integerValue == 443);
@@ -552,6 +590,10 @@ BOOL LCUpdaterHTTPRedirectAllowed(NSURL *fromURL,
     }
     NSString *fromScheme = fromURL.scheme.lowercaseString;
     NSString *toScheme = redirectURL.scheme.lowercaseString;
+    if (![fromScheme isEqualToString:@"http"] &&
+        ![fromScheme isEqualToString:@"https"]) {
+        return NO; // a file/custom URL never redirects
+    }
     if (![toScheme isEqualToString:@"http"] &&
         ![toScheme isEqualToString:@"https"]) {
         return NO;

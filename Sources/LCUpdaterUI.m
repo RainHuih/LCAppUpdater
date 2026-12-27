@@ -576,18 +576,22 @@ UIViewController *LCUpdaterPresentableHost(UIViewController *host) {
 /// actually landed before giving up.
 static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                                             UIViewController *controller,
-                                            NSUInteger attempt) {
+                                            NSUInteger attempt,
+                                            BOOL hostWasProvided) {
     // Retry budget only covers a busy presenter. A sheet
     // whose host page is gone must not land on whatever
-    // page replaced it (global review 2026-12-26).
-    if (attempt > 0 && !host) {
+    // page replaced it (global review 2026-12-26). A nil
+    // host at entry is different: it asks for the current
+    // top host, and its retries keep re-resolving it.
+    if (attempt > 0 && hostWasProvided && !host) {
         LCUpdaterLog(@"Presentation dropped (host gone): %@",
                      NSStringFromClass([controller class]));
         return;
     }
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            LCUpdaterPresentFromHostAttempt(host, controller, attempt);
+            LCUpdaterPresentFromHostAttempt(host, controller, attempt,
+                                            hostWasProvided);
         });
         return;
     }
@@ -605,7 +609,8 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                                          (int64_t)(0.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentFromHostAttempt(weakHost, controller,
-                                                attempt + 1);
+                                                attempt + 1,
+                                                hostWasProvided);
             });
         } else {
             LCUpdaterLog(@"Presentation dropped (controller dismissing): %@",
@@ -630,7 +635,8 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
                                          (int64_t)(0.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterPresentFromHostAttempt(weakHost, controller,
-                                                attempt + 1);
+                                                attempt + 1,
+                                                hostWasProvided);
             });
         } else {
             LCUpdaterLog(@"Presentation dropped (presenter busy): %@",
@@ -655,7 +661,8 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
         }
         if (attempt < 8) {
             LCUpdaterPresentFromHostAttempt(weakHost, controller,
-                                            attempt + 1);
+                                            attempt + 1,
+                                            hostWasProvided);
         } else {
             LCUpdaterLog(@"Presentation dropped (not landed): %@",
                          NSStringFromClass([controller class]));
@@ -664,7 +671,8 @@ static void LCUpdaterPresentFromHostAttempt(UIViewController *host,
 }
 void LCUpdaterPresentFromHost(UIViewController *host,
                               UIViewController *controller) {
-    LCUpdaterPresentFromHostAttempt(host, controller, 0);
+    LCUpdaterPresentFromHostAttempt(host, controller, 0,
+                                    host != nil);
 }
 
 /// In-flight registry for waiting-alert operations. The waiting alert
@@ -1928,7 +1936,7 @@ static BOOL LCUpdaterViewTreeHasFirstResponder(UIView *view) {
     // Same-value alpha writes every scroll event still
     // dirty the layer tree; write only on change.
     CGFloat backdropAlpha = offset < -8
-        ? MAX(0.92, 1 + offset / 60.0) : 1;
+        ? MAX(0, 1 + offset / 60.0) : 1;
     if (fabs(_backdrop.alpha - backdropAlpha) > 0.001) {
         _backdrop.alpha = backdropAlpha;
     }
@@ -5019,6 +5027,15 @@ LCUpdaterPresentDownloadProgressAlert(UIViewController *host,
     card.onCancel = ^{
         [[LCUpdaterAppDownloadManager sharedManager] cancelDownload:download];
     };
+    if (download.state == LCUpdaterAppDownloadStateFinished ||
+        download.state == LCUpdaterAppDownloadStateFailed ||
+        download.state == LCUpdaterAppDownloadStateCancelled) {
+        // Already terminal (cached/fast failure, completion
+        // queued on main): never present the card at all,
+        // not even for the one runloop before the completion
+        // dismisses it. The attempt below no-ops on finished.
+        [card markFinished];
+    }
     LCUpdaterPresentDownloadProgressAttempt(host, card, 0);
     return card;
 }
@@ -9105,12 +9122,19 @@ void LCUpdaterShowToastStyled(UIView *hostView, NSString *text,
     // Dedupe first: the same message on screen, in the
     // blocked-host retry window, or queued adds nothing
     // but queue latency for whatever follows it.
-    if ([text isEqualToString:LCUpdaterCurrentToastText] ||
-        [text isEqualToString:LCUpdaterPendingToastText]) {
+    // Style is part of the identity: the same words as a
+    // warning must not be swallowed by a showing/queued
+    // info toast (it preempts it below instead).
+    if (([text isEqualToString:LCUpdaterCurrentToastText] &&
+         style == LCUpdaterCurrentToastStyle) ||
+        ([text isEqualToString:LCUpdaterPendingToastText] &&
+         style == LCUpdaterPendingToastStyle)) {
         return;
     }
     for (NSDictionary *queued in LCUpdaterToastQueue) {
-        if ([text isEqualToString:queued[@"text"]]) {
+        if ([text isEqualToString:queued[@"text"]] &&
+            style == (LCUpdaterToastStyle)
+                [queued[@"style"] integerValue]) {
             return;
         }
     }
@@ -9431,8 +9455,19 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     config.baseForegroundColor = [UIColor whiteColor];
     config.imageColorTransformer =
         ^UIColor *(__unused UIColor *color) { return tint; };
+    // Font through the configuration: titleLabel.font is
+    // overwritten whenever UIKit reapplies the configuration
+    // (state/layout), which would undo the smaller pill.
+    config.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *
+        (NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated =
+                [attributes mutableCopy];
+            updated[NSFontAttributeName] =
+                LCScaledFont(12, UIFontWeightSemibold);
+            return updated;
+        };
     toast.configuration = config;
-    toast.titleLabel.font = LCScaledFont(12, UIFontWeightSemibold);
     // Compact hug-content toast (Hui 2026-12-26): cap the
     // width and the label's wrap width so short text stays
     // a small pill instead of stretching near full-width;
@@ -9486,11 +9521,12 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
     // the host bar pill at -120 with no capsule. The
     // stored constraint recomputes on container layout
     // / batch toggles, never on scroll-hide (fixed Y).
-    LCUpdaterCurrentToastBottomConstraint = [toast.bottomAnchor
+    NSLayoutConstraint *bottomConstraint = [toast.bottomAnchor
         constraintEqualToAnchor:hostView.safeAreaLayoutGuide.bottomAnchor
                        constant:
                            LCUpdaterToastBottomConstantForHostView(
                                hostView)];
+    LCUpdaterCurrentToastBottomConstraint = bottomConstraint;
     [NSLayoutConstraint activateConstraints:@[
         [toast.leadingAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.leadingAnchor
@@ -9501,7 +9537,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
         [toast.widthAnchor
             constraintLessThanOrEqualToConstant:toastMaxWidth],
         [toast.centerXAnchor constraintEqualToAnchor:hostView.centerXAnchor],
-        LCUpdaterCurrentToastBottomConstraint,
+        bottomConstraint,
         [toast.topAnchor
             constraintGreaterThanOrEqualToAnchor:hostView.safeAreaLayoutGuide.topAnchor
                                         constant:16],
@@ -9521,7 +9557,7 @@ static void LCUpdaterShowToastAttempt(UIView *hostView, NSString *text,
             NSStringFromCGRect(
                 LCUpdaterTabCapsuleRestingRectInView(hostView)),
             hostView.safeAreaInsets.bottom,
-            LCUpdaterCurrentToastBottomConstraint.constant,
+            bottomConstraint.constant,
             NSStringFromCGRect(hostView.bounds),
             LCUpdaterTabCapsuleDiagnosticDescription(
                 hostView));

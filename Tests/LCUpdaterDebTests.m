@@ -3,6 +3,74 @@
 #import "LCUpdaterDeb.h"
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { failures++; NSLog(@"FAIL %d %s", __LINE__, #c); } } while (0)
+
+// One ar member with a caller-supplied raw size field (nil =
+// the true size, left-justified as ar writes it).
+static void AppendArMember(NSMutableData *deb, NSString *name,
+                           NSData *data, NSString *rawSize) {
+    char header[61];
+    memset(header, ' ', 60);
+    header[60] = '\0';
+    const char *nameBytes = name.UTF8String;
+    memcpy(header, nameBytes, MIN(strlen(nameBytes), (size_t)16));
+    NSString *sizeText = rawSize ?:
+        [NSString stringWithFormat:@"%lu", (unsigned long)data.length];
+    memcpy(header + 48, sizeText.UTF8String,
+           MIN(strlen(sizeText.UTF8String), (size_t)10));
+    header[58] = '`';
+    header[59] = '\n';
+    [deb appendBytes:header length:60];
+    [deb appendData:data];
+    if (data.length % 2) { [deb appendBytes:"\n" length:1]; }
+}
+
+static NSMutableData *DebWithTar(NSData *tar) {
+    NSMutableData *deb = [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+    AppendArMember(deb, @"data.tar/", tar, nil);
+    return deb;
+}
+
+// One tar entry: 512-byte header + data padded to 512.
+// rawSizeField overrides the octal size field verbatim.
+static void AppendTarEntry(NSMutableData *tar, NSString *name,
+                           char typeflag, NSData *data,
+                           NSString *rawSizeField) {
+    NSMutableData *header = [NSMutableData dataWithLength:512];
+    uint8_t *h = header.mutableBytes;
+    const char *nameBytes = name.UTF8String;
+    memcpy(h, nameBytes, MIN(strlen(nameBytes), (size_t)100));
+    NSString *sizeText = rawSizeField ?:
+        [NSString stringWithFormat:@"%011lo", (unsigned long)data.length];
+    memcpy(h + 124, sizeText.UTF8String,
+           MIN(strlen(sizeText.UTF8String), (size_t)12));
+    h[156] = (uint8_t)typeflag;
+    memcpy(h + 257, "ustar", 5);
+    [tar appendData:header];
+    [tar appendData:data];
+    NSUInteger pad = (512 - (data.length % 512)) % 512;
+    [tar appendData:[NSMutableData dataWithLength:pad]];
+}
+
+static NSData *TarWithDylib(NSString *name, char typeflag) {
+    NSMutableData *tar = [NSMutableData data];
+    AppendTarEntry(tar, name, typeflag,
+                   [@"macho" dataUsingEncoding:NSUTF8StringEncoding], nil);
+    [tar appendData:[NSMutableData dataWithLength:1024]];
+    return tar;
+}
+
+static BOOL ExtractsOne(NSData *deb, NSString *baseName) {
+    NSError *error = nil;
+    NSArray *paths = LCUpdaterDebExtractDylibs(deb, &error);
+    BOOL ok = paths.count == 1 &&
+        [[paths.firstObject lastPathComponent] isEqualToString:baseName];
+    if (paths.count) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:[paths.firstObject
+                stringByDeletingLastPathComponent] error:nil];
+    }
+    return ok;
+}
 int main(void) {
     @autoreleasepool {
         NSError *error = nil;
@@ -35,6 +103,104 @@ int main(void) {
             error = nil;
             CHECK((LCUpdaterDebExtractDylibs(deb, &error) == nil));
             CHECK(error != nil);
+        }
+        // Plain-tar dylib extraction, type '7' contiguous
+        // file, and a trailing slash on a regular entry.
+        CHECK(ExtractsOne(DebWithTar(TarWithDylib(
+                  @"Library/Tweaks/Foo.dylib", '0')), @"Foo.dylib"));
+        CHECK(ExtractsOne(DebWithTar(TarWithDylib(
+                  @"Foo.dylib", '7')), @"Foo.dylib"));
+        CHECK(ExtractsOne(DebWithTar(TarWithDylib(
+                  @"Foo.dylib/", '0')), @"Foo.dylib"));
+        // A bare ".dylib" name is not a dylib file name.
+        error = nil;
+        CHECK(LCUpdaterDebExtractDylibs(
+                  DebWithTar(TarWithDylib(@".dylib", '0')),
+                  &error) == nil &&
+              error.code == LCUpdaterDebErrorNoDylib);
+        // Pax 'x' path override supplies the real long name;
+        // the ustar header name alone has no .dylib suffix.
+        {
+            NSString *record = @"30 path=Library/Foo.dylib\n";
+            // Fix the record length prefix to the true length.
+            NSUInteger bodyLength = record.length - 3;
+            record = [NSString stringWithFormat:@"%lu %@",
+                      (unsigned long)(bodyLength + 3),
+                      [record substringFromIndex:3]];
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"PaxHeaders/Foo", 'x',
+                           [record dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"Library/Foo", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            CHECK(ExtractsOne(DebWithTar(tar), @"Foo.dylib"));
+        }
+        // Strict ar size: "12 34" must not read as 12 and
+        // desync the member walk.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Foo.dylib", '0'),
+                           @"12 34");
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        // BSD "#1/12x" is corrupt, not name length 12.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"#1/12x",
+                           [@"data.tar/xxx" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        // "/SYM64/" is a symbol-table member to skip, never
+        // GNU string-table offset 0 (which here names the
+        // data member: misreading it would extract the
+        // symbol table as the tar).
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"//",
+                           [@"data.tar/\n" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendArMember(deb, @"/SYM64/",
+                           [@"junk" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendArMember(deb, @"/0",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            CHECK(ExtractsOne(deb, @"Foo.dylib"));
+        }
+        // A numeric GNU name reference with no string table
+        // is corrupt, not a member to skip silently.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"/0",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        // Tar octal size with padding between digits is
+        // corrupt, not a smaller size that desyncs the walk.
+        {
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"Foo.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding],
+                           @"0000000001 2");
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
         }
         if (failures) { NSLog(@"%d failures", failures); return 1; }
         NSLog(@"Deb tests passed");

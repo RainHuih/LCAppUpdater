@@ -312,5 +312,43 @@ int main(void){ @autoreleasepool{
   // B4: asset URL spelling keys alike.
   Expect([LCUpdaterReleaseAliasKey(@"com.example.x",@"gh:o/r",@"2.0",nil,@"http://www.example.com/a%2Bb.ipa") isEqualToString:LCUpdaterReleaseAliasKey(@"com.example.x",@"gh:o/r",@"2.0",nil,@"https://example.com/a+b.ipa")],@"asset spelling alias key");
   Expect([LCUpdaterReleaseAliasKey(@"com.example.x",@"gh:o/r",@"2.0",nil,@"https://proxy.example.net/https://example.com/a.ipa") isEqualToString:LCUpdaterReleaseAliasKey(@"com.example.x",@"gh:o/r",@"2.0",nil,@"https://example.com/a.ipa")],@"asset proxy spelling alias key");
+  // Query/userinfo identity: hashed, never plaintext, and
+  // idempotent under re-clean (stored key fields are
+  // re-cleaned on every lookup/tombstone check).
+  NSString *querySource=LCUpdaterReleaseAliasNormalizedSourceKey(@"https://example.com/apps.json?b=2&token=SECRET99&a=1");
+  Expect(![querySource containsString:@"SECRET99"] &&
+      [querySource isEqualToString:LCUpdaterReleaseAliasNormalizedSourceKey(@"https://example.com/apps.json?a=1&b=2&token=SECRET99")] &&
+      [querySource isEqualToString:LCUpdaterReleaseAliasNormalizedSourceKey(querySource)],
+      @"query hashed, sorted, idempotent");
+  NSString *userinfoSource=LCUpdaterReleaseAliasNormalizedSourceKey(@"https://user:SECRET99@example.com/apps.json");
+  Expect(![userinfoSource containsString:@"SECRET99"] &&
+      [userinfoSource isEqualToString:LCUpdaterReleaseAliasNormalizedSourceKey(userinfoSource)],
+      @"userinfo hashed and idempotent");
+  NSDictionary *queryAliases=LCUpdaterReleaseAliasDictionaryRecording(nil,@"com.example.q",@"https://example.com/apps.json?token=SECRET99",@"2.0",nil,@"https://example.com/app.ipa?sig=SECRET88",@"1.9",nil,now);
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(queryAliases,@"com.example.q",@"https://example.com/apps.json?token=SECRET99",@"2.0",nil,@"https://example.com/app.ipa?sig=SECRET88",@"1.9",nil,now),
+      @"query source+asset alias matches");
+  NSDictionary *queryTomb=LCUpdaterReleaseAliasTombstonesRecording(nil,@"com.example.q",@"https://example.com/apps.json?token=SECRET99",now);
+  Expect(LCUpdaterReleaseAliasTombstoneBlocks(queryTomb,@"com.example.q",@"https://example.com/apps.json?token=SECRET99") &&
+      LCUpdaterReleaseAliasTombstonesClearing(queryTomb,@"com.example.q",@"https://example.com/apps.json?token=SECRET99").count==0,
+      @"query tombstone blocks and clears");
+  Expect([LCUpdaterReleaseAliasNormalizedSourceKey(@"https://example.com/apps.json#SECRET99") isEqualToString:jsonBase] &&
+      [LCUpdaterReleaseAliasNormalizedSourceKey(@"https://www.cdn.jsdelivr.net/gh/owner/repo@main/apps.json") isEqualToString:raw] &&
+      [LCUpdaterReleaseAliasNormalizedSourceKey(@"https://github.com/Owner/Repo") isEqualToString:LCUpdaterReleaseAliasNormalizedSourceKey(@"http://www.github.com/owner/repo/")],
+      @"fragment dropped, www jsdelivr and bare github mirror canonical");
+  // Restore: sanitizes untrusted shapes, bumps generation
+  // only on an actual change.
+  NSUInteger restoreGeneration=LCUpdaterInstalledReleaseAliasGeneration();
+  LCUpdaterRestoreInstalledReleaseAliasStore(@"LCAppUpdaterInstalledReleaseAliases", @{@42:@"junk", @"k":@{@"actualVersion":@"1.0"}});
+  Expect(LCUpdaterInstalledReleaseAliasGeneration()==restoreGeneration+1,
+      @"restore change bumps generation");
+  LCUpdaterRestoreInstalledReleaseAliasStore(@"LCAppUpdaterInstalledReleaseAliases", @{@"k":@{@"actualVersion":@"1.0"}});
+  Expect(LCUpdaterInstalledReleaseAliasGeneration()==restoreGeneration+1,
+      @"restore no-op keeps generation");
+  LCUpdaterRestoreInstalledReleaseAliasStore(@"LCAppUpdaterInstalledReleaseAliases", nil);
+  Expect(LCUpdaterInstalledReleaseAliasGeneration()==restoreGeneration+2,
+      @"restore remove bumps generation");
+  LCUpdaterRestoreInstalledReleaseAliasStore(@"LCAppUpdaterInstalledReleaseAliases", nil);
+  Expect(LCUpdaterInstalledReleaseAliasGeneration()==restoreGeneration+2,
+      @"restore remove absent keeps generation");
   if(failures) return 1; NSLog(@"alias tests passed"); return 0;
 }}

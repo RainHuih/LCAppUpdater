@@ -1334,7 +1334,7 @@ static void LCInvalidateAPIKeyMemo(void) {
     [LCAPIKeyMemoLock() unlock];
 }
 static NSString *LCUpdaterTranslationAPIKeyReadUncached(void);
-NSString *LCUpdaterTranslationAPIKeyRead(void) {
+static NSString *LCAPIKeyMemoIdentityNow(void) {
     NSString *provider = LCUpdaterTranslationProvider();
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *effectiveOrigin = LCEffectiveOrigin();
@@ -1346,34 +1346,53 @@ NSString *LCUpdaterTranslationAPIKeyRead(void) {
         LCTrimmed([defaults
             stringForKey:LCKeyStoreKeyForProvider(provider)]),
         fallback != nil);
-    NSString *identity = [NSString stringWithFormat:
+    return [NSString stringWithFormat:
         @"%@|%@|%@|%@|%@", provider ?: @"",
         effectiveOrigin ?: @"", boundOrigin ?: @"",
         store ?: @"",
         fallback ? LCUpdaterTranslationCacheKey(
             fallback, provider, effectiveOrigin, @"memo", @"")
                  : @""];
-    uint64_t epoch = LCCurrentConfigEpoch();
-    uint64_t generation;
-    [LCAPIKeyMemoLock() lock];
-    generation = LCAPIKeyMemoGeneration;
-    if (LCAPIKeyMemoValid && LCAPIKeyMemoEpoch == epoch &&
-        [LCAPIKeyMemoIdentity isEqualToString:identity]) {
-        NSString *memoized = LCAPIKeyMemoKey;
+}
+NSString *LCUpdaterTranslationAPIKeyRead(void) {
+    for (NSUInteger attempt = 0; attempt < 3; attempt++) {
+        NSString *identity = LCAPIKeyMemoIdentityNow();
+        uint64_t epoch = LCCurrentConfigEpoch();
+        uint64_t generation;
+        [LCAPIKeyMemoLock() lock];
+        generation = LCAPIKeyMemoGeneration;
+        if (LCAPIKeyMemoValid && LCAPIKeyMemoEpoch == epoch &&
+            [LCAPIKeyMemoIdentity isEqualToString:identity]) {
+            NSString *memoized = LCAPIKeyMemoKey;
+            [LCAPIKeyMemoLock() unlock];
+            return memoized;
+        }
         [LCAPIKeyMemoLock() unlock];
-        return memoized;
+        NSString *key = LCUpdaterTranslationAPIKeyReadUncached();
+        // Identity re-check: a direct defaults write (backup
+        // restore) racing the uncached read bumps neither
+        // epoch nor memo generation, and the read may have
+        // returned the OTHER provider's key. Memoizing it
+        // under the pre-read identity poisoned the memo:
+        // switching back served that key against this
+        // provider's endpoint. Retry under the new identity
+        // instead; never store or return a mismatched key.
+        if (![identity isEqualToString:
+                  LCAPIKeyMemoIdentityNow()] ||
+            epoch != LCCurrentConfigEpoch()) {
+            continue;
+        }
+        [LCAPIKeyMemoLock() lock];
+        if (LCAPIKeyMemoGeneration == generation) {
+            LCAPIKeyMemoIdentity = identity;
+            LCAPIKeyMemoKey = key;
+            LCAPIKeyMemoEpoch = epoch;
+            LCAPIKeyMemoValid = YES;
+        }
+        [LCAPIKeyMemoLock() unlock];
+        return key;
     }
-    [LCAPIKeyMemoLock() unlock];
-    NSString *key = LCUpdaterTranslationAPIKeyReadUncached();
-    [LCAPIKeyMemoLock() lock];
-    if (LCAPIKeyMemoGeneration == generation) {
-        LCAPIKeyMemoIdentity = identity;
-        LCAPIKeyMemoKey = key;
-        LCAPIKeyMemoEpoch = epoch;
-        LCAPIKeyMemoValid = YES;
-    }
-    [LCAPIKeyMemoLock() unlock];
-    return key;
+    return nil; // config flapping: no key is the safe answer
 }
 static NSString *LCUpdaterTranslationAPIKeyReadUncached(void) {
     NSString *provider = LCUpdaterTranslationProvider();
@@ -2229,7 +2248,14 @@ static NSString *LCTextFromContent(id content, BOOL *invalid) {
             *invalid = YES;
             return nil;
         }
-        return LCTrimmed(content[@"text"]);
+        id piece = content[@"text"];
+        if ([piece isKindOfClass:[NSString class]] &&
+            [(NSString *)piece length] >
+                kMaxTranslatedCharactersPerResponse) {
+            *invalid = YES;
+            return nil;
+        }
+        return LCTrimmed(piece);
     }
     *invalid = YES;
     return nil;
@@ -2466,15 +2492,16 @@ static NSString *LCFailureMessage(NSInteger status, NSString *detail) {
         detail.length ? [NSString stringWithFormat:@": %@", detail] : @""];
 }
 
-void LCUpdaterTranslationFetchModels(
-        void (^completion)(NSArray<NSString *> *, NSString *)) {
+static void LCFetchModelsAttempt(
+        void (^completion)(NSArray<NSString *> *, NSString *),
+        NSUInteger attempt) {
     // No new request starts mid-batch, and the base/key are
     // captured only once the batch settles: capturing a
     // transient mid-batch provider/base/key pairing is
     // exactly what the batch exists to prevent.
     uint64_t batchGeneration = LCCurrentBatchGeneration();
     NSInteger deferral = LCDeferStartIfInConfigBatch(^{
-        LCUpdaterTranslationFetchModels(completion);
+        LCFetchModelsAttempt(completion, attempt + 1);
     });
     if (deferral == 1) {
         return;
@@ -2499,12 +2526,17 @@ void LCUpdaterTranslationFetchModels(
     // Capture base/key now (the key read is gated on this base's
     // host): a settings change mid-flight must not pair this key
     // with a different host.
-    // Fingerprint BEFORE and AFTER capture: base/key reads
-    // are not atomic, and a provider switch between them
-    // paired the new key with the old base (key leak to the
-    // old endpoint) while stillValid saw a self-consistent
-    // new config. Mismatch restarts the capture.
-    NSString *captureFingerprint = LCCurrentFetchFingerprint();
+    // Provider/base/key reads are not atomic: a provider
+    // switch between them paired the new key with the old
+    // base (key leak to the old endpoint). A before/after
+    // fingerprint compare alone still misses switch-and-
+    // switch-back (ABA), so the fingerprint is built from
+    // the CAPTURED provider/origin/key — exactly like the
+    // translate path — and must equal the current one: an
+    // ABA capture mixes fields from both configs and can
+    // never equal either. Restarts are bounded: a config
+    // flapping continuously must fail, not recurse forever.
+    NSString *provider = LCUpdaterTranslationProvider();
     NSString *base = LCUpdaterTranslationBaseURL();
     if (!base) {
         finish(nil, LCLocalized(@"No API base URL configured"));
@@ -2515,16 +2547,24 @@ void LCUpdaterTranslationFetchModels(
         finish(nil, LCLocalized(@"No API key configured"));
         return;
     }
-    if (![captureFingerprint isEqualToString:
+    NSString *fetchFingerprint = LCUpdaterTranslationCacheKey(
+        apiKey, provider,
+        LCUpdaterTranslationOriginForBaseURL(base),
+        @"models", @"fetch");
+    if (![fetchFingerprint isEqualToString:
               LCCurrentFetchFingerprint()]) {
-        LCUpdaterTranslationFetchModels(completion);
+        if (attempt >= 8) {
+            finish(nil, LCLocalized(
+                @"Translation configuration changed"));
+            return;
+        }
+        LCFetchModelsAttempt(completion, attempt + 1);
         return;
     }
     // Provider/base/key captured: rotating/deleting the key or
     // switching provider/base mid-flight cancels the fetch and
     // discards its result, so a model list from the old
     // endpoint is never offered under the new config.
-    NSString *fetchFingerprint = LCCurrentFetchFingerprint();
     BOOL (^stillValid)(void) = ^BOOL {
         [LCConfigLock() lock];
         BOOL inBatch = LCConfigBatchDepth > 0;
@@ -2555,7 +2595,12 @@ void LCUpdaterTranslationFetchModels(
     // means the captured pairing may be transient; re-enter
     // through the defer gate instead of sending.
     if (!LCClaimStartOutsideBatch(batchGeneration)) {
-        LCUpdaterTranslationFetchModels(completion);
+        if (attempt >= 8) {
+            finish(nil, LCLocalized(
+                @"Translation configuration changed"));
+            return;
+        }
+        LCFetchModelsAttempt(completion, attempt + 1);
         return;
     }
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
@@ -2597,6 +2642,11 @@ void LCUpdaterTranslationFetchModels(
         }
         finish(models, nil);
     });
+}
+
+void LCUpdaterTranslationFetchModels(
+        void (^completion)(NSArray<NSString *> *, NSString *)) {
+    LCFetchModelsAttempt(completion, 0);
 }
 
 #pragma mark - Cache
@@ -2750,21 +2800,38 @@ static NSMutableDictionary<NSString *, NSString *> *LCLoadCacheFromDisk(
                 ? root[@"entries"] : root;
         // Keep string->string entries only; anything else in the
         // file (corruption, tampering) is dropped, never trusted.
-        NSUInteger entriesSeen = 0;
-        for (id key in entries) {
-            // Tampered file: bound work before eviction.
-            if (++entriesSeen > 5000) { break; }
-            id value = entries[key];
-            if ([key isKindOfClass:[NSString class]] &&
-                [value isKindOfClass:[NSString class]] &&
-                LCCacheEntryBytes(key, value) <=
-                    kCacheMaxEntryBytes) {
-                cache[key] = value;
+        // A file claiming far more entries than the cache limit
+        // is tampered (we never write >kCacheLimit): discard it
+        // whole instead of keeping an arbitrary dictionary-order
+        // subset that eviction then treats as authoritative.
+        // Keys must be our own shape (64 lowercase hex): an
+        // arbitrary key string would otherwise persist and be
+        // rewritten forever.
+        if (entries.count <= 5000) {
+            NSCharacterSet *nonHex = [[NSCharacterSet
+                characterSetWithCharactersInString:
+                    @"0123456789abcdef"] invertedSet];
+            for (id key in entries) {
+                id value = entries[key];
+                if ([key isKindOfClass:[NSString class]] &&
+                    [(NSString *)key length] == 64 &&
+                    [(NSString *)key
+                        rangeOfCharacterFromSet:nonHex].location ==
+                        NSNotFound &&
+                    [value isKindOfClass:[NSString class]] &&
+                    LCCacheEntryBytes(key, value) <=
+                        kCacheMaxEntryBytes) {
+                    cache[key] = value;
+                }
             }
         }
         NSMutableSet<NSString *> *orderSeen = [NSMutableSet set];
         if (entries != root) {
+            NSUInteger orderScanned = 0;
             for (id key in (NSArray *)root[@"order"]) {
+                if (++orderScanned > 5000) {
+                    break; // tampered order: bound the scan
+                }
                 if ([key isKindOfClass:[NSString class]] && cache[key] &&
                     ![orderSeen containsObject:key]) {
                     [orderSeen addObject:key];
@@ -4130,6 +4197,15 @@ void LCUpdaterTranslateText(NSString *text, NSString *targetLanguage,
     NSMutableArray<void (^)(NSString *, NSString *)> *waiters =
         LCInFlightTranslations[inFlightKey];
     if (waiters) {
+        if (waiters.count >= 64) {
+            // Identical-text waiters are unbounded otherwise:
+            // a caller loop could retain finish blocks (and
+            // their captures) without limit behind one leader.
+            [LCInFlightTranslationsLock() unlock];
+            finish(nil, LCLocalized(
+                @"Translation queue is full, try again later"));
+            return;
+        }
         [waiters addObject:[finish copy]];
         [LCInFlightTranslationsLock() unlock];
         return;

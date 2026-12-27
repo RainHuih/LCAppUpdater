@@ -477,5 +477,38 @@ int main(void) {
         NO, YES, LCUpdaterDownloadURLDecisionAllowed, nil),
         @"initial LAN download allowed");
 
+    // Scheme-mismatched LAN origin, credential name forms,
+    // opaque diagnostic origins, userinfo GitHub assets.
+    failures += LCCheck(LCEvaluate(
+        @"https://192.168.1.10:80/app.ipa",
+        @"http://192.168.1.10/apps.json",
+        NO, NO, LCUpdaterDownloadURLDecisionPrivateHostNotAllowed, nil),
+        @"LAN source cannot name other-scheme download on its port");
+    failures += LCCheck(
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/app.ipa?key=abc"]) &&
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/app.ipa?v=2;token=abc"]) &&
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/app.ipa#v=2;access_token=abc"]) &&
+        LCUpdaterURLCarriesCredentials([NSURL URLWithString:
+            @"https://downloads.example/app.ipa?private_key=abc"]),
+        @"key/semicolon credential forms detected");
+    failures += LCCheck(
+        [LCUpdaterDiagnosticSourceOrigin([NSURL URLWithString:
+            @"custom://host/unlock/SECRET99/apps.json"])
+            isEqualToString:@"custom://<redacted>"] &&
+        [LCUpdaterDiagnosticSourceOrigin([NSURL URLWithString:
+            @"https:///unlock/SECRET99/apps.json"])
+            isEqualToString:@"https://<redacted>"],
+        @"diagnostic origin opaque/hostless redacted");
+    failures += LCCheck(!LCUpdaterGitHubAssetURLAllowed(
+        [NSURL URLWithString:
+            @"https://user:pass@github.com/o/r/app.dylib"]) &&
+        !LCUpdaterHTTPRedirectAllowed(
+            [NSURL URLWithString:@"file:///tmp/apps.json"],
+            [NSURL URLWithString:@"https://cdn.example.com/a"]),
+        @"github asset userinfo and file redirect rejected");
+
     return failures == 0 ? 0 : 1;
 }

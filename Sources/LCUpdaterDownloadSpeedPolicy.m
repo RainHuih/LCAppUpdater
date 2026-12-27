@@ -8,5 +8,8 @@ double LCUpdaterSmoothedSpeed(double previous, double sample) {
 double LCUpdaterDownloadETASeconds(int64_t received, int64_t expected, double speed) {
     if (expected <= 0 || !isfinite(speed) || speed <= 0) return -1;
     if (received >= expected) return 0;
-    return (double)(expected - MAX(received, 0)) / speed;
+    double eta = (double)(expected - MAX(received, 0)) / speed;
+    // A denormal speed makes the quotient overflow to inf;
+    // that is unknown, not a duration formatters can show.
+    return isfinite(eta) ? eta : -1;
 }

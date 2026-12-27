@@ -619,6 +619,23 @@ int main(void) {
                   isEqualToString:encodedOnce],
               "encoded-form scrub idempotent");
 
+        // Compound/camel code names and array values.
+        NSString *compoundCode = LCUpdaterDiagnosticsScrubbedText(
+            @"error_code: ERR123456 status-code: 404 "
+            @"errorCode: XYZ987654 decode: DEC123456 "
+            @"\"tokens\": [\"leakA1\", \"leakB2\"] "
+            @"\"codes\": [\"leakC3\"] myTokens: leakD4");
+        CHECK(!LCContains(compoundCode, @"ERR123456") &&
+              LCContains(compoundCode, @"decode: DEC123456"),
+              "compound code scrubbed, decode preserved");
+        CHECK(!LCContains(compoundCode, @"XYZ987654") &&
+              LCContains(compoundCode, @"status-code: 404") &&
+              !LCContains(compoundCode, @"leakA1") &&
+              !LCContains(compoundCode, @"leakB2") &&
+              !LCContains(compoundCode, @"leakC3") &&
+              !LCContains(compoundCode, @"leakD4"),
+              "camel code, array values, camel plural scrubbed");
+
         if (failures) {
             fprintf(stderr, "%d diagnostics policy test(s) failed\n",
                     failures);

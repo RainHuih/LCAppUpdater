@@ -1,6 +1,7 @@
 // LCAppUpdater — background download notification policy.
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 #import "LCUpdaterBackgroundDownloadPolicy.h"
+#import <math.h>
 
 BOOL LCUpdaterShouldNotifyDownloadOutcome(BOOL backgrounded,
                                           LCUpdaterDownloadOutcome outcome) {
@@ -18,18 +19,40 @@ BOOL LCUpdaterDownloadNotificationTappable(BOOL authorized,
 BOOL LCUpdaterPendingDownloadOutcomeExpired(NSTimeInterval createdAt,
                                             NSTimeInterval now) {
     // Future createdAt (clock skew / restored backup) clamps
-    // to now: age 0, not expired outright, and not a negative
-    // age deferring expiry until the clock catches up.
+    // to now: age 0, not expired outright. But the clamp is
+    // stateless — re-clamping on every check keeps a
+    // far-future record at age 0 until the clock reaches it,
+    // leaking backup protection and a stale confirm for
+    // years. Futurity beyond the lifetime itself is a
+    // corrupt record, not skew: it reads as expired (same
+    // 24 h rule as handoff records). Non-finite timestamps
+    // are corrupt too — NaN comparisons would otherwise
+    // read as never expired.
+    if (!isfinite(createdAt) || !isfinite(now) ||
+        createdAt <= 0 ||
+        createdAt - now > LCUpdaterPendingDownloadOutcomeLifetime) {
+        return YES;
+    }
     NSTimeInterval start = MIN(createdAt, now);
-    return createdAt <= 0 || now - start >
-        LCUpdaterPendingDownloadOutcomeLifetime;
+    return now - start > LCUpdaterPendingDownloadOutcomeLifetime;
 }
 NSString *LCUpdaterDownloadNotificationIdentifier(
     NSString *bundleIdentifier, NSString *appName, NSString *version) {
-    NSString *raw = bundleIdentifier.length
+    // A whitespace-only bundle ID is no bundle ID: falling
+    // through to the app name keeps distinct apps distinct
+    // instead of collapsing them onto one identifier.
+    NSString *trimmedBundle = [bundleIdentifier
+        isKindOfClass:[NSString class]]
         ? [[bundleIdentifier stringByTrimmingCharactersInSet:
               [NSCharacterSet whitespaceCharacterSet]] lowercaseString]
-        : (appName.length ? appName : @"app");
+        : @"";
+    NSString *safeAppName = [appName isKindOfClass:[NSString class]]
+        ? appName : @"";
+    NSString *safeVersion = [version isKindOfClass:[NSString class]]
+        ? version : @"";
+    NSString *raw = trimmedBundle.length
+        ? trimmedBundle
+        : (safeAppName.length ? safeAppName : @"app");
     NSMutableString *clean = [NSMutableString string];
     NSCharacterSet *allowed = [NSCharacterSet
         characterSetWithCharactersInString:
@@ -46,13 +69,11 @@ NSString *LCUpdaterDownloadNotificationIdentifier(
     // prefixed so field boundaries cannot shift) so distinct apps
     // keep distinct identifiers while the same app stays stable.
     // Bundle present: name excluded (spelling must not split).
-    NSString *primary = bundleIdentifier.length
-        ? [[bundleIdentifier stringByTrimmingCharactersInSet:
-              [NSCharacterSet whitespaceCharacterSet]] lowercaseString]
-        : (appName ?: @"");
+    NSString *primary = trimmedBundle.length
+        ? trimmedBundle : safeAppName;
     NSString *identity = [NSString stringWithFormat:@"%lu:%@|%lu:%@",
         (unsigned long)primary.length, primary,
-        (unsigned long)(version.length), version ?: @""];
+        (unsigned long)(safeVersion.length), safeVersion];
     NSData *bytes = [identity dataUsingEncoding:NSUTF8StringEncoding];
     const unsigned char *rawBytes = bytes.bytes;
     uint64_t hash = 1469598103934665603ULL;
@@ -110,13 +131,23 @@ NSDictionary *LCUpdaterPendingDownloadOutcomeRecord(
         [(NSNumber *)strict boolValue]) {
         record[@"strictIdentity"] = @YES;
     }
-    record[@"appName"] = appName ?: @"";
-    record[@"version"] = displayVersion ?: @"";
-    record[@"bundleIdentifier"] = bundleIdentifier ?: @"";
+    // Direct fields get the same type discipline as facts:
+    // a non-string or non-finite value persisted verbatim
+    // would break plist storage or every later reader.
+    record[@"appName"] = [appName isKindOfClass:[NSString class]]
+        ? appName : @"";
+    record[@"version"] =
+        [displayVersion isKindOfClass:[NSString class]]
+            ? displayVersion : @"";
+    record[@"bundleIdentifier"] =
+        [bundleIdentifier isKindOfClass:[NSString class]]
+            ? bundleIdentifier : @"";
     record[@"success"] = @(success);
-    record[@"message"] = message ?: @"";
-    record[@"createdAt"] = @(createdAt);
-    record[@"token"] = token ?: @"";
+    record[@"message"] = [message isKindOfClass:[NSString class]]
+        ? message : @"";
+    record[@"createdAt"] = @(isfinite(createdAt) ? createdAt : 0);
+    record[@"token"] = [token isKindOfClass:[NSString class]]
+        ? token : @"";
     return [record copy];
 }
 

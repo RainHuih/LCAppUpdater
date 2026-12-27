@@ -306,7 +306,6 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
             return; // already logged + hooked (sync ticks at 0.15s)
         }
         {
-            [loggedClasses addObject:hostKey];
             NSMutableArray<NSString *> *overrides = [NSMutableArray array];
             NSMutableArray<NSString *> *setTabsOverrides =
                 [NSMutableArray array];
@@ -388,6 +387,10 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
         }
         free(methods);
     }
+    // Mark only after hooks land: an exception above
+    // must leave the class retryable, not logged-but-
+    // unhooked. Concurrent callers block on the lock.
+    [loggedClasses addObject:hostKey];
     }
 }
 

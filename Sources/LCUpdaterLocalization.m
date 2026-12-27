@@ -71,6 +71,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Copied": @"已复制",
             @"Danger Zone": @"危险操作",
             @"Delete": @"删除",
+            @"Translation settings, including API keys, will be removed from the cloud copy on the next sync. This device keeps its local settings. A device that still includes translation sync will upload the keys again, so turn it off there too.": @"翻译设置（包括 API key）将在下次同步时从云端副本中删除。本机保留本地设置。仍开启翻译同步的设备会重新上传 key，请在那边也关闭。",
             @"Archived IPAs above the new limit will be deleted now.": @"超出新上限的已归档 IPA 将立即删除。",
             @"Automatic signing failed and rollback did not succeed.": @"自动签名失败，回滚也未成功。",
             @"Keep": @"保留",

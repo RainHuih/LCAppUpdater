@@ -830,6 +830,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             [NSMutableDictionary dictionary];
         for (LCUpdaterTweakItem *item in _tweaks) {
             NSString *key = item.displayName.lowercaseString;
+            if (!key.length) { continue; }
             same[key] = @([same[key] unsignedIntegerValue] + 1);
         }
         _sameNameCounts = same;
@@ -993,9 +994,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// nothing here instead of "Unknown Version".
 - (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item source:(LCUpdaterTweakSource *)source {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSUInteger sameName =
-        [_sameNameCounts[item.displayName.lowercaseString]
-            unsignedIntegerValue];
+    NSString *sameNameKey = item.displayName.lowercaseString;
+    NSUInteger sameName = sameNameKey.length
+        ? [_sameNameCounts[sameNameKey] unsignedIntegerValue]
+        : 0;
     if (sameName > 1) [parts addObject:LCLocalized(@"⚠ Same-name conflict")];
     BOOL deadSource = source && (([source.kind isEqualToString:@"github"] && !source.repo.length) ||
                                  (![source.kind isEqualToString:@"github"] && !source.urlString.length));

@@ -126,7 +126,12 @@
     LCApplyIconBorder(self.iconView);
     // Dynamic Type / appearance: drop the pill-style cache
     // so the next configure restyles at the new metrics.
+    // Same for the installed-list style: its title font is
+    // category-scaled, and a visible cell reconfigured
+    // without reuse must not keep the old category's font
+    // behind the same-value gate.
     _actionPillStyleApplied = NO;
+    _installedListStyleApplied = NO;
 }
 - (void)handleAction {
     if (self.actionHandler) {
@@ -284,9 +289,27 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         self.actionButton.alpha = 0.0;
         self.actionButton.enabled = NO;
     }
-    self.actionButton.hidden = !hasAction;
-    _textTrailingToAction.active = hasAction;
-    _textTrailingToEdge.active = !hasAction;
+    if (self.actionButton.hidden == hasAction) {
+        self.actionButton.hidden = !hasAction;
+    }
+    // Deactivate the outgoing trailing constraint before
+    // activating the incoming one: both active at once is
+    // an unsatisfiable pair Auto Layout logs/breaks.
+    if (hasAction) {
+        if (_textTrailingToEdge.active) {
+            _textTrailingToEdge.active = NO;
+        }
+        if (!_textTrailingToAction.active) {
+            _textTrailingToAction.active = YES;
+        }
+    } else {
+        if (_textTrailingToAction.active) {
+            _textTrailingToAction.active = NO;
+        }
+        if (!_textTrailingToEdge.active) {
+            _textTrailingToEdge.active = YES;
+        }
+    }
     [self setMetaText:nil];
     self.actionButton.accessibilityLabel = nil;
     self.actionButton.accessibilityHint = hasAction
@@ -332,6 +355,17 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     [self setBetaBadgeVisible:NO];
     self.titleLabel.text = nil;
     self.versionLabel.attributedText = nil;
+    if (!self.versionLabel.hidden) {
+        self.versionLabel.hidden = YES;
+    }
+    self.subtitleLabel.text = nil;
+    if (!self.subtitleLabel.hidden) {
+        self.subtitleLabel.hidden = YES;
+    }
+    self.sourceLabel.text = nil;
+    if (!self.sourceLabel.hidden) {
+        self.sourceLabel.hidden = YES;
+    }
     self.accessoryType = UITableViewCellAccessoryNone;
     [self applyInstalledListStyle:NO];
 }
@@ -459,7 +493,13 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
     [super prepareForReuse];
     _iconToken = nil;
     _iconView.image = nil;
+    _iconView.tintColor = nil;
+    _iconView.backgroundColor =
+        [UIColor tertiarySystemFillColor];
     _letterLabel.text = nil;
+    if (!_letterLabel.hidden) {
+        _letterLabel.hidden = YES;
+    }
     self.titleLabel.text = nil;
     self.detailLabel.text = nil;
     self.accessibilityLabel = nil;
@@ -1106,8 +1146,13 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         _metaLabel.textColor = metaColor
             ?: [UIColor secondaryLabelColor];
     }
-    _metaLabel.hidden = meta.length == 0;
-    _updateDot.hidden = !updateBadge;
+    BOOL metaHidden = meta.length == 0;
+    if (_metaLabel.hidden != metaHidden) {
+        _metaLabel.hidden = metaHidden;
+    }
+    if (_updateDot.hidden == updateBadge) {
+        _updateDot.hidden = !updateBadge;
+    }
     if (icon) {
         self.iconToken = nil;
         LCApplyIcon(_iconView, icon);
@@ -1160,6 +1205,9 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
     _updateDot.hidden = YES;
     _nameLabel.text = nil;
     _metaLabel.attributedText = nil;
+    if (!_metaLabel.hidden) {
+        _metaLabel.hidden = YES;
+    }
     _metaLabel.textColor = [UIColor secondaryLabelColor];
     [_detailsControl prepareForReuse];
 }

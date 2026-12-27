@@ -901,18 +901,25 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
     // second tap / stale notification could queue a twin
     // card and hand the same IPA off twice.
     static NSMutableSet<NSString *> *liveConfirmPaths;
-    if (!liveConfirmPaths) {
+    static dispatch_once_t liveConfirmOnce;
+    dispatch_once(&liveConfirmOnce, ^{
         liveConfirmPaths = [NSMutableSet set];
+    });
+    BOOL alreadyLive = NO;
+    if (ipaPath.length) {
+        @synchronized (liveConfirmPaths) {
+            alreadyLive =
+                [liveConfirmPaths containsObject:ipaPath];
+            if (!alreadyLive) {
+                [liveConfirmPaths addObject:ipaPath];
+            }
+        }
     }
-    if (ipaPath.length &&
-        [liveConfirmPaths containsObject:ipaPath]) {
+    if (alreadyLive) {
         LCUpdaterLog(@"Confirm dropped (already live): %@",
                      ipaPath.lastPathComponent);
         if (onCancel) { onCancel(); }
         return;
-    }
-    if (ipaPath.length) {
-        [liveConfirmPaths addObject:ipaPath];
     }
     // Pin the archive while the confirm card is queued/on
     // screen: keep-0 prune (launch/foreground/Download
@@ -936,7 +943,9 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
         if (confirmAnswered) { return; }
         confirmAnswered = YES;
         if (ipaPath.length) {
-            [liveConfirmPaths removeObject:ipaPath];
+            @synchronized (liveConfirmPaths) {
+                [liveConfirmPaths removeObject:ipaPath];
+            }
         }
         if (onConfirm) {
             onConfirm(actualBundleIdentifier);
@@ -947,7 +956,9 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
         if (confirmAnswered) { return; }
         confirmAnswered = YES;
         if (ipaPath.length) {
-            [liveConfirmPaths removeObject:ipaPath];
+            @synchronized (liveConfirmPaths) {
+                [liveConfirmPaths removeObject:ipaPath];
+            }
         }
         if (onCancel) {
             onCancel();

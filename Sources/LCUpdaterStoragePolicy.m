@@ -136,7 +136,25 @@ static NSArray<LCUpdaterStorageItem *> *LCUpdaterStorageDedupedItems(
             existing = copy;
         }
         existing.protection |= item.protection;
+        // Conflicting size/date for one path means the
+        // listings disagree about the file (stale snapshot,
+        // write in flight): keep the max/newest for totals
+        // and keeper choice, but protect the file — a merged
+        // size must never complete a duplicate proof the
+        // individual listings did not support. A non-positive
+        // size is unknown, not a conflict.
+        if (existing.size > 0 && item.size > 0 &&
+            existing.size != item.size) {
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
+        }
         existing.size = MAX(existing.size, item.size);
+        if (item.modifiedDate && existing.modifiedDate &&
+            [item.modifiedDate compare:existing.modifiedDate] !=
+                NSOrderedSame) {
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
+        }
         if (item.modifiedDate &&
             (!existing.modifiedDate ||
              [item.modifiedDate compare:existing.modifiedDate] ==
@@ -174,6 +192,14 @@ static NSArray<LCUpdaterStorageItem *> *LCUpdaterStorageDedupedItems(
         }
         if (!existing.buildVersion.length) {
             existing.buildVersion = item.buildVersion;
+        } else if (item.buildVersion.length &&
+                   [existing.buildVersion
+                       caseInsensitiveCompare:
+                           item.buildVersion] !=
+                       NSOrderedSame) {
+            existing.buildVersion = nil;
+            existing.protection |=
+                LCUpdaterStorageProtectionInUse;
         }
         if (!existing.sha256.length) {
             existing.sha256 = item.sha256;

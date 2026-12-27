@@ -398,6 +398,108 @@ int main(void) {
             !emptyReleases.hasIPAAsset,
             @"releases failure not recorded as checked-empty");
 
+        // Exact-repo forms: copied URLs carry a trailing
+        // slash and www.; ".git" strips only in URL form —
+        // a bare repo may literally be named foo.git.
+        failures += LCExpect(
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"https://www.github.com/alice/MyTweak/")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(@"alice/MyTweak/")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"https://github.com/alice/MyTweak.GIT")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(@"alice/foo.git")
+                isEqualToString:@"alice/foo.git"] &&
+            LCUpdaterGitHubExactRepoFromInput(
+                @"https://github.com/alice/MyTweak/tree/main") == nil,
+            @"exact repo URL forms, bare .git kept");
+        // Keyword qualifier smuggling: fork:/user:/stars:
+        // tokens (incl. behind '+'/'-' operators) must not
+        // override the queries' own constraints.
+        NSArray *smuggled = LCUpdaterGitHubTweakQueries(
+            @"grid fork:true +user:evil -topic:other stars:>1000");
+        BOOL smuggleFree = smuggled.count == 3;
+        for (NSString *query in smuggled) {
+            smuggleFree = smuggleFree &&
+                ![query containsString:@"fork:true"] &&
+                ![query containsString:@"user:evil"] &&
+                ![query containsString:@"topic:other"] &&
+                ![query containsString:@"stars:>1000"] &&
+                [query containsString:@"fork:false"] &&
+                [query containsString:@"grid"];
+        }
+        failures += LCExpect(smuggleFree,
+                             @"tweak keyword qualifiers dropped");
+        // Tab/newline in an app name collapses instead of
+        // smuggling a second query term; over-long bundle
+        // IDs and repo components are rejected.
+        failures += LCExpect(
+            [LCUpdaterGitHubAppNameQuery(@"My\tApp\nPro")
+                isEqualToString:
+                    @"\"My App Pro\" in:name,description fork:true"] &&
+            LCUpdaterGitHubBundleIdentifierQuery(
+                [@"com." stringByPaddingToLength:300
+                                     withString:@"a"
+                                startingAtIndex:0]) == nil &&
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem([@"" stringByPaddingToLength:101
+                                         withString:@"a"
+                                    startingAtIndex:0],
+                       @"repo", nil, 0, nil, NO, NO),
+                LCUpdaterGitHubMatchViaAppName) == nil,
+            @"query whitespace collapsed, absurd lengths rejected");
+        // Empty/junk-key dictionaries are not release
+        // objects: the fetch stays unchecked.
+        LCUpdaterGitHubCandidate *junkReleases =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"gina", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(
+            junkReleases, @[@{}, @{@"message": @"Not Found"}]);
+        failures += LCExpect(!junkReleases.releasesChecked,
+                             @"junk release dicts not a check");
+        // Merge keeps a release check done on either copy.
+        LCUpdaterGitHubCandidate *checkedCopy =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"hank", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(checkedCopy, @[
+            @{@"tag_name": @"v1", @"draft": @NO,
+              @"assets": @[@{@"name": @"App.ipa"}]}]);
+        LCUpdaterGitHubCandidate *uncheckedCopy =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"hank", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaTopic);
+        NSArray *mergedChecked = LCUpdaterMergeGitHubCandidates(
+            @[uncheckedCopy, checkedCopy]);
+        failures += LCExpect(
+            mergedChecked.count == 1 &&
+            ((LCUpdaterGitHubCandidate *)mergedChecked[0])
+                .releasesChecked &&
+            ((LCUpdaterGitHubCandidate *)mergedChecked[0])
+                .hasIPAAsset &&
+            [((LCUpdaterGitHubCandidate *)mergedChecked[0])
+                .latestIPATag isEqualToString:@"v1"],
+            @"merge keeps release check from either copy");
+        // A candidate with no repo name must not score as
+        // mentioning LiveContainer (nil NSRange location 0).
+        LCUpdaterGitHubCandidate *nameless =
+            [[LCUpdaterGitHubCandidate alloc] init];
+        nameless.owner = @"ivan";
+        nameless.topics = (NSArray *)@[@42];
+        NSArray *namelessRanked = LCUpdaterRankGitHubTweakCandidates(
+            @[nameless], @"grid", now, 10);
+        failures += LCExpect(
+            namelessRanked.count == 1 &&
+            !(nameless.reasons &
+              LCUpdaterGitHubCandidateReasonLiveContainer),
+            @"nameless candidate no LiveContainer mention");
+
         if (failures) {
             fprintf(stderr, "%d failure(s)\n", failures);
             return 1;

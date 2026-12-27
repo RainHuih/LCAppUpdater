@@ -557,6 +557,95 @@ int main(void) {
                   "selected total saturates at INT64_MAX");
         }
 
+        // --- Handoff expiry beyond 24 h is a corrupt/
+        // future-dated record and does not protect; exactly
+        // 24 h still does.
+        CHECK(LCUpdaterStorageArchiveProtection(
+                  NO, [now dateByAddingTimeInterval:24 * 3600],
+                  now, NO) ==
+                  LCUpdaterStorageProtectionInstallHandoff,
+              "handoff expiry at 24h protects");
+        CHECK(LCUpdaterStorageArchiveProtection(
+                  NO, [now dateByAddingTimeInterval:24 * 3600 + 1],
+                  now, NO) == LCUpdaterStorageProtectionNone,
+              "handoff expiry past 24h is corrupt, no protection");
+        CHECK(LCUpdaterStorageArchiveProtection(
+                  NO, [now dateByAddingTimeInterval:365 * 24 * 3600],
+                  now, NO) == LCUpdaterStorageProtectionNone,
+              "far-future handoff expiry does not protect forever");
+
+        // --- Duplicate path listings merge: protection from
+        // any copy (any order, standardized/case-variant
+        // spelling) protects the file; it counts once.
+        LCUpdaterStorageSummary *mergedProtected =
+            LCUpdaterStorageCategorySummary(@[
+                Item(@"/a//One.ipa", 100, 10, nil, nil,
+                     LCUpdaterStorageProtectionNone),
+                Item(@"/a/one.ipa", 100, 10, nil, nil,
+                     LCUpdaterStorageProtectionInUse),
+            ]);
+        CHECK(mergedProtected.totalCount == 1 &&
+              mergedProtected.totalBytes == 100 &&
+              mergedProtected.eligibleCount == 0 &&
+              mergedProtected.protectedCount == 1,
+              "protected duplicate listing protects merged path");
+        CHECK((LCUpdaterStorageEligibleItems(@[
+                  Item(@"/a/one.ipa", 100, 10, nil, nil,
+                       LCUpdaterStorageProtectionInUse),
+                  Item(@"/a/./one.ipa", 100, 10, nil, nil,
+                       LCUpdaterStorageProtectionNone),
+              ]).count == 0),
+              "merge protection independent of listing order");
+        // Listings that disagree on size, date, build, or
+        // identity protect the file instead of completing a
+        // proof neither listing supported alone.
+        LCUpdaterStorageItem *conflictBuild =
+            Item(@"/a/c.ipa", 100, 10, @"com.a", @"1.0",
+                 LCUpdaterStorageProtectionNone);
+        conflictBuild.buildVersion = @"11";
+        CHECK((LCUpdaterStorageEligibleItems(@[
+                  Item(@"/a/c.ipa", 100, 10, @"com.a", @"1.0",
+                       LCUpdaterStorageProtectionNone),
+                  conflictBuild,
+              ]).count == 0),
+              "conflicting build listings protect");
+        CHECK((LCUpdaterStorageEligibleItems(@[
+                  Item(@"/a/c.ipa", 100, 10, nil, nil,
+                       LCUpdaterStorageProtectionNone),
+                  Item(@"/a/c.ipa", 200, 10, nil, nil,
+                       LCUpdaterStorageProtectionNone),
+              ]).count == 0),
+              "conflicting size listings protect");
+        CHECK((LCUpdaterStorageEligibleItems(@[
+                  Item(@"/a/c.ipa", 100, 10, nil, nil,
+                       LCUpdaterStorageProtectionNone),
+                  Item(@"/a/c.ipa", 100, 20, nil, nil,
+                       LCUpdaterStorageProtectionNone),
+              ]).count == 0),
+              "conflicting date listings protect");
+        // Unknown (non-positive) size fills in without a
+        // conflict, and identity fields fill from either copy.
+        NSArray<LCUpdaterStorageItem *> *filled =
+            LCUpdaterStorageEligibleItems(@[
+                Item(@"/a/f.ipa", 0, 10, nil, nil,
+                     LCUpdaterStorageProtectionNone),
+                Item(@"/a/f.ipa", 100, 10, @"com.a", @"1.0",
+                     LCUpdaterStorageProtectionNone),
+            ]);
+        CHECK(filled.count == 1 && filled.firstObject.size == 100 &&
+              [filled.firstObject.bundleIdentifier
+                  isEqualToString:@"com.a"],
+              "duplicate listings fill unknown fields");
+        // Fresh duplicate eligibility matches by path
+        // identity, not spelling, and returns the snapshot's
+        // own spelling.
+        NSSet *spellingEligible =
+            LCUpdaterStorageDuplicateEligiblePaths(
+                @[shaKeeper, shaSame], @[@"/a//OLD.ipa"]);
+        CHECK([spellingEligible isEqualToSet:
+                   [NSSet setWithObject:@"/a/old.ipa"]],
+              "duplicate eligibility matches path spelling variants");
+
         if (failures) {
             fprintf(stderr, "%d storage policy test(s) failed\n", failures);
             return 1;

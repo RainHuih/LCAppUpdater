@@ -140,13 +140,20 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         // Target build/prerelease/link render in the row
         // and decide the action; include them so a
         // same-display-version correction cannot dedupe.
+        // Size/date/developer and installed-icon presence
+        // render too (meta line / icon precedence).
         keys[keys.count - 1] = [keys.lastObject
-            stringByAppendingFormat:@"|%@|%d|%@|%@",
+            stringByAppendingFormat:@"|%@|%d|%@|%@|%@|%@|%@|%d",
             source.latestVersion.buildVersion ?: @"",
             source.latestVersion.prerelease,
             source.latestVersion.downloadURL.absoluteString
                 ?: @"",
-            source.sourceName ?: @""];
+            source.sourceName ?: @"",
+            source.latestVersion.size ?:
+                source.latestVersion.displaySize ?: @"",
+            source.latestVersion.releaseDate ?: @"",
+            source.developerName ?: @"",
+            installed.icon != nil];
     }
     return keys;
 }
@@ -1072,6 +1079,20 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
             (long)self.traitCollection.legibilityWeight];
     }
+    // Content-key header inputs beyond metrics (Browse
+    // parity): state generation (bindings / ignored /
+    // aliases drive resolution + Manage/Update pill with
+    // identical item data), language (localized pill /
+    // status), layout + viewport (display-map source
+    // labels are measured per surface/width).
+    metricsKey = [metricsKey stringByAppendingFormat:
+        @"|%lu|%@|%@|%ld|%.0f",
+        (unsigned long)[[LCUpdaterService sharedService]
+            stateGeneration],
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @"",
+        (long)_layout, self.view.bounds.size.width];
     NSArray<NSString *> *itemContentKeys =
         LCUpdaterInstalledItemContentKeys(_items, metricsKey);
     BOOL sameIdentity = _items.count > 0 &&
@@ -2453,7 +2474,9 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
     cell.detailTextLabel.numberOfLines = 2;
     if (symbol.length) {
         UIColor *tileTint = tint ?: [UIColor systemBlueColor];
-        if (tileTint == [UIColor secondaryLabelColor]) {
+        // isEqual, not pointer equality: dynamic system
+        // colors are not guaranteed singleton instances.
+        if ([tileTint isEqual:[UIColor secondaryLabelColor]]) {
             tileTint = [UIColor systemGrayColor];
         }
         LCUpdaterSetCellIconTile(cell, symbol, tileTint);
@@ -2461,6 +2484,11 @@ void LCUpdaterStyleManageCell(UITableViewCell *cell,
         LCUpdaterHideCellIconTile(cell);
         cell.imageView.image = nil;
         cell.imageView.tintColor = nil;
+        // StyleSettingsCell aligned the separator to the
+        // tile text column; a no-icon row's text starts at
+        // the plain margin, so its separator must too
+        // (also clears a reused tile row's inset).
+        cell.separatorInset = UIEdgeInsetsMake(0, 16, 0, 0);
     }
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -3224,11 +3252,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 
 - (UITableViewCell *)actionCellForTableView:(UITableView *)tableView
                                         row:(LCUpdaterManageActionRow)row {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-action"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
-                                      reuseIdentifier:@"manage-action"];
-    }
+    // Follow/ignore dequeue their own reuse identifiers
+    // below; dequeuing manage-action first pulled a cell
+    // out of the reuse pool only to discard it.
     if (row == LCUpdaterManageActionFollow ||
         row == LCUpdaterManageActionUnfollow) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-follow"];
@@ -3272,6 +3298,11 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             : LCLocalized(@"Ignore all updates for this app.");
         cell.accessibilityLabel = nil;
         return cell;
+    }
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"manage-action"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"manage-action"];
     }
     if (row == LCUpdaterManageActionRollback) {
         // Same presentation as tweak Manage's backup row; the

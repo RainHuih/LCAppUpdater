@@ -29,7 +29,10 @@ BOOL LCUpdaterDownloadNotificationTappable(BOOL authorized,
                                            BOOL provisional,
                                            BOOL alertEnabled);
 /// Pending outcomes expire so a dismissed notification cannot
-/// leak backup protection or pop a stale confirm forever.
+/// leak backup protection or pop a stale confirm forever. A
+/// createdAt slightly in the future (clock skew) clamps to
+/// now; one more than the lifetime ahead is corrupt and
+/// reads as expired, as does a non-finite timestamp.
 extern const NSTimeInterval LCUpdaterPendingDownloadOutcomeLifetime;
 BOOL LCUpdaterPendingDownloadOutcomeExpired(NSTimeInterval createdAt,
                                             NSTimeInterval now);

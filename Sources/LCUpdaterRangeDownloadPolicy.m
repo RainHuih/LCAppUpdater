@@ -131,6 +131,9 @@ BOOL LCUpdaterParseContentRange(NSString *header,
                                 int64_t *outStart,
                                 int64_t *outEnd,
                                 int64_t *outTotal) {
+    if (![header isKindOfClass:[NSString class]]) {
+        return NO;
+    }
     NSString *trimmed = [header stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceCharacterSet]];
     if (![trimmed.lowercaseString hasPrefix:@"bytes "]) {
@@ -187,7 +190,10 @@ LCUpdaterRangeProbeDecision LCUpdaterRangeProbeDecide(
     if (!LCUpdaterParseContentRange(contentRangeHeader,
                                     &start, &end, &total) ||
         start != 0 || end != 0 ||
-        total < LCUpdaterRangeDownloadMinBytes) {
+        total < LCUpdaterRangeDownloadMinBytes ||
+        total > LCUpdaterRangeDownloadMaxBytes) {
+        // Above the plan ceiling the plan would be empty:
+        // decide single here so decision and plan agree.
         return LCUpdaterRangeProbeUseSingle;
     }
     if (outTotalBytes) { *outTotalBytes = total; }
@@ -207,11 +213,25 @@ BOOL LCUpdaterRangeETagIsWeak(NSString *eTag) {
 }
 
 NSString *LCUpdaterRangeUsableETag(NSString *eTag) {
-    if (![eTag isKindOfClass:[NSString class]] || !eTag.length ||
+    if (![eTag isKindOfClass:[NSString class]] ||
         LCUpdaterRangeETagIsWeak(eTag)) {
         return nil;
     }
-    return eTag;
+    // Trimmed form is what gets stored/sent/compared: a
+    // padded probe tag must match the same tag unpadded on
+    // a chunk, and If-Range must not carry the padding.
+    NSString *trimmed = [eTag stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    return trimmed.length ? trimmed : nil;
+}
+
+static NSString *LCUpdaterRangeTrimmedValidator(NSString *value) {
+    if (![value isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *trimmed = [value stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceCharacterSet]];
+    return trimmed.length ? trimmed : nil;
 }
 
 BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
@@ -226,10 +246,14 @@ BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
     // instead; weak-only means no match, ever.
     NSString *usableProbeETag = LCUpdaterRangeUsableETag(probeETag);
     if (usableProbeETag.length) {
-        return [chunkETag isEqualToString:usableProbeETag];
+        return [LCUpdaterRangeUsableETag(chunkETag)
+            isEqualToString:usableProbeETag];
     }
-    if (probeLastModified.length) {
-        return [chunkLastModified isEqualToString:probeLastModified];
+    NSString *probeLM =
+        LCUpdaterRangeTrimmedValidator(probeLastModified);
+    if (probeLM.length) {
+        return [LCUpdaterRangeTrimmedValidator(chunkLastModified)
+            isEqualToString:probeLM];
     }
     return NO;
 }
@@ -239,7 +263,11 @@ BOOL LCUpdaterRangeChunkResponseValid(NSInteger statusCode,
                                       LCUpdaterRangeChunk *chunk,
                                       int64_t totalBytes) {
     if (statusCode != 206 || !chunk || chunk.length <= 0 ||
-        totalBytes <= 0) {
+        chunk.offset < 0 || totalBytes <= 0 ||
+        chunk.length > totalBytes ||
+        chunk.offset > totalBytes - chunk.length) {
+        // Also keeps offset+length-1 below from overflowing
+        // on a crafted chunk.
         return NO;
     }
     int64_t start = -1, end = -1, total = -1;

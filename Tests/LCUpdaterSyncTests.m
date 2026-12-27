@@ -411,10 +411,10 @@ static void TestMerge(void) {
     // Singleton kinds dedupe to the fixed id.
     NSDictionary *translationA = Entry(
         @"translation", @"other-id", kSyncTestNow - 200, @"device-a",
-        @{@"provider" : @"openai"});
+        @{@"provider" : @"openai", @"providers" : @{}});
     NSDictionary *translationB = Entry(
         @"translation", @"translation", kSyncTestNow - 100, @"device-b",
-        @{@"provider" : @"deepseek"});
+        @{@"provider" : @"deepseek", @"providers" : @{}});
     result = LCUpdaterSyncMergeEntries(@[ translationA ],
                                        @[ translationB ], now);
     CHECK(result.entries.count == 1 &&
@@ -425,18 +425,20 @@ static void TestMerge(void) {
 
     long long day = 24 * 60 * 60;
     NSDictionary *expiredTombstone =
-        Tombstone(@"source", @"s3", kSyncTestNow - 91 * day, @"device-b");
-    NSDictionary *ancientLive = Entry(@"source", @"s3", kSyncTestNow - 100 * day,
+        Tombstone(@"source", @"s3", kSyncTestNow - 366 * day, @"device-b");
+    NSDictionary *ancientLive = Entry(@"source", @"s3", kSyncTestNow - 400 * day,
                                       @"device-a", @{@"url" : @"https://y.example"});
     result = LCUpdaterSyncMergeEntries(@[ ancientLive ], @[ expiredTombstone ], now);
     CHECK(result.entries.count == 0 && result.prunedTombstoneCount == 1,
           "expired tombstone pruned without resurrecting older live entry");
 
     NSDictionary *recentTombstone =
-        Tombstone(@"source", @"s4", kSyncTestNow - 89 * day, @"device-b");
+        Tombstone(@"source", @"s4", kSyncTestNow - 364 * day, @"device-b");
     result = LCUpdaterSyncMergeEntries(nil, @[ recentTombstone ], now);
     CHECK(result.entries.count == 1 && result.prunedTombstoneCount == 0,
-          "tombstone inside 90 days kept");
+          "tombstone inside 365 days kept");
+    CHECK(LCUpdaterSyncTombstoneRetention == 365 * day,
+          "tombstone retention pinned at 365 days");
 
     // Clock clamp: remote only.
     NSDictionary *futureRemote = Entry(@"repo", @"r1", kSyncTestNow + 48 * 60 * 60,
@@ -446,12 +448,14 @@ static void TestMerge(void) {
     winner = FindEntry(result.entries, @"repo", @"r1");
     CHECK(result.clockClamped && result.clampedEntryCount == 1,
           "remote clock clamp flagged");
-    CHECK([winner[@"updatedAt"] longLongValue] == kSyncTestNow + 24 * 60 * 60,
-          "remote timestamp clamped to now+24h");
-    CHECK(result.clockClampLimit == kSyncTestNow + 24 * 60 * 60,
+    CHECK([winner[@"updatedAt"] longLongValue] == kSyncTestNow + 60 * 60,
+          "remote timestamp clamped to now+1h");
+    CHECK(result.clockClampLimit == kSyncTestNow + 60 * 60,
           "merge result carries exact clamp limit for readback");
+    CHECK(LCUpdaterSyncMaxClockSkew == 60 * 60,
+          "max clock skew pinned at 1 hour");
 
-    NSDictionary *nearFuture = Entry(@"repo", @"r2", kSyncTestNow + 12 * 60 * 60,
+    NSDictionary *nearFuture = Entry(@"repo", @"r2", kSyncTestNow + 30 * 60,
                                      @"device-b",
                                      @{@"owner" : @"z", @"repo" : @"r2"});
     result = LCUpdaterSyncMergeEntries(nil, @[ nearFuture ], now);
@@ -549,12 +553,14 @@ static void TestSanitize(void) {
     NSDictionary *validValues = @{
         @"source" : @{@"url" : @"https://example.com"},
         @"repo" : @{@"owner" : @"o", @"repo" : @"r"},
-        @"tweakSource" : @{@"kind" : @"direct"},
+        @"tweakSource" : @{@"kind" : @"direct",
+                           @"url" : @"https://example.com/x.dylib"},
         @"binding" : @{@"name" : @"x"},
         @"follow" : @{@"name" : @"x"},
         @"ignored" : @{@"name" : @"x"},
         @"order" : @{@"json" : @[ @"s1" ]},
-        @"translation" : @{@"provider" : @"openai"},
+        @"translation" : @{@"provider" : @"openai",
+                           @"providers" : @{}},
         @"uiPrefs" : @{@"language" : @"en"},
         @"disabledSources" : @{@"key" : @"k"},
     };
@@ -579,12 +585,113 @@ static void TestSanitize(void) {
           "order with non-string ids rejected");
     CHECK(LCUpdaterSyncSanitizedEntry(Entry(
               @"translation", @"translation", kSyncTestNow, @"device-a",
-              @{@"providers" : @{@"openai" : @{@"apiKey" : @42}}})) == nil,
+              @{@"provider" : @"openai",
+                @"providers" : @{@"openai" : @{@"apiKey" : @42}}})) == nil,
           "translation with numeric apiKey rejected");
     CHECK(LCUpdaterSyncSanitizedEntry(Entry(
               @"uiPrefs", @"uiPrefs", kSyncTestNow, @"device-a",
               @{@"archiveKeep" : @"3"})) == nil,
           "uiPrefs with string archiveKeep rejected");
+    // Empty / partial singleton blobs are not states: applying
+    // one would clear the stored layer. Clearing is tombstone.
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"translation", @"translation", kSyncTestNow,
+              @"device-a", @{})) == nil,
+          "empty translation blob rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"translation", @"translation", kSyncTestNow,
+              @"device-a", @{@"enabled" : @YES})) == nil,
+          "partial translation blob rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"uiPrefs", @"uiPrefs", kSyncTestNow, @"device-a",
+              @{})) == nil,
+          "empty uiPrefs blob rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"order", @"order", kSyncTestNow, @"device-a",
+              @{})) == nil,
+          "empty order blob rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"order", @"order", kSyncTestNow, @"device-a",
+              @{@"json" : @[], @"repos" : @[]})) == nil,
+          "all-empty order lists rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"binding", @"com.example.app", kSyncTestNow,
+              @"device-a", @{})) == nil,
+          "empty binding blob rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+              @{@"kind" : @"github"})) == nil,
+          "tweakSource without identity rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+              @{@"kind" : @"github", @"x" : @1})) == nil,
+          "tweakSource with junk second field rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+              @{@"kind" : @"github", @"repo" : @"o/r"})) != nil,
+          "github tweakSource with repo allowed");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"repo", @"../gists", kSyncTestNow, @"device-a",
+              @{@"owner" : @"..", @"repo" : @"gists"})) == nil,
+          "repo owner traversal rejected");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"repo", @"o/r", kSyncTestNow, @"device-a",
+              @{@"owner" : @"o", @"repo" : @"r/../x"})) == nil,
+          "repo name traversal rejected");
+
+    // URL-embedded credentials fail the entry closed, in any
+    // string field: userinfo (any scheme), sensitive query or
+    // fragment parameters, percent-encoded parameter names and
+    // presigned-URL signatures included.
+    for (NSString *url in @[
+             @"https://user:pass@example.com/feed.json",
+             @"https://token@example.com/feed.json",
+             @"ftp://user:pass@example.com/feed.json",
+             @"//user:pass@example.com/feed.json",
+             @" https://user:pass@example.com/feed.json",
+             @"https://example.com/feed.json?access_token=secret",
+             @"https://example.com/feed.json?api%6bey=secret",
+             @"https://example.com/feed.json?api%256bey=secret",
+             @"https://example.com/feed.json#access_token=secret",
+             @"https://example.com/feed.json?X-Amz-Signature=secret",
+             @"https://example.com/feed.json?key=secret",
+             @"https://example.com/feed.json?code=secret",
+             @"https://example.com/feed.json?token=secret;page=2",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"source", @"s1", kSyncTestNow, @"device-a",
+                  @{@"url" : url})) == nil,
+              ([[NSString stringWithFormat:
+                    @"credential URL rejected: %@", url] UTF8String]));
+    }
+    for (NSString *url in @[
+             @"https://example.com/feed.json",
+             @"https://example.com/feed.json?author=me&page=2",
+             @"https://example.com/auth/feed.json",
+             @"https://example.com/feed.json?monkey=1",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"source", @"s1", kSyncTestNow, @"device-a",
+                  @{@"url" : url})) != nil,
+              ([[NSString stringWithFormat:
+                    @"innocent URL allowed: %@", url] UTF8String]));
+    }
+    // The one chosen credential may ride a translation baseURL.
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"translation", @"translation", kSyncTestNow,
+              @"device-a",
+              @{@"provider" : @"custom", @"providers" : @{},
+                @"baseURL" :
+                    @"https://api.example.com/v1?apiKey=sk-live"})) != nil,
+          "translation baseURL apiKey parameter allowed");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"translation", @"translation", kSyncTestNow,
+              @"device-a",
+              @{@"provider" : @"custom", @"providers" : @{},
+                @"baseURL" :
+                    @"https://user:pass@api.example.com/v1"})) == nil,
+          "translation baseURL userinfo rejected");
+
     CHECK(LCUpdaterSyncSanitizedEntry(Entry(
               @"source", @"s1", kSyncTestNow, @"device-a", @1)) == nil,
           "non-dictionary value rejected");

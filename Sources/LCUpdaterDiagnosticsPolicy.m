@@ -721,14 +721,36 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2***");
     // code: <long/mixed value> (JSON or prose), keeping
     // short numeric status codes readable.
+    // Compound names too ("error_code:", "status-code:",
+    // camelCase "errorCode:"): a bare-code pattern missed
+    // them while the settings-key rule dropped them. The
+    // camel prefix is case-sensitive so "decode:"/"barcode:"
+    // (no capital boundary) stay readable, and short numeric
+    // status values (404) stay readable in every form.
     result = LCDiagnosticsReplace(result,
-        @"(\\b[\"']?codes?[\"']?\\s*[:=]\\s*[\"']?)"
+        @"(\\b[\"']?(?:[A-Za-z0-9]+[_-])*codes?[\"']?\\s*[:=]\\s*[\"']?)"
         @"(?=[A-Za-z0-9._-]*[A-Za-z])(?=[A-Za-z0-9._-]*[0-9])"
         @"[A-Za-z0-9._-]{6,}",
         @"$1***");
     result = LCDiagnosticsReplace(result,
-        @"(\\b[\"']?codes?[\"']?\\s*[:=]\\s*[\"']?)[0-9]{6,}",
+        @"(\\b[\"']?(?:[A-Za-z0-9]+[_-])*codes?[\"']?\\s*[:=]\\s*[\"']?)[0-9]{6,}",
         @"$1***");
+    result = LCDiagnosticsReplaceCaseSensitive(result,
+        @"(\\b[\"']?[a-z][A-Za-z0-9]*Codes?[\"']?\\s*[:=]\\s*[\"']?)"
+        @"(?=[A-Za-z0-9._-]*[A-Za-z])(?=[A-Za-z0-9._-]*[0-9])"
+        @"[A-Za-z0-9._-]{6,}",
+        @"$1***");
+    result = LCDiagnosticsReplaceCaseSensitive(result,
+        @"(\\b[\"']?[a-z][A-Za-z0-9]*Codes?[\"']?\\s*[:=]\\s*[\"']?)[0-9]{6,}",
+        @"$1***");
+    // Array values ("tokens": ["a", "b"], "codes": [...]):
+    // the quoted/unquoted passes below stop at the bracket
+    // or first quote and left every element readable.
+    result = LCDiagnosticsReplace(result,
+        [NSString stringWithFormat:
+            @"([\"']?[_-]*(?:%@|codes?)[\"']?\\s*[:=]\\s*)\\[[^\\]]*\\]",
+            name],
+        @"$1[***]");
     // Quoted credential fields, either quote style for the name
     // and the value: "access_token": 'value with spaces'.
     result = LCDiagnosticsReplace(result,
@@ -790,7 +812,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"XSRF|Xsrf|CSRF|Csrf|Key|token|secret|password|passwd|passCode|session|cookie|"
         @"signature|credential|bearer|auth|apiKey|accessKey|privateKey|signingKey|clientSecret|accountKey|"
         @"passphrase|loginCode|smsCode|oneTimeCode|otp|pin|sid|sessid|xsrf|csrf)"
-        @"(?:[A-Z][A-Za-z0-9]*)*[0-9]*";
+        @"(?:[A-Z][A-Za-z0-9]*)*s?[0-9]*";
     result = LCDiagnosticsReplaceCaseSensitive(result,
         [NSString stringWithFormat:
             @"(\\b[\"']?[_-]*%@[\"']?\\s*[:=]\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2",
@@ -952,10 +974,14 @@ static BOOL LCDiagnosticsKeyLooksSecret(NSString *key) {
             @"password", @"passwords", @"passwd", @"pwd",
             @"code", @"codes", @"authentication",
             @"udid", @"unlock", @"verification", @"credential",
-            @"authorization", @"auth", @"session", @"cookie",
-            @"signature", @"sig", @"bearer", @"apikey",
-            @"csrf", @"xsrf", @"passphrase", @"passcode", @"otp",
-            @"pin", @"sid", @"sessid", @"key", @"totp", @"mfa",
+            @"credentials", @"authorization", @"auth",
+            @"session", @"sessions", @"cookie", @"cookies",
+            @"signature", @"signatures", @"sig", @"bearer",
+            @"apikey", @"apikeys",
+            @"csrf", @"xsrf", @"passphrase", @"passphrases",
+            @"passcode", @"passcodes", @"otp", @"otps",
+            @"pin", @"sid", @"sessid", @"key", @"keys",
+            @"totp", @"mfa",
             @"2fa",
             // Concatenated spellings with no component boundary
             // to split on ("ACCESSTOKEN", "licensekey").
@@ -976,8 +1002,10 @@ static BOOL LCDiagnosticsKeyLooksSecret(NSString *key) {
         }
         // A component ending in a credential core with no
         // boundary ("mytoken", "usersecret", "userpassword").
-        for (NSString *core in @[@"token", @"secret", @"password",
-                                 @"passphrase", @"passcode"]) {
+        for (NSString *core in @[@"token", @"tokens", @"secret",
+                                 @"secrets", @"password",
+                                 @"passwords", @"passphrase",
+                                 @"passcode"]) {
             if (component.length > core.length &&
                 [component hasSuffix:core]) {
                 return YES;
@@ -1044,7 +1072,13 @@ static id LCDiagnosticsSanitizedValue(id value, NSUInteger depth,
     }
     if ([value isKindOfClass:[NSDictionary class]]) {
         NSMutableDictionary *entries = [NSMutableDictionary dictionary];
+        NSUInteger scanned = 0;
         for (id key in (NSDictionary *)value) {
+            // Same bound as arrays: a tampered settings tree
+            // must not make every key pay the regex scrub.
+            if (++scanned > 500) {
+                break;
+            }
             if (![key isKindOfClass:[NSString class]] ||
                 LCDiagnosticsKeyLooksSecret(key)) {
                 continue;

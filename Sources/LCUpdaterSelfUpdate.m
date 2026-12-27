@@ -340,11 +340,16 @@ static NSString *LCNormalizeRepo(NSString *input) {
             // Only exact .git suffix: stringByDeletingPathExtension
             // turned my.repo into my (different repo).
             NSString *repoPart = clean[1];
-            if ([repoPart hasSuffix:@".git"]) {
+            if ([repoPart.lowercaseString hasSuffix:@".git"]) {
                 repoPart = [repoPart substringToIndex:repoPart.length - 4];
             }
             candidate = [NSString stringWithFormat:@"%@/%@", clean[0], repoPart];
         }
+    }
+    // Plain owner/repo.git form gets the same suffix strip as
+    // the URL form; owner/my.repo keeps its dot.
+    if ([candidate.lowercaseString hasSuffix:@".git"]) {
+        candidate = [candidate substringToIndex:candidate.length - 4];
     }
     NSArray *parts = [candidate componentsSeparatedByString:@"/"];
     NSRegularExpression *ok = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9._-]+$" options:0 error:nil];
@@ -434,11 +439,18 @@ static NSString *LCNormalizeRepo(NSString *input) {
         return nil;
     }
     // Clamp: a far-future stored date (tamper/clock change)
-    // must not pause checks forever.
+    // must not pause checks forever. Persist the clamped value:
+    // returning now+backoff without storing it recomputes the
+    // cap from the current time on every read, so the pause
+    // would never expire.
     NSDate *cap = [NSDate dateWithTimeIntervalSinceNow:
                        LCUpdaterGitHubRateLimitBackoff];
-    return [(NSDate *)stored compare:cap] == NSOrderedDescending
-        ? cap : stored;
+    if ([(NSDate *)stored compare:cap] == NSOrderedDescending) {
+        [[NSUserDefaults standardUserDefaults] setObject:cap
+            forKey:LCUpdaterGitHubRateLimitedUntilKey];
+        return cap;
+    }
+    return stored;
 }
 
 + (void)noteGitHubRateLimited {
@@ -1128,6 +1140,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // could OOM the host on a hostile/broken response.
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     config.timeoutIntervalForRequest = 30;
+    // Idle timeout alone lets a slow-drip body hold the check
+    // (and its waiters) open indefinitely under the 32 MB cap.
+    config.timeoutIntervalForResource = 120;
     config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
     LCUpdaterCappedDataDelegate *delegate =
         [[LCUpdaterCappedDataDelegate alloc] init];
@@ -1538,7 +1553,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 
 - (BOOL)beginInstallForDestination:(NSString *)destination {
     if (!destination.length) { return NO; }
-    destination = destination.stringByStandardizingPath;
+    destination = destination.stringByStandardizingPath
+        .stringByResolvingSymlinksInPath;
     [_stateLock lock];
     BOOL busy = [_installDestinations containsObject:destination];
     if (!busy) { [_installDestinations addObject:destination]; }
@@ -1547,7 +1563,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 }
 - (void)endInstallForDestination:(NSString *)destination {
     if (!destination.length) { return; }
-    destination = destination.stringByStandardizingPath;
+    destination = destination.stringByStandardizingPath
+        .stringByResolvingSymlinksInPath;
     [_stateLock lock];
     [_installDestinations removeObject:destination];
     [_stateLock unlock];
@@ -1561,9 +1578,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     __block NSString *installDestination = nil;
     __block BOOL installReleased = NO;
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
-        if (installDestination && !installReleased) {
-            installReleased = YES;
-            [self endInstallForDestination:installDestination];
+        // done can fire from the download queue and the main
+        // queue; releasing twice could drop a later install's
+        // claim on the same destination.
+        @synchronized (self) {
+            if (installDestination && !installReleased) {
+                installReleased = YES;
+                [self endInstallForDestination:installDestination];
+            }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -1631,19 +1653,44 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     // asset with its own self-consistent digest. URLs must
     // belong to the fixed repo for the current channel,
     // prerelease only on beta/dev, isNewer recomputed.
+    NSInteger channel = LCUpdaterSelfUpdateChannel();
     {
-        NSInteger channel = LCUpdaterSelfUpdateChannel();
         NSString *expectedRepo = channel == 2
             ? LCUpdaterDevRepo : LCUpdaterSelfUpdateDefaultRepo;
+        // The browser URL is required, not optional: it is the
+        // only URL that names the release tag and asset, so it
+        // binds the offer's version to the bytes. An api-only
+        // offer (persisted copy whose browser URL was dropped
+        // as invalid) could point at an old release's asset
+        // with a self-consistent digest under a newer version
+        // label — a silent downgrade. Fail closed; a recheck
+        // restores both URLs.
         BOOL bound = LCUpdaterSelfUpdateVersionIsNewer(
             self.installedVersion, info.version) &&
-            (!info.isPrerelease || channel > 0);
+            (!info.isPrerelease || channel > 0) &&
+            info.browserDownloadURL != nil;
         for (NSURL *candidate in
              @[info.apiAssetURL ?: [NSURL new],
                info.browserDownloadURL ?: [NSURL new]]) {
             if (!candidate.host.length) { continue; }
-            if (candidate.user.length || candidate.password.length ||
+            if (![candidate.scheme.lowercaseString
+                    isEqualToString:@"https"] ||
+                (candidate.port &&
+                 candidate.port.integerValue != 443) ||
+                candidate.user.length || candidate.password.length ||
                 candidate.query.length || candidate.fragment.length) {
+                bound = NO;
+                break;
+            }
+            // Encoded separators/dot-segments must not smuggle
+            // the path out of the bound repo after the prefix
+            // check (…/download/%2e%2e%2fOtherRepo/…).
+            NSString *encodedPath =
+                candidate.percentEncodedPath.lowercaseString ?: @"";
+            if ([encodedPath containsString:@"%2f"] ||
+                [encodedPath containsString:@"%5c"] ||
+                [encodedPath containsString:@"%2e"] ||
+                [encodedPath containsString:@"\\"]) {
                 bound = NO;
                 break;
             }
@@ -1660,10 +1707,26 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                             invertedSet]].location == NSNotFound;
             } else if ([candidate.host.lowercaseString
                            isEqualToString:@"github.com"]) {
-                NSString *prefix = [NSString stringWithFormat:
-                    @"/%@/releases/download/", expectedRepo];
-                bound = bound && [path hasPrefix:prefix] &&
-                    [path.lowercaseString hasSuffix:@".dylib"];
+                // /owner/repo/releases/download/<tag>/LCAppUpdater.dylib
+                // with the tag matching the offer: repo prefix
+                // alone still allowed any older release.
+                NSArray<NSString *> *segments =
+                    [path componentsSeparatedByString:@"/"];
+                NSArray<NSString *> *repoParts =
+                    [expectedRepo componentsSeparatedByString:@"/"];
+                NSString *tag = segments.count == 7 ? segments[5] : @"";
+                bound = bound && segments.count == 7 &&
+                    [segments[1] isEqualToString:repoParts[0]] &&
+                    [segments[2] isEqualToString:repoParts[1]] &&
+                    [segments[3] isEqualToString:@"releases"] &&
+                    [segments[4] isEqualToString:@"download"] &&
+                    [segments[6] isEqualToString:@"LCAppUpdater.dylib"] &&
+                    tag.length &&
+                    ([tag isEqualToString:info.tagName ?: @""] ||
+                     [tag isEqualToString:info.version ?: @""] ||
+                     [tag isEqualToString:
+                         [@"v" stringByAppendingString:
+                             info.version ?: @""]]);
             } else {
                 bound = NO;
             }
@@ -1674,7 +1737,17 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             return;
         }
     }
-    NSURL *assetURL = info.apiAssetURL ?: info.browserDownloadURL;
+    // Public channels download through the tag-bound browser
+    // URL: the api asset URL names no tag, so preferring it
+    // would re-open the old-asset swap the binding just closed
+    // (api URL of an old asset + browser URL of the new tag).
+    // The private dev repo needs the api URL for token auth;
+    // there the browser tag check still binds the offer, and
+    // the residual api/browser mismatch needs a tampered
+    // defaults entry on the owner's own device.
+    NSURL *assetURL = channel == 2 && info.apiAssetURL
+        ? info.apiAssetURL
+        : info.browserDownloadURL;
     {
         NSString *host = assetURL.host.lowercaseString;
         BOOL githubHost = [host isEqualToString:@"github.com"] ||
@@ -1687,7 +1760,8 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             return;
         }
     }
-    NSString *accept = info.apiAssetURL ? @"application/octet-stream" : @"*/*";
+    NSString *accept = assetURL == info.apiAssetURL
+        ? @"application/octet-stream" : @"*/*";
     NSURLRequest *request = [self requestForURL:assetURL accept:accept];
     // 1.5.7: download task (not a data task) so the UI gets real progress.
     // Same ephemeral config as _session, same redirector, so the token
@@ -1801,9 +1875,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
               completion:(void (^)(BOOL, NSString *, BOOL))completion {
     __block BOOL installReleased = YES; // until claim acquired
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
-        if (!installReleased) {
-            installReleased = YES;
-            [self endInstallForDestination:destination];
+        @synchronized (self) {
+            if (!installReleased) {
+                installReleased = YES;
+                [self endInstallForDestination:destination];
+            }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {

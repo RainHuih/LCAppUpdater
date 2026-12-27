@@ -184,13 +184,43 @@ BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
 - (NSString *)fullName {
     return [NSString stringWithFormat:@"%@/%@", self.owner ?: @"", self.repo ?: @""];
 }
+/// One path component, percent-encoded. URLPathAllowed
+/// alone leaves "/" intact, so a crafted owner "x/y" would
+/// splice an extra segment into the URL; an all-dots
+/// component ("." / "..") would be normalized away by URL
+/// resolution, so its dots are encoded too.
+static NSString *LCEncodedRepoPathComponent(NSString *value) {
+    NSString *text = value ?: @"";
+    if ([text isEqualToString:@"."] ||
+        [text isEqualToString:@".."]) {
+        return [text stringByReplacingOccurrencesOfString:@"."
+                                               withString:@"%2E"];
+    }
+    NSMutableCharacterSet *allowed =
+        [[NSCharacterSet URLPathAllowedCharacterSet] mutableCopy];
+    [allowed removeCharactersInString:@"/"];
+    return [text stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+}
+
+/// Truncate without splitting a composed character
+/// sequence (a lone surrogate half breaks plist/defaults
+/// serialization and renders as replacement glyphs).
+static NSString *LCTruncatedString(NSString *value,
+                                   NSUInteger maxLength) {
+    if (value.length <= maxLength) {
+        return value;
+    }
+    NSRange range = [value
+        rangeOfComposedCharacterSequencesForRange:
+            NSMakeRange(0, maxLength)];
+    return [value substringWithRange:range];
+}
+
 - (NSURL *)pageURL {
-    NSCharacterSet *allowed =
-        [NSCharacterSet URLPathAllowedCharacterSet];
     return [NSURL URLWithString:[NSString stringWithFormat:
         @"https://github.com/%@/%@",
-        [self.owner ?: @"" stringByAddingPercentEncodingWithAllowedCharacters:allowed],
-        [self.repo ?: @"" stringByAddingPercentEncodingWithAllowedCharacters:allowed]]];
+        LCEncodedRepoPathComponent(self.owner),
+        LCEncodedRepoPathComponent(self.repo)]];
 }
 - (NSDictionary *)dictionaryValue {
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
@@ -215,33 +245,41 @@ BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
     }
     NSString *owner = LCSafeString(d[@"owner"]);
     NSString *repo = LCSafeString(d[@"repo"]);
-    // Stored/synced dictionaries are untrusted input: apply
-    // the same charset rules as parseInput so a crafted
-    // owner like "x/../../user" cannot splice a different
-    // api.github.com endpoint into token-bearing requests
-    // (global review 2026-12-26).
-    NSString *validatedOwner = nil;
-    NSString *validatedRepo = nil;
-    if (![self parseInput:[NSString stringWithFormat:@"%@/%@",
-                              owner ?: @"", repo ?: @""]
-                    owner:&validatedOwner
-                     repo:&validatedRepo] ||
-        ![validatedOwner isEqualToString:owner] ||
-        ![validatedRepo isEqualToString:repo]) {
-        return nil;
-    }
-    if (owner.length > 39 || repo.length > 100) {
+    // Stored/synced dictionaries are untrusted input: a
+    // crafted owner like "x/../../user" must not splice a
+    // different api.github.com endpoint into token-bearing
+    // requests (global review 2026-12-26). Validate the
+    // components directly, NOT via a parseInput round-trip:
+    // parseInput is user-input parsing (it strips a ".git"
+    // clone suffix and rejects ".json" names), so the
+    // round-trip silently dropped legitimately stored
+    // repos literally named "foo.git" / "foo.json" (added
+    // via search/API) on every reload. GitHub caps owner
+    // at 39 and repo at 100 characters.
+    NSCharacterSet *invalid = [[NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            @"abcdefghijklmnopqrstuvwxyz0123456789.-_"]
+        invertedSet];
+    if (owner.length == 0 || owner.length > 39 ||
+        repo.length == 0 || repo.length > 100 ||
+        [owner isEqualToString:@"."] ||
+        [owner isEqualToString:@".."] ||
+        [repo isEqualToString:@"."] ||
+        [repo isEqualToString:@".."] ||
+        [owner rangeOfCharacterFromSet:invalid].location !=
+            NSNotFound ||
+        [repo rangeOfCharacterFromSet:invalid].location !=
+            NSNotFound) {
         return nil;
     }
     LCGitHubRepo *item = [[LCGitHubRepo alloc] init];
     item.owner = owner;
     item.repo = repo;
-    NSString *bundleID = LCSafeString(d[@"bundleIdentifier"]);
-    item.bundleIdentifier = bundleID.length > 256
-        ? [bundleID substringToIndex:256] : bundleID;
-    NSString *displayName = LCSafeString(d[@"displayName"]);
-    item.displayName = displayName.length > 256
-        ? [displayName substringToIndex:256] : displayName;
+    item.bundleIdentifier =
+        LCTruncatedString(LCSafeString(d[@"bundleIdentifier"]), 256);
+    item.displayName =
+        LCTruncatedString(LCSafeString(d[@"displayName"]), 256);
     return item;
 }
 + (BOOL)parseInput:(NSString *)input owner:(NSString **)owner repo:(NSString **)repo {

@@ -17,6 +17,40 @@ static NSString *LCBatchHashMarker(NSString *value) {
     return [@"sha256:" stringByAppendingString:hex];
 }
 
+/// An already-hashed identity marker ("sha256:<64 hex>"),
+/// normalized to lowercase hex, or nil. Canonical keys are
+/// re-cleaned by the alias policy (stored key fields), so a
+/// marker must ride through untouched: hashing it again made
+/// every query/userinfo source stop matching its own record.
+static NSString *LCBatchExistingHashMarker(NSString *value) {
+    if (![value hasPrefix:@"sha256:"] ||
+        value.length != @"sha256:".length + 64) {
+        return nil;
+    }
+    NSString *hex = [value substringFromIndex:@"sha256:".length];
+    NSCharacterSet *nonHex = [[NSCharacterSet
+        characterSetWithCharactersInString:
+            @"0123456789abcdefABCDEF"] invertedSet];
+    if ([hex rangeOfCharacterFromSet:nonHex].location !=
+        NSNotFound) {
+        return nil;
+    }
+    return [@"sha256:" stringByAppendingString:hex.lowercaseString];
+}
+
+/// Marker for a normalized query: a query that already is
+/// exactly the marker form ("q=sha256:<hex>") keeps it.
+static NSString *LCBatchQueryHashMarker(NSString *query) {
+    if ([query hasPrefix:@"q="]) {
+        NSString *existing = LCBatchExistingHashMarker(
+            [query substringFromIndex:2]);
+        if (existing) {
+            return existing;
+        }
+    }
+    return LCBatchHashMarker(query);
+}
+
 NSString * const LCUpdaterSourceEntryKindKey = @"kind";
 NSString * const LCUpdaterSourceEntryValueKey = @"value";
 NSString * const LCUpdaterSourceEntryKeyKey = @"key";
@@ -316,7 +350,8 @@ static NSString *LCBatchNormalizedQuery(NSString *query) {
     return [items componentsJoinedByString:@"&"];
 }
 
-NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
+static NSString *LCBatchCanonicalJSONSourceKey(NSString *value,
+                                                NSUInteger depth) {
     NSString *text = LCBatchTrimmed(value);
     if (text.length == 0) {
         return nil;
@@ -362,7 +397,9 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
         components.percentEncodedQuery.length == 0 &&
         !LCBatchHasUserinfo(components) &&
         !LCBatchHasNonDefaultPort(components, scheme)) {
-        NSString *inner = LCUpdaterCanonicalJSONSourceKey(embedded);
+        NSString *inner = depth < 4
+            ? LCBatchCanonicalJSONSourceKey(embedded, depth + 1)
+            : nil;
         if (inner.length) {
             return inner;
         }
@@ -381,7 +418,7 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
             LCBatchNormalizedQuery(components.percentEncodedQuery);
         if (query.length) {
             return [NSString stringWithFormat:@"json:%@?q=%@",
-                rawKey, LCBatchHashMarker(query)];
+                rawKey, LCBatchQueryHashMarker(query)];
         }
         return [@"json:" stringByAppendingString:rawKey];
     }
@@ -391,7 +428,12 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
         segments = @[segments[0].lowercaseString,
                      segments[1].lowercaseString];
     }
-    NSMutableString *key = [NSMutableString stringWithString:@"json:https://"];
+    // Default-port spellings merge onto https; a non-default
+    // port is a distinct endpoint and keeps its own scheme
+    // (http://host:8080 must not merge with https://host:8080).
+    BOOL nonDefaultPort = LCBatchHasNonDefaultPort(components, scheme);
+    NSMutableString *key = [NSMutableString stringWithFormat:
+        @"json:%@://", nonDefaultPort ? scheme : @"https"];
     NSString *user = components.percentEncodedUser;
     NSString *password = components.percentEncodedPassword;
     if (user.length || password.length) {
@@ -402,10 +444,12 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
                   LCBatchNormalizedPercentEncoding(user ?: @"", NO),
                   LCBatchNormalizedPercentEncoding(password, NO)]
             : LCBatchNormalizedPercentEncoding(user ?: @"", NO);
-        [key appendFormat:@"%@@", LCBatchHashMarker(userinfo)];
+        [key appendFormat:@"%@@",
+            LCBatchExistingHashMarker(userinfo) ?:
+                LCBatchHashMarker(userinfo)];
     }
     [key appendString:host];
-    if (LCBatchHasNonDefaultPort(components, scheme)) {
+    if (nonDefaultPort) {
         [key appendFormat:@":%ld", (long)components.port.integerValue];
     }
     if (segments.count) {
@@ -414,9 +458,13 @@ NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
     NSString *query =
         LCBatchNormalizedQuery(components.percentEncodedQuery);
     if (query.length) {
-        [key appendFormat:@"?q=%@", LCBatchHashMarker(query)];
+        [key appendFormat:@"?q=%@", LCBatchQueryHashMarker(query)];
     }
     return key;
+}
+
+NSString *LCUpdaterCanonicalJSONSourceKey(NSString *value) {
+    return LCBatchCanonicalJSONSourceKey(value, 0);
 }
 
 /// Survivor preference among duplicate spellings of one source:
@@ -672,7 +720,8 @@ BOOL LCUpdaterJSONSourceIsConfigured(NSString *urlString,
 
 static void LCBatchCollectJSONValue(id value,
                                     NSMutableArray *entries,
-                                    NSUInteger *invalidCount);
+                                    NSUInteger *invalidCount,
+                                    NSUInteger depth);
 
 static void LCBatchCollectJSONString(NSString *text,
                                      NSMutableArray *entries,
@@ -687,7 +736,8 @@ static void LCBatchCollectJSONString(NSString *text,
 
 static void LCBatchCollectJSONDictionary(NSDictionary *dict,
                                          NSMutableArray *entries,
-                                         NSUInteger *invalidCount) {
+                                         NSUInteger *invalidCount,
+                                         NSUInteger depth) {
     // Container shapes first: {sources: [...]}, this plugin's config
     // backup {preferences: {LCAltStoreSourceURLs: [...],
     // LCAppUpdaterGitHubRepos: [{owner, repo}, …]}}, etc.
@@ -702,13 +752,15 @@ static void LCBatchCollectJSONDictionary(NSDictionary *dict,
         if ([value isKindOfClass:[NSArray class]]) {
             sawContainer = YES;
             for (id item in (NSArray *)value) {
-                LCBatchCollectJSONValue(item, entries, invalidCount);
+                LCBatchCollectJSONValue(item, entries, invalidCount,
+                                        depth + 1);
             }
         }
     }
     if ([dict[@"preferences"] isKindOfClass:[NSDictionary class]]) {
         sawContainer = YES;
-        LCBatchCollectJSONDictionary(dict[@"preferences"], entries, invalidCount);
+        LCBatchCollectJSONDictionary(dict[@"preferences"], entries,
+                                     invalidCount, depth + 1);
     }
     if (sawContainer) {
         return;
@@ -743,15 +795,24 @@ static void LCBatchCollectJSONDictionary(NSDictionary *dict,
 
 static void LCBatchCollectJSONValue(id value,
                                     NSMutableArray *entries,
-                                    NSUInteger *invalidCount) {
+                                    NSUInteger *invalidCount,
+                                    NSUInteger depth) {
+    // Pasted JSON nesting is attacker-controlled; unbounded
+    // recursion here was a stack-overflow on a crafted list.
+    if (depth > 32) {
+        (*invalidCount)++;
+        return;
+    }
     if ([value isKindOfClass:[NSArray class]]) {
         for (id item in (NSArray *)value) {
-            LCBatchCollectJSONValue(item, entries, invalidCount);
+            LCBatchCollectJSONValue(item, entries, invalidCount,
+                                        depth + 1);
         }
     } else if ([value isKindOfClass:[NSString class]]) {
         LCBatchCollectJSONString(value, entries, invalidCount);
     } else if ([value isKindOfClass:[NSDictionary class]]) {
-        LCBatchCollectJSONDictionary(value, entries, invalidCount);
+        LCBatchCollectJSONDictionary(value, entries, invalidCount,
+                                     depth + 1);
     } else if (value && ![value isKindOfClass:[NSNull class]]) {
         (*invalidCount)++;
     }
@@ -774,7 +835,7 @@ LCUpdaterSourceListParseResult *LCUpdaterParseSourceListText(NSString *text) {
             options:0 error:nil];
         if ([json isKindOfClass:[NSArray class]] ||
             [json isKindOfClass:[NSDictionary class]]) {
-            LCBatchCollectJSONValue(json, entries, &invalid);
+            LCBatchCollectJSONValue(json, entries, &invalid, 0);
             result.entries = entries;
             result.invalidCount = invalid;
             return result;
@@ -1015,7 +1076,14 @@ NSString *LCUpdaterUpdateSetFingerprint(NSArray<NSString *> *identifiers) {
     }
     NSArray<NSString *> *sorted =
         [unique.allObjects sortedArrayUsingSelector:@selector(compare:)];
-    return [sorted componentsJoinedByString:@"\n"];
+    // Length-prefixed: a newline join let {"a\nb"} collide
+    // with {"a", "b"} and suppress a real notification.
+    NSMutableString *fingerprint = [NSMutableString string];
+    for (NSString *identifier in sorted) {
+        [fingerprint appendFormat:@"%lu:%@",
+            (unsigned long)identifier.length, identifier];
+    }
+    return fingerprint;
 }
 
 BOOL LCUpdaterShouldNotifyUpdateSet(BOOL enabled,

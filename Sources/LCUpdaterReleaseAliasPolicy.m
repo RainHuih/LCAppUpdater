@@ -16,6 +16,27 @@ static NSString *LCUpdaterAliasHashMarker(NSString *value) {
     return [@"sha256:" stringByAppendingString:hex];
 }
 
+/// Already-hashed marker ("sha256:<64 hex>") normalized, or
+/// nil. Stored alias/tombstone key fields are re-cleaned on
+/// every lookup, so a marker must ride through untouched —
+/// hashing it again broke matching for every query/userinfo
+/// source (and deleted its own alias on declared-match).
+static NSString *LCUpdaterAliasExistingHashMarker(NSString *value) {
+    if (![value hasPrefix:@"sha256:"] ||
+        value.length != @"sha256:".length + 64) {
+        return nil;
+    }
+    NSString *hex = [value substringFromIndex:@"sha256:".length];
+    NSCharacterSet *nonHex = [[NSCharacterSet
+        characterSetWithCharactersInString:
+            @"0123456789abcdefABCDEF"] invertedSet];
+    if ([hex rangeOfCharacterFromSet:nonHex].location !=
+        NSNotFound) {
+        return nil;
+    }
+    return [@"sha256:" stringByAppendingString:hex.lowercaseString];
+}
+
 static const NSTimeInterval LCUpdaterReleaseAliasLifetime =
     100 * 365.25 * 24 * 60 * 60; // effectively permanent: expiry reintroduced #32
 
@@ -149,6 +170,61 @@ static NSString *LCUpdaterAliasCleanSourceKeyLegacy(
     }
     return trimmed.length ? trimmed : nil;
 }
+/// Normalized query mirroring LCUpdaterCanonicalJSONSourceKey:
+/// items percent-normalized, sorted only when every key is
+/// unique (repeated-key order can be significant). Without
+/// this, ?b=2&a=1 and ?a=1&b=2 keyed alike for source dedupe
+/// but differently here, so the alias stopped matching after
+/// duplicate sources merged into the surviving spelling.
+static NSString *LCUpdaterAliasNormalizedQuery(NSString *query) {
+    if (!query.length) {
+        return nil;
+    }
+    NSMutableArray<NSString *> *items = [NSMutableArray array];
+    NSMutableSet<NSString *> *keys = [NSMutableSet set];
+    BOOL repeatedKey = NO;
+    for (NSString *item in [query componentsSeparatedByString:@"&"]) {
+        if (!item.length) {
+            continue;
+        }
+        NSString *normalized =
+            LCUpdaterAliasPercentNormalize(item, NO);
+        NSString *key = [normalized componentsSeparatedByString:@"="]
+            .firstObject ?: @"";
+        if ([keys containsObject:key]) {
+            repeatedKey = YES;
+        }
+        [keys addObject:key];
+        [items addObject:normalized];
+    }
+    if (!items.count) {
+        return nil;
+    }
+    if (!repeatedKey) {
+        [items sortUsingSelector:@selector(compare:)];
+    }
+    return [items componentsJoinedByString:@"&"];
+}
+
+/// "?q=sha256:<hex>" suffix for a raw query, or @"" when the
+/// query carries nothing. An already-marker query keeps its
+/// marker (idempotent re-clean of a stored key field).
+static NSString *LCUpdaterAliasQuerySuffix(NSString *query) {
+    NSString *normalized = LCUpdaterAliasNormalizedQuery(query);
+    if (!normalized.length) {
+        return @"";
+    }
+    if ([normalized hasPrefix:@"q="]) {
+        NSString *existing = LCUpdaterAliasExistingHashMarker(
+            [normalized substringFromIndex:2]);
+        if (existing) {
+            return [@"?q=" stringByAppendingString:existing];
+        }
+    }
+    return [@"?q=" stringByAppendingString:
+        LCUpdaterAliasHashMarker(normalized)];
+}
+
 /// JSON source-key spelling normalization, mirroring the
 /// equivalence source-list dedupe already applies
 /// (LCUpdaterCanonicalJSONSourceKey): http/https, www,
@@ -159,7 +235,8 @@ static NSString *LCUpdaterAliasCleanSourceKeyLegacy(
 /// Query/userinfo identity markers from canonicalization
 /// ride through untouched; a non-default port keeps its
 /// original scheme (a distinct endpoint, not a spelling).
-static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
+static NSString *LCUpdaterAliasCleanSourceKeyDepth(
+    NSString *sourceKey, NSUInteger depth) {
     NSString *trimmed = LCUpdaterAliasCleanField(sourceKey);
     if (!trimmed.length) return nil;
     if ([trimmed.lowercaseString hasPrefix:@"gh:"]) {
@@ -179,6 +256,14 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
     if (![scheme isEqualToString:@"http"] &&
         ![scheme isEqualToString:@"https"]) {
         return LCUpdaterAliasCleanSourceKeyLegacy(trimmed);
+    }
+    // Fragment is never identity (canonical key drops it);
+    // keeping it split one source into per-fragment aliases
+    // and could carry a credential into the persisted key.
+    NSRange fragment = [trimmed rangeOfString:@"#"];
+    if (fragment.location != NSNotFound &&
+        fragment.location > NSMaxRange(schemeSep)) {
+        trimmed = [trimmed substringToIndex:fragment.location];
     }
     NSString *rest =
         [trimmed substringFromIndex:NSMaxRange(schemeSep)];
@@ -235,6 +320,12 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
     if (!host.length) {
         return LCUpdaterAliasCleanSourceKeyLegacy(trimmed);
     }
+    // www. drops before raw/jsDelivr detection, mirroring
+    // canonical dedupe (www.cdn.jsdelivr.net/gh/… is the
+    // same raw file, not a distinct generic host).
+    if ([host hasPrefix:@"www."]) {
+        host = [host substringFromIndex:4];
+    }
     BOOL defaultPort = !port.length ||
         ([scheme isEqualToString:@"http"] &&
          [port isEqualToString:@"80"]) ||
@@ -249,7 +340,9 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
     if (([embeddedLower hasPrefix:@"http://"] ||
          [embeddedLower hasPrefix:@"https://"]) &&
         !query.length && !userinfo.length && defaultPort) {
-        return LCUpdaterAliasCleanSourceKey(embedded);
+        return depth < 4
+            ? LCUpdaterAliasCleanSourceKeyDepth(embedded, depth + 1)
+            : LCUpdaterAliasCleanSourceKeyLegacy(trimmed);
     }
     // GitHub-raw spellings -> raw.githubusercontent.com form.
     NSMutableArray<NSString *> *segments = [NSMutableArray array];
@@ -323,22 +416,24 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
             @"https://raw.githubusercontent.com/%@/%@/%@",
             rawOwner.lowercaseString, rawRepo.lowercaseString,
             [rawRest componentsJoinedByString:@"/"]];
-        if (query.length) {
-            [key appendFormat:@"?q=%@",
-                LCUpdaterAliasHashMarker(
-                    LCUpdaterAliasPercentNormalize(query, NO))];
-        }
+        [key appendString:LCUpdaterAliasQuerySuffix(query)];
         return key;
     }
-    if ([host hasPrefix:@"www."]) {
-        host = [host substringFromIndex:4];
+    // Bare github.com/owner/repo: case-insensitive like
+    // canonical dedupe.
+    if ([host isEqualToString:@"github.com"] &&
+        segments.count == 2) {
+        segments = [@[segments[0].lowercaseString,
+                      segments[1].lowercaseString] mutableCopy];
     }
     NSMutableString *key = [NSMutableString stringWithFormat:
         @"%@://", defaultPort ? @"https" : scheme];
     if (userinfo.length) {
+        NSString *normalizedUserinfo =
+            LCUpdaterAliasPercentNormalize(userinfo, NO);
         [key appendFormat:@"%@@",
-            LCUpdaterAliasHashMarker(
-                LCUpdaterAliasPercentNormalize(userinfo, NO))];
+            LCUpdaterAliasExistingHashMarker(normalizedUserinfo) ?:
+                LCUpdaterAliasHashMarker(normalizedUserinfo)];
     }
     [key appendString:host];
     if (!defaultPort && port.length) {
@@ -348,12 +443,11 @@ static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
         [key appendFormat:@"/%@",
             [segments componentsJoinedByString:@"/"]];
     }
-    if (query.length) {
-        [key appendFormat:@"?q=%@",
-            LCUpdaterAliasHashMarker(
-                LCUpdaterAliasPercentNormalize(query, NO))];
-    }
+    [key appendString:LCUpdaterAliasQuerySuffix(query)];
     return key;
+}
+static NSString *LCUpdaterAliasCleanSourceKey(NSString *sourceKey) {
+    return LCUpdaterAliasCleanSourceKeyDepth(sourceKey, 0);
 }
 NSString *LCUpdaterReleaseAliasNormalizedSourceKey(
     NSString *sourceKey) {
@@ -1411,25 +1505,83 @@ void LCUpdaterRestoreInstalledReleaseAliasStore(
     }
     if (!value) {
         // Absent-key sentinel: remove under the store lock.
+        // Post only on an actual change, like every other
+        // store mutation: an unconditional bump made a
+        // no-op restore invalidate every generation cache
+        // and refresh snapshot classification for nothing.
+        BOOL changed = NO;
         @synchronized (LCUpdaterAliasStoreLock()) {
+            changed = LCUpdaterStoredAliasDictionary(key) != nil;
             [[NSUserDefaults standardUserDefaults]
                 removeObjectForKey:key];
         }
-        LCUpdaterPostInstalledReleaseAliasDidChange();
+        if (changed) {
+            LCUpdaterPostInstalledReleaseAliasDidChange();
+        }
         return;
     }
     if (![value isKindOfClass:[NSDictionary class]]) {
         return;
     }
+    // Sanitize before it lands in defaults: a restored
+    // backup is untrusted input. Non-string keys make
+    // NSUserDefaults raise; non-plist / oversized values
+    // bloat every whole-dictionary read. Records are
+    // {string: string|number} (<=16 fields), tombstones
+    // are bare numbers; anything else drops.
+    NSMutableDictionary *sanitized = [NSMutableDictionary dictionary];
+    for (id entryKey in value) {
+        if (![entryKey isKindOfClass:[NSString class]] ||
+            [(NSString *)entryKey length] == 0 ||
+            [(NSString *)entryKey length] > 4096) {
+            continue;
+        }
+        id entry = value[entryKey];
+        if ([entry isKindOfClass:[NSNumber class]]) {
+            sanitized[entryKey] = entry;
+        } else if ([entry isKindOfClass:[NSDictionary class]] &&
+                   [(NSDictionary *)entry count] <= 16) {
+            NSMutableDictionary *record =
+                [NSMutableDictionary dictionary];
+            BOOL valid = YES;
+            for (id field in (NSDictionary *)entry) {
+                id fieldValue = ((NSDictionary *)entry)[field];
+                if (![field isKindOfClass:[NSString class]] ||
+                    [(NSString *)field length] > 128 ||
+                    (![fieldValue isKindOfClass:[NSString class]] &&
+                     ![fieldValue isKindOfClass:[NSNumber class]]) ||
+                    ([fieldValue isKindOfClass:[NSString class]] &&
+                     [(NSString *)fieldValue length] > 4096)) {
+                    valid = NO;
+                    break;
+                }
+                record[field] = fieldValue;
+            }
+            if (valid) {
+                sanitized[entryKey] = [record copy];
+            }
+        }
+    }
     // Restored store obeys the same 200-record write cap
     // as recording (newest kept, one sort), instead of
     // landing raw and only shrinking on the next record.
-    NSMutableDictionary *capped = [value mutableCopy];
-    LCUpdaterAliasEvictOldestToCap(capped, 200, nil);
+    LCUpdaterAliasEvictOldestToCap(sanitized, 200, nil);
+    BOOL changed = NO;
     @synchronized (LCUpdaterAliasStoreLock()) {
-        [[NSUserDefaults standardUserDefaults] setObject:capped
-                                                  forKey:key];
+        NSDictionary *previous =
+            LCUpdaterStoredAliasDictionary(key);
+        changed = ![sanitized isEqualToDictionary:previous ?: @{}];
+        if (sanitized.count) {
+            [[NSUserDefaults standardUserDefaults]
+                setObject:sanitized forKey:key];
+        } else {
+            [[NSUserDefaults standardUserDefaults]
+                removeObjectForKey:key];
+        }
     }
-    // Restore must invalidate generation-keyed read caches.
-    LCUpdaterPostInstalledReleaseAliasDidChange();
+    // Restore must invalidate generation-keyed read caches
+    // when it actually changed the store.
+    if (changed) {
+        LCUpdaterPostInstalledReleaseAliasDidChange();
+    }
 }

@@ -147,10 +147,12 @@ FOUNDATION_EXPORT NSString * _Nullable LCUpdaterStorageDuplicateGroupKey(
     NSString * _Nullable version);
 
 /// Summary for a plain category (downloaded IPAs, tweak backups,
-/// caches): eligible = unprotected. Duplicate paths (any spelling)
-/// count once with protection merged — a protected listing of a
-/// path protects it however the copies are ordered; negative
-/// sizes clamp to 0; items without a path are ignored.
+/// caches): eligible = unprotected. Duplicate paths (standardized
+/// or case-variant spellings) count once with protection merged —
+/// a protected listing of a path protects it however the copies
+/// are ordered, and listings that disagree on size/date/identity
+/// protect it too; negative sizes clamp to 0; items without a
+/// path are ignored.
 FOUNDATION_EXPORT LCUpdaterStorageSummary *LCUpdaterStorageCategorySummary(
     NSArray<LCUpdaterStorageItem *> * _Nullable items);
 

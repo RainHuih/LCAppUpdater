@@ -116,6 +116,14 @@ static __weak UIWindow *LCUpdaterCapsuleTopWindow;
 static CGSize LCUpdaterCapsuleTopWindowSize;
 static BOOL LCUpdaterCapsuleTopPublisherVisible;
 static BOOL LCUpdaterTabCapsuleScrollHidden;
+/// Set when the published top is cleared (modal / dismiss /
+/// detach / dealloc): the capsule may still be registered
+/// behind a sheet, but toast anchoring must fall back to
+/// the no-capsule spot (-120), not the interim -188 that
+/// means "registered, first publish pending". Cleared by
+/// the next publish only — layout re-registration while
+/// covered must not resurrect the interim anchor.
+static BOOL LCUpdaterCapsuleAnchorSuppressed;
 
 static void LCUpdaterUnregisterTabCapsuleView(UIView *view) {
     if (!view) { return; }
@@ -178,6 +186,7 @@ static void LCUpdaterPublishCapsuleTopWindowY(
              topWindowY) > 0.5 ||
         !LCUpdaterCapsuleTopPublisherVisible;
     LCUpdaterPublishedCapsuleTopWindowY = topWindowY;
+    LCUpdaterCapsuleAnchorSuppressed = NO;
     LCUpdaterCapsuleTopPublisher = publisher;
     LCUpdaterCapsuleTopWindow = window;
     LCUpdaterCapsuleTopWindowSize = size;
@@ -205,6 +214,7 @@ static void LCUpdaterClearCapsuleTop(id publisher,
                      reason,
                      LCUpdaterPublishedCapsuleTopWindowY);
         LCUpdaterPublishedCapsuleTopWindowY = NAN;
+        LCUpdaterCapsuleAnchorSuppressed = YES;
         LCUpdaterCapsuleTopPublisher = nil;
         LCUpdaterCapsuleTopWindow = nil;
         LCUpdaterCapsuleTopWindowSize = CGSizeZero;
@@ -244,7 +254,8 @@ LCUpdaterCapsuleAnchorSourceForHostView(UIView *hostView) {
         isfinite(LCUpdaterPublishedCapsuleTopWindowY),
         LCUpdaterCapsuleTopPublisherVisible, sameWindow,
         sameSize,
-        LCUpdaterRegisteredTabCapsuleViews.count > 0);
+        LCUpdaterRegisteredTabCapsuleViews.count > 0 &&
+            !LCUpdaterCapsuleAnchorSuppressed);
 }
 static NSString *LCUpdaterCapsuleAnchorSourceName(
     LCUpdaterTabCapsuleAnchorSource source) {
@@ -640,7 +651,8 @@ CGFloat LCUpdaterToastBottomConstantForHostView(UIView *hostView) {
         source == LCUpdaterTabCapsuleAnchorSourcePublished ||
         source == LCUpdaterTabCapsuleAnchorSourceRetained;
     BOOL available = usable ||
-        LCUpdaterRegisteredTabCapsuleViews.count > 0;
+        (LCUpdaterRegisteredTabCapsuleViews.count > 0 &&
+         !LCUpdaterCapsuleAnchorSuppressed);
     CGFloat topInHost = usable
         ? LCUpdaterPublishedCapsuleTopWindowY : NAN;
     if (isfinite(topInHost) && hostView.window &&
@@ -700,8 +712,17 @@ CGFloat LCUpdaterTabCapsuleBatchBarBottomConstantInView(
     [super didMoveToWindow];
     if (self.window) {
         LCUpdaterRegisterTabCapsuleView(self);
-        LCUpdaterRefreshToastBottomConstant();
+    } else {
+        // Leaving the window (detach / host rebuild / tab
+        // switch pruning): leave the registry so toast /
+        // batch anchoring never counts an off-screen
+        // capsule. The published top is retained across
+        // host tab switches by the container, so a visible
+        // toast still does not move; re-entry re-registers
+        // here and in viewWillAppear.
+        LCUpdaterUnregisterTabCapsuleView(self);
     }
+    LCUpdaterRefreshToastBottomConstant();
 }
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     (void)event;
@@ -1065,7 +1086,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             _tabCapsuleBottomConstraint.constant = constant;
         }
     }
-    if (_tabCapsuleView) {
+    if (_tabCapsuleView && self.view.window) {
+        // In-window only: a detached container kept for
+        // reuse still lays out (frame writes on close /
+        // rebuild), and re-registering there resurrects an
+        // off-screen capsule in the registry after
+        // detach/didMoveToWindow unregistered it.
         LCUpdaterRegisterTabCapsuleView(_tabCapsuleView);
     }
     // Publish the capsule resting top in window
@@ -1080,9 +1106,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // Scroll-hide transform/hidden do not enter: resting
     // spot. A toast shown before first publish snaps
     // from interim -188 via the refresh below.
+    // A modal over the container (sheet from the selected
+    // page, or presented by the container itself) clears
+    // the anchor on disappear; a layout pass under the
+    // sheet (rotation / resize) must not republish and
+    // re-anchor modal toasts to the covered capsule.
+    UIViewController *selectedPage =
+        _pluginTabs.selectedViewController;
+    BOOL modalOver = (self.presentedViewController &&
+        !self.presentedViewController.isBeingDismissed) ||
+        (selectedPage.presentedViewController &&
+         !selectedPage.presentedViewController
+              .isBeingDismissed);
     if (_tabCapsuleView && _tabCapsuleBottomConstraint &&
         self.view.window && !self.view.hidden &&
-        self.view.alpha > 0.01) {
+        self.view.alpha > 0.01 && !modalOver) {
         CGFloat topInContainer =
             CGRectGetHeight(self.view.bounds) +
             _tabCapsuleBottomConstraint.constant -
@@ -1284,8 +1322,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     (UIScrollView *)scrollView {
     if (_frameTimingLink) {
         // Same scroll continuing (or a twin taking over
-        // mid-fling): keep counting, follow the live view.
+        // mid-fling): keep counting, follow the live view
+        // and its page, so the end-of-scroll log does not
+        // attribute the frames to the previous page.
         _frameTimingScrollView = scrollView;
+        _frameTimingPage = _tabCapsuleSyncedIndex;
         return;
     }
     _frameTimingScrollView = scrollView;
@@ -1887,6 +1928,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (BOOL)isTweaksHostController:(UIViewController * _Nullable)controller;
 - (NSUInteger)sourcesIndexInControllers:(NSArray<UIViewController *> * _Nullable)controllers;
 - (NSUInteger)tweaksIndexInControllers:(NSArray<UIViewController *> * _Nullable)controllers;
+- (NSUInteger)knownTopLevelHostTabCountForControllers:(NSArray<UIViewController *> *)controllers items:(NSArray<UITabBarItem *> * _Nullable)items;
 - (LCUpdaterReplacedHostTab * _Nullable)replacedHostTabOfKind:(LCUpdaterReplacedHostTabKind)kind;
 - (void)cacheReplacedHostTabOfKind:(LCUpdaterReplacedHostTabKind)kind uiTab:(id _Nullable)uiTab controller:(UIViewController * _Nullable)controller index:(NSUInteger)index;
 - (void)pruneReplacedHostTabsPresentInNativeTabs:(NSArray * _Nullable)tabs;
@@ -2140,8 +2182,57 @@ static void *LCUpdaterPluginTabsKVOContext =
         [self badgePollTick];
     }
 }
+/// Identity gate for the selection guards below, mirroring
+/// the tab-list setter filters: the recorded host always
+/// passes; before discovery records one (or after it
+/// deallocs on a host rebuild) only a bar with the LC host
+/// shape — 3-5 tabs, Sources present, >=3 known
+/// canonical titles, never our own bar — may be redirected.
+/// The base-class swizzle reaches every tab bar controller
+/// in the process (guest apps included), so an ungated
+/// guard redirected any foreign Tweaks-titled selection
+/// while _hostTabBarController was nil.
+- (BOOL)hideTweaksGuardAppliesToHost:(UITabBarController *)host
+                          nativeTabs:(NSArray *)tabs {
+    if (!host || [self isOwnNativeTabCandidate:host]) {
+        return NO;
+    }
+    if (_hostTabBarController) {
+        return host == _hostTabBarController;
+    }
+    // Tweaks need not be in the list: the setter filter
+    // already removed it, and the selection being guarded
+    // is itself the Tweaks tab (checked by the caller).
+    if (tabs.count < 3 || tabs.count > 5 ||
+        [self sourcesIndexInNativeTabs:tabs] == NSNotFound) {
+        return NO;
+    }
+    NSMutableSet<NSString *> *canonical = [NSMutableSet set];
+    for (id tab in tabs) {
+        NSString *title = [self canonicalNativeHostTitle:
+            [self nativeTabTitleOfTab:tab]];
+        if (title) { [canonical addObject:title]; }
+    }
+    return canonical.count >= 3;
+}
+- (BOOL)hideTweaksGuardAppliesToHost:(UITabBarController *)host
+                         controllers:(NSArray<UIViewController *> *)controllers {
+    if (!host || [self isOwnNativeTabCandidate:host]) {
+        return NO;
+    }
+    if (_hostTabBarController) {
+        return host == _hostTabBarController;
+    }
+    return controllers.count >= 3 && controllers.count <= 5 &&
+        [self sourcesIndexInControllers:controllers] !=
+            NSNotFound &&
+        [self knownTopLevelHostTabCountForControllers:controllers
+                                                items:nil] >= 3;
+}
 - (id)guardedSelectedTab:(id)tab forHost:(UITabBarController *)host {
-    if (_hostTabBarController && host != _hostTabBarController) {
+    if (![self hideTweaksGuardAppliesToHost:host
+                                 nativeTabs:
+                                     [self nativeTabsOfHost:host]]) {
         return tab;
     }
     if (LCUpdaterSourcesOverlayHideTweaksEnabled() && tab &&
@@ -2170,7 +2261,8 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (UIViewController *)guardedSelectedViewController:
     (UIViewController *)controller
     forHost:(UITabBarController *)host {
-    if (_hostTabBarController && host != _hostTabBarController) {
+    if (![self hideTweaksGuardAppliesToHost:host
+                                controllers:host.viewControllers]) {
         return controller;
     }
     if (LCUpdaterSourcesOverlayHideTweaksEnabled() && controller &&
@@ -3105,6 +3197,12 @@ static void *LCUpdaterPluginTabsKVOContext =
 /// dock tap-open); in-plugin explicit jumps never pass
 /// through here.
 - (void)resetNativeContainerToInstalledForEntry {
+    if (!_nativeTabContainer) {
+        // No container yet: do not consume the first-entry
+        // landing on a no-op, or the real first entry
+        // preserves whatever page a rebuild left selected.
+        return;
+    }
     if (_hasEnteredPluginOnce) {
         [_nativeTabContainer syncPageSwitcher];
         return;
@@ -4148,6 +4246,12 @@ static void *LCUpdaterPluginTabsKVOContext =
     // capsule that is not on screen.
     LCUpdaterUnregisterTabCapsuleView(
         _nativeTabContainer.tabCapsuleView);
+    // Detach while on another host tab fires no
+    // viewWillDisappear, so the retained published top
+    // would otherwise anchor modal/dock toasts to a
+    // capsule that no longer exists on screen.
+    LCUpdaterClearCapsuleTop(_nativeTabContainer, @"detach");
+    LCUpdaterRefreshToastBottomConstant();
     _sourcesOverlayAttached = NO;
     _sourcesOverlayHostController = nil;
     _nativePreparedForSelection = NO;
@@ -4218,6 +4322,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         (_nativeTabContainer &&
          tabs == (UITabBarController *)
              _nativeTabContainer.pluginTabs) ||
+        [self isOwnNativeTabCandidate:tabs] ||
         (_hostTabBarController && tabs != _hostTabBarController) ||
         [self sourcesIndexInControllers:incoming] == NSNotFound ||
         [self knownTopLevelHostTabCountForControllers:incoming
@@ -4282,6 +4387,17 @@ static void *LCUpdaterPluginTabsKVOContext =
                 [self sourcesIndexInNativeTabs:tabs] ==
                     NSNotFound) {
                 return;
+            }
+            {
+                NSMutableSet<NSString *> *canonical =
+                    [NSMutableSet set];
+                for (id tab in tabs) {
+                    NSString *title =
+                        [self canonicalNativeHostTitle:
+                            [self nativeTabTitleOfTab:tab]];
+                    if (title) { [canonical addObject:title]; }
+                }
+                if (canonical.count < 3) { return; }
             }
             id tweaksTab = tabs[tweaksIndex];
             BOOL wasSelected =
@@ -4364,7 +4480,10 @@ static void *LCUpdaterPluginTabsKVOContext =
         if (tweaksIndex == NSNotFound ||
             controllers.count < 3 || controllers.count > 5 ||
             [self sourcesIndexInControllers:controllers] ==
-                NSNotFound) {
+                NSNotFound ||
+            [self knownTopLevelHostTabCountForControllers:
+                      controllers
+                                                    items:nil] < 3) {
             return;
         }
         UIViewController *tweaksController =
@@ -4827,7 +4946,9 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     UIViewController *root = [self nativeDockRootViewController];
     if (root) {
-        [self resetNativeContainerToInstalledForEntry];
+        // Entry reset lives in openEmbeddedNativeTabInRoot:
+        // after its guards, so a refused open (modal up /
+        // not host UI) does not consume the first entry.
         [self openEmbeddedNativeTabInRoot:root];
     }
 }
@@ -4844,6 +4965,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (!_nativeTabContainer) {
         _nativeTabContainer = [self makeNativeTabContainer];
     }
+    // Guards passed and the container exists: this open is
+    // a real entry (first lands on Installed, re-entry
+    // preserves the page; language-rebuild reopens have
+    // already entered, so this only re-syncs the capsule).
+    [self resetNativeContainerToInstalledForEntry];
     if (_nativeTabContainer.parentViewController) {
         [_nativeTabContainer willMoveToParentViewController:nil];
         [_nativeTabContainer.view removeFromSuperview];
@@ -4908,6 +5034,14 @@ static void *LCUpdaterPluginTabsKVOContext =
         [_nativeTabContainer.view removeFromSuperview];
         [_nativeTabContainer removeFromParentViewController];
     }
+    // Same stale-anchor guard as detachSourcesOverlay:
+    // closing while the root is off screen may fire no
+    // viewWillDisappear to clear the published top.
+    LCUpdaterUnregisterTabCapsuleView(
+        _nativeTabContainer.tabCapsuleView);
+    LCUpdaterClearCapsuleTop(_nativeTabContainer,
+                             @"dock-close");
+    LCUpdaterRefreshToastBottomConstant();
     LCUpdaterLog(@"Native tab dock overlay closed");
 }
 

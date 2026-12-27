@@ -473,10 +473,14 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // with unchanged source data must not dedupe away.
     NSMutableString *installedKey = [NSMutableString string];
     for (LCInstalledApp *installed in installedApps ?: @[]) {
-        [installedKey appendFormat:@"%@=%@/%@;",
+        // Icon presence: the installed icon wins over the
+        // remote one in both cell types, so an icon landing
+        // on rescan must not dedupe away.
+        [installedKey appendFormat:@"%@=%@/%@/%d;",
             installed.bundleIdentifier.lowercaseString ?: @"",
             installed.version ?: @"",
-            installed.buildVersion ?: @""];
+            installed.buildVersion ?: @"",
+            installed.icon != nil];
     }
     [keys addObject:installedKey];
     for (LCSourceApp *app in entries) {
@@ -499,9 +503,17 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
                 .lowercaseString;
         for (LCSourceApp *member in
                  (bundle.length ? mergedGroups[bundle] : nil) ?: @[]) {
-            [key appendFormat:@"|%@:%@",
+            // Aggregate resolution reads every member's
+            // locked flag, developer, and target build /
+            // prerelease / link — not just the
+            // representative's — so all of them key here.
+            [key appendFormat:@"|%@:%@:%@:%d:%d:%@",
                 member.sourceName ?: @"",
-                member.latestVersion.displayVersion ?: @""];
+                member.latestVersion.displayVersion ?: @"",
+                member.latestVersion.buildVersion ?: @"",
+                member.locked,
+                member.latestVersion.prerelease,
+                member.developerName ?: @""];
         }
         [keys addObject:key];
     }
@@ -2435,6 +2447,21 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         metricsKey = [metricsKey stringByAppendingFormat:@"|%ld",
             (long)self.traitCollection.legibilityWeight];
     }
+    // Content-key header inputs beyond metrics: state
+    // generation (bindings / ignored / aliases / unlock
+    // state drive resolution + action title with identical
+    // entry data), language (localized pill/meta), layout
+    // + viewport (display-map source labels are measured
+    // per surface/width), and the source selection
+    // (showSourceName). Without these the reload skip
+    // stranded stale visible cells on a state-only change.
+    metricsKey = [metricsKey stringByAppendingFormat:
+        @"|%lu|%@|%ld|%.0f|%@",
+        (unsigned long)[[LCUpdaterService sharedService]
+            stateGeneration],
+        [self browseCellVMLanguageToken],
+        (long)_layout, self.view.bounds.size.width,
+        _selectedSourceKey ?: @""];
     // Compute (query match + bundle grouping + representative
     // resolution + sort + entry/content keys) is O(N) to
     // O(N log N) over every app in every source: at ~8000
@@ -3424,7 +3451,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSTimeInterval prefetchStart =
         [NSDate timeIntervalSinceReferenceDate];
     for (NSIndexPath *indexPath in indexPaths) {
-        if (budget-- == 0) { break; }
+        if (budget == 0) { break; }
+        budget--;
         if ([NSDate timeIntervalSinceReferenceDate] -
                 prefetchStart > 0.004) {
             break;
@@ -3827,6 +3855,11 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     /// Import as Tweak instead of a disabled-button dead end.
     NSString *_duplicateGitHubRepo;
     BOOL _checkingRepo; // unified-import detection in flight
+    // Bumped when a check starts and when the sheet is
+    // dismissed mid-check, so a completion landing after
+    // cancel + re-present of the same controller cannot
+    // add/show a route card for the cancelled check.
+    NSUInteger _checkingGeneration;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -4086,8 +4119,11 @@ LCUpdaterDetectSourcesInText(NSString *text) {
         self.isMovingFromParentViewController) {
         // Cancel/swipe during repo detection: never leave
         // the sheet permanently in checking state if this
-        // controller is retained/re-presented.
+        // controller is retained/re-presented, and retire
+        // the in-flight check's generation so its late
+        // completion is dropped even after re-presentation.
         if (_checkingRepo) {
+            _checkingGeneration++;
             [self setCheckingRepo:NO];
         }
     }
@@ -4129,13 +4165,18 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 }
 - (void)checkRepoForUnifiedImport:(NSDictionary *)entry {
     NSString *repo = entry[LCUpdaterSourceEntryValueKey];
+    NSUInteger generation = ++_checkingGeneration;
     [self setCheckingRepo:YES];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] checkGitHubRepoAssets:repo
         completion:^(LCUpdaterRepoAssetOptions assets, NSError *error) {
         LCUpdaterAddSourceViewController *controller = weakSelf;
+        if (!controller ||
+            generation != controller->_checkingGeneration) {
+            return; // cancelled (and possibly re-presented)
+        }
         [controller setCheckingRepo:NO];
-        if (!controller || !controller.view.window ||
+        if (!controller.view.window ||
             controller.isBeingDismissed ||
             controller.navigationController.isBeingDismissed) {
             // Sheet cancelled while checking: nothing was added,
@@ -4165,13 +4206,18 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 /// still offers it (the import flow re-detects and guides) —
 /// never a blocked path.
 - (void)checkDuplicateRepoForTweakImport:(NSString *)repo {
+    NSUInteger generation = ++_checkingGeneration;
     [self setCheckingRepo:YES];
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterService sharedService] checkGitHubRepoAssets:repo
         completion:^(LCUpdaterRepoAssetOptions assets, NSError *error) {
         LCUpdaterAddSourceViewController *controller = weakSelf;
+        if (!controller ||
+            generation != controller->_checkingGeneration) {
+            return; // cancelled (and possibly re-presented)
+        }
         [controller setCheckingRepo:NO];
-        if (!controller || !controller.view.window ||
+        if (!controller.view.window ||
             controller.isBeingDismissed ||
             controller.navigationController.isBeingDismissed) {
             return;

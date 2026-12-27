@@ -284,6 +284,37 @@ int main(void) {
                   LCUpdaterRangeChunkFallBackToSingle,
               "truncated chunk exhausted falls back");
 
+        // Probe total above the plan ceiling decides single,
+        // so decision and (empty) plan cannot disagree.
+        CHECK(LCUpdaterRangeProbeDecide(
+                  206, @"bytes 0-0/9999999999", &total) ==
+                  LCUpdaterRangeProbeUseSingle && total == 0,
+              "probe over-ceiling total single");
+        CHECK(!LCUpdaterParseContentRange((NSString *)@42, &s, &e, &t),
+              "parse non-string rejected");
+        // Padded validators trim before storing/comparing.
+        CHECK([LCUpdaterRangeUsableETag(@"  \"abc\" ")
+                  isEqualToString:@"\"abc\""],
+              "usable etag trimmed");
+        CHECK(LCUpdaterRangeValidatorsMatch(
+                  @" \"abc\" ", nil, @"\"abc\"", nil),
+              "validator padded etag matches");
+        CHECK(LCUpdaterRangeValidatorsMatch(
+                  nil, @" Wed, 24 Dec 2026 00:00:00 GMT ", nil,
+                  @"Wed, 24 Dec 2026 00:00:00 GMT"),
+              "validator padded last-modified matches");
+        CHECK(!LCUpdaterRangeValidatorsMatch(
+                  nil, (NSString *)@42, nil, (NSString *)@42),
+              "validator non-string last-modified rejected");
+        // Crafted chunk geometry cannot overflow the
+        // end-offset computation into a false valid.
+        LCUpdaterRangeChunk *hugeChunk =
+            [LCUpdaterRangeChunk chunkWithOffset:INT64_MAX - 1
+                                          length:INT64_MAX];
+        CHECK(!LCUpdaterRangeChunkResponseValid(
+                  206, @"bytes 0-0/33554432", hugeChunk, 32 * MB),
+              "chunk crafted geometry invalid");
+
         if (failures) {
             NSLog(@"%d range download policy test(s) failed", failures);
             return 1;

@@ -2612,8 +2612,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         if (bundleRow) {
             cell.textLabel.text = LCLocalized(@"Copy bundle ID");
             cell.detailTextLabel.text = _bundleIdentifier;
-            cell.accessibilityLabel = LCLocalizedFormat(
-                @"Copy bundle ID %@", _bundleIdentifier);
+            cell.accessibilityLabel = [NSString stringWithFormat:
+                @"%@ %@", LCLocalized(@"Copy bundle ID"),
+                _bundleIdentifier];
         } else {
             LCSourceVersion *latest = [self latestDownloadableVersion];
             cell.textLabel.text = LCLocalized(@"Copy Latest IPA Link");
@@ -2653,6 +2654,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // count): blank the reused cell instead of showing
         // the previous row; reload is already queued.
         cell.versionLabel.text = nil;
+        cell.badgeLabel.text = nil;
         cell.badgeLabel.hidden = YES;
         cell.metaLabel.text = nil;
         cell.metaLabel.hidden = YES;
@@ -2662,7 +2664,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         [cell setTranslateTitle:nil];
         cell.actionButton.hidden = YES;
         cell.actionButton.enabled = NO;
+        cell.actionButton.accessibilityElementsHidden = YES;
         cell.actionButton.accessibilityLabel = nil;
+        cell.actionButton.accessibilityHint = nil;
         cell.actionHandler = nil;
         cell.expandHandler = nil;
         cell.translateHandler = nil;

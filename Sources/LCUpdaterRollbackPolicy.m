@@ -241,21 +241,57 @@ static BOOL LCUpdaterRollbackBundleMatches(NSString *candidateBundle,
         [actual caseInsensitiveCompare:wanted] == NSOrderedSame;
 }
 
+/// Identity of a candidate path for exclusion/dedupe:
+/// standardized (., .., duplicate slashes, trailing slash),
+/// symlinks resolved (/var vs /private/var, a symlink to the
+/// file being installed), case-folded (the app container is
+/// case-insensitive). Standardizing alone left symlink
+/// spellings of the excluded file eligible as its own backup.
+static NSString *LCUpdaterRollbackPathKey(NSString *path) {
+    return path.stringByStandardizingPath
+        .stringByResolvingSymlinksInPath.lowercaseString;
+}
+
 /// Newest-first ordering shared by both selections; the path tie
 /// break keeps duplicate copies deterministic.
-static BOOL LCUpdaterRollbackCandidateIsNewer(
-    LCUpdaterRollbackArchiveCandidate *candidate,
-    LCUpdaterRollbackArchiveCandidate *current) {
-    if (!current) {
-        return YES;
+/// Consistent newest-first comparator: equal date+path is
+/// Same both ways (the old IsNewer-only form returned
+/// Descending in both directions for duplicates, which
+/// sortUsingComparator: does not tolerate).
+static NSComparisonResult LCUpdaterRollbackNewestFirst(
+    LCUpdaterRollbackArchiveCandidate *a,
+    LCUpdaterRollbackArchiveCandidate *b) {
+    if (a == b) {
+        return NSOrderedSame;
     }
-    NSDate *candidateDate = candidate.modifiedDate ?: [NSDate distantPast];
-    NSDate *currentDate = current.modifiedDate ?: [NSDate distantPast];
-    NSComparisonResult order = [candidateDate compare:currentDate];
+    NSDate *dateA = a.modifiedDate ?: [NSDate distantPast];
+    NSDate *dateB = b.modifiedDate ?: [NSDate distantPast];
+    NSComparisonResult order = [dateB compare:dateA];
     if (order != NSOrderedSame) {
-        return order == NSOrderedDescending;
+        return order;
     }
-    return [candidate.path compare:current.path] == NSOrderedDescending;
+    return [b.path compare:a.path];
+}
+
+/// Drop later duplicates of one path, keeping the first
+/// (best-ranked) occurrence. Callers sort first: deduping
+/// before sorting kept whichever metadata copy came first
+/// in scan order, not the newest/highest.
+static NSArray<LCUpdaterRollbackArchiveCandidate *> *
+LCUpdaterRollbackDedupedByPath(
+    NSArray<LCUpdaterRollbackArchiveCandidate *> *candidates) {
+    NSMutableArray<LCUpdaterRollbackArchiveCandidate *> *result =
+        [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (LCUpdaterRollbackArchiveCandidate *candidate in candidates) {
+        NSString *key = LCUpdaterRollbackPathKey(candidate.path);
+        if ([seen containsObject:key]) {
+            continue;
+        }
+        [seen addObject:key];
+        [result addObject:candidate];
+    }
+    return [result copy];
 }
 
 BOOL LCUpdaterInstallReplacesInstalledVersionBuild(
@@ -322,9 +358,9 @@ LCUpdaterOrderedPreUpdateBackupCandidates(
             continue;
         }
         if (excludingPath.length &&
-            [candidate.path.stringByStandardizingPath.lowercaseString
-                isEqualToString:excludingPath
-                    .stringByStandardizingPath.lowercaseString]) {
+            [LCUpdaterRollbackPathKey(candidate.path)
+                isEqualToString:
+                    LCUpdaterRollbackPathKey(excludingPath)]) {
             continue;
         }
         NSString *candidateBuild =
@@ -342,21 +378,21 @@ LCUpdaterOrderedPreUpdateBackupCandidates(
             [unknownBuild addObject:candidate];
         }
     }
-    // Newest first within each preference tier; the path tie
-    // break matches LCUpdaterRollbackCandidateIsNewer.
-    NSComparator newestFirst =
+    // Newest first within each preference tier.
+    [exactBuild sortUsingComparator:
         ^NSComparisonResult(LCUpdaterRollbackArchiveCandidate *a,
                             LCUpdaterRollbackArchiveCandidate *b) {
-            if (a == b) {
-                return NSOrderedSame;
-            }
-            return LCUpdaterRollbackCandidateIsNewer(a, b)
-                ? NSOrderedAscending : NSOrderedDescending;
-        };
-    [exactBuild sortUsingComparator:newestFirst];
-    [unknownBuild sortUsingComparator:newestFirst];
+            return LCUpdaterRollbackNewestFirst(a, b);
+        }];
+    [unknownBuild sortUsingComparator:
+        ^NSComparisonResult(LCUpdaterRollbackArchiveCandidate *a,
+                            LCUpdaterRollbackArchiveCandidate *b) {
+            return LCUpdaterRollbackNewestFirst(a, b);
+        }];
     [exactBuild addObjectsFromArray:unknownBuild];
-    return [exactBuild copy];
+    // One entry per file: exact-build copy of a path beats
+    // its unknown-build duplicate, newest beats older.
+    return LCUpdaterRollbackDedupedByPath(exactBuild);
 }
 
 LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectPreUpdateBackupWithBuild(
@@ -432,7 +468,6 @@ LCUpdaterOrderedRollbackCandidates(
     NSString *installedBuild) {
     NSMutableArray<LCUpdaterRollbackArchiveCandidate *> *eligible =
         [NSMutableArray array];
-    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
     for (LCUpdaterRollbackArchiveCandidate *candidate in candidates ?: @[]) {
         if (candidate.path.length == 0 || candidate.size <= 0 ||
             !LCUpdaterRollbackBundleMatches(candidate.bundleIdentifier,
@@ -442,12 +477,6 @@ LCUpdaterOrderedRollbackCandidates(
                 installedVersion, installedBuild)) {
             continue;
         }
-        NSString *pathKey =
-            candidate.path.stringByStandardizingPath.lowercaseString;
-        if ([seenPaths containsObject:pathKey]) {
-            continue;
-        }
-        [seenPaths addObject:pathKey];
         [eligible addObject:candidate];
     }
     [eligible sortUsingComparator:
@@ -463,10 +492,9 @@ LCUpdaterOrderedRollbackCandidates(
                 return order == NSOrderedDescending
                     ? NSOrderedAscending : NSOrderedDescending;
             }
-            return LCUpdaterRollbackCandidateIsNewer(a, b)
-                ? NSOrderedAscending : NSOrderedDescending;
+            return LCUpdaterRollbackNewestFirst(a, b);
         }];
-    return [eligible copy];
+    return LCUpdaterRollbackDedupedByPath(eligible);
 }
 
 LCUpdaterRollbackArchiveCandidate *LCUpdaterSelectRollbackArchiveWithBuild(
@@ -556,7 +584,11 @@ BOOL LCUpdaterPreUpdateBackupProtectionFromIndexEntryEx(
         id value = entry[LCUpdaterPreUpdateBackupDesignationsIndexKey];
         if ([value isKindOfClass:[NSArray class]]) {
             NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+            NSUInteger scanned = 0;
             for (id element in (NSArray *)value) {
+                if (++scanned > 512) {
+                    break; // tampered index: bound the scan
+                }
                 // Records persist as dictionaries; legacy entries
                 // are bare token strings.
                 id token = [element isKindOfClass:[NSDictionary class]]
@@ -708,12 +740,12 @@ BOOL LCUpdaterBackupDesignationMigrateLegacyTarget(
     LCUpdaterBackupDesignation *record,
     NSString *actualVersion,
     NSString *actualBuild) {
-    if (!record || record.actualTarget ||
-        ![actualVersion isKindOfClass:[NSString class]] ||
-        actualVersion.length == 0) {
+    NSString *trimmedVersion =
+        LCUpdaterArchiveIdentityTrimmed(actualVersion);
+    if (!record || record.actualTarget || !trimmedVersion) {
         return NO;
     }
-    record.forVersion = actualVersion;
+    record.forVersion = trimmedVersion;
     record.forBuild =
         [actualBuild isKindOfClass:[NSString class]] &&
             actualBuild.length > 0
@@ -742,7 +774,11 @@ LCUpdaterBackupDesignationsFromIndexEntry(NSDictionary *entry) {
         [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     BOOL legacyHandoffAttributed = NO;
+    NSUInteger scanned = 0;
     for (id element in (NSArray *)value) {
+        if (++scanned > 512) {
+            break; // tampered index: bound the scan
+        }
         LCUpdaterBackupDesignation *record = nil;
         if ([element isKindOfClass:[NSDictionary class]]) {
             NSDictionary *dict = (NSDictionary *)element;
@@ -849,12 +885,29 @@ LCUpdaterBackupIndexFieldsForDesignations(
     if (!designations.count) {
         return @{};
     }
+    // Same 64-record bound the reader enforces, deduped by
+    // token, applied before mirror selection so the shared
+    // fields never mirror a record that was not stored.
+    NSMutableArray<LCUpdaterBackupDesignation *> *kept =
+        [NSMutableArray array];
+    NSMutableSet<NSString *> *keptTokens = [NSMutableSet set];
+    for (LCUpdaterBackupDesignation *record in designations) {
+        if (kept.count >= 64 ||
+            (record.token.length &&
+             [keptTokens containsObject:record.token])) {
+            continue;
+        }
+        if (record.token.length) {
+            [keptTokens addObject:record.token];
+        }
+        [kept addObject:record];
+    }
     // Mirror record: earliest handed-off, else earliest. The
     // shared handoff fields therefore clear as soon as the
     // confirming flow's record is removed and only unhanded
     // records remain.
     LCUpdaterBackupDesignation *mirror = nil;
-    for (LCUpdaterBackupDesignation *record in designations) {
+    for (LCUpdaterBackupDesignation *record in kept) {
         if (!record.handoffDate) {
             continue;
         }
@@ -865,7 +918,7 @@ LCUpdaterBackupIndexFieldsForDesignations(
         }
     }
     if (!mirror) {
-        for (LCUpdaterBackupDesignation *record in designations) {
+        for (LCUpdaterBackupDesignation *record in kept) {
             if (!mirror) {
                 mirror = record;
                 continue;
@@ -881,8 +934,8 @@ LCUpdaterBackupIndexFieldsForDesignations(
         }
     }
     NSMutableArray<NSDictionary *> *stored =
-        [NSMutableArray arrayWithCapacity:designations.count];
-    for (LCUpdaterBackupDesignation *record in designations) {
+        [NSMutableArray arrayWithCapacity:kept.count];
+    for (LCUpdaterBackupDesignation *record in kept) {
         [stored addObject:[record dictionaryValue]];
     }
     NSMutableDictionary<NSString *, id> *fields =

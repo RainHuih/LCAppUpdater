@@ -1,5 +1,6 @@
 // LCAppUpdater — background download policy tests.
 #import <Foundation/Foundation.h>
+#import <math.h>
 #import "LCUpdaterBackgroundDownloadPolicy.h"
 static int failures = 0;
 #define CHECK(cond, name) do { if (!(cond)) { failures++; \
@@ -34,11 +35,16 @@ int main(void) {
         CHECK(!LCUpdaterPendingDownloadOutcomeExpired(1000, 1000 + 3600), "fresh pending");
         CHECK(LCUpdaterPendingDownloadOutcomeExpired(1000, 1000 + 25*3600), "expired pending");
         CHECK(LCUpdaterPendingDownloadOutcomeExpired(0, 1000), "no timestamp expired");
-        // Future createdAt (clock skew / restored backup)
-        // clamps to now: not expired outright.
-        CHECK(!LCUpdaterPendingDownloadOutcomeExpired(1000 + 365*24*3600, 1000), "future pending not expired");
+        // Future createdAt within the lifetime (clock skew /
+        // restored backup) clamps to now: not expired
+        // outright. Beyond the lifetime it is corrupt: the
+        // stateless clamp would otherwise keep it at age 0
+        // (protecting forever) until the clock catches up.
+        CHECK(!LCUpdaterPendingDownloadOutcomeExpired(1000 + 3600, 1000), "near-future pending not expired");
+        CHECK(LCUpdaterPendingDownloadOutcomeExpired(1000 + 365*24*3600, 1000), "far-future pending expired");
+        CHECK(LCUpdaterPendingDownloadOutcomeExpired(NAN, 1000), "nan pending expired");
         NSDictionary *futureRecords = @{@"k": @{
-            @"success": @YES, @"createdAt": @(1000 + 365*24*3600),
+            @"success": @YES, @"createdAt": @(1000 + 3600),
             @"archivePath": @"/tmp/App.ipa",
             @"backupPath": @"/tmp/old.ipa"}};
         NSDictionary *futureDates =
@@ -46,6 +52,26 @@ int main(void) {
         CHECK([futureDates[@"/tmp/App.ipa"] doubleValue] == 1000 &&
               [futureDates[@"/tmp/old.ipa"] doubleValue] == 1000,
               "future pending path dates clamp to now");
+        NSDictionary *farFutureRecords = @{@"k": @{
+            @"success": @YES, @"createdAt": @(1000 + 365*24*3600),
+            @"archivePath": @"/tmp/App.ipa"}};
+        CHECK(LCUpdaterPendingOutcomeProtectedPaths(
+                  farFutureRecords, 1000).count == 0,
+              "far-future pending protects nothing");
+        // Whitespace-only bundle ID falls back to app name.
+        CHECK(![LCUpdaterDownloadNotificationIdentifier(@"   ", @"AppOne", @"1.0")
+                  isEqualToString:LCUpdaterDownloadNotificationIdentifier(@"   ", @"AppTwo", @"1.0")],
+              "whitespace bundle falls back to name");
+        // Non-string / non-finite record fields persist as
+        // empty/zero, never verbatim.
+        NSDictionary *junkRecord = LCUpdaterPendingDownloadOutcomeRecord(
+            nil, (NSString *)@42, nil, nil, YES,
+            (NSString *)@42, NAN, (NSString *)@42);
+        CHECK([junkRecord[@"appName"] isEqualToString:@""] &&
+              [junkRecord[@"message"] isEqualToString:@""] &&
+              [junkRecord[@"token"] isEqualToString:@""] &&
+              [junkRecord[@"createdAt"] doubleValue] == 0,
+              "junk record fields sanitized");
         // Pending record: display version is presentation only;
         // declared version/build + source + asset persist for
         // reconstruction handoff (never the display string).

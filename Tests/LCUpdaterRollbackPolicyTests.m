@@ -269,6 +269,12 @@ int main(void) {
                 [now dateByAddingTimeInterval:365 * 24 * 3600],
                 nil, now),
             @"near-future clamps, far-future designation expires");
+        failures += LCExpect(
+            LCUpdaterPreUpdateBackupDesignationExpired(
+                nil,
+                [now dateByAddingTimeInterval:365 * 24 * 3600],
+                now),
+            @"far-future handoff expires");
 
         // --- Prune planner honours the protected backup ---
         // Newest first: new version, backup (previous), ancient.
@@ -844,6 +850,25 @@ int main(void) {
                 @"app.actual", nil,
                 @"app.other", nil, nil).count == 0,
             @"legacy backfill partial read fills missing only");
+
+        // Same file under standardized spellings dedupes to
+        // the best-ranked copy; the excluded file cannot
+        // re-enter under a ./ or case spelling.
+        NSArray<LCUpdaterRollbackArchiveCandidate *> *dupPaths =
+            LCUpdaterOrderedRollbackCandidates(
+                @[LCArchive(@"/a/./same.ipa", bundle, @"1.2.0", 100),
+                  LCArchive(@"/a/same.ipa", bundle, @"1.2.2", 50),
+                  LCArchive(@"/A/SAME.ipa", bundle, @"1.2.1", 300)],
+                bundle, @"1.2.3", nil);
+        failures += LCExpect(
+            dupPaths.count == 1 &&
+            [dupPaths[0].version isEqualToString:@"1.2.2"],
+            @"rollback dedupes standardized path, highest wins");
+        failures += LCExpect(
+            LCUpdaterSelectPreUpdateBackup(
+                @[LCArchive(@"/a/./current.ipa", bundle, @"1.2.3", 100)],
+                bundle, @"1.2.3", @"/a/current.ipa") == nil,
+            @"excluded backup cannot re-enter via ./ spelling");
 
         if (failures) {
             fprintf(stderr, "%d rollback policy test(s) failed\n",

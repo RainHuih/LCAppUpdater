@@ -148,13 +148,16 @@ int main(void) {
     NSString *fingerprint = LCUpdaterUpdateSetFingerprint(
         @[@"app:b|2", @"app:a|1", @"app:a|1"]);
     failures += LCCheck(
-        [fingerprint isEqualToString:@"app:a|1\napp:b|2"],
+        [fingerprint isEqualToString:@"7:app:a|17:app:b|2"] &&
+        ![LCUpdaterUpdateSetFingerprint(@[@"a\nb"])
+            isEqualToString:LCUpdaterUpdateSetFingerprint(@[@"a", @"b"])],
         @"fingerprint is order-free and deduped");
     failures += LCCheck(
         LCUpdaterShouldNotifyUpdateSet(YES, @[@"app:a|1"], nil),
         @"new set notifies when enabled");
     failures += LCCheck(
-        !LCUpdaterShouldNotifyUpdateSet(YES, @[@"app:a|1"], @"app:a|1"),
+        !LCUpdaterShouldNotifyUpdateSet(YES, @[@"app:a|1"],
+            LCUpdaterUpdateSetFingerprint(@[@"app:a|1"])),
         @"same set does not renotify");
     failures += LCCheck(
         !LCUpdaterShouldNotifyUpdateSet(NO, @[@"app:a|1"], nil),
@@ -436,6 +439,25 @@ int main(void) {
         [LCUpdaterCanonicalJSONSourceKey(@"http://example.com:80/apps.json")
             isEqualToString:directKey],
         @"only the scheme-matching default port drops");
+    // Non-default port keeps its scheme; hashed query/userinfo
+    // markers are idempotent and never plaintext.
+    NSString *queryKey = LCUpdaterCanonicalJSONSourceKey(
+        @"https://example.com/apps.json?token=SECRET99");
+    NSString *markerQuery = [queryKey
+        substringFromIndex:[queryKey rangeOfString:@"?"].location + 1];
+    failures += LCCheck(
+        ![LCUpdaterCanonicalJSONSourceKey(
+            @"http://example.com:8080/apps.json")
+            isEqualToString:LCUpdaterCanonicalJSONSourceKey(
+                @"https://example.com:8080/apps.json")] &&
+        ![queryKey containsString:@"SECRET99"] &&
+        [queryKey isEqualToString:LCUpdaterCanonicalJSONSourceKey(
+            [@"https://example.com/apps.json?"
+                stringByAppendingString:markerQuery])] &&
+        ![LCUpdaterCanonicalJSONSourceKey(
+            @"https://user:SECRET99@example.com/apps.json")
+            containsString:@"SECRET99"],
+        @"non-default scheme distinct, hash markers idempotent");
 
     // Merge survivor preference: https/direct replaces an earlier
     // http/proxy spelling in place; position is the first slot.

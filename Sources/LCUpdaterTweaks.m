@@ -87,6 +87,33 @@ static NSString *LCTweakOperationKey(NSString *relativePath) {
     return key;
 }
 
+/// YES when every component of root/relativePath exists and
+/// none is a symlink (intermediates must be directories).
+/// Checking only the final component let "Link/Foo.dylib"
+/// (Link -> outside the Tweaks root) validate as inside it:
+/// delete/replace/backup then acted on the outside file.
+/// The root itself may be a symlink (app-group /var alias);
+/// only components below it are walked.
+static BOOL LCTweakPathHasNoSymlinkComponents(NSString *root,
+                                              NSString *relativePath) {
+    NSArray<NSString *> *components =
+        [relativePath componentsSeparatedByString:@"/"];
+    NSString *cumulative = root;
+    for (NSUInteger i = 0; i < components.count; i++) {
+        cumulative = [cumulative
+            stringByAppendingPathComponent:components[i]];
+        struct stat componentStat;
+        if (lstat(cumulative.fileSystemRepresentation,
+                  &componentStat) != 0 ||
+            S_ISLNK(componentStat.st_mode) ||
+            (i + 1 < components.count &&
+             !S_ISDIR(componentStat.st_mode))) {
+            return NO;
+        }
+    }
+    return components.count > 0;
+}
+
 static BOOL LCTweakImportFileNameIsValid(NSString *fileName);
 static BOOL LCTweakImportFolderIsValid(NSString *folder);
 
@@ -146,8 +173,11 @@ static BOOL LCTweakMachOSliceIsComplete(const unsigned char *bytes,
             }
             uint64_t dataoff = LCTweakReadU32(bytes, offset + 8, NO);
             uint64_t datasize = LCTweakReadU32(bytes, offset + 12, NO);
-            if (datasize == 0 || dataoff > length ||
-                datasize > length - dataoff) {
+            // datasize 0 is an unsigned file with a reserved
+            // (empty) signature command, not a truncation:
+            // rejecting it quarantined valid unsigned backups.
+            if (datasize > 0 &&
+                (dataoff > length || datasize > length - dataoff)) {
                 return NO;
             }
         }
@@ -578,9 +608,7 @@ static NSString * const kLastTweakCheckResultKey =
             NSOrderedSame) {
         return nil;
     }
-    struct stat itemStat;
-    if (lstat(expected.fileSystemRepresentation, &itemStat) != 0 ||
-        S_ISLNK(itemStat.st_mode)) {
+    if (!LCTweakPathHasNoSymlinkComponents(root, item.relativePath)) {
         return nil;
     }
     return expected;
@@ -1047,6 +1075,12 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
             if (!_scanCache) {
                 _scanCache = [NSMutableDictionary dictionary];
             }
+            if (_scanCache.count >= 64 &&
+                !_scanCache[directory]) {
+                // Bound retained items; a full clear is fine
+                // for a 1s cache.
+                [_scanCache removeAllObjects];
+            }
             _scanCache[directory] =
                 @[dirMtime, [NSDate date], [items copy]];
         }
@@ -1069,8 +1103,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     }
     NSString *directory = [root stringByAppendingPathComponent:relativeFolderPath];
     struct stat folderStat;
-    if (lstat(directory.fileSystemRepresentation, &folderStat) != 0 ||
-        S_ISLNK(folderStat.st_mode) || !S_ISDIR(folderStat.st_mode)) {
+    if (!LCTweakPathHasNoSymlinkComponents(root, relativeFolderPath) ||
+        lstat(directory.fileSystemRepresentation, &folderStat) != 0 ||
+        !S_ISDIR(folderStat.st_mode)) {
         return @[];
     }
     return [self scanItemsInDirectory:directory relativePrefix:relativeFolderPath];
@@ -1463,15 +1498,19 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         return NO;
     }
-    // Enabled/disabled twins share one backup directory (the
-    // key strips ".disabled"): deleting one copy must not
-    // delete the surviving copy's backups with it.
-    NSString *twinPath = item.isEnabled
+    // Enabled/disabled dylib twins share one backup directory
+    // (the key strips ".disabled"): deleting one copy must not
+    // delete the surviving copy's backups with it. Folders and
+    // frameworks have no such shared key, so a ".disabled"
+    // namesake must not preserve their backup tree either.
+    BOOL isPlainDylib = !item.isFolder && !item.isFramework &&
+        [item.displayName.lowercaseString hasSuffix:@".dylib"];
+    NSString *twinPath = !isPlainDylib ? nil : (item.isEnabled
         ? [fullPath stringByAppendingString:@".disabled"]
         : ([fullPath.lowercaseString hasSuffix:@".disabled"]
                ? [fullPath substringToIndex:
                      fullPath.length - @".disabled".length]
-               : nil);
+               : nil));
     struct stat twinStat;
     BOOL twinExists = twinPath.length &&
         lstat(twinPath.fileSystemRepresentation, &twinStat) == 0 &&
@@ -1752,6 +1791,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         ? [self scanFolderItems:relativeFolderPath]
         : [self scanRootItems];
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableArray<NSString *> *claimPaths = [NSMutableArray array];
     for (LCUpdaterTweakItem *item in items) {
         if (item.isFolder || item.isFramework || !item.isEnabled) {
             continue;
@@ -1759,7 +1799,12 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         if (![item.displayName.lowercaseString hasSuffix:@".dylib"]) {
             continue;
         }
-        [urls addObject:[NSURL fileURLWithPath:item.fullPath]];
+        NSString *fullPath = [self validatedFullPathForItem:item];
+        if (!fullPath) {
+            continue;
+        }
+        [urls addObject:[NSURL fileURLWithPath:fullPath]];
+        [claimPaths addObject:item.relativePath];
     }
     if (urls.count == 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1769,7 +1814,16 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         });
         return;
     }
+    if (![self claimOperationKeys:claimPaths]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(NO, LCLocalized(@"Another operation is in progress. Please try again later."));
+            }
+        });
+        return;
+    }
     [self signFileURLs:urls completion:^(BOOL success, NSString *message) {
+        [self releaseOperationKeys:claimPaths];
         if (completion) {
             completion(success, success
                 ? LCLocalizedFormat(@"Tweaks signed: %lu", (unsigned long)urls.count)
@@ -2210,6 +2264,11 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     __block NSUInteger inFlight = 0;
     __block void (^pump)(void) = nil;
     pump = ^{
+        // Retain this block for the whole call: at finish the
+        // self-reference below is the only other retain, and
+        // clearing it mid-execution would free the block (and
+        // its captures) under its own feet.
+        void (^keepAlive)(void) = pump;
         NSMutableArray<LCUpdaterTweakItem *> *starting =
             [NSMutableArray array];
         BOOL finished = NO;
@@ -2238,12 +2297,17 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         }
         if (finished) {
             pump = nil; // break the block's self-reference
+            NSDictionary *finalResults = [results copy];
+            NSDictionary *finalErrors = [errors copy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (completion) {
-                    completion(results, errors);
+                    completion(finalResults, finalErrors);
                 }
             });
         }
+        // Last use at scope end: ARC must keep the block
+        // alive until here (see keepAlive above).
+        (void)keepAlive;
     };
     pump();
 }
@@ -2609,7 +2673,10 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     NSString *relativePath =
         [destination substringFromIndex:prefix.length];
     // "Root/../Foo" carries the prefix but names a file
-    // outside the root.
+    // outside the root. (String-only on purpose: begin/end
+    // backup-use marking must pair up even if the file is
+    // replaced mid-operation; the backup copy itself checks
+    // symlink components before reading.)
     return LCTweakRelativePathIsSafe(relativePath)
         ? relativePath : nil;
 }
@@ -2644,7 +2711,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         return NO;
     }
     NSString *relativePath = [destination substringFromIndex:prefix.length];
-    if (!LCTweakRelativePathIsSafe(relativePath)) {
+    if (!LCTweakRelativePathIsSafe(relativePath) ||
+        !LCTweakPathHasNoSymlinkComponents(root, relativePath)) {
         return NO;
     }
     struct stat destinationStat;
@@ -3652,13 +3720,39 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         fail(LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later.")));
         return;
     }
-    NSDictionary *journal =
-        [self journalSnapshotForDestinations:destinations];
-    if (!journal) {
-        [self releaseOperationKeys:claimPaths];
-        fail(LCTweakError(LCLocalized(@"Unable to back up the current tweak. Update cancelled.")));
-        return;
-    }
+    // Journal snapshot copies every destination: keep that
+    // file IO off the caller's (main) queue. The claim above
+    // is already held, so nothing can race the snapshot.
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *journal =
+            [self journalSnapshotForDestinations:destinations];
+        if (!journal) {
+            [self releaseOperationKeys:claimPaths];
+            fail(LCTweakError(LCLocalized(@"Unable to back up the current tweak. Update cancelled.")));
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self installExtractedEntriesWithJournal:journal
+                                             entries:entries
+                                              folder:folder
+                                              source:source
+                                targetRelativePath:targetRelativePath
+                                      needsRestart:needsRestart
+                                         claimPaths:claimPaths
+                                         completion:completion];
+        });
+    });
+}
+
+- (void)installExtractedEntriesWithJournal:(NSDictionary *)journal
+                                   entries:(NSArray<NSDictionary *> *)entries
+                                    folder:(NSString *)folder
+                                    source:(LCUpdaterTweakSource *)source
+                      targetRelativePath:(nullable NSString *)targetRelativePath
+                            needsRestart:(BOOL)needsRestart
+                               claimPaths:(NSArray<NSString *> *)claimPaths
+                               completion:(void (^)(NSUInteger, NSError *))completion {
     NSMutableArray<void (^)(void)> *pendingRecords =
         [NSMutableArray array];
     NSMutableArray<NSString *> *importedPaths = [NSMutableArray array];
@@ -3674,20 +3768,25 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                        completion:^(NSUInteger installedCount,
                                     NSError *installError) {
         if (installError) {
-            BOOL rolledBack = [self rollbackJournal:journal];
-            for (NSString *imported in importedPaths) {
-                [self removeOriginalHashesWithPrefix:imported];
-                [self discardCachedUpdateResultsForRelativePath:imported];
-            }
-            [self releaseOperationKeys:claimPaths];
-            NSError *error = rolledBack ? installError
-                : LCTweakError([NSString stringWithFormat:@"%@ %@",
-                      LCUpdaterLocalizedErrorMessage(installError) ?: @"",
-                      LCLocalized(@"Automatic signing failed and rollback did not succeed.")]);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) {
-                    completion(0, error);
-                }
+            // Rollback rewrites every destination: off the
+            // main queue, claim held until it finishes.
+            dispatch_async(dispatch_get_global_queue(
+                               QOS_CLASS_USER_INITIATED, 0), ^{
+                BOOL rolledBack = [self rollbackJournal:journal];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (NSString *imported in importedPaths) {
+                        [self removeOriginalHashesWithPrefix:imported];
+                        [self discardCachedUpdateResultsForRelativePath:imported];
+                    }
+                    [self releaseOperationKeys:claimPaths];
+                    NSError *error = rolledBack ? installError
+                        : LCTweakError([NSString stringWithFormat:@"%@ %@",
+                              LCUpdaterLocalizedErrorMessage(installError) ?: @"",
+                              LCLocalized(@"Automatic signing failed and rollback did not succeed.")]);
+                    if (completion) {
+                        completion(0, error);
+                    }
+                });
             });
             return;
         }
@@ -3695,7 +3794,10 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         for (void (^record)(void) in pendingRecords) {
             record();
         }
-        [self discardJournal:journal];
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_UTILITY, 0), ^{
+            [self discardJournal:journal];
+        });
         [self releaseOperationKeys:claimPaths];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -3916,9 +4018,14 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     // A disabled copy counts as existing: importing an enabled
     // twin beside it would silently create a conflict pair.
     // Callers offer enable/replace before reaching here.
-    if ([[NSFileManager defaultManager] fileExistsAtPath:destination] ||
-        [[NSFileManager defaultManager]
-            fileExistsAtPath:[destination stringByAppendingString:@".disabled"]]) {
+    // lstat, not fileExists: a dangling symlink twin is still
+    // a twin (fileExists follows the link and misses it).
+    struct stat destinationStat;
+    if (lstat(destination.fileSystemRepresentation,
+              &destinationStat) == 0 ||
+        lstat([destination stringByAppendingString:@".disabled"]
+                  .fileSystemRepresentation,
+              &destinationStat) == 0) {
         done(nil, LCTweakError(LCLocalized(@"A file with the same name already exists.")));
         return;
     }
@@ -4482,22 +4589,29 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         return;
     }
     plan.claimedKeys = claimPaths;
-    plan.installJournal =
-        [self journalSnapshotForDestinations:destinations];
-    if (!plan.installJournal) {
-        [self releaseOperationKeys:claimPaths];
-        plan.claimedKeys = nil;
-        fail(LCTweakError(LCLocalized(
-            @"Unable to back up the current tweak. Update cancelled.")));
-        return;
-    }
-    [self installDebPlan:plan
-                   index:0
-               installed:[NSMutableArray array]
-          pendingRecords:[NSMutableArray array]
-           importedPaths:[NSMutableArray array]
-    deleteDisabledCopies:deleteDisabledCopies
-              completion:completion];
+    // Journal snapshot copies every destination: off the
+    // caller's (main) queue, claim already held.
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        plan.installJournal =
+            [self journalSnapshotForDestinations:destinations];
+        if (!plan.installJournal) {
+            [self releaseOperationKeys:claimPaths];
+            plan.claimedKeys = nil;
+            fail(LCTweakError(LCLocalized(
+                @"Unable to back up the current tweak. Update cancelled.")));
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self installDebPlan:plan
+                           index:0
+                       installed:[NSMutableArray array]
+                  pendingRecords:[NSMutableArray array]
+                   importedPaths:[NSMutableArray array]
+            deleteDisabledCopies:deleteDisabledCopies
+                      completion:completion];
+        });
+    });
 }
 
 - (void)installDebPlan:(LCUpdaterDebImportPlan *)plan
@@ -4515,24 +4629,30 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             // The disabled conflict copies were never deleted
             // (that now happens only after full success), so
             // they and their backups survive a failed replace.
-            BOOL rolledBack = [self rollbackJournal:plan.installJournal];
-            for (NSString *imported in importedPaths) {
-                [self removeOriginalHashesWithPrefix:imported];
-                [self discardCachedUpdateResultsForRelativePath:imported];
-            }
-            if (!rolledBack) {
-                error = LCTweakError([NSString stringWithFormat:@"%@ %@",
-                    LCUpdaterLocalizedErrorMessage(error) ?: @"",
-                    LCLocalized(@"Automatic signing failed and rollback did not succeed.")]);
-            }
-            [self releaseOperationKeys:plan.claimedKeys];
+            NSDictionary *journal = plan.installJournal;
+            NSArray<NSString *> *claimedKeys = plan.claimedKeys;
             plan.claimedKeys = nil;
             plan.installJournal = nil;
-            [plan discard];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) {
-                    completion(nil, error);
-                }
+            // Rollback rewrites every destination: off the
+            // main queue, claim held until it finishes.
+            dispatch_async(dispatch_get_global_queue(
+                               QOS_CLASS_USER_INITIATED, 0), ^{
+                BOOL rolledBack = [self rollbackJournal:journal];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    for (NSString *imported in importedPaths) {
+                        [self removeOriginalHashesWithPrefix:imported];
+                        [self discardCachedUpdateResultsForRelativePath:imported];
+                    }
+                    NSError *finalError = rolledBack ? error
+                        : LCTweakError([NSString stringWithFormat:@"%@ %@",
+                            LCUpdaterLocalizedErrorMessage(error) ?: @"",
+                            LCLocalized(@"Automatic signing failed and rollback did not succeed.")]);
+                    [self releaseOperationKeys:claimedKeys];
+                    [plan discard];
+                    if (completion) {
+                        completion(nil, finalError);
+                    }
+                });
             });
             return;
         }
@@ -4564,7 +4684,11 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 }
             }
         }
-        [self discardJournal:plan.installJournal];
+        NSDictionary *journal = plan.installJournal;
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_UTILITY, 0), ^{
+            [self discardJournal:journal];
+        });
         [self releaseOperationKeys:plan.claimedKeys];
         plan.claimedKeys = nil;
         plan.installJournal = nil;
@@ -4860,9 +4984,14 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
             continue;
         }
         NSString *resolved = [full stringByResolvingSymlinksInPath];
-        if (![resolved isEqualToString:canonicalBundle] &&
-            ![resolved hasPrefix:
-                [canonicalBundle stringByAppendingString:@"/"]]) {
+        // Case-insensitive: the filesystem is, and a link
+        // spelled with different letter case still resolves
+        // inside the bundle.
+        NSString *resolvedLower = resolved.lowercaseString;
+        NSString *bundleLower = canonicalBundle.lowercaseString;
+        if (![resolvedLower isEqualToString:bundleLower] &&
+            ![resolvedLower hasPrefix:
+                [bundleLower stringByAppendingString:@"/"]]) {
             return YES;
         }
     }
@@ -4950,9 +5079,12 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
     }
     operationClaimed = YES;
     NSString *destination = [directory stringByAppendingPathComponent:bundleName];
-    if ([fm fileExistsAtPath:destination] ||
-        [fm fileExistsAtPath:
-            [destination stringByAppendingString:@".disabled"]]) {
+    struct stat destinationStat;
+    if (lstat(destination.fileSystemRepresentation,
+              &destinationStat) == 0 ||
+        lstat([destination stringByAppendingString:@".disabled"]
+                  .fileSystemRepresentation,
+              &destinationStat) == 0) {
         done(nil, LCTweakError(LCLocalized(@"A file with the same name already exists.")));
         return;
     }

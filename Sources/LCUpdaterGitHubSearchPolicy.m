@@ -53,7 +53,11 @@ static NSDate *LCGHSearchSafeDate(id value) {
 /// token-bearing releases URL, and keeps the repo shown in the
 /// confirm dialog identical to the repo that gets bound.
 static BOOL LCGHSearchValidRepoComponent(NSString *value) {
-    if (!value.length || [value isEqualToString:@"."] ||
+    // GitHub caps owner at 39 and repo at 100 characters; a
+    // longer component is crafted metadata, and letting it
+    // through builds an absurd releases URL.
+    if (!value.length || value.length > 100 ||
+        [value isEqualToString:@"."] ||
         [value isEqualToString:@".."]) {
         return NO;
     }
@@ -226,7 +230,7 @@ NSString *LCUpdaterGitHubBundleIdentifierQuery(NSString *bundleIdentifier) {
         characterSetWithCharactersInString:
             @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
             @"0123456789._-"];
-    if (![trimmed containsString:@"."] ||
+    if (![trimmed containsString:@"."] || trimmed.length > 255 ||
         [trimmed rangeOfCharacterFromSet:
             allowed.invertedSet].location != NSNotFound) {
         return nil;
@@ -347,6 +351,29 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterMergeGitHubCandidates(
         existing.isFork = existing.isFork || candidate.isFork;
         existing.isArchived = existing.isArchived || candidate.isArchived;
         existing.alreadyAdded = existing.alreadyAdded || candidate.alreadyAdded;
+        // A release check done on either copy is knowledge
+        // about the same repo; dropping it would re-present
+        // a checked repo as unknown (or lose its IPA).
+        if (candidate.releasesChecked) {
+            if (!existing.releasesChecked) {
+                existing.releasesChecked = YES;
+                existing.hasIPAAsset = candidate.hasIPAAsset;
+                existing.hasTweakAsset = candidate.hasTweakAsset;
+                existing.latestIPATag = candidate.latestIPATag;
+                existing.latestIPAReleaseDate =
+                    candidate.latestIPAReleaseDate;
+            } else {
+                if (candidate.hasIPAAsset && !existing.hasIPAAsset) {
+                    existing.latestIPATag = candidate.latestIPATag;
+                    existing.latestIPAReleaseDate =
+                        candidate.latestIPAReleaseDate;
+                }
+                existing.hasIPAAsset =
+                    existing.hasIPAAsset || candidate.hasIPAAsset;
+                existing.hasTweakAsset =
+                    existing.hasTweakAsset || candidate.hasTweakAsset;
+            }
+        }
     }
     return merged;
 }
@@ -370,7 +397,14 @@ void LCUpdaterApplyGitHubReleasesToCandidate(
     if (releaseList.count > 0) {
         BOOL anyReleaseObject = NO;
         for (id item in releaseList) {
-            if (LCGHSearchSafeDictionary(item)) {
+            NSDictionary *release = LCGHSearchSafeDictionary(item);
+            // An empty/junk-key dictionary is not a release
+            // object either; a real one carries at least one
+            // of these keys (values may still be malformed
+            // and are handled per-field below).
+            if (release[@"tag_name"] || release[@"name"] ||
+                release[@"assets"] || release[@"draft"] ||
+                release[@"published_at"]) {
                 anyReleaseObject = YES;
                 break;
             }
@@ -446,8 +480,9 @@ void LCUpdaterScoreGitHubCandidate(LCUpdaterGitHubCandidate *candidate,
             LCGHSearchContainsIdentifier(candidate.repo, bundleID)) {
             bundleInMetadata = YES;
         } else {
-            for (NSString *topic in candidate.topics ?: @[]) {
-                if ([topic caseInsensitiveCompare:bundleID] == NSOrderedSame) {
+            for (id topic in candidate.topics ?: @[]) {
+                if ([topic isKindOfClass:[NSString class]] &&
+                    [topic caseInsensitiveCompare:bundleID] == NSOrderedSame) {
                     bundleInMetadata = YES;
                     break;
                 }
@@ -595,16 +630,31 @@ NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
     }
     // Strip a github.com URL down to owner/repo.
     NSString *lower = text.lowercaseString;
-    for (NSString *prefix in @[@"https://github.com/",
+    BOOL wasURL = NO;
+    for (NSString *prefix in @[@"https://www.github.com/",
+                               @"http://www.github.com/",
+                               @"https://github.com/",
                                @"http://github.com/",
+                               @"www.github.com/",
                                @"github.com/"]) {
         if ([lower hasPrefix:prefix]) {
             text = [text substringFromIndex:prefix.length];
+            wasURL = YES;
             break;
         }
     }
-    if ([text hasSuffix:@".git"]) {
+    // A trailing slash is how repo URLs are usually copied.
+    while ([text hasSuffix:@"/"]) {
+        text = [text substringToIndex:text.length - 1];
+    }
+    // ".git" is the clone-URL suffix only in URL form; a
+    // bare "owner/foo.git" may be a repo literally named
+    // foo.git, and stripping it would fetch the wrong repo.
+    if (wasURL && [text.lowercaseString hasSuffix:@".git"]) {
         text = [text substringToIndex:text.length - 4];
+        while ([text hasSuffix:@"/"]) {
+            text = [text substringToIndex:text.length - 1];
+        }
     }
     NSArray<NSString *> *parts =
         [text componentsSeparatedByString:@"/"];
@@ -648,12 +698,16 @@ static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
             [word caseInsensitiveCompare:@"NOT"] == NSOrderedSame) {
             continue;
         }
-        // Qualifier shape: optional '-', name, ':' — the name
-        // is GitHub's qualifier charset (letters, digits,
-        // '-', '_'). A colon later in a term ("12:30") or
-        // after other punctuation is not a qualifier.
-        NSString *body = [word hasPrefix:@"-"]
-            ? [word substringFromIndex:1] : word;
+        // Qualifier shape: optional '-'/'+' operator, name,
+        // ':' — the name is GitHub's qualifier charset
+        // (letters, digits, '-', '_'). A colon later in a
+        // term ("12:30") or after other punctuation is not
+        // a qualifier. "+fork:true" must not slip past by
+        // hiding the qualifier behind the AND operator.
+        NSString *body = word;
+        while ([body hasPrefix:@"-"] || [body hasPrefix:@"+"]) {
+            body = [body substringFromIndex:1];
+        }
         NSRange colon = [body rangeOfString:@":"];
         if (colon.location != NSNotFound && colon.location > 0) {
             NSString *name =
@@ -668,8 +722,9 @@ static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
                 continue;
             }
         }
-        // A leading '-' is search negation, not part of a term.
-        while ([word hasPrefix:@"-"]) {
+        // A leading '-'/'+' is a search operator, not part
+        // of a term.
+        while ([word hasPrefix:@"-"] || [word hasPrefix:@"+"]) {
             word = [word substringFromIndex:1];
         }
         if (word.length) {
@@ -721,17 +776,21 @@ static void LCGHScoreTweakCandidate(
         reasons |= LCUpdaterGitHubCandidateReasonLiveContainer;
     }
     NSString *description = candidate.repoDescription ?: @"";
+    // Guard the repo name: messaging nil for an NSRange
+    // returns location 0, which reads as "found".
     BOOL mentionsLC =
-        [candidate.repo rangeOfString:@"livecontainer"
-                              options:NSCaseInsensitiveSearch].location !=
-            NSNotFound ||
+        (candidate.repo.length &&
+         [candidate.repo rangeOfString:@"livecontainer"
+                               options:NSCaseInsensitiveSearch].location !=
+             NSNotFound) ||
         [description rangeOfString:@"livecontainer"
                            options:NSCaseInsensitiveSearch].location !=
             NSNotFound;
     if (!mentionsLC) {
-        for (NSString *topic in candidate.topics ?: @[]) {
-            if ([topic caseInsensitiveCompare:@"livecontainer"] ==
-                NSOrderedSame) {
+        for (id topic in candidate.topics ?: @[]) {
+            if ([topic isKindOfClass:[NSString class]] &&
+                [topic caseInsensitiveCompare:@"livecontainer"] ==
+                    NSOrderedSame) {
                 mentionsLC = YES;
                 break;
             }

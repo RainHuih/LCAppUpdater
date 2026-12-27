@@ -35,7 +35,7 @@ FOUNDATION_EXTERN const int64_t LCUpdaterRangeDownloadChunkBytes;
 /// Parallel chunk connections per download.
 FOUNDATION_EXTERN const NSUInteger LCUpdaterRangeDownloadMaxConnections;
 /// Retries per chunk on a transient (network / 5xx) failure before
-/// the whole download fails and fallback-source takes over.
+/// the download falls back to single-connection.
 FOUNDATION_EXTERN const NSUInteger LCUpdaterRangeDownloadMaxChunkRetries;
 /// Absolute ceiling for a range plan (hostile/corrupt totals
 /// above this produce an empty plan, never an allocation).
@@ -123,7 +123,7 @@ LCUpdaterRangeProbeDecision LCUpdaterRangeProbeDecide(
 /// legal If-Range validator. It must not be the sole validator
 /// for the range path.
 BOOL LCUpdaterRangeETagIsWeak(NSString *_Nullable eTag);
-/// The ETag usable as a range validator: the value itself when
+/// The ETag usable as a range validator: the trimmed value when
 /// strong, nil when weak/empty/missing. Callers store/send only
 /// this form, so a weak ETag behaves as no ETag (Last-Modified
 /// may still validate; neither means single-connection).
@@ -160,8 +160,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterRangeChunkFailureAction) {
     /// and restart this download single-connection. Never a
     /// download failure by itself.
     LCUpdaterRangeChunkFallBackToSingle,
-    /// Retries exhausted on a transient failure: fail the
-    /// download (fallback-source may try another source).
+    /// Reserved: retries exhausted on a transient failure
+    /// currently falls back to single-connection instead
+    /// (LCUpdaterRangeChunkFallBackToSingle), which surfaces
+    /// the real error itself if it also fails.
     LCUpdaterRangeChunkFailDownload,
 };
 /// `statusCode` is the HTTP status when a response arrived, else

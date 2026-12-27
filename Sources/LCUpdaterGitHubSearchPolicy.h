@@ -114,7 +114,10 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterMergeGitHubCandidates(
 
 /// Scans a raw `releases` array (newest first, as the API returns)
 /// for .ipa/.tipa assets on non-draft releases and records the
-/// outcome on the candidate, marking releasesChecked.
+/// outcome on the candidate, marking releasesChecked. A nil or
+/// malformed payload (no recognizable release objects) is a
+/// failed fetch, not a check: releasesChecked stays NO. An
+/// empty array is a genuine no-releases answer and marks it.
 void LCUpdaterApplyGitHubReleasesToCandidate(
     LCUpdaterGitHubCandidate *candidate, NSArray *_Nullable releases);
 

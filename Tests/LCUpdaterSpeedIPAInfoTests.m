@@ -27,6 +27,13 @@ int main(void){@autoreleasepool{
  CHECK(LCUpdaterDownloadETASeconds(0,0,10)==-1);
  CHECK(LCUpdaterDownloadETASeconds(0,100,0)==-1);
  CHECK(LCUpdaterDownloadETASeconds(100,100,10)==0);
+ CHECK(LCUpdaterSmoothedSpeed(100,NAN)==100);
+ CHECK(LCUpdaterSmoothedSpeed(100,INFINITY)==100);
+ CHECK(fabs(LCUpdaterSmoothedSpeed(NAN,100)-100)<0.001);
+ CHECK(LCUpdaterDownloadETASeconds(0,100,NAN)==-1);
+ CHECK(LCUpdaterDownloadETASeconds(0,100,INFINITY)==-1);
+ CHECK(LCUpdaterDownloadETASeconds(0,INT64_MAX,1e-320)==-1);
+ CHECK(fabs(LCUpdaterDownloadETASeconds(-50,100,10)-10)<0.001);
  NSDictionary *plist=@{@"CFBundleIdentifier":@"com.example.app",@"CFBundleShortVersionString":@"2.3.4",@"CFBundleVersion":@"56",@"CFBundleDisplayName":@"Example",@"MinimumOSVersion":@"15.0"};
  NSData *pd=[NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
  NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:@"lc-test.ipa"];

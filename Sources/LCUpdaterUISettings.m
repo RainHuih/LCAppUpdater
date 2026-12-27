@@ -993,7 +993,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // appears after GitHub credentials are saved):
         // reloading a row the table does not have yet
         // crashes. Full reload when counts moved.
-        if ([self.tableView numberOfSections] > 0 &&
+        // Header can exist before the first reloadData
+        // (layout width change): cached section count is
+        // still 0 and reloadRows below would crash.
+        if ([self.tableView numberOfSections] == 0 ||
             [self.tableView numberOfRowsInSection:0] !=
                 [self tableView:self.tableView
                     numberOfRowsInSection:0]) {
@@ -2242,6 +2245,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     __weak typeof(self) weakSelf = self;
     __block __weak LCUpdaterChoiceViewController *weakChoice = nil;
+    // Legacy values can exceed the 0-3 options; reset
+    // clamps to the last option like the initial index.
     __block NSInteger appliedKeepCount = (NSInteger)current;
     LCUpdaterChoiceViewController *choice = [[LCUpdaterChoiceViewController alloc]
         initWithTitle:LCLocalized(@"Keep IPAs")
@@ -2272,7 +2277,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                      actionWithTitle:LCLocalized(@"Cancel")
                                style:UIAlertActionStyleCancel
                              handler:^(__unused UIAlertAction *a) {
-                                 [weakChoice resetSelectionToIndex:appliedKeepCount];
+                                 [weakChoice resetSelectionToIndex:MIN(appliedKeepCount, 3)];
                              }]];
                  [alert addAction:[UIAlertAction
                      actionWithTitle:LCLocalized(@"Delete")
@@ -2284,7 +2289,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                  if (host) {
                      LCUpdaterPresentFromHost(host, alert);
                  } else {
-                     [weakChoice resetSelectionToIndex:appliedKeepCount];
+                     [weakChoice resetSelectionToIndex:MIN(appliedKeepCount, 3)];
                  }
              }];
     weakChoice = choice;

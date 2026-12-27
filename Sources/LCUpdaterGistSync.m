@@ -59,7 +59,6 @@
 
 static NSString *const kSyncGistGistFileName = @"lcappupdater-sync.json";
 static NSString *const kSyncGistGistDescription = @"LCAppUpdater cloud sync (encrypted)";
-static NSString *const kSyncGistGistDescriptionMarker = @"LCAppUpdater cloud sync";
 static const NSTimeInterval kSyncGistRequestTimeout = 25;
 static const NSUInteger kSyncGistMaxResponseLength = 4 * 1024 * 1024;
 /// The Gist API truncates file content above 1 MB on read and
@@ -567,6 +566,40 @@ didCompleteWithError:(NSError *_Nullable)error {
         } else if (included) {
             [[self defaults] removeObjectForKey:
                                  kSyncGistTranslationPurgeKey];
+            // Re-enabling after this device's own purge: the
+            // meta record is an excluded tombstone (x/del, this
+            // device) and collect would defer the untouched
+            // local keys to it forever, so the layer could
+            // never sync again until edited. Drop the exclusion
+            // baseline (serial order, after any toggle-off
+            // capture) so collect resurrects the local state
+            // as a genuine edit. A tombstone from another
+            // device keeps deferring: re-enabling here does
+            // not resurrect keys another device deleted.
+            __weak typeof(self) weakSelf = self;
+            if (!wasIncluded) {
+                [self enqueueOperation:^{
+                    LCUpdaterGistSync *strongSelf = weakSelf;
+                    if (!strongSelf) {
+                        return;
+                    }
+                    NSMutableDictionary *meta = [strongSelf loadMeta];
+                    NSString *key = LCEntryKey(
+                        LCUpdaterSyncKindTranslation, @"translation");
+                    NSMutableDictionary *record =
+                        [meta[key] mutableCopy];
+                    if ([record[@"del"] boolValue] &&
+                        [record[@"x"] boolValue] &&
+                        [record[@"d"] isEqualToString:
+                            [strongSelf deviceId]]) {
+                        [record removeObjectForKey:@"x"];
+                        [record removeObjectForKey:@"e"];
+                        [record removeObjectForKey:@"lh"];
+                        meta[key] = record;
+                        [strongSelf saveMeta:meta];
+                    }
+                }];
+            }
         }
     }
     if (snapshotStored) {
@@ -818,6 +851,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             strongSelf->_autoSyncScheduled = NO;
         }
         if (!strongSelf.enabled) {
+            strongSelf->_autoSyncFailures = 0;
             return;
         }
         // Same layer pin as enqueueOperation: (this dispatch
@@ -830,9 +864,18 @@ didCompleteWithError:(NSError *_Nullable)error {
                              message ?: kSyncGistMsgGeneric);
                 // Backoff retry: fingerprint baseline already
                 // advanced, so without this an offline edit
-                // waits for the next foreground/edit.
-                NSUInteger failures = ++strongSelf->_autoSyncFailures;
-                if (failures <= 3) {
+                // waits for the next foreground/edit. Transient
+                // failures only: a wrong password, missing token
+                // or fail-closed dropped entry will not heal in
+                // 60s, and retrying it just burns PBKDF2/network.
+                BOOL transient =
+                    !message.length ||
+                    [message isEqualToString:kSyncGistMsgNetwork] ||
+                    [message isEqualToString:kSyncGistMsgRateLimited] ||
+                    [message isEqualToString:kSyncGistMsgGeneric];
+                NSUInteger failures = transient
+                    ? ++strongSelf->_autoSyncFailures : 0;
+                if (transient && failures <= 3) {
                     NSTimeInterval delay =
                         failures == 1 ? 60 : failures == 2 ? 300 : 900;
                     dispatch_after(
@@ -1586,6 +1629,10 @@ didCompleteWithError:(NSError *_Nullable)error {
     BOOL changed = NO;
     BOOL genuineChanged = NO;
     NSSet *includedKinds = [self includedKinds];
+    // Read once: dictionaryForKey copies the whole store, and
+    // collect runs over every local entry (thousands of apps).
+    NSDictionary *quarantine = LCSyncSafeDictionary(
+        [[self defaults] dictionaryForKey:kSyncGistQuarantineKey]);
 
     for (NSString *key in values) {
         NSDictionary *raw = values[key];
@@ -1655,12 +1702,16 @@ didCompleteWithError:(NSError *_Nullable)error {
             // has not changed since; keep deferring to remote.
             updatedAt = 1;
             changed = YES;
-        } else if (!record &&
-                   [LCSyncSafeDictionary([[self defaults]
-                       dictionaryForKey:kSyncGistQuarantineKey])[key]
+        } else if ((!record || [record[@"del"] boolValue]) &&
+                   [LCSyncSafeString(quarantine[key])
                        isEqualToString:hash ?: @""]) {
             // Quarantined and unchanged: defer, not genuine,
-            // not dirty — breaks the auto-sync loop.
+            // not dirty — breaks the auto-sync loop. A del
+            // record counts too: an invalid entry resurrected
+            // after a synced deletion otherwise stamps "now"
+            // every round and the loop survives. A live record
+            // does not: that entry was synced before, so the
+            // overlap check must fail closed instead.
             updatedAt = 1;
         } else if (!record && deferUnseen) {
             updatedAt = 1;
@@ -1778,7 +1829,9 @@ didCompleteWithError:(NSError *_Nullable)error {
     // leaves excluded kinds untouched locally, so this
     // device keeps its keys while the cloud copy loses
     // them. Another device still including translation
-    // can re-upload on its next sync (UI warns).
+    // keeps its local keys too (tombstone apply is
+    // cloud-only) and defers to the tombstone until its
+    // translation settings are edited, which re-uploads.
     if (![includedKinds containsObject:
               LCUpdaterSyncKindTranslation] &&
         [[self defaults] objectForKey:
@@ -2219,13 +2272,18 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
 
     if ([included containsObject:LCUpdaterSyncKindTranslation] &&
-        ![incompleteKinds containsObject:LCUpdaterSyncKindTranslation]) {
+        ![incompleteKinds containsObject:LCUpdaterSyncKindTranslation] &&
+        liveByKind[LCUpdaterSyncKindTranslation].count) {
+        // A translation tombstone is cloud-only: it removes the
+        // keys from the cloud copy (purge on toggle-off, or a
+        // clear on another device) but never deletes this
+        // device's local keys. saveMeta marks the record
+        // excluded-with-baseline, so the untouched local state
+        // defers to the tombstone instead of re-uploading it,
+        // while a later local edit stamps past it and syncs.
         [self applyTranslationEntries:
-                  liveByKind[LCUpdaterSyncKindTranslation] ?: @[]
-                        tombstoned:[tombstoneKeys containsObject:
-                                        LCEntryKey(
-                                            LCUpdaterSyncKindTranslation,
-                                            @"translation")]];
+                  liveByKind[LCUpdaterSyncKindTranslation]
+                        tombstoned:NO];
     }
     if ([included containsObject:LCUpdaterSyncKindUIPrefs]) {
         [self applyUIPrefsEntries:liveByKind[LCUpdaterSyncKindUIPrefs] ?: @[]
@@ -2584,7 +2642,15 @@ didCompleteWithError:(NSError *_Nullable)error {
                 record[@"h"] = hash;
             }
         }
-        if (![included containsObject:entry[@"kind"]]) {
+        if (![included containsObject:entry[@"kind"]] ||
+            ([entry[@"kind"]
+                 isEqualToString:LCUpdaterSyncKindTranslation] &&
+             [entry[@"deleted"] boolValue] &&
+             ![incompleteKinds containsObject:entry[@"kind"]])) {
+            // Excluded layer, or a translation tombstone kept
+            // cloud-only by apply: either way the local value
+            // survives and needs the x/lh baseline below so
+            // collect defers it instead of resurrecting it.
             record[@"x"] = @YES;
         } else if ([incompleteKinds containsObject:entry[@"kind"]]) {
             record[@"i"] = @YES;
@@ -2779,7 +2845,14 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSDictionary *raw = recollected[key];
         NSMutableDictionary *record = meta[key];
         if ([entry[@"deleted"] boolValue]) {
-            if (raw) {
+            if (raw &&
+                !([kind isEqualToString:
+                       LCUpdaterSyncKindTranslation] &&
+                  [record[@"x"] boolValue])) {
+                // Translation tombstones keep the local keys by
+                // design (cloud-only delete); the x/lh baseline
+                // above already records that state, so it is
+                // not an apply mismatch to warn about.
                 record[@"a"] = @YES;
                 record[@"h"] = LCValueHash(raw[@"value"]) ?: @"";
                 mismatch = YES;
@@ -3056,7 +3129,8 @@ didCompleteWithError:(NSError *_Nullable)error {
 }
 
 /// List every sync-copy candidate in the account: private and
-/// public Gists carrying the sync file and description marker.
+/// public Gists carrying exactly the sync file and the exact
+/// sync description.
 /// Public copies are listed only so password change / reset /
 /// delete can remove them; they are never adopted, read or
 /// written. *truncated is YES when the page cap was hit with a
@@ -4088,21 +4162,42 @@ didCompleteWithError:(NSError *_Nullable)error {
     // Persist quarantine hashes so collect stops treating
     // these as fresh genuine edits every round.
     {
+        NSMutableSet *incomplete = [NSMutableSet set];
         NSDictionary *values = [self
-            collectRawValuesWithIncompleteKinds:nil
+            collectRawValuesWithIncompleteKinds:incomplete
                          includeExcludedLayers:YES];
-        NSMutableDictionary *quarantine =
-            [LCSyncSafeDictionary([[self defaults]
-                dictionaryForKey:kSyncGistQuarantineKey])
-                mutableCopy] ?: [NSMutableDictionary dictionary];
+        NSDictionary *stored = LCSyncSafeDictionary(
+            [[self defaults] dictionaryForKey:kSyncGistQuarantineKey]);
+        NSMutableDictionary *quarantine = [NSMutableDictionary dictionary];
+        // Prune: an entry deleted locally, or edited to a new
+        // value, must not stay quarantined — re-adding the same
+        // value later would defer silently with no warning.
+        // Entries of an unreadable layer keep their record:
+        // absence here proves nothing about them.
+        for (NSString *key in stored) {
+            NSString *kind = [key componentsSeparatedByString:@"\n"]
+                .firstObject;
+            NSDictionary *raw = values[key];
+            NSString *storedHash = LCSyncSafeString(stored[key]);
+            if (storedHash &&
+                ([incomplete containsObject:kind] ||
+                 (raw && [storedHash isEqualToString:
+                             LCValueHash(raw[@"value"]) ?: @""]))) {
+                quarantine[key] = storedHash;
+            }
+        }
         for (NSString *key in merged.droppedLocalKeys ?: @[]) {
-            NSString *hash = LCValueHash(values[key][@"value"]);
+            // Guard the raw entry: LCValueHash(nil) hashes a
+            // null placeholder, which would store a hash no
+            // real value can ever match.
+            NSDictionary *raw = values[key];
+            NSString *hash = raw ? LCValueHash(raw[@"value"]) : nil;
             if (hash.length) {
                 quarantine[key] = hash;
             }
         }
-        [[self defaults] setObject:quarantine
-                            forKey:kSyncGistQuarantineKey];
+        [self setDefaultsObject:quarantine.count ? quarantine : nil
+                         forKey:kSyncGistQuarantineKey];
     }
     if (warning) {
         *warning = [NSString
@@ -4111,6 +4206,39 @@ didCompleteWithError:(NSError *_Nullable)error {
                              descriptor];
     }
     return nil;
+}
+
+/// Clear a pending translation purge only when the pushed
+/// entries prove it landed: the translation entry is absent or
+/// a tombstone, or a live entry stamped after the toggle (the
+/// keys were re-added after the purge was requested, which the
+/// fixed toggle-time stamp deliberately does not delete). A
+/// live entry stamped at/before the toggle means this round
+/// collected before the toggle and pushed the keys back; the
+/// purge stays pending for the queued follow-up round instead
+/// of being cleared by an unconditional success path.
+- (void)clearTranslationPurgeIfLandedInEntries:
+    (NSArray<NSDictionary *> *)entries {
+    id stored = [[self defaults]
+        objectForKey:kSyncGistTranslationPurgeKey];
+    if (!stored) {
+        return;
+    }
+    long long purgeAt = [stored isKindOfClass:[NSNumber class]]
+                            ? [stored longLongValue] : 0;
+    for (NSDictionary *entry in entries) {
+        if (![entry[@"kind"]
+                isEqualToString:LCUpdaterSyncKindTranslation]) {
+            continue;
+        }
+        if (![entry[@"deleted"] boolValue] &&
+            [entry[@"updatedAt"] longLongValue] <= purgeAt) {
+            return; // purge has not landed yet
+        }
+        break;
+    }
+    [self setDefaultsObject:nil
+                     forKey:kSyncGistTranslationPurgeKey];
 }
 
 /// Push `merged`, apply it, and if the user edited during the
@@ -4257,6 +4385,10 @@ didCompleteWithError:(NSError *_Nullable)error {
         BOOL settled = [LCCanonicalJSONString(final)
             isEqualToString:LCCanonicalJSONString(currentMerged) ?: @""];
         if (settled && !overwritten) {
+            if (!verifyFailed) {
+                [self clearTranslationPurgeIfLandedInEntries:
+                          currentMerged];
+            }
             if (outGistId) {
                 *outGistId = currentGistId;
             }
@@ -4620,6 +4752,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                         etag:remote.etag
                    lastError:warning
                  markSynced:YES];
+        _autoSyncFailures = 0;
         if (message) {
             *message = warning;
         }
@@ -4703,10 +4836,6 @@ didCompleteWithError:(NSError *_Nullable)error {
         [self recordFailure:failure ?: kSyncGistMsgGeneric];
         return NO;
     }
-    // Push converged: a pending translation purge has
-    // landed in the cloud copy.
-    [[self defaults] removeObjectForKey:
-                         kSyncGistTranslationPurgeKey];
     // The round fetched, parsed and converged on the current
     // copy, so a pending rotation cleanup may proceed. A
     // verify-failed converge warning means the copy is still
@@ -4728,6 +4857,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                     etag:outETag
                lastError:warning
              markSynced:YES];
+    _autoSyncFailures = 0;
     if (message) {
         *message = warning;
     }
@@ -5795,6 +5925,15 @@ token:token
             [[strongSelf defaults] removeObjectForKey:kSyncGistMetaKey];
             [[strongSelf defaults]
                 removeObjectForKey:kSyncGistExcludedSnapshotKey];
+            // The copy the purge/quarantine referred to is
+            // gone; carrying them into the next enable would
+            // tombstone a fresh copy or silently defer an
+            // entry in a new account with no warning.
+            [[strongSelf defaults]
+                removeObjectForKey:kSyncGistTranslationPurgeKey];
+            [[strongSelf defaults]
+                removeObjectForKey:kSyncGistQuarantineKey];
+            strongSelf->_autoSyncFailures = 0;
             // Every copy in THIS account is gone. Only marker
             // ids proven deleted here leave the set; a marker
             // stranded in another account stays recorded and
