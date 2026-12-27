@@ -225,15 +225,6 @@ NSString *LCUpdaterRangeUsableETag(NSString *eTag) {
     return trimmed.length ? trimmed : nil;
 }
 
-static NSString *LCUpdaterRangeTrimmedValidator(NSString *value) {
-    if (![value isKindOfClass:[NSString class]]) {
-        return nil;
-    }
-    NSString *trimmed = [value stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceCharacterSet]];
-    return trimmed.length ? trimmed : nil;
-}
-
 BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
                                    NSString *probeLastModified,
                                    NSString *chunkETag,
