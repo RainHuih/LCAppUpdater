@@ -839,14 +839,16 @@ int main(void) {
                                         declaredSHA256:variant[@"sha"]
                                               finalURL:&finalURL error:nil];
         NSDictionary *record = LCPersistedRecord(storage, indexKey, identity.slotFileName);
-        failures += LCCheck(committed && finalURL &&
-                            record[@"declaredSize"] == nil &&
-                            record[@"declaredSHA256"] == nil &&
+        // Present-but-malformed declared facts fail closed
+        // at commit (global review 2026-12-26): nothing is
+        // archived under a silently dropped digest.
+        failures += LCCheck(!committed && !finalURL &&
+                            record == nil &&
                             [store lookupReusableArchiveForIdentity:identity
                                                        expectedSize:variant[@"size"]
                                                      expectedSHA256:variant[@"sha"]].status !=
                                 LCUpdaterArchiveStoreLookupReusable,
-                            [@"invalid declared facts dropped, lookup fail-closed: "
+                            [@"invalid declared facts rejected at commit: "
                                 stringByAppendingString:variantName]);
     }
     failures += LCCheck([LCUpdaterNormalizedDeclaredSize(@"12345")
