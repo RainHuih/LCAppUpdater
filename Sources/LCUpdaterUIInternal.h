@@ -13,6 +13,7 @@
 #import "LCUpdaterArchiveProvenance.h"
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterCore.h"
+#import "LCUpdaterDevWhitelistPolicy.h"
 #import "LCUpdaterDownloadURLPolicy.h"
 #import "LCUpdaterDiagnosticsPolicy.h"
 #import "LCUpdaterDownloadSpeedPolicy.h"

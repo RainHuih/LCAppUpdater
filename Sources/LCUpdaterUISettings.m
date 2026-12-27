@@ -1656,11 +1656,17 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     : LCLocalized(@"Not configured"));
 }
 - (BOOL)computeDevChannelRowVisible {
-    if (LCUpdaterDevChannelEnabled()) return YES;
+    // Off-main only (entry-summary refresh): the whitelist
+    // fetch is synchronous with a short timeout, cached 6h,
+    // and falls back to cache / the owner on failure.
     LCUpdaterService *service = [LCUpdaterService sharedService];
-    return [service.gitHubAccount.lowercaseString
-               isEqualToString:@"rainhuih"] &&
-        service.gitHubToken.length > 0;
+    BOOL hasToken = service.gitHubToken.length > 0;
+    if (!LCUpdaterDevChannelEnabled() && !hasToken) return NO;
+    return LCUpdaterDevRowVisible(
+        LCUpdaterDevChannelEnabled(), hasToken,
+        service.gitHubAccount,
+        LCUpdaterDevChannelEnabled()
+            ? nil : LCUpdaterDevWhitelistUsers());
 }
 /// GitHub credential mutations refresh the summaries /
 /// Dev-row visibility off-main. The stale cache stays as
