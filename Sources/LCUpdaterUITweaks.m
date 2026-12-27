@@ -498,8 +498,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// still write it — a data race — with no response-size
 /// bound at all. This accumulates with a hard cap, cancels
 
-@class LCRecommendedFetch;
-@interface LCRecommendedFetch (LCRecommendedRouting)
+@interface LCRecommendedFetch : NSObject
+- (instancetype)initWithRequest:(NSURLRequest *)request
+                            cap:(NSUInteger)cap
+                     completion:(void (^)(NSData *))completion;
+- (void)start;
+- (void)cancel;
 - (void)handleResponse:(NSURLResponse *)response
      completionHandler:
          (void (^)(NSURLSessionResponseDisposition))handler;
@@ -581,13 +585,6 @@ didCompleteWithError:(NSError *)error {
 @end
 
 /// past it, and finishes exactly once.
-@interface LCRecommendedFetch : NSObject
-- (instancetype)initWithRequest:(NSURLRequest *)request
-                            cap:(NSUInteger)cap
-                     completion:(void (^)(NSData *))completion;
-- (void)start;
-- (void)cancel;
-@end
 @implementation LCRecommendedFetch {
     NSURLRequest *_request;
     NSUInteger _cap;

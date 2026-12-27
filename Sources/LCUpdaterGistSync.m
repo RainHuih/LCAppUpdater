@@ -551,13 +551,13 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (LCUpdaterGistSyncAccountProvenance)accountProvenanceWithToken:
     (NSString *)token;
 - (BOOL)fetchGist:(NSString *)gistId
-token: <redacted>
+            token:(NSString *)token
              etag:(NSString *_Nullable)etag
       allowPublic:(BOOL)allowPublic
            remote:(LCSyncRemote *_Nullable *_Nullable)remote
           message:(NSString *_Nullable *_Nullable)message;
 - (NSString *_Nullable)deleteDuplicateGistsExcept:(NSString *)keepGistId
-token: <redacted>
+                                            token:(NSString *)token
                                    warningMessage:(NSString *)warningMessage
                                       expectedIds:
                                           (NSSet<NSString *> *_Nullable)expectedIds
@@ -3934,7 +3934,7 @@ token: <redacted>
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:@"GET"
                                           path:@"/user"
-token: <redacted>
+                                         token:token
                                           body:nil
                                           etag:nil]];
     if (result.status != 200) {
@@ -3991,7 +3991,7 @@ token: <redacted>
         LCSyncHTTPResult *result = [self
             performRequest:[self requestWithMethod:@"GET"
                                               path:path
-token: <redacted>
+                                             token:token
                                               body:nil
                                               etag:nil]];
         if (result.status != 200) {
@@ -4143,13 +4143,13 @@ token: <redacted>
 /// with listing proof (`allowPublic` from a candidate list
 /// of this account).
 - (NSInteger)probeGistIdentity:(NSString *)gistId
-token: <redacted>
+                         token:(NSString *)token
                    allowPublic:(BOOL)allowPublic {
     NSString *path = [@"/gists/" stringByAppendingString:gistId];
     LCSyncHTTPResult *probe = [self
         performRequest:[self requestWithMethod:@"GET"
                                           path:path
-token: <redacted>
+                                         token:token
                                           body:nil
                                           etag:nil]];
     if (probe.status == 404) {
@@ -4177,11 +4177,11 @@ token: <redacted>
 /// (the id was in this account's own listing); without it,
 /// 404 cannot distinguish deleted from wrong account.
 - (BOOL)deleteVerifiedGistId:(NSString *)gistId
-token: <redacted>
+                     token:(NSString *)token
                listedProof:(BOOL)listedProof
                    message:(NSString *_Nullable *_Nullable)message {
     NSInteger probe = [self probeGistIdentity:gistId
-token: <redacted>
+                                        token:token
                                   allowPublic:listedProof];
     if (probe == 404) {
         if (listedProof) {
@@ -4203,7 +4203,7 @@ token: <redacted>
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:@"DELETE"
                                           path:path
-token: <redacted>
+                                         token:token
                                           body:nil
                                           etag:nil]];
     if (result.status == 204) {
@@ -4235,7 +4235,7 @@ token: <redacted>
 /// marker/warning pinned. The keep copy itself must be
 /// listed in this account for cleanup to complete.
 - (NSString *_Nullable)deleteDuplicateGistsExcept:(NSString *)keepGistId
-token: <redacted>
+                                            token:(NSString *)token
                                    warningMessage:(NSString *)warningMessage
                                       expectedIds:
                                           (NSSet<NSString *> *)expectedIds
@@ -4290,7 +4290,7 @@ token: <redacted>
             continue;
         }
         if ([self deleteVerifiedGistId:candidateId
-token: <redacted>
+                                 token:token
                            listedProof:YES
                                message:&failure]) {
             [deleted addObject:candidateId];
@@ -4317,14 +4317,14 @@ token: <redacted>
             continue;
         }
         NSInteger probe = [self probeGistIdentity:expectedId
-token: <redacted>
+                                            token:token
                                       allowPublic:NO];
         if (probe == 404 && keepListed && !truncated) {
             [deleted addObject:expectedId];
         } else if (probe == 200 &&
                    [allowed containsObject:expectedId] &&
                    [self deleteVerifiedGistId:expectedId
-token: <redacted>
+                                        token:token
                                   listedProof:NO
                                       message:&failure]) {
             [deleted addObject:expectedId];
@@ -4361,7 +4361,7 @@ token: <redacted>
 /// pointing at an ordinary Gist, or a sync Gist with a file
 /// added / description changed, is never read as the copy.
 - (BOOL)fetchGist:(NSString *)gistId
-token: <redacted>
+            token:(NSString *)token
              etag:(NSString *_Nullable)etag
       allowPublic:(BOOL)allowPublic
            remote:(LCSyncRemote *_Nullable *_Nullable)remote
@@ -4370,7 +4370,7 @@ token: <redacted>
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:@"GET"
                                           path:path
-token: <redacted>
+                                         token:token
                                           body:nil
                                           etag:etag]];
     LCSyncRemote *fetched = [[LCSyncRemote alloc] init];
@@ -4455,12 +4455,12 @@ token: <redacted>
 }
 
 - (BOOL)fetchGist:(NSString *)gistId
-token: <redacted>
+            token:(NSString *)token
              etag:(NSString *_Nullable)etag
            remote:(LCSyncRemote *_Nullable *_Nullable)remote
           message:(NSString *_Nullable *_Nullable)message {
     return [self fetchGist:gistId
-token: <redacted>
+                     token:token
                       etag:etag
                allowPublic:NO
                     remote:remote
@@ -4491,7 +4491,7 @@ token: <redacted>
     }
     LCSyncRemote *fetched = nil;
     if (![self fetchGist:gistId
-token: <redacted>
+                   token:token
                     etag:etag
                   remote:&fetched
                  message:message]) {
@@ -4517,7 +4517,7 @@ token: <redacted>
         return YES;
     }
     return [self fetchGist:foundId
-token: <redacted>
+                     token:token
                       etag:nil
                     remote:remote
                    message:message];
@@ -4529,7 +4529,7 @@ token: <redacted>
 /// different id, a changed description/file set, or a public
 /// copy is never certified as the sync copy.
 - (BOOL)pushEnvelope:(NSDictionary *)envelope
-token: <redacted>
+               token:(NSString *)token
               gistId:(NSString *_Nullable)gistId
            outGistId:(NSString *_Nullable *_Nullable)outGistId
              outETag:(NSString *_Nullable *_Nullable)outETag
@@ -4560,7 +4560,7 @@ token: <redacted>
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:creating ? @"POST" : @"PATCH"
                                           path:path
-token: <redacted>
+                                         token:token
                                           body:body
                                           etag:nil]];
     if (!creating && result.status == 404) {
@@ -4616,10 +4616,10 @@ token: <redacted>
 /// gone" from "wrong account / missing scope", and a public
 /// copy fetched by id proves nothing about ownership.
 - (BOOL)deleteGist:(NSString *)gistId
-token: <redacted>
+                      token:(NSString *)token
                     message:(NSString *_Nullable *_Nullable)message {
     return [self deleteVerifiedGistId:gistId
-token: <redacted>
+                                token:token
                           listedProof:NO
                               message:message];
 }
@@ -4823,7 +4823,7 @@ token: <redacted>
 /// duplicate merges).
 - (NSArray<NSDictionary *> *)entriesByMergingDuplicatesExcept:
                                   (NSString *_Nullable)keepGistId
-token: <redacted>
+                                                        token:(NSString *)token
                                                       keyData:(NSData *_Nullable)keyData
                                                          salt:(NSData *_Nullable)salt
                                                    iterations:(NSUInteger)iterations
@@ -4861,7 +4861,7 @@ token: <redacted>
         LCSyncRemote *remote = nil;
         NSString *fetchFailure = nil;
         if (![self fetchGist:candidateId
-token: <redacted>
+                       token:token
                         etag:nil
                  allowPublic:YES
                       remote:&remote
@@ -5299,7 +5299,7 @@ token: <redacted>
     NSSet<NSString *> *deletedIds = nil;
     NSString *warning =
         [self deleteDuplicateGistsExcept:currentGistId
-                                   token: <redacted>
+                                   token:token
                           warningMessage:warningMessage
                              expectedIds:expected
                               allowedIds:allowed
@@ -5901,7 +5901,7 @@ token: <redacted>
                         currentMerged =
                             [self entriesByMergingDuplicatesExcept:
                                       purgeOldGistId
-token: <redacted>
+                                                            token:token
                                                           keyData:keyData
                                                              salt:salt
                                                        iterations:iterations
@@ -6581,7 +6581,7 @@ token: <redacted>
         if (pendingCleanupActionable) {
             remoteEntries =
                 [self entriesByMergingDuplicatesExcept:remote.gistId
-token: <redacted>
+                                                 token:token
                                                keyData:_keyData
                                                   salt:_keySalt
                                             iterations:_keyIterations
@@ -6933,7 +6933,7 @@ token: <redacted>
             // follows a successful converge may delete them.
             remoteEntries =
                 [strongSelf entriesByMergingDuplicatesExcept:remote.gistId
-token: <redacted>
+                                                       token:token
                                                      keyData:keyData
                                                         salt:salt
                                                   iterations:iterations
@@ -7152,7 +7152,7 @@ token: <redacted>
                     containsObject:remote.gistId]) {
                 remoteEntries = [strongSelf
                     entriesByMergingDuplicatesExcept:remote.gistId
-token: <redacted>
+                                               token:token
                                              keyData:strongSelf
                                                          ->_pendingKeyData
                                                 salt:strongSelf
@@ -7558,7 +7558,7 @@ token:token
         [allowedIds addObject:remote.gistId];
         NSArray<NSDictionary *> *remoteEntries =
             [strongSelf entriesByMergingDuplicatesExcept:remote.gistId
-token: <redacted>
+                                                   token:token
                                                  keyData:oldKey
                                                     salt:oldSalt
                                               iterations:oldIterations
@@ -7716,7 +7716,7 @@ token:token
             // made public (carry-over); never write to it, and
             // readability alone never authorizes deletion.
             if ([strongSelf fetchGist:gistId
-token: <redacted>
+                                token:token
                                  etag:nil
                           allowPublic:YES
                                remote:&remote
@@ -7781,7 +7781,7 @@ token: <redacted>
         [strongSelf loadKeyCacheIfNeeded];
         carryOver = [strongSelf
             entriesByMergingDuplicatesExcept:gistId ?: @""
-token: <redacted>
+                                       token:token
                                      keyData:strongSelf->_keyData
                                         salt:strongSelf->_keySalt
                                   iterations:strongSelf->_keyIterations
@@ -7831,7 +7831,7 @@ token: <redacted>
         NSString *warning = nil;
         if (![strongSelf
                 rotateToNewGistWithEntries:mergedEntries
-token: <redacted>
+                                     token:token
                                    keyData:keyData
                                       salt:salt
                                 iterations:
@@ -7969,11 +7969,11 @@ token: <redacted>
             if (token && gistId && !storedListed) {
                 NSInteger probe =
                     [strongSelf probeGistIdentity:gistId
-token: <redacted>
+                                            token:token
                                       allowPublic:NO];
                 if (probe == 200) {
                     if ([strongSelf deleteVerifiedGistId:gistId
-token: <redacted>
+                                                   token:token
                                              listedProof:NO
                                                  message:&failure]) {
                         [provenDeletedIds addObject:gistId];
@@ -8010,7 +8010,7 @@ token: <redacted>
                     LCSyncRemote *remote = nil;
                     if (strongSelf->_keyData &&
                         [strongSelf fetchGist:candidateId
-token: <redacted>
+                                        token:token
                                          etag:nil
                                   allowPublic:YES
                                        remote:&remote
@@ -8035,7 +8035,7 @@ token: <redacted>
                     continue;
                 }
                 if ([strongSelf deleteVerifiedGistId:candidateId
-token: <redacted>
+                                               token:token
                                          listedProof:YES
                                              message:&failure]) {
                     [provenDeletedIds addObject:candidateId];
@@ -8058,7 +8058,7 @@ token: <redacted>
                     }
                     NSInteger probe =
                         [strongSelf probeGistIdentity:expectedId
-token: <redacted>
+                                                token:token
                                           allowPublic:NO];
                     if (probe == 404 && candidateIds.count &&
                         !truncated) {
@@ -8068,7 +8068,7 @@ token: <redacted>
                                mayDeleteListed &&
                                [strongSelf
                                    deleteVerifiedGistId:expectedId
-token: <redacted>
+                                                  token:token
                                             listedProof:NO
                                                 message:&failure]) {
                         [provenDeletedIds addObject:expectedId];

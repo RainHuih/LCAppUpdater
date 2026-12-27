@@ -546,6 +546,8 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
     NSString *key = LCUpdaterArchivePathKey(path);
     dispatch_async(self.queue, ^{
         NSString *archiveDir = [self archiveDirectory];
+        NSMutableSet<NSString *> *deletedIndexNames =
+            [NSMutableSet set];
         BOOL existedBefore = LCUpdaterPathIsContainedInDirectory(key, archiveDir, YES);
         BOOL pending = [self reconcileInstallHandoffsOnQueueForce:YES];
         [self syncReconcileTimerForPending:pending];
@@ -622,6 +624,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             }
             changed = YES;
         }
+        [self removeArchiveIndexForFileNames:deletedIndexNames];
         if (changed) {
             [self postChangeNotification];
         }
@@ -763,6 +766,8 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             [self exemptArchivePathsAtDate:now];
         NSUInteger deleted = 0;
         NSMutableArray<NSString *> *skipped = [NSMutableArray array];
+        NSMutableSet<NSString *> *deletedIndexNames =
+            [NSMutableSet set];
         BOOL handoffsChanged = NO;
         for (LCUpdaterArchivedIPA *item in [self scanArchivedIPAs]) {
             NSString *key = LCUpdaterArchivePathKey(item.filePath);
@@ -838,6 +843,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 [skipped addObject:LCLocalizedFormat(@"%@: %@", item.fileName, LCUpdaterLocalizedErrorMessage(localized))];
             }
         }
+        [self removeArchiveIndexForFileNames:deletedIndexNames];
         if (handoffsChanged) {
             [self persistHandoffsOnQueue];
         }
