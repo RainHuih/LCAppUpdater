@@ -1261,6 +1261,59 @@ NSString *LCUpdaterCanonicalizedNotificationIdentifier(
     return identifier;
 }
 
+/// Canonical interpretation of an ambiguous legacy mark: more
+/// components than the identity shape allows means a crafted
+/// '|' sat inside a component before escaping existed. The
+/// version is the component a source controls, so the middle
+/// components rejoin as the version (bundle/path first, build/
+/// name last) and rebuild canonically — "app:b|1|2|" is version
+/// "1|2" of b. Without this the ordinary/prune index could
+/// never match such a mark: the canonical query's legacy
+/// spelling is derived after version normalization
+/// ("app:b|1.0-|2|"), which no longer equals the raw stored
+/// spelling, so the mark re-notified and prune dropped it.
+/// Priority candidates never hit this (they also exact-check
+/// the candidate's raw legacy identity). Returns nil when the
+/// identifier is not an ambiguous legacy app/follow/tweak/
+/// plugin mark.
+static NSString *LCUpdaterLegacyAmbiguousCanonical(
+    NSString *identifier) {
+    NSRange colon = [identifier rangeOfString:@":"];
+    if (colon.location == NSNotFound) {
+        return nil;
+    }
+    NSString *prefix = [identifier substringToIndex:colon.location];
+    NSArray<NSString *> *raw = [[identifier
+        substringFromIndex:colon.location + 1]
+        componentsSeparatedByString:@"|"];
+    if ([prefix isEqualToString:@"plugin"]) {
+        if (raw.count <= 1) {
+            return nil;
+        }
+        return LCUpdaterPluginUpdateIdentifier(
+            [raw componentsJoinedByString:@"|"]);
+    }
+    BOOL known = [prefix isEqualToString:@"app"] ||
+        [prefix isEqualToString:@"follow"] ||
+        [prefix isEqualToString:@"tweak"];
+    if (!known || raw.count <= 3) {
+        return nil;
+    }
+    NSString *version = [[raw subarrayWithRange:
+        NSMakeRange(1, raw.count - 2)]
+        componentsJoinedByString:@"|"];
+    if ([prefix isEqualToString:@"tweak"]) {
+        return LCUpdaterIdentityFromComponents(@"tweak", @[
+            LCUpdaterUnescapedIdentityComponent(raw[0]),
+            LCUpdaterNormalizedVersionComponent(version, NO),
+            (LCUpdaterFollowTrimmedName(raw.lastObject) ?: @"")
+                .lowercaseString,
+        ]);
+    }
+    return LCUpdaterFollowIdentity(prefix, raw[0], version,
+                                   raw.lastObject);
+}
+
 static NSSet<NSString *> *LCUpdaterFollowIdentifierSet(
     NSArray<NSString *> *identifiers) {
     NSMutableSet<NSString *> *set = [NSMutableSet set];
@@ -1436,6 +1489,11 @@ static NSMutableDictionary *LCUpdaterIdentifierIndexMake(
             if (legacy.length) {
                 [index[@"legacy"] addObject:legacy];
             }
+            NSString *ambiguous =
+                LCUpdaterLegacyAmbiguousCanonical(identifier);
+            if (ambiguous.length) {
+                [index[@"legacy"] addObject:ambiguous];
+            }
             continue;
         }
         NSMutableArray *entries = index[@"buckets"][bucket];
@@ -1461,6 +1519,11 @@ static void LCUpdaterIdentifierIndexAdd(
             LCUpdaterLegacySpellingOfIdentifier(identifier);
         if (legacy.length) {
             [index[@"legacy"] addObject:legacy];
+        }
+        NSString *ambiguous =
+            LCUpdaterLegacyAmbiguousCanonical(identifier);
+        if (ambiguous.length) {
+            [index[@"legacy"] addObject:ambiguous];
         }
         return;
     }
