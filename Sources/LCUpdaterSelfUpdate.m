@@ -1042,6 +1042,22 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
             }
         }
     }
+    // UIAddOns exact copy before the legacy root copy:
+    // new LC loads UIAddOns only, so with both present
+    // (and the loaded-image check above not pinning a
+    // renamed copy) the update must land on the copy
+    // that will actually load; sibling sync then mirrors
+    // it back to the root copy. Symlinks never count.
+    for (NSString *root in roots) {
+        NSString *addOns = LCUpdaterUIAddOnsTargetPath(root);
+        struct stat addOnsStat;
+        if (addOns.length &&
+            lstat(addOns.fileSystemRepresentation,
+                  &addOnsStat) == 0 &&
+            S_ISREG(addOnsStat.st_mode)) {
+            return addOns;
+        }
+    }
     for (NSString *root in roots) {
         NSString *exact = [root stringByAppendingPathComponent:
             @"LCAppUpdater.dylib"];
@@ -3229,7 +3245,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 // is the user's off switch: never resurrect.
                 // A missing root sibling is not created (new
                 // LC loads UIAddOns only); a missing UIAddOns
-                // sibling is created (pre-upgrade migration).
+                // sibling is created (pre-upgrade migration),
+                // unless the tombstone says the user deleted
+                // it. A failed mirror is a degraded result:
+                // the destination updated, but the stale
+                // sibling may load after an LC upgrade/
+                // downgrade, so the completion message must
+                // say so instead of plain success.
+                BOOL siblingSyncFailed = NO;
                 if ([destination.lastPathComponent
                         isEqualToString:@"LCAppUpdater.dylib"]) {
                     NSString *parent = destination
@@ -3254,28 +3277,60 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                             LCUpdaterLog(
                                 @"Self-update sibling sync "
                                 @"skipped: disabled copy");
+                        } else if (siblingIsUIAddOns &&
+                                   !siblingExists &&
+                                   LCUpdaterUIAddOnsTombstoneExists(
+                                       root)) {
+                            LCUpdaterLog(
+                                @"Self-update sibling sync "
+                                @"skipped: tombstone (user "
+                                @"deleted UIAddOns copy)");
                         } else if (siblingExists ||
                                    siblingIsUIAddOns) {
-                            [fm createDirectoryAtPath:
-                                sibling
-                                    .stringByDeletingLastPathComponent
-                                withIntermediateDirectories:YES
-                                                 attributes:nil
-                                                      error:nil];
+                            NSError *mkdirError = nil;
                             BOOL mirrored =
+                                [fm createDirectoryAtPath:
+                                    sibling
+                                        .stringByDeletingLastPathComponent
+                                    withIntermediateDirectories:YES
+                                                     attributes:nil
+                                                          error:&mkdirError] &&
                                 LCUpdaterAtomicCopyFile(
                                     destination, sibling);
+                            if (mirrored) {
+                                NSString *destinationSHA =
+                                    LCSHA256HexOfFileAtPath(
+                                        destination);
+                                NSString *siblingSHA =
+                                    LCSHA256HexOfFileAtPath(
+                                        sibling);
+                                mirrored = destinationSHA.length &&
+                                    [destinationSHA
+                                        isEqualToString:
+                                            siblingSHA];
+                            }
+                            siblingSyncFailed = !mirrored;
                             LCUpdaterLog(
                                 @"Self-update sibling sync %@ "
-                                @"-> %@",
-                                mirrored ? @"copied" : @"failed",
-                                sibling);
+                                @"-> %@%@",
+                                mirrored ? @"copied" : @"FAILED",
+                                sibling,
+                                mkdirError
+                                    ? [NSString stringWithFormat:
+                                          @" mkdir %@", mkdirError]
+                                    : @"");
                         }
                     }
                 }
                 [fm removeItemAtPath:backup error:nil];
                 closeParentFd();
-                completion(YES, successMessage, needsRestart);
+                completion(YES,
+                    siblingSyncFailed
+                        ? [NSString stringWithFormat:@"%@ %@",
+                              successMessage,
+                              LCLocalized(@"Warning: the other plugin copy could not be synced and may be stale after a LiveContainer upgrade or downgrade.")]
+                        : successMessage,
+                    needsRestart);
                 return;
             }
             if (success) {
@@ -3445,8 +3500,30 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     [defaults removeObjectForKey:@"selectedContainer"];
     [defaults removeObjectForKey:@"launchAppUrlScheme"];
     [defaults setBool:NO forKey:@"LCOpenSideStore"];
-    // No -synchronize: deprecated since iOS 12 and a no-op for
-    // persistence timing; defaults are flushed by the system.
+    // Flush before the launcher tears this process down:
+    // the steering keys above plus every pending write the
+    // restart is meant to apply (LCHiddenTabs from the hide
+    // switch, LCAppUpdaterLanguage, feature toggles) live
+    // in standardUserDefaults, and the relaunch reads them
+    // at startup. -synchronize is deprecated but still the
+    // only synchronous flush; a NO is logged, not fatal —
+    // refusing to restart would strand the user for a
+    // signal cfprefsd does not reliably report.
+    if (![defaults synchronize]) {
+        LCUpdaterLog(@"Restart: defaults synchronize "
+                     @"returned NO");
+    }
+    // Drain the async log queue (Contents waits behind
+    // queued appends) and fsync the log file, so the
+    // lines explaining this restart survive it.
+    LCUpdaterLog(@"Restarting LiveContainer");
+    (void)LCUpdaterLogContents();
+    NSString *logPath = LCUpdaterLogFileURL().path;
+    if (logPath.length &&
+        [[NSFileManager defaultManager]
+            fileExistsAtPath:logPath]) {
+        (void)LCUpdaterSelfUpdateSyncPath(logPath, NO);
+    }
     BOOL accepted = NO;
     @try {
         accepted = ((LCLaunchClassicImp)objc_msgSend)(shared, launcher, NO);
@@ -3464,6 +3541,11 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                 [defaults removeObjectForKey:key];
             }
         }
+        // The pre-launch flush already persisted the
+        // steering values; persist the restore too, or a
+        // later manual relaunch inherits a restart that
+        // never happened.
+        [defaults synchronize];
     }
     if (!accepted && error) {
         *error = LCUpdateError(LCLocalized(@"Could not start an automatic restart. Close and reopen LiveContainer manually."));

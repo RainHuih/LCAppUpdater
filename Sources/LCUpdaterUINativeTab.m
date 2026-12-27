@@ -4,6 +4,15 @@
 #import "LCUpdaterUIInternal.h"
 #import <QuartzCore/QuartzCore.h>
 
+/// Distinctive tabBarItem tag on the native container, so
+/// the official-tab badge overlay can locate our slot in
+/// the host's tabBar.items by identity, never by title
+/// (a same-named host/plugin tab must not attract it).
+static const NSInteger LCUpdaterNativeTabItemTag = 0x4C5550;
+/// Defined with the container implementation below;
+/// declared here for the container's dealloc.
+static void *LCUpdaterPluginTabsKVOContext;
+
 #pragma mark - Main-thread hitch watchdog
 
 /// Breadcrumb for hitch attribution: set on tab switch so a
@@ -1016,6 +1025,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @property (nonatomic, copy, nullable)
     NSArray<UIImage *> *tabCapsuleImages;
 @property (nonatomic, assign) NSUInteger initialInternalIndex;
+/// Built by makeManagerViewController for the host's
+/// official tab API: the host owns this controller, so a
+/// language change rebuilds its content in place instead
+/// of detaching/replacing it (detaching left the host tab
+/// blank), and entering a window embeds pages even if the
+/// host never forwards viewWillAppear.
+@property (nonatomic, assign) BOOL officialHostTab;
 @property (nonatomic, copy, nullable) void (^onFirstAppear)(LCUpdaterNativeTabViewController *controller);
 @property (nonatomic, assign) BOOL observingPluginTabs;
 /// Capsule visibility inputs / applied state. The capsule
@@ -1297,6 +1313,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         _tabCapsuleView.layer.borderColor =
             LCUpdaterTabCapsuleBorderColor().CGColor;
         [self applyTabCapsuleSegmentContent];
+    }
+}
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    // Official tab only: a SwiftUI host can put the view in
+    // a window without forwarding viewWillAppear, which
+    // left the tab blank (pages embed on first appear).
+    // Overlay/dock containers keep lazy embed: their view
+    // can sit in a window while another host tab shows.
+    if (_officialHostTab && self.view.window &&
+        !_pluginTabs && _onFirstAppear) {
+        void (^block)(LCUpdaterNativeTabViewController *) =
+            _onFirstAppear;
+        _onFirstAppear = nil;
+        block(self);
     }
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -2056,6 +2087,35 @@ static void *LCUpdaterPluginTabsKVOContext =
 // tab item's frame in the host window.
 @property (nonatomic, strong, nullable) UILabel *hostTabBadge;
 @property (nonatomic, assign) NSTimeInterval lastHostBadgeSync;
+/// Every live container handed to the host's official tab
+/// builder (weak: the host owns them). The builder may be
+/// called again on a host rebuild; language rebuild and
+/// close/install identity checks must recognize any of
+/// them, not only the latest _nativeTabContainer.
+@property (nonatomic, strong, nullable)
+    NSHashTable<LCUpdaterNativeTabViewController *>
+        *officialTabContainers;
+@property (nonatomic, assign)
+    BOOL officialLanguageRebuildPending;
+/// Cached tab-bar button for the badge overlay: the timer
+/// tick reuses it and only rescans the tab bar subtree
+/// when it stops validating (host rebuild / reorder).
+@property (nonatomic, weak, nullable) UIView *hostTabBadgeButton;
+@property (nonatomic, weak, nullable)
+    UITabBar *hostTabBadgeButtonTabBar;
+@property (nonatomic, assign) NSUInteger hostTabBadgeButtonIndex;
+@property (nonatomic, assign) NSUInteger hostTabBadgeButtonCount;
+/// Official setBadge:forTab: path state: last value sent
+/// (nil = cleared) so badge ticks do not re-send the same
+/// value into a SwiftUI host rebuild.
+@property (nonatomic, copy, nullable)
+    NSString *officialBadgeAppliedValue;
+@property (nonatomic, assign) BOOL officialBadgeApplied;
+/// Last overlay scan that found no usable button set:
+/// equal-width fallback serves for a few seconds instead
+/// of rescanning the subtree every tick.
+@property (nonatomic, assign)
+    NSTimeInterval hostTabBadgeScanFailedAt;
 - (LCUpdaterNativeTabViewController *)makeNativeTabContainer;
 - (void)syncNativeTab;
 - (void)syncNativeDock;
@@ -2066,7 +2126,18 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (void)syncHostTabBadge;
 - (NSUInteger)sourcesOverlayIndexForHost:(UITabBarController * _Nullable)host;
 - (NSInteger)sourcesOverlaySelectedIndexForHost:(UITabBarController * _Nullable)host;
-- (void)selectHostTabAwayFromSources;
+- (BOOL)selectHostTabAwayFromSources;
+- (BOOL)officialHostTabBadgeSupported;
+- (BOOL)applyOfficialHostTabBadgeIfSupported;
+- (LCUpdaterNativeTabViewController * _Nullable)
+    nativeContainerForController:
+        (UIViewController * _Nullable)controller;
+- (void)rebuildOfficialTabContainersForLanguageChange;
+- (BOOL)selectHostTabAwayFromOfficialTab;
+- (NSUInteger)officialTabIndexForHost:
+    (UITabBarController * _Nullable)host
+    count:(NSUInteger * _Nullable)countOut
+    method:(NSString * _Nullable * _Nullable)methodOut;
 - (void)embedPluginTabsInNativeContainer:
     (LCUpdaterNativeTabViewController *)container;
 - (void)prepareManagerForDisplay:(UIViewController *)tabs;
@@ -3464,15 +3535,355 @@ static void *LCUpdaterPluginTabsKVOContext =
     _sourcesOverlayFallbackActive = NO;
 }
 
+
+/// The native container owning `controller`'s plugin
+/// pages, across every live official-tab container plus
+/// the overlay/dock container. Identity by pluginTabs or
+/// by ancestry — the latest builder result alone missed
+/// containers the host kept from an earlier builder call,
+/// and their close/language actions fell through to a
+/// dead dismiss.
+- (LCUpdaterNativeTabViewController * _Nullable)
+    nativeContainerForController:
+        (UIViewController * _Nullable)controller {
+    if (!controller) {
+        return nil;
+    }
+    id<LCUpdaterPageContainer> tabs =
+        LCUpdaterPluginContainer(controller);
+    NSMutableArray<LCUpdaterNativeTabViewController *> *candidates =
+        [NSMutableArray array];
+    if (_officialTabContainers.count) {
+        [candidates addObjectsFromArray:
+            _officialTabContainers.allObjects];
+    }
+    if (_nativeTabContainer &&
+        ![candidates containsObject:_nativeTabContainer]) {
+        [candidates addObject:_nativeTabContainer];
+    }
+    if (tabs) {
+        for (LCUpdaterNativeTabViewController *candidate in
+                 candidates) {
+            if ((id<LCUpdaterPageContainer>)candidate.pluginTabs ==
+                tabs) {
+                return candidate;
+            }
+        }
+    }
+    for (UIViewController *current = controller; current;
+         current = current.parentViewController) {
+        if ([current isKindOfClass:
+                [LCUpdaterNativeTabViewController class]] &&
+            [candidates containsObject:
+                (LCUpdaterNativeTabViewController *)current]) {
+            return (LCUpdaterNativeTabViewController *)current;
+        }
+    }
+    // Host wrapper (hosting/nav) around our container:
+    // bounded descendant search, candidates only.
+    NSMutableArray<UIViewController *> *queue =
+        [NSMutableArray arrayWithObject:controller];
+    NSUInteger depth = 0;
+    while (queue.count && depth < 3) {
+        NSMutableArray<UIViewController *> *next =
+            [NSMutableArray array];
+        for (UIViewController *current in queue) {
+            for (UIViewController *child in
+                     current.childViewControllers) {
+                if ([child isKindOfClass:
+                        [LCUpdaterNativeTabViewController
+                            class]] &&
+                    [candidates containsObject:
+                        (LCUpdaterNativeTabViewController *)
+                            child]) {
+                    return (LCUpdaterNativeTabViewController *)
+                        child;
+                }
+                [next addObject:child];
+            }
+        }
+        queue = next;
+        depth++;
+    }
+    return nil;
+}
+
+- (BOOL)containerHasPresentedController:
+    (UIViewController *)controller depth:(NSUInteger)depth {
+    if (!controller || depth > 4) {
+        return NO;
+    }
+    UIViewController *presented =
+        controller.presentedViewController;
+    if (presented && !presented.isBeingDismissed) {
+        return YES;
+    }
+    for (UIViewController *child in
+             controller.childViewControllers) {
+        if ([self containerHasPresentedController:child
+                                            depth:depth + 1]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Rebuild one official container's pages in place, in
+/// the current language, preserving the internal page.
+/// The host owns the container itself; replacing or
+/// detaching it (the overlay path) left the host tab
+/// holding a detached/empty controller — blank.
+- (void)rebuildOfficialTabContainerInPlace:
+    (LCUpdaterNativeTabViewController *)container {
+    container.tabBarItem.title = LCLocalized(@"Update");
+    if (!container.pluginTabs) {
+        // Not embedded yet: pages build in the new
+        // language on first appear/window entry. Re-arm
+        // the embed if a previous appear consumed it
+        // without embedding.
+        if (!container.onFirstAppear) {
+            __weak typeof(self) weakSelf = self;
+            container.onFirstAppear =
+                ^(LCUpdaterNativeTabViewController *c) {
+                    [weakSelf embedPluginTabsInNativeContainer:c];
+                };
+        }
+        return;
+    }
+    NSUInteger internalIndex =
+        container.pluginTabs.selectedIndex;
+    if (container.observingPluginTabs) {
+        [container.pluginTabs removeObserver:container
+                                  forKeyPath:@"selectedIndex"
+                                     context:
+            LCUpdaterPluginTabsKVOContext];
+        container.observingPluginTabs = NO;
+    }
+    LCUpdaterPageContainerViewController *oldTabs =
+        container.pluginTabs;
+    container.pluginTabs = nil;
+    [oldTabs willMoveToParentViewController:nil];
+    [oldTabs.view removeFromSuperview];
+    [oldTabs removeFromParentViewController];
+    LCUpdaterUnregisterTabCapsuleView(
+        container.tabCapsuleView);
+    [container.tabCapsuleView removeFromSuperview];
+    LCUpdaterClearCapsuleTop(container, @"language-rebuild");
+    container.pageSwitcher = nil;
+    container.tabCapsuleView = nil;
+    container.tabCapsulePillView = nil;
+    container.tabCapsuleBadgeLabels = nil;
+    container.tabCapsuleTitles = nil;
+    container.tabCapsuleImages = nil;
+    container.tabCapsuleImageCache = nil;
+    container.tabCapsuleContentSignature = nil;
+    container.tabCapsuleBadgeCounts = nil;
+    container.tabCapsuleBottomConstraint = nil;
+    container.tabCapsuleShadowSize = CGSizeZero;
+    container.tabCapsuleSyncedIndex = -1;
+    container.tabCapsulePillIndex = -1;
+    container.tabCapsuleScrollHidden = NO;
+    container.tabCapsuleForcedHidden = NO;
+    container.tabCapsuleHiddenForBatchBar = NO;
+    container.tabCapsuleCurrentlyHidden = NO;
+    container.tabCapsuleVisibilityApplied = NO;
+    container.tabCapsuleScrollAccumulation = 0;
+    container.tabCapsuleLastScrollView = nil;
+    container.tabCapsuleLastOffsetY = 0;
+    container.tabCapsuleLastScrollViewIsDescendant = NO;
+    [container.frameTimingLink invalidate];
+    container.frameTimingLink = nil;
+    container.frameTimingScrollView = nil;
+    container.initialInternalIndex = internalIndex;
+    [self embedPluginTabsInNativeContainer:container];
+    [container.view setNeedsLayout];
+    LCUpdaterRefreshToastBottomConstant();
+    LCUpdaterLog(@"Official tab rebuilt in place "
+                 @"page=%lu", (unsigned long)internalIndex);
+}
+
+/// Language change: rebuild every live official container
+/// in place. Deferred one runloop turn so the Settings
+/// choice callback that triggered it is not torn down
+/// mid-stack, and deferred while a sheet/alert is up over
+/// a container (config-restore success alert) so the
+/// rebuild never pulls the presenter out from under it;
+/// old-language content stays visible meanwhile, never
+/// blank. Coalesced: repeat calls while pending no-op.
+- (void)rebuildOfficialTabContainersForLanguageChange {
+    if (!_officialTabContainers.count ||
+        _officialLanguageRebuildPending) {
+        return;
+    }
+    _officialLanguageRebuildPending = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        NSArray<LCUpdaterNativeTabViewController *> *containers =
+            strongSelf->_officialTabContainers.allObjects;
+        for (LCUpdaterNativeTabViewController *container in
+                 containers) {
+            if ([strongSelf
+                    containerHasPresentedController:container
+                                              depth:0]) {
+                // Retry after the presented UI goes away;
+                // pending stays set so no second rebuild
+                // queues behind this one.
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW,
+                                  (int64_t)(0.5 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) retrySelf =
+                            weakSelf;
+                        if (!retrySelf) {
+                            return;
+                        }
+                        retrySelf->_officialLanguageRebuildPending =
+                            NO;
+                        [retrySelf
+                            rebuildOfficialTabContainersForLanguageChange];
+                    });
+                return;
+            }
+        }
+        strongSelf->_officialLanguageRebuildPending = NO;
+        for (LCUpdaterNativeTabViewController *container in
+                 containers) {
+            [strongSelf rebuildOfficialTabContainerInPlace:
+                container];
+        }
+        [strongSelf updateBadgeLabel];
+    });
+}
+
+/// Direct host selection away from our official tab, for
+/// when the host's selectTab:@"apps" rejects (hidden Apps
+/// tab / API drift): prefer the Apps slot, then the last
+/// host tab seen, then any non-official slot. Verified by
+/// readback; NO when nothing verifiably moved.
+- (BOOL)selectHostTabAwayFromOfficialTab {
+    UITabBarController *host = _hostTabBarController;
+    if (!host || !host.view.window) {
+        host = [self findNativeHostTabBarController];
+        if (host) {
+            _hostTabBarController = host;
+        }
+    }
+    if (!host) {
+        return NO;
+    }
+    NSUInteger count = 0;
+    NSUInteger officialIndex =
+        [self officialTabIndexForHost:host
+                                count:&count
+                               method:nil];
+    NSArray *tabs = [self nativeTabsOfHost:host];
+    if (tabs.count > 1) {
+        id target = nil;
+        for (NSUInteger i = 0; i < tabs.count; i++) {
+            NSString *tabTitle =
+                [self nativeTabTitleOfTab:tabs[i]];
+            if (i != officialIndex &&
+                (LCUpdaterHostTitleIsAppList(tabTitle) ||
+                 [[self canonicalNativeHostTitle:tabTitle]
+                     isEqualToString:@"Apps"] ||
+                 [[self canonicalNativeHostTitle:tabTitle]
+                     isEqualToString:@"App"])) {
+                target = tabs[i];
+                break;
+            }
+        }
+        if (!target && _lastHostUITab &&
+            [tabs containsObject:_lastHostUITab] &&
+            [tabs indexOfObject:_lastHostUITab] !=
+                officialIndex) {
+            target = _lastHostUITab;
+        }
+        if (!target) {
+            for (NSUInteger i = 0; i < tabs.count; i++) {
+                if (i != officialIndex) {
+                    target = tabs[i];
+                    break;
+                }
+            }
+        }
+        if (!target) {
+            return NO;
+        }
+        [self setSelectedNativeTab:target forHost:host];
+        return [self selectedNativeTabOfHost:host] == target;
+    }
+    if (host.viewControllers.count > 1) {
+        NSUInteger targetIndex = NSNotFound;
+        NSArray<UITabBarItem *> *items = host.tabBar.items;
+        for (NSUInteger i = 0;
+             i < host.viewControllers.count; i++) {
+            if (i != officialIndex && i < items.count &&
+                (LCUpdaterHostTitleIsAppList(items[i].title) ||
+                 [[self canonicalNativeHostTitle:items[i].title]
+                     isEqualToString:@"Apps"] ||
+                 [[self canonicalNativeHostTitle:items[i].title]
+                     isEqualToString:@"App"])) {
+                targetIndex = i;
+                break;
+            }
+        }
+        if (targetIndex == NSNotFound) {
+            for (NSUInteger i = 0;
+                 i < host.viewControllers.count; i++) {
+                if (i != officialIndex) {
+                    targetIndex = i;
+                    break;
+                }
+            }
+        }
+        if (targetIndex == NSNotFound) {
+            return NO;
+        }
+        host.selectedIndex = targetIndex;
+        return host.selectedIndex == targetIndex;
+    }
+    NSArray<UITabBarItem *> *items = host.tabBar.items;
+    if (items.count > 1 && officialIndex != NSNotFound) {
+        for (NSUInteger i = 0; i < items.count; i++) {
+            if (i != officialIndex) {
+                host.tabBar.selectedItem = items[i];
+                return host.tabBar.selectedItem == items[i];
+            }
+        }
+    }
+    return NO;
+}
+
 - (void)switchHostTabAwayFromNativeTabForInstall {
     _nativePreparedForSelection = NO;
     [self closeEmbeddedNativeTab];
     if (_sourcesOverlayAttached) {
-        [self selectHostTabAwayFromSources];
+        if (![self selectHostTabAwayFromSources]) {
+            LCUpdaterLog(@"Install handoff: could not leave "
+                         @"Sources tab");
+            LCUpdaterShowToastGlobal(
+                LCLocalized(@"Couldn't switch tabs. Tap the "
+                            @"Apps tab to continue."),
+                LCUpdaterToastStyleWarning);
+        }
     } else if (LCUpdaterHostTabRegistered()) {
         // Official tab: hand off to the host Apps tab so
-        // its install UI is what the user sees.
-        LCUpdaterSelectHostAppsTab();
+        // its install UI is what the user sees. A rejected
+        // selectTab: (hidden Apps tab) must not strand the
+        // install UI behind our tab with no feedback.
+        if (!LCUpdaterSelectHostAppsTab() &&
+            ![self selectHostTabAwayFromOfficialTab]) {
+            LCUpdaterLog(@"Install handoff: selectTab apps "
+                         @"rejected, direct select failed");
+            LCUpdaterShowToastGlobal(
+                LCLocalized(@"Couldn't switch tabs. Tap the "
+                            @"Apps tab to continue."),
+                LCUpdaterToastStyleWarning);
+        }
     }
 }
 
@@ -3484,6 +3895,17 @@ static void *LCUpdaterPluginTabsKVOContext =
                 replacingSelected];
         });
         return;
+    }
+    // Official tab: the host owns the container(s);
+    // rebuild content in place. Falling through to the
+    // detach/drop below removed the host tab's controller
+    // from its parent and left the tab blank.
+    if (_officialTabContainers.count) {
+        [self rebuildOfficialTabContainersForLanguageChange];
+        if (!_nativeTabContainer ||
+            _nativeTabContainer.officialHostTab) {
+            return;
+        }
     }
     if (!_nativeTabContainer) {
         return;
@@ -3595,7 +4017,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     container.tabBarItem = [[UITabBarItem alloc]
         initWithTitle:LCLocalized(@"Update")
                 image:[UIImage systemImageNamed:@"arrow.down.circle.fill"]
-                  tag:0];
+                  tag:LCUpdaterNativeTabItemTag];
     __weak typeof(self) weakSelf = self;
     container.onFirstAppear =
         ^(LCUpdaterNativeTabViewController *controller) {
@@ -4000,16 +4422,22 @@ static void *LCUpdaterPluginTabsKVOContext =
 /// Move host selection off the Sources tab (close / install
 /// handoff): first tab that is not Sources, preferring the
 /// previously recorded host tab when it is not Sources.
-- (void)selectHostTabAwayFromSources {
+/// Returns whether selection verifiably left Sources (or
+/// was already elsewhere), so close/install callers can
+/// fall back instead of leaving a dead button.
+- (BOOL)selectHostTabAwayFromSources {
     UITabBarController *host = _hostTabBarController;
     if (!host) {
-        return;
+        return NO;
     }
     NSUInteger sourcesIndex =
         [self sourcesOverlayIndexForHost:host];
+    if (sourcesIndex == NSNotFound) {
+        return NO;
+    }
     if ([self sourcesOverlaySelectedIndexForHost:host] !=
         (NSInteger)sourcesIndex) {
-        return; // not on Sources (or index unknown)
+        return YES; // already off Sources
     }
     NSArray *tabs = [self nativeTabsOfHost:host];
     if (tabs.count > 1) {
@@ -4027,10 +4455,13 @@ static void *LCUpdaterPluginTabsKVOContext =
                 }
             }
         }
-        if (target) {
-            [self setSelectedNativeTab:target forHost:host];
+        if (!target) {
+            return NO;
         }
-        return;
+        [self setSelectedNativeTab:target forHost:host];
+        return [self selectedNativeTabOfHost:host] == target ||
+            [self sourcesOverlaySelectedIndexForHost:host] !=
+                (NSInteger)sourcesIndex;
     }
     if (host.viewControllers.count > 1) {
         for (NSUInteger i = 0;
@@ -4039,10 +4470,21 @@ static void *LCUpdaterPluginTabsKVOContext =
                 host.viewControllers[i] !=
                     (UIViewController *)_nativeTabContainer) {
                 host.selectedIndex = i;
-                return;
+                return host.selectedIndex == i;
+            }
+        }
+        return NO;
+    }
+    NSArray<UITabBarItem *> *items = host.tabBar.items;
+    if (items.count > 1) {
+        for (NSUInteger i = 0; i < items.count; i++) {
+            if (i != sourcesIndex) {
+                host.tabBar.selectedItem = items[i];
+                return host.tabBar.selectedItem == items[i];
             }
         }
     }
+    return NO;
 }
 
 - (void)logSourcesOverlayDiag:(NSString *)signature {
@@ -4511,19 +4953,228 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self restoreSourcesOverlayNavBar];
 }
 
-/// Badge-only overlay on the official Update tab (new
-/// LC): the host tab API has no badge, so pin a small
-/// red label over the tab item's frame. Count is the
-/// same _lastBadgeTotal as the internal capsule badge.
-/// The item is located by title across representations;
-/// its frame comes from the tab bar's button subviews
-/// sorted by x. Any miss (tab hidden by the user, order
-/// changed mid-rebuild, sheet up, count zero) hides the
-/// label — never guess a position.
+/// Official badge API (LiveContainer 527ea7e):
+/// LCUITweakHelper +setBadge:forTab:, nil clears.
+/// Probed per badge update, never assumed from the
+/// registration API's presence.
+- (BOOL)officialHostTabBadgeSupported {
+    Class helper = objc_getClass("LCUITweakHelper");
+    return helper && [helper respondsToSelector:
+        NSSelectorFromString(@"setBadge:forTab:")];
+}
+
+/// Send the current total through the official badge
+/// API when supported. Returns YES when the official
+/// path owns the badge (overlay label hidden, cached
+/// button dropped, caller must not run the overlay);
+/// NO to fall back to the badge-only overlay. The same
+/// value is never re-sent: badge ticks re-asserting into
+/// a SwiftUI host can rebuild its tab bar.
+- (BOOL)applyOfficialHostTabBadgeIfSupported {
+    if (!LCUpdaterHostTabRegistered() ||
+        ![self officialHostTabBadgeSupported]) {
+        return NO;
+    }
+    NSString *value = _lastBadgeTotal > 0
+        ? [NSString stringWithFormat:@"%lu",
+              (unsigned long)_lastBadgeTotal]
+        : nil;
+    if (!_officialBadgeApplied ||
+        ![_officialBadgeAppliedValue isEqualToString:value] &&
+            (_officialBadgeAppliedValue || value)) {
+        Class helper = objc_getClass("LCUITweakHelper");
+        SEL sel = NSSelectorFromString(@"setBadge:forTab:");
+        @try {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(
+                helper, sel, value, @"lcappupdater");
+        } @catch (NSException *exception) {
+            LCUpdaterLog(@"BadgeOverlay path=official "
+                         @"setBadge failed: %@, overlay "
+                         @"fallback", exception);
+            _officialBadgeApplied = NO;
+            _officialBadgeAppliedValue = nil;
+            return NO;
+        }
+        _officialBadgeApplied = YES;
+        _officialBadgeAppliedValue = value;
+        LCUpdaterLog(@"BadgeOverlay path=official "
+                     @"value=%@", value ?: @"<nil>");
+    }
+    _hostTabBadge.hidden = YES;
+    [_hostTabBadge removeFromSuperview];
+    _hostTabBadgeButton = nil;
+    _hostTabBadgeButtonTabBar = nil;
+    return YES;
+}
+
+/// Our official tab's index in the host, by identity —
+/// never by the title "Update", which a same-named host
+/// or plugin tab would also match. Strong identity, in
+/// order: UITab identifier == registration tag, the tab's
+/// controller being one of our official containers, the
+/// distinctive tabBarItem tag. Weak structural fallback:
+/// exactly one slot whose title is not a known host tab
+/// (Apps/Sources/Tweaks/Settings) while at least two
+/// known slots anchor the bar — that slot can only be
+/// the registered plugin tab. Two unknown slots (another
+/// plugin tab) is ambiguous: NSNotFound, no badge.
+/// The returned count is the representation's tab count;
+/// when tabBar.items is populated the candidate must
+/// match its count, or index->button mapping is a guess.
+- (NSUInteger)officialTabIndexForHost:
+    (UITabBarController * _Nullable)host
+    count:(NSUInteger * _Nullable)countOut
+    method:(NSString * _Nullable * _Nullable)methodOut {
+    if (countOut) { *countOut = 0; }
+    if (methodOut) { *methodOut = nil; }
+    if (!host) {
+        return NSNotFound;
+    }
+    NSUInteger itemCount = host.tabBar.items.count;
+    // Candidate: index, count, method, strength.
+    __block NSUInteger bestIndex = NSNotFound;
+    __block NSUInteger bestCount = 0;
+    __block NSString *bestMethod = nil;
+    __block NSInteger bestStrength = -1;
+    void (^consider)(NSUInteger, NSUInteger, NSString *,
+                     NSInteger) =
+        ^(NSUInteger index, NSUInteger count,
+          NSString *method, NSInteger strength) {
+            if (index == NSNotFound || count == 0 ||
+                index >= count) {
+                return;
+            }
+            if (itemCount > 0 && count != itemCount) {
+                return;
+            }
+            if (strength > bestStrength) {
+                bestIndex = index;
+                bestCount = count;
+                bestMethod = method;
+                bestStrength = strength;
+            }
+        };
+    NSArray *tabs = [self nativeTabsOfHost:host];
+    if (tabs.count) {
+        SEL identifierSel =
+            NSSelectorFromString(@"identifier");
+        NSUInteger identifierMatches = 0;
+        NSUInteger identifierIndex = NSNotFound;
+        NSUInteger controllerMatches = 0;
+        NSUInteger controllerIndex = NSNotFound;
+        NSMutableArray<NSString *> *titles =
+            [NSMutableArray array];
+        for (NSUInteger i = 0; i < tabs.count; i++) {
+            id tab = tabs[i];
+            id identifier =
+                [tab respondsToSelector:identifierSel]
+                    ? ((id (*)(id, SEL))objc_msgSend)(
+                          tab, identifierSel)
+                    : nil;
+            if ([identifier isKindOfClass:[NSString class]] &&
+                [identifier isEqualToString:@"lcappupdater"]) {
+                identifierMatches++;
+                identifierIndex = i;
+            }
+            UIViewController *controller =
+                [self controllerOfNativeTab:tab];
+            if (controller &&
+                [self nativeContainerForController:
+                    controller]) {
+                controllerMatches++;
+                controllerIndex = i;
+            }
+            [titles addObject:
+                [self nativeTabTitleOfTab:tab] ?: @""];
+        }
+        if (identifierMatches == 1) {
+            consider(identifierIndex, tabs.count,
+                     @"tab-identifier", 3);
+        }
+        if (controllerMatches == 1) {
+            consider(controllerIndex, tabs.count,
+                     @"tab-controller", 3);
+        }
+        // Structural: unique unknown slot among knowns.
+        NSUInteger known = 0;
+        NSUInteger unknown = 0;
+        NSUInteger unknownIndex = NSNotFound;
+        for (NSUInteger i = 0; i < titles.count; i++) {
+            if ([self canonicalNativeHostTitle:titles[i]]) {
+                known++;
+            } else {
+                unknown++;
+                unknownIndex = i;
+            }
+        }
+        if (known >= 2 && unknown == 1) {
+            consider(unknownIndex, tabs.count,
+                     @"unique-unknown-slot", 1);
+        }
+    }
+    NSArray<UIViewController *> *controllers =
+        host.viewControllers;
+    if (controllers.count) {
+        NSUInteger matches = 0;
+        NSUInteger matchIndex = NSNotFound;
+        for (NSUInteger i = 0; i < controllers.count; i++) {
+            if ([self nativeContainerForController:
+                    controllers[i]]) {
+                matches++;
+                matchIndex = i;
+            }
+        }
+        if (matches == 1) {
+            consider(matchIndex, controllers.count,
+                     @"controller", 3);
+        }
+    }
+    NSArray<UITabBarItem *> *items = host.tabBar.items;
+    if (items.count) {
+        NSUInteger tagMatches = 0;
+        NSUInteger tagIndex = NSNotFound;
+        NSUInteger known = 0;
+        NSUInteger unknown = 0;
+        NSUInteger unknownIndex = NSNotFound;
+        for (NSUInteger i = 0; i < items.count; i++) {
+            if (items[i].tag == LCUpdaterNativeTabItemTag) {
+                tagMatches++;
+                tagIndex = i;
+            }
+            if ([self canonicalNativeHostTitle:items[i].title]) {
+                known++;
+            } else {
+                unknown++;
+                unknownIndex = i;
+            }
+        }
+        if (tagMatches == 1) {
+            consider(tagIndex, items.count, @"item-tag", 2);
+        }
+        if (known >= 2 && unknown == 1) {
+            consider(unknownIndex, items.count,
+                     @"unique-unknown-item", 1);
+        }
+    }
+    if (bestIndex != NSNotFound) {
+        if (countOut) { *countOut = bestCount; }
+        if (methodOut) { *methodOut = bestMethod; }
+    }
+    return bestIndex;
+}
+
+/// Badge-only overlay on the official Update tab, the
+/// fallback when the host has no setBadge:forTab: API:
+/// pin a small red label over the tab item's frame.
+/// Count is the same _lastBadgeTotal as the internal
+/// capsule badge. The slot is located by identity (see
+/// officialTabIndexForHost), never by title; the button
+/// is cached across timer ticks and the tab-bar subtree
+/// is rescanned only when the cache stops validating.
+/// Any miss (tab hidden, ambiguous slot, sheet up, count
+/// zero) hides the label — never guess a position.
 - (void)syncHostTabBadge {
-    // Throttled diagnostic: log only on reason/count change
-    // (timer ticks at 0.15s; Hui device 2026-12-27 badge
-    // missing with no log line to point at the gate).
+    // Throttled diagnostic: log only on reason/count change.
     static NSString *lastBadgeLog;
     void (^badgeLog)(NSString *) = ^(NSString *line) {
         if (![line isEqualToString:lastBadgeLog]) {
@@ -4531,13 +5182,25 @@ static void *LCUpdaterPluginTabsKVOContext =
             LCUpdaterLog(@"BadgeOverlay %@", line);
         }
     };
-    if (!LCUpdaterHostTabRegistered() ||
-        _lastBadgeTotal == 0) {
-        badgeLog([NSString stringWithFormat:
-            @"hidden reason=%@ count=%lu",
-            LCUpdaterHostTabRegistered()
-                ? @"count0" : @"not-registered",
-            (unsigned long)_lastBadgeTotal]);
+    _lastHostBadgeSync =
+        [NSDate timeIntervalSinceReferenceDate];
+    if (!LCUpdaterHostTabRegistered()) {
+        badgeLog(@"hidden reason=not-registered");
+        _hostTabBadge.hidden = YES;
+        return;
+    }
+    // Official API owns the badge when present, including
+    // the clear (total 0 -> nil). The overlay timer is
+    // stopped by the caller paths; this also covers a
+    // timer already running when support appears.
+    if ([self applyOfficialHostTabBadgeIfSupported]) {
+        if (_visibilityTimer) {
+            [self stopVisibilityTimer];
+        }
+        return;
+    }
+    if (_lastBadgeTotal == 0) {
+        badgeLog(@"hidden reason=count0 path=overlay");
         _hostTabBadge.hidden = YES;
         return;
     }
@@ -4562,7 +5225,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (!host || !window || tabBar.hidden ||
         tabBar.alpha < 0.01 || sheetCoversTabBar) {
         badgeLog([NSString stringWithFormat:
-            @"hidden reason=%@ count=%lu",
+            @"hidden reason=%@ count=%lu path=overlay",
             !host ? @"no-host" : !window ? @"no-window"
             : tabBar.hidden ? @"tabbar-hidden"
             : tabBar.alpha < 0.01 ? @"tabbar-alpha"
@@ -4571,96 +5234,150 @@ static void *LCUpdaterPluginTabsKVOContext =
         _hostTabBadge.hidden = YES;
         return;
     }
-    // Locate our tab index by title.
-    NSString *wanted = LCLocalized(@"Update");
-    NSUInteger index = NSNotFound;
     NSUInteger count = 0;
-    NSArray *tabs = [self nativeTabsOfHost:host];
-    if (tabs.count) {
-        count = tabs.count;
-        for (NSUInteger i = 0; i < tabs.count; i++) {
-            NSString *title =
-                [self nativeTabTitleOfTab:tabs[i]];
-            if ([title isEqualToString:wanted] ||
-                [title isEqualToString:@"Update"]) {
-                index = i;
-                break;
-            }
-        }
-    }
-    if (index == NSNotFound && tabBar.items.count) {
-        count = tabBar.items.count;
-        for (NSUInteger i = 0;
-             i < tabBar.items.count; i++) {
-            NSString *title = tabBar.items[i].title;
-            if ([title isEqualToString:wanted] ||
-                [title isEqualToString:@"Update"]) {
-                index = i;
-                break;
-            }
-        }
-    }
+    NSString *method = nil;
+    NSUInteger index = [self officialTabIndexForHost:host
+                                               count:&count
+                                              method:&method];
     if (index == NSNotFound || count == 0) {
         badgeLog([NSString stringWithFormat:
-            @"hidden reason=no-title count=%lu tabs=%lu items=%lu",
+            @"hidden reason=no-identity count=%lu "
+            @"items=%lu path=overlay",
             (unsigned long)_lastBadgeTotal,
-            (unsigned long)tabs.count,
             (unsigned long)tabBar.items.count]);
         _hostTabBadge.hidden = YES;
+        _hostTabBadgeButton = nil;
+        _hostTabBadgeButtonTabBar = nil;
         return;
     }
-    // Item frames: tab bar button subviews by x. Count
-    // must match the tab count or positions are a guess.
-    NSMutableArray<UIView *> *buttons =
-        [NSMutableArray array];
-    // Recursive: SwiftUI tab bars nest the buttons below
-    // container views; direct-subview scan found none on
-    // device. Size gate drops stray small controls.
-    NSMutableArray<UIView *> *stack =
-        [NSMutableArray arrayWithArray:tabBar.subviews];
-    while (stack.count) {
-        UIView *sub = stack.lastObject;
-        [stack removeLastObject];
-        if ([sub isKindOfClass:[UIControl class]] &&
-            !sub.hidden && sub.alpha > 0.01 &&
-            sub.bounds.size.width >= 30 &&
-            sub.bounds.size.height >= 30) {
-            [buttons addObject:sub];
-        }
-        [stack addObjectsFromArray:sub.subviews];
-    }
-    [buttons sortUsingComparator:
-        ^NSComparisonResult(UIView *a, UIView *b) {
-            if (a.frame.origin.x < b.frame.origin.x)
-                return NSOrderedAscending;
-            if (a.frame.origin.x > b.frame.origin.x)
-                return NSOrderedDescending;
-            return NSOrderedSame;
-        }];
-    CGRect itemFrame;
-    if (buttons.count == count && index < buttons.count) {
-        itemFrame = [buttons[index]
-            convertRect:buttons[index].bounds toView:window];
-    } else {
-        // Fallback: tab items are equal width across the
-        // bar (iOS layout contract); index/count from the
-        // title match still pins the slot. Never guess the
-        // index itself — only the frame derivation.
+    // Cached button: valid while it stays in this tab bar
+    // and window, visible, and the slot/count it was
+    // scanned for still match. Frame is re-derived from
+    // the live button every tick (rotation / reorder of
+    // the bar itself), only the subtree scan is cached.
+    UIView *button = _hostTabBadgeButton;
+    BOOL cacheValid = button &&
+        _hostTabBadgeButtonTabBar == tabBar &&
+        _hostTabBadgeButtonIndex == index &&
+        _hostTabBadgeButtonCount == count &&
+        button.window == window &&
+        [button isDescendantOfView:tabBar] &&
+        !button.hidden && button.alpha > 0.01 &&
+        button.bounds.size.width >= 30 &&
+        button.bounds.size.height >= 30;
+    CGRect itemFrame = CGRectZero;
+    if (cacheValid) {
+        itemFrame = [button convertRect:button.bounds
+                                 toView:window];
+    } else if (_hostTabBadgeButtonTabBar == tabBar &&
+               _hostTabBadgeButtonIndex == index &&
+               _hostTabBadgeButtonCount == count &&
+               _hostTabBadgeScanFailedAt > 0 &&
+               [NSDate timeIntervalSinceReferenceDate] -
+                       _hostTabBadgeScanFailedAt <
+                   5.0) {
+        // Recent scan found no usable button set for this
+        // exact slot: equal-width frame without rescanning
+        // the subtree at tick rate.
         CGRect barFrame =
             [tabBar convertRect:tabBar.bounds toView:window];
         CGFloat slot = barFrame.size.width / count;
         itemFrame = CGRectMake(
             barFrame.origin.x + slot * index,
             barFrame.origin.y, slot, barFrame.size.height);
-        badgeLog([NSString stringWithFormat:
-            @"fallback equal-width buttons=%lu count=%lu index=%lu",
-            (unsigned long)buttons.count,
-            (unsigned long)count, (unsigned long)index]);
+    } else {
+        _hostTabBadgeButton = nil;
+        // Recursive scan: SwiftUI tab bars nest the buttons
+        // below container views. Size gate drops stray
+        // small controls; ancestor controls wrapping a
+        // qualifying button are dropped so one slot is
+        // never counted twice.
+        NSMutableArray<UIView *> *buttons =
+            [NSMutableArray array];
+        NSMutableArray<UIView *> *stack =
+            [NSMutableArray arrayWithArray:tabBar.subviews];
+        while (stack.count) {
+            UIView *sub = stack.lastObject;
+            [stack removeLastObject];
+            if ([sub isKindOfClass:[UIControl class]] &&
+                !sub.hidden && sub.alpha > 0.01 &&
+                sub.bounds.size.width >= 30 &&
+                sub.bounds.size.height >= 30) {
+                [buttons addObject:sub];
+            }
+            [stack addObjectsFromArray:sub.subviews];
+        }
+        NSMutableArray<UIView *> *leafButtons =
+            [NSMutableArray array];
+        for (UIView *candidate in buttons) {
+            BOOL wrapsAnother = NO;
+            for (UIView *other in buttons) {
+                if (other != candidate &&
+                    [other isDescendantOfView:candidate]) {
+                    wrapsAnother = YES;
+                    break;
+                }
+            }
+            if (!wrapsAnother) {
+                [leafButtons addObject:candidate];
+            }
+        }
+        // Sort by window x: nested buttons' frame origins
+        // are in different superview coordinates.
+        [leafButtons sortUsingComparator:
+            ^NSComparisonResult(UIView *a, UIView *b) {
+                CGFloat ax = [a convertRect:a.bounds
+                                     toView:window].origin.x;
+                CGFloat bx = [b convertRect:b.bounds
+                                     toView:window].origin.x;
+                if (ax < bx) return NSOrderedAscending;
+                if (ax > bx) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+        if (leafButtons.count == count &&
+            index < leafButtons.count) {
+            button = leafButtons[index];
+            _hostTabBadgeButton = button;
+            _hostTabBadgeButtonTabBar = tabBar;
+            _hostTabBadgeButtonIndex = index;
+            _hostTabBadgeButtonCount = count;
+            _hostTabBadgeScanFailedAt = 0;
+            itemFrame = [button convertRect:button.bounds
+                                     toView:window];
+        } else {
+            // Button shape unrecognized: tab items are
+            // equal width across the bar (iOS layout
+            // contract) and the index is identity-verified,
+            // so only the frame derivation falls back.
+            // The failed scan is stamped: equal-width
+            // serves for 5s before rescanning.
+            CGRect barFrame =
+                [tabBar convertRect:tabBar.bounds
+                             toView:window];
+            CGFloat slot = barFrame.size.width / count;
+            itemFrame = CGRectMake(
+                barFrame.origin.x + slot * index,
+                barFrame.origin.y, slot,
+                barFrame.size.height);
+            _hostTabBadgeButtonTabBar = tabBar;
+            _hostTabBadgeButtonIndex = index;
+            _hostTabBadgeButtonCount = count;
+            _hostTabBadgeScanFailedAt =
+                [NSDate timeIntervalSinceReferenceDate];
+            badgeLog([NSString stringWithFormat:
+                @"fallback equal-width buttons=%lu "
+                @"count=%lu index=%lu method=%@",
+                (unsigned long)leafButtons.count,
+                (unsigned long)count,
+                (unsigned long)index, method]);
+        }
     }
     if (CGRectIsEmpty(itemFrame) ||
         !CGRectIntersectsRect(itemFrame, window.bounds)) {
         badgeLog(@"hidden reason=frame-offscreen");
         _hostTabBadge.hidden = YES;
+        _hostTabBadgeButton = nil;
+        _hostTabBadgeButtonTabBar = nil;
         return;
     }
     if (!_hostTabBadge) {
@@ -4700,9 +5417,10 @@ static void *LCUpdaterPluginTabsKVOContext =
     [window bringSubviewToFront:_hostTabBadge];
     _hostTabBadge.hidden = NO;
     badgeLog([NSString stringWithFormat:
-        @"shown count=%lu index=%lu frame=%@",
+        @"shown count=%lu index=%lu method=%@ "
+        @"cached=%d frame=%@ path=overlay",
         (unsigned long)_lastBadgeTotal,
-        (unsigned long)index,
+        (unsigned long)index, method, cacheValid,
         NSStringFromCGRect(_hostTabBadge.frame)]);
 }
 
@@ -6043,31 +6761,69 @@ static void *LCUpdaterPluginTabsKVOContext =
         });
         return;
     }
-    BOOL inNative = _nativeTabContainer &&
-        LCUpdaterPluginContainer(controller) ==
-            (id<LCUpdaterPageContainer>)_nativeTabContainer.pluginTabs;
-    if (_embeddedOpen && inNative) {
+    LCUpdaterNativeTabViewController *container =
+        [self nativeContainerForController:controller];
+    BOOL inNative = container != nil;
+    if (_embeddedOpen && inNative &&
+        container == _nativeTabContainer) {
         [self closeEmbeddedNativeTab];
         return;
     }
-    if (_sourcesOverlayAttached && inNative) {
+    if (_sourcesOverlayAttached && inNative &&
+        container == _nativeTabContainer) {
         // Close = leave the Sources page; the overlay stays
-        // attached for the next visit.
-        [self selectHostTabAwayFromSources];
+        // attached for the next visit. A selection that
+        // verifiably did not move must not read as a dead
+        // button.
+        if (![self selectHostTabAwayFromSources]) {
+            LCUpdaterLog(@"Close: could not leave Sources tab");
+            LCUpdaterShowToastGlobal(
+                LCLocalized(@"Couldn't switch tabs. Tap the "
+                            @"Apps tab to continue."),
+                LCUpdaterToastStyleWarning);
+        }
         return;
     }
-    if (LCUpdaterHostTabRegistered() && inNative) {
+    if (inNative && container.officialHostTab) {
         // Official tab is not presented; dismiss would
         // forward to an unrelated presenter. Leave via
-        // the host Apps tab instead.
-        LCUpdaterSelectHostAppsTab();
+        // the host Apps tab, then direct host selection,
+        // then say so — never a silent no-op.
+        if (LCUpdaterSelectHostAppsTab() ||
+            [self selectHostTabAwayFromOfficialTab]) {
+            return;
+        }
+        if (container.presentingViewController) {
+            [container dismissViewControllerAnimated:YES
+                                          completion:nil];
+            return;
+        }
+        LCUpdaterLog(@"Close: selectTab apps rejected, "
+                     @"direct select failed");
+        LCUpdaterShowToastGlobal(
+            LCLocalized(@"Couldn't switch tabs. Tap the "
+                        @"Apps tab to continue."),
+            LCUpdaterToastStyleWarning);
         return;
     }
-    if (LCUpdaterPluginContainer(controller)) {
-        [(UIViewController *)LCUpdaterPluginContainer(controller)
-            dismissViewControllerAnimated:YES completion:nil];
+    UIViewController *tabs =
+        (UIViewController *)LCUpdaterPluginContainer(controller);
+    UIViewController *target = tabs ?: controller;
+    if (target.presentingViewController ||
+        target.presentedViewController) {
+        [target dismissViewControllerAnimated:YES
+                                   completion:nil];
+    } else if (controller.presentingViewController) {
+        [controller dismissViewControllerAnimated:YES
+                                       completion:nil];
     } else {
-        [controller dismissViewControllerAnimated:YES completion:nil];
+        // Nothing presented and no host tab to leave to:
+        // dismiss would be a silent no-op.
+        LCUpdaterLog(@"Close: no presenter and no host tab");
+        LCUpdaterShowToastGlobal(
+            LCLocalized(@"Couldn't switch tabs. Tap the "
+                        @"Apps tab to continue."),
+            LCUpdaterToastStyleWarning);
     }
 }
 
@@ -6081,19 +6837,36 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     UIViewController *tabs =
         (UIViewController *)LCUpdaterPluginContainer(controller);
-    BOOL inNative = _nativeTabContainer && tabs ==
-        (UIViewController *)_nativeTabContainer.pluginTabs;
+    LCUpdaterNativeTabViewController *container =
+        [self nativeContainerForController:controller];
+    if (container && container.officialHostTab) {
+        // Host-owned tab: rebuild its content in place in
+        // the new language. The old path detached the
+        // container, dismissed a non-presented controller,
+        // and re-selected the tab — blank.
+        [self rebuildOfficialTabContainersForLanguageChange];
+        return;
+    }
+    BOOL inNative = container != nil &&
+        container == _nativeTabContainer;
     if (inNative && (_embeddedOpen || _sourcesOverlayAttached)) {
         [self invalidateNativeTabContainerForLanguageChangeReplacingSelected:YES];
         return;
     }
-    // Language changed from the modal sheet: the native tab (if
-    // built) still carries the old language title/pages. Replace
-    // its container in place without stealing host selection,
+    // Language changed from the modal sheet: any official
+    // container rebuilds in place (invalidate handles it),
     // then rebuild the modal as before.
     [self invalidateNativeTabContainerForLanguageChangeReplacingSelected:NO];
     if (!tabs) {
         [self presentManager];
+        return;
+    }
+    if (!tabs.presentingViewController &&
+        !tabs.presentedViewController) {
+        // Not a presented sheet (host tab / detached):
+        // dismiss would no-op and presentManager would
+        // stack over it. The in-place rebuild above is
+        // the language refresh.
         return;
     }
     [tabs dismissViewControllerAnimated:YES completion:^{
@@ -6115,11 +6888,20 @@ static void *LCUpdaterPluginTabsKVOContext =
         // New LC: official Update tab is the entry.
         // No overlay discovery/capsule (double entry,
         // device-verified); download outcome cards are
-        // not overlay UI and still register. The timer
-        // only drives the badge-only label over the
-        // Update tab item (no badge API upstream).
-        [self startVisibilityTimer];
+        // not overlay UI and still register. With the
+        // official setBadge:forTab: API the host owns the
+        // badge and no timer runs at all; without it the
+        // timer drives the badge-only overlay fallback.
         [self syncHostTabBadge];
+        if ([self officialHostTabBadgeSupported]) {
+            [self stopVisibilityTimer];
+            LCUpdaterLog(@"BadgeOverlay path=official "
+                         @"timer=off");
+        } else {
+            LCUpdaterLog(@"BadgeOverlay path=overlay "
+                         @"timer=on");
+            [self startVisibilityTimer];
+        }
         LCUpdaterRegisterPendingDownloadOutcomes();
         return;
     }
@@ -6169,8 +6951,22 @@ static void *LCUpdaterPluginTabsKVOContext =
 
 - (void)updateOverlayVisibility {
     if (LCUpdaterHostTabRegistered()) {
-        // Badge-only: follow tab order/rotation/hiding
-        // at tick rate; frame math only, host cached.
+        if ([self officialHostTabBadgeSupported]) {
+            // Host owns the badge; badge updates arrive
+            // via updateBadgeLabel. No polling.
+            [self syncHostTabBadge];
+            [self stopVisibilityTimer];
+            return;
+        }
+        // Overlay fallback: follow tab order/rotation/
+        // hiding at 2Hz, not the 0.15s tick — the button
+        // is cached, and badge-count changes sync
+        // directly via updateBadgeLabel.
+        NSTimeInterval badgeNow =
+            [NSDate timeIntervalSinceReferenceDate];
+        if (badgeNow - _lastHostBadgeSync < 0.5) {
+            return;
+        }
         [self syncHostTabBadge];
         return;
     }
@@ -6261,7 +7057,10 @@ static void *LCUpdaterPluginTabsKVOContext =
         return;
     }
     if (LCUpdaterHostTabRegistered()) {
-        if (!_visibilityTimer) {
+        if ([self officialHostTabBadgeSupported]) {
+            [self syncHostTabBadge];
+            [self stopVisibilityTimer];
+        } else if (!_visibilityTimer) {
             [self installOverlay];
         } else {
             [self syncHostTabBadge];
@@ -6363,26 +7162,41 @@ static void *LCUpdaterPluginTabsKVOContext =
     } else {
         [self applySourcesOverlayBadge];
     }
-    if (_nativeTabContainer) {
-        if (![_nativeTabContainer.tabBarItem.badgeValue
-                isEqualToString:totalBadge] &&
-            (_nativeTabContainer.tabBarItem.badgeValue ||
-             totalBadge)) {
-            _nativeTabContainer.tabBarItem.badgeValue =
-                totalBadge;
+    {
+        // Every live container (official builder results
+        // the host may still hold, plus overlay/dock), so
+        // a non-latest official tab never shows a stale
+        // capsule breakdown.
+        NSMutableArray<LCUpdaterNativeTabViewController *>
+            *containers = [NSMutableArray array];
+        if (_officialTabContainers.count) {
+            [containers addObjectsFromArray:
+                _officialTabContainers.allObjects];
         }
-        // Per-segment breakdown, same cadence as the total:
-        // Installed apps / Browse none / Tweaks managed /
-        // Settings self-update. Only on a real change:
-        // a fresh counts array + syncPageSwitcher per
-        // badge tick churned capsule layout.
+        if (_nativeTabContainer &&
+            ![containers containsObject:_nativeTabContainer]) {
+            [containers addObject:_nativeTabContainer];
+        }
         NSArray<NSNumber *> *counts = @[
             @(_badgeCount), @0, @(tweakCount),
             @(pluginUpdate ? 1 : 0) ];
-        if (![counts isEqualToArray:
-                _nativeTabContainer.tabCapsuleBadgeCounts]) {
-            _nativeTabContainer.tabCapsuleBadgeCounts = counts;
-            [_nativeTabContainer syncPageSwitcher];
+        for (LCUpdaterNativeTabViewController *container in
+                 containers) {
+            if (![container.tabBarItem.badgeValue
+                    isEqualToString:totalBadge] &&
+                (container.tabBarItem.badgeValue ||
+                 totalBadge)) {
+                container.tabBarItem.badgeValue = totalBadge;
+            }
+            // Per-segment breakdown, same cadence as the
+            // total. Only on a real change: a fresh counts
+            // array + syncPageSwitcher per badge tick
+            // churned capsule layout.
+            if (![counts isEqualToArray:
+                    container.tabCapsuleBadgeCounts]) {
+                container.tabCapsuleBadgeCounts = counts;
+                [container syncPageSwitcher];
+            }
         }
     }
     if (_dockBadge) {
@@ -6426,11 +7240,56 @@ static void *LCUpdaterPluginTabsKVOContext =
 
 // Host official tab API entry: same native container the
 // overlay embeds, built fresh per builder call. The host
-// owns the tab; pages embed on first appear.
+// owns the tab; pages embed on first appear or window
+// entry. Every live result is tracked (weak) so language
+// rebuild / close / badge identity recognize containers
+// from earlier builder calls the host may still hold, and
+// a rebuild preserves the internal page instead of
+// resetting to Installed.
 - (UIViewController *)makeManagerViewController {
+    if (![NSThread isMainThread]) {
+        // Builder contract is a synchronous VC return;
+        // UIKit containers must be built on main. The
+        // host calls builders on main in practice; log
+        // loudly rather than build off-main if it ever
+        // does not.
+        LCUpdaterLog(@"Official tab builder called "
+                     @"off-main; building anyway");
+    }
+    NSUInteger preservedIndex = 0;
+    BOOL havePreservedIndex = NO;
+    LCUpdaterNativeTabViewController *previous =
+        _nativeTabContainer.officialHostTab
+            ? _nativeTabContainer
+            : _officialTabContainers.allObjects.firstObject;
+    if (previous) {
+        preservedIndex = previous.pluginTabs
+            ? previous.pluginTabs.selectedIndex
+            : previous.initialInternalIndex;
+        havePreservedIndex = YES;
+    }
     LCUpdaterNativeTabViewController *container =
         [self makeNativeTabContainer];
+    container.officialHostTab = YES;
+    if (havePreservedIndex) {
+        container.initialInternalIndex = preservedIndex;
+    }
+    if (!_officialTabContainers) {
+        _officialTabContainers =
+            [NSHashTable weakObjectsHashTable];
+    }
+    [_officialTabContainers addObject:container];
     _nativeTabContainer = container;
+    if (container.isViewLoaded && container.view.window &&
+        !container.pluginTabs) {
+        [self embedPluginTabsInNativeContainer:container];
+    }
+    // The tab is materializing now: re-send the official
+    // badge even if the same value was sent before the
+    // host had a tab to attach it to.
+    _officialBadgeApplied = NO;
+    _officialBadgeAppliedValue = nil;
+    [self updateBadgeLabel];
     return container;
 }
 

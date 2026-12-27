@@ -1915,6 +1915,11 @@ BOOL LCUpdaterShowRestartPrompt(UIViewController *host, NSString *message) {
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Restart Now") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         restartPromptQueuedOrShown = NO;
+        // Flush pending defaults (hide-tabs LCHiddenTabs,
+        // language, toggles) before the process goes away;
+        // restartLiveContainer flushes again after writing
+        // its steering keys and drains/fsyncs the log.
+        [[NSUserDefaults standardUserDefaults] synchronize];
         NSError *error = nil;
         if (![[LCUpdaterSelfUpdate sharedUpdater] restartLiveContainer:&error]) {
             UIViewController *top = LCUpdaterHostTopViewController() ?: presenter;

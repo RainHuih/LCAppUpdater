@@ -376,6 +376,45 @@ NSString *LCUpdaterHomePath(void) {
             [_observers addObject:token];
         }
     }
+    // Non-main LiveContainer (multiLCStatus != 0): the
+    // host hides its native Sources/Tweaks tabs there;
+    // tweaks mutations are guarded in the tweak manager.
+    // Log the probed status once (-1 = host does not
+    // expose it; no guard then).
+    LCUpdaterLog(@"multiLCStatus=%ld",
+                 (long)LCUpdaterMultiLCStatus());
+    // Official app-list change (new LC): refresh the
+    // installed snapshot promptly instead of waiting
+    // for the next foreground/120s throttle window.
+    // Cache-only unless an auto-check is due (the
+    // interval gate inside still applies); bursts
+    // (batch install) coalesce into one refresh.
+    __block BOOL appListRefreshPending = NO;
+    id appListToken = [center
+        addObserverForName:@"LCUIAppListDidChangeNotification"
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+        if (!LCUpdaterIsHostUI() || appListRefreshPending) {
+            return;
+        }
+        appListRefreshPending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            appListRefreshPending = NO;
+            LCUpdaterCore *core = weakSelf;
+            if (!core || !LCUpdaterIsHostUI()) {
+                return;
+            }
+            LCUpdaterLog(@"LCUIAppListDidChange: "
+                         @"refreshing installed");
+            [core refreshInBackgroundBypassingThrottle:YES];
+        });
+    }];
+    if (appListToken) {
+        [_observers addObject:appListToken];
+    }
 }
 
 - (void)refreshInBackground {
@@ -463,8 +502,11 @@ NSString *LCUpdaterHomePath(void) {
 // plugins only from Tweaks/UIAddOns. Copy ourselves there
 // on host start so upgrading LiveContainer needs no manual
 // file move. Best-effort on a utility queue; failure logs
-// and never blocks startup. A .disabled copy means the
-// user turned us off in the host manager: never resurrect.
+// and never blocks startup. A .disabled copy or a
+// tombstone (user deleted the UIAddOns copy in our
+// Tweaks page) means the user turned us off: never
+// resurrect. A newer manual UIAddOns install is never
+// downgraded; a symlinked target is never followed.
 static void LCAppUpdaterMigrateToUIAddOns(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -504,23 +546,49 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                     LCUpdaterUIAddOnsTargetPath(root);
                 NSString *disabled = [target
                     stringByAppendingString:@".disabled"];
+                struct stat disabledStat;
                 BOOL disabledExists =
-                    [fm fileExistsAtPath:disabled];
-                BOOL targetExists =
-                    [fm fileExistsAtPath:target];
+                    lstat(disabled.fileSystemRepresentation,
+                          &disabledStat) == 0;
+                struct stat targetStat;
+                BOOL targetPresent =
+                    lstat(target.fileSystemRepresentation,
+                          &targetStat) == 0;
+                BOOL targetIsSymlink = targetPresent &&
+                    S_ISLNK(targetStat.st_mode);
+                BOOL targetExists = targetPresent &&
+                    S_ISREG(targetStat.st_mode);
+                BOOL tombstone =
+                    LCUpdaterUIAddOnsTombstoneExists(root);
+                if (targetExists && tombstone) {
+                    // Manual reinstall into UIAddOns: the
+                    // deletion marker no longer applies.
+                    LCUpdaterUIAddOnsClearTombstone(root);
+                    tombstone = NO;
+                    LCUpdaterLog(@"UIAddOns tombstone cleared: "
+                                 @"copy present again");
+                }
                 BOOL identical = NO;
+                NSString *selfSHA = nil;
                 if (targetExists && !disabledExists) {
-                    NSString *selfSHA =
-                        LCSHA256HexOfFileAtPath(selfPath);
+                    selfSHA = LCSHA256HexOfFileAtPath(selfPath);
                     NSString *targetSHA =
                         LCSHA256HexOfFileAtPath(target);
                     identical = selfSHA.length &&
                         [selfSHA isEqualToString:targetSHA];
                 }
+                BOOL targetNewer =
+                    LCUpdaterUIAddOnsTargetIsNewer(
+                        targetExists, identical,
+                        targetExists
+                            ? (NSTimeInterval)targetStat.st_mtime
+                            : 0,
+                        (NSTimeInterval)selfStat.st_mtime);
                 LCUpdaterUIAddOnsMigrationAction action =
                     LCUpdaterUIAddOnsMigrationDecision(
                         selfPath, root, disabledExists,
-                        targetExists, identical);
+                        targetExists, identical, tombstone,
+                        targetIsSymlink, targetNewer);
                 if (action != LCUpdaterUIAddOnsMigrationCopy) {
                     LCUpdaterLog(
                         @"UIAddOns migration skipped "
@@ -540,8 +608,40 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
                         @"mkdir %@", error);
                     continue;
                 }
+                // Race re-check after mkdir: a tombstone or
+                // symlink landing since the decision wins
+                // over the copy.
+                struct stat racedStat;
+                BOOL racedPresent =
+                    lstat(target.fileSystemRepresentation,
+                          &racedStat) == 0;
+                if ((LCUpdaterUIAddOnsTombstoneExists(root) &&
+                     !racedPresent) ||
+                    (racedPresent &&
+                     !S_ISREG(racedStat.st_mode))) {
+                    LCUpdaterLog(@"UIAddOns migration skipped: "
+                                 @"tombstone/symlink raced in");
+                    continue;
+                }
                 BOOL ok = LCUpdaterAtomicCopyFile(selfPath,
                                                   target);
+                if (ok) {
+                    // Atomic rename landed; verify the bytes
+                    // are ours, not a racer's replacement.
+                    if (!selfSHA.length) {
+                        selfSHA =
+                            LCSHA256HexOfFileAtPath(selfPath);
+                    }
+                    NSString *copiedSHA =
+                        LCSHA256HexOfFileAtPath(target);
+                    ok = selfSHA.length &&
+                        [selfSHA isEqualToString:copiedSHA];
+                    if (!ok) {
+                        LCUpdaterLog(
+                            @"UIAddOns migration verify "
+                            @"failed: SHA mismatch after copy");
+                    }
+                }
                 LCUpdaterLog(@"UIAddOns migration %@ -> %@",
                              ok ? @"copied" : @"failed",
                              target);
@@ -556,7 +656,7 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
 // keeps the Sources overlay (single build, auto-split).
 // Device-verified 2026-12-27 (1ed8ee2): the Update tab
 // appears and the overlay capsule coexisted, so a
-// successful registration now suppresses the overlay.
+// verified registration suppresses the overlay.
 // The official tab has no badge API: new LC shows no
 // update-count badge on the tab (accepted; counts stay
 // visible inside the manager). Do not keep the overlay
@@ -665,6 +765,84 @@ void LCUpdaterSetHideHostTabsEnabled(BOOL enabled) {
     }
 }
 
+// Registration has no return value, so "registered" was
+// an assumption: a host that silently dropped the item
+// (hidden, duplicate tag, layout race) left no entry at
+// all once the overlay suppressed. Verify against the
+// host's tabBarItems (class or shared instance, several
+// spellings) and only then suppress the overlay; not
+// found keeps the overlay and logs. The host may build
+// its layout after our constructor, so re-probe briefly.
+static NSArray *LCAppUpdaterHostTabBarItems(Class helper) {
+    NSArray<NSString *> *names = @[
+        @"tabBarItems", @"registeredTabBarItems",
+        @"tabItems", @"allTabBarItems", @"tabs"];
+    NSMutableArray *targets = [NSMutableArray array];
+    if (helper) {
+        [targets addObject:helper];
+    }
+    for (NSString *name in @[@"sharedInstance",
+                             @"sharedHelper", @"shared"]) {
+        SEL sel = NSSelectorFromString(name);
+        if (helper && [helper respondsToSelector:sel]) {
+            id instance = LCCallClass(helper, sel);
+            if (instance) {
+                [targets addObject:instance];
+            }
+        }
+    }
+    for (id target in targets) {
+        for (NSString *name in names) {
+            SEL sel = NSSelectorFromString(name);
+            if (![target respondsToSelector:sel]) {
+                continue;
+            }
+            id value = nil;
+            @try {
+                value = ((LCIdImp)objc_msgSend)(target, sel);
+            } @catch (__unused NSException *exception) {
+                value = nil;
+            }
+            if ([value isKindOfClass:[NSArray class]]) {
+                return value;
+            }
+        }
+        // Swift property not exposed as a selector may
+        // still answer KVC.
+        @try {
+            id value = [target valueForKey:@"tabBarItems"];
+            if ([value isKindOfClass:[NSArray class]]) {
+                return value;
+            }
+        } @catch (__unused NSException *exception) {
+        }
+    }
+    return nil;
+}
+
+static BOOL LCAppUpdaterVerifyHostTabRegistration(
+    Class helper, BOOL helperPresent) {
+    NSArray *items = LCAppUpdaterHostTabBarItems(helper);
+    BOOL found = LCUpdaterTabBarItemsContainTag(
+        items, @"lcappupdater");
+    LCAppUpdaterHostTabRegisteredFlag =
+        LCUpdaterHostTabSuppressesOverlay(helperPresent,
+                                          found);
+    LCUpdaterLog(@"Host tab verify items=%@ tagFound=%d "
+                 @"overlaySuppressed=%d",
+                 items ? @(items.count) : @"unavailable",
+                 found, LCAppUpdaterHostTabRegisteredFlag);
+    if (found) {
+        // Late verification (layout built after the
+        // constructor): re-run overlay install so the
+        // capsule path stands down for the official tab.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[LCUpdaterUI sharedUI] installOverlay];
+        });
+    }
+    return found;
+}
+
 static void LCAppUpdaterRegisterHostTab(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -688,12 +866,30 @@ static void LCAppUpdaterRegisterHostTab(void) {
                 helper, sel, builder, @"lcappupdater",
                 LCLocalized(@"Update"),
                 @"arrow.down.circle.fill");
-            LCAppUpdaterHostTabRegisteredFlag =
-                LCUpdaterHostTabSuppressesOverlay(
-                    helperPresent, YES);
-            LCUpdaterLog(@"Host tab registered "
-                         @"tag=lcappupdater; overlay "
-                         @"suppressed, no tab badge API");
+            // No return value: verify the tag actually
+            // landed in tabBarItems before suppressing
+            // the overlay. Unverified keeps the overlay
+            // (possible double entry beats no entry);
+            // re-probe while the host builds its layout.
+            if (!LCAppUpdaterVerifyHostTabRegistration(
+                    helper, helperPresent)) {
+                LCUpdaterLog(@"Host tab registration "
+                             @"unverified; overlay kept, "
+                             @"re-probing");
+                for (NSNumber *delay in @[@0.5, @2, @5]) {
+                    dispatch_after(
+                        dispatch_time(
+                            DISPATCH_TIME_NOW,
+                            (int64_t)(delay.doubleValue *
+                                      NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                            if (!LCAppUpdaterHostTabRegisteredFlag) {
+                                LCAppUpdaterVerifyHostTabRegistration(
+                                    helper, helperPresent);
+                            }
+                        });
+                }
+            }
         } @catch (NSException *exception) {
             LCUpdaterLog(@"Host tab registration failed: %@, "
                          @"overlay kept", exception);

@@ -535,17 +535,51 @@ static void LCUpdaterPerformTweakMove(UIViewController *host,
                                       LCUpdaterTweakItem *item,
                                       NSString *folder,
                                       void (^onDone)(LCUpdaterTweakItem *)) {
+    BOOL wasSelfPlugin = item.isSelfPlugin;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterTweakManager *manager =
+            [LCUpdaterTweakManager sharedManager];
+        // Stale recheck at execution time: the picker (and
+        // the confirm card after it) can sit open while
+        // the target folder is deleted/renamed or the
+        // tweak itself is removed elsewhere. Refuse with
+        // a plain error instead of handing the manager a
+        // destination that no longer exists; the manager
+        // re-validates under its operation claim, so a
+        // change after this check still cannot crash or
+        // recreate the folder.
+        NSString *staleMessage = nil;
+        NSString *root = manager.tweaksRootPath;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (!root.length) {
+            staleMessage = LCLocalized(@"Tweaks folder not found.");
+        } else if (item.relativePath.length &&
+                   ![fm fileExistsAtPath:
+                       [root stringByAppendingPathComponent:
+                           item.relativePath]]) {
+            staleMessage = LCLocalized(
+                @"The tweak file to replace was not found.");
+        } else if (folder.length) {
+            BOOL isDirectory = NO;
+            NSString *targetDir =
+                [root stringByAppendingPathComponent:folder];
+            if (![fm fileExistsAtPath:targetDir
+                          isDirectory:&isDirectory] ||
+                !isDirectory) {
+                staleMessage =
+                    LCLocalized(@"Tweaks folder not found.");
+            }
+        }
         NSError *error = nil;
-        LCUpdaterTweakItem *moved =
-            [[LCUpdaterTweakManager sharedManager] moveItem:item
-                                                   toFolder:folder
-                                                      error:&error];
+        LCUpdaterTweakItem *moved = staleMessage ? nil
+            : [manager moveItem:item toFolder:folder error:&error];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!moved) {
                 UIAlertController *alert = [UIAlertController
                     alertControllerWithTitle:LCLocalized(@"Operation Failed")
-                    message:error.localizedDescription ?: LCLocalized(@"Unknown Error")
+                    message:staleMessage ?:
+                        error.localizedDescription ?:
+                        LCLocalized(@"Unknown Error")
                     preferredStyle:UIAlertControllerStyleAlert];
                 [alert addAction:[UIAlertAction
                     actionWithTitle:LCLocalized(@"OK")
@@ -553,13 +587,33 @@ static void LCUpdaterPerformTweakMove(UIViewController *host,
                 LCUpdaterPresentFromHost(host, alert);
                 return;
             }
+            if (wasSelfPlugin) {
+                // The manager re-derives isSelfPlugin from
+                // the new path, but its own-path still
+                // points at the pre-move location, so a
+                // self copy moved out of root/UIAddOns
+                // comes back unmarked and loses every
+                // self gate (source lock, delete/disable
+                // warnings) for the rest of the session.
+                // Keep the mark on the item the UI holds.
+                moved.isSelfPlugin = YES;
+            }
             LCUpdaterNotifyHaptic(YES);
-            LCUpdaterShowToastOnController(host,
-                LCLocalizedFormat(@"Moved to %@. Restart to apply.",
-                    folder.length ? folder : LCLocalized(@"Global Tweaks")),
-                LCUpdaterToastStyleSuccess);
             if (onDone) {
                 onDone(moved);
+            }
+            NSString *message = LCLocalizedFormat(
+                @"Moved to %@. Restart to apply.",
+                folder.length ? folder
+                              : LCLocalized(@"Global Tweaks"));
+            // A moved self copy only takes effect (or
+            // disappears) on restart, and a rescan before
+            // then still cannot re-mark it (see above):
+            // offer the restart instead of a toast.
+            if (!wasSelfPlugin ||
+                !LCUpdaterShowRestartPrompt(host, message)) {
+                LCUpdaterShowToastOnController(host, message,
+                    LCUpdaterToastStyleSuccess);
             }
         });
     });

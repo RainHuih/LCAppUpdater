@@ -3163,6 +3163,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [defaults setObject:index == 1 ? @"en" : @"zh-CN"
                          forKey:LCUpdaterLanguageDefaultsKey];
         }
+        // Persist now: a restart (or kill) right after the
+        // pick must not resurrect the old language.
+        [defaults synchronize];
         // In-memory state outlives the rebuilt UI: re-render its
         // frozen error strings in the new language first.
         [[LCUpdaterService sharedService] relocalizeSnapshotErrorMessages];
@@ -3303,6 +3306,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)hideHostTabsToggled:(UISwitch *)toggle {
     LCUpdaterSetHideHostTabsEnabled(toggle.on);
+    // The setter only synchronizes when LCHiddenTabs
+    // actually changed (or on disable); enabling with the
+    // tabs already hidden leaves the switch keys
+    // unflushed, and the restart below would lose them.
+    [[NSUserDefaults standardUserDefaults] synchronize];
     LCUpdaterLightHaptic();
     // Tab visibility is read at host launch, so offer the restart
     // directly instead of a toast the user must act on manually.

@@ -23,6 +23,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterUIAddOnsMigrationAction) {
     LCUpdaterUIAddOnsMigrationSkipIdentical,
     /// Copy (or overwrite a stale copy) into UIAddOns.
     LCUpdaterUIAddOnsMigrationCopy,
+    /// Tombstone present and no UIAddOns copy: the user
+    /// deleted the UIAddOns copy in our Tweaks page.
+    /// Never copy it back from the root copy.
+    LCUpdaterUIAddOnsMigrationSkipTombstone,
+    /// UIAddOns copy differs and is newer than the root
+    /// copy (manual newer install): never downgrade it.
+    LCUpdaterUIAddOnsMigrationSkipTargetNewer,
+    /// UIAddOns target is a symlink: never follow or
+    /// replace through a link planted at our load path.
+    LCUpdaterUIAddOnsMigrationSkipTargetSymlink,
 };
 
 /// YES when path sits directly in <root>/UIAddOns.
@@ -46,11 +56,56 @@ LCUpdaterUIAddOnsMigrationDecision(
     NSString * _Nullable tweaksRoot,
     BOOL disabledCopyExists,
     BOOL targetExists,
-    BOOL targetIdentical);
+    BOOL targetIdentical,
+    BOOL tombstoneExists,
+    BOOL targetIsSymlink,
+    BOOL targetNewer);
+
+/// Tombstone marker: <root>/UIAddOns/.lcappupdater-removed.
+/// Written when the user deletes/disables the UIAddOns
+/// self copy in our Tweaks page, so root-copy migration
+/// and self-update sibling sync never resurrect it.
+/// Cleared when a UIAddOns copy is present again (manual
+/// reinstall / re-enable). Nil without root.
+FOUNDATION_EXPORT NSString * _Nullable
+LCUpdaterUIAddOnsTombstonePath(NSString * _Nullable tweaksRoot);
+FOUNDATION_EXPORT BOOL LCUpdaterUIAddOnsTombstoneExists(
+    NSString * _Nullable tweaksRoot);
+FOUNDATION_EXPORT BOOL LCUpdaterUIAddOnsWriteTombstone(
+    NSString * _Nullable tweaksRoot);
+FOUNDATION_EXPORT BOOL LCUpdaterUIAddOnsClearTombstone(
+    NSString * _Nullable tweaksRoot);
+
+/// YES when an existing, non-identical target is newer
+/// than self by modification time: a manual newer
+/// install must not be downgraded by root migration.
+/// (No version is readable from a bare dylib copy, so
+/// SHA-difference + mtime is the available signal; a
+/// manual older install also reads "newer" and is
+/// likewise left alone, which respects the install.)
+FOUNDATION_EXPORT BOOL LCUpdaterUIAddOnsTargetIsNewer(
+    BOOL targetExists, BOOL targetIdentical,
+    NSTimeInterval targetModified, NSTimeInterval selfModified);
+
+/// YES when a host tabBarItems array contains our tag.
+/// Elements may be tag strings, dictionaries carrying
+/// tag/id/identifier, or model objects answering one of
+/// those selectors with a string. Anything else: NO.
+FOUNDATION_EXPORT BOOL LCUpdaterTabBarItemsContainTag(
+    NSArray * _Nullable items, NSString * _Nullable tag);
+
+/// Host multi-LC status (LCSharedUtils multiLCStatus):
+/// 0 = main LiveContainer, non-zero = secondary.
+/// -1 when the host does not expose it (old LC / probe
+/// shape unknown): callers must not guard on unknown.
+FOUNDATION_EXPORT NSInteger LCUpdaterMultiLCStatus(void);
 
 /// Atomic copy: temp file in the destination directory,
 /// fsync, rename over the destination, fsync directory.
-/// Destination symlink is replaced, never followed.
+/// Source must be a regular file (symlink refused);
+/// an existing destination must be a regular file
+/// (symlink/other refused, re-checked before rename
+/// so a raced-in link is never replaced through).
 /// NO on any failure (temp cleaned up).
 FOUNDATION_EXPORT BOOL LCUpdaterAtomicCopyFile(
     NSString *source, NSString *destination);

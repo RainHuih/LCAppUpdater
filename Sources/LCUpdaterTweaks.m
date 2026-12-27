@@ -2343,6 +2343,43 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 // File operations
 // ---------------------------------------------------------------------------
 
+/// UIAddOns self copy (relative "UIAddOns/LCAppUpdater.dylib"
+/// with optional .disabled): deleting/disabling it writes
+/// the tombstone so root-copy migration and self-update
+/// sibling sync never resurrect it; re-enabling clears it.
+static BOOL LCTweakItemIsUIAddOnsSelf(LCUpdaterTweakItem *item) {
+    return item.relativePath.length &&
+        [item.relativePath.lowercaseString
+            hasPrefix:@"uiaddons/"] &&
+        LCUpdaterRelativePathIsSelfPluginCopy(item.relativePath);
+}
+
+static NSString *LCTweakRootForUIAddOnsSelfPath(NSString *fullPath) {
+    // <root>/UIAddOns/<file> -> <root>
+    return fullPath.stringByDeletingLastPathComponent
+        .stringByDeletingLastPathComponent;
+}
+
+/// Non-main LiveContainer (multiLCStatus != 0): the host
+/// hides its native tweaks tab there and tweak mutations
+/// from a secondary instance can race the main one's
+/// state. Refuse with a visible error instead of
+/// silently half-applying. Unknown status (-1, old LC)
+/// never guards.
+static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
+    NSInteger status = LCUpdaterMultiLCStatus();
+    if (status <= 0) {
+        return YES;
+    }
+    LCUpdaterLog(@"Tweak mutation refused: multiLCStatus=%ld "
+                 @"(non-main LiveContainer)", (long)status);
+    if (error) {
+        *error = LCTweakError(LCLocalized(
+            @"Tweak changes are only available in the main LiveContainer. Open the main LiveContainer and try again."));
+    }
+    return NO;
+}
+
 - (BOOL)setItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled error:(NSError **)error {
     return [self setItem:item enabled:enabled
                allowSelf:NO error:error];
@@ -2370,6 +2407,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         if (error) {
             *error = LCTweakError(LCLocalized(@"LCAppUpdater cannot disable itself."));
         }
+        return NO;
+    }
+    if (!LCTweakMultiLCGuardAllows(error)) {
         return NO;
     }
     // Claim first, validate inside: validating first left a
@@ -2438,6 +2478,16 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     // patched on-disk hash and reports a phantom update.
     [self migrateOriginalHashesFromPrefix:item.relativePath toPrefix:newRelativePath];
     [self discardCachedUpdateResultsForRelativePath:item.relativePath];
+    if (allowSelf && LCTweakItemIsUIAddOnsSelf(item)) {
+        NSString *root = LCTweakRootForUIAddOnsSelfPath(newPath);
+        BOOL markerOK = enabled
+            ? LCUpdaterUIAddOnsClearTombstone(root)
+            : LCUpdaterUIAddOnsWriteTombstone(root);
+        LCUpdaterLog(@"UIAddOns self %@ tombstone %@ root=%@",
+                     enabled ? @"enabled" : @"disabled",
+                     markerOK ? @"updated" : @"FAILED",
+                     root.lastPathComponent);
+    }
     [self releaseOperationKeys:@[item.relativePath]];
     return YES;
 }
@@ -2476,6 +2526,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         if (error) {
             *error = LCTweakError(LCLocalized(@"LCAppUpdater cannot delete itself."));
         }
+        return NO;
+    }
+    if (!LCTweakMultiLCGuardAllows(error)) {
         return NO;
     }
     if (item.isFolder &&
@@ -2543,6 +2596,13 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     if (!twinExists &&
         !LCUpdaterRemoveTweakBackups([self tweakBackupsRootPath], item.relativePath, item.isFolder)) {
         LCUpdaterLog(@"Backup cleanup failed for %@", item.relativePath);
+    }
+    if (allowSelf && LCTweakItemIsUIAddOnsSelf(item)) {
+        NSString *root = LCTweakRootForUIAddOnsSelfPath(fullPath);
+        BOOL markerOK = LCUpdaterUIAddOnsWriteTombstone(root);
+        LCUpdaterLog(@"UIAddOns self deleted tombstone %@ root=%@",
+                     markerOK ? @"written" : @"FAILED",
+                     root.lastPathComponent);
     }
     if (claim) {
         [self releaseOperationKeys:@[item.relativePath]];
