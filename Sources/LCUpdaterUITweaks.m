@@ -505,26 +505,46 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
 /// 2026-12-18: Tweaks had no way to copy it, unlike the Sources
 /// list). GitHub sources copy owner/repo, direct/.deb copy the URL;
 /// nil when the tweak has no usable source.
-static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSource *source) {
+static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSource *source,
+                                                                NSString *relativePath) {
     BOOL github = [source.kind isEqualToString:@"github"];
     NSString *value = github ? source.repo : source.urlString;
-    if (!value.length) {
+    if (!value.length && !relativePath.length) {
         return nil;
     }
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
         previewProvider:nil
         actionProvider:^UIMenu *(__unused NSArray<UIMenuElement *> *suggestedActions) {
-            UIAction *copy = [UIAction actionWithTitle:github ? LCLocalized(@"Copy owner/repo") : LCLocalized(@"Copy URL")
-                image:[UIImage systemImageNamed:@"doc.on.doc"]
-                identifier:nil
-                handler:^(__unused UIAction *action) {
-                    [UIPasteboard generalPasteboard].string = value;
-                    LCUpdaterLightHaptic();
-                    LCUpdaterShowToastGlobal(
-                        LCLocalized(@"Copied"),
-                        LCUpdaterToastStyleSuccess);
-                }];
-            return [UIMenu menuWithTitle:@"" children:@[copy]];
+            NSMutableArray<UIMenuElement *> *children =
+                [NSMutableArray array];
+            if (value.length) {
+                [children addObject:[UIAction
+                    actionWithTitle:github ? LCLocalized(@"Copy owner/repo") : LCLocalized(@"Copy URL")
+                    image:[UIImage systemImageNamed:@"doc.on.doc"]
+                    identifier:nil
+                    handler:^(__unused UIAction *action) {
+                        [UIPasteboard generalPasteboard].string = value;
+                        LCUpdaterLightHaptic();
+                        LCUpdaterShowToastGlobal(
+                            LCLocalized(@"Copied"),
+                            LCUpdaterToastStyleSuccess);
+                    }]];
+            }
+            if (relativePath.length) {
+                [children addObject:[UIAction
+                    actionWithTitle:LCLocalized(@"Copy File Path")
+                    image:[UIImage systemImageNamed:@"folder"]
+                    identifier:nil
+                    handler:^(__unused UIAction *action) {
+                        [UIPasteboard generalPasteboard].string =
+                            relativePath;
+                        LCUpdaterLightHaptic();
+                        LCUpdaterShowToastGlobal(
+                            LCLocalized(@"Copied"),
+                            LCUpdaterToastStyleSuccess);
+                    }]];
+            }
+            return [UIMenu menuWithTitle:@"" children:children];
         }];
 }
 
@@ -3654,7 +3674,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     LCUpdaterTweakSource *source =
         [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
     UIContextMenuConfiguration *copyMenu =
-        LCUpdaterTweakSourceCopyMenu(source);
+        LCUpdaterTweakSourceCopyMenu(source, nil);
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration
         configurationWithIdentifier:nil
@@ -6686,8 +6706,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSectionKind) {
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageUpdateRow) {
-    LCUpdaterTweakManageUpdateStatus = 0,
-    LCUpdaterTweakManageUpdateAction,
+    LCUpdaterTweakManageUpdateAction = 0,
     LCUpdaterTweakManageUpdateCheck,
     LCUpdaterTweakManageUpdateReinstall,
     LCUpdaterTweakManageUpdateFollow,
@@ -6701,27 +6720,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSourceRow) {
     LCUpdaterTweakManageSourceSearchGitHub,
     LCUpdaterTweakManageSourceUnlink,
 };
-typedef NS_ENUM(NSInteger, LCUpdaterTweakManageGitHubRow) {
-    LCUpdaterTweakManageGitHubDescription = 0,
-    LCUpdaterTweakManageGitHubReadme,
-    LCUpdaterTweakManageGitHubReleaseNotes,
-    LCUpdaterTweakManageGitHubVersionHistory,
-};
-typedef NS_ENUM(NSInteger, LCUpdaterTweakManageMoreRow) {
-    LCUpdaterTweakManageMoreCopySource = 0,
-    LCUpdaterTweakManageMoreCopyPath,
-    LCUpdaterTweakManageMoreLogs,
-};
 
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageInfoRow) {
     LCUpdaterTweakManageInfoEnableSwitch = 0,
     LCUpdaterTweakManageInfoVersion,
-    LCUpdaterTweakManageInfoFileName,
-    LCUpdaterTweakManageInfoPath,
     LCUpdaterTweakManageInfoSize,
     LCUpdaterTweakManageInfoModified,
     LCUpdaterTweakManageInfoState,
-    LCUpdaterTweakManageInfoType,
     LCUpdaterTweakManageInfoFolderCount,
 };
 
@@ -7166,7 +7171,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 - (NSArray<NSNumber *> *)sections {
     NSMutableArray<NSNumber *> *sections = [NSMutableArray array];
     if ([self supportsUpdate]) {
-        [sections addObject:@(LCUpdaterTweakManageSectionUpdates)];
+        // No status row any more (header shows it): with no
+        // source and no backup the Update section is empty.
+        if ([self updateRows].count) {
+            [sections addObject:@(LCUpdaterTweakManageSectionUpdates)];
+        }
         [sections addObject:@(LCUpdaterTweakManageSectionSource)];
         if ([self isGitHubSource]) {
             [sections addObject:@(LCUpdaterTweakManageSectionGitHub)];
@@ -7194,15 +7203,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     return rows;
 }
-- (NSArray<NSNumber *> *)moreRows {
-    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
-    if (_source) {
-        [rows addObject:@(LCUpdaterTweakManageMoreCopySource)];
-    }
-    [rows addObject:@(LCUpdaterTweakManageMoreCopyPath)];
-    [rows addObject:@(LCUpdaterTweakManageMoreLogs)];
-    return rows;
-}
 
 - (LCUpdaterTweakManageSectionKind)sectionKind:(NSInteger)section {
     NSArray<NSNumber *> *sections = [self sections];
@@ -7213,7 +7213,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 
 - (NSArray<NSNumber *> *)updateRows {
-    NSMutableArray<NSNumber *> *rows = [NSMutableArray arrayWithObject:@(LCUpdaterTweakManageUpdateStatus)];
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
     if (_updateInfo.available) {
         [rows addObject:@(LCUpdaterTweakManageUpdateAction)];
     }
@@ -7238,9 +7238,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 - (NSArray<NSNumber *> *)infoRows {
     NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
     if (_item.isFolder) {
-        [rows addObject:@(LCUpdaterTweakManageInfoPath)];
         [rows addObject:@(LCUpdaterTweakManageInfoFolderCount)];
-        [rows addObject:@(LCUpdaterTweakManageInfoType)];
         return rows;
     }
     if (!_item.isTweakLoader &&
@@ -7251,8 +7249,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (!_item.isTweakLoader && !_item.isFramework) {
         [rows addObject:@(LCUpdaterTweakManageInfoVersion)];
     }
-    [rows addObject:@(LCUpdaterTweakManageInfoFileName)];
-    [rows addObject:@(LCUpdaterTweakManageInfoPath)];
     if (_item.size) {
         [rows addObject:@(LCUpdaterTweakManageInfoSize)];
     }
@@ -7262,35 +7258,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (_item.isTweakLoader || _item.isSelfPlugin) {
         [rows addObject:@(LCUpdaterTweakManageInfoState)];
     }
-    [rows addObject:@(LCUpdaterTweakManageInfoType)];
     return rows;
-}
-
-- (NSString *)updateStatusText {
-    if (!_source) {
-        return LCLocalized(@"No update source");
-    }
-    if (!_updateInfo) {
-        return LCLocalized(@"Not checked yet");
-    }
-    if (_updateInfo.available) {
-        NSString *version = _updateInfo.version.length ? _updateInfo.version : LCLocalized(@"new version");
-        return LCLocalizedFormat(@"Update available: %@", version);
-    }
-    return LCLocalized(@"Up to Date");
-}
-
-- (NSString *)typeText {
-    if (_item.isFolder) {
-        return LCLocalized(@"Folder");
-    }
-    if (_item.isTweakLoader) {
-        return @"TweakLoader";
-    }
-    if (_item.isFramework) {
-        return LCLocalized(@"Framework");
-    }
-    return _item.isGlobal ? LCLocalized(@"Global Tweak") : LCLocalized(@"Folder Tweak");
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -7306,11 +7274,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageSectionSource:
             return (NSInteger)[self sourceRows].count;
         case LCUpdaterTweakManageSectionGitHub:
-            return 4;
+            return 1; // one GitHub row into the detail page
         case LCUpdaterTweakManageSectionInfo:
             return (NSInteger)[self infoRows].count;
         case LCUpdaterTweakManageSectionMore:
-            return (NSInteger)[self moreRows].count;
+            return 1; // View Logs only
         case LCUpdaterTweakManageSectionActions:
             return _item.isFolder ? 2 : 3;
     }
@@ -7372,14 +7340,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    if (row == LCUpdaterTweakManageUpdateStatus) {
-        LCUpdaterStyleManageCell(cell, @"arrow.triangle.2.circlepath", [UIColor secondaryLabelColor], [UIColor labelColor]);
-        cell.textLabel.text = LCLocalized(@"Update Status");
-        cell.detailTextLabel.text = [self updateStatusText];
-        cell.accessoryView = nil;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        return cell;
-    }
     if (row == LCUpdaterTweakManageUpdateCheck) {
         LCUpdaterStyleManageCell(cell, @"magnifyingglass", [UIColor systemBlueColor], [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"Check for Updates");
@@ -7521,90 +7481,41 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     cell.detailTextLabel.text = nil;
     return cell;
 }
-- (UITableViewCell *)gitHubCellForRow:(LCUpdaterTweakManageGitHubRow)row tableView:(UITableView *)tableView {
+- (UITableViewCell *)gitHubCellForTableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-github"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-github"];
     }
-    // Reuse reset: checkmark/disclosure/spinner/switch
-    // and selectionStyle from the previous row must not
-    // leak into this one.
-    cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    NSString *symbol = @"doc.text";
-    NSString *title = nil;
-    switch (row) {
-        case LCUpdaterTweakManageGitHubDescription:
-            symbol = @"text.alignleft";
-            title = LCLocalized(@"Description");
-            break;
-        case LCUpdaterTweakManageGitHubReadme:
-            symbol = @"doc.text";
-            title = @"README";
-            break;
-        case LCUpdaterTweakManageGitHubReleaseNotes:
-            symbol = @"list.bullet.rectangle";
-            title = LCLocalized(@"Release Notes");
-            break;
-        case LCUpdaterTweakManageGitHubVersionHistory:
-            symbol = @"clock.arrow.circlepath";
-            title = LCLocalized(@"Version History");
-            break;
-    }
-    LCUpdaterStyleManageCell(cell, symbol,
-                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.textLabel.text = title;
+    // One row into the repo detail page, which keeps
+    // Description / README / Release Notes / Version
+    // History (Hui 2026-12-28: four rows repeating the
+    // repo name was noise).
+    LCUpdaterStyleManageCell(cell, @"doc.text",
+                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    cell.textLabel.text = @"GitHub";
     cell.detailTextLabel.text = _source.repo;
     cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     return cell;
 }
-- (UITableViewCell *)moreCellForRow:(LCUpdaterTweakManageMoreRow)row tableView:(UITableView *)tableView {
+- (UITableViewCell *)moreCellForTableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-more"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-more"];
     }
-    // Reuse reset: checkmark/disclosure/spinner/switch
-    // and selectionStyle from the previous row must not
-    // leak into this one.
     cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    NSString *symbol = @"doc.on.doc";
-    NSString *title = nil;
-    NSString *detail = nil;
-    switch (row) {
-        case LCUpdaterTweakManageMoreCopySource: {
-            BOOL github = [_source.kind isEqualToString:@"github"];
-            title = LCLocalized(github ? @"Copy owner/repo" : @"Copy URL");
-            detail = github ? _source.repo : _source.urlString;
-            break;
-        }
-        case LCUpdaterTweakManageMoreCopyPath:
-            title = LCLocalized(@"Copy File Path");
-            detail = _item.relativePath;
-            break;
-        case LCUpdaterTweakManageMoreLogs:
-            symbol = @"doc.plaintext";
-            title = LCLocalized(@"View Logs");
-            detail = nil;
-            break;
-    }
-    LCUpdaterStyleManageCell(cell, symbol,
+    // Copy owner/repo + Copy File Path moved to the
+    // Current Update Source row's long-press menu.
+    LCUpdaterStyleManageCell(cell, @"doc.plaintext",
                              [UIColor systemBlueColor], [UIColor systemBlueColor]);
-    cell.accessoryView = nil;
-    cell.accessoryType = row == LCUpdaterTweakManageMoreLogs
-        ? UITableViewCellAccessoryDisclosureIndicator
-        : UITableViewCellAccessoryNone;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    cell.textLabel.text = title;
-    cell.detailTextLabel.text = detail;
-    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    cell.textLabel.text = LCLocalized(@"View Logs");
+    cell.detailTextLabel.text = nil;
     return cell;
 }
 
@@ -7635,16 +7546,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             title = LCLocalized(@"Current Version");
             detail = _source.installedVersion.length ? _source.installedVersion : LCLocalized(@"Unknown Version");
             break;
-        case LCUpdaterTweakManageInfoFileName:
-            symbol = @"doc";
-            title = LCLocalized(@"File Name");
-            detail = _item.fileName;
-            break;
-        case LCUpdaterTweakManageInfoPath:
-            symbol = @"folder";
-            title = _item.isFolder ? LCLocalized(@"Path") : LCLocalized(@"File Path");
-            detail = _item.relativePath;
-            break;
         case LCUpdaterTweakManageInfoSize:
             symbol = @"internaldrive";
             title = LCLocalized(@"File Size");
@@ -7659,11 +7560,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             symbol = @"power";
             title = LCLocalized(@"Enabled State");
             detail = _item.isEnabled ? LCLocalized(@"Enabled") : LCLocalized(@"Disabled");
-            break;
-        case LCUpdaterTweakManageInfoType:
-            symbol = @"square.stack.3d.up";
-            title = LCLocalized(@"Type");
-            detail = [self typeText];
             break;
         case LCUpdaterTweakManageInfoFolderCount:
             symbol = @"square.grid.2x2";
@@ -7750,10 +7646,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return [self sourceCellForRow:(LCUpdaterTweakManageSourceRow)rows[indexPath.row].integerValue tableView:tableView];
         }
         case LCUpdaterTweakManageSectionGitHub:
-            return [self gitHubCellForRow:(LCUpdaterTweakManageGitHubRow)indexPath.row tableView:tableView];
+            return [self gitHubCellForTableView:tableView];
         case LCUpdaterTweakManageSectionMore: {
-            NSArray<NSNumber *> *rows = [self moreRows];
-            return [self moreCellForRow:(LCUpdaterTweakManageMoreRow)rows[indexPath.row].integerValue tableView:tableView];
+            return [self moreCellForTableView:tableView];
         }
         case LCUpdaterTweakManageSectionInfo: {
             NSArray<NSNumber *> *rows = [self infoRows];
@@ -7808,13 +7703,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return;
         }
         case LCUpdaterTweakManageSectionGitHub:
-            [self openGitHubDetailForRow:
-                (LCUpdaterTweakManageGitHubRow)indexPath.row];
+            [self openGitHubDetail];
             return;
         case LCUpdaterTweakManageSectionMore: {
-            NSArray<NSNumber *> *rows = [self moreRows];
-            [self handleMoreRow:
-                (LCUpdaterTweakManageMoreRow)rows[indexPath.row].integerValue];
+            LCUpdaterLogViewController *logs =
+                [[LCUpdaterLogViewController alloc] init];
+            [self.navigationController pushViewController:logs
+                                                 animated:YES];
             return;
         }
         case LCUpdaterTweakManageSectionInfo:
@@ -7856,7 +7751,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             LCUpdaterTweakManageSourceStatus) {
         return nil;
     }
-    return LCUpdaterTweakSourceCopyMenu(_source);
+    return LCUpdaterTweakSourceCopyMenu(_source, _item.relativePath);
 }
 
 - (void)enableSwitchChanged:(UISwitch *)toggle {
@@ -8227,7 +8122,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [[UINavigationController alloc] initWithRootViewController:page];
     LCUpdaterPresentFromHost(self, nav);
 }
-- (void)openGitHubDetailForRow:(LCUpdaterTweakManageGitHubRow)row {
+- (void)openGitHubDetail {
     if (![self isGitHubSource]) {
         return;
     }
@@ -8238,51 +8133,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                installed:YES
                onInstall:nil];
     page.showsInstallAction = NO;
-    switch (row) {
-        case LCUpdaterTweakManageGitHubDescription:
-            page.initialSectionKind = LCRecommendedSectionDescription;
-            break;
-        case LCUpdaterTweakManageGitHubReadme:
-            page.initialSectionKind = LCRecommendedSectionReadme;
-            break;
-        case LCUpdaterTweakManageGitHubReleaseNotes:
-            page.initialSectionKind = LCRecommendedSectionReleases;
-            page.opensLatestReleaseNotes = YES;
-            break;
-        case LCUpdaterTweakManageGitHubVersionHistory:
-            page.initialSectionKind = LCRecommendedSectionReleases;
-            break;
-    }
     [self.navigationController pushViewController:page animated:YES];
-}
-- (void)handleMoreRow:(LCUpdaterTweakManageMoreRow)row {
-    switch (row) {
-        case LCUpdaterTweakManageMoreCopySource: {
-            BOOL github = [_source.kind isEqualToString:@"github"];
-            NSString *value = github ? _source.repo : _source.urlString;
-            if (value.length) {
-                [UIPasteboard generalPasteboard].string = value;
-                LCUpdaterShowToastOnController(self,
-                    LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
-            }
-            break;
-        }
-        case LCUpdaterTweakManageMoreCopyPath:
-            if (_item.relativePath.length) {
-                [UIPasteboard generalPasteboard].string =
-                    _item.relativePath;
-                LCUpdaterShowToastOnController(self,
-                    LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
-            }
-            break;
-        case LCUpdaterTweakManageMoreLogs: {
-            LCUpdaterLogViewController *logs =
-                [[LCUpdaterLogViewController alloc] init];
-            [self.navigationController pushViewController:logs
-                                                 animated:YES];
-            break;
-        }
-    }
 }
 - (void)confirmReinstall {
     if (!_source || _checking) {
