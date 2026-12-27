@@ -674,6 +674,97 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     return stillLeaf ? sha : nil;
 }
 
+/// Crash recovery for an interrupted commit: commit keeps
+/// the old slot as `<slot>.<UUID>.commit-backup` (hardlink)
+/// until the new index record lands. If the index already
+/// describes the slot bytes, the commit landed and the
+/// backup is residue. If the index still describes the
+/// backup bytes (or no record landed at all), the rename
+/// outran the index: restore the old slot so file and
+/// record agree again. Anything ambiguous is left alone.
+- (void)recoverCommitBackupForSlot:(NSString *)slot {
+    @synchronized (self) {
+        [self recoverCommitBackupForSlotLocked:slot];
+    }
+}
+
+- (void)recoverCommitBackupForSlotLocked:(NSString *)slot {
+    if (!slot.length || !self.archiveDirectory.length) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *prefix = [slot stringByAppendingString:@"."];
+    NSMutableArray<NSString *> *backups = [NSMutableArray array];
+    for (NSString *name in
+         [fm contentsOfDirectoryAtPath:self.archiveDirectory
+                                 error:nil] ?: @[]) {
+        if (![name hasPrefix:prefix] ||
+            ![name hasSuffix:@".commit-backup"]) {
+            continue;
+        }
+        NSString *middle = [name substringWithRange:NSMakeRange(
+            prefix.length,
+            name.length - prefix.length -
+                @".commit-backup".length)];
+        if ([[NSUUID alloc] initWithUUIDString:middle]) {
+            [backups addObject:name];
+        }
+    }
+    if (!backups.count) {
+        return;
+    }
+    int rootFd = open(self.archiveDirectory.fileSystemRepresentation,
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                          O_CLOEXEC);
+    if (rootFd < 0) {
+        return;
+    }
+    NSString *slotPath =
+        [self.archiveDirectory stringByAppendingPathComponent:slot];
+    NSString *indexSHA = LCUpdaterNormalizedDeclaredSHA256(
+        [self indexEntryForFileName:slot][@"actualSHA256"]);
+    NSString *slotSHA = [self SHA256OfContainedFileAtPath:slotPath];
+    for (NSString *name in backups) {
+        NSString *backupPath = [self.archiveDirectory
+            stringByAppendingPathComponent:name];
+        struct stat backupInfo;
+        if (lstat(backupPath.fileSystemRepresentation,
+                  &backupInfo) != 0 ||
+            !S_ISREG(backupInfo.st_mode)) {
+            continue;
+        }
+        if (indexSHA.length && slotSHA.length &&
+            [slotSHA caseInsensitiveCompare:indexSHA] ==
+                NSOrderedSame) {
+            // Commit landed; only backup cleanup was lost.
+            struct stat now;
+            if (lstat(backupPath.fileSystemRepresentation,
+                      &now) == 0 &&
+                now.st_dev == backupInfo.st_dev &&
+                now.st_ino == backupInfo.st_ino) {
+                unlinkat(rootFd, name.fileSystemRepresentation, 0);
+                LCUpdaterArchiveStoreSyncFD(rootFd);
+            }
+            continue;
+        }
+        NSString *backupSHA =
+            [self SHA256OfContainedFileAtPath:backupPath];
+        BOOL backupIsIndexed = backupSHA.length &&
+            (!indexSHA.length ||
+             [backupSHA caseInsensitiveCompare:indexSHA] ==
+                 NSOrderedSame);
+        if (backupIsIndexed &&
+            renameat(rootFd, name.fileSystemRepresentation,
+                     rootFd, slot.fileSystemRepresentation) == 0) {
+            LCUpdaterArchiveStoreSyncFD(rootFd);
+            slotSHA = backupSHA;
+            NSLog(@"LCAppUpdater archive commit recovered: %@",
+                  slot);
+        }
+    }
+    close(rootFd);
+}
+
 - (LCUpdaterArchiveLookupResult *)lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
                                                       expectedSize:(NSNumber *)expectedSize
                                                     expectedSHA256:(NSString *)expectedSHA256 {
@@ -698,6 +789,7 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     if (slot.length == 0) {
         return result;
     }
+    [self recoverCommitBackupForSlot:slot];
     NSDictionary *rawRecord = [self indexEntryForFileName:slot];
     LCUpdaterArchiveProvenanceMatch match =
         LCUpdaterCompareArchiveRecord(rawRecord, identity, slot);
@@ -811,6 +903,25 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
                 declaredSHA256:(NSString *)declaredSHA256
                      finalURL:(NSURL **)outFinalURL
                         error:(NSError **)error {
+    // Serialized with commit-backup recovery: recovery
+    // judging a live commit's backup would delete it
+    // (pre-rename) or restore over it (post-rename).
+    @synchronized (self) {
+        return [self commitStagedFileAtPathLocked:stagedPath
+                                         identity:identity
+                                     declaredSize:declaredSize
+                                   declaredSHA256:declaredSHA256
+                                        finalURL:outFinalURL
+                                           error:error];
+    }
+}
+
+- (BOOL)commitStagedFileAtPathLocked:(NSString *)stagedPath
+                            identity:(LCUpdaterArchiveIdentity *)identity
+                        declaredSize:(NSNumber *)declaredSize
+                      declaredSHA256:(NSString *)declaredSHA256
+                           finalURL:(NSURL **)outFinalURL
+                              error:(NSError **)error {
     if (error) {
         *error = nil;
     }
@@ -993,11 +1104,13 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         }
         return NO;
     }
+    [self recoverCommitBackupForSlot:slot];
     struct stat existing;
     memset(&existing, 0, sizeof(existing));
-    if (fstatat(rootFd, slot.fileSystemRepresentation,
-                &existing, AT_SYMLINK_NOFOLLOW) == 0 &&
-        !S_ISREG(existing.st_mode)) {
+    BOOL existingIsFile =
+        fstatat(rootFd, slot.fileSystemRepresentation,
+                &existing, AT_SYMLINK_NOFOLLOW) == 0;
+    if (existingIsFile && !S_ISREG(existing.st_mode)) {
         // A symlink/directory planted at the slot: rename
         // would replace the entry itself, but refuse
         // rather than publish over a planted entry.
@@ -1035,9 +1148,75 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         }
         return NO;
     }
+    // Atomicity: rename-over destroys the old slot before
+    // the index record lands, so any failure after it
+    // (verify, directory sync, index write, crash) lost
+    // the previously archived IPA. Hardlink the old slot
+    // aside first and keep it until the new record is
+    // proven landed; recoverCommitBackupForSlot: settles
+    // a crash in between. No backup, no publish.
+    NSDictionary *oldIndexEntry =
+        [self indexEntryForFileName:slot];
+    NSString *commitBackupName = nil;
+    if (existingIsFile) {
+        commitBackupName = [NSString stringWithFormat:
+            @"%@.%@.commit-backup", slot,
+            NSUUID.UUID.UUIDString];
+        if (linkat(rootFd, slot.fileSystemRepresentation,
+                   rootFd, commitBackupName.fileSystemRepresentation,
+                   0) != 0 ||
+            !LCUpdaterArchiveStoreSyncFD(rootFd)) {
+            unlinkat(rootFd,
+                     commitBackupName.fileSystemRepresentation, 0);
+            if (!parentIsRoot) { close(parentFd); }
+            close(rootFd);
+            if (error) {
+                *error = LCUpdaterArchiveStoreError(
+                    @"archive commit could not preserve the previous archive");
+            }
+            return NO;
+        }
+    }
+    // Restore helper for every post-rename failure: put the
+    // old slot back (or drop the new one when there was no
+    // old), sync, and optionally restore the old record.
+    BOOL (^restorePreviousSlot)(BOOL) = ^BOOL(BOOL restoreIndex) {
+        BOOL restored = YES;
+        if (commitBackupName.length) {
+            restored = renameat(
+                rootFd, commitBackupName.fileSystemRepresentation,
+                rootFd, slot.fileSystemRepresentation) == 0;
+        } else {
+            struct stat current;
+            memset(&current, 0, sizeof(current));
+            if (fstatat(rootFd, slot.fileSystemRepresentation,
+                        &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+                current.st_dev == info.st_dev &&
+                current.st_ino == info.st_ino) {
+                restored = unlinkat(
+                    rootFd, slot.fileSystemRepresentation, 0) == 0;
+            }
+        }
+        if (restored) {
+            restored = LCUpdaterArchiveStoreSyncFD(rootFd);
+        }
+        if (restoreIndex) {
+            if (oldIndexEntry) {
+                [self putIndexEntry:oldIndexEntry freshURLs:NO];
+            } else {
+                [self removeIndexEntryForFileName:slot];
+            }
+        }
+        return restored;
+    };
     if (renameat(parentFd, leaf.fileSystemRepresentation,
                  rootFd, slot.fileSystemRepresentation) != 0) {
         int savedErrno = errno;
+        if (commitBackupName.length) {
+            unlinkat(rootFd,
+                     commitBackupName.fileSystemRepresentation, 0);
+            LCUpdaterArchiveStoreSyncFD(rootFd);
+        }
         if (!parentIsRoot) { close(parentFd); }
         close(rootFd);
         if (error) {
@@ -1047,10 +1226,23 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     }
     // Sync the source directory so the staged name's
     // removal is durable with the rename; the destination
-    // directory is synced below, before indexing.
+    // directory is synced below, before indexing. A failed
+    // directory sync is a failed commit, not a footnote:
+    // the rename may not survive power loss while the
+    // index record does.
+    BOOL parentSynced = YES;
     if (!parentIsRoot) {
-        LCUpdaterArchiveStoreSyncFD(parentFd);
+        parentSynced = LCUpdaterArchiveStoreSyncFD(parentFd);
         close(parentFd);
+    }
+    if (!parentSynced) {
+        restorePreviousSlot(NO);
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreError(
+                @"archive directory could not be synced to disk");
+        }
+        return NO;
     }
     // The published entry must be the hashed inode. If a
     // swap landed between the recheck and the rename,
@@ -1075,16 +1267,7 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         published.st_mtimespec.tv_nsec ==
             hashedStat.st_mtimespec.tv_nsec;
     if (!publishedIsHashed) {
-        struct stat trashCheck;
-        memset(&trashCheck, 0, sizeof(trashCheck));
-        if (fstatat(rootFd, slot.fileSystemRepresentation,
-                    &trashCheck, AT_SYMLINK_NOFOLLOW) == 0 &&
-            trashCheck.st_dev == published.st_dev &&
-            trashCheck.st_ino == published.st_ino &&
-            !(trashCheck.st_dev == info.st_dev &&
-              trashCheck.st_ino == info.st_ino)) {
-            unlinkat(rootFd, slot.fileSystemRepresentation, 0);
-        }
+        restorePreviousSlot(NO);
         close(rootFd);
         if (error) {
             *error = LCUpdaterArchiveStoreError(@"published archive failed verification and was discarded");
@@ -1128,28 +1311,21 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         publishedAfter.st_mtimespec.tv_nsec ==
             hashedStat.st_mtimespec.tv_nsec;
     if (publishedFd >= 0) { close(publishedFd); }
-    if (publishedStillHashed) {
-        // Directory sync is best-effort: Darwin may refuse
-        // sync on a read-only directory fd. Never delete a
-        // verified published archive over it.
+    // Directory sync is mandatory before indexing: a record
+    // that survives power loss naming a rename that did
+    // not is a verified index entry for vanished bytes.
+    BOOL rootSynced = publishedStillHashed &&
         LCUpdaterArchiveStoreSyncFD(rootFd);
-    }
-    if (!publishedStillHashed) {
-        struct stat trashCheck;
-        memset(&trashCheck, 0, sizeof(trashCheck));
-        if (fstatat(rootFd, slot.fileSystemRepresentation,
-                    &trashCheck, AT_SYMLINK_NOFOLLOW) == 0 &&
-            trashCheck.st_dev == info.st_dev &&
-            trashCheck.st_ino == info.st_ino) {
-            unlinkat(rootFd, slot.fileSystemRepresentation, 0);
-        }
+    if (!publishedStillHashed || !rootSynced) {
+        restorePreviousSlot(NO);
         close(rootFd);
         if (error) {
-            *error = LCUpdaterArchiveStoreError(@"published archive failed verification and was discarded");
+            *error = LCUpdaterArchiveStoreError(publishedStillHashed
+                ? @"archive directory could not be synced to disk"
+                : @"published archive failed verification and was discarded");
         }
         return NO;
     }
-    close(rootFd);
     LCUpdaterArchiveRecord *record = [[LCUpdaterArchiveRecord alloc] init];
     record.schemaVersion = LCUpdaterArchiveProvenanceSchemaVersion;
     record.file = slot;
@@ -1191,28 +1367,27 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     if (!landedSHA.length ||
         [landedSHA caseInsensitiveCompare:actualSHA] !=
             NSOrderedSame) {
-        int rollbackFd = open(
-            self.archiveDirectory.fileSystemRepresentation,
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (rollbackFd >= 0) {
-            struct stat current;
-            memset(&current, 0, sizeof(current));
-            if (fstatat(rollbackFd, slot.fileSystemRepresentation,
-                        &current, AT_SYMLINK_NOFOLLOW) == 0 &&
-                current.st_dev == info.st_dev &&
-                current.st_ino == info.st_ino) {
-                unlinkat(rollbackFd,
-                         slot.fileSystemRepresentation, 0);
-                LCUpdaterArchiveStoreSyncFD(rollbackFd);
-            }
-            close(rollbackFd);
-        }
+        restorePreviousSlot(YES);
+        close(rootFd);
         if (error) {
             *error = LCUpdaterArchiveStoreError(
                 @"archive index write did not land; commit rolled back");
         }
         return NO;
     }
+    // Record landed for these bytes: the old slot backup
+    // can go. Cleanup failure only leaves residue the
+    // recovery pass deletes (index already matches slot).
+    if (commitBackupName.length) {
+        if (unlinkat(rootFd,
+                     commitBackupName.fileSystemRepresentation,
+                     0) != 0 ||
+            !LCUpdaterArchiveStoreSyncFD(rootFd)) {
+            NSLog(@"LCAppUpdater archive commit backup cleanup "
+                  @"deferred: %@", slot);
+        }
+    }
+    close(rootFd);
     if (outFinalURL) {
         *outFinalURL = [NSURL fileURLWithPath:destination];
     }

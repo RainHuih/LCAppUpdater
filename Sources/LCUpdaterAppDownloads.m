@@ -6668,6 +6668,13 @@ didReceiveResponse:(NSURLResponse *)response
                     (int64_t)data.length;
                 [strongSelf->_cacheLock unlock];
             }
+            if (failure) {
+                // Synchronous record first: completion drains
+                // the write queue, so this flag is guaranteed
+                // visible there even when the async hop below
+                // lands after the completion block.
+                context.writeFailed = YES;
+            }
             if (failure && strongSelf) {
                 LCUpdaterLog(
                     @"Download range write failed: %@ (%@)",
@@ -6744,6 +6751,13 @@ didReceiveResponse:(NSURLResponse *)response
     if (context.generation != download.multiGeneration ||
         download.state != LCUpdaterAppDownloadStateDownloading) {
         return; // paused/cancelled/fell back meanwhile
+    }
+    if (context.writeFailed && !download.finishError) {
+        // Drained above, so the write queue's synchronous
+        // failure record is final here — never mark this
+        // chunk complete on reserved-but-unwritten bytes.
+        download.finishError = LCUpdaterDownloadErrorWithKey(
+            @"Could not save the downloaded IPA file.", nil);
     }
     if (download.finishError) {
         NSError *failure = download.finishError;
@@ -6918,7 +6932,19 @@ didReceiveResponse:(NSURLResponse *)response
             // Probe pause: nothing downloaded yet, resume re-probes.
             // Chunk pause: partial file + completed indices persist.
             BOOL hadChunks = download.multiTotalBytes > 0;
+            BOOL chunkWriteFailed = NO;
+            for (LCUpdaterRangeTaskContext *active in
+                 download.multiActiveChunks.allValues) {
+                chunkWriteFailed =
+                    chunkWriteFailed || active.writeFailed;
+            }
             [self stopMultiTasksForDownload:download];
+            if (chunkWriteFailed) {
+                // The failed chunk was never marked complete,
+                // so resume re-fetches it; its finishError
+                // must not fail the resumed download later.
+                download.finishError = nil;
+            }
             download.pauseRequested = NO;
             download.state = LCUpdaterAppDownloadStatePaused;
             download.speedBytesPerSecond = 0;
@@ -7484,11 +7510,42 @@ didReceiveResponse:(NSURLResponse *)response
     if (key.length == 0 || !download.resumeFileName.length) {
         return;
     }
-    @try { [download.multiHandle synchronizeFile]; }
-    @catch (__unused NSException *e) {}
+    // Durability before journaling completed chunks. The
+    // pause path stops tasks (closing multiHandle) before
+    // calling here, so synchronizeFile on the nil handle
+    // silently did nothing and the journal claimed chunks
+    // a power loss could zero. Sync by fd instead —
+    // reopening the partial no-follow when the handle is
+    // already closed — and journal no completed chunks
+    // when the sync fails (resume re-fetches them).
+    BOOL partialSynced = NO;
+    if (download.multiPartialPath.length) {
+        int partialFd = download.multiHandle
+            ? download.multiHandle.fileDescriptor
+            : open(download.multiPartialPath.fileSystemRepresentation,
+                   O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (partialFd >= 0) {
+#if defined(F_FULLFSYNC)
+            partialSynced = fcntl(partialFd, F_FULLFSYNC) == 0;
+#endif
+            if (!partialSynced) {
+                partialSynced = fsync(partialFd) == 0;
+            }
+            if (!download.multiHandle) {
+                close(partialFd);
+            }
+        }
+    }
+    if (!partialSynced) {
+        LCUpdaterLog(@"Download multi partial sync failed, "
+                     @"journaling no completed chunks: %@",
+                     download.appName);
+    }
     NSMutableDictionary *map = [[[NSUserDefaults standardUserDefaults] dictionaryForKey:LCUpdaterAppDownloadResumeMapDefaultsKey] ?: @{} mutableCopy];
-    NSMutableArray<NSNumber *> *completed =
-        [download.multiCompletedChunks.allObjects mutableCopy] ?: [NSMutableArray array];
+    NSMutableArray<NSNumber *> *completed = partialSynced
+        ? ([download.multiCompletedChunks.allObjects mutableCopy]
+               ?: [NSMutableArray array])
+        : [NSMutableArray array];
     [completed sortUsingSelector:@selector(compare:)];
     map[key] = @{
         @"file": download.resumeFileName,
@@ -7507,7 +7564,7 @@ didReceiveResponse:(NSURLResponse *)response
         @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
         @"size": LCUpdaterNormalizedDeclaredSize(download.expectedSize) ?: [NSNull null],
         @"sha256": LCUpdaterNormalizedDeclaredSHA256(download.expectedSHA256) ?: @"",
-        @"received": @(download.receivedBytes),
+        @"received": @(partialSynced ? download.receivedBytes : 0),
         @"multi": @{
             @"total": @(download.multiTotalBytes),
             @"chunkBytes": @(LCUpdaterRangeDownloadChunkBytes),
@@ -7987,12 +8044,14 @@ didFinishDownloadingToURL:(NSURL *)location {
         download.finishError = LCUpdaterDownloadErrorWithKey(@"Download unavailable", nil);
         return NO;
     }
-    NSString *staged = [[dir stringByAppendingPathComponent:fileName] stringByAppendingString:@".part"];
-    // Same version re-downloaded (e.g. re-tagged): the old staging
-    // file, if any, is replaced.
-    if (LCUpdaterPathIsContainedInDirectory(staged, dir, YES)) {
-        LCUpdaterRemoveContainedRegularFile(staged, dir, nil);
-    }
+    // Unique staging name per download: the deterministic
+    // "<slot>.part" let two downloads of one slot (re-tag,
+    // second source) delete/replace each other's staged
+    // file, and the first verification then committed the
+    // second download's bytes under its own identity.
+    NSString *staged = [[dir stringByAppendingPathComponent:fileName]
+        stringByAppendingFormat:@".%@.part",
+            NSUUID.UUID.UUIDString];
     NSError *moveError = nil;
     if (![fm moveItemAtPath:path toPath:staged error:&moveError]) {
         LCUpdaterLog(@"Download stage move failed: %@ (%@)",

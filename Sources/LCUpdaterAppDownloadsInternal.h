@@ -97,6 +97,11 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @property (nonatomic, assign) NSInteger statusCode;
 @property (nonatomic, assign) BOOL responseValid;
 @property (nonatomic, assign) BOOL overflow;
+/// Set synchronously on the write queue when a chunk write
+/// fails (atomic: read on the manager queue after draining
+/// writes). The async finishError hop alone raced task
+/// completion, which could mark the chunk complete first.
+@property (atomic, assign) BOOL writeFailed;
 /// Probe outcome, recorded at response time.
 @property (nonatomic, assign) LCUpdaterRangeProbeDecision probeDecision;
 @property (nonatomic, assign) int64_t probeTotalBytes;
