@@ -13076,6 +13076,8 @@ static NSString *LCUpdaterToastDisplayText(NSString *text) {
                 @"Public Gist copy found",
             @"Multiple cloud sync copies were found. The most recently updated private copy is used.":
                 @"Multiple sync copies",
+            @"Multiple cloud sync copies were found. This device keeps using its current copy and has not deleted the others, which may include a public copy. Enable Cloud Sync again with your sync password to merge them, delete the other LCAppUpdater sync Gists in GitHub, or change the sync password, reset, or delete the cloud copy to remove them.":
+                @"Multiple sync copies · kept current",
             @"The sync key could not be saved in the Keychain. It is kept in memory only, so you will need your password after restarting the app.":
                 @"Key in memory only",
             @"Cloud Sync is off, but the saved sync key could not be removed from the Keychain.":

@@ -363,6 +363,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Sync failed": @"同步失败",
             @"Public Gist copy found": @"发现公开 Gist 副本",
             @"Multiple sync copies": @"多个同步副本",
+            @"Multiple sync copies · kept current": @"多个同步副本 · 保留当前",
             @"Key in memory only": @"密钥仅存内存",
             @"Off · key kept": @"已关 · 密钥保留",
             @"Cloud copy not found": @"云端副本未找到",
