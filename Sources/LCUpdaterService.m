@@ -25,6 +25,7 @@
 #import <UIKit/UIKit.h>
 #import <errno.h>
 #import <ImageIO/ImageIO.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 NSString * const LCUpdaterSnapshotDidRefreshNotification =
