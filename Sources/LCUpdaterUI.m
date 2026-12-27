@@ -1710,14 +1710,15 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
 @end
 
 
-/// Compact capsule segmented control for Sort | Layout, shared by the
-/// Update / Installed / Sources toolbars (Hui 2026-12-17): icon-only
-/// segments (sort glyph, current-layout glyph), each opening its
-/// existing UIMenu. No text, so the toolbar row is just count + this
-/// control; accessibility still announces the current values.
+/// Layout toggle for the Installed / Sources toolbars
+/// (Hui 2026-12-27 plan D): one tap switches List/Grid,
+/// glyph shows the current layout. Sort lives in the
+/// Filter/Source menu now; capsule icon count and search
+/// width are unchanged.
 
 @implementation LCUpdaterSortLayoutControl {
     UIButton *_menuButton;
+    void (^_toggleHandler)(void);
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
@@ -1728,20 +1729,28 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
         self.layer.cornerCurve = kCACornerCurveContinuous;
         _menuButton = [LCUpdaterExpandedHitButton buttonWithType:UIButtonTypeSystem];
         _menuButton.translatesAutoresizingMaskIntoConstraints = NO;
-        _menuButton.showsMenuAsPrimaryAction = YES;
+        _menuButton.showsMenuAsPrimaryAction = NO;
+        __weak typeof(self) weakSelf = self;
+        [_menuButton addAction:[UIAction
+            actionWithHandler:^(__unused UIAction *action) {
+                void (^handler)(void) = weakSelf->_toggleHandler;
+                if (handler) {
+                    handler();
+                }
+            }] forControlEvents:UIControlEventTouchUpInside];
         UIButtonConfiguration *config =
             [UIButtonConfiguration plainButtonConfiguration];
         config.background.backgroundColor = [UIColor clearColor];
         config.baseForegroundColor = [UIColor labelColor];
         config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-        config.image = [UIImage systemImageNamed:@"arrow.up.arrow.down"];
+        config.image = [UIImage systemImageNamed:@"list.bullet"];
         config.preferredSymbolConfigurationForImage =
             [UIImageSymbolConfiguration configurationWithPointSize:14
                                                              weight:UIImageSymbolWeightSemibold];
         _menuButton.configuration = config;
-        _menuButton.accessibilityLabel = LCLocalized(@"Sort and Layout");
+        _menuButton.accessibilityLabel = LCLocalized(@"Layout");
         _menuButton.accessibilityHint =
-            LCLocalized(@"Opens sort and layout options");
+            LCLocalized(@"Switches between list and grid");
         [self addSubview:_menuButton];
         [NSLayoutConstraint activateConstraints:@[
             [_menuButton.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
@@ -1754,12 +1763,14 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
     }
     return self;
 }
-- (void)setMenu:(UIMenu *)menu
-      sortValue:(NSString *)sortValue
-    layoutValue:(NSString *)layoutValue {
-    _menuButton.menu = menu;
-    _menuButton.accessibilityValue = LCLocalizedFormat(
-        @"%@, %@", sortValue ?: @"", layoutValue ?: @"");
+- (void)setLayoutSymbol:(NSString *)symbol
+                  value:(NSString *)value
+          toggleHandler:(void (^)(void))handler {
+    _toggleHandler = [handler copy];
+    UIButtonConfiguration *config = _menuButton.configuration;
+    config.image = [UIImage systemImageNamed:symbol];
+    _menuButton.configuration = config;
+    _menuButton.accessibilityValue = value;
 }
 @end
 

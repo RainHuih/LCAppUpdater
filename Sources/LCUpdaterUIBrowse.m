@@ -898,9 +898,10 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _sourceMenuButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [_sourceMenuButton setContentHuggingPriority:UILayoutPriorityRequired
                                         forAxis:UILayoutConstraintAxisHorizontal];
-    _sourceMenuButton.accessibilityLabel = LCLocalized(@"Sources");
+    _sourceMenuButton.accessibilityLabel =
+        LCLocalized(@"Sources and Sort");
     _sourceMenuButton.accessibilityHint =
-        LCLocalized(@"Opens source filter options");
+        LCLocalized(@"Opens source and sort options");
 
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
     _sortSpinner = [[UIActivityIndicatorView alloc]
@@ -1262,53 +1263,20 @@ static NSUInteger LCUpdaterBrowseKeysHash(
 }
 
 - (void)refreshControlMenus {
+    // Plan D: Layout is a one-tap toggle here; Sort moved
+    // into the Source menu (refreshSourceMenu).
     __weak typeof(self) weakSelf = self;
-    NSMutableArray<UIMenuElement *> *layoutActions = [NSMutableArray array];
-    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
-                                     @(LCUpdaterBrowseLayoutGrid)];
-    NSArray<NSString *> *layoutSymbols = @[@"list.bullet",
-                                           @"square.grid.4x3.fill"];
-    for (NSUInteger i = 0; i < layouts.count; i++) {
-        LCUpdaterBrowseLayout layout = (LCUpdaterBrowseLayout)layouts[i].integerValue;
-        UIAction *action = [UIAction actionWithTitle:[self layoutTitle:layout]
-                                               image:[UIImage systemImageNamed:layoutSymbols[i]]
-                                          identifier:nil
-                                             handler:^(__unused UIAction *a) {
-            [weakSelf selectLayout:layout];
-        }];
-        action.state = layout == _layout ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [layoutActions addObject:action];
-    }
-
-    NSMutableArray<UIMenuElement *> *sortActions = [NSMutableArray array];
-    NSArray<NSNumber *> *sorts = @[@(LCUpdaterBrowseSortDefault), @(LCUpdaterBrowseSortRecent),
-                                   @(LCUpdaterBrowseSortName)];
-    NSArray<NSString *> *sortSymbols = @[@"arrow.up.arrow.down", @"clock", @"textformat.abc"];
-    for (NSUInteger i = 0; i < sorts.count; i++) {
-        LCUpdaterBrowseSort sort = (LCUpdaterBrowseSort)sorts[i].integerValue;
-        UIAction *action = [UIAction actionWithTitle:[self sortTitle:sort]
-                                               image:[UIImage systemImageNamed:sortSymbols[i]]
-                                          identifier:nil
-                                             handler:^(__unused UIAction *a) {
-            [weakSelf selectSort:sort];
-        }];
-        action.state = sort == _sort ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [sortActions addObject:action];
-    }
-    UIMenu *sortMenu = [UIMenu menuWithTitle:LCLocalized(@"Sort")
-                                       image:nil identifier:nil
-                                     options:UIMenuOptionsDisplayInline
-                                    children:sortActions];
-    UIMenu *layoutMenu = [UIMenu menuWithTitle:LCLocalized(@"Layout")
-                                         image:nil identifier:nil
-                                       options:UIMenuOptionsDisplayInline
-                                      children:layoutActions];
-    [_sortLayoutControl setMenu:[UIMenu menuWithTitle:@""
-                                             children:@[sortMenu, layoutMenu]]
-                      sortValue:[self sortTitle:_sort]
-                    layoutValue:[self layoutTitle:_layout]];
+    BOOL grid = _layout == LCUpdaterBrowseLayoutGrid;
+    [_sortLayoutControl
+        setLayoutSymbol:grid ? @"square.grid.4x3.fill"
+                             : @"list.bullet"
+                  value:[self layoutTitle:_layout]
+          toggleHandler:^{
+        [weakSelf selectLayout:grid
+            ? LCUpdaterBrowseLayoutList
+            : LCUpdaterBrowseLayoutGrid];
+    }];
 }
-
 /// Large lists recompute async in applyFilter; without
 /// feedback the old surface/order/filter sits ~0.5s
 /// looking like the tap did nothing. Dim + spinner until
@@ -1379,7 +1347,7 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _scrollToTopOnNextReload = YES;
     [self beginAsyncFilterFeedbackIfNeeded];
     [UIView performWithoutAnimation:^{
-        [self refreshControlMenus];
+        [self refreshSourceMenu];
         [self applyFilter];
     }];
 }
@@ -2513,8 +2481,12 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // need a rebuild; anything that alters the rendered
     // menu or button is in the signature.
     NSMutableString *signature = [NSMutableString stringWithFormat:
-        @"%@\n%@\n%@", selectedKey, LCLocalized(@"All"),
-        LCLocalized(@"Sources")];
+        @"%@\n%ld\n%@\n%@\n%@\n%@\n%@\n%@", selectedKey,
+        (long)_sort, LCLocalized(@"All"),
+        LCLocalized(@"Sources"), LCLocalized(@"Sort"),
+        [self sortTitle:LCUpdaterBrowseSortDefault],
+        [self sortTitle:LCUpdaterBrowseSortRecent],
+        [self sortTitle:LCUpdaterBrowseSortName]];
     for (NSDictionary<NSString *, id> *item in _sourceMenuItems) {
         [signature appendFormat:@"\n%@\t%@\t%lu",
             item[@"key"] ?: @"", item[@"title"] ?: @"",
@@ -2550,11 +2522,48 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                                 : UIMenuElementStateOff;
         [actions addObject:action];
     }
-    _sourceMenuButton.menu =
-        [UIMenu menuWithTitle:LCLocalized(@"Sources") children:actions];
-    // Funnel icon only (Hui 2026-12-25方案A): blue tint when
-    // a source filter is active so it is not forgotten.
-    BOOL filtering = selectedKey.length > 0;
+    // Plan D: Sort is data organization like the source
+    // filter, so both live in this menu; Layout got its
+    // own toggle.
+    NSMutableArray<UIMenuElement *> *sortActions =
+        [NSMutableArray array];
+    NSArray<NSNumber *> *sorts = @[
+        @(LCUpdaterBrowseSortDefault),
+        @(LCUpdaterBrowseSortRecent),
+        @(LCUpdaterBrowseSortName)];
+    NSArray<NSString *> *sortSymbols = @[
+        @"arrow.up.arrow.down", @"clock", @"textformat.abc"];
+    for (NSUInteger i = 0; i < sorts.count; i++) {
+        LCUpdaterBrowseSort sort =
+            (LCUpdaterBrowseSort)sorts[i].integerValue;
+        UIAction *action = [UIAction
+            actionWithTitle:[self sortTitle:sort]
+                      image:[UIImage
+                          systemImageNamed:sortSymbols[i]]
+                 identifier:nil
+                    handler:^(__unused UIAction *a) {
+            [weakSelf selectSort:sort];
+        }];
+        action.state = sort == _sort
+            ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [sortActions addObject:action];
+    }
+    UIMenu *sourceMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Sources")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:actions];
+    UIMenu *sortMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Sort")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:sortActions];
+    _sourceMenuButton.menu = [UIMenu menuWithTitle:@""
+        children:@[sourceMenu, sortMenu]];
+    // Funnel icon only: blue tint when a source filter or
+    // a non-default sort is active so neither is forgotten.
+    BOOL filtering = selectedKey.length > 0 ||
+        _sort != LCUpdaterBrowseSortDefault;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
     // Inside the grouped capsule: clear when inactive, blue
@@ -2572,7 +2581,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
                                 weight:UIImageSymbolWeightSemibold]];
     config.contentInsets = NSDirectionalEdgeInsetsMake(4, 6, 4, 6);
     _sourceMenuButton.configuration = config;
-    _sourceMenuButton.accessibilityValue = currentTitle;
+    _sourceMenuButton.accessibilityValue =
+        LCLocalizedFormat(@"%@, %@", currentTitle,
+                          [self sortTitle:_sort]);
 }
 
 - (void)selectSourceKey:(NSString *)key {

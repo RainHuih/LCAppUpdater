@@ -375,9 +375,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     _filterMenuButton.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [_filterMenuButton setContentHuggingPriority:UILayoutPriorityRequired
                                         forAxis:UILayoutConstraintAxisHorizontal];
-    _filterMenuButton.accessibilityLabel = LCLocalized(@"Filter");
+    _filterMenuButton.accessibilityLabel =
+        LCLocalized(@"Filter and Sort");
     _filterMenuButton.accessibilityHint =
-        LCLocalized(@"Opens filter options");
+        LCLocalized(@"Opens filter and sort options");
 
     _sortLayoutControl = [[LCUpdaterSortLayoutControl alloc] init];
 
@@ -1693,15 +1694,17 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // localized titles usually did not change — rebuilding
     // the UIMenu + button configuration was pure churn.
     NSString *signature = [NSString stringWithFormat:
-        @"%ld|%lu|%lu|%lu|%lu|%@|%@|%@|%@|%@",
-        (long)_filter,
+        @"%ld|%d|%lu|%lu|%lu|%lu|%@|%@|%@|%@|%@|%@|%@|%@",
+        (long)_filter, _sortByName,
         (unsigned long)_counts[0], (unsigned long)_counts[1],
         (unsigned long)_counts[2], (unsigned long)_counts[3],
         [self titleForFilter:LCUpdaterInstalledFilterAll],
         [self titleForFilter:LCUpdaterInstalledFilterUpdates],
         [self titleForFilter:LCUpdaterInstalledFilterLatest],
         [self titleForFilter:LCUpdaterInstalledFilterUnmatched],
-        LCLocalized(@"Filter")];
+        LCLocalized(@"Filter"), LCLocalized(@"Sort"),
+        LCLocalized(@"Default Order"),
+        LCLocalized(@"Name A–Z")];
     if (_filterMenuButton.menu && _filterMenuButton.configuration &&
         [signature isEqualToString:_lastFilterMenuSignature]) {
         return;
@@ -1725,10 +1728,56 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                                           : UIMenuElementStateOff;
         [actions addObject:action];
     }
-    _filterMenuButton.menu =
-        [UIMenu menuWithTitle:LCLocalized(@"Filter") children:actions];
-    // Funnel icon only; blue tint when filtering (方案A).
-    BOOL filtering = _filter != LCUpdaterInstalledFilterAll;
+    // Plan D: Sort is data organization like Filter, so
+    // both live in this menu; Layout got its own toggle.
+    NSArray<NSString *> *sortTitles = @[
+        LCLocalized(@"Default Order"),
+        LCLocalized(@"Name A–Z")];
+    NSMutableArray<UIMenuElement *> *sortActions =
+        [NSMutableArray array];
+    for (NSInteger i = 0; i < 2; i++) {
+        BOOL byName = i == 1;
+        UIAction *action = [UIAction
+            actionWithTitle:sortTitles[i]
+                      image:[UIImage systemImageNamed:
+                          byName ? @"textformat.abc"
+                                 : @"arrow.up.arrow.down"]
+                 identifier:nil
+                    handler:^(__unused UIAction *a) {
+            LCUpdaterInstalledViewController *controller =
+                weakSelf;
+            if (controller &&
+                controller->_sortByName != byName) {
+                controller->_sortByName = byName;
+                LCUpdaterLightHaptic();
+                controller->_scrollToTopOnNextReload = YES;
+                [UIView performWithoutAnimation:^{
+                    [controller refreshFilterMenu];
+                    [controller rebuildItems];
+                    [controller reloadContent];
+                }];
+            }
+        }];
+        action.state = _sortByName == byName
+            ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [sortActions addObject:action];
+    }
+    UIMenu *filterMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Filter")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:actions];
+    UIMenu *sortMenu = [UIMenu
+        menuWithTitle:LCLocalized(@"Sort")
+                image:nil identifier:nil
+              options:UIMenuOptionsDisplayInline
+             children:sortActions];
+    _filterMenuButton.menu = [UIMenu menuWithTitle:@""
+        children:@[filterMenu, sortMenu]];
+    // Funnel icon only; blue tint when filter or sort is
+    // non-default so neither is forgotten.
+    BOOL filtering = _filter != LCUpdaterInstalledFilterAll ||
+        _sortByName;
     UIButtonConfiguration *config =
         [UIButtonConfiguration plainButtonConfiguration];
     config.background.backgroundColor = filtering
@@ -1744,7 +1793,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                                 weight:UIImageSymbolWeightSemibold]];
     config.contentInsets = NSDirectionalEdgeInsetsMake(4, 6, 4, 6);
     _filterMenuButton.configuration = config;
-    _filterMenuButton.accessibilityValue = [self titleForFilter:_filter];
+    _filterMenuButton.accessibilityValue =
+        LCLocalizedFormat(@"%@, %@",
+            [self titleForFilter:_filter],
+            sortTitles[_sortByName ? 1 : 0]);
 }
 - (void)showUpdatesFilter {
     if (!self.isViewLoaded) {
@@ -2034,78 +2086,41 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         default: return LCLocalized(@"List");
     }
 }
+- (void)selectLayout:(LCUpdaterBrowseLayout)layout {
+    if (layout == _layout) {
+        return;
+    }
+    _layout = layout;
+    LCUpdaterSaveBrowseLayout(_preferenceStorage, layout);
+    LCUpdaterLightHaptic();
+    _scrollToTopOnNextReload = YES;
+    [UIView performWithoutAnimation:^{
+        [_topCollapser expandAnimated:NO];
+        [self refreshControlMenus];
+        [_collectionView.collectionViewLayout
+            invalidateLayout];
+        // Keep per-surface signatures (see
+        // viewWillAppear): the target surface
+        // repaints only what it missed.
+        [self reloadContent];
+        [_collectionView layoutIfNeeded];
+        [_tableView layoutIfNeeded];
+    }];
+}
 - (void)refreshControlMenus {
+    // Plan D: Layout is a one-tap toggle here; Sort moved
+    // into the Filter menu (refreshFilterMenu).
     __weak typeof(self) weakSelf = self;
-    NSArray<NSString *> *sortTitles = @[LCLocalized(@"Default Order"), LCLocalized(@"Name A–Z")];
-    NSMutableArray<UIMenuElement *> *sortActions = [NSMutableArray array];
-    for (NSInteger i = 0; i < 2; i++) {
-        BOOL byName = i == 1;
-        UIAction *action = [UIAction actionWithTitle:sortTitles[i]
-                                               image:[UIImage systemImageNamed:byName ? @"textformat.abc" : @"arrow.up.arrow.down"]
-                                          identifier:nil
-                                             handler:^(__unused UIAction *a) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller && controller->_sortByName != byName) {
-                controller->_sortByName = byName;
-                LCUpdaterLightHaptic();
-                controller->_scrollToTopOnNextReload = YES;
-                [UIView performWithoutAnimation:^{
-                    [controller refreshControlMenus];
-                    [controller rebuildItems];
-                    [controller reloadContent];
-                }];
-            }
-        }];
-        action.state = _sortByName == byName ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [sortActions addObject:action];
-    }
-
-    NSArray<NSNumber *> *layouts = @[@(LCUpdaterBrowseLayoutList),
-                                     @(LCUpdaterBrowseLayoutGrid)];
-    NSArray<NSString *> *layoutSymbols = @[@"list.bullet",
-                                           @"square.grid.4x3.fill"];
-    NSMutableArray<UIMenuElement *> *layoutActions = [NSMutableArray array];
-    for (NSUInteger i = 0; i < layouts.count; i++) {
-        LCUpdaterBrowseLayout layout = (LCUpdaterBrowseLayout)layouts[i].integerValue;
-        UIAction *action = [UIAction actionWithTitle:[self layoutTitle:layout]
-                                               image:[UIImage systemImageNamed:layoutSymbols[i]]
-                                          identifier:nil
-                                             handler:^(__unused UIAction *a) {
-            LCUpdaterInstalledViewController *controller = weakSelf;
-            if (controller && controller->_layout != layout) {
-                controller->_layout = layout;
-                LCUpdaterSaveBrowseLayout(controller->_preferenceStorage, layout);
-                LCUpdaterLightHaptic();
-                controller->_scrollToTopOnNextReload = YES;
-                [UIView performWithoutAnimation:^{
-                    [controller->_topCollapser expandAnimated:NO];
-                    [controller refreshControlMenus];
-                    [controller->_collectionView.collectionViewLayout
-                        invalidateLayout];
-                    // Keep per-surface signatures (see
-                    // viewWillAppear): the target surface
-                    // repaints only what it missed.
-                    [controller reloadContent];
-                    [controller->_collectionView layoutIfNeeded];
-                    [controller->_tableView layoutIfNeeded];
-                }];
-            }
-        }];
-        action.state = layout == _layout ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [layoutActions addObject:action];
-    }
-    UIMenu *sortMenu = [UIMenu menuWithTitle:LCLocalized(@"Sort")
-                                       image:nil identifier:nil
-                                     options:UIMenuOptionsDisplayInline
-                                    children:sortActions];
-    UIMenu *layoutMenu = [UIMenu menuWithTitle:LCLocalized(@"Layout")
-                                         image:nil identifier:nil
-                                       options:UIMenuOptionsDisplayInline
-                                      children:layoutActions];
-    [_sortLayoutControl setMenu:[UIMenu menuWithTitle:@""
-                                             children:@[sortMenu, layoutMenu]]
-                      sortValue:sortTitles[_sortByName ? 1 : 0]
-                    layoutValue:[self layoutTitle:_layout]];
+    BOOL grid = _layout == LCUpdaterBrowseLayoutGrid;
+    [_sortLayoutControl
+        setLayoutSymbol:grid ? @"square.grid.4x3.fill"
+                             : @"list.bullet"
+                  value:[self layoutTitle:_layout]
+          toggleHandler:^{
+        [weakSelf selectLayout:grid
+            ? LCUpdaterBrowseLayoutList
+            : LCUpdaterBrowseLayoutGrid];
+    }];
 }
 - (void)searchBar:(UISearchBar *)searchBar
     textDidChange:(NSString *)searchText {

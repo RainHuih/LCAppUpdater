@@ -1009,13 +1009,17 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
     NSArray<LCSourceApp *> * _Nullable extraSourceApps,
     LCUpdaterSnapshot * _Nullable snapshot,
     NSString * _Nullable bundleIdentifier);
-/// Single icon button; menu carries Sort + Layout groups
-/// (Hui 2026-12-25: search row space).
+/// Layout toggle icon button (Hui 2026-12-27 plan D):
+/// Layout is display, Filter/Source+Sort are data
+/// organization, so they no longer share a menu. Sort
+/// moved into the Filter/Source menu; this button is a
+/// one-tap List/Grid toggle showing the current layout.
+/// Class name kept to avoid churn at call sites.
 @interface LCUpdaterSortLayoutControl : UIView
 @property (nonatomic, strong, readonly) UIButton *menuButton;
-- (void)setMenu:(nullable UIMenu *)menu
-      sortValue:(nullable NSString *)sortValue
-    layoutValue:(nullable NSString *)layoutValue;
+- (void)setLayoutSymbol:(NSString *)symbol
+                  value:(nullable NSString *)value
+          toggleHandler:(void (^)(void))handler;
 @end
 UIView *LCUpdaterPillRowWithControl(UIScrollView * _Nullable pillScrollView,
                                            LCUpdaterSortLayoutControl * _Nullable control);
