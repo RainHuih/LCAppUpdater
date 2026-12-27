@@ -547,6 +547,12 @@ void LCUpdaterInstallArchivedIPA(
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64;
+    // Last section must scroll clear of the floating tab
+    // capsule (40 + 12 gap + breathing room; Storage
+    // subpage uses the same contentInset pattern).
+    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 64, 0);
+    self.tableView.verticalScrollIndicatorInsets =
+        UIEdgeInsetsMake(0, 0, 64, 0);
     [self reloadFromManager];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsDidChange:) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
 }
@@ -642,7 +648,7 @@ void LCUpdaterInstallArchivedIPA(
         BOOL heightChanged = NO;
         for (UITableViewCell *cell in self.tableView.visibleCells) {
             NSIndexPath *ip = [self.tableView indexPathForCell:cell];
-            if (ip && ip.section == 0 && ip.row < (NSInteger)_downloads.count &&
+            if (ip && ip.section == [self downloadsSection] && ip.row < (NSInteger)_downloads.count &&
                 [cell isKindOfClass:[LCUpdaterDownloadCell class]]) {
                 LCUpdaterDownloadCell *downloadCell = (LCUpdaterDownloadCell *)cell;
                 LCUpdaterAppDownload *download = _downloads[(NSUInteger)ip.row];
@@ -827,33 +833,53 @@ void LCUpdaterInstallArchivedIPA(
     }
     return nil;
 }
+// Section model (relayout 2026-12-27): In Progress only
+// when downloads exist (no empty card), then Downloaded,
+// then Settings (multi-thread/keep), then Clear All at
+// the very bottom (archives only). Indices derive from
+// presence, never hardcoded:
+//   downloads x archives -> sections
+//   0 x 0: Downloaded, Settings
+//   0 x 1: Downloaded, Settings, Clear
+//   1 x 0: In Progress, Downloaded, Settings
+//   1 x 1: In Progress, Downloaded, Settings, Clear
+- (NSInteger)downloadsSection {
+    return _downloads.count > 0 ? 0 : -1;
+}
+- (NSInteger)archivesSection {
+    return _downloads.count > 0 ? 1 : 0;
+}
+- (NSInteger)settingsSection {
+    return [self archivesSection] + 1;
+}
+- (NSInteger)clearSection {
+    return _archives.count > 0 ? [self settingsSection] + 1 : -1;
+}
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    // 0 in progress, 1 archived, 2 clear all (archives
-    // only), last: download settings (multi-thread/keep,
-    // sunk from Settings Plan A).
-    return _archives.count > 0 ? 4 : 3;
+    return [self settingsSection] + 1 +
+        (_archives.count > 0 ? 1 : 0);
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) {
-        return MAX(1, (NSInteger)_downloads.count);
+    if (section == [self downloadsSection]) {
+        return (NSInteger)_downloads.count;
     }
-    if (section == 1) {
+    if (section == [self archivesSection]) {
         return MAX(1, (NSInteger)_archives.count);
     }
-    if (section == (NSInteger)[self numberOfSectionsInTableView:tableView] - 1) {
+    if (section == [self settingsSection]) {
         return 2;
     }
     return 1;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) {
+    if (section == [self downloadsSection]) {
         return LCLocalized(@"In Progress");
     }
-    if (section == 1) {
+    if (section == [self archivesSection]) {
         return LCLocalized(@"Downloaded");
     }
-    if (section == (NSInteger)[self numberOfSectionsInTableView:tableView] - 1) {
-        return LCLocalized(@"Downloads");
+    if (section == [self settingsSection]) {
+        return LCLocalized(@"Settings");
     }
     return nil;
 }
@@ -871,9 +897,13 @@ void LCUpdaterInstallArchivedIPA(
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForHeaderInSection:(NSInteger)section {
-    return [self tableView:tableView
-        titleForHeaderInSection:section].length
-        ? UITableViewAutomaticDimension : 8;
+    if ([self tableView:tableView
+            titleForHeaderInSection:section].length) {
+        return UITableViewAutomaticDimension;
+    }
+    // Clear All is a destructive outlier: 32 of air above
+    // it separates it from Settings (spacing scale).
+    return section == [self clearSection] ? 32 : 8;
 }
 - (CGFloat)tableView:(UITableView *)tableView
     heightForFooterInSection:(NSInteger)section {
@@ -882,7 +912,7 @@ void LCUpdaterInstallArchivedIPA(
         ? UITableViewAutomaticDimension : 2;
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 1 && _archives.count > 0) {
+    if (section == [self archivesSection] && _archives.count > 0) {
         // Sum the archives already scanned for the rows;
         // totalArchivedBytes re-scans the directory (queue
         // sync + stat per file) on every footer query.
@@ -902,8 +932,7 @@ void LCUpdaterInstallArchivedIPA(
     return nil;
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section ==
-        (NSInteger)[self numberOfSectionsInTableView:tableView] - 1) {
+    if (indexPath.section == [self settingsSection]) {
         BOOL multi = indexPath.row == 0;
         UITableViewCell *cell = [tableView
             dequeueReusableCellWithIdentifier:
@@ -949,19 +978,14 @@ void LCUpdaterInstallArchivedIPA(
         }
         return cell;
     }
-    if (indexPath.section == 0) {
-        if (_downloads.count == 0) {
-            LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
-            [empty configureSymbol:@"arrow.down.circle" title:LCLocalized(@"No downloads in progress") detail:nil actionTitle:nil];
-            return empty;
-        }
+    if (indexPath.section == [self downloadsSection]) {
         LCUpdaterDownloadCell *cell = [tableView dequeueReusableCellWithIdentifier:@"download" forIndexPath:indexPath];
         LCUpdaterAppDownload *download = _downloads[indexPath.row];
         [cell configureWithDownload:download];
         [self bindHandlersForDownloadCell:cell download:download];
         return cell;
     }
-    if (indexPath.section == 1) {
+    if (indexPath.section == [self archivesSection]) {
         if (_archives.count == 0) {
             LCUpdaterEmptyCell *empty = [tableView dequeueReusableCellWithIdentifier:@"empty" forIndexPath:indexPath];
             [empty configureSymbol:@"tray.and.arrow.down" title:LCLocalized(@"No Downloaded IPAs") detail:nil actionTitle:nil];
@@ -1052,6 +1076,62 @@ void LCUpdaterInstallArchivedIPA(
         [accessible addObjectsFromArray:meta];
         cell.accessibilityLabel =
             [accessible componentsJoinedByString:@", "];
+        // Tighter archive row (relayout): 48 icon via the
+        // installed-list variant, 4pt text-stack gaps,
+        // 8pt vertical padding, compact 56x24 Install
+        // pill. The shared cell's stack/constraints are
+        // reached by guarded traversal so Browse/Installed
+        // rows keep their settled metrics; this table's
+        // cells never serve another list.
+        [cell applyInstalledListStyle:YES];
+        // Variant title is regular; archive rows keep
+        // the semibold title from the screenshot design.
+        cell.titleLabel.font =
+            LCScaledFont(16, UIFontWeightSemibold);
+        UIView *titleRow = cell.titleLabel.superview;
+        UIView *textStack = titleRow.superview;
+        if ([textStack isKindOfClass:[UIStackView class]]) {
+            ((UIStackView *)textStack).spacing = 4;
+            for (NSLayoutConstraint *constraint in
+                 cell.contentView.constraints) {
+                BOOL involvesText =
+                    constraint.firstItem == textStack ||
+                    constraint.secondItem == textStack;
+                BOOL involvesIcon =
+                    constraint.firstItem == cell.iconView ||
+                    constraint.secondItem == cell.iconView;
+                if (!involvesText && !involvesIcon) {
+                    continue;
+                }
+                if (constraint.firstAttribute ==
+                        NSLayoutAttributeTop &&
+                    constraint.relation ==
+                        NSLayoutRelationGreaterThanOrEqual) {
+                    constraint.constant = 8;
+                } else if (constraint.firstAttribute ==
+                               NSLayoutAttributeBottom &&
+                           constraint.relation ==
+                               NSLayoutRelationLessThanOrEqual) {
+                    constraint.constant = -8;
+                }
+            }
+        }
+        for (NSLayoutConstraint *constraint in
+             cell.actionButton.constraints) {
+            if (constraint.firstItem != cell.actionButton) {
+                continue;
+            }
+            if (constraint.firstAttribute ==
+                NSLayoutAttributeWidth) {
+                constraint.constant = 56;
+            } else if (constraint.firstAttribute ==
+                       NSLayoutAttributeHeight) {
+                constraint.constant = 24;
+            }
+        }
+        cell.actionButton.layer.cornerRadius = 12;
+        cell.actionButton.titleLabel.font =
+            LCScaledFont(12, UIFontWeightSemibold);
         __weak typeof(self) weakSelf = self;
         cell.actionHandler = ^{
             LCUpdaterDownloadsViewController *controller = weakSelf;
@@ -1077,17 +1157,17 @@ void LCUpdaterInstallArchivedIPA(
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
     // Swipe to delete an archived IPA (the in-progress rows have their
     // own Cancel button; the Clear All row is not deletable).
-    return indexPath.section == 1 && _archives.count > 0;
+    return indexPath.section == [self archivesSection] && _archives.count > 0;
 }
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (editingStyle != UITableViewCellEditingStyleDelete || indexPath.section != 1 || indexPath.row >= (NSInteger)_archives.count) {
+    if (editingStyle != UITableViewCellEditingStyleDelete || indexPath.section != [self archivesSection] || indexPath.row >= (NSInteger)_archives.count) {
         return;
     }
     LCUpdaterArchivedIPA *archived = _archives[indexPath.row];
     [self deleteArchivedIPA:archived];
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section != 1 || indexPath.row >= (NSInteger)_archives.count) {
+    if (indexPath.section != [self archivesSection] || indexPath.row >= (NSInteger)_archives.count) {
         return nil;
     }
     LCUpdaterArchivedIPA *archived = _archives[indexPath.row];
@@ -1117,7 +1197,7 @@ void LCUpdaterInstallArchivedIPA(
     return config;
 }
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath point:(CGPoint)point {
-    if (indexPath.section != 1 || indexPath.row >= (NSInteger)_archives.count) {
+    if (indexPath.section != [self archivesSection] || indexPath.row >= (NSInteger)_archives.count) {
         return nil;
     }
     LCUpdaterArchivedIPA *archived = _archives[indexPath.row];
@@ -1245,13 +1325,11 @@ void LCUpdaterInstallArchivedIPA(
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSInteger settingsSection =
-        (NSInteger)[self numberOfSectionsInTableView:tableView] - 1;
-    if (indexPath.section == settingsSection) {
+    if (indexPath.section == [self settingsSection]) {
         if (indexPath.row == 1) { [self pickArchiveKeepCount]; }
         return;
     }
-    if (indexPath.section == 2 && _archives.count > 0) {
+    if (indexPath.section == [self clearSection]) {
         [self confirmClearAll];
     }
 }
