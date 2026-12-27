@@ -1733,7 +1733,9 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
         __weak typeof(self) weakSelf = self;
         [_menuButton addAction:[UIAction
             actionWithHandler:^(__unused UIAction *action) {
-                void (^handler)(void) = weakSelf->_toggleHandler;
+                LCUpdaterSortLayoutControl *strongSelf = weakSelf;
+                void (^handler)(void) =
+                    strongSelf ? strongSelf->_toggleHandler : nil;
                 if (handler) {
                     handler();
                 }
