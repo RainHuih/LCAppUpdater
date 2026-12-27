@@ -704,6 +704,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Tweaks imported and signed: %lu": @"已导入并签名的插件：%lu",
             @"Tweaks Inside": @"包含插件",
             @"Tweaks signed: %lu": @"已签名的插件：%lu",
+            @"Tweaks signed: %lu · skipped: %lu": @"已签名的插件：%lu · 已跳过：%lu",
             @"Tweaks updated and signed: %lu.": @"已更新并签名的插件：%lu。",
             @"Tweaks: %lu": @"插件：%lu",
             @"Type": @"类型",
