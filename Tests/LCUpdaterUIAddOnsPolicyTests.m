@@ -74,26 +74,6 @@ int main(void) {
               "registration failure keeps overlay");
         CHECK(!LCUpdaterHostTabSuppressesOverlay(NO, NO),
               "old LC keeps overlay");
-        CHECK(([LCUpdaterHiddenTabsByApplying(YES, @[@"apps"])
-                  isEqualToArray:
-                      @[@"apps", @"sources", @"tweaks"]]),
-              "hide merges keeping user tabs");
-        CHECK(([LCUpdaterHiddenTabsByApplying(
-                  YES, @[@"tweaks", @"sources", @"tweaks"])
-                  isEqualToArray:@[@"tweaks", @"sources"]]),
-              "hide dedupes");
-        CHECK(([LCUpdaterHiddenTabsByApplying(
-                  NO, @[@"apps", @"sources", @"tweaks"])
-                  isEqualToArray:@[@"apps"]]),
-              "unhide removes only ours");
-        CHECK(([LCUpdaterHiddenTabsByApplying(NO, nil)
-                  isEqualToArray:@[]]),
-              "unhide nil empty");
-        CHECK(([LCUpdaterHiddenTabsByApplying(
-                  YES, @[@1, @"apps"])
-                  isEqualToArray:
-                      @[@"apps", @"sources", @"tweaks"]]),
-              "hide drops non-strings");
         CHECK(LCUpdaterRelativePathIsSelfPluginCopy(
                   @"LCAppUpdater.dylib"),
               "self root copy");

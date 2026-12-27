@@ -2149,10 +2149,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         return [NSIndexPath indexPathForRow:row inSection:section];
     }
     if (_settingsPage == 2) {
-        // Language / Entry Mode (old LC) or Hide host
-        // tabs (new LC): the two never show together.
-        section = (row == 0) ? 11
-            : LCUpdaterHostTabRegistered() ? 15 : 13;
+        // Language only (new LC; tab visibility is the
+        // host's native Tab Bar settings) / + Entry Mode
+        // (old LC).
+        section = (row == 0) ? 11 : 13;
         return [NSIndexPath indexPathForRow:0 inSection:section];
     }
     if (_settingsPage == 3) {
@@ -2220,7 +2220,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [LCUpdaterSelfUpdate sharedUpdater].latestInfo;
         return 2 + ((info.isNewer && info.notes.length) ? 1 : 0);
     }
-    if (_settingsPage == 2) return 2;
+    if (_settingsPage == 2)
+        return LCUpdaterHostTabRegistered() ? 1 : 2;
     if (_settingsPage == 3) return 3;
     if (_settingsPage == 4) return 6;
     if (_settingsPage == 5) return 3;
@@ -2246,8 +2247,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (_settingsPage == 4 && _rateLimitText.length)
         return _rateLimitText;
-    if (_settingsPage == 2 && LCUpdaterHostTabRegistered())
-        return LCLocalized(@"Takes effect after restarting LiveContainer.");
     return nil;
 }
 - (CGFloat)tableView:(UITableView *)tableView heightForHeaderInSection:(NSInteger)section {
@@ -2563,22 +2562,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
-    if (indexPath.section == 15) {
-        // New LC only (row exists only then): opt-in hide
-        // of the host Sources/Tweaks tabs.
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"hidehosttabs"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"hidehosttabs"];
-        }
-        [self styleSettingsCell:cell];
-        [self setSettingsRowIcon:cell symbol:@"eye.slash" tint:[UIColor systemBlueColor]];
-        cell.textLabel.text = LCLocalized(@"Hide Sources & Tweaks Tabs");
-        LCSettingsSwitchInCell(cell, nil, self,
-            @selector(hideHostTabsToggled:),
-            LCUpdaterHideHostTabsEnabled(),
-            LCLocalized(@"Hide Sources & Tweaks Tabs"));
-        return cell;
-    }
     if (indexPath.section == 13) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"entrymode"];
         if (!cell) {
@@ -2871,10 +2854,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }
     if (indexPath.section == 3 && indexPath.row == 2) {
         // Multi-thread toggle row: the switch handles it.
-        return;
-    }
-    if (indexPath.section == 15) {
-        // Hide-host-tabs toggle row: switch handles it.
         return;
     }
     if (indexPath.section == 13) {
@@ -3303,23 +3282,6 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     LCUpdaterLightHaptic();
     LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
                                    LCUpdaterToastStyleSuccess);
-}
-- (void)hideHostTabsToggled:(UISwitch *)toggle {
-    LCUpdaterSetHideHostTabsEnabled(toggle.on);
-    // The setter only synchronizes when LCHiddenTabs
-    // actually changed (or on disable); enabling with the
-    // tabs already hidden leaves the switch keys
-    // unflushed, and the restart below would lose them.
-    [[NSUserDefaults standardUserDefaults] synchronize];
-    LCUpdaterLightHaptic();
-    // Tab visibility is read at host launch, so offer the restart
-    // directly instead of a toast the user must act on manually.
-    if (!LCUpdaterShowRestartPrompt(self,
-            LCLocalized(@"Restart LiveContainer to take effect."))) {
-        LCUpdaterShowToastOnController(self,
-            LCLocalized(@"Restart LiveContainer to take effect."),
-            LCUpdaterToastStyleSuccess);
-    }
 }
 - (void)betaChannelToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults] setBool:toggle.on

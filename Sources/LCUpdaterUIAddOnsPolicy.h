@@ -117,17 +117,6 @@ FOUNDATION_EXPORT BOOL LCUpdaterAtomicCopyFile(
 FOUNDATION_EXPORT BOOL LCUpdaterHostTabSuppressesOverlay(
     BOOL helperPresent, BOOL tabRegistered);
 
-/// Host tab-layout hiding (LiveContainer 3.8.17+): the
-/// host persists hidden tab ids in UserDefaults key
-/// LCHiddenTabs (string array; "settings" can never be
-/// hidden). There is no official API, so the opt-in
-/// switch merges/removes exactly our two ids and leaves
-/// every other entry (the user's own hidden tabs) as-is.
-/// Order preserved, duplicates and non-strings dropped.
-FOUNDATION_EXPORT NSArray<NSString *> *
-LCUpdaterHiddenTabsByApplying(BOOL hideSourcesAndTweaks,
-                              NSArray * _Nullable existing);
-
 /// YES for our own dylib copy at either load location:
 /// "LCAppUpdater.dylib" (legacy Tweaks root) or
 /// "UIAddOns/LCAppUpdater.dylib", each with optional

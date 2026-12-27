@@ -20,6 +20,16 @@ BOOL LCUpdaterHostTabRegistered(void);
 /// falls back to presenting the manager sheet).
 BOOL LCUpdaterSelectHostTab(void);
 
+/// YES when the official host tab (LCUITweakHelper,
+/// LiveContainer 3.8.17+) registered successfully. The
+/// Sources overlay is suppressed then; old LC keeps it.
+BOOL LCUpdaterHostTabRegistered(void);
+
+/// Select our official host tab via LCUITabSelection.
+/// NO when unavailable or the user hid the tab (caller
+/// falls back to presenting the manager sheet).
+BOOL LCUpdaterSelectHostTab(void);
+
 /// Select the host Apps tab (close/install handoff from
 /// our official tab). NO when unavailable.
 BOOL LCUpdaterSelectHostAppsTab(void);
@@ -28,13 +38,6 @@ BOOL LCUpdaterSelectHostAppsTab(void);
 /// present), regardless of registration outcome. Gates
 /// new-LC-only settings rows.
 BOOL LCUpdaterHostTabAPIPresent(void);
-
-/// Opt-in: hide the host Sources/Tweaks tabs (new LC).
-/// Persisted by us; applied by merging sources/tweaks
-/// into the host's LCHiddenTabs defaults array. Takes
-/// effect on LiveContainer restart.
-BOOL LCUpdaterHideHostTabsEnabled(void);
-void LCUpdaterSetHideHostTabsEnabled(BOOL enabled);
 
 /// Active foreground window scene, or nil.
 UIWindowScene * _Nullable LCUpdaterActiveScene(void);

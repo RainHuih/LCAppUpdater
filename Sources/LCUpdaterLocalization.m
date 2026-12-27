@@ -672,8 +672,6 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Recent Releases checked: %lu. Asset %@ not found. Check the asset name or repository.": @"已检查的最近 Release：%lu 个，未找到资源 %@。请检查资源名或仓库。",
             @"Rename": @"重命名",
             @"Restart LiveContainer to take effect.": @"请重启 LiveContainer 后生效。",
-            @"Hide Sources & Tweaks Tabs": @"隐藏 Sources 与 Tweaks 标签",
-            @"Takes effect after restarting LiveContainer.": @"重启 LiveContainer 后生效。",
             @"Disable LCAppUpdater?": @"禁用 LCAppUpdater？",
             @"Delete LCAppUpdater?": @"删除 LCAppUpdater？",
             @"This is LCAppUpdater itself. After restarting LiveContainer its Update tab will disappear. Re-enable it in LiveContainer's plugin manager to get it back.": @"这是 LCAppUpdater 本身。重启 LiveContainer 后 Update 标签会消失，需在 LiveContainer 插件管理中重新启用才能恢复。",

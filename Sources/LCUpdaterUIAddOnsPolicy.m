@@ -33,34 +33,6 @@ static BOOL LCPathIsUnderRoot(NSString *path, NSString *root) {
     return [p hasPrefix:[r stringByAppendingString:@"/"]];
 }
 
-NSArray<NSString *> *LCUpdaterHiddenTabsByApplying(
-    BOOL hideSourcesAndTweaks, NSArray *existing) {
-    NSMutableArray<NSString *> *result =
-        [NSMutableArray array];
-    for (id entry in existing ?: @[]) {
-        if (![entry isKindOfClass:[NSString class]]) {
-            continue;
-        }
-        NSString *tabID = entry;
-        if (!hideSourcesAndTweaks &&
-            ([tabID isEqualToString:@"sources"] ||
-             [tabID isEqualToString:@"tweaks"])) {
-            continue;
-        }
-        if (![result containsObject:tabID]) {
-            [result addObject:tabID];
-        }
-    }
-    if (hideSourcesAndTweaks) {
-        for (NSString *tabID in @[@"sources", @"tweaks"]) {
-            if (![result containsObject:tabID]) {
-                [result addObject:tabID];
-            }
-        }
-    }
-    return [result copy];
-}
-
 BOOL LCUpdaterRelativePathIsSelfPluginCopy(
     NSString *relativePath) {
     if (!relativePath.length) {
