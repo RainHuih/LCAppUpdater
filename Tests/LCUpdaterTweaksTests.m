@@ -204,7 +204,7 @@ int main(void) {
               Contains(tweaks,
                   @"extracted.count == 1 ? extracted.firstObject"),
               "matched dylib = name match or sole member");
-        CHECK(Count(tweaks, @"extractedDylibPaths = @[match];") == 2 &&
+        CHECK(Count(tweaks, @"extractedDylibPaths = @[match];") == 3 &&
               !Contains(tweaks, @"extractedDylibPaths = extracted;"),
               "check/prepare keep only the matched dylib");
         CHECK(Contains(install,
