@@ -124,6 +124,18 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo * _Nullable)repo;
 @end
 
+/// Fixed height for app/source rows (44pt tile + 10/10
+/// padding, two single-line labels), mirroring Browse:
+/// self-sizing measurement per row during scroll was
+/// main-thread layout churn. Follows Dynamic Type via the
+/// scaled label fonts; empty/info/manage rows keep
+/// automatic sizing (few rows, multi-line detail).
+static CGFloat LCUpdaterFixedAppRowHeight(void) {
+    CGFloat text = LCScaledFont(16, UIFontWeightSemibold).lineHeight +
+        2 + LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    return ceil(MAX(64, text + 20));
+}
+
 @interface LCUpdaterSourcesViewController : UITableViewController
 - (void)removeSourceFromDisplay:(LCSourceStatus *)status;
 @end
@@ -138,6 +150,14 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
     NSUInteger _manualRefreshGeneration;
     BOOL _provisionalSnapshot;
     NSUInteger _sourcesChangedGeneration;
+    // Snapshot-apply gate state, mirroring Browse.
+    LCUpdaterSnapshot *_pendingSnapshotApply;
+    BOOL _pendingSnapshotProvisional;
+    BOOL _snapshotApplyScheduled;
+    BOOL _applyingPendingSnapshot;
+    NSDate *_lastSnapshotApplyAt;
+    CGFloat _cachedRowHeight;
+    NSString *_cachedRowHeightCategory;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -183,6 +203,32 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 64;
     [self refreshSelfUpdateBanner];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // Deferred snapshot flush on the next runloop turn,
+    // not inside the appearance frame (Browse parity).
+    if (_pendingSnapshotApply && !_snapshotApplyScheduled) {
+        _snapshotApplyScheduled = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterSourcesViewController *controller = weakSelf;
+            if (!controller) { return; }
+            controller->_snapshotApplyScheduled = NO;
+            [controller flushPendingSnapshotApply];
+        });
+    }
+}
+- (CGFloat)fixedRowHeight {
+    NSString *category =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (_cachedRowHeight > 0 &&
+        [category isEqualToString:_cachedRowHeightCategory]) {
+        return _cachedRowHeight;
+    }
+    _cachedRowHeight = LCUpdaterFixedAppRowHeight();
+    _cachedRowHeightCategory = [category copy];
+    return _cachedRowHeight;
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -558,8 +604,118 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
     [self applySnapshot:snapshot provisional:NO];
 }
 
+/// Snapshot-apply gate, mirroring Browse: progressive
+/// publishes during a refresh must not reload this list
+/// mid push/pop, under a pushed detail/modal, off-window
+/// (other tab), mid-scroll, or during a manual refresh;
+/// bursts coalesce to >=400ms, latest snapshot only.
+/// First paint (no snapshot, off-window, no transition)
+/// and the provisional cold paint on a settled visible
+/// page still apply synchronously.
+- (BOOL)snapshotApplyCanRun {
+    return self.isViewLoaded && self.view.window &&
+        LCUpdaterHostIsVisibleTop(self) &&
+        !LCUpdaterHostTransitionCoordinator(self);
+}
+- (void)scheduleSnapshotApplyFlushAfter:(NSTimeInterval)delay {
+    if (_snapshotApplyScheduled) { return; }
+    _snapshotApplyScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterSourcesViewController *controller = weakSelf;
+        if (!controller) { return; }
+        controller->_snapshotApplyScheduled = NO;
+        [controller flushPendingSnapshotApply];
+    });
+}
+- (void)flushPendingSnapshotApply {
+    if (!_pendingSnapshotApply) { return; }
+    if (_manualRefreshInFlight ||
+        self.tableView.isDragging ||
+        self.tableView.isDecelerating ||
+        self.tableView.isTracking) {
+        [self scheduleSnapshotApplyFlushAfter:0.3];
+        return;
+    }
+    if (![self snapshotApplyCanRun]) {
+        // Covered in-window: re-check on a timer (no
+        // appearance hook until uncovered). Off-window
+        // waits for viewDidAppear.
+        if (self.isViewLoaded && self.view.window) {
+            [self scheduleSnapshotApplyFlushAfter:0.45];
+        }
+        return;
+    }
+    NSTimeInterval since = _lastSnapshotApplyAt
+        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    if (since < 0.4 && !_pendingSnapshotProvisional) {
+        [self scheduleSnapshotApplyFlushAfter:0.4 - since];
+        return;
+    }
+    LCUpdaterSnapshot *pending = _pendingSnapshotApply;
+    BOOL provisional = _pendingSnapshotProvisional;
+    _pendingSnapshotApply = nil;
+    _lastSnapshotApplyAt = [NSDate date];
+    _applyingPendingSnapshot = YES;
+    [self applySnapshot:pending provisional:provisional];
+    _applyingPendingSnapshot = NO;
+}
+/// Returns YES when the snapshot was stashed for later.
+- (BOOL)deferSnapshotApplyIfNeeded:(LCUpdaterSnapshot *)snapshot
+                       provisional:(BOOL)provisional {
+    if (_applyingPendingSnapshot || !self.isViewLoaded) {
+        return NO;
+    }
+    BOOL firstPaint = !_snapshot && !self.view.window &&
+        !LCUpdaterHostTransitionCoordinator(self);
+    if (firstPaint) {
+        _lastSnapshotApplyAt = [NSDate date];
+        return NO;
+    }
+    NSTimeInterval since = _lastSnapshotApplyAt
+        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    BOOL scrolling = self.tableView.isDragging ||
+        self.tableView.isDecelerating || self.tableView.isTracking;
+    if (!_manualRefreshInFlight && !scrolling &&
+        [self snapshotApplyCanRun] &&
+        (provisional || since >= 0.4)) {
+        _lastSnapshotApplyAt = [NSDate date];
+        return NO;
+    }
+    _pendingSnapshotApply = snapshot;
+    _pendingSnapshotProvisional = provisional;
+    // Visible page: keep the spinner until the deferred
+    // apply lands and ends it. Covered/off-window ends
+    // now so the control cannot stick.
+    if (![self snapshotApplyCanRun]) {
+        [self endRefreshingUnlessManualRefreshInFlight];
+    }
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        LCUpdaterHostTransitionCoordinator(self);
+    if (coordinator) {
+        __weak typeof(self) weakSelf = self;
+        [coordinator animateAlongsideTransition:nil
+                                     completion:^(
+            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            [weakSelf flushPendingSnapshotApply];
+        }];
+    }
+    [self scheduleSnapshotApplyFlushAfter:
+        [self snapshotApplyCanRun] ? MAX(0.05, 0.4 - since) : 0.45];
+    return YES;
+}
+
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot
           provisional:(BOOL)provisional {
+    if ([self deferSnapshotApplyIfNeeded:snapshot
+                             provisional:provisional]) {
+        return;
+    }
+    // This apply substitutes the latest published
+    // snapshot, so any stashed progressive is superseded.
+    _pendingSnapshotApply = nil;
     // Only the published snapshot may be shown, mirroring
     // Browse: substitute the published one for an
     // unpublished/superseded completion; with nothing
@@ -889,11 +1045,16 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
     // Status / batch rows are single-line tile rows:
     // automatic dimension stretched them to ~93pt with the
     // label floating in blank space (Hui screenshot).
-    // Source rows keep automatic (icon tile, >=64).
+    // Source rows are fixed-height (~64, Browse parity);
+    // only the empty-state row keeps automatic sizing.
     if (indexPath.section == 0 || indexPath.section == 1) {
         return LCScaledValue(44);
     }
-    return UITableViewAutomaticDimension;
+    NSUInteger count = indexPath.section == 2
+        ? _snapshot.jsonStatuses.count
+        : _snapshot.gitHubStatuses.count;
+    return count > 0 ? [self fixedRowHeight]
+                     : UITableViewAutomaticDimension;
 }
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0 || indexPath.section == 1) {
@@ -1086,6 +1247,33 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     LCUpdaterSourceManageRowDelete,
 };
 
+/// Order-sensitive hash of the displayed list identity
+/// (bundle + name per row, count mixed in), computed with
+/// the filter/sort (background for large sources) so the
+/// apply path compares hashes instead of walking every
+/// row's strings on the main thread. A collision only
+/// downgrades a full reload to a visible-rows reload
+/// (counts gate still applies); visible rows repaint from
+/// the new list either way.
+static NSUInteger LCUpdaterDisplayedAppsHash(
+    NSArray<LCSourceApp *> *apps) {
+    uint64_t hash = 1469598103934665603ULL;
+    hash ^= (uint64_t)apps.count;
+    hash *= 1099511628211ULL;
+    for (LCSourceApp *app in apps ?: @[]) {
+        for (NSString *field in @[app.bundleIdentifier ?: @"",
+                                  app.name ?: @""]) {
+            hash ^= (uint64_t)field.length;
+            hash *= 1099511628211ULL;
+            for (NSUInteger i = 0; i < field.length; i++) {
+                hash ^= [field characterAtIndex:i];
+                hash *= 1099511628211ULL;
+            }
+        }
+    }
+    return (NSUInteger)hash;
+}
+
 @implementation LCUpdaterSourceDetailViewController {
     LCSourceStatus *_status;
     LCGitHubRepo *_repo;
@@ -1096,9 +1284,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     UIBarButtonItem *_sortItem;
     LCUpdaterBrowseSort _sort;
     NSArray<LCSourceApp *> *_displayedApps;
+    NSUInteger _displayedAppsHash;
     NSUInteger _searchGeneration;
     NSUInteger _rebuildGeneration;
-    // Async (>=1500 apps) rebuild in flight: _displayedApps
+    // Async (>=500 apps) rebuild in flight: _displayedApps
     // still holds the previous list (or the initial empty
     // array), so the empty state reads Loading, sameOrder
     // must not self-compare, and stale rows are not tappable.
@@ -1112,10 +1301,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     NSUInteger _lastRebuildStateGeneration;
     NSString *_lastRebuildLanguage;
     BOOL _hasRebuildInputs;
-    // Index-aligned lazy cell VMs (NSNull = not built), like
-    // Browse; dropped when displayed apps / snapshot / display
-    // map / state generation / language change.
-    NSMutableArray *_cellVMs;
+    // Sparse lazy cell VMs keyed by row (only built rows
+    // retained), like Browse; dropped when displayed apps /
+    // snapshot / display map / state generation / language
+    // change. No O(N) NSNull fill/reset over 8000 rows.
+    NSMutableDictionary<NSNumber *, LCUpdaterBrowseCellVM *> *_cellVMs;
     NSUInteger _cellVMBuiltCount;
     LCUpdaterSnapshot *_cellVMSnapshot;
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
@@ -1127,6 +1317,21 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     // Browse.
     BOOL _manualRefreshInFlight;
     NSUInteger _manualRefreshGeneration;
+    // Snapshot-apply gate state, mirroring Browse.
+    LCUpdaterSnapshot *_pendingSnapshotApply;
+    BOOL _snapshotApplyScheduled;
+    BOOL _applyingPendingSnapshot;
+    NSDate *_lastSnapshotApplyAt;
+    // Async rebuild installed while covered/scrolling:
+    // reload deferred until settled; rows untappable
+    // meanwhile (they still show the previous list).
+    BOOL _pendingDisplayedReload;
+    BOOL _displayedReloadScheduled;
+    // Bind fallback scan in flight (no snapshot yet).
+    BOOL _bindScanInFlight;
+    NSUInteger _bindScanGeneration;
+    CGFloat _cachedRowHeight;
+    NSString *_cachedRowHeightCategory;
 }
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo *)repo {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -1142,7 +1347,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    // App rows are fixed-height (~64, heightForRow below);
+    // info/manage/empty rows keep automatic sizing.
+    self.tableView.estimatedRowHeight = 64;
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.prefetchDataSource = self;
@@ -1208,6 +1415,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         [[NSUserDefaults standardUserDefaults]
             stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
         LCUpdaterUILocale().localeIdentifier ?: @""];
+    // A snapshot stashed while covered flushes on
+    // viewDidAppear (next runloop) and rebuilds+reloads
+    // then; rebuilding/reloading here would land inside
+    // the pop transition this gate exists to avoid.
+    if (_pendingSnapshotApply) {
+        if (bindingChanged) {
+            [self manualRefresh];
+        }
+        return;
+    }
     BOOL inputsUnchanged = _hasRebuildInputs && !_rebuildPending &&
         _lastRebuildStatus == _status && _lastRebuildSort == _sort &&
         _lastRebuildStateGeneration ==
@@ -1224,6 +1441,43 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     if (bindingChanged) {
         [self manualRefresh];
     }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // Deferred snapshot/reload flush on the next runloop
+    // turn, not inside the appearance frame.
+    if ((_pendingSnapshotApply || _pendingDisplayedReload) &&
+        !_snapshotApplyScheduled) {
+        _snapshotApplyScheduled = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterSourceDetailViewController *controller = weakSelf;
+            if (!controller) { return; }
+            controller->_snapshotApplyScheduled = NO;
+            [controller flushPendingSnapshotApply];
+            [controller flushPendingDisplayedReload];
+        });
+    }
+}
+- (CGFloat)fixedRowHeight {
+    NSString *category =
+        self.traitCollection.preferredContentSizeCategory ?: @"";
+    if (_cachedRowHeight > 0 &&
+        [category isEqualToString:_cachedRowHeightCategory]) {
+        return _cachedRowHeight;
+    }
+    _cachedRowHeight = LCUpdaterFixedAppRowHeight();
+    _cachedRowHeightCategory = [category copy];
+    return _cachedRowHeight;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    // App rows fixed (~64); info/manage rows (multi-line
+    // detail) and the empty state keep automatic sizing.
+    return indexPath.section == 2 && _displayedApps.count > 0
+        ? [self fixedRowHeight]
+        : UITableViewAutomaticDimension;
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
@@ -1297,7 +1551,129 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     return generation;
 }
 
+/// Snapshot-apply gate, mirroring Browse: progressive
+/// publishes must not rebuild+reload this list mid
+/// push/pop, under a pushed page/modal, off-window,
+/// mid-scroll, or during a manual refresh/retry; bursts
+/// coalesce to >=400ms, latest snapshot only. First
+/// paint (no snapshot, off-window, no transition) still
+/// applies synchronously so the page renders on push.
+- (BOOL)snapshotApplyCanRun {
+    return self.isViewLoaded && self.view.window &&
+        LCUpdaterHostIsVisibleTop(self) &&
+        !LCUpdaterHostTransitionCoordinator(self);
+}
+- (void)scheduleSnapshotApplyFlushAfter:(NSTimeInterval)delay {
+    if (_snapshotApplyScheduled) { return; }
+    _snapshotApplyScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterSourceDetailViewController *controller = weakSelf;
+        if (!controller) { return; }
+        controller->_snapshotApplyScheduled = NO;
+        [controller flushPendingSnapshotApply];
+    });
+}
+- (void)flushPendingSnapshotApply {
+    if (!_pendingSnapshotApply) { return; }
+    if (_manualRefreshInFlight ||
+        self.tableView.isDragging ||
+        self.tableView.isDecelerating ||
+        self.tableView.isTracking) {
+        [self scheduleSnapshotApplyFlushAfter:0.3];
+        return;
+    }
+    if (![self snapshotApplyCanRun]) {
+        if (self.isViewLoaded && self.view.window) {
+            [self scheduleSnapshotApplyFlushAfter:0.45];
+        }
+        return;
+    }
+    NSTimeInterval since = _lastSnapshotApplyAt
+        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    if (since < 0.4) {
+        [self scheduleSnapshotApplyFlushAfter:0.4 - since];
+        return;
+    }
+    LCUpdaterSnapshot *pending = _pendingSnapshotApply;
+    _pendingSnapshotApply = nil;
+    _lastSnapshotApplyAt = [NSDate date];
+    _applyingPendingSnapshot = YES;
+    [self applySnapshot:pending];
+    _applyingPendingSnapshot = NO;
+}
+/// Returns YES when the snapshot was stashed for later.
+- (BOOL)deferSnapshotApplyIfNeeded:(LCUpdaterSnapshot *)snapshot {
+    if (_applyingPendingSnapshot || !self.isViewLoaded) {
+        return NO;
+    }
+    BOOL firstPaint = !_snapshot && !self.view.window &&
+        !LCUpdaterHostTransitionCoordinator(self);
+    if (firstPaint) {
+        _lastSnapshotApplyAt = [NSDate date];
+        return NO;
+    }
+    NSTimeInterval since = _lastSnapshotApplyAt
+        ? -[_lastSnapshotApplyAt timeIntervalSinceNow] : 1.0;
+    BOOL scrolling = self.tableView.isDragging ||
+        self.tableView.isDecelerating || self.tableView.isTracking;
+    if (!_manualRefreshInFlight && !scrolling &&
+        [self snapshotApplyCanRun] && since >= 0.4) {
+        _lastSnapshotApplyAt = [NSDate date];
+        return NO;
+    }
+    _pendingSnapshotApply = snapshot;
+    if (![self snapshotApplyCanRun]) {
+        [self endRefreshingUnlessManualRefreshInFlight];
+    }
+    id<UIViewControllerTransitionCoordinator> coordinator =
+        LCUpdaterHostTransitionCoordinator(self);
+    if (coordinator) {
+        __weak typeof(self) weakSelf = self;
+        [coordinator animateAlongsideTransition:nil
+                                     completion:^(
+            __unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+            [weakSelf flushPendingSnapshotApply];
+        }];
+    }
+    [self scheduleSnapshotApplyFlushAfter:
+        [self snapshotApplyCanRun] ? MAX(0.05, 0.4 - since) : 0.45];
+    return YES;
+}
+/// Deferred reload for an async rebuild that installed
+/// while covered/scrolling (see _pendingDisplayedReload).
+- (void)flushPendingDisplayedReload {
+    if (!_pendingDisplayedReload) { return; }
+    BOOL scrolling = self.tableView.isDragging ||
+        self.tableView.isDecelerating || self.tableView.isTracking;
+    if (scrolling || ![self snapshotApplyCanRun]) {
+        if (self.isViewLoaded && self.view.window &&
+            !_displayedReloadScheduled) {
+            _displayedReloadScheduled = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterSourceDetailViewController *controller =
+                    weakSelf;
+                if (!controller) { return; }
+                controller->_displayedReloadScheduled = NO;
+                [controller flushPendingDisplayedReload];
+            });
+        }
+        return;
+    }
+    _pendingDisplayedReload = NO;
+    [self.tableView reloadData];
+}
+
 - (void)applySnapshot:(LCUpdaterSnapshot *)snapshot {
+    if ([self deferSnapshotApplyIfNeeded:snapshot]) {
+        return;
+    }
+    _pendingSnapshotApply = nil;
     // Published-only, mirroring Browse: substitute the
     // published snapshot; with nothing published, keep
     // the current page (apps rebuilt from the status
@@ -1308,6 +1684,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         if (!latest) {
             [self endRefreshingUnlessManualRefreshInFlight];
             [self rebuildDisplayedApps];
+            _pendingDisplayedReload = NO;
             [self.tableView reloadData];
             return;
         }
@@ -1317,9 +1694,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     [self endRefreshingUnlessManualRefreshInFlight];
     if (_snapshot && signature.length &&
         [signature isEqualToString:_lastDisplaySignature]) {
-        return; // C08: no display change
+        // C08: no display change. A deferred rebuild
+        // reload still owes the table its catch-up.
+        [self flushPendingDisplayedReload];
+        return;
     }
-    NSArray<LCSourceApp *> *oldDisplayed = _displayedApps;
+    NSUInteger oldDisplayedCount = _displayedApps.count;
+    NSUInteger oldDisplayedHash = _displayedAppsHash;
     _snapshot = snapshot;
     _lastDisplaySignature = signature;
     _displayMap = LCUpdaterSourceDisplayMap(snapshot);
@@ -1344,21 +1725,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     // rows as if they were the new list. Force reloadData
     // (info/manage sections are new; apps paint Loading or
     // the stale list, untappable until install).
+    // Hash compare (computed with the filter/sort)
+    // instead of an O(N) string walk on the main thread.
     BOOL sameOrder = !_rebuildPending &&
-        oldDisplayed.count > 0 &&
-        oldDisplayed.count == _displayedApps.count;
-    if (sameOrder) {
-        for (NSUInteger idx = 0; idx < oldDisplayed.count; idx++) {
-            LCSourceApp *a = oldDisplayed[idx];
-            LCSourceApp *b = _displayedApps[idx];
-            if (![(a.bundleIdentifier ?: @"")
-                    isEqualToString:(b.bundleIdentifier ?: @"")] ||
-                ![(a.name ?: @"") isEqualToString:(b.name ?: @"")]) {
-                sameOrder = NO;
-                break;
-            }
-        }
-    }
+        oldDisplayedCount > 0 &&
+        oldDisplayedCount == _displayedApps.count &&
+        oldDisplayedHash == _displayedAppsHash;
     NSArray<NSIndexPath *> *rows = self.tableView.indexPathsForVisibleRows;
     // Counts gate: sameOrder only covers the Apps section.
     // The Manage section shrinks/grows when
@@ -1374,6 +1746,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             (NSInteger)[self manageRowKinds].count &&
         [self.tableView numberOfRowsInSection:2] ==
             (NSInteger)MAX(_displayedApps.count, 1);
+    // This apply reloads below (visible rows or full),
+    // superseding any deferred rebuild reload.
+    _pendingDisplayedReload = NO;
     if (sameOrder && countsMatch && rows.count) {
         [self.tableView beginUpdates];
         [self.tableView reloadRowsAtIndexPaths:rows
@@ -1462,8 +1837,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             return LCTrimmedBundleIdentifier(app.bundleIdentifier);
         });
 }
-- (void)installDisplayedApps:(NSArray<LCSourceApp *> *)apps {
+- (void)installDisplayedApps:(NSArray<LCSourceApp *> *)apps
+                        hash:(NSUInteger)hash {
     _displayedApps = apps ?: @[];
+    _displayedAppsHash = hash;
     _rebuildPending = NO;
     _cellVMs = nil;
     _cellVMBuiltCount = 0;
@@ -1483,10 +1860,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
         LCUpdaterUILocale().localeIdentifier ?: @""];
     _hasRebuildInputs = YES;
-    if (status.apps.count < 1500) {
-        [self installDisplayedApps:
+    // Small sources stay synchronous (first paint exact,
+    // no Loading flash); >=500 filter+sort+hash run on
+    // the background queue below.
+    if (status.apps.count < 500) {
+        NSArray<LCSourceApp *> *apps =
             [self computeDisplayedAppsForStatus:status
-                                          query:query sort:sort]];
+                                          query:query sort:sort];
+        [self installDisplayedApps:apps
+                              hash:LCUpdaterDisplayedAppsHash(apps)];
         return;
     }
     _rebuildPending = YES;
@@ -1505,18 +1887,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         NSArray<LCSourceApp *> *apps =
             [queued computeDisplayedAppsForStatus:status
                                             query:query sort:sort];
+        NSUInteger hash = LCUpdaterDisplayedAppsHash(apps);
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterSourceDetailViewController *controller = weakSelf;
             if (!controller ||
                 controller->_rebuildGeneration != generation) {
                 return;
             }
-            [controller installDisplayedApps:apps];
-            [controller.tableView reloadData];
+            [controller installDisplayedApps:apps hash:hash];
+            // Covered/scrolling landing reloads mid-scroll
+            // or inside the covering transition; defer the
+            // reload until settled (rows untappable via
+            // _pendingDisplayedReload meanwhile).
+            BOOL scrolling = controller.tableView.isDragging ||
+                controller.tableView.isDecelerating ||
+                controller.tableView.isTracking;
+            if (scrolling || ![controller snapshotApplyCanRun]) {
+                controller->_pendingDisplayedReload = YES;
+                [controller flushPendingDisplayedReload];
+            } else {
+                controller->_pendingDisplayedReload = NO;
+                [controller.tableView reloadData];
+            }
         });
     });
 }
-/// Lazy VM for a displayed row, cached index-aligned like
+/// Lazy VM for a displayed row, sparse-cached like
 /// Browse (cap-bounded); nil + *outPending while the large-
 /// list match index builds off-main.
 - (LCUpdaterBrowseCellVM *)cellVMAtRow:(NSUInteger)row
@@ -1530,13 +1926,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     // controller first, and the old pointer-only hit served
     // the stale VM indefinitely in that window. The token
     // compare is the only allocation; state is an integer.
-    if (_cellVMs.count == _displayedApps.count &&
+    if (_cellVMs &&
         _cellVMSnapshot == _snapshot &&
         _cellVMDisplayMap == _displayMap &&
         _cellVMStateGeneration ==
             [[LCUpdaterService sharedService] stateGeneration]) {
-        id slot = _cellVMs[row];
-        if (slot != [NSNull null]) {
+        LCUpdaterBrowseCellVM *slot = _cellVMs[@(row)];
+        if (slot) {
             NSString *language = [NSString stringWithFormat:@"%@|%@",
                 [[NSUserDefaults standardUserDefaults]
                     stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
@@ -1552,15 +1948,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         LCUpdaterUILocale().localeIdentifier ?: @""];
     NSUInteger stateGeneration =
         [[LCUpdaterService sharedService] stateGeneration];
-    if (_cellVMs.count != _displayedApps.count ||
+    if (!_cellVMs ||
         _cellVMSnapshot != _snapshot ||
         _cellVMDisplayMap != _displayMap ||
         _cellVMStateGeneration != stateGeneration ||
         ![_cellVMLanguage isEqualToString:language]) {
-        _cellVMs = [NSMutableArray arrayWithCapacity:_displayedApps.count];
-        for (NSUInteger i = 0; i < _displayedApps.count; i++) {
-            [_cellVMs addObject:[NSNull null]];
-        }
+        _cellVMs = [NSMutableDictionary dictionary];
         _cellVMBuiltCount = 0;
         _cellVMSnapshot = _snapshot;
         _cellVMDisplayMap = _displayMap;
@@ -1576,12 +1969,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     }
     if (!vm) { return nil; }
     if (_cellVMBuiltCount >= 2000) {
-        for (NSUInteger i = 0; i < _cellVMs.count; i++) {
-            _cellVMs[i] = [NSNull null];
-        }
+        // Cap reset drops only built VMs (<=2000), not an
+        // O(N) slot array; release off-main.
+        NSMutableDictionary *old = _cellVMs;
+        _cellVMs = [NSMutableDictionary dictionary];
         _cellVMBuiltCount = 0;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_UTILITY, 0), ^{ (void)old; });
     }
-    _cellVMs[row] = vm;
+    _cellVMs[@(row)] = vm;
     _cellVMBuiltCount++;
     return vm;
 }
@@ -1682,9 +2078,54 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     }
     _repo = nil;
 }
-- (NSArray<LCInstalledApp *> *)installedApps {
-    NSArray *apps = _snapshot.installedApps;
-    return apps ?: [[LCUpdaterService sharedService] scanInstalledApps];
+/// Bind page push. With a snapshot the installed list is
+/// already scanned; without one the fallback scan (file
+/// system + plist + icon loads) runs off-main instead of
+/// freezing the tap, and pushes only if this page is
+/// still on top for the same repo.
+- (void)openBindPage {
+    if (!_repo) {
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"This GitHub repository is no longer in the source list. Go back and refresh."),
+            LCUpdaterToastStyleInfo);
+        return;
+    }
+    NSArray<LCInstalledApp *> *apps = _snapshot.installedApps;
+    if (apps) {
+        LCUpdaterBindViewController *page =
+            [[LCUpdaterBindViewController alloc] initWithRepo:_repo
+                                                    installed:apps];
+        [self.navigationController pushViewController:page
+                                             animated:YES];
+        return;
+    }
+    if (_bindScanInFlight) { return; }
+    _bindScanInFlight = YES;
+    NSUInteger generation = ++_bindScanGeneration;
+    LCGitHubRepo *repo = _repo;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        NSArray<LCInstalledApp *> *scanned =
+            [[LCUpdaterService sharedService] scanInstalledApps];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterSourceDetailViewController *controller =
+                weakSelf;
+            if (!controller) { return; }
+            controller->_bindScanInFlight = NO;
+            if (controller->_bindScanGeneration != generation ||
+                controller->_repo != repo ||
+                controller.navigationController.topViewController !=
+                    controller) {
+                return;
+            }
+            LCUpdaterBindViewController *page =
+                [[LCUpdaterBindViewController alloc]
+                    initWithRepo:repo installed:scanned];
+            [controller.navigationController
+                pushViewController:page animated:YES];
+        });
+    });
 }
 - (void)manualRefresh {
     [_refresh beginRefreshing];
@@ -1941,14 +2382,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             return;
         }
         if (rowKind == LCUpdaterSourceManageRowBind) {
-            if (_repo) {
-                LCUpdaterBindViewController *page = [[LCUpdaterBindViewController alloc] initWithRepo:_repo installed:[self installedApps]];
-                [self.navigationController pushViewController:page animated:YES];
-            } else {
-                LCUpdaterShowToastOnController(self,
-                    LCLocalized(@"This GitHub repository is no longer in the source list. Go back and refresh."),
-                    LCUpdaterToastStyleInfo);
-            }
+            [self openBindPage];
             return;
         }
         __weak typeof(self) weakSelf = self;
@@ -1966,6 +2400,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         return;
     }
     if (indexPath.section == 2 && !_rebuildPending &&
+        !_pendingDisplayedReload &&
         indexPath.row >= 0 &&
         indexPath.row < (NSInteger)_displayedApps.count) {
         // Pending: visible rows are the previous list under

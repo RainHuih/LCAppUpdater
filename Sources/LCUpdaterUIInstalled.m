@@ -211,6 +211,27 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     return keys;
 }
 
+/// 64-bit FNV-1a over a key list (count + per-key length
+/// mixed in, so splits cannot alias). reloadContent used
+/// to retain both surfaces' full key arrays and
+/// isEqualToArray: them on every publish — O(N) long-string
+/// compares at 8,000 apps. One hash per surface instead;
+/// building the keys stays O(N) but compare/store is O(1).
+static uint64_t LCUpdaterInstalledKeysHash(NSArray<NSString *> *keys) {
+    uint64_t hash = 1469598103934665603ULL;
+    hash ^= (uint64_t)keys.count;
+    hash *= 1099511628211ULL;
+    for (NSString *key in keys ?: @[]) {
+        hash ^= (uint64_t)key.length;
+        hash *= 1099511628211ULL;
+        for (NSUInteger i = 0; i < key.length; i++) {
+            hash ^= (uint64_t)[key characterAtIndex:i];
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash;
+}
+
 @implementation LCUpdaterInstalledViewController {
     LCUpdaterSnapshot *_snapshot;
     NSString *_lastDisplaySignature;
@@ -254,17 +275,23 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // layout only repaints what that surface actually missed
     // (skip / visible-rows / full) instead of a stale flag
     // forcing full reloadData + layoutIfNeeded on every switch.
-    NSArray<NSString *> *_lastTableItemKeys;
-    NSArray<NSString *> *_lastTableContentKeys;
-    NSArray<NSNumber *> *_lastTableSectionKinds;
-    NSArray<NSString *> *_lastCollectionItemKeys;
-    NSArray<NSString *> *_lastCollectionContentKeys;
+    // Hashes, not the key arrays (see
+    // LCUpdaterInstalledKeysHash); 0 = surface never rendered.
+    uint64_t _lastTableItemKeysHash;
+    uint64_t _lastTableContentKeysHash;
+    uint64_t _lastTableSectionKindsHash;
+    uint64_t _lastCollectionItemKeysHash;
+    uint64_t _lastCollectionContentKeysHash;
     // Table row-model cache: derived strings/attributed meta
     // per item pointer, stamped by snapshot/displayMap/state/
     // language/category/width. cellForRow rebuilt resolution
     // strings + meta + accessibility text on every dequeue.
     NSMutableDictionary<NSString *, NSDictionary *> *_rowModelCache;
     NSString *_rowModelStamp;
+    // Grid counterpart: cellForItem rebuilt resolution +
+    // meta/accessibility strings on every dequeue.
+    NSMutableDictionary<NSString *, NSDictionary *> *_gridModelCache;
+    NSString *_gridModelStamp;
     BOOL _scrollToTopOnNextReload;
     NSUInteger _searchGeneration;
     NSString *_lastFilterMenuSignature;
@@ -539,41 +566,48 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         _autoLinkInFlight) {
         return;
     }
-    NSUInteger savedCount =
-        [[LCUpdaterService sharedService] jsonSourceURLs].count +
-        [[LCUpdaterService sharedService] gitHubRepos].count;
-    NSUInteger statusCount = _snapshot
-        ? _snapshot.jsonStatuses.count +
-              _snapshot.gitHubStatuses.count
-        : 0;
-    if (_snapshot && !_provisionalSnapshot &&
-        statusCount >= savedCount) {
-        NSTimeInterval ttl = LCUpdaterSourceCacheTTL();
-        NSDate *now = [NSDate date];
-        BOOL needsRetry = NO;
-        for (LCSourceStatus *status in
-             [(_snapshot.jsonStatuses ?: @[])
-                 arrayByAddingObjectsFromArray:
-                     _snapshot.gitHubStatuses ?: @[]]) {
-            if (!status.enabled) {
-                continue;
-            }
-            if (status.errorMessage.length ||
-                !status.lastRefresh || ttl <= 0 ||
-                [now timeIntervalSinceDate:status.lastRefresh] >=
-                    ttl) {
-                needsRetry = YES;
-                break;
-            }
-        }
-        if (!needsRetry) {
-            return;
-        }
-    }
+    // Gate first: inside the 60 s throttle the freshness
+    // scan below cannot change the outcome (no load either
+    // way), so repeat appearances skip the saved-source
+    // reads + status walk entirely.
     if (_lastContentLoadCompletion &&
         [[NSDate date]
             timeIntervalSinceDate:_lastContentLoadCompletion] < 60) {
         return;
+    }
+    if (_snapshot && !_provisionalSnapshot) {
+        NSUInteger savedCount =
+            [[LCUpdaterService sharedService] jsonSourceURLs].count +
+            [[LCUpdaterService sharedService] gitHubRepos].count;
+        NSUInteger statusCount = _snapshot.jsonStatuses.count +
+            _snapshot.gitHubStatuses.count;
+        if (statusCount >= savedCount) {
+            NSTimeInterval ttl = LCUpdaterSourceCacheTTL();
+            NSDate *now = [NSDate date];
+            BOOL needsRetry = NO;
+            for (NSArray<LCSourceStatus *> *statuses in
+                 @[_snapshot.jsonStatuses ?: @[],
+                   _snapshot.gitHubStatuses ?: @[]]) {
+                for (LCSourceStatus *status in statuses) {
+                    if (!status.enabled) {
+                        continue;
+                    }
+                    if (status.errorMessage.length ||
+                        !status.lastRefresh || ttl <= 0 ||
+                        [now timeIntervalSinceDate:
+                                 status.lastRefresh] >= ttl) {
+                        needsRetry = YES;
+                        break;
+                    }
+                }
+                if (needsRetry) {
+                    break;
+                }
+            }
+            if (!needsRetry) {
+                return;
+            }
+        }
     }
     _contentLoadInFlight = YES;
     __weak typeof(self) weakSelf = self;
@@ -1117,7 +1151,21 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
 }
 - (void)prefetchItemsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths
                           isTable:(BOOL)isTable {
+    // Budget: prefetch is speculative — cap count and wall
+    // time so a fast fling's huge index-path batch cannot
+    // eat the frame. Dropped prefetches just load on display.
+    NSTimeInterval deadline =
+        [NSDate timeIntervalSinceReferenceDate] + 0.004;
+    NSUInteger checked = 0;
     for (NSIndexPath *indexPath in indexPaths) {
+        if (checked >= 32) {
+            break;
+        }
+        if (checked > 0 && (checked & 7) == 0 &&
+            [NSDate timeIntervalSinceReferenceDate] >= deadline) {
+            break;
+        }
+        checked++;
         id item = isTable ? [self itemAtTableIndexPath:indexPath]
             : (indexPath.item >= 0 &&
                indexPath.item < (NSInteger)_items.count
@@ -1189,19 +1237,29 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
     NSArray<NSString *> *itemContentKeys =
         LCUpdaterInstalledItemContentKeys(_items, metricsKey, _displayMap);
-    NSArray<NSString *> *surfaceKeys =
-        showTable ? _lastTableItemKeys : _lastCollectionItemKeys;
-    NSArray<NSString *> *surfaceContentKeys =
-        showTable ? _lastTableContentKeys : _lastCollectionContentKeys;
-    BOOL sameIdentity = [itemKeys isEqualToArray:surfaceKeys] &&
+    uint64_t itemKeysHash = LCUpdaterInstalledKeysHash(itemKeys);
+    uint64_t contentKeysHash =
+        LCUpdaterInstalledKeysHash(itemContentKeys);
+    uint64_t sectionKindsHash = 1469598103934665603ULL;
+    for (NSNumber *kind in _sectionKinds ?: @[]) {
+        sectionKindsHash ^= (uint64_t)(kind.integerValue + 1);
+        sectionKindsHash *= 1099511628211ULL;
+    }
+    uint64_t surfaceKeysHash = showTable
+        ? _lastTableItemKeysHash : _lastCollectionItemKeysHash;
+    uint64_t surfaceContentKeysHash = showTable
+        ? _lastTableContentKeysHash
+        : _lastCollectionContentKeysHash;
+    BOOL sameIdentity = surfaceKeysHash != 0 &&
+        itemKeysHash == surfaceKeysHash &&
         (!showTable ||
-         [_sectionKinds isEqualToArray:_lastTableSectionKinds]);
+         sectionKindsHash == _lastTableSectionKindsHash);
     // Progressive partial elsewhere / layout switch back to a
     // surface that already rendered exactly this: skip reload
     // (flicker / offset jump). Table/collection hidden state
     // set above still applies.
     if (sameIdentity && !_scrollToTopOnNextReload &&
-        [itemContentKeys isEqualToArray:surfaceContentKeys]) {
+        contentKeysHash == surfaceContentKeysHash) {
         // No reload to strand the offset, but a refresh
         // that just ended can still leave the overscroll
         // gap (and short content its pin) unclosed.
@@ -1297,12 +1355,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         }
     }];
     if (showTable) {
-        _lastTableItemKeys = itemKeys;
-        _lastTableContentKeys = itemContentKeys;
-        _lastTableSectionKinds = _sectionKinds;
+        _lastTableItemKeysHash = itemKeysHash;
+        _lastTableContentKeysHash = contentKeysHash;
+        _lastTableSectionKindsHash = sectionKindsHash;
     } else {
-        _lastCollectionItemKeys = itemKeys;
-        _lastCollectionContentKeys = itemContentKeys;
+        _lastCollectionItemKeysHash = itemKeysHash;
+        _lastCollectionContentKeysHash = contentKeysHash;
     }
     if (scrollToTop) {
         // Filter/sort/layout already landed exactly on
@@ -1607,11 +1665,26 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             [alreadyLinked addObject:bundleID];
         }
     }
+    NSArray<LCGitHubRepo *> *repos = [service gitHubRepos];
     NSMutableDictionary<NSString *, LCGitHubRepo *> *reposByName =
         [NSMutableDictionary dictionary];
-    for (LCGitHubRepo *repo in [service gitHubRepos]) {
+    for (LCGitHubRepo *repo in repos) {
         reposByName[repo.fullName.lowercaseString] = repo;
     }
+    NSUInteger notLoaded = 0;
+    for (LCSourceStatus *status in LCUpdaterAllSourceStatuses(snapshot)) {
+        if (status.errorMessage.length && status.apps.count == 0) {
+            notLoaded++;
+        }
+    }
+    // Library scan (~8,000 source apps: canonical-URL +
+    // lowercase per app) + planning off-main; the alert
+    // presents on main with the finished plan. Inputs are
+    // captured value state (snapshot is immutable once
+    // published), so no service reads happen off-main.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
     for (LCSourceApp *sourceApp in snapshot.library ?: @[]) {
         if (!sourceApp.bundleIdentifier.length) {
@@ -1657,7 +1730,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             @"binding": binding,
         }];
     }
-    for (LCGitHubRepo *repo in [service gitHubRepos]) {
+    for (LCGitHubRepo *repo in repos) {
         if (!repo.bundleIdentifier.length) {
             continue;
         }
@@ -1675,14 +1748,13 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             },
         }];
     }
-    NSUInteger notLoaded = 0;
-    for (LCSourceStatus *status in LCUpdaterAllSourceStatuses(snapshot)) {
-        if (status.errorMessage.length && status.apps.count == 0) {
-            notLoaded++;
-        }
-    }
     LCUpdaterAutoLinkPlan *plan =
         LCUpdaterPlanAutoLinks(unmatched, candidates, alreadyLinked);
+    dispatch_async(dispatch_get_main_queue(), ^{
+    LCUpdaterInstalledViewController *controller = weakSelf;
+    if (!controller) {
+        return;
+    }
     NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObjects:
         LCLocalized(@"Only exact bundle ID matches are linked. Ambiguous apps are skipped."),
         LCLocalizedFormat(@"Will link: %lu", (unsigned long)plan.links.count),
@@ -1705,13 +1777,12 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
         style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
     UIAlertAction *confirm = [UIAlertAction
         actionWithTitle:LCLocalized(@"Auto-Link")
                   style:UIAlertActionStyleDefault
                 handler:^(__unused UIAlertAction *action) {
-        LCUpdaterInstalledViewController *controller = weakSelf;
-        if (!controller) {
+        LCUpdaterInstalledViewController *host = weakSelf;
+        if (!host) {
             return;
         }
         for (NSDictionary *link in plan.links) {
@@ -1721,7 +1792,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         }
         LCUpdaterNotifyHaptic(YES);
         LCUpdaterRefreshAfterSourceChange();
-        LCUpdaterShowToastOnController(controller,
+        LCUpdaterShowToastOnController(host,
             LCLocalizedFormat(@"Linked %lu · skipped %lu",
                 (unsigned long)plan.links.count,
                 (unsigned long)plan.ambiguousCount),
@@ -1730,7 +1801,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     confirm.enabled = plan.links.count > 0;
     [alert addAction:confirm];
     alert.preferredAction = confirm.enabled ? confirm : nil;
-    LCUpdaterPresentFromHost(self, alert);
+    LCUpdaterPresentFromHost(controller, alert);
+    });
+    });
 }
 - (void)selectFilter:(LCUpdaterInstalledFilter)filter {
     if (filter == _filter) { return; }
@@ -2223,16 +2296,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     return nil;
 }
 
-/// Cached table row model (see _rowModelCache): everything
-/// cellForRow derives from item+snapshot+state+language+
-/// category+width, built once per stamp instead of on every
-/// dequeue. Action handler/icon stay per-configure (cheap,
-/// identity-bound). Ignored/hasUpdate ride in the key: they
-/// can flip on the same match object without a new snapshot.
-- (NSDictionary *)rowModelForItem:(id)item
-                        installed:(LCInstalledApp *)installed
-                            match:(LCAppUpdateMatch *)match {
-    NSString *stamp = [NSString stringWithFormat:
+/// Shared stamp for the table/grid row-model caches.
+- (NSString *)rowModelStamp {
+    return [NSString stringWithFormat:
         @"%p|%p|%lu|%@|%@|%@|%.0f",
         _snapshot, _displayMap,
         (unsigned long)[[LCUpdaterService sharedService]
@@ -2242,6 +2308,18 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
         LCUpdaterUILocale().localeIdentifier ?: @"",
         self.traitCollection.preferredContentSizeCategory ?: @"",
         self.view.bounds.size.width];
+}
+
+/// Cached table row model (see _rowModelCache): everything
+/// cellForRow derives from item+snapshot+state+language+
+/// category+width, built once per stamp instead of on every
+/// dequeue. Action handler/icon stay per-configure (cheap,
+/// identity-bound). Ignored/hasUpdate ride in the key: they
+/// can flip on the same match object without a new snapshot.
+- (NSDictionary *)rowModelForItem:(id)item
+                        installed:(LCInstalledApp *)installed
+                            match:(LCAppUpdateMatch *)match {
+    NSString *stamp = [self rowModelStamp];
     if (![stamp isEqualToString:_rowModelStamp]) {
         _rowModelStamp = stamp;
         _rowModelCache = [NSMutableDictionary dictionary];
@@ -2394,6 +2472,69 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     return [self manageContextMenuForItem:item];
 }
 #pragma mark - Collection
+/// Cached grid model (see _gridModelCache), same stamp/key
+/// discipline as the table row model.
+- (NSDictionary *)gridModelForItem:(id)item
+                         installed:(LCInstalledApp *)installed
+                             match:(LCAppUpdateMatch *)match {
+    NSString *stamp = [self rowModelStamp];
+    if (![stamp isEqualToString:_gridModelStamp]) {
+        _gridModelStamp = stamp;
+        _gridModelCache = [NSMutableDictionary dictionary];
+    }
+    NSString *key = [NSString stringWithFormat:@"%p|%d|%d|%@",
+        item, match.ignored, match.hasUpdate,
+        installed.version ?: @""];
+    NSDictionary *cached = _gridModelCache[key];
+    if (cached) {
+        return cached;
+    }
+    NSString *status = [self statusTextOfItem:item];
+    LCUpdaterTargetResolution *resolution = match
+        ? LCUpdaterResolutionForMatch(match) : nil;
+    LCUpdaterInstalledFilter itemStatus = [self statusOfItem:item];
+    BOOL gridUpdate =
+        itemStatus == LCUpdaterInstalledFilterUpdates &&
+        match && !match.ignored;
+    NSString *gridMeta;
+    UIColor *gridMetaColor = nil;
+    if (gridUpdate) {
+        gridMeta = [NSString stringWithFormat:@"→ %@",
+            LCUpdaterGridPlainVersion(resolution,
+                                      installed, installed.version)];
+        gridMetaColor = [UIColor systemBlueColor];
+    } else if (match && match.ignored) {
+        gridMeta = LCLocalized(@"Ignored");
+    } else if (itemStatus ==
+                   LCUpdaterInstalledFilterLatest && match) {
+        NSString *v = installed.version ?: @"?";
+        gridMeta = [v hasPrefix:@"v"] ? v
+            : [NSString stringWithFormat:@"v%@", v];
+    } else {
+        gridMeta = status;
+    }
+    NSString *gridVersion =
+        resolution.state == LCUpdaterTargetStateCurrent
+            ? LCUpdaterResolutionCurrentVersionString(resolution,
+                                                      installed)
+            : (installed.version ?: @"?");
+    NSDictionary *model = @{
+        @"meta": gridMeta ?: [NSNull null],
+        @"metaColor": gridMetaColor ?: [NSNull null],
+        @"updateBadge": @(gridUpdate),
+        @"currentBadge": @(itemStatus ==
+                               LCUpdaterInstalledFilterLatest &&
+                           match != nil),
+        @"accessibilityLabel": LCLocalizedFormat(
+            @"%@, %@, %@", installed.displayName, status,
+            gridVersion),
+    };
+    if (_gridModelCache.count >= 2000) {
+        [_gridModelCache removeAllObjects];
+    }
+    _gridModelCache[key] = model;
+    return model;
+}
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
     return (NSInteger)_items.count;
 }
@@ -2415,45 +2556,21 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     id item = _items[indexPath.item];
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;
-    NSString *status = [self statusTextOfItem:item];
     __weak typeof(self) weakSelf = self;
-    LCUpdaterTargetResolution *gridResolution = match
-        ? LCUpdaterResolutionForMatch(match) : nil;
-    BOOL gridUpdate =
-        [self statusOfItem:item] == LCUpdaterInstalledFilterUpdates &&
-        match && !match.ignored;
-    NSString *gridMeta;
-    UIColor *gridMetaColor = nil;
-    if (gridUpdate) {
-        gridMeta = [NSString stringWithFormat:@"→ %@",
-            LCUpdaterGridPlainVersion(gridResolution,
-                                      installed, installed.version)];
-        gridMetaColor = [UIColor systemBlueColor];
-    } else if (match && match.ignored) {
-        gridMeta = LCLocalized(@"Ignored");
-    } else if ([self statusOfItem:item] ==
-                   LCUpdaterInstalledFilterLatest && match) {
-        NSString *v = installed.version ?: @"?";
-        gridMeta = [v hasPrefix:@"v"] ? v
-            : [NSString stringWithFormat:@"v%@", v];
-    } else {
-        gridMeta = status;
-    }
+    NSDictionary *model = [self gridModelForItem:item
+                                       installed:installed
+                                           match:match];
+    id meta = model[@"meta"];
+    id metaColor = model[@"metaColor"];
     LCUpdaterBrowseGridCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"grid" forIndexPath:indexPath];
     [cell configureName:installed.displayName
-                   meta:gridMeta
-              metaColor:gridMetaColor
-            updateBadge:gridUpdate
-           currentBadge:[self statusOfItem:item] == LCUpdaterInstalledFilterLatest && match != nil
+                   meta:meta == [NSNull null] ? nil : meta
+              metaColor:metaColor == [NSNull null] ? nil : metaColor
+            updateBadge:[model[@"updateBadge"] boolValue]
+           currentBadge:[model[@"currentBadge"] boolValue]
                 iconURL:installed.icon ? nil : match.sourceApp.iconURL
                    icon:installed.icon];
-    NSString *gridVersion =
-        gridResolution.state == LCUpdaterTargetStateCurrent
-            ? LCUpdaterResolutionCurrentVersionString(gridResolution,
-                                                      installed)
-            : (installed.version ?: @"?");
-    [cell setDetailsAccessibilityLabel:LCLocalizedFormat(
-        @"%@, %@, %@", installed.displayName, status, gridVersion)];
+    [cell setDetailsAccessibilityLabel:model[@"accessibilityLabel"]];
     cell.detailsHandler = ^{ [weakSelf openVersionsForItem:item]; };
     return cell;
 }
@@ -2971,9 +3088,12 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         reloadData = YES;
     }
     // Order reloadData -> header -> reloadData (#38), but
-    // the pre-header reload only publishes changed counts:
-    // when the table's cached counts already match the
-    // model it is a full extra reloadData+layout per flush.
+    // deduped: the pre-header reload publishes changed
+    // counts; the post-header reload only re-runs when it
+    // has new work — no pre-reload happened, or the header
+    // rebuild itself changed counts (translation toggle).
+    // Both reloads firing was a full extra reloadData +
+    // layout per flush.
     BOOL preReloaded = NO;
     if (reloadData && ![self tableCountsMatchModel]) {
         [self.tableView reloadData];
@@ -2981,7 +3101,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
     if (header) {
         [self refreshHeader];
-        [self.tableView reloadData];
+        if (!preReloaded || ![self tableCountsMatchModel]) {
+            [self.tableView reloadData];
+        }
     } else if (reloadData && !preReloaded) {
         [self.tableView reloadData];
     }
@@ -3087,29 +3209,14 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         }
     }
     _lastDownloadsReload = [NSDate date];
-    // Probe without mutating: _rollbackArchive / the archive
-    // cache are model the table is still querying, so they
-    // must not change until the coalesced flush publishes
-    // them with its reload (#38). A candidate equal to the
-    // current archive (both nil included) needs no reload.
-    LCUpdaterArchivedIPA *candidate =
-        [[LCUpdaterAppDownloadManager sharedManager]
-            rollbackArchiveForBundleIdentifier:_app.bundleIdentifier
-                              installedVersion:_app.version
-                                installedBuild:_app.buildVersion];
-    BOOL sameArchive =
-        (_rollbackArchive.filePath == candidate.filePath ||
-         [_rollbackArchive.filePath
-             isEqualToString:candidate.filePath]) &&
-        (_rollbackArchive.version == candidate.version ||
-         [_rollbackArchive.version
-             isEqualToString:candidate.version]);
-    if (!_archivedIPAsLoaded && sameArchive) {
-        return;
-    }
-    // Coalesced/deferred like every other reload on this page.
-    _pendingDownloadsRefresh = YES;
-    [self scheduleCoalescedReloadData:YES header:YES];
+    // Async probe (scheduleArchiveLookup): the sync
+    // rollbackArchive… call scanned + verified the archive
+    // directory on the main thread per notification. The
+    // async arrival already no-ops when the rollback is
+    // unchanged and sizes are loaded, and publishes model +
+    // coalesced reload atomically when something changed
+    // (#38), so no separate probe/pending flag is needed.
+    [self scheduleArchiveLookup];
 }
 
 /// Table cached section/row counts vs the current model.
@@ -3274,13 +3381,18 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         [self scheduleArchiveLookup];
     }
     [self rebuildSections];
-    // reloadData -> header -> reloadData (#38), pre-header
-    // reload only when counts actually changed (see flush).
+    // reloadData -> header -> reloadData (#38), deduped
+    // like the flush: post-header reload only when no
+    // pre-reload ran or the header changed counts.
+    BOOL preReloaded = NO;
     if (![self tableCountsMatchModel]) {
         [self.tableView reloadData];
+        preReloaded = YES;
     }
     [self refreshHeader];
-    [self.tableView reloadData];
+    if (!preReloaded || ![self tableCountsMatchModel]) {
+        [self.tableView reloadData];
+    }
     _hasPainted = YES;
     [self logManageTiming:@"applySnapshotModel"];
 }
@@ -4079,9 +4191,19 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 /// candidate → confirm; several → pick; none → manual entry of a GitHub
 /// repo or JSON source URL.
 - (void)showBindPickerForApp:(LCInstalledApp *)app indexPath:(NSIndexPath *)indexPath {
-    NSArray<LCSourceApp *> *library = _snapshot.library ?: @[];
+    (void)indexPath;
+    // Library scan (~8,000 apps, normalized-name per app)
+    // + display-map build off-main; picker presents on main.
+    LCUpdaterSnapshot *snapshot = _snapshot;
+    NSArray<LCSourceApp *> *library = snapshot.library ?: @[];
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *capturedMap =
+        _displayMap;
+    NSDictionary<NSString *, id> *binding = _binding;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap =
-        _displayMap ?: LCUpdaterSourceDisplayMap(_snapshot);
+        capturedMap ?: LCUpdaterSourceDisplayMap(snapshot);
     NSString *wantedName = LCBindNormalizedName(app.displayName);
     NSMutableArray<LCSourceApp *> *candidates = [NSMutableArray array];
     for (LCSourceApp *sourceApp in library) {
@@ -4095,16 +4217,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             [candidates addObject:sourceApp];
         }
     }
-    BOOL hasBinding = _binding != nil;
-    if (candidates.count == 0) {
-        if (!hasBinding) {
-            [self showManualBindEntryForApp:app];
-            return;
-        }
-    } else if (candidates.count == 1 && !hasBinding) {
-        [self confirmBindApp:app toSourceApp:candidates.firstObject];
-        return;
-    }
+    BOOL hasBinding = binding != nil;
     NSMutableArray<NSString *> *titles = [NSMutableArray array];
     for (LCSourceApp *candidate in candidates) {
         LCUpdaterSourceDisplayIdentity *identity = LCUpdaterDisplayIdentityForSourceApp(candidate, displayMap);
@@ -4115,11 +4228,10 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             ? [NSString stringWithFormat:@"%@ · %@", candidate.name ?: @"", sourceLabel]
             : (candidate.name ?: @"")];
     }
-    [titles addObject:LCLocalized(@"Enter manually…")];
     NSInteger boundIndex = -1;
     if (hasBinding) {
-        NSString *boundRepo = LCSafeString(_binding[@"repo"]);
-        NSString *boundURL = LCSafeString(_binding[@"url"]);
+        NSString *boundRepo = LCSafeString(binding[@"repo"]);
+        NSString *boundURL = LCSafeString(binding[@"url"]);
         for (NSUInteger i = 0; i < candidates.count; i++) {
             LCSourceApp *candidate = candidates[i];
             BOOL repoMatch = boundRepo.length &&
@@ -4136,14 +4248,36 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
             }
         }
     }
-    __weak typeof(self) weakSelf = self;
-    LCUpdaterPushChoiceSelected(self,
-        LCLocalized(@"Link Update Source"), titles, boundIndex,
-        ^(NSInteger index) {
+    dispatch_async(dispatch_get_main_queue(), ^{
         LCUpdaterInstalledManageViewController *controller = weakSelf;
-        if (!controller) return;
-        if (index >= (NSInteger)candidates.count) [controller showManualBindEntryForApp:app];
-        else [controller confirmBindApp:app toSourceApp:candidates[(NSUInteger)index]];
+        if (!controller || !controller.view.window) {
+            return;
+        }
+        if (controller->_snapshot != snapshot) {
+            // Library moved under the scan: rescan fresh
+            // rather than offer stale candidates.
+            [controller showBindPickerForApp:app indexPath:nil];
+            return;
+        }
+        if (candidates.count == 0 && !hasBinding) {
+            [controller showManualBindEntryForApp:app];
+            return;
+        }
+        if (candidates.count == 1 && !hasBinding) {
+            [controller confirmBindApp:app
+                          toSourceApp:candidates.firstObject];
+            return;
+        }
+        [titles addObject:LCLocalized(@"Enter manually…")];
+        LCUpdaterPushChoiceSelected(controller,
+            LCLocalized(@"Link Update Source"), titles, boundIndex,
+            ^(NSInteger index) {
+            LCUpdaterInstalledManageViewController *host = weakSelf;
+            if (!host) return;
+            if (index >= (NSInteger)candidates.count) [host showManualBindEntryForApp:app];
+            else [host confirmBindApp:app toSourceApp:candidates[(NSUInteger)index]];
+        });
+    });
     });
 }
 

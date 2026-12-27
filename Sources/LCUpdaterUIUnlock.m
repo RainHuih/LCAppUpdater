@@ -626,6 +626,14 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                     refreshSingleSourceWithStatus:status
                                        completion:^(LCUpdaterSnapshot *snapshot) {
                     [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
+                    // Whole-library rebind scan + per-candidate
+                    // download-policy evaluation run off-main
+                    // (the waiting card stays up); only the
+                    // dismiss/download continuation returns to
+                    // the main queue. Model objects are read,
+                    // never mutated, in the scan.
+                    dispatch_async(dispatch_get_global_queue(
+                                       QOS_CLASS_USER_INITIATED, 0), ^{
                     // Rebind to the refreshed app by exact source +
                     // bundle identity (canonical source as fallback).
                     NSMutableArray<LCSourceApp *> *candidates =
@@ -633,17 +641,26 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                     NSMutableArray<NSNumber *> *exactSources =
                         [NSMutableArray array];
                     for (LCSourceApp *candidate in snapshot.library) {
+                        // Cheap identity first: the canonical
+                        // source key parse only runs for a
+                        // same-app candidate whose source is
+                        // not already an exact string match.
+                        // (Previously every library app paid
+                        // the canonical parse.)
+                        BOOL sameApp = bundleIdentifier.length
+                            ? [candidate.bundleIdentifier
+                                  caseInsensitiveCompare:bundleIdentifier] == NSOrderedSame
+                            : [candidate.name isEqualToString:capturedApp.name];
+                        if (!sameApp) {
+                            continue;
+                        }
                         BOOL exactSource =
                             [candidate.sourceURL.absoluteString
                                 isEqualToString:capturedApp.sourceURL.absoluteString ?: @""];
                         BOOL sameSource = exactSource || (key.length &&
                             [key isEqualToString:LCUpdaterCanonicalJSONSourceKey(
                                 candidate.sourceURL.absoluteString) ?: @""]);
-                        BOOL sameApp = bundleIdentifier.length
-                            ? [candidate.bundleIdentifier
-                                  caseInsensitiveCompare:bundleIdentifier] == NSOrderedSame
-                            : [candidate.name isEqualToString:capturedApp.name];
-                        if (sameSource && sameApp) {
+                        if (sameSource) {
                             [candidates addObject:candidate];
                             [exactSources addObject:@(exactSource)];
                         }
@@ -713,6 +730,7 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                     if (!unlocked) {
                         unlocked = candidates.firstObject;
                     }
+                    dispatch_async(dispatch_get_main_queue(), ^{
                     LCUpdaterDismissWaitingAlert(wait, ^{
                         UIViewController *host3 = weakHost;
                         if (!host3) { return; }
@@ -730,6 +748,8 @@ void LCUpdaterPresentUnlock(UIViewController *host,
                                 : unlocked.bundleIdentifier,
                             LCLocalized(@"Install"));
                         (void)iconURL; (void)iconImage;
+                    });
+                    });
                     });
                 }];
             };

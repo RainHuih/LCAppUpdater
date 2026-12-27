@@ -45,16 +45,16 @@ static BOOL LCUpdaterDeveloperRepeatsName(NSString *developer,
 /// computed once on first display or prefetch and reused
 /// on every dequeue, instead of recomputing per cell and
 /// caching match/installed/resolution in three separate
-/// pointer dictionaries. Browse keeps VMs in an
-/// index-aligned array (NSNull = not built yet) sized to
-/// the current entries — no 8000-entry precompute; only
-/// visited/prefetched rows ever build one, and the array
-/// is dropped wholesale by clearBrowseCellCaches (snapshot
+/// pointer dictionaries. Browse keeps VMs in a sparse
+/// dictionary keyed by entry index — no 8000-entry
+/// precompute or slot array; only visited/prefetched rows
+/// ever build one, and the dictionary is swapped out
+/// wholesale by clearBrowseCellCaches (snapshot
 /// apply, filter dispatch/install, language or state-
 /// generation change on viewWillAppear, display-map or
 /// source-selection change). A built-count cap bounds
 /// retention on a full 8000-row scroll: past the cap the
-/// array resets and visible rows rebuild lazily.
+/// dictionary resets and visible rows rebuild lazily.
 /// Grid-only fields build on first grid use, so list-only
 /// browsing never pays for them (and vice versa the list
 /// fields are the shared core both surfaces need).
@@ -613,6 +613,31 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     return keys;
 }
 
+/// Order-sensitive hash of a key sequence (count + each
+/// key's length and characters), computed where the keys
+/// are built (background filter queue for large lists) so
+/// apply compares hashes instead of walking two O(N)
+/// string arrays on the main thread. A collision only
+/// downgrades a full reload to a visible-rows reload /
+/// skip; visible rows repaint from current entries on
+/// the visible path, and the next differing publish
+/// full-reloads.
+static NSUInteger LCUpdaterBrowseKeysHash(
+    NSArray<NSString *> *keys) {
+    uint64_t hash = 1469598103934665603ULL;
+    hash ^= (uint64_t)keys.count;
+    hash *= 1099511628211ULL;
+    for (NSString *key in keys ?: @[]) {
+        hash ^= (uint64_t)key.length;
+        hash *= 1099511628211ULL;
+        for (NSUInteger i = 0; i < key.length; i++) {
+            hash ^= [key characterAtIndex:i];
+            hash *= 1099511628211ULL;
+        }
+    }
+    return (NSUInteger)hash;
+}
+
 @implementation LCUpdaterBrowseViewController {
     LCUpdaterSnapshot *_snapshot;
     NSArray<LCSourceStatus *> *_sources;
@@ -658,14 +683,17 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSString *_displayMapSignature;
     NSString *_lastDisplaySignature;
     NSUInteger _snapshotGeneration;
-    // Lazy cell VMs, index-aligned with _entries (NSNull =
-    // not built). Replaces the match/installed/resolution
+    // Lazy cell VMs keyed by entry index. Replaces the
+    // match/installed/resolution
     // pointer dictionaries: one VM per visited entry holds
     // all three plus the rendered strings. Generation
     // stamp fields validate the VMs against display map /
     // selection / language / state generation.
-    NSMutableArray *_cellVMs;
+    // Sparse: only built VMs retained, keyed by entry
+    // index. No O(N) NSNull fill/reset over 8000 rows.
+    NSMutableDictionary<NSNumber *, LCUpdaterBrowseCellVM *> *_cellVMs;
     NSUInteger _cellVMBuiltCount;
+    NSUInteger _cellVMEntriesCount;
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
         *_cellVMDisplayMap;
     BOOL _cellVMShowSource;
@@ -681,8 +709,12 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL _retrying;
     NSString *_retrySourceKey;
     NSUInteger _retryGeneration;
-    NSArray<NSString *> *_lastReloadedEntryKeys; // C08
-    NSArray<NSString *> *_lastReloadedEntryContentKeys;
+    // C08 reload identity/content as hashes (see
+    // LCUpdaterBrowseKeysHash); valid=NO forces full reload.
+    NSUInteger _lastReloadedEntryKeysHash;
+    NSUInteger _lastReloadedEntryContentKeysHash;
+    NSUInteger _lastReloadedEntryCount;
+    BOOL _lastReloadedKeysValid;
     BOOL _scrollToTopOnNextReload;
     BOOL _contentLoadInFlight;
     /// Showing an unpublished disk-cache paint (cold race:
@@ -766,7 +798,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _entries = @[];
     _sourceMenuItems = @[];
     _displayMap = @{};
-    _cellVMs = [NSMutableArray array];
+    _cellVMs = [NSMutableDictionary dictionary];
 
     _headerContainer = [[UIView alloc] init];
     _headerContainer.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1044,8 +1076,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
                 [self rebuildSourceMenu];
                 [_collectionView.collectionViewLayout
                     invalidateLayout];
-                _lastReloadedEntryKeys = nil;
-                _lastReloadedEntryContentKeys = nil;
+                _lastReloadedKeysValid = NO;
                 [self updateContentVisibility];
                 // Incoming surface may have skipped its
                 // reloadData while hidden; catch it up to
@@ -1056,10 +1087,18 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
                 0, -_tableView.adjustedContentInset.top);
             _collectionView.contentOffset = CGPointMake(
                 0, -_collectionView.adjustedContentInset.top);
-            if (!_tableView.hidden) {
-                [_tableView layoutIfNeeded];
-            } else {
-                [_collectionView layoutIfNeeded];
+            // Forced layout only when the surface swapped:
+            // a sort-only change keeps the same surface and
+            // entries, so laying out here just configured
+            // visible cells inside the appearance frame
+            // before applyFilter's reload reconfigured them.
+            // The system layout pass paints the first frame.
+            if (layoutChanged) {
+                if (!_tableView.hidden) {
+                    [_tableView layoutIfNeeded];
+                } else {
+                    [_collectionView layoutIfNeeded];
+                }
             }
         }];
         [self applyFilter];
@@ -1263,8 +1302,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         // identical-keys fast path only reloads visible items and
         // would keep stale layout attributes for the first frame.
         [_collectionView.collectionViewLayout invalidateLayout];
-        _lastReloadedEntryKeys = nil;
-            _lastReloadedEntryContentKeys = nil;
+        _lastReloadedKeysValid = NO;
         [self applyFilter];
         // Catch the incoming surface up if it skipped its
         // reloadData while hidden. Synchronous applyFilter
@@ -2013,12 +2051,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 }
 
 /// All per-entry cell state shares one lifetime: the lazy
-/// VM array is cleared on snapshot apply, on applyFilter
-/// dispatch, and again when a computed filter installs
-/// (cells configuring against the old entries during the
-/// async window refill it). Index-aligned with _entries
-/// (NSNull = not built); no pointer-keyed dictionaries,
-/// no per-cell string keys. The generation stamp
+/// VM dictionary is cleared on snapshot apply, on
+/// applyFilter dispatch, and again when a computed filter
+/// installs (cells configuring against the old entries
+/// during the async window refill it). Sparse, keyed by
+/// entry index; the generation stamp
 /// (display map identity, source selection, UI language,
 /// service state generation) is captured at clear time
 /// and revalidated on VM misses and viewWillAppear: a
@@ -2040,9 +2077,19 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     _cellVMGenerationValid = YES;
 }
 - (void)clearBrowseCellCaches {
-    [_cellVMs removeAllObjects];
+    // Swap, don't walk: releasing up to 2000 VMs (strings,
+    // resolutions) on the main thread landed inside apply
+    // / appearance frames. The old dictionary releases on
+    // a utility queue; a fresh sparse one takes over.
+    NSMutableDictionary *old = _cellVMs;
+    _cellVMs = [NSMutableDictionary dictionary];
     _cellVMBuiltCount = 0;
+    _cellVMEntriesCount = _entries.count;
     [self stampBrowseCellVMGeneration];
+    if (old.count) {
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_UTILITY, 0), ^{ (void)old; });
+    }
 }
 - (BOOL)browseCellVMGenerationIsCurrent {
     return _cellVMGenerationValid &&
@@ -2056,8 +2103,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 /// VM for an entry index, built lazily on first use
 /// (cell or prefetch). Pending (large list, match index/
 /// claims still building off-main): returns nil with
-/// *outPending YES and caches nothing — the slot stays
-/// NSNull, never a cached nil match — so the ready
+/// *outPending YES and caches nothing — no slot is
+/// stored, never a cached nil match — so the ready
 /// notification's visible-cell reconfigure builds it.
 /// Small lists (<1500 library apps, the same threshold
 /// applyFilter computes synchronously under) resolve
@@ -2074,16 +2121,14 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     if (index >= _entries.count) {
         return nil;
     }
-    if (_cellVMs.count != _entries.count) {
-        _cellVMs = [NSMutableArray arrayWithCapacity:_entries.count];
-        for (NSUInteger i = 0; i < _entries.count; i++) {
-            [_cellVMs addObject:[NSNull null]];
-        }
-        _cellVMBuiltCount = 0;
-        [self stampBrowseCellVMGeneration];
+    if (_cellVMEntriesCount != _entries.count) {
+        // Entries swapped without a clear (defensive; the
+        // apply paths clear): index-keyed VMs no longer
+        // describe these rows.
+        [self clearBrowseCellCaches];
     }
-    id slot = _cellVMs[index];
-    if ([slot isKindOfClass:[LCUpdaterBrowseCellVM class]]) {
+    LCUpdaterBrowseCellVM *slot = _cellVMs[@(index)];
+    if (slot) {
         // Cheap hit-path validation (pointer/bool only):
         // a display-map rebuild (rotation, layout switch)
         // or selection change must not serve VMs whose
@@ -2150,13 +2195,13 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     // on next dequeue, so the cap costs a few rebuilds
     // per 2000 rows instead of unbounded retention.
     if (_cellVMBuiltCount >= 2000) {
-        [_cellVMs removeAllObjects];
-        for (NSUInteger i = 0; i < _entries.count; i++) {
-            [_cellVMs addObject:[NSNull null]];
-        }
+        NSMutableDictionary *old = _cellVMs;
+        _cellVMs = [NSMutableDictionary dictionary];
         _cellVMBuiltCount = 0;
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_UTILITY, 0), ^{ (void)old; });
     }
-    _cellVMs[index] = vm;
+    _cellVMs[@(index)] = vm;
     _cellVMBuiltCount++;
     return vm;
 }
@@ -2874,19 +2919,22 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // apply guard dropped the result, delaying the latest
     // round behind it on the serial queue.
     if (superseded()) { return nil; }
-    NSArray<NSString *> *entryKeys =
-        LCUpdaterBrowseEntryKeys(sortedEntries);
+    // Hash here (filter queue for large lists): apply
+    // must not walk two O(N) key arrays on the main
+    // thread, and the arrays themselves are not retained.
+    NSUInteger entryKeysHash = LCUpdaterBrowseKeysHash(
+        LCUpdaterBrowseEntryKeys(sortedEntries));
     if (superseded()) { return nil; }
-    NSArray<NSString *> *entryContentKeys =
+    NSUInteger entryContentKeysHash = LCUpdaterBrowseKeysHash(
         LCUpdaterBrowseEntryContentKeys(
             sortedEntries, mergedGroupsResult, metricsKey,
-            snapshot.installedApps, displayMap);
+            snapshot.installedApps, displayMap));
     if (superseded()) { return nil; }
     return @{
         @"entries": sortedEntries ?: @[],
         @"mergedGroups": mergedGroupsResult ?: @{},
-        @"entryKeys": entryKeys,
-        @"entryContentKeys": entryContentKeys,
+        @"entryKeysHash": @(entryKeysHash),
+        @"entryContentKeysHash": @(entryContentKeysHash),
         @"nameSorted": nameSorted ?: @[],
         @"sources": sources ?: @[],
     };
@@ -3026,10 +3074,14 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // only (off-screen cells reconfigure when dequeued). Any
     // insert/delete/reorder/empty-state change falls back to a
     // full reload. begin/endUpdates drops cached row heights.
-    NSArray<NSString *> *entryKeys = computed[@"entryKeys"];
-    NSArray<NSString *> *entryContentKeys = computed[@"entryContentKeys"];
+    NSUInteger entryKeysHash =
+        [computed[@"entryKeysHash"] unsignedIntegerValue];
+    NSUInteger entryContentKeysHash =
+        [computed[@"entryContentKeysHash"] unsignedIntegerValue];
     BOOL sameIdentity = _entries.count > 0 &&
-        [entryKeys isEqualToArray:_lastReloadedEntryKeys];
+        _lastReloadedKeysValid &&
+        _lastReloadedEntryCount == _entries.count &&
+        entryKeysHash == _lastReloadedEntryKeysHash;
     BOOL showTable = !_tableView.hidden;
     // The visible surface skipped a reload while it was
     // hidden (layout/visibility switch): its internal
@@ -3042,8 +3094,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // identity+versions unchanged, menu/header already updated
     // above — skip the reload (grid flicker / offset jump).
     if (sameIdentity && !visibleStale && !_scrollToTopOnNextReload &&
-        [entryContentKeys isEqualToArray:
-            _lastReloadedEntryContentKeys]) {
+        entryContentKeysHash ==
+            _lastReloadedEntryContentKeysHash) {
         // No reload: focused control (if any) stays put.
         // Still clamp a settled overscroll gap: this skip is
         // a final-apply path too (refresh changed nothing
@@ -3157,8 +3209,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     // viewport, whose restore caps at the resting top but
     // keeps any captured overscroll below it.
     [self clampOverscrollIfSettled];
-    _lastReloadedEntryKeys = entryKeys;
-    _lastReloadedEntryContentKeys = entryContentKeys;
+    _lastReloadedEntryKeysHash = entryKeysHash;
+    _lastReloadedEntryContentKeysHash = entryContentKeysHash;
+    _lastReloadedEntryCount = _entries.count;
+    _lastReloadedKeysValid = YES;
     if (focusedInstallKey.length > 0) {
         // Visible surface only: laying out the hidden one
         // configures its cells (and its count may be pending
@@ -4044,6 +4098,11 @@ LCUpdaterDetectSourcesInText(NSString *text) {
     // cancel + re-present of the same controller cannot
     // add/show a route card for the cancelled check.
     NSUInteger _checkingGeneration;
+    // Preview debounce/background-classify generations:
+    // installed != current means the shown preview (and
+    // _newEntries) lags the text; confirm flushes sync.
+    NSUInteger _previewGeneration;
+    NSUInteger _previewInstalledGeneration;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -4187,6 +4246,11 @@ LCUpdaterDetectSourcesInText(NSString *text) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [_recommendedView refreshState];
+    // Re-presented after a dismissal dropped a late
+    // preview install: catch the preview up to the text.
+    if (_previewInstalledGeneration != _previewGeneration) {
+        [self updatePreview];
+    }
 }
 /// Keep the whole stack scrollable above the keyboard instead of
 /// letting it cover the preview / recommended sections.
@@ -4228,10 +4292,28 @@ LCUpdaterDetectSourcesInText(NSString *text) {
         _manualText = textView.text;
     }
     _errorLabel.hidden = YES;
-    [self updatePreview];
+    _placeholder.hidden = textView.text.length > 0;
+    // Debounce per-keystroke preview: detect+classify over
+    // a large paste ran on the main thread for every key.
+    NSUInteger generation = ++_previewGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.15 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), ^{
+        LCUpdaterAddSourceViewController *controller = weakSelf;
+        if (controller &&
+            controller->_previewGeneration == generation) {
+            [controller runPreviewGeneration:generation];
+        }
+    });
 }
+/// Immediate preview for non-typing callers (segment
+/// switch, recommended add, checking end): cancels any
+/// pending debounce, classify still runs off-main.
 - (void)updatePreview {
-    _placeholder.hidden = _textView.text.length > 0;
+    [self runPreviewGeneration:++_previewGeneration];
+}
+- (NSSet<NSString *> *)previewExistingKeys {
     LCUpdaterService *service = [LCUpdaterService sharedService];
     NSMutableArray<NSString *> *configuredURLs = [NSMutableArray array];
     for (NSURL *url in [service jsonSourceURLs]) {
@@ -4248,10 +4330,48 @@ LCUpdaterDetectSourcesInText(NSString *text) {
             [existingKeys addObject:key];
         }
     }
-    LCUpdaterSourceListParseResult *parsed =
-        LCUpdaterDetectSourcesInText(_textView.text ?: @"");
-    LCUpdaterSourceListClassification *classified =
-        LCUpdaterClassifySourceEntries(parsed.entries, existingKeys);
+    return existingKeys;
+}
+- (void)runPreviewGeneration:(NSUInteger)generation {
+    _placeholder.hidden = _textView.text.length > 0;
+    NSString *text = _textView.text ?: @"";
+    // Configured-source keys snapshot on main (service
+    // lock reads); detect+classify are pure and run
+    // off-main. Empty text installs synchronously so
+    // first paint / clearing never lags a frame.
+    NSSet<NSString *> *existingKeys = [self previewExistingKeys];
+    if (text.length == 0) {
+        [self installPreviewParsed:LCUpdaterDetectSourcesInText(text)
+                        classified:LCUpdaterClassifySourceEntries(
+                            @[], existingKeys)
+                        generation:generation];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+        QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterSourceListParseResult *parsed =
+            LCUpdaterDetectSourcesInText(text);
+        LCUpdaterSourceListClassification *classified =
+            LCUpdaterClassifySourceEntries(parsed.entries,
+                                           existingKeys);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterAddSourceViewController *controller =
+                weakSelf;
+            if (!controller ||
+                controller->_previewGeneration != generation) {
+                return; // superseded by a newer edit/call
+            }
+            [controller installPreviewParsed:parsed
+                                  classified:classified
+                                  generation:generation];
+        });
+    });
+}
+- (void)installPreviewParsed:(LCUpdaterSourceListParseResult *)parsed
+                  classified:(LCUpdaterSourceListClassification *)classified
+                  generation:(NSUInteger)generation {
+    _previewInstalledGeneration = generation;
     _newEntries = classified.addedEntries;
     _duplicateGitHubRepo = nil;
     if (parsed.entries.count == 1 && _newEntries.count == 0 &&
@@ -4310,11 +4430,29 @@ LCUpdaterDetectSourcesInText(NSString *text) {
             _checkingGeneration++;
             [self setCheckingRepo:NO];
         }
+        // Drop any in-flight preview install for the
+        // dismissed sheet (viewWillAppear re-runs it).
+        _previewGeneration++;
     }
 }
 - (void)confirm {
     if (_checkingRepo) {
         return;
+    }
+    if (_previewInstalledGeneration != _previewGeneration) {
+        // Preview lags the text (debounce/background
+        // classify still in flight): classify synchronously
+        // once so Add acts on what is actually typed, never
+        // on the previous preview's entries.
+        NSUInteger generation = ++_previewGeneration;
+        NSString *text = _textView.text ?: @"";
+        LCUpdaterSourceListParseResult *parsed =
+            LCUpdaterDetectSourcesInText(text);
+        [self installPreviewParsed:parsed
+                        classified:LCUpdaterClassifySourceEntries(
+                            parsed.entries,
+                            [self previewExistingKeys])
+                        generation:generation];
     }
     if (_newEntries.count == 0) {
         if (_duplicateGitHubRepo.length) {

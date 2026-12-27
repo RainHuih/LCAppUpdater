@@ -5,6 +5,19 @@
 
 #pragma mark - Storage page (Settings > Data > Storage)
 
+/// Cancellation for one storage scan. A newer reload (or
+/// dealloc) cancels the previous token; background stages
+/// check it between categories and inside the file walk,
+/// so a superseded scan stops instead of running to
+/// completion behind the fresh one. Atomic: set on main,
+/// read on utility queues.
+@interface LCStorageScanToken : NSObject
+@property (atomic, assign) BOOL cancelled;
+@end
+
+@implementation LCStorageScanToken
+@end
+
 /// Bounded recursive scan of regular files under `roots` for the
 /// storage page. Symlinks are never followed or counted (lstat):
 /// a planted link must not pull outside files into a clean. Runs
@@ -15,19 +28,23 @@ static NSArray<LCUpdaterStorageItem *> *
 LCUpdaterStorageScanRootsProtected(
     NSArray<NSString *> *roots, BOOL recursive,
     NSSet<NSString *> *protectedNames,
-    NSSet<NSString *> *protectedDirectories);
+    NSSet<NSString *> *protectedDirectories,
+    LCStorageScanToken *token);
 static NSArray<LCUpdaterStorageItem *> *LCUpdaterStorageScanRoots(
     NSArray<NSString *> *roots, BOOL recursive,
-    NSSet<NSString *> *protectedNames) {
+    NSSet<NSString *> *protectedNames,
+    LCStorageScanToken *token) {
     return LCUpdaterStorageScanRootsProtected(roots, recursive,
-                                              protectedNames, nil);
+                                              protectedNames, nil,
+                                              token);
 }
 
 static NSArray<LCUpdaterStorageItem *> *
 LCUpdaterStorageScanRootsProtected(
     NSArray<NSString *> *roots, BOOL recursive,
     NSSet<NSString *> *protectedNames,
-    NSSet<NSString *> *protectedDirectories) {
+    NSSet<NSString *> *protectedDirectories,
+    LCStorageScanToken *token) {
     NSMutableArray<LCUpdaterStorageItem *> *items = [NSMutableArray array];
     NSUInteger visited = 0;
     for (NSString *root in roots) {
@@ -37,6 +54,9 @@ LCUpdaterStorageScanRootsProtected(
         NSMutableArray<NSArray *> *stack =
             [NSMutableArray arrayWithObject:@[root, @0]];
         while (stack.count && visited < 100000) {
+            if ((visited & 127) == 0 && token.cancelled) {
+                return items;
+            }
             NSArray *entry = stack.lastObject;
             [stack removeLastObject];
             NSString *path = entry[0];
@@ -184,6 +204,19 @@ static void LCUpdaterStorageDeleteItems(
     BOOL _cleaning;
     NSUInteger _generation;
     NSDate *_lastReload;
+    /// Token of the in-flight scan; a newer reload cancels
+    /// it so the old background stages stop early.
+    LCStorageScanToken *_scanToken;
+    /// Last structural-post view of "a download is
+    /// running". Progress ticks and the trailing-reload
+    /// poll read this instead of syncing allDownloads on
+    /// the manager queue several times a second.
+    BOOL _hasActiveDownload;
+    /// Grand/group totals for the applied summaries,
+    /// computed once per snapshot instead of per cell.
+    int64_t _cachedGrandTotalBytes;
+    int64_t _cachedGroupTotalBytes[3];
+    BOOL _totalsValid;
     /// Structural change arrived while reload was blocked
     /// (clean/modal/throttle/active download): reload
     /// trailing once unblocked instead of dropping it.
@@ -359,12 +392,28 @@ static void LCUpdaterStorageDeleteItems(
 }
 
 - (void)dealloc {
+    _scanToken.cancelled = YES;
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    BOOL wasDirty = _storageDirty;
     _storageDirty = NO;
+    // Throttle appearance rescans: push/pop and modal
+    // returns used to restart the full category scan
+    // every time, cancelling the previous one mid-flight.
+    // A scan already running, or one started <3s ago with
+    // nothing marked dirty since, covers this appearance;
+    // structural posts still force a reload via
+    // downloadsDidChange / the trailing path.
+    if (!wasDirty && _loading) {
+        return;
+    }
+    if (!wasDirty && _loaded && _lastReload &&
+        [[NSDate date] timeIntervalSinceDate:_lastReload] < 3.0) {
+        return;
+    }
     [self reloadSnapshot];
 }
 
@@ -374,13 +423,20 @@ static void LCUpdaterStorageDeleteItems(
          [[NSDate date] timeIntervalSinceDate:_lastReload] < 3.0)) {
         return YES;
     }
+    return _hasActiveDownload;
+}
+
+/// Refresh the cached active-download flag. Structural
+/// posts only (start/pause/finish); ticks never call this.
+- (void)refreshActiveDownloadFlag {
+    _hasActiveDownload = NO;
     for (LCUpdaterAppDownload *download in
          [[LCUpdaterAppDownloadManager sharedManager] allDownloads]) {
         if (download.state == LCUpdaterAppDownloadStateDownloading) {
-            return YES;
+            _hasActiveDownload = YES;
+            break;
         }
     }
-    return NO;
 }
 
 - (void)scheduleTrailingStorageReload {
@@ -412,12 +468,16 @@ static void LCUpdaterStorageDeleteItems(
     // download), marks dirty and reloads trailing.
     BOOL progressOnly =
         [note.userInfo[LCUpdaterAppDownloadsProgressKey] boolValue];
-    LCUpdaterDownloadsReloadDecision decision =
-        LCUpdaterDownloadsReloadDecisionFor(
-            progressOnly, [self storageReloadBlocked]);
-    if (decision == LCUpdaterDownloadsReloadIgnoreProgress) {
+    if (progressOnly) {
+        // Early return before any blocked check: evaluating
+        // it used to sync allDownloads on the manager queue
+        // on every progress tick.
         return;
     }
+    [self refreshActiveDownloadFlag];
+    LCUpdaterDownloadsReloadDecision decision =
+        LCUpdaterDownloadsReloadDecisionFor(
+            NO, [self storageReloadBlocked]);
     if (decision == LCUpdaterDownloadsReloadMarkDirty) {
         _storageDirty = YES;
         [self scheduleTrailingStorageReload];
@@ -433,15 +493,22 @@ static void LCUpdaterStorageDeleteItems(
 /// sum to the grand total: Duplicate IPAs (a subset of
 /// Downloaded IPAs) never add bytes of their own.
 - (NSArray<NSArray<NSNumber *> *> *)groups {
-    return @[
-        @[@(LCUpdaterStorageCategoryDownloadedIPAs),
-          @(LCUpdaterStorageCategoryDuplicateIPAs)],
-        @[@(LCUpdaterStorageCategorySourceCache),
-          @(LCUpdaterStorageCategoryIconCache),
-          @(LCUpdaterStorageCategoryTranslationCache)],
-        @[@(LCUpdaterStorageCategoryTweakBackups),
-          @(LCUpdaterStorageCategoryOtherCaches)],
-    ];
+    // Constant table; built once instead of allocating
+    // nested arrays on every data-source/cell query.
+    static NSArray<NSArray<NSNumber *> *> *groups;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        groups = @[
+            @[@(LCUpdaterStorageCategoryDownloadedIPAs),
+              @(LCUpdaterStorageCategoryDuplicateIPAs)],
+            @[@(LCUpdaterStorageCategorySourceCache),
+              @(LCUpdaterStorageCategoryIconCache),
+              @(LCUpdaterStorageCategoryTranslationCache)],
+            @[@(LCUpdaterStorageCategoryTweakBackups),
+              @(LCUpdaterStorageCategoryOtherCaches)],
+        ];
+    });
+    return groups;
 }
 
 - (NSString *)titleForGroup:(NSInteger)group {
@@ -469,6 +536,9 @@ static void LCUpdaterStorageDeleteItems(
 }
 
 - (int64_t)totalBytesForGroup:(NSInteger)group {
+    if (_totalsValid && group >= 0 && group < 3) {
+        return _cachedGroupTotalBytes[group];
+    }
     int64_t total = 0;
     for (NSNumber *key in [self groups][(NSUInteger)group]) {
         if (key.integerValue == LCUpdaterStorageCategoryDuplicateIPAs) {
@@ -480,11 +550,51 @@ static void LCUpdaterStorageDeleteItems(
 }
 
 - (NSArray<NSNumber *> *)categoryOrder {
-    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
-    for (NSArray<NSNumber *> *group in [self groups]) {
-        [order addObjectsFromArray:group];
-    }
+    static NSArray<NSNumber *> *order;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray<NSNumber *> *built =
+            [NSMutableArray array];
+        for (NSArray<NSNumber *> *group in [self groups]) {
+            [built addObjectsFromArray:group];
+        }
+        order = [built copy];
+    });
     return order;
+}
+
+/// Recompute cached grand/group totals from the applied
+/// summaries. Call wherever _summaries is replaced.
+- (void)recomputeCachedTotals {
+    _cachedGrandTotalBytes = 0;
+    for (NSInteger group = 0; group < 3; group++) {
+        int64_t total = 0;
+        for (NSNumber *key in [self groups][(NSUInteger)group]) {
+            if (key.integerValue ==
+                LCUpdaterStorageCategoryDuplicateIPAs) {
+                continue;
+            }
+            total += _summaries[key].totalBytes;
+        }
+        _cachedGroupTotalBytes[group] = total;
+    }
+    // Grand total keeps the policy semantics (positive
+    // only, saturating), duplicates excluded.
+    NSMutableArray<LCUpdaterStorageSummary *> *summaries =
+        [NSMutableArray array];
+    for (NSNumber *key in [self categoryOrder]) {
+        if (key.integerValue ==
+            LCUpdaterStorageCategoryDuplicateIPAs) {
+            continue;
+        }
+        LCUpdaterStorageSummary *summary = _summaries[key];
+        if (summary) {
+            [summaries addObject:summary];
+        }
+    }
+    _cachedGrandTotalBytes =
+        LCUpdaterStorageGrandTotalBytes(summaries);
+    _totalsValid = YES;
 }
 
 - (NSString *)titleForCategory:(LCUpdaterStorageCategory)category {
@@ -521,6 +631,12 @@ static void LCUpdaterStorageDeleteItems(
 /// not a cache and keeps its own clear action.
 - (void)reloadSnapshot {
     NSUInteger generation = ++_generation;
+    // Cancel the previous scan's background stages; its
+    // manager-queue stage may still finish, but its
+    // completion then aborts before scanning further.
+    _scanToken.cancelled = YES;
+    LCStorageScanToken *token = [[LCStorageScanToken alloc] init];
+    _scanToken = token;
     _lastReload = [NSDate date];
     _loading = YES;
     _refreshItem.enabled = NO;
@@ -529,11 +645,20 @@ static void LCUpdaterStorageDeleteItems(
         [LCUpdaterAppDownloadManager sharedManager];
     [manager storageArchiveItemsWithCompletion:
         ^(NSArray<LCUpdaterStorageItem *> *archiveItems) {
+        if (token.cancelled) {
+            return;
+        }
         [manager storageResumeDataWithCompletion:
             ^(NSString *resumeDirectory,
               NSSet<NSString *> *protectedResumeNames) {
+            if (token.cancelled) {
+                return;
+            }
             dispatch_async(
                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                if (token.cancelled) {
+                    return;
+                }
                 NSArray<NSString *> *caches =
                     NSSearchPathForDirectoriesInDomains(
                         NSCachesDirectory, NSUserDomainMask, YES);
@@ -563,29 +688,45 @@ static void LCUpdaterStorageDeleteItems(
                 // Other caches: resume data (protected while a
                 // download still needs it) plus stray regular
                 // files directly under Caches/LCAppUpdater.
+                // Sequential category scans with a cancel
+                // check between each: a superseded scan
+                // stops here instead of walking every root.
                 NSMutableArray<LCUpdaterStorageItem *> *otherItems =
                     [LCUpdaterStorageScanRoots(
                         resumeDirectory.length ? @[resumeDirectory] : @[],
-                        NO, protectedResumeNames) mutableCopy];
-                for (LCUpdaterStorageItem *item in
-                     LCUpdaterStorageScanRoots(@[pluginCache], NO, nil)) {
-                    [otherItems addObject:item];
-                }
+                        NO, protectedResumeNames, token) mutableCopy];
+                if (token.cancelled) { return; }
+                [otherItems addObjectsFromArray:
+                     LCUpdaterStorageScanRoots(@[pluginCache], NO, nil,
+                                               token)];
+                if (token.cancelled) { return; }
+                NSArray<LCUpdaterStorageItem *> *tweakItems =
+                    LCUpdaterStorageScanRootsProtected(
+                        tweakRoots, YES, nil,
+                        LCUpdaterTweakBackupInUseDirectories(), token);
+                if (token.cancelled) { return; }
+                NSArray<LCUpdaterStorageItem *> *sourceItems =
+                    LCUpdaterStorageScanRoots(sourceRoots, NO, nil,
+                                              token);
+                if (token.cancelled) { return; }
+                NSArray<LCUpdaterStorageItem *> *iconItems =
+                    LCUpdaterStorageScanRoots(iconRoots, NO, nil,
+                                              token);
+                if (token.cancelled) { return; }
+                NSArray<LCUpdaterStorageItem *> *translationItems =
+                    LCUpdaterStorageScanRoots(translationRoots, NO,
+                                              nil, token);
+                if (token.cancelled) { return; }
                 NSDictionary<NSNumber *, NSArray<LCUpdaterStorageItem *> *>
                     *items = @{
                     @(LCUpdaterStorageCategoryDownloadedIPAs): archiveItems,
                     @(LCUpdaterStorageCategoryDuplicateIPAs):
                         LCUpdaterStorageDuplicateItems(archiveItems),
-                    @(LCUpdaterStorageCategoryTweakBackups):
-                        LCUpdaterStorageScanRootsProtected(
-                            tweakRoots, YES, nil,
-                            LCUpdaterTweakBackupInUseDirectories()),
-                    @(LCUpdaterStorageCategorySourceCache):
-                        LCUpdaterStorageScanRoots(sourceRoots, NO, nil),
-                    @(LCUpdaterStorageCategoryIconCache):
-                        LCUpdaterStorageScanRoots(iconRoots, NO, nil),
+                    @(LCUpdaterStorageCategoryTweakBackups): tweakItems,
+                    @(LCUpdaterStorageCategorySourceCache): sourceItems,
+                    @(LCUpdaterStorageCategoryIconCache): iconItems,
                     @(LCUpdaterStorageCategoryTranslationCache):
-                        LCUpdaterStorageScanRoots(translationRoots, NO, nil),
+                        translationItems,
                     @(LCUpdaterStorageCategoryOtherCaches): otherItems,
                 };
                 NSMutableDictionary<NSNumber *, LCUpdaterStorageSummary *>
@@ -647,6 +788,7 @@ static void LCUpdaterStorageDeleteItems(
                         controller->_summaries = summaries;
                         controller->_roots = roots;
                         controller->_loaded = YES;
+                        [controller recomputeCachedTotals];
                         [controller cacheStorageTotal];
                         [controller.tableView reloadData];
                         [controller updateCleanButton];
@@ -665,7 +807,12 @@ static void LCUpdaterStorageDeleteItems(
 
 - (int64_t)grandTotalBytes {
     // Duplicates are a subset of downloaded IPAs: excluded so the
-    // total never counts the same bytes twice.
+    // total never counts the same bytes twice. Cached per
+    // applied snapshot (recomputeCachedTotals); the header
+    // cell asked for this twice per configure.
+    if (_totalsValid) {
+        return _cachedGrandTotalBytes;
+    }
     NSMutableArray<LCUpdaterStorageSummary *> *summaries =
         [NSMutableArray array];
     for (NSNumber *key in [self categoryOrder]) {
@@ -767,6 +914,7 @@ static void LCUpdaterStorageDeleteItems(
         _summaries = summaries;
         _roots = roots;
         _loaded = YES;
+        [self recomputeCachedTotals];
         [self cacheStorageTotal];
     }
     [self.tableView reloadData];
@@ -822,16 +970,75 @@ static void LCUpdaterStorageDeleteItems(
     return 1 + (NSInteger)[self groups][(NSUInteger)group].count;
 }
 
+/// Per-cell subview cache: viewWithTag walks the whole
+/// subtree on every configure (header/group/category,
+/// several tags each, on the scroll path). First lookup
+/// walks and caches; reuse hits are dictionary reads.
+/// Associated dictionary lives and dies with the cell.
+static char kLCStorageCellViewsKey;
+static char kLCStorageHeaderSignatureKey;
+
+static UIView *LCStorageCachedView(UITableViewCell *cell,
+                                   NSInteger tag) {
+    NSMutableDictionary<NSNumber *, UIView *> *views =
+        objc_getAssociatedObject(cell, &kLCStorageCellViewsKey);
+    UIView *view = views[@(tag)];
+    if (view) {
+        return view;
+    }
+    view = [cell.contentView viewWithTag:tag];
+    if (view) {
+        if (!views) {
+            views = [NSMutableDictionary dictionary];
+            objc_setAssociatedObject(
+                cell, &kLCStorageCellViewsKey, views,
+                OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        views[@(tag)] = view;
+    }
+    return view;
+}
+
+static void LCStorageCacheView(UITableViewCell *cell, UIView *view) {
+    NSMutableDictionary<NSNumber *, UIView *> *views =
+        objc_getAssociatedObject(cell, &kLCStorageCellViewsKey);
+    if (!views) {
+        views = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(
+            cell, &kLCStorageCellViewsKey, views,
+            OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    views[@(view.tag)] = view;
+}
+
+static void LCStorageSetText(UILabel *label, NSString *text) {
+    if (![(label.text ?: @"") isEqualToString:text ?: @""]) {
+        label.text = text;
+    }
+}
+
+static void LCStorageSetImage(UIImageView *icon, UIImage *image,
+                              UIColor *tint) {
+    if (icon.image != image) {
+        icon.image = image;
+    }
+    if (icon.tintColor != tint &&
+        ![icon.tintColor isEqual:tint]) {
+        icon.tintColor = tint;
+    }
+}
+
 static UILabel *LCStorageLabel(UITableViewCell *cell, NSInteger tag,
                                CGFloat size, UIFontWeight weight,
                                UIColor *color) {
-    UILabel *label = [cell.contentView viewWithTag:tag];
+    UILabel *label = (UILabel *)LCStorageCachedView(cell, tag);
     if (!label) {
         label = [[UILabel alloc] init];
         label.tag = tag;
         label.translatesAutoresizingMaskIntoConstraints = NO;
         label.adjustsFontForContentSizeCategory = YES;
         [cell.contentView addSubview:label];
+        LCStorageCacheView(cell, label);
     }
     label.font = LCScaledFont(size, weight);
     label.textColor = color;
@@ -845,13 +1052,14 @@ static UILabel *LCStorageLabel(UITableViewCell *cell, NSInteger tag,
 }
 
 static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
-    UIImageView *icon = [cell.contentView viewWithTag:tag];
+    UIImageView *icon = (UIImageView *)LCStorageCachedView(cell, tag);
     if (!icon) {
         icon = [[UIImageView alloc] init];
         icon.tag = tag;
         icon.translatesAutoresizingMaskIntoConstraints = NO;
         icon.contentMode = UIViewContentModeScaleAspectFit;
         [cell.contentView addSubview:icon];
+        LCStorageCacheView(cell, icon);
     }
     return icon;
 }
@@ -932,23 +1140,47 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                                constant:-16],
         ]];
     }
-    UILabel *title = [cell.contentView viewWithTag:101];
-    UILabel *size = [cell.contentView viewWithTag:102];
-    UILabel *subtitle = [cell.contentView viewWithTag:103];
-    UIView *bar = [cell.contentView viewWithTag:104];
-    title.text = LCLocalized(@"Total");
-    size.text = _loaded ? LCFormatSize(@([self grandTotalBytes]))
-                        : @"…";
-    subtitle.text = LCLocalized(@"By group · select categories to clean");
+    UILabel *title = (UILabel *)LCStorageCachedView(cell, 101);
+    UILabel *size = (UILabel *)LCStorageCachedView(cell, 102);
+    UILabel *subtitle = (UILabel *)LCStorageCachedView(cell, 103);
+    UIView *bar = LCStorageCachedView(cell, 104);
+    LCStorageSetText(title, LCLocalized(@"Total"));
     int64_t total = [self grandTotalBytes];
+    LCStorageSetText(size, _loaded
+        ? LCFormatSize(@(total)) : @"…");
+    LCStorageSetText(subtitle,
+        LCLocalized(@"By group · select categories to clean"));
+    // Segment bar + legend rebuild only when their inputs
+    // move; tearing down/re-adding segment views and
+    // constraints on every header configure churned layout
+    // while scrolling back to the top.
+    NSString *signature = [NSString stringWithFormat:
+        @"%d|%lld|%lld|%lld|%lld|%d|%@",
+        _loaded, (long long)total,
+        (long long)[self totalBytesForGroup:0],
+        (long long)[self totalBytesForGroup:1],
+        (long long)[self totalBytesForGroup:2],
+        LCUpdaterUsesEnglish(),
+        self.traitCollection.preferredContentSizeCategory];
+    if ([objc_getAssociatedObject(
+             cell, &kLCStorageHeaderSignatureKey)
+            isEqualToString:signature]) {
+        cell.separatorInset = UIEdgeInsetsMake(0, 16, 0, 0);
+        return cell;
+    }
+    objc_setAssociatedObject(
+        cell, &kLCStorageHeaderSignatureKey, signature,
+        OBJC_ASSOCIATION_COPY_NONATOMIC);
     for (UIView *segment in [bar.subviews copy]) {
         [segment removeFromSuperview];
     }
     UIView *previous = nil;
     for (NSInteger group = 0; group < 3; group++) {
-        UILabel *legend = [cell.contentView viewWithTag:110 + group];
-        legend.text = [NSString stringWithFormat:@"● %@",
-                           [self titleForGroup:group]];
+        UILabel *legend =
+            (UILabel *)LCStorageCachedView(cell, 110 + group);
+        LCStorageSetText(legend,
+            [NSString stringWithFormat:@"● %@",
+                [self titleForGroup:group]]);
         legend.textColor = [self colorForGroup:group];
         int64_t bytes = [self totalBytesForGroup:group];
         if (!_loaded || total <= 0 || bytes <= 0) {
@@ -1029,24 +1261,32 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                                             constant:8],
         ]];
     }
-    UIImageView *icon = [cell.contentView viewWithTag:104];
-    UILabel *title = [cell.contentView viewWithTag:101];
-    UILabel *size = [cell.contentView viewWithTag:103];
-    UIImageView *chevron = [cell.contentView viewWithTag:105];
+    UIImageView *icon =
+        (UIImageView *)LCStorageCachedView(cell, 104);
+    UILabel *title = (UILabel *)LCStorageCachedView(cell, 101);
+    UILabel *size = (UILabel *)LCStorageCachedView(cell, 103);
+    UIImageView *chevron =
+        (UIImageView *)LCStorageCachedView(cell, 105);
     // Settings-style tile, same as Manage/Settings rows
     // (global audit 2026-12-26).
-    icon.image = LCUpdaterIconTileImage(
-        [self symbolForGroup:group], [self colorForGroup:group]);
-    icon.tintColor = nil;
-    title.text = [self titleForGroup:group];
-    size.text = _loaded
-        ? LCFormatSize(@([self totalBytesForGroup:group])) : @"…";
-    chevron.image = [UIImage systemImageNamed:@"chevron.down"];
-    chevron.tintColor = [UIColor tertiaryLabelColor];
+    LCStorageSetImage(icon, LCUpdaterIconTileImage(
+        [self symbolForGroup:group], [self colorForGroup:group]),
+        nil);
+    LCStorageSetText(title, [self titleForGroup:group]);
+    LCStorageSetText(size, _loaded
+        ? LCFormatSize(@([self totalBytesForGroup:group]))
+        : @"…");
+    LCStorageSetImage(chevron,
+        [UIImage systemImageNamed:@"chevron.down"],
+        [UIColor tertiaryLabelColor]);
     BOOL collapsed = [_collapsedGroups containsObject:@(group)];
-    chevron.transform = collapsed
+    CGAffineTransform transform = collapsed
         ? CGAffineTransformMakeRotation(-M_PI_2)
         : CGAffineTransformIdentity;
+    if (!CGAffineTransformEqualToTransform(chevron.transform,
+                                           transform)) {
+        chevron.transform = transform;
+    }
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.separatorInset = UIEdgeInsetsMake(0, 57, 0, 0);
     cell.accessibilityTraits = UIAccessibilityTraitButton;
@@ -1109,33 +1349,41 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                                          constant:-8],
         ]];
     }
-    UIImageView *icon = [cell.contentView viewWithTag:104];
-    UILabel *title = [cell.contentView viewWithTag:101];
-    UILabel *subtitle = [cell.contentView viewWithTag:102];
-    UILabel *size = [cell.contentView viewWithTag:103];
+    UIImageView *icon =
+        (UIImageView *)LCStorageCachedView(cell, 104);
+    UILabel *title = (UILabel *)LCStorageCachedView(cell, 101);
+    UILabel *subtitle =
+        (UILabel *)LCStorageCachedView(cell, 102);
+    UILabel *size = (UILabel *)LCStorageCachedView(cell, 103);
     LCUpdaterStorageSummary *summary = _summaries[@(category)];
     BOOL cleanable = [self categoryCleanable:category];
     BOOL selected = [_selected containsObject:@(category)];
-    title.text = [self titleForCategory:category];
-    title.textColor = cleanable ? [UIColor labelColor]
-                                : [UIColor secondaryLabelColor];
+    LCStorageSetText(title, [self titleForCategory:category]);
+    UIColor *titleColor = cleanable ? [UIColor labelColor]
+                                    : [UIColor secondaryLabelColor];
+    if (![title.textColor isEqual:titleColor]) {
+        title.textColor = titleColor;
+    }
     if (cleanable || selected) {
         // Selected-but-uncleanable (became fully protected
         // after ticking) must still show the checkmark so it
         // can be unticked; lock only for never-selected rows.
-        icon.image = [UIImage systemImageNamed:selected
-            ? @"checkmark.circle.fill" : @"circle"];
-        icon.tintColor = selected ? [UIColor systemBlueColor]
-                                  : [UIColor tertiaryLabelColor];
+        LCStorageSetImage(icon,
+            [UIImage systemImageNamed:selected
+                ? @"checkmark.circle.fill" : @"circle"],
+            selected ? [UIColor systemBlueColor]
+                     : [UIColor tertiaryLabelColor]);
     } else {
-        icon.image = [UIImage systemImageNamed:@"lock.fill"];
-        icon.tintColor = [UIColor tertiaryLabelColor];
+        LCStorageSetImage(icon,
+            [UIImage systemImageNamed:@"lock.fill"],
+            [UIColor tertiaryLabelColor]);
     }
     if (!_loaded || !summary) {
-        subtitle.text = @"…";
-        size.text = @"…";
+        LCStorageSetText(subtitle, @"…");
+        LCStorageSetText(size, @"…");
     } else {
-        size.text = LCFormatSize(@(summary.totalBytes)) ?: @"0";
+        LCStorageSetText(size,
+            LCFormatSize(@(summary.totalBytes)) ?: @"0");
         NSMutableString *detail = [NSMutableString stringWithFormat:@"%@",
             LCLocalizedFormat(@"%lu items",
                               (unsigned long)summary.totalCount)];
@@ -1151,7 +1399,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                     (unsigned long)summary.protectedCount,
                     LCFormatSize(@(summary.protectedBytes)) ?: @"0")];
         }
-        subtitle.text = detail;
+        LCStorageSetText(subtitle, detail);
     }
     cell.selectionStyle = cleanable
         ? UITableViewCellSelectionStyleDefault
@@ -1899,6 +2147,10 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
 
 @implementation LCUpdaterLogViewController {
     UITextView *_textView;
+    /// Bumped per reload/clear so a stale background read
+    /// never overwrites a newer one (main queue only).
+    NSUInteger _logGeneration;
+    BOOL _shareInFlight;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -1928,34 +2180,74 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
     [self reloadLog];
 }
 - (void)reloadLog {
-    NSString *text = LCUpdaterLogContents();
-    _textView.text = text.length ? text : LCLocalized(@"The log is empty.");
+    // LCUpdaterLogContents dispatch_syncs the log queue
+    // and reads the file; on main that stalled the push
+    // behind queued appends. Read off-main, apply on main.
+    NSUInteger generation = ++_logGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *text = LCUpdaterLogContents();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterLogViewController *controller = weakSelf;
+            if (!controller ||
+                generation != controller->_logGeneration) {
+                return;
+            }
+            controller->_textView.text = text.length
+                ? text : LCLocalized(@"The log is empty.");
+        });
+    });
 }
 - (void)shareLog {
-    NSURL *url = LCUpdaterLogFileURL();
-    if (!url || ![[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
-        LCUpdaterShowToastOnController(self,
-            LCLocalized(@"There is no log to export yet."),
-            LCUpdaterToastStyleInfo);
+    if (_shareInFlight) {
         return;
     }
-    // Share a scrubbed copy, never the raw log file: credentials,
-    // UDIDs and unlock codes are redacted exactly as in Export
-    // Diagnostics.
-    NSString *scrubbed = LCUpdaterDiagnosticsScrubbedTextWithSecrets(
-        LCUpdaterLogContents(), LCUpdaterDiagnosticsExactSecrets());
-    NSString *path = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:@"LCAppUpdater-Log.txt"];
-    if (![scrubbed writeToFile:path atomically:YES
-                      encoding:NSUTF8StringEncoding error:nil]) {
-        LCUpdaterShowToastOnController(self,
-            LCLocalized(@"There is no log to export yet."),
-            LCUpdaterToastStyleInfo);
-        return;
-    }
-    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-    share.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
-    LCUpdaterPresentFromHost(self, share);
+    _shareInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    // Existence check, log read, Keychain secret reads,
+    // scrub, and the temp-file write all run off-main;
+    // only the toast / share sheet present on main.
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSURL *url = LCUpdaterLogFileURL();
+        NSString *path = nil;
+        if (url &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:url.path]) {
+            // Share a scrubbed copy, never the raw log
+            // file: credentials, UDIDs and unlock codes
+            // are redacted exactly as in Export Diagnostics.
+            NSString *scrubbed =
+                LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                    LCUpdaterLogContents(),
+                    LCUpdaterDiagnosticsExactSecrets());
+            NSString *candidate = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:
+                    @"LCAppUpdater-Log.txt"];
+            if ([scrubbed writeToFile:candidate atomically:YES
+                             encoding:NSUTF8StringEncoding
+                                error:nil]) {
+                path = candidate;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterLogViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            controller->_shareInFlight = NO;
+            if (!path.length) {
+                LCUpdaterShowToastOnController(controller,
+                    LCLocalized(@"There is no log to export yet."),
+                    LCUpdaterToastStyleInfo);
+                return;
+            }
+            UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+            share.popoverPresentationController.barButtonItem = controller.navigationItem.rightBarButtonItems.lastObject;
+            LCUpdaterPresentFromHost(controller, share);
+        });
+    });
 }
 - (void)confirmClearLog {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Clear Log")
@@ -1964,10 +2256,23 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Clear") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
-        LCUpdaterLogClear();
-        [weakSelf reloadLog];
+        LCUpdaterLogViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        // Clear dispatch_syncs the log queue; run it
+        // off-main, then reload (also off-main). The
+        // generation bump invalidates any read still in
+        // flight from before the clear.
+        controller->_logGeneration++;
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            LCUpdaterLogClear();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf reloadLog];
+            });
+        });
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
 @end
-

@@ -703,6 +703,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Tweaks folder not found.": @"找不到 Tweaks 文件夹。",
             @"Tweaks imported and signed: %lu": @"已导入并签名的插件：%lu",
             @"Tweaks Inside": @"包含插件",
+            @"This file is too large to import.": @"文件太大，无法导入。",
             @"Tweaks signed: %lu": @"已签名的插件：%lu",
             @"Tweaks signed: %lu · skipped: %lu": @"已签名的插件：%lu · 已跳过：%lu",
             @"Tweaks updated and signed: %lu.": @"已更新并签名的插件：%lu。",

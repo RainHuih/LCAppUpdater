@@ -259,9 +259,21 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
       metaAttributed:(NSAttributedString *)meta
           actionTitle:(NSString *)actionTitle
           actionStyle:(LCPillStyle)style {
-    self.titleLabel.text = title;
+    // Same-value gates: a visible cell reconfigured with
+    // identical content (reloadData on refresh) must not
+    // rewrite label text — each write invalidates text
+    // layout in the stack. Comparisons are over short
+    // row strings, cheaper than the layout they skip.
+    if (self.titleLabel.text != title &&
+        ![self.titleLabel.text isEqualToString:title]) {
+        self.titleLabel.text = title;
+    }
     [self setBetaBadgeVisible:NO];
-    self.versionLabel.attributedText = meta;
+    if (self.versionLabel.attributedText != meta &&
+        ![self.versionLabel.attributedText
+            isEqualToAttributedString:meta]) {
+        self.versionLabel.attributedText = meta;
+    }
     // Hidden toggles inside a stack view invalidate
     // layout; gate same-value writes on the scroll path.
     BOOL versionHidden = meta.length == 0;
@@ -283,11 +295,13 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
     BOOL hasAction = actionTitle.length > 0;
     if (hasAction) {
         [self setActionTitle:actionTitle style:style];
-        self.actionButton.alpha = 1.0;
-        self.actionButton.enabled = YES;
-    } else {
-        self.actionButton.alpha = 0.0;
-        self.actionButton.enabled = NO;
+    }
+    CGFloat actionAlpha = hasAction ? 1.0 : 0.0;
+    if (self.actionButton.alpha != actionAlpha) {
+        self.actionButton.alpha = actionAlpha;
+    }
+    if (self.actionButton.enabled != hasAction) {
+        self.actionButton.enabled = hasAction;
     }
     if (self.actionButton.hidden == hasAction) {
         self.actionButton.hidden = !hasAction;
@@ -311,10 +325,19 @@ NSAttributedString *LCUpdaterAppCellMetaAttributed(
         }
     }
     [self setMetaText:nil];
-    self.actionButton.accessibilityLabel = nil;
-    self.actionButton.accessibilityHint = hasAction
+    if (self.actionButton.accessibilityLabel) {
+        self.actionButton.accessibilityLabel = nil;
+    }
+    NSString *actionHint = hasAction
         ? LCLocalized(@"Downloads first, then confirms before handing off to LiveContainer") : nil;
-    self.actionButton.accessibilityElementsHidden = !hasAction;
+    if (self.actionButton.accessibilityHint != actionHint &&
+        ![self.actionButton.accessibilityHint
+            isEqualToString:actionHint]) {
+        self.actionButton.accessibilityHint = actionHint;
+    }
+    if (self.actionButton.accessibilityElementsHidden == hasAction) {
+        self.actionButton.accessibilityElementsHidden = !hasAction;
+    }
 }
 - (void)applyInstalledListStyle:(BOOL)installed {
     // prepareForReuse calls this on every dequeue; skip
@@ -1133,7 +1156,10 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
          currentBadge:(BOOL)currentBadge
               iconURL:(NSURL *)iconURL
                  icon:(UIImage *)icon {
-    _nameLabel.text = name;
+    if (_nameLabel.text != name &&
+        ![_nameLabel.text isEqualToString:name]) {
+        _nameLabel.text = name;
+    }
     if (currentBadge && meta.length) {
         NSMutableAttributedString *text =
             [[NSMutableAttributedString alloc] initWithString:
@@ -1144,13 +1170,29 @@ CGFloat LCUpdaterGridCellHeight(CGFloat cellWidth) {
         [text addAttribute:NSForegroundColorAttributeName
                      value:[UIColor secondaryLabelColor]
                      range:NSMakeRange(1, text.length - 1)];
-        _metaLabel.attributedText = text;
+        if (![_metaLabel.attributedText
+                isEqualToAttributedString:text]) {
+            _metaLabel.attributedText = text;
+        }
     } else {
-        _metaLabel.text = meta.length ? meta : nil;
+        NSString *metaText = meta.length ? meta : nil;
+        // UILabel synthesizes attributedText from plain
+        // text, so compare strings: a previous current-
+        // badge string ("\u25CF ...") never equals the
+        // plain meta and is replaced; identical plain
+        // meta skips the rewrite.
+        NSString *shown = _metaLabel.attributedText.string;
+        if ((shown || metaText) &&
+            ![shown isEqualToString:metaText]) {
+            _metaLabel.text = metaText;
+        }
         // Only resolve the default color when no explicit
         // meta color was supplied.
-        _metaLabel.textColor = metaColor
+        UIColor *color = metaColor
             ?: [UIColor secondaryLabelColor];
+        if (![_metaLabel.textColor isEqual:color]) {
+            _metaLabel.textColor = color;
+        }
     }
     BOOL metaHidden = meta.length == 0;
     if (_metaLabel.hidden != metaHidden) {

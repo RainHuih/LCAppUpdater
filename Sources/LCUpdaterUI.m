@@ -152,6 +152,54 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 }
 @end
 
+/// Exact content key for the card fitting caches below:
+/// width + Dynamic Type category + every label/button/
+/// field text, font size and hidden flag in the measured
+/// stacks. viewDidLayoutSubviews runs on keyboard frames,
+/// detent changes and label updates; re-measuring an
+/// unchanged stack with systemLayoutSizeFittingSize:
+/// (full text layout) each pass was pure main-thread cost.
+/// Any content change changes the key and refits.
+static void LCUpdaterAppendFittingKey(UIView *view,
+                                      NSMutableString *key) {
+    [key appendFormat:@"%d|", view.hidden ? 1 : 0];
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *label = (UILabel *)view;
+        [key appendFormat:@"%.1f|%@|",
+             label.font.pointSize,
+             label.attributedText.string ?: label.text ?: @""];
+    } else if ([view isKindOfClass:[UIButton class]]) {
+        UIButton *button = (UIButton *)view;
+        [key appendFormat:@"%.1f|%@|",
+             button.titleLabel.font.pointSize,
+             button.configuration.title ?:
+                 [button titleForState:UIControlStateNormal] ?: @""];
+    } else if ([view isKindOfClass:[UITextField class]]) {
+        UITextField *field = (UITextField *)view;
+        [key appendFormat:@"%.1f|%@|%@|",
+             field.font.pointSize, field.text ?: @"",
+             field.placeholder ?: @""];
+    }
+    for (UIView *sub in view.subviews) {
+        LCUpdaterAppendFittingKey(sub, key);
+    }
+    [key appendString:@";"];
+}
+static NSString *LCUpdaterFittingCacheKey(
+        NSArray *roots, CGFloat width,
+        UITraitCollection *traits) {
+    NSMutableString *key = [NSMutableString
+        stringWithFormat:@"%.1f|%@|", width,
+        traits.preferredContentSizeCategory ?: @""];
+    for (id root in roots) {
+        if ([root isKindOfClass:[UIView class]]) {
+            LCUpdaterAppendFittingKey(root, key);
+        }
+        [key appendString:@"#"];
+    }
+    return key;
+}
+
 @implementation LCUpdaterCardAlertController {
     NSMutableArray<LCUpdaterCardAction *> *_actions;
     NSMutableArray<UITextField *> *_textFields;
@@ -161,6 +209,8 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     BOOL _resolved;
     BOOL _didFocusTextField;
     NSLayoutConstraint *_buttonsBottom;
+    NSString *_fittingCacheKey;
+    CGFloat _fittingCacheTotal;
 }
 + (instancetype)alertControllerWithTitle:(NSString *)title
                                  message:(NSString *)message
@@ -412,6 +462,24 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
     }
     CGFloat width = CGRectGetWidth(self.view.bounds);
     if (width <= 0) { return; }
+    NSString *fittingKey = LCUpdaterFittingCacheKey(
+        @[_contentStack ?: [NSNull null],
+          _buttonsStack ?: [NSNull null]],
+        width, self.traitCollection);
+    if ([fittingKey isEqualToString:_fittingCacheKey]) {
+        if (fabs(self.preferredContentSize.height -
+                 _fittingCacheTotal) > 1) {
+            [UIView performWithoutAnimation:^{
+                self.preferredContentSize =
+                    CGSizeMake(width, self->_fittingCacheTotal);
+                if (@available(iOS 16.0, *)) {
+                    [self.sheetPresentationController
+                        invalidateDetents];
+                }
+            }];
+        }
+        return;
+    }
     // Scroll view has no intrinsic height: measure the content
     // stack directly so long messages size the card (and scroll
     // only when the detent caps it).
@@ -435,6 +503,8 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
         buttonsHeight = MAX(buttonsHeight, ceil(buttonsFitting.height));
     }
     CGFloat total = 20 + ceil(fitting.height) + 14 + buttonsHeight + 16 + 12;
+    _fittingCacheKey = fittingKey;
+    _fittingCacheTotal = total;
     if (fabs(self.preferredContentSize.height - total) > 1) {
         [UIView performWithoutAnimation:^{
             self.preferredContentSize = CGSizeMake(width, total);
@@ -2532,7 +2602,11 @@ void LCUpdaterSyncRootNavigationBar(UIViewController *controller,
 /// inside one transition on the main thread. Bars are cached
 /// weakly for 1s per window; overlap itself is recomputed
 /// from live frames each call, and a cache whose bars all left
-/// the window rediscovers immediately.
+/// the window rediscovers immediately. A non-empty cache
+/// lives 5s (bars still in the same window under the same
+/// root controller cannot be joined by a new bar without
+/// a root/window change); an empty cache stays at 1s so a
+/// bar appearing in a bar-less window is picked up fast.
 CGFloat LCUpdaterTabBarOverlapInView(UIView *hostView,
                                      UIView *excludedSubtree) {
     UIWindow *window = hostView.window;
@@ -2541,12 +2615,16 @@ CGFloat LCUpdaterTabBarOverlapInView(UIView *hostView,
     }
     static NSHashTable<UITabBar *> *cachedBars;
     static __weak UIWindow *cachedWindow;
+    static __weak UIViewController *cachedRoot;
     static NSTimeInterval lastDiscovery;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     // Empty result caches too (no tab bar in this window):
     // otherwise the walk repeats on every layout pass.
+    NSTimeInterval cacheTTL = cachedBars.count > 0 ? 5.0 : 1.0;
     BOOL cacheUsable = cachedBars &&
-        cachedWindow == window && now - lastDiscovery < 1.0;
+        cachedWindow == window &&
+        cachedRoot == window.rootViewController &&
+        now - lastDiscovery < cacheTTL;
     if (cacheUsable && cachedBars.count > 0) {
         cacheUsable = NO;
         for (UITabBar *bar in cachedBars) {
@@ -2580,6 +2658,7 @@ CGFloat LCUpdaterTabBarOverlapInView(UIView *hostView,
             frontier = next;
         }
         cachedWindow = window;
+        cachedRoot = window.rootViewController;
         lastDiscovery = now;
     }
     CGFloat overlap = 0;
@@ -2610,15 +2689,38 @@ CGFloat LCUpdaterTabBarOverlapInView(UIView *hostView,
 /// transparent regions. Force a full layout + display pass.
 void LCUpdaterForceRedrawView(UIView *view) {
     if (!view) { return; }
-    view.opaque = view.backgroundColor != nil &&
-        CGColorGetAlpha(view.backgroundColor.CGColor) >= 0.999;
-    [view setNeedsLayout];
-    [view setNeedsDisplay];
-    [view.layer setNeedsDisplay];
-    for (UIView *sub in view.subviews) {
-        LCUpdaterForceRedrawView(sub);
+    // Coalesce duplicate foreground triggers (WillEnter-
+    // Foreground + DidBecomeActive both fire on one return,
+    // and a sheet + its container can both ask): one dirty
+    // pass per view per 0.5s is the same redraw.
+    static __weak UIView *lastRedrawnView;
+    static NSTimeInterval lastRedrawAt;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (lastRedrawnView == view && now - lastRedrawAt < 0.5) {
+        return;
     }
-    [view layoutIfNeeded];
+    lastRedrawnView = view;
+    lastRedrawAt = now;
+    // Iterative walk, dirty-marking only. The old recursion
+    // called layoutIfNeeded at EVERY node after its subtree,
+    // so one foreground return ran O(depth) full-tree layout
+    // passes synchronously; setNeedsLayout lets the next
+    // runloop pass lay out once, before the frame is shown.
+    NSMutableArray<UIView *> *stack =
+        [NSMutableArray arrayWithObject:view];
+    while (stack.count) {
+        UIView *node = stack.lastObject;
+        [stack removeLastObject];
+        BOOL opaque = node.backgroundColor != nil &&
+            CGColorGetAlpha(node.backgroundColor.CGColor) >= 0.999;
+        if (node.opaque != opaque) {
+            node.opaque = opaque;
+        }
+        [node setNeedsLayout];
+        [node setNeedsDisplay];
+        [node.layer setNeedsDisplay];
+        [stack addObjectsFromArray:node.subviews];
+    }
 }
 
 UIView *LCUpdaterFlexibleSpacer(void) {
@@ -4719,6 +4821,8 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
 
 @implementation LCUpdaterWaitingViewController {
     UIStackView *_stack;
+    NSString *_fittingCacheKey;
+    CGFloat _fittingCacheTotal;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -4796,11 +4900,20 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     [super viewDidLayoutSubviews];
     CGFloat width = CGRectGetWidth(self.view.bounds);
     if (width <= 0 || !_stack) { return; }
-    CGSize fitting = [_stack systemLayoutSizeFittingSize:
-        CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
-        withHorizontalFittingPriority:UILayoutPriorityRequired
-        verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    CGFloat total = 24 + ceil(fitting.height) + 24;
+    NSString *fittingKey = LCUpdaterFittingCacheKey(
+        @[_stack], width, self.traitCollection);
+    CGFloat total;
+    if ([fittingKey isEqualToString:_fittingCacheKey]) {
+        total = _fittingCacheTotal;
+    } else {
+        CGSize fitting = [_stack systemLayoutSizeFittingSize:
+            CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
+            withHorizontalFittingPriority:UILayoutPriorityRequired
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        total = 24 + ceil(fitting.height) + 24;
+        _fittingCacheKey = fittingKey;
+        _fittingCacheTotal = total;
+    }
     if (fabs(self.preferredContentSize.height - total) > 1) {
         [UIView performWithoutAnimation:^{
             self.preferredContentSize = CGSizeMake(width, total);
@@ -4848,16 +4961,118 @@ LCUpdaterConflictDescriptorForItem(LCUpdaterTweakItem *item) {
     return descriptor;
 }
 
+/// All-tweaks descriptors, cached across toggles and
+/// prewarmed off-main at container load (NativeTab
+/// viewDidLoad calls with no candidates). The cold build
+/// scans root + every folder and resolves each item's
+/// source; paying it synchronously on the enable tap
+/// hitched. Validation is exact for the filesystem half:
+/// root + every discovered folder's mtime must match
+/// (enable/disable/import/delete/rename all move a
+/// directory mtime), so a toggle right after another
+/// never reads a stale enabled set. The 15s age cap
+/// bounds the registry half (a source saved with no file
+/// change). Builds run outside the lock: a main-thread
+/// caller never waits behind a background prewarm, it
+/// just builds its own copy.
+static NSArray<LCUpdaterTweakConflictDescriptor *>
+    *LCUpdaterConflictCachedAll;
+static NSDictionary<NSString *, id> *LCUpdaterConflictCachedMtimes;
+static NSString *LCUpdaterConflictCachedRoot;
+static NSTimeInterval LCUpdaterConflictCachedAt;
+
+static NSDictionary<NSString *, id> *
+LCUpdaterConflictMtimes(NSString *root, NSSet<NSString *> *folders) {
+    NSMutableDictionary<NSString *, id> *mtimes =
+        [NSMutableDictionary dictionary];
+    if (!root.length) {
+        return mtimes;
+    }
+    NSMutableArray<NSString *> *paths =
+        [NSMutableArray arrayWithObject:root];
+    for (NSString *folder in folders) {
+        [paths addObject:
+            [root stringByAppendingPathComponent:folder]];
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in paths) {
+        NSDate *mtime = [fm attributesOfItemAtPath:path
+                                             error:nil]
+            [NSFileModificationDate];
+        mtimes[path] = mtime ?: [NSNull null];
+    }
+    return mtimes;
+}
+
+static NSArray<LCUpdaterTweakConflictDescriptor *> *
+LCUpdaterConflictAllDescriptors(void) {
+    NSString *root =
+        [[LCUpdaterTweakManager sharedManager] tweaksRootPath];
+    NSArray<LCUpdaterTweakConflictDescriptor *> *cached;
+    NSDictionary<NSString *, id> *cachedMtimes;
+    NSString *cachedRoot;
+    NSTimeInterval cachedAt;
+    @synchronized ([LCUpdaterTweakManager class]) {
+        cached = LCUpdaterConflictCachedAll;
+        cachedMtimes = LCUpdaterConflictCachedMtimes;
+        cachedRoot = LCUpdaterConflictCachedRoot;
+        cachedAt = LCUpdaterConflictCachedAt;
+    }
+    if (cached && [cachedRoot isEqualToString:root ?: @""] &&
+        [NSDate timeIntervalSinceReferenceDate] - cachedAt < 15.0) {
+        NSMutableSet<NSString *> *folders = [NSMutableSet set];
+        for (NSString *path in cachedMtimes) {
+            if (![path isEqualToString:root]) {
+                [folders addObject:
+                    [path substringFromIndex:root.length + 1]];
+            }
+        }
+        if ([LCUpdaterConflictMtimes(root, folders)
+                isEqualToDictionary:cachedMtimes]) {
+            return cached;
+        }
+    }
+    NSMutableArray<LCUpdaterTweakConflictDescriptor *> *all =
+        [NSMutableArray array];
+    NSMutableSet<NSString *> *folders = [NSMutableSet set];
+    for (LCUpdaterTweakItem *item in LCUpdaterAllTweakItemsOnDisk()) {
+        [all addObject:LCUpdaterConflictDescriptorForItem(item)];
+        NSRange slash = [item.relativePath
+            rangeOfString:@"/" options:NSBackwardsSearch];
+        if (slash.location != NSNotFound && slash.location > 0) {
+            [folders addObject:[item.relativePath
+                substringToIndex:slash.location]];
+        }
+    }
+    // Empty folders hold no items above, but an item
+    // landing in one must still invalidate: track every
+    // root folder's mtime too (scan is manager-cached).
+    for (LCUpdaterTweakItem *item in
+             [[LCUpdaterTweakManager sharedManager]
+                 scanRootItems]) {
+        if (item.isFolder && item.relativePath.length) {
+            [folders addObject:item.relativePath];
+        }
+    }
+    NSDictionary<NSString *, id> *mtimes =
+        LCUpdaterConflictMtimes(root, folders);
+    @synchronized ([LCUpdaterTweakManager class]) {
+        LCUpdaterConflictCachedAll = all;
+        LCUpdaterConflictCachedMtimes = mtimes;
+        LCUpdaterConflictCachedRoot = root ?: @"";
+        LCUpdaterConflictCachedAt =
+            [NSDate timeIntervalSinceReferenceDate];
+    }
+    return all;
+}
+
 /// Conflicts for enabling `items` against every enabled tweak
 /// in every scope (global + all folders), wherever the caller
 /// page sits.
 NSArray<LCUpdaterTweakConflict *> *
 LCUpdaterConflictsForEnablingItems(NSArray<LCUpdaterTweakItem *> *items) {
-    NSMutableArray<LCUpdaterTweakConflictDescriptor *> *all =
-        [NSMutableArray array];
-    for (LCUpdaterTweakItem *item in LCUpdaterAllTweakItemsOnDisk()) {
-        [all addObject:LCUpdaterConflictDescriptorForItem(item)];
-    }
+    NSArray<LCUpdaterTweakConflictDescriptor *> *all =
+        LCUpdaterConflictAllDescriptors();
     NSMutableArray<LCUpdaterTweakConflictDescriptor *> *candidates =
         [NSMutableArray array];
     for (LCUpdaterTweakItem *item in items) {
@@ -4932,6 +5147,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     /// passes with unchanged bounds must not rebuild them (see
     /// viewDidLayoutSubviews).
     CGRect _ringLayoutBounds;
+    NSString *_fittingCacheKey;
+    CGFloat _fittingCacheTotal;
     UILabel *_percentLabel;
     UILabel *_titleLabel;
     UILabel *_versionLabel;
@@ -5317,12 +5534,21 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         // (20pt stack margins); the 340 button-row cap lives
         // inside the stack and does not change its height
         // (row height >= LCScaledValue(48), wrapping titles grow it).
-        CGSize fitting = [_stack systemLayoutSizeFittingSize:
-            CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
-            withHorizontalFittingPriority:UILayoutPriorityRequired
-            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        CGFloat total = MIN(20 + ceil(fitting.height) + 16,
-                            LCScaledValue(260));
+        NSString *fittingKey = LCUpdaterFittingCacheKey(
+            @[_stack], width, self.traitCollection);
+        CGFloat total;
+        if ([fittingKey isEqualToString:_fittingCacheKey]) {
+            total = _fittingCacheTotal;
+        } else {
+            CGSize fitting = [_stack systemLayoutSizeFittingSize:
+                CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
+                withHorizontalFittingPriority:UILayoutPriorityRequired
+                verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+            total = MIN(20 + ceil(fitting.height) + 16,
+                        LCScaledValue(260));
+            _fittingCacheKey = fittingKey;
+            _fittingCacheTotal = total;
+        }
         if (fabs(self.preferredContentSize.height - total) > 1) {
             [UIView performWithoutAnimation:^{
                 self.preferredContentSize = CGSizeMake(width, total);
@@ -5438,6 +5664,15 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         CGFloat value = (CGFloat)MIN(MAX(progress, 0), 1);
         BOOL firstValue = !_ringHasDeterminateValue;
         _ringHasDeterminateValue = YES;
+        // Timer refreshes at 4/s even when progress has not
+        // moved (paused / stalled / slow): re-setting
+        // strokeEnd + rebuilding the end-dot path under a
+        // fresh transaction each tick restarted the arc
+        // animation and dirtied the layer for nothing.
+        // Sub-0.05% moves are sub-pixel on this ring.
+        BOOL ringUnchanged = !firstValue && !_indeterminate &&
+            fabs(value - _ringFraction) < 0.0005;
+        if (!ringUnchanged) {
         [CATransaction begin];
         if (firstValue || value <= 0 || _ringFraction <= 0) {
             // First value lands exactly (no sweep from full/0);
@@ -5465,6 +5700,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
                         CGRectGetMidY(ring.bounds))
                                   radius:radius];
         [CATransaction commit];
+        }
         NSString *percentText = [NSString stringWithFormat:@"%ld%%",
             (long)lround(progress * 100)];
         if (![_percentLabel.text isEqualToString:percentText]) {
@@ -5472,14 +5708,20 @@ void LCUpdaterConfirmEnableDespiteConflicts(
                 self->_percentLabel.text = percentText;
             }];
         }
-        _percentLabel.superview.accessibilityValue = percentText;
+        if (![_percentLabel.superview.accessibilityValue
+                isEqualToString:percentText]) {
+            _percentLabel.superview.accessibilityValue = percentText;
+        }
     } else {
         if (![_percentLabel.text isEqualToString:@"\u2193"]) {
             [UIView performWithoutAnimation:^{
                 self->_percentLabel.text = @"\u2193";
             }];
         }
-        _percentLabel.superview.accessibilityValue = received;
+        if (![_percentLabel.superview.accessibilityValue
+                isEqualToString:received]) {
+            _percentLabel.superview.accessibilityValue = received;
+        }
         if (!_indeterminate) {
             _indeterminate = YES;
             // The next determinate value is a fresh start again:
@@ -8496,6 +8738,11 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
     for (LCSourceVersion *version in match.allVersions ?: @[]) {
         add(nil, version.sourceURL.absoluteString);
     }
+    // Non-library identities first: a self match there
+    // needs no library scan at all.
+    if (LCUpdaterAnySourceIdentityIsSelfPlugin(identities)) {
+        return YES;
+    }
     NSMutableSet<NSString *> *bundleKeys = [NSMutableSet set];
     for (NSString *bundle in @[bundleIdentifier ?: @"",
                                match.installed.bundleIdentifier ?: @"",
@@ -8505,33 +8752,84 @@ BOOL LCUpdaterMatchOrSourcesAreSelfPlugin(
             [bundleKeys addObject:key];
         }
     }
-    // Fast path: case-insensitive compare against the (<=3)
-    // target bundles without allocating a normalized key
-    // per library app — 8000 trim/lowercase allocations made
-    // this scan ~250ms on the detail page. Key check stays
-    // as the exact-semantics fallback for matches only.
+    if (!bundleKeys.count || !snapshot.library.count) {
+        return NO;
+    }
+    // Library apps by normalized bundle key, cached per
+    // snapshot (weak key: the index dies with it; capped
+    // at 4 snapshots). Detail/installed pages asked this
+    // 2-3x per open and each ask linearly scanned all
+    // ~8000 library apps; now only the first ask per
+    // snapshot pays the index build, later asks evaluate
+    // just the apps declaring a target bundle. Identity
+    // evaluation itself is unchanged and still exact.
+    static NSMapTable<LCUpdaterSnapshot *,
+        NSDictionary<NSString *, NSArray<LCSourceApp *> *> *>
+        *libraryIndexBySnapshot;
+    NSDictionary<NSString *, NSArray<LCSourceApp *> *> *index;
+    @synchronized ([LCUpdaterSnapshot class]) {
+        if (!libraryIndexBySnapshot) {
+            libraryIndexBySnapshot = [NSMapTable
+                mapTableWithKeyOptions:NSPointerFunctionsWeakMemory
+                          valueOptions:NSPointerFunctionsStrongMemory];
+        }
+        index = [libraryIndexBySnapshot objectForKey:snapshot];
+    }
+    if (!index) {
+        NSMutableDictionary<NSString *,
+            NSMutableArray<LCSourceApp *> *> *built =
+            [NSMutableDictionary dictionary];
+        for (LCSourceApp *app in snapshot.library) {
+            NSString *key =
+                LCUpdaterFollowBundleKey(app.bundleIdentifier);
+            if (!key) { continue; }
+            NSMutableArray<LCSourceApp *> *bucket = built[key];
+            if (!bucket) {
+                bucket = [NSMutableArray array];
+                built[key] = bucket;
+            }
+            [bucket addObject:app];
+        }
+        index = built;
+        @synchronized ([LCUpdaterSnapshot class]) {
+            if (libraryIndexBySnapshot.count >= 4 &&
+                ![libraryIndexBySnapshot
+                    objectForKey:snapshot]) {
+                [libraryIndexBySnapshot removeAllObjects];
+            }
+            [libraryIndexBySnapshot setObject:index
+                                       forKey:snapshot];
+        }
+    }
+    // Exact old gate on the (tiny) bucket: untrimmed
+    // case-insensitive equality with a target spelling,
+    // on top of the normalized-key bucket hit.
     NSArray<NSString *> *targets = @[bundleIdentifier ?: @"",
         match.installed.bundleIdentifier ?: @"",
         match.sourceApp.bundleIdentifier ?: @""];
-    for (LCSourceApp *app in snapshot.library ?: @[]) {
-        NSString *candidate = app.bundleIdentifier;
-        if (!candidate.length) { continue; }
-        BOOL hit = NO;
-        for (NSString *target in targets) {
-            if (target.length &&
-                [candidate caseInsensitiveCompare:target] ==
-                    NSOrderedSame) {
-                hit = YES;
-                break;
+    NSMutableArray<LCUpdaterSourceIdentity *> *libraryIdentities =
+        [NSMutableArray array];
+    for (NSString *key in bundleKeys) {
+        for (LCSourceApp *app in index[key] ?: @[]) {
+            BOOL hit = NO;
+            for (NSString *target in targets) {
+                if (target.length &&
+                    [app.bundleIdentifier
+                        caseInsensitiveCompare:target] ==
+                        NSOrderedSame) {
+                    hit = YES;
+                    break;
+                }
             }
-        }
-        if (!hit) { continue; }
-        NSString *key = LCUpdaterFollowBundleKey(candidate);
-        if (key && [bundleKeys containsObject:key]) {
-            add(app.gitHubFullName, app.sourceURL.absoluteString);
+            if (!hit) { continue; }
+            [libraryIdentities addObject:
+                [LCUpdaterSourceIdentity
+                    identityWithGitHubFullName:app.gitHubFullName
+                             sourceURLString:
+                                 app.sourceURL.absoluteString]];
         }
     }
-    return LCUpdaterAnySourceIdentityIsSelfPlugin(identities);
+    return LCUpdaterAnySourceIdentityIsSelfPlugin(libraryIdentities);
 }
 
 /// Bundle keys naming the same app as `bundleIdentifier`
@@ -8778,7 +9076,11 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
 @property (nonatomic, strong) NSCondition *condition;
 @property (nonatomic, assign) BOOL finished;
 - (instancetype)initWithSnapshot:(LCUpdaterSnapshot *)snapshot;
-- (void)waitUntilFinished;
+/// YES when finished, NO on timeout. Callers degrade
+/// instead of blocking: a main-thread waiter behind a
+/// background 8000-app build froze scroll/tap for the
+/// whole build with no bound.
+- (BOOL)waitUntilFinishedBeforeDate:(NSDate *)date;
 - (void)finish;
 @end
 
@@ -8791,12 +9093,16 @@ void LCUpdaterToggleFollowApp(UIViewController *host,
     }
     return self;
 }
-- (void)waitUntilFinished {
+- (BOOL)waitUntilFinishedBeforeDate:(NSDate *)date {
     [_condition lock];
     while (!_finished) {
-        [_condition wait];
+        if (![_condition waitUntilDate:date]) {
+            break;
+        }
     }
+    BOOL finished = _finished;
     [_condition unlock];
+    return finished;
 }
 - (void)finish {
     [_condition lock];
@@ -8826,6 +9132,15 @@ static NSMutableDictionary<NSNumber *, LCUpdaterMatchBuildState *>
     *LCUpdaterMatchIndexBuilds;
 static NSMutableDictionary<NSNumber *, LCUpdaterMatchBuildState *>
     *LCUpdaterClaimsBuilds;
+/// Builds a main-thread waiter already timed out on:
+/// later main-thread callers degrade immediately instead
+/// of each paying the timeout while the same build runs.
+/// Weak — cleared when the build state dies after finish.
+/// Guarded by the match index lock.
+static __weak LCUpdaterMatchBuildState *
+    LCUpdaterMatchIndexTimedOutBuild;
+static __weak LCUpdaterMatchBuildState *
+    LCUpdaterClaimsTimedOutBuild;
 
 static void LCUpdaterMatchIndexPruneDead(void) {
     NSMutableArray<LCUpdaterMatchIndexEntry *> *alive =
@@ -9067,6 +9382,28 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexBuild(
     return entry;
 }
 
+/// Timeout degrade: empty-but-valid entry (candidates nil
+/// marks it degraded; claims ensure returns it untouched).
+/// Sync callers resolve as no-match/no-installed for this
+/// pass; the background build still publishes and the
+/// ready notification drives the reload that corrects it.
+/// Never stored in the LRU.
+static LCUpdaterMatchIndexEntry *
+LCUpdaterMatchIndexDegradedEntry(LCUpdaterSnapshot *snapshot) {
+    LCUpdaterMatchIndexEntry *entry =
+        [[LCUpdaterMatchIndexEntry alloc] init];
+    entry.snapshot = snapshot;
+    entry.candidateApps = @[];
+    entry.candidateIndexesBySourceKey = @{};
+    entry.firstAppBySourceKey = @{};
+    entry.matchByBundle = @{};
+    entry.installedByBundle = @{};
+    entry.boundMatches = @[];
+    entry.boundCache = [NSMutableDictionary dictionary];
+    entry.winnerCache = [NSMutableDictionary dictionary];
+    return entry;
+}
+
 static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
     LCUpdaterSnapshot *snapshot) {
     if (!snapshot) {
@@ -9100,7 +9437,34 @@ static LCUpdaterMatchIndexEntry *LCUpdaterMatchIndexEnsure(
                              @"building uncached copy");
                 return LCUpdaterMatchIndexBuild(snapshot);
             }
-            [waitFor waitUntilFinished];
+            BOOL mainThread = [NSThread isMainThread];
+            BOOL alreadyTimedOut = NO;
+            if (mainThread) {
+                @synchronized (LCUpdaterMatchIndexLockToken()) {
+                    alreadyTimedOut =
+                        LCUpdaterMatchIndexTimedOutBuild == waitFor;
+                }
+            }
+            if (alreadyTimedOut) {
+                return LCUpdaterMatchIndexDegradedEntry(snapshot);
+            }
+            // Main thread: 50ms bound, then degrade (above).
+            // Background: generous bound only as a stuck-
+            // builder backstop; it normally finishes first.
+            NSDate *deadline = [NSDate
+                dateWithTimeIntervalSinceNow:
+                    mainThread ? 0.05 : 10.0];
+            if (![waitFor waitUntilFinishedBeforeDate:deadline]) {
+                if (mainThread) {
+                    @synchronized (LCUpdaterMatchIndexLockToken()) {
+                        LCUpdaterMatchIndexTimedOutBuild = waitFor;
+                    }
+                }
+                LCUpdaterLog(@"MatchIndex wait timed out "
+                             @"(main=%d); degrading",
+                             mainThread ? 1 : 0);
+                return LCUpdaterMatchIndexDegradedEntry(snapshot);
+            }
             // Re-check under the lock: normally built, but
             // LRU churn may have evicted it already, in
             // which case one waiter rebuilds.
@@ -9410,6 +9774,12 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
     }
     LCUpdaterMatchIndexEntry *entry =
         LCUpdaterMatchIndexEnsure(snapshot);
+    if (!entry.candidates) {
+        // Degraded index (wait timeout): no claims build
+        // on an empty entry; resolve falls back to the
+        // declared-bundle path with empty maps.
+        return entry;
+    }
     NSNumber *key = @((uintptr_t)snapshot);
     while (YES) {
         // Captured before checking/building, as before: a
@@ -9478,7 +9848,34 @@ static LCUpdaterMatchIndexEntry *LCUpdaterClaimsEnsure(
                 copy.claimsByListing = byListing;
                 return copy;
             }
-            [waitFor waitUntilFinished];
+            BOOL mainThread = [NSThread isMainThread];
+            BOOL alreadyTimedOut = NO;
+            if (mainThread) {
+                @synchronized (LCUpdaterMatchIndexLockToken()) {
+                    alreadyTimedOut =
+                        LCUpdaterClaimsTimedOutBuild == waitFor;
+                }
+            }
+            if (alreadyTimedOut) {
+                return entry;
+            }
+            NSDate *deadline = [NSDate
+                dateWithTimeIntervalSinceNow:
+                    mainThread ? 0.05 : 10.0];
+            if (![waitFor waitUntilFinishedBeforeDate:deadline]) {
+                if (mainThread) {
+                    @synchronized (LCUpdaterMatchIndexLockToken()) {
+                        LCUpdaterClaimsTimedOutBuild = waitFor;
+                    }
+                }
+                LCUpdaterLog(@"Claims wait timed out "
+                             @"(main=%d); degrading",
+                             mainThread ? 1 : 0);
+                // Entry without fresh claims: resolve uses
+                // declared-bundle fallback this pass; the
+                // builder still publishes for the next one.
+                return entry;
+            }
             // Re-check: the builder published for its entry,
             // which may differ from this caller's if the
             // LRU evicted and recreated it meanwhile; then
@@ -9844,20 +10241,40 @@ static UIViewController *LCUpdaterToastTopPresentedController(
 /// after it dismisses.
 static BOOL LCUpdaterToastBlockedByController(
         UIViewController *controller) {
-    return [controller isKindOfClass:
-                [LCUpdaterCardAlertController class]] ||
-        [controller isKindOfClass:
-            NSClassFromString(@"LCUpdaterWaitingViewController")] ||
-        [controller isKindOfClass:NSClassFromString(
-            @"LCUpdaterDownloadProgressViewController")] ||
-        [controller isKindOfClass:NSClassFromString(
-            @"LCUpdaterConfirmInstallViewController")] ||
-        [controller isKindOfClass:
-            NSClassFromString(@"UIDocumentPickerViewController")] ||
-        [controller isKindOfClass:
-            NSClassFromString(@"UIImagePickerController")] ||
-        [controller isKindOfClass:
-            NSClassFromString(@"UIActivityViewController")];
+    if (!controller) {
+        return NO;
+    }
+    // Resolved once: this runs on every cover recheck
+    // (4/s while a toast shows) and NSClassFromString
+    // walks the class table per call.
+    static NSArray<Class> *blockedClasses;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray<Class> *classes = [NSMutableArray array];
+        for (NSString *name in @[
+                 @"LCUpdaterWaitingViewController",
+                 @"LCUpdaterDownloadProgressViewController",
+                 @"LCUpdaterConfirmInstallViewController",
+                 @"UIDocumentPickerViewController",
+                 @"UIImagePickerController",
+                 @"UIActivityViewController"]) {
+            Class cls = NSClassFromString(name);
+            if (cls) {
+                [classes addObject:cls];
+            }
+        }
+        blockedClasses = classes;
+    });
+    if ([controller isKindOfClass:
+            [LCUpdaterCardAlertController class]]) {
+        return YES;
+    }
+    for (Class cls in blockedClasses) {
+        if ([controller isKindOfClass:cls]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 void LCUpdaterRefreshToastBottomConstant(void) {
     UIView *toast = LCUpdaterCurrentToast;
@@ -9906,6 +10323,12 @@ void LCUpdaterRefreshToastBottomConstant(void) {
 /// this the recheck above would never fire for exactly
 /// the case it exists for. Generation-scoped: finishing
 /// or replacing the toast stops the chain.
+static __weak UIViewController *LCUpdaterToastRecheckLastTop;
+static CGRect LCUpdaterToastRecheckLastSheetFrame;
+static CGRect LCUpdaterToastRecheckLastHostBounds;
+static CGFloat LCUpdaterToastRecheckLastHostSafeBottom;
+static BOOL LCUpdaterToastRecheckLastDismissing;
+static NSUInteger LCUpdaterToastRecheckLastGeneration;
 static void LCUpdaterToastScheduleCoverRecheck(
         NSUInteger generation) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -9915,7 +10338,49 @@ static void LCUpdaterToastScheduleCoverRecheck(
                 !LCUpdaterCurrentToast) {
                 return;
             }
-            LCUpdaterRefreshToastBottomConstant();
+            // Same-state gate for the sheet case: same top
+            // controller, same dismissal state, same sheet
+            // frame, toast still frontmost, same host
+            // geometry — the refresh would recompute the
+            // identical constant and write nothing (its
+            // write is already >0.5-gated). The no-sheet
+            // case always refreshes: its constant also
+            // depends on capsule anchor state this file
+            // cannot see. A newly presented (blocking)
+            // controller changes the top identity, so cover
+            // detection timing is unchanged.
+            UIView *toast = LCUpdaterCurrentToast;
+            UIViewController *top =
+                LCUpdaterToastTopPresentedController(toast.window);
+            BOOL gated = NO;
+            CGRect sheetFrame = CGRectZero;
+            if (top && top.view.window && toast.superview &&
+                ![top isKindOfClass:[UISearchController class]] &&
+                ![top.restorationIdentifier
+                    isEqualToString:@"LCUpdaterRoot"]) {
+                sheetFrame = [top.view
+                    convertRect:top.view.bounds
+                         toView:toast.superview];
+                gated = LCUpdaterToastRecheckLastGeneration == generation &&
+                    LCUpdaterToastRecheckLastTop == top &&
+                    LCUpdaterToastRecheckLastDismissing == top.isBeingDismissed &&
+                    CGRectEqualToRect(sheetFrame, LCUpdaterToastRecheckLastSheetFrame) &&
+                    CGRectEqualToRect(toast.superview.bounds,
+                                      LCUpdaterToastRecheckLastHostBounds) &&
+                    toast.superview.safeAreaInsets.bottom ==
+                        LCUpdaterToastRecheckLastHostSafeBottom &&
+                    toast.superview.subviews.lastObject == toast;
+            }
+            if (!gated) {
+                LCUpdaterRefreshToastBottomConstant();
+                LCUpdaterToastRecheckLastGeneration = generation;
+                LCUpdaterToastRecheckLastTop = top;
+                LCUpdaterToastRecheckLastDismissing = top.isBeingDismissed;
+                LCUpdaterToastRecheckLastSheetFrame = sheetFrame;
+                LCUpdaterToastRecheckLastHostBounds = toast.superview.bounds;
+                LCUpdaterToastRecheckLastHostSafeBottom =
+                    toast.superview.safeAreaInsets.bottom;
+            }
             if (generation == LCUpdaterToastGeneration &&
                 LCUpdaterCurrentToast) {
                 LCUpdaterToastScheduleCoverRecheck(generation);

@@ -147,7 +147,7 @@ void LCUpdaterDownloadsRefreshCompactSummary(
 /// returning to Settings needs no second scan. Main only.
 static void LCDownloadsSummarySeed(
     NSArray<LCUpdaterAppDownload *> *downloads,
-    NSArray<LCUpdaterArchivedIPA *> *archives) {
+    int64_t totalBytes) {
     LCDownloadsSummaryRegisterObserverIfNeeded();
     NSUInteger downloading = 0;
     NSUInteger paused = 0;
@@ -160,11 +160,9 @@ static void LCDownloadsSummarySeed(
             paused++;
         }
     }
-    int64_t total = 0;
-    for (LCUpdaterArchivedIPA *archived in archives) {
-        total += archived.size;
-    }
-    LCDownloadsSummaryStore(downloading, paused, total);
+    // Total summed on the background scan queue; no
+    // second archive loop on main.
+    LCDownloadsSummaryStore(downloading, paused, totalBytes);
     // Any in-flight pass started before this scan is
     // superseded by it.
     sDownloadsSummaryGeneration++;
@@ -214,20 +212,47 @@ NSString *LCUpdaterDownloadsCompactSummary(void) {
 @property (nonatomic, copy) void (^primaryHandler)(void);
 @property (nonatomic, copy) void (^secondaryHandler)(void);
 /// Returns YES when the row's automatic height may have changed
-/// (progress bar shown/hidden, status/title text changed), so the
-/// table can recalculate heights after in-place progress ticks.
+/// (progress bar shown/hidden, title changed, or the status
+/// label's measured height changed). A status text change that
+/// keeps the same line count returns NO, so progress ticks do
+/// not re-measure the whole table several times a second.
 - (BOOL)configureWithDownload:(LCUpdaterAppDownload *)download;
+/// Progress-tick path: same download + same state updates only
+/// status text / progress bar / percent, each same-value gated;
+/// anything else falls back to the full configure.
+- (BOOL)updateProgressWithDownload:(LCUpdaterAppDownload *)download;
 @end
+
+static void LCSetLabelTextIfChanged(UILabel *label, NSString *text) {
+    if (![(label.text ?: @"") isEqualToString:text ?: @""]) {
+        label.text = text;
+    }
+}
+
+static void LCSetButtonTitleIfChanged(UIButton *button,
+                                      NSString *title) {
+    if (![[button titleForState:UIControlStateNormal]
+            isEqualToString:title ?: @""]) {
+        [button setTitle:title forState:UIControlStateNormal];
+    }
+}
 
 @implementation LCUpdaterDownloadCell {
     __weak LCUpdaterAppDownload *_representedDownload;
     float _shownProgress;
+    NSInteger _shownState;
+    NSInteger _shownPercent;
+    NSString *_shownTitle;
+    BOOL _shownEnglish;
+    CGFloat _statusMeasuredHeight;
 }
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         self.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        _shownState = -1;
+        _shownPercent = -2;
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
         _titleLabel.numberOfLines = 2;
@@ -296,6 +321,11 @@ NSString *LCUpdaterDownloadsCompactSummary(void) {
     self.secondaryHandler = nil;
     _representedDownload = nil;
     _shownProgress = 0;
+    _shownState = -1;
+    _shownPercent = -2;
+    _shownTitle = nil;
+    _statusMeasuredHeight = 0;
+    _statusMeasuredWidth = 0;
     // No animation into the next row's value: a reused cell used to
     // sweep the bar from 0 (or the previous download's value) on
     // every reload.
@@ -305,10 +335,104 @@ NSString *LCUpdaterDownloadsCompactSummary(void) {
     self.secondaryButton.accessibilityLabel = nil;
     self.accessibilityLabel = nil;
 }
+- (CGFloat)statusMeasureWidth {
+    CGFloat width = self.statusLabel.bounds.size.width;
+    if (width <= 0) {
+        width = self.contentView.bounds.size.width -
+            2 * kCellMargin;
+    }
+    return MAX(width, 0);
+}
+
+- (CGFloat)measureStatusHeight {
+    CGFloat width = [self statusMeasureWidth];
+    if (width <= 0) {
+        return 0;
+    }
+    return [self.statusLabel
+        sizeThatFits:CGSizeMake(width, CGFLOAT_MAX)].height;
+}
+
+/// Apply a new status string; YES when the row height may
+/// have changed (measured label height moved, or width is
+/// not known yet so a text change cannot be cleared).
+- (BOOL)applyStatusText:(NSString *)text {
+    if ([(self.statusLabel.text ?: @"")
+            isEqualToString:text ?: @""]) {
+        return NO;
+    }
+    CGFloat width = [self statusMeasureWidth];
+    CGFloat oldHeight = _statusMeasuredHeight;
+    if (oldHeight <= 0 ||
+        fabs(width - _statusMeasuredWidth) > 0.5) {
+        // First measure, or rotation/resize since the
+        // cached height: measure the outgoing text at
+        // the current width.
+        oldHeight = [self measureStatusHeight];
+    }
+    self.statusLabel.text = text;
+    CGFloat newHeight = [self measureStatusHeight];
+    _statusMeasuredHeight = newHeight;
+    _statusMeasuredWidth = width;
+    if (oldHeight <= 0 || newHeight <= 0) {
+        return YES;
+    }
+    return fabs(newHeight - oldHeight) > 0.5;
+}
+
+- (void)applyProgressForDownload:(LCUpdaterAppDownload *)download
+                    sameDownload:(BOOL)sameDownload {
+    BOOL hidden = download.progress < 0;
+    if (self.progressView.hidden != hidden) {
+        self.progressView.hidden = hidden;
+    }
+    CGFloat height = hidden ? 0 : 6;
+    if (fabs(self.progressHeight.constant - height) > 0.5) {
+        self.progressHeight.constant = height;
+    }
+    float value = (float)MAX(0, download.progress);
+    // Same-value gate: sub-0.2% moves are invisible on a
+    // ~300pt bar; skip the layer/animation churn. Always
+    // land the final 100%.
+    if (fabsf(value - _shownProgress) >= 0.002f ||
+        (value >= 1.0f && _shownProgress < 1.0f)) {
+        // Animate only a genuine in-place tick of the same
+        // download; first configure / reuse / state change
+        // sets the value directly (no re-animation).
+        BOOL animate = sameDownload && value > _shownProgress &&
+            download.state ==
+                LCUpdaterAppDownloadStateDownloading;
+        [self.progressView setProgress:value animated:animate];
+        _shownProgress = value;
+    }
+    NSInteger percent = download.progress >= 0
+        ? (NSInteger)lround(download.progress * 100) : -1;
+    if (percent != _shownPercent) {
+        _shownPercent = percent;
+        self.progressView.accessibilityValue = percent >= 0
+            ? [NSString stringWithFormat:@"%ld%%", (long)percent]
+            : nil;
+    }
+}
+
+- (BOOL)updateProgressWithDownload:(LCUpdaterAppDownload *)download {
+    if (_representedDownload != download ||
+        _shownState != download.state ||
+        download.state != LCUpdaterAppDownloadStateDownloading) {
+        return [self configureWithDownload:download];
+    }
+    BOOL oldHidden = self.progressView.hidden;
+    CGFloat oldHeight = self.progressHeight.constant;
+    BOOL heightChanged =
+        [self applyStatusText:LCUpdaterDownloadProgressText(download)];
+    [self applyProgressForDownload:download sameDownload:YES];
+    return heightChanged ||
+        oldHidden != self.progressView.hidden ||
+        fabs(oldHeight - self.progressHeight.constant) > 0.5;
+}
+
 - (BOOL)configureWithDownload:(LCUpdaterAppDownload *)download {
     BOOL sameDownload = _representedDownload == download;
-    NSString *oldTitle = self.titleLabel.text;
-    NSString *oldStatus = self.statusLabel.text;
     BOOL oldProgressHidden = self.progressView.hidden;
     CGFloat oldProgressHeight = self.progressHeight.constant;
     if (!sameDownload) {
@@ -318,36 +442,49 @@ NSString *LCUpdaterDownloadsCompactSummary(void) {
         [self.progressView.layer removeAllAnimations];
         [self.progressView setProgress:0 animated:NO];
         _shownProgress = 0;
+        _shownState = -1;
+        _shownPercent = -2;
+        _shownTitle = nil;
+        _statusMeasuredHeight = 0;
+        _statusMeasuredWidth = 0;
     }
     _representedDownload = download;
-    self.titleLabel.text = download.version.length
+    NSString *title = download.version.length
         ? [NSString stringWithFormat:@"%@ %@", download.appName, download.version]
         : download.appName;
-    // Buttons repeat on every row ("Pause"/"Cancel"); VoiceOver
-    // needs which app/version each one acts on.
-    NSString *context = self.titleLabel.text ?: @"";
-    self.secondaryButton.accessibilityLabel =
-        LCLocalizedFormat(@"Cancel download of %@", context);
+    BOOL titleChanged =
+        ![(self.titleLabel.text ?: @"") isEqualToString:title ?: @""];
+    LCSetLabelTextIfChanged(self.titleLabel, title);
+    // Button titles + VoiceOver labels only move with the
+    // title, the state, or the UI language; a progress
+    // tick of the same download skips all of them.
+    BOOL english = LCUpdaterUsesEnglish();
+    BOOL chromeChanged = !sameDownload ||
+        _shownState != download.state ||
+        ![_shownTitle isEqualToString:title ?: @""] ||
+        _shownEnglish != english;
+    NSString *context = title ?: @"";
+    if (chromeChanged) {
+        // Buttons repeat on every row ("Pause"/"Cancel");
+        // VoiceOver needs which app/version each acts on.
+        self.secondaryButton.accessibilityLabel =
+            LCLocalizedFormat(@"Cancel download of %@", context);
+    }
+    BOOL statusHeightChanged = NO;
     switch (download.state) {
         case LCUpdaterAppDownloadStateDownloading: {
-            self.statusLabel.text = LCUpdaterDownloadProgressText(download);
-            self.progressView.hidden = download.progress < 0;
-            self.progressHeight.constant = download.progress < 0 ? 0 : 6;
-            {
-                float value = (float)MAX(0, download.progress);
-                // Animate only a genuine in-place tick of the same
-                // download; first configure / reuse / state change
-                // sets the value directly (no re-animation).
-                BOOL animate = sameDownload && value > _shownProgress &&
-                    download.state == LCUpdaterAppDownloadStateDownloading;
-                [self.progressView setProgress:value animated:animate];
-                _shownProgress = value;
+            statusHeightChanged = [self applyStatusText:
+                LCUpdaterDownloadProgressText(download)];
+            [self applyProgressForDownload:download
+                              sameDownload:sameDownload];
+            if (chromeChanged) {
+                LCSetButtonTitleIfChanged(self.primaryButton,
+                                          LCLocalized(@"Pause"));
+                self.primaryButton.accessibilityLabel =
+                    LCLocalizedFormat(@"Pause %@", context);
+                LCSetButtonTitleIfChanged(self.secondaryButton,
+                                          LCLocalized(@"Cancel"));
             }
-            self.progressView.accessibilityValue = download.progress >= 0 ? [NSString stringWithFormat:@"%ld%%", (long)lround(download.progress * 100)] : nil;
-            [self.primaryButton setTitle:LCLocalized(@"Pause") forState:UIControlStateNormal];
-            self.primaryButton.accessibilityLabel =
-                LCLocalizedFormat(@"Pause %@", context);
-            [self.secondaryButton setTitle:LCLocalized(@"Cancel") forState:UIControlStateNormal];
             break;
         }
         case LCUpdaterAppDownloadStatePaused: {
@@ -357,54 +494,75 @@ NSString *LCUpdaterDownloadsCompactSummary(void) {
                 ? LCFormatSize(@(download.receivedBytes)) : nil;
             NSString *expected = download.expectedBytes > 0
                 ? LCFormatSize(@(download.expectedBytes)) : nil;
-            self.statusLabel.text = (received.length && expected.length)
+            statusHeightChanged = [self applyStatusText:
+                (received.length && expected.length)
                 ? LCLocalizedFormat(@"Paused · %@ / %@", received, expected)
                 : (received.length
                     ? LCLocalizedFormat(@"Paused · %@", received)
-                    : LCLocalized(@"Paused"));
-            self.progressView.hidden = download.progress < 0;
-            self.progressHeight.constant = download.progress < 0 ? 0 : 6;
-            {
-                float value = (float)MAX(0, download.progress);
-                // Animate only a genuine in-place tick of the same
-                // download; first configure / reuse / state change
-                // sets the value directly (no re-animation).
-                BOOL animate = sameDownload && value > _shownProgress &&
-                    download.state == LCUpdaterAppDownloadStateDownloading;
-                [self.progressView setProgress:value animated:animate];
-                _shownProgress = value;
+                    : LCLocalized(@"Paused"))];
+            [self applyProgressForDownload:download
+                              sameDownload:sameDownload];
+            if (chromeChanged) {
+                LCSetButtonTitleIfChanged(self.primaryButton,
+                                          LCLocalized(@"Resume"));
+                self.primaryButton.accessibilityLabel =
+                    LCLocalizedFormat(@"Resume %@", context);
+                LCSetButtonTitleIfChanged(self.secondaryButton,
+                                          LCLocalized(@"Cancel"));
             }
-            self.progressView.accessibilityValue = download.progress >= 0 ? [NSString stringWithFormat:@"%ld%%", (long)lround(download.progress * 100)] : nil;
-            [self.primaryButton setTitle:LCLocalized(@"Resume") forState:UIControlStateNormal];
-            self.primaryButton.accessibilityLabel =
-                LCLocalizedFormat(@"Resume %@", context);
-            [self.secondaryButton setTitle:LCLocalized(@"Cancel") forState:UIControlStateNormal];
             break;
         }
         case LCUpdaterAppDownloadStateFailed: {
-            self.statusLabel.text = download.errorMessage.length
+            statusHeightChanged = [self applyStatusText:
+                download.errorMessage.length
                 ? LCLocalizedFormat(@"Download failed: %@", download.errorMessage)
-                : LCLocalized(@"Download Failed");
-            self.progressView.hidden = YES;
-            self.progressHeight.constant = 0;
+                : LCLocalized(@"Download Failed")];
+            if (!self.progressView.hidden) {
+                self.progressView.hidden = YES;
+            }
+            if (fabs(self.progressHeight.constant) > 0.5) {
+                self.progressHeight.constant = 0;
+            }
             [self.progressView.layer removeAllAnimations];
-            [self.progressView setProgress:0 animated:NO];
-            [self.primaryButton setTitle:LCLocalized(@"Retry") forState:UIControlStateNormal];
-            self.primaryButton.accessibilityLabel =
-                LCLocalizedFormat(@"Retry %@", context);
-            [self.secondaryButton setTitle:LCLocalized(@"Cancel") forState:UIControlStateNormal];
+            if (_shownProgress != 0) {
+                [self.progressView setProgress:0 animated:NO];
+            }
+            if (_shownPercent != -1) {
+                _shownPercent = -1;
+                self.progressView.accessibilityValue = nil;
+            }
+            if (chromeChanged) {
+                LCSetButtonTitleIfChanged(self.primaryButton,
+                                          LCLocalized(@"Retry"));
+                self.primaryButton.accessibilityLabel =
+                    LCLocalizedFormat(@"Retry %@", context);
+                LCSetButtonTitleIfChanged(self.secondaryButton,
+                                          LCLocalized(@"Cancel"));
+            }
             break;
         }
         default: {
-            self.statusLabel.text = nil;
-            self.progressView.hidden = YES;
-            self.progressHeight.constant = 0;
+            statusHeightChanged = [self applyStatusText:nil];
+            if (!self.progressView.hidden) {
+                self.progressView.hidden = YES;
+            }
+            if (fabs(self.progressHeight.constant) > 0.5) {
+                self.progressHeight.constant = 0;
+            }
             [self.progressView.layer removeAllAnimations];
-            [self.progressView setProgress:0 animated:NO];
-            [self.primaryButton setTitle:@"" forState:UIControlStateNormal];
-            [self.secondaryButton setTitle:@"" forState:UIControlStateNormal];
-            self.primaryButton.accessibilityLabel = nil;
-            self.secondaryButton.accessibilityLabel = nil;
+            if (_shownProgress != 0) {
+                [self.progressView setProgress:0 animated:NO];
+            }
+            if (_shownPercent != -1) {
+                _shownPercent = -1;
+                self.progressView.accessibilityValue = nil;
+            }
+            if (chromeChanged) {
+                LCSetButtonTitleIfChanged(self.primaryButton, @"");
+                LCSetButtonTitleIfChanged(self.secondaryButton, @"");
+                self.primaryButton.accessibilityLabel = nil;
+                self.secondaryButton.accessibilityLabel = nil;
+            }
             break;
         }
     }
@@ -412,11 +570,14 @@ NSString *LCUpdaterDownloadsCompactSummary(void) {
         download.progress < 0) {
         _shownProgress = 0;
     }
-    return ![oldTitle isEqualToString:self.titleLabel.text ?: @""] ||
-        ![oldStatus isEqualToString:self.statusLabel.text ?: @""] ||
+    _shownState = download.state;
+    _shownTitle = [title copy];
+    _shownEnglish = english;
+    return titleChanged || statusHeightChanged ||
         oldProgressHidden != self.progressView.hidden ||
         fabs(oldProgressHeight - self.progressHeight.constant) > 0.5;
 }
+
 @end
 
 /// Deletion-result alerts (damaged IPA, delete failure,
@@ -674,15 +835,134 @@ void LCUpdaterInstallArchivedIPA(
 }
 
 
+/// Last applied Downloads scan, shared across page
+/// instances (main queue only). A fresh page renders from
+/// this cache instantly instead of sync-scanning
+/// archivedIPAs (manager-queue sync + directory stat per
+/// file) on the push transition, then refreshes off-main.
+static NSArray<LCUpdaterAppDownload *> *sDownloadsCachedDownloads;
+static NSArray<LCUpdaterArchivedIPA *> *sDownloadsCachedArchives;
+static int64_t sDownloadsCachedArchivesTotalBytes;
+
+/// Snapshot indexes for archived rows, built off-main.
+/// Snapshots are published whole and never mutated after,
+/// so reading installed/library/statuses on a utility
+/// queue is safe; only the finished dictionaries cross
+/// back to main.
+@interface LCDownloadsSnapshotIndex : NSObject
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *>
+    *installedVersionsByBundle;
+@property (nonatomic, strong) NSDictionary<NSString *, NSString *>
+    *installedBuildsByBundle;
+@property (nonatomic, strong) NSDictionary<NSString *, UIImage *>
+    *installedIconsByBundle;
+@property (nonatomic, strong)
+    NSDictionary<NSString *, LCSourceApp *> *libraryByBundle;
+@property (nonatomic, strong)
+    NSDictionary<NSString *, LCSourceApp *> *libraryByNameVersion;
+@property (nonatomic, strong)
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
+        *sourceDisplayMap;
+@end
+
+@implementation LCDownloadsSnapshotIndex
+@end
+
+static LCDownloadsSnapshotIndex *
+LCDownloadsBuildSnapshotIndex(LCUpdaterSnapshot *snapshot) {
+    LCDownloadsSnapshotIndex *index =
+        [[LCDownloadsSnapshotIndex alloc] init];
+    NSMutableDictionary<NSString *, NSString *> *installed =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *installedBuilds =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, UIImage *> *installedIcons =
+        [NSMutableDictionary dictionary];
+    for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
+        if (app.bundleIdentifier.length && app.version.length) {
+            installed[app.bundleIdentifier.lowercaseString] = app.version;
+            if (app.buildVersion.length) {
+                installedBuilds[app.bundleIdentifier.lowercaseString] =
+                    app.buildVersion;
+            }
+        }
+        if (app.bundleIdentifier.length && app.icon) {
+            installedIcons[app.bundleIdentifier.lowercaseString] =
+                app.icon;
+        }
+    }
+    index.installedVersionsByBundle = installed;
+    index.installedBuildsByBundle = installedBuilds;
+    index.installedIconsByBundle = installedIcons;
+    // Index the library once per snapshot (not per row):
+    // bundle ID -> app, and "name|version" -> app for
+    // archives whose declared/actual bundle matches no
+    // library entry. Prefer candidates carrying an icon.
+    NSMutableDictionary<NSString *, LCSourceApp *> *byBundle =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, LCSourceApp *> *byNameVersion =
+        [NSMutableDictionary dictionary];
+    for (LCSourceApp *app in snapshot.library ?: @[]) {
+        if (app.bundleIdentifier.length) {
+            NSString *key = app.bundleIdentifier.lowercaseString;
+            LCSourceApp *existing = byBundle[key];
+            if (!existing ||
+                (!existing.iconURL && app.iconURL)) {
+                byBundle[key] = app;
+            }
+        }
+        if (!app.name.length) {
+            continue;
+        }
+        NSString *nameKey = app.name.lowercaseString;
+        for (LCSourceVersion *version in app.versions ?: @[]) {
+            for (NSString *text in @[version.version ?: @"",
+                                     version.absoluteVersion ?: @"",
+                                     version.displayVersion ?: @""]) {
+                if (!text.length) {
+                    continue;
+                }
+                NSString *key = [NSString stringWithFormat:
+                    @"%@|%@", nameKey, text.lowercaseString];
+                LCSourceApp *existing = byNameVersion[key];
+                if (!existing ||
+                    (!existing.iconURL && app.iconURL)) {
+                    byNameVersion[key] = app;
+                }
+            }
+        }
+    }
+    index.libraryByBundle = byBundle;
+    index.libraryByNameVersion = byNameVersion;
+    index.sourceDisplayMap = LCUpdaterSourceDisplayMap(snapshot);
+    return index;
+}
+
+static char kLCArchiveCellStyleCategoryKey;
+
 @implementation LCUpdaterDownloadsViewController {
     NSArray<LCUpdaterAppDownload *> *_downloads;
     NSArray<LCUpdaterArchivedIPA *> *_archives;
+    int64_t _archivesTotalBytes;
     NSMutableSet<NSString *> *_deletingPaths;
     /// Structural change arrived while reload was blocked
     /// (modal presented / delete in flight): reload trailing
     /// once unblocked instead of dropping it.
     BOOL _downloadsDirty;
     BOOL _trailingReloadScheduled;
+    /// Async refresh state (main queue only). A force
+    /// reload during a scan sets _refreshPending: the
+    /// in-flight result may predate the change that asked,
+    /// so it is discarded and one coalesced rescan runs.
+    BOOL _refreshInFlight;
+    BOOL _refreshPending;
+    NSDate *_lastRefreshCompletedAt;
+    /// Cached archives-footer text + its inputs.
+    NSString *_footerText;
+    int64_t _footerTotalBytes;
+    NSUInteger _footerKeepCount;
+    BOOL _footerEnglish;
+    BOOL _footerValid;
     NSDictionary<NSString *, NSString *> *_installedVersionsByBundle;
     NSDictionary<NSString *, NSString *> *_installedBuildsByBundle;
     NSDictionary<NSString *, UIImage *> *_installedIconsByBundle;
@@ -704,6 +984,11 @@ void LCUpdaterInstallArchivedIPA(
 - (void)viewDidLoad {
     [super viewDidLoad];
     _deletingPaths = [NSMutableSet set];
+    // Render the cached scan first; the background refresh
+    // below replaces it. No sync archivedIPAs on push.
+    _downloads = sDownloadsCachedDownloads ?: @[];
+    _archives = sDownloadsCachedArchives ?: @[];
+    _archivesTotalBytes = sDownloadsCachedArchivesTotalBytes;
     self.title = LCLocalized(@"Download Manager");
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self.tableView registerClass:[LCUpdaterDownloadCell class] forCellReuseIdentifier:@"download"];
@@ -717,16 +1002,30 @@ void LCUpdaterInstallArchivedIPA(
     self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 64, 0);
     self.tableView.verticalScrollIndicatorInsets =
         UIEdgeInsetsMake(0, 0, 64, 0);
-    [self reloadFromManager];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsDidChange:) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
+    [self reloadFromManager];
 }
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    BOOL wasDirty = _downloadsDirty;
     _downloadsDirty = NO;
     [[LCUpdaterAppDownloadManager sharedManager] reconcileInstallHandoffs];
+    // viewDidLoad already started the scan for this
+    // appearance; a second one here doubled the archive
+    // scan + index build on every push. Skip while that
+    // scan runs, or when one just landed (<1s, nothing
+    // marked dirty since). Later returns rescan as before.
+    if (!wasDirty && _refreshInFlight) {
+        return;
+    }
+    if (!wasDirty && _lastRefreshCompletedAt &&
+        [[NSDate date]
+            timeIntervalSinceDate:_lastRefreshCompletedAt] < 1.0) {
+        return;
+    }
     [self reloadFromManager];
 }
 - (BOOL)downloadsReloadBlocked {
@@ -779,61 +1078,56 @@ void LCUpdaterInstallArchivedIPA(
 }
 - (void)downloadsDidChange:(NSNotification *)note {
     if (!self.isViewLoaded) return;
-    LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
-    NSArray<LCUpdaterAppDownload *> *downloads = [manager allDownloads];
-    // Progress ticks only: update visible cells in place, no
-    // reload churn. A structural post (archive auto-deleted
-    // after a keep-0 install, pruned, backup flag changed)
-    // must reload archives even when the downloads list is
-    // unchanged — an unrelated paused/failed download still
-    // listed otherwise kept the deleted IPA's row on screen.
     BOOL progressOnly =
         [note.userInfo[LCUpdaterAppDownloadsProgressKey] boolValue];
-    // Same count is not enough — a finished download replaced by a new
-    // one (or a reorder) keeps the count but changes which download a
-    // row shows; reconfiguring in place would leave the cell's button
-    // handlers capturing the old download. Reload then.
-    BOOL sameIdentityAndOrder = downloads.count == _downloads.count;
-    if (sameIdentityAndOrder) {
-        for (NSUInteger i = 0; i < downloads.count; i++) {
-            if (downloads[i] != _downloads[i]) {
-                sameIdentityAndOrder = NO;
-                break;
-            }
+    if (progressOnly) {
+        // Tick fast path: cached download objects carry the
+        // live progress. Never allDownloads here — it syncs
+        // on the manager queue, which the background archive
+        // scan may be holding, stalling main per tick.
+        // Structural posts (start/finish/pause/replace) are
+        // queued on main ahead of later ticks, so identity
+        // changes still reload; a tick with no cached row
+        // yet is covered by that structural refresh.
+        if (_downloads.count == 0) {
+            return;
         }
-    }
-    LCUpdaterDownloadsReloadDecision decision =
-        LCUpdaterDownloadsReloadDecisionFor(
-            progressOnly && sameIdentityAndOrder,
-            [self downloadsReloadBlocked]);
-    if (decision == LCUpdaterDownloadsReloadIgnoreProgress &&
-        downloads.count > 0) {
-        _downloads = downloads;
-        BOOL heightChanged = NO;
+        NSMutableArray<NSIndexPath *> *heightChangedRows =
+            [NSMutableArray array];
         for (UITableViewCell *cell in self.tableView.visibleCells) {
             NSIndexPath *ip = [self.tableView indexPathForCell:cell];
             if (ip && ip.section == [self downloadsSection] && ip.row < (NSInteger)_downloads.count &&
                 [cell isKindOfClass:[LCUpdaterDownloadCell class]]) {
                 LCUpdaterDownloadCell *downloadCell = (LCUpdaterDownloadCell *)cell;
                 LCUpdaterAppDownload *download = _downloads[(NSUInteger)ip.row];
-                if ([downloadCell configureWithDownload:download]) {
-                    heightChanged = YES;
+                // Handlers already capture this download
+                // (bound in cellForRow); rebinding allocated
+                // two blocks per visible cell per tick.
+                if ([downloadCell updateProgressWithDownload:download]) {
+                    [heightChangedRows addObject:ip];
                 }
-                [self bindHandlersForDownloadCell:downloadCell download:download];
             }
         }
-        if (heightChanged) {
-            // Automatic-dimension rows keep their cached height until
-            // told otherwise; a status line wrapping to two lines or
-            // the progress bar appearing used to clip/jump. Recalc
-            // without animation so progress ticks don't bounce rows.
+        if (heightChangedRows.count) {
+            // Only the rows whose measured height moved are
+            // re-measured; begin/endUpdates re-measured the
+            // whole table on every tick whose status text
+            // changed (i.e. nearly every tick).
             [UIView performWithoutAnimation:^{
-                [self.tableView beginUpdates];
-                [self.tableView endUpdates];
+                [self.tableView reloadRowsAtIndexPaths:heightChangedRows
+                                      withRowAnimation:UITableViewRowAnimationNone];
             }];
         }
         return;
     }
+    // Structural post (archive auto-deleted after a keep-0
+    // install, pruned, backup flag changed): reload
+    // archives even when the downloads list is unchanged —
+    // an unrelated paused/failed download still listed
+    // otherwise kept the deleted IPA's row on screen.
+    LCUpdaterDownloadsReloadDecision decision =
+        LCUpdaterDownloadsReloadDecisionFor(
+            NO, [self downloadsReloadBlocked]);
     if (decision == LCUpdaterDownloadsReloadMarkDirty) {
         _downloadsDirty = YES;
         [self scheduleTrailingDownloadsReload];
@@ -842,92 +1136,98 @@ void LCUpdaterInstallArchivedIPA(
     _downloadsDirty = NO;
     [self reloadFromManager];
 }
+/// Async refresh: archive scan + snapshot index build run
+/// off-main; the cached rows stay on screen until the
+/// result lands. Coalesces: a request during a scan
+/// discards that scan's result (it may predate the
+/// request) and runs exactly one rescan.
 - (void)reloadFromManager {
-    LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
-    _downloads = [manager allDownloads];
-    _archives = [manager archivedIPAs];
-    // This scan is the freshest summary source; seed the
-    // Settings row cache so the pop back does not rescan.
-    LCDownloadsSummarySeed(_downloads, _archives);
+    if (_refreshInFlight) {
+        _refreshPending = YES;
+        return;
+    }
+    _refreshInFlight = YES;
     LCUpdaterSnapshot *snapshot =
         [LCUpdaterService sharedService].latestSnapshot;
-    // Rebuilding the installed/library indexes walks the
-    // whole snapshot (thousands of apps x versions) on the
-    // main thread; reloadFromManager runs on every
-    // structural download change and every appear. The
-    // indexes only depend on the snapshot, so rebuild
-    // only when a new snapshot was published. The archive
-    // scan above stays: it is the freshness source for
-    // the rows themselves.
-    if (!_hasSnapshotIndex || _indexedSnapshot != snapshot) {
-        NSMutableDictionary<NSString *, NSString *> *installed =
-            [NSMutableDictionary dictionary];
-        NSMutableDictionary<NSString *, NSString *> *installedBuilds =
-            [NSMutableDictionary dictionary];
-        NSMutableDictionary<NSString *, UIImage *> *installedIcons =
-            [NSMutableDictionary dictionary];
-        for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
-            if (app.bundleIdentifier.length && app.version.length) {
-                installed[app.bundleIdentifier.lowercaseString] = app.version;
-                if (app.buildVersion.length) {
-                    installedBuilds[app.bundleIdentifier.lowercaseString] =
-                        app.buildVersion;
-                }
-            }
-            if (app.bundleIdentifier.length && app.icon) {
-                installedIcons[app.bundleIdentifier.lowercaseString] =
-                    app.icon;
-            }
+    BOOL needsIndex = !_hasSnapshotIndex ||
+        _indexedSnapshot != snapshot;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        LCUpdaterAppDownloadManager *manager =
+            [LCUpdaterAppDownloadManager sharedManager];
+        NSArray<LCUpdaterAppDownload *> *downloads =
+            [manager allDownloads];
+        NSArray<LCUpdaterArchivedIPA *> *archives =
+            [manager archivedIPAs];
+        int64_t totalBytes = 0;
+        for (LCUpdaterArchivedIPA *archived in archives) {
+            totalBytes += archived.size;
         }
-        _installedVersionsByBundle = installed;
-        _installedBuildsByBundle = installedBuilds;
-        _installedIconsByBundle = installedIcons;
-        // Index the library once per snapshot (not per row):
-        // bundle ID -> app, and "name|version" -> app for
-        // archives whose declared/actual bundle matches no
-        // library entry. Prefer candidates carrying an icon.
-        NSMutableDictionary<NSString *, LCSourceApp *> *byBundle =
-            [NSMutableDictionary dictionary];
-        NSMutableDictionary<NSString *, LCSourceApp *> *byNameVersion =
-            [NSMutableDictionary dictionary];
-        for (LCSourceApp *app in snapshot.library ?: @[]) {
-            if (app.bundleIdentifier.length) {
-                NSString *key = app.bundleIdentifier.lowercaseString;
-                LCSourceApp *existing = byBundle[key];
-                if (!existing ||
-                    (!existing.iconURL && app.iconURL)) {
-                    byBundle[key] = app;
-                }
+        // Index build walks the whole snapshot (thousands
+        // of apps x versions); only when a new snapshot
+        // was published, and never on main.
+        LCDownloadsSnapshotIndex *index = needsIndex
+            ? LCDownloadsBuildSnapshotIndex(snapshot) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterDownloadsViewController *controller = weakSelf;
+            if (!controller) {
+                return;
             }
-            if (!app.name.length) {
-                continue;
+            controller->_refreshInFlight = NO;
+            if (controller->_refreshPending) {
+                controller->_refreshPending = NO;
+                [controller reloadFromManager];
+                return;
             }
-            NSString *nameKey = app.name.lowercaseString;
-            for (LCSourceVersion *version in app.versions ?: @[]) {
-                for (NSString *text in @[version.version ?: @"",
-                                         version.absoluteVersion ?: @"",
-                                         version.displayVersion ?: @""]) {
-                    if (!text.length) {
-                        continue;
-                    }
-                    NSString *key = [NSString stringWithFormat:
-                        @"%@|%@", nameKey, text.lowercaseString];
-                    LCSourceApp *existing = byNameVersion[key];
-                    if (!existing ||
-                        (!existing.iconURL && app.iconURL)) {
-                        byNameVersion[key] = app;
-                    }
-                }
+            if ([controller downloadsReloadBlocked]) {
+                // A delete/modal started after the scan:
+                // applying now would reload under it.
+                // Discard and reload trailing, as a
+                // structural post in this state would.
+                controller->_downloadsDirty = YES;
+                [controller scheduleTrailingDownloadsReload];
+                return;
             }
-        }
-        _libraryByBundle = byBundle;
-        _libraryByNameVersion = byNameVersion;
-        _sourceDisplayMap = LCUpdaterSourceDisplayMap(snapshot);
-        _indexedSnapshot = snapshot;
-        _hasSnapshotIndex = YES;
-    }
-    [self.tableView reloadData];
+            controller->_downloads = downloads;
+            controller->_archives = archives;
+            controller->_archivesTotalBytes = totalBytes;
+            controller->_footerValid = NO;
+            sDownloadsCachedDownloads = downloads;
+            sDownloadsCachedArchives = archives;
+            sDownloadsCachedArchivesTotalBytes = totalBytes;
+            // This scan is the freshest summary source;
+            // seed the Settings row cache so the pop back
+            // does not rescan.
+            LCDownloadsSummarySeed(downloads, totalBytes);
+            if (index) {
+                // Even if a newer snapshot published
+                // mid-build, this index matches the scan's
+                // snapshot; _indexedSnapshot records that,
+                // so the next reload rebuilds for the new
+                // one (same staleness window as a snapshot
+                // landing right after a sync reload).
+                controller->_installedVersionsByBundle =
+                    index.installedVersionsByBundle;
+                controller->_installedBuildsByBundle =
+                    index.installedBuildsByBundle;
+                controller->_installedIconsByBundle =
+                    index.installedIconsByBundle;
+                controller->_libraryByBundle =
+                    index.libraryByBundle;
+                controller->_libraryByNameVersion =
+                    index.libraryByNameVersion;
+                controller->_sourceDisplayMap =
+                    index.sourceDisplayMap;
+                controller->_indexedSnapshot = snapshot;
+                controller->_hasSnapshotIndex = YES;
+            }
+            controller->_lastRefreshCompletedAt = [NSDate date];
+            [controller.tableView reloadData];
+        });
+    });
 }
+
 /// Library app behind an archived IPA, when the snapshot
 /// still carries it: bundle ID (actual, then declared)
 /// first, then exact name+version. nil when the source was
@@ -1080,21 +1380,32 @@ void LCUpdaterInstallArchivedIPA(
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == [self archivesSection] && _archives.count > 0) {
-        // Sum the archives already scanned for the rows;
-        // totalArchivedBytes re-scans the directory (queue
-        // sync + stat per file) on every footer query.
-        int64_t total = 0;
-        for (LCUpdaterArchivedIPA *archived in _archives) {
-            total += archived.size;
+        // Total summed once on the background scan queue
+        // (_archivesTotalBytes); the formatted footer is
+        // cached on its inputs. heightForFooter + the
+        // table's own query used to re-sum every archive
+        // and re-format twice per layout pass.
+        NSUInteger keep = LCUpdaterAppArchiveKeepCount();
+        BOOL english = LCUpdaterUsesEnglish();
+        if (_footerValid &&
+            _footerTotalBytes == _archivesTotalBytes &&
+            _footerKeepCount == keep &&
+            _footerEnglish == english) {
+            return _footerText;
         }
-        NSString *size = LCFormatSize(@(total));
+        NSString *size = LCFormatSize(@(_archivesTotalBytes));
+        NSString *text = nil;
         if (size.length) {
-            NSUInteger keep = LCUpdaterAppArchiveKeepCount();
-            if (keep == 0) {
-                return LCLocalizedFormat(@"Total: %@ · 2 GB cap", size);
-            }
-            return LCLocalizedFormat(@"Total: %@ · Keep %lu per app · 2 GB cap", size, (unsigned long)keep);
+            text = keep == 0
+                ? LCLocalizedFormat(@"Total: %@ · 2 GB cap", size)
+                : LCLocalizedFormat(@"Total: %@ · Keep %lu per app · 2 GB cap", size, (unsigned long)keep);
         }
+        _footerText = text;
+        _footerTotalBytes = _archivesTotalBytes;
+        _footerKeepCount = keep;
+        _footerEnglish = english;
+        _footerValid = YES;
+        return text;
     }
     return nil;
 }
@@ -1249,56 +1560,66 @@ void LCUpdaterInstallArchivedIPA(
         // pill. The shared cell's stack/constraints are
         // reached by guarded traversal so Browse/Installed
         // rows keep their settled metrics; this table's
-        // cells never serve another list.
-        [cell applyInstalledListStyle:YES];
-        // Variant title is regular; archive rows keep
-        // the semibold title from the screenshot design.
-        cell.titleLabel.font =
-            LCScaledFont(16, UIFontWeightSemibold);
-        UIView *titleRow = cell.titleLabel.superview;
-        UIView *textStack = titleRow.superview;
-        if ([textStack isKindOfClass:[UIStackView class]]) {
-            ((UIStackView *)textStack).spacing = 4;
+        // cells never serve another list. The traversal +
+        // font/constant writes run once per cell (keyed by
+        // Dynamic Type category, the only input that can
+        // stale the scaled fonts); reuse hits skip it.
+        NSString *styleCategory =
+            self.traitCollection.preferredContentSizeCategory;
+        if (![objc_getAssociatedObject(
+                  cell, &kLCArchiveCellStyleCategoryKey)
+                isEqualToString:styleCategory]) {
+            objc_setAssociatedObject(
+                cell, &kLCArchiveCellStyleCategoryKey,
+                styleCategory, OBJC_ASSOCIATION_COPY_NONATOMIC);
+            [cell applyInstalledListStyle:YES];
+            cell.titleLabel.font =
+                LCScaledFont(16, UIFontWeightSemibold);
+            UIView *titleRow = cell.titleLabel.superview;
+            UIView *textStack = titleRow.superview;
+            if ([textStack isKindOfClass:[UIStackView class]]) {
+                ((UIStackView *)textStack).spacing = 4;
+                for (NSLayoutConstraint *constraint in
+                     cell.contentView.constraints) {
+                    BOOL involvesText =
+                        constraint.firstItem == textStack ||
+                        constraint.secondItem == textStack;
+                    BOOL involvesIcon =
+                        constraint.firstItem == cell.iconView ||
+                        constraint.secondItem == cell.iconView;
+                    if (!involvesText && !involvesIcon) {
+                        continue;
+                    }
+                    if (constraint.firstAttribute ==
+                            NSLayoutAttributeTop &&
+                        constraint.relation ==
+                            NSLayoutRelationGreaterThanOrEqual) {
+                        constraint.constant = 8;
+                    } else if (constraint.firstAttribute ==
+                                   NSLayoutAttributeBottom &&
+                               constraint.relation ==
+                                   NSLayoutRelationLessThanOrEqual) {
+                        constraint.constant = -8;
+                    }
+                }
+            }
             for (NSLayoutConstraint *constraint in
-                 cell.contentView.constraints) {
-                BOOL involvesText =
-                    constraint.firstItem == textStack ||
-                    constraint.secondItem == textStack;
-                BOOL involvesIcon =
-                    constraint.firstItem == cell.iconView ||
-                    constraint.secondItem == cell.iconView;
-                if (!involvesText && !involvesIcon) {
+                 cell.actionButton.constraints) {
+                if (constraint.firstItem != cell.actionButton) {
                     continue;
                 }
                 if (constraint.firstAttribute ==
-                        NSLayoutAttributeTop &&
-                    constraint.relation ==
-                        NSLayoutRelationGreaterThanOrEqual) {
-                    constraint.constant = 8;
+                    NSLayoutAttributeWidth) {
+                    constraint.constant = 56;
                 } else if (constraint.firstAttribute ==
-                               NSLayoutAttributeBottom &&
-                           constraint.relation ==
-                               NSLayoutRelationLessThanOrEqual) {
-                    constraint.constant = -8;
+                           NSLayoutAttributeHeight) {
+                    constraint.constant = 24;
                 }
             }
+            cell.actionButton.layer.cornerRadius = 12;
+            cell.actionButton.titleLabel.font =
+                LCScaledFont(12, UIFontWeightSemibold);
         }
-        for (NSLayoutConstraint *constraint in
-             cell.actionButton.constraints) {
-            if (constraint.firstItem != cell.actionButton) {
-                continue;
-            }
-            if (constraint.firstAttribute ==
-                NSLayoutAttributeWidth) {
-                constraint.constant = 56;
-            } else if (constraint.firstAttribute ==
-                       NSLayoutAttributeHeight) {
-                constraint.constant = 24;
-            }
-        }
-        cell.actionButton.layer.cornerRadius = 12;
-        cell.actionButton.titleLabel.font =
-            LCScaledFont(12, UIFontWeightSemibold);
         __weak typeof(self) weakSelf = self;
         cell.actionHandler = ^{
             LCUpdaterDownloadsViewController *controller = weakSelf;
@@ -1564,5 +1885,3 @@ void LCUpdaterInstallArchivedIPA(
     LCUpdaterPresentFromHost(self, alert);
 }
 @end
-
-

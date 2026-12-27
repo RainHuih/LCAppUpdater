@@ -1017,6 +1017,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @property (nonatomic, assign) double frameTimingMaxMs;
 @property (nonatomic, assign) double frameTimingLastTimestamp;
 @property (nonatomic, assign) CGFloat frameTimingLastOffsetY;
+/// Last forceRedraw time: WillEnterForeground and
+/// DidBecomeActive both fire on one return from
+/// background; the second is a duplicate whole-tree pass.
+@property (nonatomic, assign) NSTimeInterval lastForceRedrawAt;
 - (void)syncPageSwitcher;
 - (void)observePluginTabs;
 - (void)updateTabCapsuleVisibilityAnimated:(BOOL)animated;
@@ -1048,6 +1052,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
            selector:@selector(batchBarVisibilityDidChange:)
                name:LCUpdaterTweaksBatchBarVisibilityDidChangeNotification
              object:nil];
+    // Warm the tweak-conflict descriptor cache off-main:
+    // the first enable toggle otherwise pays the cold
+    // all-folders disk scan + per-item source lookup
+    // synchronously on the tap. Empty candidates = scan
+    // and cache only, no conflicts computed.
+    dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_UTILITY, 0), ^{
+        (void)LCUpdaterConflictsForEnablingItems(@[]);
+    });
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
@@ -1091,6 +1104,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     }
 }
 - (void)forceRedraw {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - _lastForceRedrawAt < 0.5) {
+        return;
+    }
+    _lastForceRedrawAt = now;
     LCUpdaterForceRedrawView(self.view);
 }
 - (void)viewDidLayoutSubviews {
