@@ -382,6 +382,118 @@ int main(void) {
         CHECK(LCUpdaterDebExtractDylibs(
                   DebWithTar(TarWithDylib(@"Foo.dylib", '1')),
                   &error) == nil);
+        // Tar completeness: partial trailing header,
+        // content after the zero block, and a missing
+        // end-of-archive marker are partial extraction,
+        // never success with dylibs missing.
+        {
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"Foo.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendBytes:"Bar.dylib" length:9];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        {
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"Foo.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            AppendTarEntry(tar, @"Bar.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        {
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"Foo.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        // Malformed pax (bad record length, non-numeric
+        // size) fails instead of falling back to the
+        // truncated header name/size.
+        for (NSString *record in @[@"99 path=Foo.dylib\n",
+                                   @"12 size=12x\n"]) {
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"PaxHeaders/Foo", 'x',
+                           [record dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendTarEntry(tar, @"Foo.dylib", '0',
+                           [@"macho" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(DebWithTar(tar),
+                                            &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
+        // Control tar pax path override names the control
+        // entry (bsdtar form), like the data tar.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"debian-binary/",
+                           [@"2.0\n" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            NSMutableData *controlTar = [NSMutableData data];
+            AppendTarEntry(controlTar, @"PaxHeaders/control",
+                           'x',
+                           [@"18 path=./control\n"
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+            AppendTarEntry(controlTar, @"./ctl", '0',
+                           [@"Package: com.example.foo\n"
+                            @"Version: 1.2.3\n"
+                            @"Architecture: iphoneos-arm64\n"
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+            [controlTar appendData:
+                [NSMutableData dataWithLength:1024]];
+            AppendArMember(deb, @"control.tar/", controlTar, nil);
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            CHECK(ExtractsOne(deb, @"Foo.dylib"));
+        }
+        // Control tar trailing content after the zero
+        // block: identity from a spliced archive refused.
+        {
+            NSMutableData *deb =
+                [NSMutableData dataWithBytes:"!<arch>\n" length:8];
+            AppendArMember(deb, @"debian-binary/",
+                           [@"2.0\n" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            NSMutableData *controlTar = [NSMutableData data];
+            AppendTarEntry(controlTar, @"./control", '0',
+                           [@"Package: com.example.foo\n"
+                            @"Version: 1.2.3\n"
+                            @"Architecture: iphoneos-arm64\n"
+                               dataUsingEncoding:
+                                   NSUTF8StringEncoding], nil);
+            [controlTar appendData:
+                [NSMutableData dataWithLength:1024]];
+            AppendTarEntry(controlTar, @"./extra", '0',
+                           [@"junk" dataUsingEncoding:
+                               NSUTF8StringEncoding], nil);
+            AppendArMember(deb, @"control.tar/", controlTar, nil);
+            AppendArMember(deb, @"data.tar/",
+                           TarWithDylib(@"Foo.dylib", '0'), nil);
+            error = nil;
+            CHECK(LCUpdaterDebExtractDylibs(deb, &error) == nil &&
+                  error.code == LCUpdaterDebErrorCorruptArchive);
+        }
         if (failures) { NSLog(@"%d failures", failures); return 1; }
         NSLog(@"Deb tests passed");
     }

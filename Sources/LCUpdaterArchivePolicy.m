@@ -715,11 +715,11 @@ BOOL LCUpdaterRemoveContainedRegularFile(NSString *path,
     return removed;
 }
 
-BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
+static BOOL LCUpdaterRemoveContainedRegularFileIfUnchangedImpl(
     NSString *path, NSString *rootDirectory,
     uint64_t expectedInode, int64_t expectedSize,
     int64_t expectedMtimeSec, int64_t expectedMtimeNsec,
-    NSError **error) {
+    NSError **error, BOOL sweepOrphans) {
     if (error) {
         *error = nil;
     }
@@ -773,9 +773,31 @@ BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
         parentFd, leaf, leafStat.st_dev, leafStat.st_ino,
         YES, expectedSize, expectedMtimeSec,
         expectedMtimeNsec, error);
-    LCUpdaterSweepQuarantineOrphans(parentFd, 3600);
+    if (sweepOrphans) {
+        LCUpdaterSweepQuarantineOrphans(parentFd, 3600);
+    }
     close(parentFd);
     return removed;
+}
+
+BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
+    NSString *path, NSString *rootDirectory,
+    uint64_t expectedInode, int64_t expectedSize,
+    int64_t expectedMtimeSec, int64_t expectedMtimeNsec,
+    NSError **error) {
+    return LCUpdaterRemoveContainedRegularFileIfUnchangedImpl(
+        path, rootDirectory, expectedInode, expectedSize,
+        expectedMtimeSec, expectedMtimeNsec, error, YES);
+}
+
+BOOL LCUpdaterRemoveContainedRegularFileIfUnchangedDeferringOrphanSweep(
+    NSString *path, NSString *rootDirectory,
+    uint64_t expectedInode, int64_t expectedSize,
+    int64_t expectedMtimeSec, int64_t expectedMtimeNsec,
+    NSError **error) {
+    return LCUpdaterRemoveContainedRegularFileIfUnchangedImpl(
+        path, rootDirectory, expectedInode, expectedSize,
+        expectedMtimeSec, expectedMtimeNsec, error, NO);
 }
 
 static uint16_t LCUpdaterZipLE16(const uint8_t *p) {
@@ -1079,6 +1101,17 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
     NSMutableSet<NSData *> *seenEntryNames =
         [NSMutableSet set];
     uint64_t totalNameBytes = 0;
+    uint64_t totalUncompressedBytes = 0;
+    // Installer-supported methods are stored (0) and
+    // deflate (8) — the identity reader accepts only
+    // those, and real IPAs carry nothing else. A
+    // deflate64/bzip2/LZMA entry would pass structure,
+    // commit, and fail (or worse, half-extract) at
+    // install. The uncompressed total cap (4x the 8 GB
+    // download ceiling) bounds zip-bomb expansion the
+    // compressed-size limits cannot see.
+    const uint64_t maxTotalUncompressedBytes =
+        32ULL * 1024 * 1024 * 1024;
     uint64_t offset = cdOffset;
     uint64_t parsed = 0;
     // Local ranges must not overlap each other: two CD
@@ -1184,6 +1217,17 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             close(fd);
             return NO;
         }
+        uint16_t method = LCUpdaterZipLE16(header + 10);
+        if ((method != 0 && method != 8) ||
+            (method == 0 && compressedSize != uncompressedSize) ||
+            uncompressedSize >
+                maxTotalUncompressedBytes -
+                    totalUncompressedBytes) {
+            free(ranges);
+            close(fd);
+            return NO;
+        }
+        totalUncompressedBytes += uncompressedSize;
         NSMutableData *nameData =
             [NSMutableData dataWithLength:nameLength];
         if (nameLength &&
@@ -1242,7 +1286,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         uint64_t rangeEnd = 0;
         if (!LCUpdaterZipLocalHeaderMatches(
                 fd, cdOffset, localOffset, name, nameLength,
-                LCUpdaterZipLE16(header + 10),
+                method,
                 LCUpdaterZipLE16(header + 8), compressedSize,
                 &rangeEnd)) {
             free(ranges);
@@ -1311,7 +1355,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                         // bytes match the CD CRC, so a bit-
                         // flipped plist/executable cannot pass
                         // on directory structure alone.
-                        if (LCUpdaterZipLE16(header + 10) == 0 &&
+                        if (method == 0 &&
                             !LCUpdaterZipStoredEntryCRCMatches(
                                 fd, rangeEnd - compressedSize,
                                 compressedSize,
@@ -1595,6 +1639,51 @@ static NSString *LCUpdaterCleanVersionString(NSString *version,
         }
     }
     return trimmed.length ? trimmed : nil;
+}
+
+/// Clean-version equality for target/declared spellings:
+/// "v1.2", "1.2" and "1.2 (45)" (build 45) are one
+/// version. Raw string comparison judged them different
+/// versions, which let a sibling handoff look
+/// unambiguous and released its backup early. Effective
+/// builds (explicit, else the parenthesised suffix) are
+/// returned trimmed for the caller's build rule; a nil
+/// out means that side's build is unknown. When
+/// stripSecondSuffix is NO the second version's
+/// parenthesised tail stays part of the version (the
+/// installed-side rule in MarkerMatchesTargetVersion).
+static BOOL LCUpdaterCleanVersionsEqual(
+    NSString *firstVersion, NSString *firstBuild,
+    NSString *secondVersion, NSString *secondBuild,
+    BOOL stripSecondSuffix,
+    NSString **outFirstBuild, NSString **outSecondBuild) {
+    NSString *firstSuffix = nil;
+    NSString *secondSuffix = nil;
+    NSString *firstClean =
+        LCUpdaterCleanVersionString(firstVersion, &firstSuffix);
+    NSString *secondClean = stripSecondSuffix
+        ? LCUpdaterCleanVersionString(secondVersion,
+                                      &secondSuffix)
+        : LCUpdaterCleanVersionString(secondVersion, NULL);
+    if (outFirstBuild) {
+        NSString *trimmed = [firstBuild isKindOfClass:[NSString class]]
+            ? [firstBuild stringByTrimmingCharactersInSet:
+                  [NSCharacterSet
+                      whitespaceAndNewlineCharacterSet]]
+            : nil;
+        *outFirstBuild = trimmed.length ? trimmed : firstSuffix;
+    }
+    if (outSecondBuild) {
+        NSString *trimmed = [secondBuild isKindOfClass:[NSString class]]
+            ? [secondBuild stringByTrimmingCharactersInSet:
+                  [NSCharacterSet
+                      whitespaceAndNewlineCharacterSet]]
+            : nil;
+        *outSecondBuild = trimmed.length ? trimmed : secondSuffix;
+    }
+    return firstClean.length && secondClean.length &&
+        [firstClean caseInsensitiveCompare:secondClean] ==
+            NSOrderedSame;
 }
 
 BOOL LCUpdaterMarkerMatchesTargetVersion(NSString *targetVersion,
@@ -2145,16 +2234,19 @@ BOOL LCUpdaterHandoffCreatesBackupAmbiguity(
     // not block this record; an unknown target on either side,
     // or a record target that is only the declared tag, could
     // still be this install.
-    return !targetIsActual ||
+    if (!targetIsActual ||
         summary.targetVersion.length == 0 ||
-        recordTargetVersion.length == 0 ||
-        ([summary.targetVersion
-             caseInsensitiveCompare:recordTargetVersion] ==
-             NSOrderedSame &&
-         (summary.targetBuild.length == 0 ||
-          recordTargetBuild.length == 0 ||
-          [summary.targetBuild
-              isEqualToString:recordTargetBuild]));
+        recordTargetVersion.length == 0) {
+        return YES;
+    }
+    NSString *summaryBuild = nil;
+    NSString *recordBuild = nil;
+    return LCUpdaterCleanVersionsEqual(
+               summary.targetVersion, summary.targetBuild,
+               recordTargetVersion, recordTargetBuild, YES,
+               &summaryBuild, &recordBuild) &&
+        (!summaryBuild.length || !recordBuild.length ||
+         [summaryBuild isEqualToString:recordBuild]);
 }
 
 /// Age of a handoff record with its start clamped to now:
@@ -2649,18 +2741,17 @@ BOOL LCUpdaterHandoffSummaryMatchesBackupRecord(
         }
     }
     if (targetIsActual && targetVersion.length > 0) {
+        NSString *summaryBuild = nil;
+        NSString *wantedBuild = nil;
         if (summary.targetVersion.length == 0 ||
-            [summary.targetVersion
-                caseInsensitiveCompare:targetVersion] !=
-                NSOrderedSame) {
+            !LCUpdaterCleanVersionsEqual(
+                summary.targetVersion, summary.targetBuild,
+                targetVersion, targetBuild, YES,
+                &summaryBuild, &wantedBuild)) {
             return NO;
         }
-        NSString *wantedBuild = [targetBuild
-            stringByTrimmingCharactersInSet:
-                [NSCharacterSet
-                    whitespaceAndNewlineCharacterSet]];
         if (wantedBuild.length > 0 &&
-            ![summary.targetBuild isEqualToString:wantedBuild]) {
+            ![summaryBuild isEqualToString:wantedBuild]) {
             return NO;
         }
     }
@@ -2714,16 +2805,20 @@ BOOL LCUpdaterKeepZeroArchiveMatchesInstalled(
             NSOrderedSame) {
         return NO;
     }
-    NSString *installed = [installedVersion
-        stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!version.length || !installed.length ||
-        ![version isEqualToString:installed]) {
+    // Clean comparison: an archive recorded as "v1.2" or
+    // "1.2 (45)" is the installed "1.2" (build 45). The
+    // installed side keeps its parenthesised tail as
+    // part of the version (marker rule), so only the
+    // archive side strips the build suffix.
+    NSString *archiveBuild = nil;
+    NSString *installedBuildTrimmed = nil;
+    if (!version.length ||
+        !LCUpdaterCleanVersionsEqual(
+            version, build, installedVersion, installedBuild,
+            NO, &archiveBuild, &installedBuildTrimmed)) {
         return NO;
     }
-    NSString *installedBuildTrimmed = [installedBuild
-        stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    build = archiveBuild;
     if (actualAuthoritative) {
         // The archive's actual identity is authoritative: an
         // actual build unknown on one side matches only an
@@ -3029,11 +3124,15 @@ BOOL LCUpdaterAliasRecordPending(
         !handoffDate || !now) {
         return NO;
     }
-    BOOL versionDiffers =
-        [declaredVersion caseInsensitiveCompare:targetVersion] !=
-            NSOrderedSame;
-    BOOL buildDiffers = declaredBuild.length &&
-        ![declaredBuild isEqualToString:targetBuild ?: @""];
+    NSString *declaredEffectiveBuild = nil;
+    NSString *targetEffectiveBuild = nil;
+    BOOL versionDiffers = !LCUpdaterCleanVersionsEqual(
+        declaredVersion, declaredBuild,
+        targetVersion, targetBuild, YES,
+        &declaredEffectiveBuild, &targetEffectiveBuild);
+    BOOL buildDiffers = declaredEffectiveBuild.length &&
+        ![declaredEffectiveBuild
+            isEqualToString:targetEffectiveBuild ?: @""];
     if (!versionDiffers && !buildDiffers) {
         return NO;
     }

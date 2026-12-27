@@ -154,6 +154,17 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @property (nonatomic, assign) BOOL backgroundTaskSyncScheduled;
 @property (nonatomic, assign) BOOL backgroundTaskSyncAgain;
 @property (nonatomic, assign) int64_t pendingMultiWriteBytes;
+/// Chunk bytes delivered by the session delegate but not
+/// yet consumed by the manager queue (cacheLock-guarded).
+/// The delegate adds synchronously before dispatching and
+/// the queue block subtracts when it runs, so a blocked
+/// manager queue cannot accumulate unbounded NSData.
+@property (nonatomic, assign) int64_t queuedMultiDataBytes;
+/// taskIdentifier -> declared size for live single-
+/// connection tasks (cacheLock-guarded), so the delegate
+/// can enforce overshoot/ceiling synchronously without
+/// touching the queue-owned _byTask map.
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *singleTaskDeclaredBytes;
 @property (nonatomic, assign) BOOL reconcileTickQueued;
 @property (nonatomic, assign) BOOL reconcileQueued;
 /// Tracked downloads, newest first.
@@ -210,6 +221,9 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 /// Duplicate-clean generation (queue-written, hash-loop-read):
 /// bump cancels/supersedes the in-flight duplicate clean.
 @property (nonatomic, assign) NSUInteger duplicateCleanGeneration;
+- (void)noteSingleTask:(NSURLSessionDownloadTask *)task
+         declaredBytes:(int64_t)declaredBytes;
+- (void)forgetSingleTask:(nullable NSURLSessionDownloadTask *)task;
 - (nullable LCUpdaterArchiveIdentity *)identityForRequest:(LCUpdaterAppDownloadRequest *)request;
 - (nullable LCUpdaterArchiveIdentity *)identityForDownload:(LCUpdaterAppDownload *)download;
 - (nullable NSString *)provenanceKeyForIdentity:(nullable LCUpdaterArchiveIdentity *)identity;

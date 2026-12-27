@@ -431,10 +431,12 @@ static NSString *LCDebTarField(const uint8_t *bytes, NSUInteger length) {
 /// header only truncates) and size (the header size field is a
 /// placeholder). Records are "<len> <key>=<value>\n" with len
 /// covering the whole record. Unknown keys (atime, SCHILY.*…)
-/// are ignored; a malformed record stops the parse and keeps
-/// whatever was already read, matching the old skip-the-header
-/// behavior instead of rejecting a readable .deb.
-static void LCDebParsePax(const uint8_t *bytes, NSUInteger length,
+/// are ignored, but a malformed record — or a path/size
+/// override that cannot be honored exactly (empty/over-long
+/// path, non-numeric size) — fails the parse: silently
+/// falling back to the truncated ustar name/size extracted
+/// the wrong entry under the wrong name.
+static BOOL LCDebParsePax(const uint8_t *bytes, NSUInteger length,
                           NSString **outName, long long *outSize) {
     NSUInteger offset = 0;
     while (offset < length) {
@@ -445,35 +447,48 @@ static void LCDebParsePax(const uint8_t *bytes, NSUInteger length,
         }
         if (space >= length || bytes[space] != ' ' ||
             space == offset || space - offset > 10) {
-            return;
+            return NO;
         }
         long long recordLength = 0;
         for (NSUInteger i = offset; i < space; i++) {
             if (bytes[i] < '0' || bytes[i] > '9') {
-                return;
+                return NO;
             }
             recordLength = recordLength * 10 + (bytes[i] - '0');
         }
         if (recordLength < (long long)(space - offset + 2) ||
-            offset + (NSUInteger)recordLength > length ||
+            (uint64_t)recordLength >
+                (uint64_t)(length - offset) ||
             bytes[offset + (NSUInteger)recordLength - 1] != '\n') {
-            return;
+            return NO;
         }
         NSUInteger recordEnd = offset + (NSUInteger)recordLength - 1;
         NSUInteger equals = space + 1;
         while (equals < recordEnd && bytes[equals] != '=') {
             equals++;
         }
-        if (equals < recordEnd) {
+        if (equals >= recordEnd) {
+            return NO;
+        }
+        {
             NSString *key = LCDebTarField(bytes + space + 1,
                                           equals - space - 1);
             NSUInteger valueLength = recordEnd - equals - 1;
-            if ([key isEqualToString:@"path"] &&
-                valueLength > 0 && valueLength <= 4096) {
+            if ([key isEqualToString:@"path"]) {
+                if (valueLength == 0 || valueLength > 4096 ||
+                    memchr(bytes + equals + 1, '\0',
+                           valueLength)) {
+                    return NO;
+                }
                 *outName = LCDebTarField(bytes + equals + 1,
                                          valueLength);
-            } else if ([key isEqualToString:@"size"] &&
-                       valueLength > 0 && valueLength <= 19) {
+                if (!(*outName).length) {
+                    return NO;
+                }
+            } else if ([key isEqualToString:@"size"]) {
+                if (valueLength == 0 || valueLength > 19) {
+                    return NO;
+                }
                 long long value = 0;
                 BOOL valid = YES;
                 for (NSUInteger i = 0; i < valueLength; i++) {
@@ -485,13 +500,31 @@ static void LCDebParsePax(const uint8_t *bytes, NSUInteger length,
                     }
                     value = value * 10 + (c - '0');
                 }
-                if (valid) {
-                    *outSize = value;
+                if (!valid) {
+                    return NO;
                 }
+                *outSize = value;
             }
         }
         offset += (NSUInteger)recordLength;
     }
+    return YES;
+}
+
+/// YES when every byte from offset to the end is zero:
+/// the only legal tar tail after the end-of-archive zero
+/// block (blocking-factor padding). Non-zero trailing
+/// bytes are a further entry or garbage the walk must
+/// not swallow.
+static BOOL LCDebTarTailIsZero(const uint8_t *bytes,
+                               NSUInteger length,
+                               NSUInteger offset) {
+    for (NSUInteger i = offset; i < length; i++) {
+        if (bytes[i] != 0) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
@@ -505,6 +538,7 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
     NSString *pendingLongName = nil;
     NSString *pendingPaxName = nil;
     long long pendingPaxSize = -1;
+    BOOL sawEndBlock = NO;
     while (offset + 512 <= length) {
         const uint8_t *header = bytes + offset;
         BOOL allZero = YES;
@@ -515,7 +549,31 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
             }
         }
         if (allZero) {
-            break; // End of archive (two zero blocks).
+            // End of archive: only zero padding may follow.
+            // A further entry or garbage after the zero
+            // block is a truncated/spliced tar, not a
+            // complete extraction.
+            if (!LCDebTarTailIsZero(bytes, length, offset)) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
+            if (pendingLongName.length ||
+                pendingPaxName.length || pendingPaxSize >= 0) {
+                // A name/size override with no following
+                // entry: the tar was cut mid-entry.
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
+            sawEndBlock = YES;
+            break;
         }
         long long size = LCDebOctal(header + 124, 12);
         if (size < 0) {
@@ -588,8 +646,35 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
             // next entry (bsdtar writes these for long names;
             // skipping them lost the .dylib suffix or desynced
             // the walk on a placeholder header size).
-            LCDebParsePax(bytes + dataOffset, (NSUInteger)size,
-                          &pendingPaxName, &pendingPaxSize);
+            if (!LCDebParsePax(bytes + dataOffset,
+                               (NSUInteger)size,
+                               &pendingPaxName,
+                               &pendingPaxSize)) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
+        } else if (typeflag == 'g') {
+            // Global pax: parse strictly, but a path/size
+            // override here would rename/resize every
+            // following entry — not a form this extractor
+            // honors, so refuse instead of ignoring it.
+            NSString *globalName = nil;
+            long long globalSize = -1;
+            if (!LCDebParsePax(bytes + dataOffset,
+                               (NSUInteger)size,
+                               &globalName, &globalSize) ||
+                globalName.length || globalSize >= 0) {
+                if (error) {
+                    *error = LCDebError(
+                        LCUpdaterDebErrorCorruptArchive,
+                        @"Corrupt .deb file.");
+                }
+                return nil;
+            }
         } else if (typeflag == 'L') {
             if (size > 4096) {
                 if (error) { *error = LCDebError(LCUpdaterDebErrorCorruptArchive, @"Corrupt .deb file."); }
@@ -669,6 +754,17 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
             offset += 512 - (offset % 512);
         }
     }
+    // No end-of-archive zero block: the tar was cut at an
+    // entry boundary or mid-header (a partial header is
+    // the non-zero tail here). Partial extraction must
+    // not report success with dylibs missing.
+    if (!sawEndBlock) {
+        if (error) {
+            *error = LCDebError(LCUpdaterDebErrorCorruptArchive,
+                                @"Corrupt .deb file.");
+        }
+        return nil;
+    }
     [extracted sortUsingSelector:@selector(compare:)];
     return extracted;
 }
@@ -684,6 +780,9 @@ static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
     NSUInteger offset = 0;
     NSData *found = nil;
     NSString *pendingLongName = nil;
+    NSString *pendingPaxName = nil;
+    long long pendingPaxSize = -1;
+    BOOL sawEndBlock = NO;
     while (offset + 512 <= length) {
         const uint8_t *header = bytes + offset;
         BOOL allZero = YES;
@@ -694,18 +793,50 @@ static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
             }
         }
         if (allZero) {
+            // Same tail rule as the data tar: only zero
+            // padding after the end block, else the
+            // identity was read from a spliced archive.
+            if (!LCDebTarTailIsZero(bytes, length, offset)) {
+                return nil;
+            }
+            if (pendingLongName.length ||
+                pendingPaxName.length || pendingPaxSize >= 0) {
+                return nil;
+            }
+            sawEndBlock = YES;
             break;
         }
         long long size = LCDebOctal(header + 124, 12);
-        if (size < 0 || (NSUInteger)size > length ||
-            offset + 512 + (NSUInteger)size > length) {
+        if (size < 0) {
             return nil;
         }
         char typeflag = (char)header[156];
+        // Pax path/size overrides apply to the next file
+        // entry, exactly as in the data tar (bsdtar writes
+        // them for control entries too); metadata entries
+        // do not consume them.
+        NSString *paxName = nil;
+        if (typeflag != 'x' && typeflag != 'g' &&
+            typeflag != 'L' && typeflag != 'K') {
+            paxName = pendingPaxName;
+            if (pendingPaxSize >= 0) {
+                size = pendingPaxSize;
+            }
+            pendingPaxName = nil;
+            pendingPaxSize = -1;
+        }
+        if ((NSUInteger)size > length ||
+            offset + 512 + (NSUInteger)size > length) {
+            return nil;
+        }
         NSString *name = nil;
-        if (pendingLongName.length && typeflag != 'L') {
+        if (pendingLongName.length && typeflag != 'x' &&
+            typeflag != 'g' && typeflag != 'L' &&
+            typeflag != 'K') {
             name = pendingLongName;
             pendingLongName = nil;
+        } else if (paxName.length) {
+            name = paxName;
         } else {
             NSString *shortName = LCDebTarField(header, 100);
             BOOL isUstar =
@@ -722,7 +853,23 @@ static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
             }
         }
         NSUInteger dataOffset = offset + 512;
-        if (typeflag == 'L') {
+        if (typeflag == 'x') {
+            if (!LCDebParsePax(bytes + dataOffset,
+                               (NSUInteger)size,
+                               &pendingPaxName,
+                               &pendingPaxSize)) {
+                return nil;
+            }
+        } else if (typeflag == 'g') {
+            NSString *globalName = nil;
+            long long globalSize = -1;
+            if (!LCDebParsePax(bytes + dataOffset,
+                               (NSUInteger)size,
+                               &globalName, &globalSize) ||
+                globalName.length || globalSize >= 0) {
+                return nil;
+            }
+        } else if (typeflag == 'L') {
             if (size > 4096) {
                 return nil;
             }
@@ -743,7 +890,9 @@ static NSData * _Nullable LCDebControlFileData(NSData *tarData) {
             offset += 512 - (offset % 512);
         }
     }
-    return found;
+    // Truncated control tar (no end block): identity from
+    // a partial archive is not accepted.
+    return sawEndBlock ? found : nil;
 }
 
 static BOOL LCDebPackageNameIsValid(NSString *package) {

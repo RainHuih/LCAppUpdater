@@ -1394,6 +1394,156 @@ int main(void) {
     }
 
 
+    // Cap eviction exempts protected entries: the oldest
+    // entry carries a backup designation and must survive
+    // while newer unprotected entries drop.
+    {
+        LCMemoryStorage *capStorage =
+            [[LCMemoryStorage alloc] init];
+        LCUpdaterArchiveStore *capStore =
+            [[LCUpdaterArchiveStore alloc]
+                initWithArchiveDirectory:archiveDir
+                                 storage:capStorage
+                         indexDefaultsKey:@"capIndex"];
+        NSMutableArray *seed = [NSMutableArray array];
+        [seed addObject:@{
+            @"file": @"protected.ipa",
+            @"preUpdateBackupDesignations": @[@{
+                @"token": @"tok-1",
+                @"forVersion": @"2.0"}]}];
+        for (NSUInteger i = 0; i < 2004; i++) {
+            [seed addObject:@{
+                @"file": [NSString stringWithFormat:
+                    @"cap%04lu.ipa", (unsigned long)i]}];
+        }
+        [capStorage setObject:seed forKey:@"capIndex"];
+        [capStore putIndexEntry:@{@"file": @"newest.ipa"}];
+        NSArray *entries = [capStore indexEntries];
+        failures += LCCheck(
+            entries.count == 2000 &&
+            [capStore indexEntryForFileName:@"protected.ipa"] != nil &&
+            [capStore indexEntryForFileName:@"cap0000.ipa"] == nil &&
+            [entries.lastObject[@"file"]
+                isEqualToString:@"newest.ipa"],
+            @"index cap exempts designation entries");
+    }
+    // Duplicate index entries: last wins for the reader,
+    // protection folds into the winner, and an update is
+    // visible to the reader (no shadowed write).
+    {
+        LCMemoryStorage *dupStorage =
+            [[LCMemoryStorage alloc] init];
+        LCUpdaterArchiveStore *dupStore =
+            [[LCUpdaterArchiveStore alloc]
+                initWithArchiveDirectory:archiveDir
+                                 storage:dupStorage
+                         indexDefaultsKey:@"dupIndex"];
+        [dupStorage setObject:@[
+            @{@"file": @"dup.ipa",
+              @"preUpdateBackup": @YES,
+              @"preUpdateBackupDesignations": @[@{
+                  @"token": @"tok-2",
+                  @"forVersion": @"2.0"}]},
+            @{@"file": @"DUP.ipa", @"appName": @"New",
+              // Explicit absence + a different app's
+              // designation: neither may shadow the older
+              // duplicate's protection state.
+              @"preUpdateBackup": @NO,
+              @"preUpdateBackupDesignations": @[@{
+                  @"token": @"tok-3",
+                  @"forVersion": @"3.0"}]}]
+                       forKey:@"dupIndex"];
+        NSDictionary *winner =
+            [dupStore indexEntryForFileName:@"dup.ipa"];
+        failures += LCCheck(
+            [dupStore indexEntries].count == 1 &&
+            [winner[@"appName"] isEqualToString:@"New"] &&
+            [winner[@"preUpdateBackup"] isEqual:@YES] &&
+            [winner[@"preUpdateBackupDesignations"] count] == 2,
+            @"duplicate index entries collapse last-wins");
+        [dupStore updateIndexEntryForFileName:@"dup.ipa"
+            fields:@{@"preUpdateBackupDeletePending": @YES}
+            removingKeys:@[]];
+        failures += LCCheck(
+            [[dupStore indexEntryForFileName:@"dup.ipa"]
+                [@"preUpdateBackupDeletePending"]
+                    isEqual:@YES],
+            @"duplicate update visible to reader");
+    }
+    // Commit-backup recovery: only the backup the index
+    // describes restores; a missing index record leaves
+    // slot and backups untouched.
+    {
+        NSString *recoverDir = [archiveDir
+            stringByAppendingPathComponent:@"recover"];
+        [[NSFileManager defaultManager]
+            createDirectoryAtPath:recoverDir
+            withIntermediateDirectories:YES
+                             attributes:nil error:nil];
+        LCMemoryStorage *recoverStorage =
+            [[LCMemoryStorage alloc] init];
+        LCUpdaterArchiveStore *recoverStore =
+            [[LCUpdaterArchiveStore alloc]
+                initWithArchiveDirectory:recoverDir
+                                 storage:recoverStorage
+                         indexDefaultsKey:@"recoverIndex"];
+        LCUpdaterArchiveIdentity *identity =
+            LCIdentity(@"Recover", @"com.example.recover",
+                       @"1.0",
+                       @"https://recover.example/apps.json",
+                       @"https://cdn.example/recover.ipa",
+                       @"https");
+        NSString *slot = identity.slotFileName;
+        NSString *slotPath =
+            [recoverDir stringByAppendingPathComponent:slot];
+        NSString *backupName = [NSString stringWithFormat:
+            @"%@.%@.commit-backup", slot,
+            NSUUID.UUID.UUIDString];
+        NSString *backupPath = [recoverDir
+            stringByAppendingPathComponent:backupName];
+        // No index record: arbitrary backup must not
+        // overwrite the slot.
+        LCWriteData(slotPath, @"NEW_SLOT");
+        LCWriteData(backupPath, @"OLD_BACKUP");
+        [recoverStore lookupReusableArchiveForIdentity:identity
+                                          expectedSize:nil
+                                        expectedSHA256:nil];
+        failures += LCCheck(
+            [LCReadText(slotPath) isEqualToString:@"NEW_SLOT"] &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:backupPath],
+            @"commit-backup without index record left alone");
+        // Index describes the backup: restore it, even
+        // beside a second unrelated backup.
+        NSString *staged =
+            [recoverDir stringByAppendingPathComponent:
+                @"recover.part"];
+        LCWriteData(staged, @"OLD_BACKUP");
+        NSURL *committed = nil;
+        [recoverStore commitStagedFileAtPath:staged
+                                    identity:identity
+                                declaredSize:nil
+                              declaredSHA256:nil
+                                    finalURL:&committed
+                                       error:nil];
+        NSString *otherBackup = [recoverDir
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:
+                    @"%@.%@.commit-backup", slot,
+                    NSUUID.UUID.UUIDString]];
+        LCWriteData(otherBackup, @"OTHER_BACKUP");
+        LCWriteData(backupPath, @"OLD_BACKUP");
+        LCWriteData(slotPath, @"CRASHED_NEW");
+        [recoverStore lookupReusableArchiveForIdentity:identity
+                                          expectedSize:nil
+                                        expectedSHA256:nil];
+        failures += LCCheck(
+            [LCReadText(slotPath) isEqualToString:@"OLD_BACKUP"] &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:otherBackup],
+            @"commit-backup restores only indexed backup");
+    }
+
     // --- Global-review follow-up fixes ---
     {
         // Binding repo URL form: github.com only.

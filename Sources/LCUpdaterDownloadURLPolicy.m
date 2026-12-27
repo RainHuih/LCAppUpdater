@@ -52,6 +52,8 @@ static NSString *LCUpdaterDownloadPolicyString(id value) {
 static BOOL LCUpdaterIconHostAllowed(NSString *rawHost);
 static NSString *LCUpdaterRedirectNormalizedHost(NSURL *url);
 static NSInteger LCUpdaterRedirectEffectivePort(NSURL *url);
+BOOL LCUpdaterURLsShareOrigin(NSURL * _Nullable firstURL,
+                              NSURL * _Nullable secondURL);
 
 LCUpdaterDownloadURLPolicyResult *
 LCUpdaterEvaluateArchiveDownloadURL(NSURL *downloadURL,
@@ -82,19 +84,11 @@ LCUpdaterEvaluateArchiveDownloadURL(NSURL *downloadURL,
         // service (same rule as redirect hops).
         BOOL publicHost = LCUpdaterIconHostAllowed(absolute.host);
         if (!publicHost) {
-            NSString *sourceScheme =
-                [sourceURL isKindOfClass:[NSURL class]]
-                    ? sourceURL.scheme.lowercaseString : nil;
             // Scheme must match too: effective-port equality
             // alone let an http LAN source name an https
             // download on port 80 (a different service).
             BOOL sameOrigin = !sourceIsGitHub &&
-                [sourceScheme isEqualToString:scheme] &&
-                [LCUpdaterRedirectNormalizedHost(sourceURL)
-                    isEqualToString:
-                        LCUpdaterRedirectNormalizedHost(absolute)] &&
-                LCUpdaterRedirectEffectivePort(sourceURL) ==
-                    LCUpdaterRedirectEffectivePort(absolute);
+                LCUpdaterURLsShareOrigin(sourceURL, absolute);
             if (!sameOrigin) {
                 return LCUpdaterDownloadPolicyResult(
                     LCUpdaterDownloadURLDecisionPrivateHostNotAllowed,
@@ -621,6 +615,30 @@ static NSInteger LCUpdaterRedirectEffectivePort(NSURL *url) {
     }
     return [url.scheme.lowercaseString isEqualToString:@"https"]
         ? 443 : 80;
+}
+
+BOOL LCUpdaterURLsShareOrigin(NSURL * _Nullable firstURL,
+                              NSURL * _Nullable secondURL) {
+    if (![firstURL isKindOfClass:[NSURL class]] ||
+        ![secondURL isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSString *firstScheme = firstURL.scheme.lowercaseString;
+    NSString *secondScheme = secondURL.scheme.lowercaseString;
+    if (![firstScheme isEqualToString:@"http"] &&
+        ![firstScheme isEqualToString:@"https"]) {
+        return NO;
+    }
+    if (![firstScheme isEqualToString:secondScheme]) {
+        return NO;
+    }
+    NSString *firstHost = LCUpdaterRedirectNormalizedHost(firstURL);
+    NSString *secondHost =
+        LCUpdaterRedirectNormalizedHost(secondURL);
+    return firstHost.length && secondHost.length &&
+        [firstHost isEqualToString:secondHost] &&
+        LCUpdaterRedirectEffectivePort(firstURL) ==
+            LCUpdaterRedirectEffectivePort(secondURL);
 }
 
 BOOL LCUpdaterGitHubAssetURLAllowed(NSURL *url) {

@@ -114,6 +114,14 @@ int main(void){@autoreleasepool{
  LCUpdaterIPAInfo *buildNewer=[[LCUpdaterIPAInfo alloc]init];
  buildNewer.bundleIdentifier=@"com.example.app"; buildNewer.version=@"1.2.3"; buildNewer.buildVersion=@"47";
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(buildNewer,@"com.example.app",@"1.2.3",@"46",YES,@"1.2.3",@"45")==LCUpdaterIPAIdentityWarning);
+ // Symlink leaf is refused (O_NOFOLLOW), matching the
+ // structural check and content hash.
+ [MakeZip(@"Payload/Example.app/Info.plist",pd) writeToFile:path atomically:YES];
+ NSString *linkPath=[path stringByAppendingString:@".link"];
+ [[NSFileManager defaultManager] createSymbolicLinkAtPath:linkPath withDestinationPath:path error:nil];
+ CHECK(LCUpdaterReadIPAInfo(path)!=nil);
+ CHECK(LCUpdaterReadIPAInfo(linkPath)==nil);
+ [[NSFileManager defaultManager] removeItemAtPath:linkPath error:nil];
  [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
  if(fails){NSLog(@"%d failures",fails);return 1;}
  NSLog(@"speed/ipa tests passed");return 0;

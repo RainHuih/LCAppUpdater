@@ -5,6 +5,7 @@
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterFileHashPolicy.h"
 #import <errno.h>
+#import <limits.h>
 #import <math.h>
 #import <fcntl.h>
 #import <unistd.h>
@@ -303,22 +304,178 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(
     return copy;
 }
 
-/// Total byte cap (the count cap alone allowed 2000 maximal
-/// entries): drop oldest until the serialized index fits.
-/// A dropped entry only orphans its archive file.
+/// YES when the entry carries protection state that only
+/// exists in the index: a pre-update backup designation
+/// (current array or legacy fields) or a delete-pending
+/// flag. Cap eviction must never drop these — the file
+/// would lose its protection while the install it guards
+/// is still pending. Works on raw and sanitized entries.
+static BOOL LCUpdaterArchiveIndexEntryIsProtected(
+    NSDictionary *entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    if ([LCUpdaterConfigNormalizedBool(
+             entry[@"preUpdateBackup"]) boolValue] ||
+        [LCUpdaterConfigNormalizedBool(
+             entry[@"preUpdateBackupDeletePending"])
+                boolValue]) {
+        return YES;
+    }
+    id designations = entry[@"preUpdateBackupDesignations"];
+    if ([designations isKindOfClass:[NSArray class]] &&
+        [(NSArray *)designations count] > 0) {
+        return YES;
+    }
+    for (NSString *key in @[@"preUpdateBackupForVersion",
+                            @"preUpdateBackupForBuild",
+                            @"preUpdateBackupUpdateFile"]) {
+        id value = entry[key];
+        if ([value isKindOfClass:[NSString class]] &&
+            [(NSString *)value length] > 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Index file-name identity is case-insensitive: the
+/// archive volume is, so a case-variant spelling is the
+/// same slot file and must find/dedupe/remove the same
+/// entry.
+static BOOL LCUpdaterIndexFileNameMatches(id file,
+                                          NSString *fileName) {
+    return [file isKindOfClass:[NSString class]] &&
+        [fileName isKindOfClass:[NSString class]] &&
+        [(NSString *)file caseInsensitiveCompare:fileName] ==
+            NSOrderedSame;
+}
+
+/// Duplicate entries for one file (restored/hand-edited
+/// index): the LAST occurrence wins, matching the reader
+/// and put's replace. Collapsing on read and write keeps
+/// updateIndexEntry's single merge visible to the reader
+/// instead of writing designation state into a shadowed
+/// older duplicate and reporting success. Entries with
+/// no file identity are kept as-is.
+static NSArray<NSDictionary *> *
+LCUpdaterArchiveStoreDedupedIndexEntries(
+    NSArray<NSDictionary *> *entries) {
+    NSMutableDictionary<NSString *, NSNumber *> *keptIndexByKey =
+        [NSMutableDictionary dictionaryWithCapacity:entries.count];
+    NSMutableArray<NSDictionary *> *reversed =
+        [NSMutableArray arrayWithCapacity:entries.count];
+    for (NSDictionary *entry in entries.reverseObjectEnumerator) {
+        id file = [entry isKindOfClass:[NSDictionary class]]
+            ? entry[@"file"] : nil;
+        if ([file isKindOfClass:[NSString class]] &&
+            [(NSString *)file length]) {
+            NSString *key =
+                ((NSString *)file).lowercaseString;
+            NSNumber *keptIndex = keptIndexByKey[key];
+            if (keptIndex) {
+                // The shadowed duplicate may carry protection
+                // state the winner lacks — or only part of
+                // it: a winner protected for one app must
+                // not shadow another app's designation, and
+                // an explicit @NO/@[]/@"" in the winner is
+                // absence, not a decision to unprotect.
+                // Fold every meaningful protection field
+                // from the shadowed entry into the winner
+                // (designations union) instead of dropping
+                // protection with the duplicate.
+                if (LCUpdaterArchiveIndexEntryIsProtected(entry)) {
+                    NSDictionary *winner =
+                        reversed[keptIndex.unsignedIntegerValue];
+                    NSMutableDictionary *merged =
+                        [winner mutableCopy];
+                    for (NSString *field in @[
+                             @"preUpdateBackup",
+                             @"preUpdateBackupDeletePending"]) {
+                        if ([LCUpdaterConfigNormalizedBool(
+                                 entry[field]) boolValue]) {
+                            merged[field] = @YES;
+                        }
+                    }
+                    id shadowedDesignations =
+                        entry[@"preUpdateBackupDesignations"];
+                    if ([shadowedDesignations
+                            isKindOfClass:[NSArray class]] &&
+                        [(NSArray *)shadowedDesignations count]) {
+                        NSMutableArray *unioned =
+                            [NSMutableArray array];
+                        id winnerDesignations =
+                            merged[@"preUpdateBackupDesignations"];
+                        if ([winnerDesignations
+                                isKindOfClass:[NSArray class]]) {
+                            [unioned addObjectsFromArray:
+                                (NSArray *)winnerDesignations];
+                        }
+                        for (id designation in
+                             (NSArray *)shadowedDesignations) {
+                            if (unioned.count >= 64) {
+                                break;
+                            }
+                            if (![unioned containsObject:
+                                      designation]) {
+                                [unioned addObject:designation];
+                            }
+                        }
+                        merged[@"preUpdateBackupDesignations"] =
+                            unioned;
+                    }
+                    for (NSString *field in @[
+                             @"preUpdateBackupForVersion",
+                             @"preUpdateBackupForBuild",
+                             @"preUpdateBackupUpdateFile"]) {
+                        id winnerValue = merged[field];
+                        id shadowedValue = entry[field];
+                        if (!([winnerValue
+                                  isKindOfClass:[NSString class]] &&
+                              [(NSString *)winnerValue length]) &&
+                            [shadowedValue
+                                isKindOfClass:[NSString class]] &&
+                            [(NSString *)shadowedValue length]) {
+                            merged[field] = shadowedValue;
+                        }
+                    }
+                    for (NSString *field in @[
+                             @"preUpdateBackupSince",
+                             @"preUpdateBackupHandoffDate"]) {
+                        if (!merged[field] && entry[field]) {
+                            merged[field] = entry[field];
+                        }
+                    }
+                    reversed[keptIndex.unsignedIntegerValue] =
+                        merged;
+                }
+                continue;
+            }
+            keptIndexByKey[key] = @(reversed.count);
+        }
+        [reversed addObject:entry];
+    }
+    return [[reversed reverseObjectEnumerator] allObjects];
+}
+
+/// Count + total byte caps (the count cap alone allowed
+/// 2000 maximal entries): drop oldest UNPROTECTED entries
+/// until both fit. Protected entries (designation /
+/// delete-pending) are exempt — if they alone exceed a
+/// cap, the cap yields and the overflow is logged, since
+/// dropping one unprotects a pending backup. A dropped
+/// unprotected entry only orphans its archive file.
 static NSArray<NSDictionary *> *
 LCUpdaterArchiveStoreCappedIndexEntries(
     NSArray<NSDictionary *> *entries) {
     NSMutableArray<NSDictionary *> *kept =
-        [entries mutableCopy] ?: [NSMutableArray array];
-    if (kept.count > 2000) {
-        [kept removeObjectsInRange:
-            NSMakeRange(0, kept.count - 2000)];
-    }
+        [LCUpdaterArchiveStoreDedupedIndexEntries(entries)
+            mutableCopy] ?: [NSMutableArray array];
+    const NSUInteger countCap = 2000;
     const NSUInteger byteCap = 4 * 1024 * 1024;
-    NSUInteger total = 0;
     NSMutableArray<NSNumber *> *sizes =
         [NSMutableArray arrayWithCapacity:kept.count];
+    NSUInteger total = 0;
     for (NSDictionary *entry in kept) {
         NSData *data = [NSPropertyListSerialization
             dataWithPropertyList:entry
@@ -329,20 +486,32 @@ LCUpdaterArchiveStoreCappedIndexEntries(
         [sizes addObject:@(size)];
         total += size;
     }
-    NSUInteger drop = 0;
-    while (total > byteCap && drop < kept.count) {
-        total -= sizes[drop].unsignedIntegerValue;
-        drop++;
+    NSUInteger dropped = 0;
+    NSUInteger index = 0;
+    while ((kept.count > countCap || total > byteCap) &&
+           index < kept.count) {
+        if (LCUpdaterArchiveIndexEntryIsProtected(kept[index])) {
+            index++;
+            continue;
+        }
+        total -= sizes[index].unsignedIntegerValue;
+        [kept removeObjectAtIndex:index];
+        [sizes removeObjectAtIndex:index];
+        dropped++;
     }
-    if (drop) {
+    if (dropped) {
         // Never silent: a dropped entry orphans its archive
         // file (listing stays directory-authoritative, but
         // provenance reuse for it is gone).
         NSLog(@"LCAppUpdater archive index cap: dropped %lu "
               @"oldest entries (%lu kept)",
-              (unsigned long)drop,
-              (unsigned long)(kept.count - drop));
-        [kept removeObjectsInRange:NSMakeRange(0, drop)];
+              (unsigned long)dropped,
+              (unsigned long)kept.count);
+    }
+    if (kept.count > countCap || total > byteCap) {
+        NSLog(@"LCAppUpdater archive index cap: %lu "
+              @"protected entries exceed the cap and are kept",
+              (unsigned long)kept.count);
     }
     return kept;
 }
@@ -368,15 +537,48 @@ LCUpdaterArchiveStoreCappedIndexEntries(
                          hashContent:(BOOL)hashContent;
 @end
 
-/// Index file-name identity is case-insensitive: the archive
-/// volume is, so a case-variant spelling is the same slot
-/// file and must find/dedupe/remove the same entry.
-static BOOL LCUpdaterIndexFileNameMatches(id file,
-                                          NSString *fileName) {
-    return [file isKindOfClass:[NSString class]] &&
-        [fileName isKindOfClass:[NSString class]] &&
-        [(NSString *)file caseInsensitiveCompare:fileName] ==
-            NSOrderedSame;
+/// Open the archive root bound to the directory it
+/// resolves to NOW: canonicalize first, open the
+/// canonical path no-follow, and verify the fd's own
+/// path is that canonical root. Opening the configured
+/// path directly let a parent-component swap between
+/// the containment check and the open redirect hash /
+/// commit / recovery outside the root; the canonical
+/// open + F_GETPATH verify binds every later dirfd
+/// operation to the checked directory. (A swap already
+/// in place before canonicalization is indistinguishable
+/// from a legit symlinked parent, e.g. /var ->
+/// /private/var, and stays the caller's configured root.)
+/// Returns an owned fd or -1.
+static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
+    if (![directory isKindOfClass:[NSString class]] ||
+        !directory.length) {
+        return -1;
+    }
+    char canonicalRoot[PATH_MAX];
+    if (!realpath(directory.fileSystemRepresentation,
+                  canonicalRoot)) {
+        return -1;
+    }
+    struct stat rootStat;
+    memset(&rootStat, 0, sizeof(rootStat));
+    if (lstat(canonicalRoot, &rootStat) != 0 ||
+        !S_ISDIR(rootStat.st_mode)) {
+        return -1;
+    }
+    int rootFd = open(canonicalRoot,
+                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                          O_CLOEXEC);
+    if (rootFd < 0) {
+        return -1;
+    }
+    char resolved[PATH_MAX];
+    if (fcntl(rootFd, F_GETPATH, resolved) != 0 ||
+        strcmp(resolved, canonicalRoot) != 0) {
+        close(rootFd);
+        return -1;
+    }
+    return rootFd;
 }
 
 @implementation LCUpdaterArchiveStore
@@ -409,19 +611,49 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         return self.cachedIndexEntries;
     }
     // Bound the scan: newest entries sit at the end, so a
-    // crafted oversized store only ever sanitizes the tail
-    // the write cap would keep.
-    NSArray *tail = stored.count > 2000
-        ? [stored subarrayWithRange:
-               NSMakeRange(stored.count - 2000, 2000)]
-        : stored;
+    // crafted oversized store only ever sanitizes what
+    // the write cap would keep — the newest unprotected
+    // entries plus EVERY protected entry, however old
+    // (dropping a designation here unprotects its backup
+    // exactly as cap eviction would). The protected test
+    // runs on the raw entry, so skipped entries are never
+    // sanitized.
+    NSIndexSet *keepIndexes = nil;
+    if (stored.count > 2000) {
+        NSMutableIndexSet *keep = [NSMutableIndexSet indexSet];
+        NSUInteger protectedCount = 0;
+        for (NSUInteger i = 0; i < stored.count; i++) {
+            id item = stored[i];
+            if ([item isKindOfClass:[NSDictionary class]] &&
+                LCUpdaterArchiveIndexEntryIsProtected(
+                    (NSDictionary *)item)) {
+                [keep addIndex:i];
+                protectedCount++;
+            }
+        }
+        NSUInteger unprotectedBudget =
+            protectedCount < 2000 ? 2000 - protectedCount : 0;
+        for (NSUInteger i = stored.count;
+             i > 0 && unprotectedBudget > 0; i--) {
+            if (![keep containsIndex:i - 1]) {
+                [keep addIndex:i - 1];
+                unprotectedBudget--;
+            }
+        }
+        keepIndexes = keep;
+    }
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
-    for (id item in tail) {
+    for (NSUInteger i = 0; i < stored.count; i++) {
+        if (keepIndexes && ![keepIndexes containsIndex:i]) {
+            continue;
+        }
+        id item = stored[i];
         if ([item isKindOfClass:[NSDictionary class]]) {
             [out addObject:LCUpdaterArchiveStoreSanitizedIndexEntry((NSDictionary *)item, NO)];
         }
     }
-    self.cachedIndexEntries = [out copy];
+    self.cachedIndexEntries =
+        LCUpdaterArchiveStoreDedupedIndexEntries(out);
     self.cachedStoredIndex = stored;
     self.cachedIndexByFile = nil;
     return self.cachedIndexEntries;
@@ -452,14 +684,11 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
 - (void)setIndexEntries:(NSArray<NSDictionary *> *)entries {
     // Write cap: the index is one defaults value rewritten
     // whole; a restored/corrupted store must not grow it
-    // without bound. Newest entries sit at the end (put
-    // appends), so the tail survives; a dropped entry only
-    // orphans its archive file (listing is directory-
-    // authoritative, provenance miss never deletes).
-    if (entries.count > 2000) {
-        entries = [entries subarrayWithRange:
-            NSMakeRange(entries.count - 2000, 2000)];
-    }
+    // without bound. The cap drops oldest unprotected
+    // entries (protected designations are exempt); a
+    // dropped entry only orphans its archive file
+    // (listing is directory-authoritative, provenance
+    // miss never deletes).
     NSMutableArray<NSDictionary *> *sanitized = [NSMutableArray arrayWithCapacity:entries.count];
     for (NSDictionary *entry in entries) {
         [sanitized addObject:LCUpdaterArchiveStoreSanitizedIndexEntry(entry, NO)];
@@ -642,14 +871,81 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     if (!LCUpdaterPathIsContainedInDirectory(path, self.archiveDirectory, YES)) {
         return nil;
     }
-    // Hash the exact inode opened no-follow, then require
-    // that inode to still be the leaf: hashing by path let
-    // a swap between the containment check and the open
-    // verify one file while the install/reuse path later
-    // read another (install TOCTOU).
-    int fd = open(path.fileSystemRepresentation,
-                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    // Hash the exact inode opened no-follow UNDER the
+    // bound root fd (component walk), then require that
+    // inode to still be the leaf under the same parent
+    // fd: opening by path let a parent-component swap
+    // between the containment check and the open hash a
+    // file outside the root and call it contained
+    // (install TOCTOU).
+    // Derive the relative components from canonical
+    // spellings of BOTH root and path: either may be
+    // spelled through a symlinked parent (e.g. /var ->
+    // /private/var), and matching one spelling against
+    // the other falsely rejected contained files. The
+    // containment check above already proved the leaf
+    // itself is not a symlink, so realpath(path) names
+    // the same inode; the dirfd walk below re-proves
+    // containment component by component.
+    char canonicalRootBuffer[PATH_MAX];
+    char canonicalPathBuffer[PATH_MAX];
+    if (!realpath(
+            self.archiveDirectory.fileSystemRepresentation,
+            canonicalRootBuffer) ||
+        !realpath(path.fileSystemRepresentation,
+                  canonicalPathBuffer)) {
+        return nil;
+    }
+    NSString *canonicalRoot =
+        [NSString stringWithUTF8String:canonicalRootBuffer];
+    NSString *canonicalPath =
+        [NSString stringWithUTF8String:canonicalPathBuffer];
+    NSString *rootPrefix =
+        [canonicalRoot isEqualToString:@"/"]
+            ? @"/"
+            : [canonicalRoot stringByAppendingString:@"/"];
+    if (![canonicalPath hasPrefix:rootPrefix]) {
+        return nil;
+    }
+    NSArray<NSString *> *components =
+        [[canonicalPath substringFromIndex:rootPrefix.length]
+            componentsSeparatedByString:@"/"];
+    if (!components.count) {
+        return nil;
+    }
+    for (NSString *component in components) {
+        if (!component.length ||
+            [component isEqualToString:@"."] ||
+            [component isEqualToString:@".."]) {
+            return nil;
+        }
+    }
+    int rootFd =
+        LCUpdaterArchiveStoreOpenRootFD(self.archiveDirectory);
+    if (rootFd < 0) {
+        return nil;
+    }
+    int parentFd = rootFd;
+    BOOL parentIsRoot = YES;
+    for (NSUInteger i = 0; i + 1 < components.count; i++) {
+        int nextFd = openat(parentFd,
+            components[i].fileSystemRepresentation,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nextFd < 0) {
+            if (!parentIsRoot) { close(parentFd); }
+            close(rootFd);
+            return nil;
+        }
+        if (!parentIsRoot) { close(parentFd); }
+        parentFd = nextFd;
+        parentIsRoot = NO;
+    }
+    NSString *leafName = components.lastObject;
+    int fd = openat(parentFd, leafName.fileSystemRepresentation,
+                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
+        if (!parentIsRoot) { close(parentFd); }
+        close(rootFd);
         return nil;
     }
     struct stat info;
@@ -662,7 +958,8 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     struct stat leaf;
     memset(&leaf, 0, sizeof(leaf));
     BOOL stillLeaf = sha.length &&
-        lstat(path.fileSystemRepresentation, &leaf) == 0 &&
+        fstatat(parentFd, leafName.fileSystemRepresentation,
+                &leaf, AT_SYMLINK_NOFOLLOW) == 0 &&
         S_ISREG(leaf.st_mode) &&
         leaf.st_dev == info.st_dev &&
         leaf.st_ino == info.st_ino &&
@@ -671,6 +968,8 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         leaf.st_mtimespec.tv_nsec ==
             info.st_mtimespec.tv_nsec;
     close(fd);
+    if (!parentIsRoot) { close(parentFd); }
+    close(rootFd);
     return stillLeaf ? sha : nil;
 }
 
@@ -679,9 +978,10 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
 /// until the new index record lands. If the index already
 /// describes the slot bytes, the commit landed and the
 /// backup is residue. If the index still describes the
-/// backup bytes (or no record landed at all), the rename
-/// outran the index: restore the old slot so file and
-/// record agree again. Anything ambiguous is left alone.
+/// backup bytes, the rename outran the index: restore
+/// the old slot so file and record agree again. No
+/// index record (or a backup the index does not
+/// describe) is ambiguous and is left alone.
 - (void)recoverCommitBackupForSlot:(NSString *)slot {
     @synchronized (self) {
         [self recoverCommitBackupForSlotLocked:slot];
@@ -713,9 +1013,8 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     if (!backups.count) {
         return;
     }
-    int rootFd = open(self.archiveDirectory.fileSystemRepresentation,
-                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                          O_CLOEXEC);
+    int rootFd =
+        LCUpdaterArchiveStoreOpenRootFD(self.archiveDirectory);
     if (rootFd < 0) {
         return;
     }
@@ -749,12 +1048,37 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         }
         NSString *backupSHA =
             [self SHA256OfContainedFileAtPath:backupPath];
-        BOOL backupIsIndexed = backupSHA.length &&
-            (!indexSHA.length ||
-             [backupSHA caseInsensitiveCompare:indexSHA] ==
-                 NSOrderedSame);
-        if (backupIsIndexed &&
-            renameat(rootFd, name.fileSystemRepresentation,
+        // Restore ONLY the backup the index describes.
+        // A missing index SHA proves nothing about which
+        // backup (if any) belongs in the slot: restoring
+        // an arbitrary one overwrote a newer complete
+        // slot, and several backups overwrote each other
+        // in enumeration order. Ambiguous residue is left
+        // alone, as the header promises.
+        BOOL backupIsIndexed = indexSHA.length &&
+            backupSHA.length &&
+            [backupSHA caseInsensitiveCompare:indexSHA] ==
+                NSOrderedSame;
+        if (!backupIsIndexed) {
+            continue;
+        }
+        // The hashed inode must still be the backup leaf
+        // immediately before the rename it authorizes.
+        struct stat now;
+        memset(&now, 0, sizeof(now));
+        if (fstatat(rootFd, name.fileSystemRepresentation,
+                    &now, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(now.st_mode) ||
+            now.st_dev != backupInfo.st_dev ||
+            now.st_ino != backupInfo.st_ino ||
+            now.st_size != backupInfo.st_size ||
+            now.st_mtimespec.tv_sec !=
+                backupInfo.st_mtimespec.tv_sec ||
+            now.st_mtimespec.tv_nsec !=
+                backupInfo.st_mtimespec.tv_nsec) {
+            continue;
+        }
+        if (renameat(rootFd, name.fileSystemRepresentation,
                      rootFd, slot.fileSystemRepresentation) == 0) {
             LCUpdaterArchiveStoreSyncFD(rootFd);
             slotSHA = backupSHA;
@@ -949,8 +1273,9 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     // then renaming by path published whatever a swap
     // put at the staged path in between, under the
     // verified record. All steps run on directory fds
-    // (no-follow component walk), so a swapped path
-    // component cannot redirect the commit either.
+    // (canonical root fd + no-follow component walk), so
+    // a swapped path component cannot redirect the
+    // commit either.
     NSString *standardRoot =
         self.archiveDirectory.stringByStandardizingPath;
     NSString *standardStaged =
@@ -966,9 +1291,8 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     NSArray<NSString *> *components =
         [[standardStaged substringFromIndex:rootPrefix.length]
             componentsSeparatedByString:@"/"];
-    int rootFd = open(standardRoot.fileSystemRepresentation,
-                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                          O_CLOEXEC);
+    int rootFd =
+        LCUpdaterArchiveStoreOpenRootFD(self.archiveDirectory);
     if (rootFd < 0 || components.count == 0) {
         if (rootFd >= 0) { close(rootFd); }
         if (error) {

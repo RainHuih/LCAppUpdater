@@ -795,6 +795,8 @@ static const char LCUpdaterAppDownloadsQueueSpecificKey;
         _byURL = [NSMutableDictionary dictionary];
         _byTask = [NSMutableDictionary dictionary];
         _byDataTask = [NSMutableDictionary dictionary];
+        _singleTaskDeclaredBytes =
+            [NSMutableDictionary dictionary];
         _waitersByURL = [NSMutableDictionary dictionary];
         _handoffs = [NSMutableDictionary dictionary];
         _confirmPresentingCounts = [NSMutableDictionary dictionary];
@@ -1992,6 +1994,32 @@ static NSString *LCUpdaterIndexBundleForDeclared(
     }
 }
 
+/// CacheLock-guarded declared-size record for the single-
+/// connection delegate's synchronous limit checks. Keyed
+/// by taskIdentifier (unique per session); removed when
+/// the task unregisters so a reused identifier never
+/// inherits a stale declaration.
+- (void)noteSingleTask:(NSURLSessionDownloadTask *)task
+         declaredBytes:(int64_t)declaredBytes {
+    if (!task) {
+        return;
+    }
+    [_cacheLock lock];
+    _singleTaskDeclaredBytes[@(task.taskIdentifier)] =
+        @(declaredBytes);
+    [_cacheLock unlock];
+}
+
+- (void)forgetSingleTask:(nullable NSURLSessionDownloadTask *)task {
+    if (!task) {
+        return;
+    }
+    [_cacheLock lock];
+    [_singleTaskDeclaredBytes
+        removeObjectForKey:@(task.taskIdentifier)];
+    [_cacheLock unlock];
+}
+
 /// Re-attach to tasks still alive in this session (only possible when
 /// the manager is recreated in the same process — the singleton normally
 /// lives as long as LiveContainer does). A task whose URL matches a
@@ -2014,6 +2042,8 @@ static NSString *LCUpdaterIndexBundleForDeclared(
                     download.task = task;
                     download.state = LCUpdaterAppDownloadStateDownloading;
                     strongSelf->_byTask[task] = download;
+                    [strongSelf noteSingleTask:task
+                                 declaredBytes:download.expectedSize.longLongValue];
                     LCUpdaterLog(@"Download reconnected: %@ %@", download.appName, download.version);
                 } else {
                     [task cancel];
@@ -5455,6 +5485,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     if (download.task) {
         [_byTask removeObjectForKey:download.task];
+        [self forgetSingleTask:download.task];
         download.task = nil;
     }
     if (error) {
@@ -5744,6 +5775,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 } else {
                     if (existing.task) {
                         [_byTask removeObjectForKey:existing.task];
+                        [self forgetSingleTask:existing.task];
                         [existing.task cancel];
                         existing.task = nil;
                     }
@@ -5953,10 +5985,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 - (void)startTaskForDownload:(LCUpdaterAppDownload *)download resumeData:(nullable NSData *)resumeData {
     // DNS-rebinding SSRF on the FIRST hop: the download URL
     // is source-controlled, so a public-named download host
-    // that is not the configured source's own host must
-    // resolve only to public addresses. The source's own
-    // host stays exempt (a configured LAN source may serve
-    // its own downloads), as do IP literals (judged by the
+    // that is not the configured source's own origin
+    // (scheme+host+effective port) must resolve only to
+    // public addresses. The source's own origin stays
+    // exempt (a configured LAN source may serve its own
+    // downloads), as do IP literals (judged by the
     // archive policy). Resume paths are NOT exempt: a name
     // that resolved public at first download can rebind
     // into the LAN by resume time, and the resume blob /
@@ -5966,20 +5999,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     {
         NSURL *effective = download.multiResolvedURL ?:
             [self effectiveDownloadURLForDownload:download];
-        NSString *downloadHost =
-            effective.host.lowercaseString ?: @"";
-        NSString *sourceHost =
-            download.sourceURL.host.lowercaseString ?: @"";
-        while ([downloadHost hasSuffix:@"."]) {
-            downloadHost = [downloadHost
-                substringToIndex:downloadHost.length - 1];
-        }
-        while ([sourceHost hasSuffix:@"."]) {
-            sourceHost = [sourceHost
-                substringToIndex:sourceHost.length - 1];
-        }
-        if (downloadHost.length &&
-            ![downloadHost isEqualToString:sourceHost] &&
+        // The exemption is same ORIGIN, not same host: a
+        // split-DNS source name naming another scheme/port
+        // on itself is naming another (possibly LAN)
+        // service, and must pass the public-resolution
+        // check like any other public name.
+        if (effective.host.length &&
+            !LCUpdaterURLsShareOrigin(effective,
+                                      download.sourceURL) &&
             !LCUpdaterURLHostResolvesOnlyPublic(effective)) {
             if (resumeData.length ||
                 download.multiTotalBytes > 0) {
@@ -6161,6 +6188,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     task.taskDescription = provenanceKey;
     download.task = task;
     _byTask[task] = download;
+    [self noteSingleTask:task
+           declaredBytes:download.expectedSize.longLongValue];
     [task resume];
 }
 
@@ -6625,17 +6654,45 @@ didReceiveResponse:(NSURLResponse *)response
 - (void)URLSession:(__unused NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
-    // Backpressure: if the write queue is >32MB behind, wait
-    // for it here (session delegate queue) instead of
-    // buffering unbounded chunk data in memory. The manager
-    // queue itself only validates + reserves offsets.
+    // Synchronous accounting first: count these bytes as
+    // queued BEFORE dispatching, so a manager queue blocked
+    // behind SHA/prune cannot accumulate unbounded NSData
+    // in dispatched blocks (the overshoot check inside the
+    // block only runs when the queue drains). Past the
+    // soft cap, wait here (session delegate queue, the
+    // same sync hop the redirect delegate already makes)
+    // for the queue to consume what is queued — TCP
+    // backpressure instead of memory. A single delivery
+    // past the hard cap is not a chunk body at all:
+    // cancel synchronously and drop it.
+    const int64_t queuedSoftCap = 32LL * 1024 * 1024;
+    const int64_t queuedHardCap = 64LL * 1024 * 1024;
     [_cacheLock lock];
+    _queuedMultiDataBytes += (int64_t)data.length;
+    int64_t queuedBytes = _queuedMultiDataBytes;
     int64_t pendingWrites = _pendingMultiWriteBytes;
     [_cacheLock unlock];
+    if ((int64_t)data.length > queuedHardCap) {
+        [_cacheLock lock];
+        _queuedMultiDataBytes -= (int64_t)data.length;
+        [_cacheLock unlock];
+        [dataTask cancel];
+        return;
+    }
+    if (queuedBytes > queuedSoftCap) {
+        dispatch_sync(_queue, ^{});
+    }
+    // Backpressure: if the write queue is >32MB behind, wait
+    // for it here instead of buffering unbounded chunk data
+    // in memory. The manager queue itself only validates +
+    // reserves offsets.
     if (pendingWrites > 32LL * 1024 * 1024) {
         dispatch_sync(_writeQueue, ^{});
     }
     dispatch_async(_queue, ^{
+        [_cacheLock lock];
+        _queuedMultiDataBytes -= (int64_t)data.length;
+        [_cacheLock unlock];
         LCUpdaterRangeTaskContext *context = _byDataTask[dataTask];
         LCUpdaterAppDownload *download = context.download;
         if (!context || context.isProbe || !context.responseValid ||
@@ -6990,6 +7047,7 @@ didReceiveResponse:(NSURLResponse *)response
         [task cancelByProducingResumeData:^(NSData *resumeData) {
             dispatch_async(self->_queue, ^{
                 [self->_byTask removeObjectForKey:task];
+                [self forgetSingleTask:task];
                 if (download.task != task) {
                     // Superseded (or already completed by the
                     // didComplete pausing branch): this block
@@ -7893,6 +7951,67 @@ static NSError *LCUpdaterDownloadCancelledError(void) {
       didWriteData:(int64_t)bytesWritten
  totalBytesWritten:(int64_t)totalBytesWritten
 totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    // Synchronous limit enforcement: the queue block below
+    // re-judges everything, but a manager queue blocked
+    // behind SHA/prune must not let the system temp file
+    // grow past the ceiling/overshoot bound meanwhile.
+    // The declared size comes from the cacheLock-guarded
+    // record taken at task start (a mid-flight correction
+    // restarts the task and re-records it).
+    [_cacheLock lock];
+    int64_t syncDeclaredBytes =
+        _singleTaskDeclaredBytes[@(downloadTask.taskIdentifier)]
+            .longLongValue;
+    [_cacheLock unlock];
+    BOOL syncOverLimit =
+        totalBytesWritten > LCUpdaterRangeDownloadMaxBytes ||
+        (syncDeclaredBytes > 0 &&
+         syncDeclaredBytes <=
+             LCUpdaterRangeDownloadMaxBytes / 2 &&
+         totalBytesWritten >
+             syncDeclaredBytes * 2 + 64LL * 1024 * 1024);
+    // Revealed-total space gate, synchronous half: without
+    // other downloads' reservations (queue-owned state),
+    // remaining bytes alone must fit the volume's free
+    // space; the queue block below re-judges with
+    // reservations. Same 64 MB cadence as the async gate.
+    BOOL syncSpaceExceeded = NO;
+    if (!syncOverLimit &&
+        totalBytesExpectedToWrite > totalBytesWritten &&
+        (totalBytesWritten < 1024 * 1024 ||
+         totalBytesWritten % (64LL * 1024 * 1024) <
+             bytesWritten)) {
+        int64_t remaining =
+            totalBytesExpectedToWrite - totalBytesWritten;
+        int64_t freeBytes = LCUpdaterFreeDiskBytesAtPath(
+            [self archiveDirectory]);
+        syncSpaceExceeded = freeBytes >= 0 &&
+            !LCUpdaterFreeSpaceAllowsBytes(freeBytes, YES,
+                                           remaining);
+    }
+    if (syncOverLimit || syncSpaceExceeded) {
+        // Record the failure before cancelling: this block
+        // is enqueued ahead of didCompleteWithError:'s, so
+        // completion reports the real failure, not a user
+        // cancel.
+        NSString *failureKey = syncSpaceExceeded
+            ? @"Not enough free space to download this app."
+            : @"The download size does not match the source metadata.";
+        dispatch_async(_queue, ^{
+            LCUpdaterAppDownload *download =
+                self->_byTask[downloadTask];
+            if (download &&
+                download.state ==
+                    LCUpdaterAppDownloadStateDownloading &&
+                !download.finishError) {
+                download.finishError =
+                    LCUpdaterDownloadErrorWithKey(failureKey,
+                                                 nil);
+            }
+        });
+        [downloadTask cancel];
+        return;
+    }
     dispatch_async(_queue, ^{
         LCUpdaterAppDownload *download = self->_byTask[downloadTask];
         if (!download || download.state != LCUpdaterAppDownloadStateDownloading) {
@@ -7915,11 +8034,15 @@ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
         if (totalBytesExpectedToWrite > 0) {
             download.expectedBytes = totalBytesExpectedToWrite;
         }
-        // Unknown declared size: once the server reveals the
-        // total, apply the same free-space gate (remaining bytes
-        // + headroom) the declared-size path got up front.
+        // Once the server reveals the total, apply the same
+        // free-space gate (remaining bytes + headroom) the
+        // start precheck applied — including declared-size
+        // downloads, whose precheck only trusted the
+        // declaration: a revealed total up to the overshoot
+        // bound could otherwise fill the volume unchecked.
+        // Reservations exclude this download, whose own
+        // remaining bytes are the `needed` here.
         if (totalBytesExpectedToWrite > totalBytesWritten &&
-            download.expectedSize.longLongValue <= 0 &&
             (totalBytesWritten < 1024 * 1024 ||
              totalBytesWritten % (64LL * 1024 * 1024) < bytesWritten)) {
             int64_t remaining =
@@ -7977,10 +8100,9 @@ didFinishDownloadingToURL:(NSURL *)location {
         if (!download) {
             return;
         }
-        // Cap/space checks in didWriteData are async: a
-        // fast server can finish before the cancel lands.
-        // A recorded finishError must win over staging
-        // (global review 2026-12-26).
+        // A fast server can finish before a recorded
+        // limit failure's cancel lands: finishError must
+        // win over staging (global review 2026-12-26).
         if (download.finishError) {
             return;
         }

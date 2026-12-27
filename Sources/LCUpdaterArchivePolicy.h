@@ -78,6 +78,23 @@ FOUNDATION_EXPORT BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
     int64_t expectedMtimeNsec,
     NSError * _Nullable * _Nullable error);
 
+/// As above, but without the opportunistic quarantine-orphan
+/// sweep of the parent directory (which scans up to 20,000
+/// entries). For callers deleting under a lock other paths
+/// need (confirm-pin recheck): the quarantine rename +
+/// unlink stay under the lock, and the caller sweeps the
+/// parent with LCUpdaterCleanupQuarantineOrphans after
+/// releasing it.
+FOUNDATION_EXPORT BOOL
+LCUpdaterRemoveContainedRegularFileIfUnchangedDeferringOrphanSweep(
+    NSString * _Nullable path,
+    NSString * _Nullable rootDirectory,
+    uint64_t expectedInode,
+    int64_t expectedSize,
+    int64_t expectedMtimeSec,
+    int64_t expectedMtimeNsec,
+    NSError * _Nullable * _Nullable error);
+
 /// Sweep stale quarantine orphans (`.lc-delete-<UUID>`) left
 /// in `directory` by a delete whose rename-back failed or a
 /// crash between quarantine rename and unlink. Only regular

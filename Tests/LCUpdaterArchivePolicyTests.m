@@ -738,6 +738,20 @@ int main(void) {
                 (int64_t)st.st_mtimespec.tv_sec,
                 (int64_t)st.st_mtimespec.tv_nsec, nil),
             @"single-file root unchanged delete");
+        // Deferring variant (delete under a lock, sweep
+        // after): same identity checks, file removed.
+        NSString *deferred = [root
+            stringByAppendingPathComponent:@"deferred.bin"];
+        LCWriteText(deferred, @"bye");
+        memset(&st, 0, sizeof(st));
+        lstat(deferred.fileSystemRepresentation, &st);
+        failures += LCExpect(
+            LCUpdaterRemoveContainedRegularFileIfUnchangedDeferringOrphanSweep(
+                deferred, root, (uint64_t)st.st_ino, 3,
+                (int64_t)st.st_mtimespec.tv_sec,
+                (int64_t)st.st_mtimespec.tv_nsec, nil) &&
+            ![fm fileExistsAtPath:deferred],
+            @"deferring-sweep unchanged delete");
         // Quarantine delete leaves no .lc-delete residue.
         BOOL residue = NO;
         for (NSString *name in
@@ -2426,6 +2440,125 @@ int main(void) {
         failures += LCExpect(
             !LCUpdaterFileLooksLikeIPAArchive(badCRCPath),
             @"stored Info.plist CRC mismatch rejected");
+        // Unsupported compression method (deflate64 = 9)
+        // on the executable, local and CD agreeing: the
+        // installer cannot extract it, structure refuses.
+        {
+            NSMutableData *method9 = [makeZipEntries(
+                @[appEntry, @"Payload/Test.app/Test"], 0)
+                mutableCopy];
+            uint8_t *bytes = method9.mutableBytes;
+            NSUInteger secondLocal = 30 + appEntry.length + 1;
+            NSUInteger cdStart = secondLocal + 30 +
+                [@"Payload/Test.app/Test" length] + 1;
+            bytes[secondLocal + 8] = 9;
+            bytes[cdStart + 46 + appEntry.length + 10] = 9;
+            NSString *method9Path = [tempRoot
+                stringByAppendingPathComponent:@"method9.ipa"];
+            [method9 writeToFile:method9Path atomically:YES];
+            failures += LCExpect(
+                !LCUpdaterFileLooksLikeIPAArchive(method9Path),
+                @"ZIP deflate64 method rejected");
+        }
+        // Zip bomb: ten deflate entries each declaring
+        // 4 GB uncompressed (40 GB total, over the cap)
+        // behind 1-byte compressed bodies.
+        {
+            NSMutableArray<NSString *> *names =
+                [NSMutableArray arrayWithObjects:
+                    appEntry, @"Payload/Test.app/Test", nil];
+            for (NSUInteger i = 0; i < 8; i++) {
+                [names addObject:[NSString stringWithFormat:
+                    @"Payload/Test.app/f%lu", (unsigned long)i]];
+            }
+            NSMutableData *bomb =
+                [makeZipEntries(names, 0) mutableCopy];
+            uint8_t *bytes = bomb.mutableBytes;
+            NSUInteger localOffset = 0;
+            NSMutableArray<NSNumber *> *localOffsets =
+                [NSMutableArray array];
+            for (NSString *name in names) {
+                [localOffsets addObject:@(localOffset)];
+                localOffset += 30 + name.length + 1;
+            }
+            NSUInteger cdOffset = localOffset;
+            for (NSUInteger i = 0; i < names.count; i++) {
+                NSUInteger local =
+                    localOffsets[i].unsignedIntegerValue;
+                bytes[local + 8] = 8;
+                uint32_t uncomp = 4000000000U;
+                memcpy(bytes + local + 22, &uncomp, 4);
+                bytes[cdOffset + 10] = 8;
+                memcpy(bytes + cdOffset + 24, &uncomp, 4);
+                cdOffset += 46 + names[i].length;
+            }
+            NSString *bombPath = [tempRoot
+                stringByAppendingPathComponent:@"bomb.ipa"];
+            [bomb writeToFile:bombPath atomically:YES];
+            failures += LCExpect(
+                !LCUpdaterFileLooksLikeIPAArchive(bombPath),
+                @"ZIP uncompressed total over cap rejected");
+        }
+    }
+
+    // Clean-version comparisons: "v1.2" / "1.2 (45)" are
+    // the same target as "1.2" build 45 for ambiguity,
+    // summary match, keep-0 and alias purposes.
+    {
+        NSDate *t0 = [NSDate dateWithTimeIntervalSince1970:7000000];
+        LCUpdaterPendingHandoffSummary *sibling =
+            [LCUpdaterPendingHandoffSummary
+                summaryWithPath:@"/a/sibling.ipa"
+               bundleIdentifier:@"com.example.app"
+                    handoffDate:t0];
+        sibling.targetVersion = @"v1.2";
+        failures += LCExpect(
+            LCUpdaterHandoffCreatesBackupAmbiguity(
+                sibling, @"com.example.app", @"1.2", @"45",
+                YES, nil, NO, NO) &&
+            LCUpdaterHandoffCreatesBackupAmbiguity(
+                sibling, @"com.example.app", @"1.2 (45)", nil,
+                YES, nil, NO, NO) &&
+            !LCUpdaterHandoffCreatesBackupAmbiguity(
+                sibling, @"com.example.app", @"1.3", nil,
+                YES, nil, NO, NO),
+            @"ambiguity compares clean versions");
+        sibling.targetVersion = @"1.2 (45)";
+        sibling.targetBuild = nil;
+        failures += LCExpect(
+            LCUpdaterHandoffSummaryMatchesBackupRecord(
+                sibling, nil, nil, @"com.example.app", t0,
+                @"v1.2", @"45", YES) &&
+            !LCUpdaterHandoffSummaryMatchesBackupRecord(
+                sibling, nil, nil, @"com.example.app", t0,
+                @"1.2", @"46", YES),
+            @"summary match compares clean versions");
+        failures += LCExpect(
+            LCUpdaterKeepZeroArchiveMatchesInstalled(
+                @"com.example.app", @"v1.2", nil,
+                nil, nil, nil,
+                @"com.example.app", @"1.2", @"45", YES) &&
+            LCUpdaterKeepZeroArchiveMatchesInstalled(
+                @"com.example.app", @"1.2 (45)", nil,
+                @"com.example.app", @"1.2 (45)", nil,
+                @"com.example.app", @"1.2", @"45", YES) &&
+            !LCUpdaterKeepZeroArchiveMatchesInstalled(
+                @"com.example.app", @"1.2 (46)", nil,
+                @"com.example.app", @"1.2 (46)", nil,
+                @"com.example.app", @"1.2", @"45", YES),
+            @"keep-0 match compares clean versions");
+        NSDate *now = [t0 dateByAddingTimeInterval:600];
+        failures += LCExpect(
+            !LCUpdaterAliasRecordPending(
+                NO, @"src", @"asset", @"v1.2", nil,
+                @"1.2", nil, t0, now, 3600) &&
+            !LCUpdaterAliasRecordPending(
+                NO, @"src", @"asset", @"1.2 (45)", nil,
+                @"1.2", @"45", t0, now, 3600) &&
+            LCUpdaterAliasRecordPending(
+                NO, @"src", @"asset", @"1.2 (46)", nil,
+                @"1.2", @"45", t0, now, 3600),
+            @"alias pending compares clean versions");
     }
 
     // Quarantine orphan sweep + marker suffix handling.

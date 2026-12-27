@@ -1,7 +1,10 @@
 #import "LCUpdaterIPAInfo.h"
 #import "LCUpdaterVersionOrder.h"
 #import <zlib.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 @implementation LCUpdaterIPAInfo
 @end
@@ -27,8 +30,24 @@ static uint32_t LE32(const uint8_t *p){return p[0]|(p[1]<<8)|(p[2]<<16)|((uint32
 
 LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
     if (!path.length) return nil;
-    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:path];
-    if (!fh) return nil;
+    // O_NOFOLLOW, matching the structural check and the
+    // content hash: following a swapped-in symlink leaf
+    // read another package's identity for these bytes.
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return nil;
+    struct stat info;
+    memset(&info, 0, sizeof(info));
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
+        close(fd);
+        return nil;
+    }
+    NSFileHandle *fh = [[NSFileHandle alloc]
+        initWithFileDescriptor:fd closeOnDealloc:YES];
+    if (!fh) {
+        close(fd);
+        return nil;
+    }
     @try {
         unsigned long long fileSize = [fh seekToEndOfFile];
         if (fileSize < 22 || fileSize > (unsigned long long)4*1024*1024*1024ULL) return nil;

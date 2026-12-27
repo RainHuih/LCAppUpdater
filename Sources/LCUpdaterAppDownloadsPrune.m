@@ -51,7 +51,12 @@ static BOOL LCUpdaterPruneDeleteScannedFile(
         }
         return NO;
     }
-    return LCUpdaterRemoveContainedRegularFileIfUnchanged(
+    // Deferring variant: automatic deleters call this
+    // under cacheLock (confirm-pin recheck), and the
+    // orphan sweep scans up to 20,000 directory entries —
+    // that scan must not block pin/cache readers. Callers
+    // sweep the parent after releasing the lock.
+    return LCUpdaterRemoveContainedRegularFileIfUnchangedDeferringOrphanSweep(
         path, archiveDir, inode, size, mtimeSec, mtimeNsec,
         error);
 }
@@ -61,7 +66,29 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         error.code == EPERM;
 }
 
+@interface LCUpdaterAppDownloadManager (PruneConfirmPin)
+/// YES while a confirm card pin for pathKey is live.
+/// Caller must hold cacheLock: automatic deleters check
+/// this and delete under the same lock hold, so a pin
+/// landing after the exemption snapshot (beginConfirm
+/// records synchronously under cacheLock) either is seen
+/// here or blocks until the delete is done — it can
+/// never slip between check and unlink.
+- (BOOL)confirmPinActiveForPathKeyLocked:(NSString *)pathKey;
+@end
+
 @implementation LCUpdaterAppDownloadManager (Prune)
+
+- (BOOL)confirmPinActiveForPathKeyLocked:(NSString *)pathKey {
+    if (!pathKey.length ||
+        self.confirmPresentingCounts[pathKey]
+                .unsignedIntegerValue == 0) {
+        return NO;
+    }
+    NSDate *expiry = self.confirmPresentingExpiries[pathKey];
+    return !expiry ||
+        [expiry timeIntervalSinceNow] > 0;
+}
 
 #pragma mark - Prune
 
@@ -327,11 +354,31 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 }
                 continue;
             }
+            // Pin recheck under cacheLock, held through
+            // the delete: a confirm pin that landed after
+            // the exemption snapshot wins over this round.
+            [self.cacheLock lock];
+            BOOL confirmPinned =
+                [self confirmPinActiveForPathKeyLocked:pathKey];
             NSError *rawError = nil;
-            if (LCUpdaterPruneDeleteScannedFile(
+            BOOL deleted = !confirmPinned &&
+                LCUpdaterPruneDeleteScannedFile(
                     pathKey, archiveDir, item.fileInode,
                     item.size, item.fileMtimeSec,
-                    item.fileMtimeNsec, &rawError)) {
+                    item.fileMtimeNsec, &rawError);
+            [self.cacheLock unlock];
+            if (!confirmPinned) {
+                LCUpdaterCleanupQuarantineOrphans(
+                    pathKey.stringByDeletingLastPathComponent,
+                    3600);
+            }
+            if (confirmPinned) {
+                LCUpdaterLog(
+                    @"Keep-0 archive kept (confirm pin): %@",
+                    item.fileName);
+                continue;
+            }
+            if (deleted) {
                 [deletedIndexNames addObject:item.fileName];
                 dropHandoffUnlessAliasPending(pathKey);
                 [self.pruneRetryAttempts removeObjectForKey:pathKey];
@@ -393,11 +440,28 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         protectedPaths,
         exceptKey.length ? exceptKey : nil);
     for (LCUpdaterArchivePlanEntry *entry in plan) {
+        [self.cacheLock lock];
+        BOOL confirmPinned =
+            [self confirmPinActiveForPathKeyLocked:entry.path];
         NSError *rawError = nil;
-        if (LCUpdaterPruneDeleteScannedFile(
+        BOOL deleted = !confirmPinned &&
+            LCUpdaterPruneDeleteScannedFile(
                 entry.path, archiveDir, entry.fileInode,
                 entry.size, entry.fileMtimeSec,
-                entry.fileMtimeNsec, &rawError)) {
+                entry.fileMtimeNsec, &rawError);
+        [self.cacheLock unlock];
+        if (!confirmPinned) {
+            LCUpdaterCleanupQuarantineOrphans(
+                entry.path.stringByDeletingLastPathComponent,
+                3600);
+        }
+        if (confirmPinned) {
+            LCUpdaterLog(
+                @"Archive kept (confirm pin): %@",
+                entry.path.lastPathComponent);
+            continue;
+        }
+        if (deleted) {
             [deletedIndexNames addObject:entry.path.lastPathComponent];
             dropHandoffUnlessAliasPending(entry.path);
             [self.pruneRetryAttempts removeObjectForKey:entry.path];
@@ -822,11 +886,27 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                     item.fileName)];
                 continue;
             }
+            [self.cacheLock lock];
+            BOOL confirmPinned =
+                [self confirmPinActiveForPathKeyLocked:key];
             NSError *rawError = nil;
-            if (LCUpdaterPruneDeleteScannedFile(
+            BOOL removedFile = !confirmPinned &&
+                LCUpdaterPruneDeleteScannedFile(
                     key, archiveDir, item.fileInode, item.size,
                     item.fileMtimeSec, item.fileMtimeNsec,
-                    &rawError) ||
+                    &rawError);
+            [self.cacheLock unlock];
+            if (!confirmPinned) {
+                LCUpdaterCleanupQuarantineOrphans(
+                    key.stringByDeletingLastPathComponent, 3600);
+            }
+            if (confirmPinned) {
+                [skipped addObject:LCLocalizedFormat(
+                    @"%@ is kept because its install confirmation is still on screen. Answer or dismiss it, then try again.",
+                    item.fileName)];
+                continue;
+            }
+            if (removedFile ||
                 LCUpdaterClassifyArchiveDeleteError(rawError) == LCUpdaterArchiveDeleteFailureNotFound) {
                 deleted++;
                 [deletedIndexNames addObject:item.fileName];
@@ -1283,13 +1363,30 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             keptProtected++;
             continue;
         }
+        // Confirm pin recheck under cacheLock, held
+        // through the delete (the fresh snapshot's
+        // protection can stale within this loop).
+        [self.cacheLock lock];
+        BOOL confirmPinned =
+            [self confirmPinActiveForPathKeyLocked:key];
         NSError *rawError = nil;
         // Delete only the exact file the fresh snapshot
         // enumerated: a file swapped or rewritten since then
         // is kept, never deleted on the snapshot's say-so.
-        if (LCUpdaterRemoveContainedRegularFileIfUnchanged(
+        BOOL removedFile = !confirmPinned &&
+            LCUpdaterRemoveContainedRegularFileIfUnchangedDeferringOrphanSweep(
                 key, archiveDir, item.inode, item.size,
-                item.mtimeSec, item.mtimeNsec, &rawError)) {
+                item.mtimeSec, item.mtimeNsec, &rawError);
+        [self.cacheLock unlock];
+        if (!confirmPinned) {
+            LCUpdaterCleanupQuarantineOrphans(
+                key.stringByDeletingLastPathComponent, 3600);
+        }
+        if (confirmPinned) {
+            keptProtected++;
+            continue;
+        }
+        if (removedFile) {
             deleted++;
             freed += item.size > 0 ? item.size : 0;
             [deletedIndexNames addObject:key.lastPathComponent];

@@ -145,6 +145,15 @@ FOUNDATION_EXPORT BOOL LCUpdaterHTTPRedirectAllowed(
 FOUNDATION_EXPORT BOOL LCUpdaterURLHostResolvesOnlyPublic(
     NSURL * _Nullable url);
 
+/// YES when two http/https URLs share scheme, normalized
+/// host, and effective port (explicit port, else the
+/// scheme default). Same host alone is not same origin:
+/// another scheme or port on a split-DNS name is another
+/// (possibly LAN) service, so exemptions keyed on the
+/// configured source must compare all three.
+FOUNDATION_EXPORT BOOL LCUpdaterURLsShareOrigin(
+    NSURL * _Nullable firstURL, NSURL * _Nullable secondURL);
+
 /// YES when a GitHub release asset URL from an API payload may be
 /// fetched: https on github.com / api.github.com /
 /// *.githubusercontent.com, default port only. Asset URLs are

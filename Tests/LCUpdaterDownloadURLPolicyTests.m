@@ -525,5 +525,42 @@ int main(void) {
             [NSURL URLWithString:@"https://cdn.example.com/a"]),
         @"github asset userinfo and file redirect rejected");
 
+    // Same-origin exemption: scheme + host + effective
+    // port. Same host on another port/scheme is another
+    // service (split-DNS LAN target), never exempt.
+    failures += LCCheck(
+        LCUpdaterURLsShareOrigin(
+            [NSURL URLWithString:
+                @"https://source.example/apps.json"],
+            [NSURL URLWithString:
+                @"https://source.example:443/app.ipa"]) &&
+        LCUpdaterURLsShareOrigin(
+            [NSURL URLWithString:
+                @"http://source.example./apps.json"],
+            [NSURL URLWithString:
+                @"http://SOURCE.example/app.ipa"]) &&
+        !LCUpdaterURLsShareOrigin(
+            [NSURL URLWithString:
+                @"https://source.example/apps.json"],
+            [NSURL URLWithString:
+                @"https://source.example:2375/app.ipa"]) &&
+        !LCUpdaterURLsShareOrigin(
+            [NSURL URLWithString:
+                @"https://source.example/apps.json"],
+            [NSURL URLWithString:
+                @"http://source.example/app.ipa"]) &&
+        !LCUpdaterURLsShareOrigin(
+            [NSURL URLWithString:
+                @"https://source.example/apps.json"],
+            [NSURL URLWithString:
+                @"https://other.example/app.ipa"]) &&
+        !LCUpdaterURLsShareOrigin(nil,
+            [NSURL URLWithString:
+                @"https://source.example/app.ipa"]) &&
+        !LCUpdaterURLsShareOrigin(
+            [NSURL URLWithString:@"file:///tmp/apps.json"],
+            [NSURL URLWithString:@"file:///tmp/app.ipa"]),
+        @"same origin requires scheme host and port");
+
     return failures == 0 ? 0 : 1;
 }

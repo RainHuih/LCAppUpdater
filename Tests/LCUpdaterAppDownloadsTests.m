@@ -366,6 +366,51 @@ int main(void) {
         CHECK(Contains(ReadSource(@"LCUpdaterDeb.m"), @"isize"),
               "deb gunzip ISIZE preallocation");
 
+        // Batch 1 (2026-12-27): synchronous download limits,
+        // same-origin DNS exemption, confirm-pin recheck.
+        NSString *dataDelegate = Slice(downloads,
+            @"didReceiveData:(NSData *)data",
+            @"- (void)drainMultiWritesOnQueue");
+        CHECK(Contains(dataDelegate,
+                  @"_queuedMultiDataBytes += (int64_t)data.length") &&
+              Ordered(dataDelegate,
+                  @"_queuedMultiDataBytes +=",
+                  @"dispatch_async(_queue") &&
+              Contains(dataDelegate, @"queuedHardCap") &&
+              Contains(dataDelegate, @"[dataTask cancel]") &&
+              Contains(dataDelegate,
+                  @"dispatch_sync(_queue, ^{});"),
+              @"range data queued bytes capped synchronously");
+        NSString *writeDelegate = Slice(downloads,
+            @"didWriteData:(int64_t)bytesWritten",
+            @"didFinishDownloadingToURL:(NSURL *)location");
+        if (!writeDelegate.length) {
+            writeDelegate = Slice(downloads,
+                @"didWriteData:(int64_t)bytesWritten",
+                @"didFinishDownloadingToURL");
+        }
+        CHECK(Contains(writeDelegate, @"syncOverLimit") &&
+              Contains(writeDelegate, @"syncSpaceExceeded") &&
+              Ordered(writeDelegate, @"syncOverLimit",
+                      @"dispatch_async(_queue, ^{\n        LCUpdaterAppDownload *download") &&
+              !Contains(writeDelegate,
+                  @"download.expectedSize.longLongValue <= 0"),
+              @"single download limits sync, space gate rechecks declared");
+        CHECK(Contains(downloads,
+                  @"LCUpdaterURLsShareOrigin(effective,") &&
+              !Contains(downloads,
+                  @"![downloadHost isEqualToString:sourceHost]"),
+              @"first-hop DNS exemption is same-origin");
+        CHECK(Contains(prune,
+                  @"confirmPinActiveForPathKeyLocked") &&
+              Contains(prune, @"Keep-0 archive kept (confirm pin)") &&
+              Contains(prune, @"Archive kept (confirm pin)") &&
+              Contains(prune,
+                  @"DeferringOrphanSweep") &&
+              Contains(prune,
+                  @"LCUpdaterCleanupQuarantineOrphans("),
+              @"prune rechecks confirm pin before delete");
+
         NSString *deb = ReadSource(@"LCUpdaterDeb.m");
         CHECK(Contains(deb, @"LCDebIdentityFromMembers") &&
               Contains(deb, @"debian-binary") &&
