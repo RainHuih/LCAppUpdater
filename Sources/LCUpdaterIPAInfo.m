@@ -11,6 +11,13 @@ static NSString *LCSanitized(NSString *v){
  NSMutableString *o=[NSMutableString stringWithCapacity:v.length];
  for(NSUInteger i=0;i<v.length;i++){unichar c=[v characterAtIndex:i];
   if(c<0x20||c==0x7f||(c>=0x202a&&c<=0x202e)||(c>=0x2066&&c<=0x2069)) continue;
+  // Lone surrogates (incl. a pair split by the 256 cut)
+  // are dropped; a valid pair is kept whole.
+  if(c>=0xd800&&c<=0xdbff){
+   if(i+1<v.length){unichar d=[v characterAtIndex:i+1];
+    if(d>=0xdc00&&d<=0xdfff){[o appendFormat:@"%C%C",c,d];i++;}}
+   continue;}
+  if(c>=0xdc00&&c<=0xdfff) continue;
   [o appendFormat:@"%C",c];}
  return o.length?o:nil;
 }
@@ -35,6 +42,11 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
             if (LE32(tb+i) == 0x06054b50 && i + 22 + LE16(tb+i+20) == (NSInteger)tail.length) { eocd = i; break; }
         }
         if (eocd < 0) return nil;
+        // Single-disk archive only, entry count must be
+        // representable (0xFFFF is the zip64 sentinel).
+        if (LE16(tb+eocd+4) != 0 || LE16(tb+eocd+6) != 0 ||
+            LE16(tb+eocd+8) != LE16(tb+eocd+10) ||
+            LE16(tb+eocd+10) == 0xFFFF) return nil;
         uint32_t cdSize = LE32(tb+eocd+12);
         uint32_t cdOffset = LE32(tb+eocd+16);
         if (cdSize == 0xFFFFFFFF || cdOffset == 0xFFFFFFFF) return nil; // zip64 unsupported
@@ -42,8 +54,12 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
         [fh seekToFileOffset:cdOffset];
         NSData *cd = [fh readDataOfLength:cdSize];
         const uint8_t *p = cd.bytes; NSUInteger remaining = cd.length;
-        NSString *bestName = nil; uint32_t bestLocal = 0, bestComp = 0, bestUncomp = 0; uint16_t bestMethod = 0;
-        while (remaining >= 46 && LE32(p) == 0x02014b50) {
+        NSString *bestName = nil; uint32_t bestLocal = 0, bestComp = 0, bestUncomp = 0, bestCRC = 0; uint16_t bestMethod = 0;
+        NSUInteger entriesSeen = 0;
+        while (remaining >= 46) {
+            if (LE32(p) != 0x02014b50) return nil; // malformed CD
+            entriesSeen++;
+            uint16_t flags = LE16(p+8);
             uint16_t method = LE16(p+10);
             uint32_t comp = LE32(p+20), uncomp = LE32(p+24);
             uint16_t nameLen = LE16(p+28), extraLen = LE16(p+30), commentLen = LE16(p+32);
@@ -58,13 +74,21 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
                 nameLen >= 15 && memcmp(nb + nameLen - 15, ".app", 4) == 0;
             if (match) {
                 if (bestName) return nil; // duplicate app plist: ambiguous
+                if (flags & 0x41) return nil; // encrypted entry
                 if (!(uncomp > 0 && uncomp <= 4*1024*1024 && comp <= 4*1024*1024)) return nil;
+                if (method == 0 && comp != uncomp) return nil;
+                bestCRC = LE32(p+16);
                 bestName = [[NSString alloc] initWithBytes:nb length:nameLen encoding:NSUTF8StringEncoding];
                 if (!bestName) return nil;
                 bestLocal = local; bestComp = comp; bestUncomp = uncomp; bestMethod = method;
             }
             p += entryLen; remaining -= entryLen;
         }
+        // CD must be consumed exactly, with the declared
+        // entry count: trailing garbage or a truncated
+        // directory is malformed, not a partial listing.
+        if (remaining != 0 ||
+            entriesSeen != LE16(tb+eocd+10)) return nil;
         if (!bestName) return nil;
         [fh seekToFileOffset:bestLocal];
         NSData *lh = [fh readDataOfLength:30];
@@ -72,6 +96,9 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
         const uint8_t *lb = lh.bytes;
         uint16_t ln = LE16(lb+26), le = LE16(lb+28);
         if (LE16(lb+8) != bestMethod) return nil;
+        if (LE16(lb+6) & 0x41) return nil; // encrypted
+        uint32_t lcrc = LE32(lb+14);
+        if (lcrc && lcrc != bestCRC) return nil;
         uint32_t lcomp = LE32(lb+18), luncomp = LE32(lb+22);
         if ((lcomp && lcomp != bestComp) || (luncomp && luncomp != bestUncomp)) return nil;
         unsigned long long dataOff = (unsigned long long)bestLocal + 30 + ln + le;
@@ -92,10 +119,22 @@ LCUpdaterIPAInfo *LCUpdaterReadIPAInfo(NSString *path) {
             zs.next_out = out.mutableBytes; zs.avail_out = (uInt)out.length;
             if (inflateInit2(&zs, -15) != Z_OK) return nil;
             int rc = inflate(&zs, Z_FINISH);
+            uInt availIn = zs.avail_in;
             inflateEnd(&zs);
-            if ((rc != Z_STREAM_END && rc != Z_OK) || zs.total_out != bestUncomp) return nil;
+            // Z_OK here means the stream did not end: a
+            // truncated deflate that happened to fill the
+            // output buffer is not the declared entry.
+            // Trailing bytes after the stream end are
+            // likewise not part of the entry.
+            if (rc != Z_STREAM_END || zs.total_out != bestUncomp ||
+                availIn != 0) return nil;
             plistData = out;
         } else return nil;
+        if (plistData.length != bestUncomp) return nil;
+        if ((uint32_t)crc32(crc32(0L, Z_NULL, 0),
+                            plistData.bytes,
+                            (uInt)plistData.length) != bestCRC)
+            return nil;
         id plist = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:NULL error:nil];
         if (![plist isKindOfClass:[NSDictionary class]]) return nil;
         NSDictionary *d = plist;

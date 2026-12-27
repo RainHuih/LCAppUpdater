@@ -287,32 +287,39 @@ NSArray<NSString *> *LCUpdaterFollowEquivalentBundleKeys(
     if (!key) {
         return @[];
     }
+    // Adjacency + BFS: rescanning every pair until stable
+    // was O(pairs^2) on a binding chain, and this runs per
+    // candidate/pending key.
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *>
+        *adjacent = [NSMutableDictionary dictionary];
+    for (id pair in bindingPairs ?: @[]) {
+        if (![pair isKindOfClass:[NSArray class]] ||
+            [(NSArray *)pair count] != 2) {
+            continue;
+        }
+        NSString *a = LCUpdaterFollowBundleKey(pair[0]);
+        NSString *b = LCUpdaterFollowBundleKey(pair[1]);
+        if (!a || !b || [a isEqualToString:b]) {
+            continue;
+        }
+        if (!adjacent[a]) {
+            adjacent[a] = [NSMutableSet set];
+        }
+        if (!adjacent[b]) {
+            adjacent[b] = [NSMutableSet set];
+        }
+        [adjacent[a] addObject:b];
+        [adjacent[b] addObject:a];
+    }
     NSMutableSet<NSString *> *equivalents =
         [NSMutableSet setWithObject:key];
-    // Transitive closure: X bound to Y and Y bound to Z makes
-    // all three one app. Pairs are few (manual bindings), so
-    // rescanning until stable is fine.
-    BOOL grew = YES;
-    while (grew) {
-        grew = NO;
-        for (id pair in bindingPairs ?: @[]) {
-            if (![pair isKindOfClass:[NSArray class]] ||
-                [(NSArray *)pair count] != 2) {
-                continue;
-            }
-            NSString *a = LCUpdaterFollowBundleKey(pair[0]);
-            NSString *b = LCUpdaterFollowBundleKey(pair[1]);
-            if (!a || !b || [a isEqualToString:b]) {
-                continue;
-            }
-            if ([equivalents containsObject:a] &&
-                ![equivalents containsObject:b]) {
-                [equivalents addObject:b];
-                grew = YES;
-            } else if ([equivalents containsObject:b] &&
-                       ![equivalents containsObject:a]) {
-                [equivalents addObject:a];
-                grew = YES;
+    NSMutableArray<NSString *> *queue =
+        [NSMutableArray arrayWithObject:key];
+    for (NSUInteger head = 0; head < queue.count; head++) {
+        for (NSString *next in adjacent[queue[head]] ?: @[]) {
+            if (![equivalents containsObject:next]) {
+                [equivalents addObject:next];
+                [queue addObject:next];
             }
         }
     }
@@ -334,9 +341,11 @@ BOOL LCUpdaterNotificationSettingsPresentable(
 static NSArray<NSString *> *LCUpdaterCanonicalBundleKeys(
     NSArray<NSString *> *bundleKeys) {
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id entry in bundleKeys ?: @[]) {
         NSString *key = LCUpdaterFollowBundleKey(entry);
-        if (key && ![keys containsObject:key]) {
+        if (key && ![seen containsObject:key]) {
+            [seen addObject:key];
             [keys addObject:key];
         }
     }
@@ -353,6 +362,7 @@ NSArray<NSArray<NSString *> *> *LCUpdaterFollowBindingPairs(
         LCUpdaterCanonicalBundleKeys(libraryBundleKeys)];
     NSMutableArray<NSArray<NSString *> *> *pairs =
         [NSMutableArray array];
+    NSMutableSet<NSString *> *seenPairs = [NSMutableSet set];
     for (id entry in resolvedPairs ?: @[]) {
         if (![entry isKindOfClass:[NSArray class]] ||
             [(NSArray *)entry count] != 2) {
@@ -376,9 +386,12 @@ NSArray<NSArray<NSString *> *> *LCUpdaterFollowBindingPairs(
             // identity after an uninstall.)
             continue;
         }
-        NSArray<NSString *> *pair = @[installedKey, sourceKey];
-        if (![pairs containsObject:pair]) {
-            [pairs addObject:pair];
+        NSString *pairKey = [NSString stringWithFormat:
+            @"%lu:%@|%@", (unsigned long)installedKey.length,
+            installedKey, sourceKey];
+        if (![seenPairs containsObject:pairKey]) {
+            [seenPairs addObject:pairKey];
+            [pairs addObject:@[installedKey, sourceKey]];
         }
     }
     return [pairs copy];
@@ -1290,17 +1303,110 @@ static BOOL LCUpdaterNotificationIdentifiersEquivalent(
          [buildA isEqualToString:buildB]);
 }
 
-/// YES when `stored` already marks this update, in canonical,
-/// legacy or respelled form, with an unknown build either side
-/// counting as the same update.
-static BOOL LCUpdaterIdentifierSetContainsUpdate(
-    NSSet<NSString *> *stored, NSString *identifier) {
-    if ([stored containsObject:identifier] ||
-        [stored containsObject:
-            LCUpdaterLegacySpellingOfIdentifier(identifier)]) {
+/// Bucketed identifier index: equivalence only ever holds
+/// within one (prefix, bundle/path) bucket, so queries
+/// scan that bucket instead of the whole stored set.
+/// The linear scan per candidate (with the set rebuilt
+/// per candidate in the visible/pending builders) was
+/// O(candidates^2) on a large source.
+static NSString *LCUpdaterIdentifierBucketKey(
+    NSString *identifier) {
+    NSString *prefix = nil;
+    NSArray<NSString *> *components = nil;
+    if (!LCUpdaterParseNotificationIdentifier(identifier,
+                                              &prefix,
+                                              &components)) {
+        return nil;
+    }
+    if ([prefix isEqualToString:@"plugin"]) {
+        return @"plugin";
+    }
+    if ([prefix isEqualToString:@"tweak"]) {
+        return [@"tweak|" stringByAppendingString:
+            components[0] ?: @""];
+    }
+    return [NSString stringWithFormat:@"%@|%@",
+        prefix,
+        LCUpdaterFollowBundleKey(components[0]) ?:
+            (components[0] ?: @"")];
+}
+
+static NSMutableDictionary *LCUpdaterIdentifierIndexMake(
+    NSSet<NSString *> *stored) {
+    NSMutableDictionary *index = [@{
+        @"exact": [NSMutableSet set],
+        @"legacy": [NSMutableSet set],
+        @"buckets": [NSMutableDictionary dictionary],
+    } mutableCopy];
+    for (NSString *identifier in stored ?: @[]) {
+        if (![identifier isKindOfClass:[NSString class]] ||
+            !identifier.length) {
+            continue;
+        }
+        [index[@"exact"] addObject:identifier];
+        NSString *bucket =
+            LCUpdaterIdentifierBucketKey(identifier);
+        if (!bucket) {
+            NSString *legacy =
+                LCUpdaterLegacySpellingOfIdentifier(identifier);
+            if (legacy.length) {
+                [index[@"legacy"] addObject:legacy];
+            }
+            continue;
+        }
+        NSMutableArray *entries = index[@"buckets"][bucket];
+        if (!entries) {
+            entries = [NSMutableArray array];
+            index[@"buckets"][bucket] = entries;
+        }
+        [entries addObject:identifier];
+    }
+    return index;
+}
+
+static void LCUpdaterIdentifierIndexAdd(
+    NSMutableDictionary *index, NSString *identifier) {
+    if (!identifier.length ||
+        [index[@"exact"] containsObject:identifier]) {
+        return;
+    }
+    [index[@"exact"] addObject:identifier];
+    NSString *bucket = LCUpdaterIdentifierBucketKey(identifier);
+    if (!bucket) {
+        NSString *legacy =
+            LCUpdaterLegacySpellingOfIdentifier(identifier);
+        if (legacy.length) {
+            [index[@"legacy"] addObject:legacy];
+        }
+        return;
+    }
+    NSMutableArray *entries = index[@"buckets"][bucket];
+    if (!entries) {
+        entries = [NSMutableArray array];
+        index[@"buckets"][bucket] = entries;
+    }
+    [entries addObject:identifier];
+}
+
+/// YES when the index already marks this update, in
+/// canonical, legacy or respelled form, with an unknown
+/// build either side counting as the same update.
+static BOOL LCUpdaterIdentifierIndexContainsUpdate(
+    NSDictionary *index, NSString *identifier) {
+    if (!identifier.length) {
+        return NO;
+    }
+    if ([index[@"exact"] containsObject:identifier] ||
+        [index[@"exact"] containsObject:
+            LCUpdaterLegacySpellingOfIdentifier(identifier)] ||
+        [index[@"legacy"] containsObject:identifier]) {
         return YES;
     }
-    for (NSString *mark in stored) {
+    NSString *bucket = LCUpdaterIdentifierBucketKey(identifier);
+    if (!bucket) {
+        return NO;
+    }
+    for (NSString *mark in index[@"buckets"][bucket] ?: @[]) {
         if (LCUpdaterNotificationIdentifiersEquivalent(mark,
                                                        identifier)) {
             return YES;
@@ -1314,14 +1420,17 @@ static BOOL LCUpdaterIdentifierSetContainsUpdate(
 static NSArray<NSString *> *LCUpdaterCandidateBundleKeys(
     LCUpdaterFollowCandidate *candidate) {
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSString *key = LCUpdaterFollowBundleKey(
         candidate.bundleIdentifier);
     if (key) {
+        [seen addObject:key];
         [keys addObject:key];
     }
     for (id alias in candidate.aliasBundleIdentifiers ?: @[]) {
         NSString *aliasKey = LCUpdaterFollowBundleKey(alias);
-        if (aliasKey && ![keys containsObject:aliasKey]) {
+        if (aliasKey && ![seen containsObject:aliasKey]) {
+            [seen addObject:aliasKey];
             [keys addObject:aliasKey];
         }
     }
@@ -1344,8 +1453,8 @@ NSArray<LCUpdaterFollowCandidate *> *LCUpdaterPriorityFollowCandidates(
     NSDictionary<NSString *, NSDictionary *> *followedApps,
     NSDictionary<NSString *, NSDictionary *> *baselines,
     NSArray<NSString *> *notifiedIdentifiers) {
-    NSSet<NSString *> *notified =
-        [NSSet setWithArray:notifiedIdentifiers ?: @[]];
+    NSDictionary *notified = LCUpdaterIdentifierIndexMake(
+        [NSSet setWithArray:notifiedIdentifiers ?: @[]]);
     NSMutableArray<LCUpdaterFollowCandidate *> *priority =
         [NSMutableArray array];
     NSMutableSet<NSString *> *claimed = [NSMutableSet set];
@@ -1405,10 +1514,11 @@ NSArray<LCUpdaterFollowCandidate *> *LCUpdaterPriorityFollowCandidates(
                     @"follow", bundleKey, candidate.version,
                     candidate.buildVersion);
             if ((aliasIdentifier &&
-                 LCUpdaterIdentifierSetContainsUpdate(
+                 LCUpdaterIdentifierIndexContainsUpdate(
                      notified, aliasIdentifier)) ||
                 (legacyIdentifier &&
-                 [notified containsObject:legacyIdentifier])) {
+                 [notified[@"exact"]
+                     containsObject:legacyIdentifier])) {
                 alreadyNotified = YES;
                 break;
             }
@@ -1461,6 +1571,8 @@ NSArray<NSString *> *LCUpdaterOrdinaryVisibleAppIdentifiers(
     NSArray<LCUpdaterFollowCandidate *> *candidates,
     NSDictionary<NSString *, NSDictionary *> *followedApps) {
     NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+    NSMutableDictionary *index =
+        LCUpdaterIdentifierIndexMake(nil);
     for (LCUpdaterFollowCandidate *candidate in candidates ?: @[]) {
         if (![candidate isKindOfClass:[LCUpdaterFollowCandidate class]] ||
             !candidate.installed || candidate.ignored ||
@@ -1472,8 +1584,9 @@ NSArray<NSString *> *LCUpdaterOrdinaryVisibleAppIdentifiers(
             candidate.bundleIdentifier, candidate.version,
             candidate.buildVersion);
         if (identifier &&
-            !LCUpdaterIdentifierSetContainsUpdate(
-                [NSSet setWithArray:identifiers], identifier)) {
+            !LCUpdaterIdentifierIndexContainsUpdate(index,
+                                                    identifier)) {
+            LCUpdaterIdentifierIndexAdd(index, identifier);
             [identifiers addObject:identifier];
         }
     }
@@ -1483,6 +1596,8 @@ NSArray<NSString *> *LCUpdaterOrdinaryVisibleAppIdentifiers(
 NSArray<NSString *> *LCUpdaterPendingAppIdentifiers(
     NSArray<LCUpdaterFollowCandidate *> *candidates) {
     NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+    NSMutableDictionary *index =
+        LCUpdaterIdentifierIndexMake(nil);
     for (LCUpdaterFollowCandidate *candidate in candidates ?: @[]) {
         // Source-only candidates are pending too, unavailable
         // (locked) ones included: their priority post marks the
@@ -1503,8 +1618,9 @@ NSArray<NSString *> *LCUpdaterPendingAppIdentifiers(
                 bundleKey, candidate.version,
                 candidate.buildVersion);
             if (identifier &&
-                !LCUpdaterIdentifierSetContainsUpdate(
-                    [NSSet setWithArray:identifiers], identifier)) {
+                !LCUpdaterIdentifierIndexContainsUpdate(
+                    index, identifier)) {
+                LCUpdaterIdentifierIndexAdd(index, identifier);
                 [identifiers addObject:identifier];
             }
         }
@@ -1534,14 +1650,21 @@ LCUpdaterOrdinaryNewIdentifiersWithFollowNotified(
         }
     }
     NSMutableArray<NSString *> *fresh = [NSMutableArray array];
+    NSDictionary *seenIndex =
+        LCUpdaterIdentifierIndexMake(seen);
+    NSMutableDictionary *freshIndex =
+        LCUpdaterIdentifierIndexMake(nil);
     for (NSString *identifier in
          LCUpdaterFollowIdentifierSet(visibleIdentifiers)) {
-        if (!LCUpdaterIdentifierSetContainsUpdate(seen, identifier) &&
-            !LCUpdaterIdentifierSetContainsUpdate(
-                [NSSet setWithArray:fresh], identifier)) {
-            [fresh addObject:
+        if (!LCUpdaterIdentifierIndexContainsUpdate(seenIndex,
+                                                    identifier) &&
+            !LCUpdaterIdentifierIndexContainsUpdate(freshIndex,
+                                                    identifier)) {
+            NSString *canonical =
                 LCUpdaterCanonicalizedNotificationIdentifier(
-                    identifier)];
+                    identifier);
+            LCUpdaterIdentifierIndexAdd(freshIndex, canonical);
+            [fresh addObject:canonical];
         }
     }
     return [fresh sortedArrayUsingSelector:@selector(compare:)];
@@ -1572,13 +1695,13 @@ BOOL LCUpdaterShouldNotifyOrdinarySet(
 static NSMutableSet<NSString *> *LCUpdaterRetainedSeenIdentifiers(
     NSArray<NSString *> *previousSeenIdentifiers,
     NSArray<NSString *> *pendingIdentifiers) {
-    NSSet<NSString *> *previous =
-        LCUpdaterFollowIdentifierSet(previousSeenIdentifiers);
+    NSDictionary *previous = LCUpdaterIdentifierIndexMake(
+        LCUpdaterFollowIdentifierSet(previousSeenIdentifiers));
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (NSString *identifier in
          LCUpdaterFollowIdentifierSet(pendingIdentifiers)) {
-        if (LCUpdaterIdentifierSetContainsUpdate(previous,
-                                                 identifier)) {
+        if (LCUpdaterIdentifierIndexContainsUpdate(previous,
+                                                   identifier)) {
             [seen addObject:
                 LCUpdaterCanonicalizedNotificationIdentifier(
                     identifier)];

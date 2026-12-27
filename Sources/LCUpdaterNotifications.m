@@ -586,6 +586,7 @@ static NSArray<NSString *> *LCUpdaterOrdinarySeenIdentifiers(void) {
         return @[];
     }
     NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id entry in raw) {
         if (![entry isKindOfClass:[NSString class]] ||
             ![(NSString *)entry length]) {
@@ -594,7 +595,8 @@ static NSArray<NSString *> *LCUpdaterOrdinarySeenIdentifiers(void) {
         NSString *canonical =
             LCUpdaterCanonicalizedNotificationIdentifier(entry);
         if (canonical.length &&
-            ![identifiers containsObject:canonical]) {
+            ![seen containsObject:canonical]) {
+            [seen addObject:canonical];
             [identifiers addObject:canonical];
         }
     }
@@ -604,7 +606,12 @@ static NSArray<NSString *> *LCUpdaterOrdinarySeenIdentifiers(void) {
 static void LCUpdaterStoreOrdinarySeenIdentifiers(
     NSArray<NSString *> *identifiers) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    identifiers = LCUpdaterIdentifiersCappedToLimit(identifiers, 500);
+    // Cap far above any plausible pending-update count:
+    // the stored array is sorted, so tail truncation at
+    // 500 dropped marks lexicographically — alphabetically
+    // early apps re-notified on every evaluation while
+    // their update stayed pending.
+    identifiers = LCUpdaterIdentifiersCappedToLimit(identifiers, 10000);
     if (identifiers.count) {
         [defaults setObject:identifiers
                      forKey:kLastNotifiedFingerprintKey];
@@ -620,6 +627,7 @@ static NSArray<NSString *> *LCUpdaterFollowNotifiedIdentifiers(void) {
         return @[];
     }
     NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     for (id entry in (NSArray *)stored) {
         if (![entry isKindOfClass:[NSString class]] ||
             ![(NSString *)entry length]) {
@@ -628,7 +636,8 @@ static NSArray<NSString *> *LCUpdaterFollowNotifiedIdentifiers(void) {
         NSString *canonical =
             LCUpdaterCanonicalizedNotificationIdentifier(entry);
         if (canonical.length &&
-            ![identifiers containsObject:canonical]) {
+            ![seen containsObject:canonical]) {
+            [seen addObject:canonical];
             [identifiers addObject:canonical];
         }
     }
@@ -644,7 +653,11 @@ static void LCUpdaterRecordFollowNotifiedIdentifier(
         [LCUpdaterFollowNotifiedIdentifiers() mutableCopy];
     if (![identifiers containsObject:identifier]) {
         [identifiers addObject:identifier];
-        identifiers = [LCUpdaterIdentifiersCappedToLimit(identifiers, 500)
+        // Chronological append, tail = newest; cap above
+        // the 1000-follow store cap so a still-current
+        // followed version's mark is not evicted into a
+        // re-notify.
+        identifiers = [LCUpdaterIdentifiersCappedToLimit(identifiers, 5000)
             mutableCopy];
         [[NSUserDefaults standardUserDefaults] setObject:identifiers
             forKey:kFollowNotifiedIdentifiersKey];

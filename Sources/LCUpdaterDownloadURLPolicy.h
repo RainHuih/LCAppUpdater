@@ -59,6 +59,15 @@ FOUNDATION_EXPORT NSString *LCUpdaterDiagnosticSourceOrigin(NSURL * _Nullable ur
 /// to disk.
 FOUNDATION_EXPORT BOOL LCUpdaterURLCarriesCredentials(NSURL * _Nullable url);
 
+/// YES when one URL path segment names a credential slot
+/// (unlock / token / secret / key / auth / … in any
+/// separator/case spelling): the NEXT segment is then a
+/// credential value (/unlock/<secret>/app.ipa) and must be
+/// hashed before the path is persisted (canonical identity)
+/// or judged credential-free (resume blobs).
+FOUNDATION_EXPORT BOOL LCUpdaterPathSegmentIsCredentialKeyword(
+    NSString * _Nullable segment);
+
 /// Base URL for resolving a JSON source's relative
 /// icon/download/unlock URLs: the final response URL after
 /// redirects (a moved source's relative paths live under
@@ -125,8 +134,10 @@ FOUNDATION_EXPORT BOOL LCUpdaterHTTPRedirectAllowed(
 /// (fail closed). Non-public names and IP literals return
 /// YES without resolving: a configured LAN host is the
 /// user's own choice, and a literal was already judged
-/// by the host policy. Blocking (getaddrinfo): call off
-/// the main queue. Residual: NSURLSession re-resolves at
+/// by the host policy. Bounded blocking: resolution runs
+/// off-queue with a 3 s budget (timeout fails closed) and
+/// verdicts cache per host for 60 s; still call off the
+/// main queue. Residual: NSURLSession re-resolves at
 /// connect time, so a TTL-0 rebinding between this check
 /// and the connect cannot be pinned away with the public
 /// session API; this closes the steady-state and

@@ -175,4 +175,22 @@ LCUpdaterRangeChunkFailureAction LCUpdaterRangeChunkFailureDecide(
     BOOL responseValid,
     NSUInteger attemptsSoFar);
 
+/// Strict persisted integer: an NSNumber (never BOOL, never a
+/// numeric string) whose value is finite and integral.
+/// 2.5 / "2.5" / -0.5 must not truncate into chunk 2 / 0 —
+/// a truncated index counts a chunk complete whose bytes are
+/// still the preallocated zeros, and the assembled file then
+/// "finishes" with a hole. Returns NO (out untouched) on any
+/// other shape.
+BOOL LCUpdaterRangeStrictInteger(id _Nullable value,
+                                 int64_t * _Nullable outValue);
+
+/// Validate a persisted completed-chunk list against the plan:
+/// an array of strict integers, each in [0, planCount), no
+/// duplicates (2 and 2.0 are the same index; 2.5 is neither).
+/// Nil on any malformed entry — the caller drops the whole
+/// resume record rather than trusting a partial list.
+NSSet<NSNumber *> *_Nullable LCUpdaterRangeCompletedChunkIndices(
+    id _Nullable raw, NSUInteger planCount);
+
 NS_ASSUME_NONNULL_END

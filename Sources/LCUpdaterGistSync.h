@@ -131,6 +131,85 @@ static inline BOOL LCUpdaterGistSyncOperationSuperseded(
     return capturedGeneration != currentGeneration;
 }
 
+/// Exact sync-Gist identity from a GET /gists/:id response:
+/// the id must be the one asked for, the description exact,
+/// and the file set exactly the one sync file. A stored id
+/// reused for an ordinary Gist (or a sync Gist with a file
+/// added / description changed) is not a sync copy this
+/// engine may read, PATCH or delete. Public copies match
+/// only when `allowPublic` (merge-before-delete / listed
+/// cleanup); adoption and writes never allow them.
+static inline BOOL LCUpdaterGistSyncGistIdentityMatches(
+    NSDictionary *_Nullable gist, NSString *_Nullable expectedId,
+    NSString *_Nullable description, NSString *_Nullable fileName,
+    BOOL allowPublic) {
+    if (![gist isKindOfClass:[NSDictionary class]] ||
+        !expectedId.length || !description.length ||
+        !fileName.length) {
+        return NO;
+    }
+    id gistId = gist[@"id"];
+    id gistDescription = gist[@"description"];
+    id files = gist[@"files"];
+    id publicFlag = gist[@"public"];
+    if (![gistId isKindOfClass:[NSString class]] ||
+        ![gistId isEqualToString:expectedId] ||
+        ![gistDescription isKindOfClass:[NSString class]] ||
+        ![gistDescription isEqualToString:description] ||
+        ![files isKindOfClass:[NSDictionary class]] ||
+        [(NSDictionary *)files count] != 1 ||
+        ![(NSDictionary *)files objectForKey:fileName] ||
+        ![publicFlag isKindOfClass:[NSNumber class]]) {
+        return NO;
+    }
+    return allowPublic || ![publicFlag boolValue];
+}
+
+/// Whether a purge-rotation copy is still proven purged for
+/// a later purge: the marker must still be valid (re-opening
+/// translation, or a live translation entry re-uploaded
+/// after the marker's purge stamp, invalidates it — the
+/// copy's revision history then holds keys again and the
+/// next purge must rotate, not tombstone-PATCH).
+static inline BOOL LCUpdaterGistSyncPurgeCopyStillPurged(
+    BOOL markerValid, long long markerPurgeAt,
+    long long liveTranslationStamp) {
+    return markerValid && markerPurgeAt > 1 &&
+           liveTranslationStamp <= markerPurgeAt;
+}
+
+/// Duplicate cleanup is complete only when the listing was
+/// not truncated, the keep copy was listed in this account,
+/// every known/expected old copy was proven gone, every
+/// duplicate was merged (or already recorded merged) before
+/// deletion, and no deletion failed. A known id missing
+/// from the listing is unproven, never complete.
+static inline BOOL LCUpdaterGistSyncCleanupComplete(
+    BOOL truncated, BOOL keepListed, NSUInteger unprovenExpectedCount,
+    NSUInteger unmergedDuplicateCount, NSUInteger failedDeleteCount) {
+    return !truncated && keepListed &&
+           unprovenExpectedCount == 0 &&
+           unmergedDuplicateCount == 0 && failedDeleteCount == 0;
+}
+
+/// Account provenance from the stored GitHub account id and
+/// the token's current account id (0 = unknown/unrecorded).
+typedef NS_ENUM(NSInteger, LCUpdaterGistSyncAccountProvenance) {
+    LCUpdaterGistSyncAccountUnknown = 0,
+    LCUpdaterGistSyncAccountSame,
+    LCUpdaterGistSyncAccountDifferent,
+};
+static inline LCUpdaterGistSyncAccountProvenance
+LCUpdaterGistSyncAccountProvenanceFor(long long storedAccountId,
+                                      long long currentAccountId) {
+    if (storedAccountId <= 0 || currentAccountId <= 0) {
+        return LCUpdaterGistSyncAccountUnknown;
+    }
+    return storedAccountId == currentAccountId
+               ? LCUpdaterGistSyncAccountSame
+               : LCUpdaterGistSyncAccountDifferent;
+}
+
 @interface LCUpdaterGistSync : NSObject
 
 + (instancetype)sharedSync;

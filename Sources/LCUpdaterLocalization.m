@@ -70,6 +70,8 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Collapse": @"收起",
             @"Copied": @"已复制",
             @"Refreshed": @"已刷新",
+            @"Refresh failed": @"刷新失败",
+            @"Verifying download…": @"正在校验下载…",
             @"Restored": @"已恢复",
             @"Source deleted": @"软件源已删除",
             @"Source added": @"软件源已添加",

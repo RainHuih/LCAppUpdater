@@ -147,6 +147,29 @@ static NSString *const kSyncGistPendingCleanupKey =
 /// current password) instead of claiming an old password.
 static NSString *const kSyncGistPendingCleanupPurgeIdsKey =
     @"LCAppUpdaterSyncPendingCleanupPurgeGistIds";
+/// Per-marker cleanup proof state:
+/// {markerId: {expected: [old/duplicate ids that must be
+/// proven gone], deletable: [ids already merged into the
+/// keep copy, so a retry may delete them without decrypting
+/// them again], purgeAt: toggle stamp, purgeValid: @YES
+/// while the marker copy is still proven purged}}.
+/// A marker without info is legacy: its old copies are
+/// unknown, so cleanup can only prove what it lists/merges
+/// now and must not claim more.
+static NSString *const kSyncGistPendingCleanupInfoKey =
+    @"LCAppUpdaterSyncPendingCleanupInfo";
+/// Sync Gist ids this device has seen in its own account's
+/// listing in a cleanup/duplicate context. A known id that
+/// later disappears from the listing (file added,
+/// description changed) is unproven, not complete.
+static NSString *const kSyncGistKnownGistIdsKey =
+    @"LCAppUpdaterSyncKnownGistIds";
+/// GitHub account id (numeric) this device's sync copy
+/// belongs to, recorded when the copy is established.
+/// A token switched to another account is then detected
+/// instead of silently adopting/creating/deleting there.
+static NSString *const kSyncGistAccountIdKey =
+    @"LCAppUpdaterSyncAccountId";
 /// Set once a sync round has established local meta (or a
 /// legitimately empty configuration synced cleanly), so an
 /// empty meta store is never misread as "never synced".
@@ -239,6 +262,8 @@ static NSString *const kSyncGistMsgOldCopyRemains =
     @"The new cloud copy is in use, but an older cloud copy could not be deleted and may still open with the old password. Delete the older LCAppUpdater sync Gist in GitHub, or change the password again.";
 static NSString *const kSyncGistMsgPurgeOldCopyRemains =
     @"The purged cloud copy is in use, but an older cloud copy could not be deleted and may still contain the translation API keys you removed. Delete the older LCAppUpdater sync Gist in GitHub; Cloud Sync will keep retrying the deletion.";
+static NSString *const kSyncGistMsgDuplicateUnmerged =
+    @"Multiple cloud sync copies were found, but one could not be merged or deleted. It was left in place so its data is not lost; delete the other LCAppUpdater sync Gists in GitHub manually if they are not needed.";
 static NSString *const kSyncGistMsgDuplicateGistsKeptCurrent =
     @"Multiple cloud sync copies were found. This device keeps using its current copy and has not deleted the others, which may include a public copy. Delete the other LCAppUpdater sync Gists in GitHub, or change the sync password, reset, or delete the cloud copy to remove them.";
 // Format keys: the engine appends "\n" + detail (kind/id or the
@@ -433,6 +458,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 @property (nonatomic, strong, nullable) NSDictionary *envelope;
 @property (nonatomic, assign) BOOL notModified; // ETag 304
 @property (nonatomic, assign) BOOL notFound;    // no gist / 404
+@property (nonatomic, assign) BOOL isPublic;
 @end
 
 @implementation LCSyncRemote
@@ -487,6 +513,15 @@ didCompleteWithError:(NSError *_Nullable)error {
 @property (nonatomic, assign) NSUInteger disableGeneration;
 @property (nonatomic, assign) NSUInteger activeGeneration;
 @property (nonatomic, strong, nullable) dispatch_block_t recheckBlock;
+@property (nonatomic, copy, nullable) NSString *cachedDeviceId;
+// Duplicate copies merged by the current operation, for the
+// pending-cleanup retry that follows it (serial queue only).
+@property (nonatomic, strong, nullable)
+    NSMutableSet<NSString *> *duplicateAllowedIds;
+@property (nonatomic, strong, nullable)
+    NSMutableSet<NSString *> *duplicateExpectedIds;
+// GitHub account id verified for the current operation.
+@property (nonatomic, strong, nullable) NSNumber *verifiedAccountId;
 - (NSMutableDictionary<NSString *, NSDictionary *> *)
     collectRawValuesWithIncompleteKinds:
         (NSMutableSet<NSString *> *_Nullable)incompleteKinds
@@ -497,6 +532,45 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (NSString *_Nullable)pendingCleanupWarningMessage;
 - (BOOL)hasSyncedBefore;
 - (NSArray<NSString *> *)translationKeyHashes;
+- (void)invalidatePurgeMarkers;
+- (void)invalidatePurgeMarkerForGistId:(NSString *_Nullable)gistId;
+- (BOOL)purgeCopyStillPurgedForGistId:(NSString *_Nullable)gistId
+                         liveStamp:(long long)liveStamp;
+- (NSArray<NSString *> *)knownSyncGistIds;
+- (void)recordKnownSyncGistIds:(NSArray<NSString *> *)gistIds;
+- (void)removeKnownSyncGistIds:(NSSet<NSString *> *)gistIds;
+- (NSDictionary *)pendingCleanupInfo;
+- (void)storePendingCleanupInfo:(NSDictionary *)info;
+- (NSDictionary *_Nullable)pendingCleanupInfoForMarker:(NSString *)markerId;
+- (void)addPendingCleanupGistId:(NSString *)gistId
+                          purge:(BOOL)purge
+                        purgeAt:(long long)purgeAt
+                    expectedIds:(NSSet<NSString *> *_Nullable)expectedIds
+                   deletableIds:(NSSet<NSString *> *_Nullable)deletableIds;
+- (NSNumber *_Nullable)fetchAccountIdWithToken:(NSString *)token;
+- (LCUpdaterGistSyncAccountProvenance)accountProvenanceWithToken:
+    (NSString *)token;
+- (BOOL)fetchGist:(NSString *)gistId
+token: <redacted>
+             etag:(NSString *_Nullable)etag
+      allowPublic:(BOOL)allowPublic
+           remote:(LCSyncRemote *_Nullable *_Nullable)remote
+          message:(NSString *_Nullable *_Nullable)message;
+- (NSString *_Nullable)deleteDuplicateGistsExcept:(NSString *)keepGistId
+token: <redacted>
+                                   warningMessage:(NSString *)warningMessage
+                                      expectedIds:
+                                          (NSSet<NSString *> *_Nullable)expectedIds
+                                       allowedIds:
+                                           (NSSet<NSString *> *_Nullable)allowedIds
+                                       deletedIds:
+                                           (NSSet<NSString *> *_Nullable *_Nullable)
+                                               deletedIds;
+- (NSArray<NSDictionary *> *)entriesByPreservingFutureFieldsInMerged:
+                                  (NSArray<NSDictionary *> *)merged
+                                                         fromRemote:
+                                                             (NSArray<NSDictionary *> *_Nullable)
+                                                                 remoteEntries;
 @end
 
 @implementation LCUpdaterGistSync
@@ -632,6 +706,18 @@ didCompleteWithError:(NSError *_Nullable)error {
         } else if (included) {
             [[self defaults] removeObjectForKey:
                                  kSyncGistTranslationPurgeKey];
+            if (!wasIncluded) {
+                // Re-opening translation re-uploads the keys
+                // into the purge-rotation copy, so its
+                // revision history holds them again: any
+                // purge marker naming it no longer proves a
+                // purged copy, and the next purge must
+                // rotate instead of tombstone-PATCHing it.
+                // The pending-cleanup marker itself (and its
+                // warning) stays until the old copies are
+                // proven deleted.
+                [self invalidatePurgeMarkers];
+            }
             // Re-enabling after this device's own purge: the
             // meta record is an excluded tombstone (x/del, this
             // device) and collect would defer the untouched
@@ -1132,16 +1218,31 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// Random per-install UUID, stored in defaults. It is a merge
 /// tie-breaker only — never a hardware identifier.
 - (NSString *)deviceId {
-    NSString *stored = [[self defaults] stringForKey:kSyncGistDeviceIdKey];
-    if (stored.length && stored.length <= LCUpdaterSyncMaxDeviceIDLength &&
-        [stored rangeOfCharacterFromSet:
-                    [NSCharacterSet controlCharacterSet]].location ==
-            NSNotFound) {
-        return stored;
+    // Atomic read/generate/write: collect, apply and meta
+    // run on different queues, and two threads minting
+    // different ids in one operation would split the merge
+    // tie-breaker (and the meta device) for one install.
+    @synchronized (_stateLock) {
+        if (_cachedDeviceId.length) {
+            return _cachedDeviceId;
+        }
+        NSString *stored =
+            [[self defaults] stringForKey:kSyncGistDeviceIdKey];
+        if (stored.length &&
+            stored.length <= LCUpdaterSyncMaxDeviceIDLength &&
+            [stored rangeOfCharacterFromSet:
+                        [NSCharacterSet controlCharacterSet]].location ==
+                NSNotFound) {
+            _cachedDeviceId = stored;
+            return stored;
+        }
+        NSString *generated =
+            [NSUUID UUID].UUIDString.lowercaseString;
+        _cachedDeviceId = generated;
+        [self setDefaultsObject:generated
+                         forKey:kSyncGistDeviceIdKey];
+        return generated;
     }
-    NSString *generated = [NSUUID UUID].UUIDString.lowercaseString;
-    [self setDefaultsObject:generated forKey:kSyncGistDeviceIdKey];
-    return generated;
 }
 
 - (NSString *)shortDeviceId {
@@ -1599,6 +1700,23 @@ didCompleteWithError:(NSError *_Nullable)error {
 
     if ([collectIncluded containsObject:LCUpdaterSyncKindUIPrefs] ||
         includeExcludedLayers) {
+        // A stored enum this build does not know (future
+        // device, then downgrade) must not normalize to the
+        // default and push over the future choice: the layer
+        // is incomplete here, so the cloud copy rides
+        // through untouched until the user picks a known
+        // value in this build or upgrades.
+        NSDictionary *rawPrefs = @{
+            @"entryMode" : [defaults
+                stringForKey:LCUpdaterEntryModeDefaultsKey] ?: @"",
+            @"browseLayout" : [defaults
+                stringForKey:LCUpdaterBrowseLayoutDefaultsKey] ?: @"",
+            @"browseSort" : [defaults
+                stringForKey:LCUpdaterBrowseSortDefaultsKey] ?: @"",
+        };
+        if (LCUpdaterSyncUIPrefsValueHasUnknownEnum(rawPrefs)) {
+            [incompleteKinds addObject:LCUpdaterSyncKindUIPrefs];
+        } else {
         NSMutableDictionary *prefs = [NSMutableDictionary dictionary];
         NSString *language =
             [defaults stringForKey:LCUpdaterLanguageDefaultsKey];
@@ -1635,6 +1753,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         if (prefs.count) {
             add(LCUpdaterSyncKindUIPrefs, @"uiPrefs", prefs);
+        }
         }
     }
     return values;
@@ -2573,7 +2692,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                   liveByKind[LCUpdaterSyncKindTranslation]
                         tombstoned:NO];
     }
-    if ([included containsObject:LCUpdaterSyncKindUIPrefs]) {
+    if ([included containsObject:LCUpdaterSyncKindUIPrefs] &&
+        ![incompleteKinds containsObject:LCUpdaterSyncKindUIPrefs]) {
         [self applyUIPrefsEntries:liveByKind[LCUpdaterSyncKindUIPrefs] ?: @[]
                        tombstoned:[tombstoneKeys containsObject:
                                        LCEntryKey(LCUpdaterSyncKindUIPrefs,
@@ -2640,6 +2760,20 @@ didCompleteWithError:(NSError *_Nullable)error {
         return; // No cloud translation state; keep local as-is.
     }
     NSString *provider = LCSyncSafeString(value[@"provider"]);
+    if (value &&
+        LCUpdaterSyncTranslationValueHasUnknownProvider(
+            value, LCUpdaterTranslationProviders())) {
+        // Future provider (selected or in `providers`):
+        // applying as a known provider would clear the known
+        // providers' keys/models, and the next collect would
+        // push that degraded blob over the future provider's
+        // key/model. Keep the whole local layer; post-apply
+        // verification flags the mismatch and collect defers
+        // to the cloud copy instead of degrading it.
+        LCUpdaterLog(@"Cloud Sync translation provider unknown; "
+                     @"layer skipped, local keys preserved");
+        return;
+    }
     if (![LCUpdaterTranslationProviders() containsObject:provider ?: @""]) {
         provider = @"openai";
     }
@@ -2727,8 +2861,10 @@ didCompleteWithError:(NSError *_Nullable)error {
                                     : nil
                          forKey:LCUpdaterLanguageDefaultsKey];
     }
-    if (!value[@"entryMode"] ||
-        LCSyncSafeString(value[@"entryMode"])) {
+    if ((!value[@"entryMode"] ||
+         LCSyncSafeString(value[@"entryMode"])) &&
+        !LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+            @{@"entryMode" : value[@"entryMode"] ?: @""})) {
         NSString *entryMode = LCSyncSafeString(value[@"entryMode"]);
         if (entryMode.length) {
             LCUpdaterEntryModeSet(
@@ -2738,8 +2874,10 @@ didCompleteWithError:(NSError *_Nullable)error {
                              forKey:LCUpdaterEntryModeDefaultsKey];
         }
     }
-    if (!value[@"browseLayout"] ||
-        LCSyncSafeString(value[@"browseLayout"])) {
+    if ((!value[@"browseLayout"] ||
+         LCSyncSafeString(value[@"browseLayout"])) &&
+        !LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+            @{@"browseLayout" : value[@"browseLayout"] ?: @""})) {
         NSString *layout = LCSyncSafeString(value[@"browseLayout"]);
         [self setDefaultsObject:layout.length
                                     ? LCUpdaterBrowseLayoutStoredValue(
@@ -2748,8 +2886,10 @@ didCompleteWithError:(NSError *_Nullable)error {
                                     : nil
                          forKey:LCUpdaterBrowseLayoutDefaultsKey];
     }
-    if (!value[@"browseSort"] ||
-        LCSyncSafeString(value[@"browseSort"])) {
+    if ((!value[@"browseSort"] ||
+         LCSyncSafeString(value[@"browseSort"])) &&
+        !LCUpdaterSyncUIPrefsValueHasUnknownEnum(
+            @{@"browseSort" : value[@"browseSort"] ?: @""})) {
         NSString *sort = LCSyncSafeString(value[@"browseSort"]);
         [self setDefaultsObject:sort.length
                                     ? LCUpdaterBrowseSortStoredValue(
@@ -2777,6 +2917,110 @@ didCompleteWithError:(NSError *_Nullable)error {
         [self setDefaultsObject:nil
                          forKey:LCUpdaterAppArchiveKeepCountDefaultsKey];
     }
+}
+
+/// Graft future singleton fields from `remoteEntries` onto the
+/// merged winners: unknown top-level fields, unknown
+/// translation providers, and unknown per-provider fields
+/// ride through a local edit of the blob instead of being
+/// dropped by this build's collect reconstruction and pushed
+/// away. The selected provider / known enum values are NOT
+/// grafted: a newer local choice legitimately wins those
+/// under last-writer-wins; apply-side skipping is what stops
+/// an older build degrading a newer remote choice.
+- (NSArray<NSDictionary *> *)entriesByPreservingFutureFieldsInMerged:
+                                  (NSArray<NSDictionary *> *)merged
+                                                         fromRemote:
+                                                             (NSArray<NSDictionary *> *)
+                                                                 remoteEntries {
+    if (!merged.count || !remoteEntries.count) {
+        return merged;
+    }
+    NSMutableDictionary<NSString *, NSDictionary *> *remoteByKey =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in remoteEntries) {
+        if (![entry[@"deleted"] boolValue]) {
+            remoteByKey[LCEntryKey(entry[@"kind"], entry[@"id"])] =
+                entry;
+        }
+    }
+    NSMutableArray<NSDictionary *> *result =
+        [NSMutableArray arrayWithCapacity:merged.count];
+    for (NSDictionary *entry in merged) {
+        NSString *kind = entry[@"kind"];
+        NSDictionary *remote =
+            remoteByKey[LCEntryKey(kind, entry[@"id"])];
+        NSDictionary *value = LCSyncSafeDictionary(entry[@"value"]);
+        NSDictionary *remoteValue =
+            LCSyncSafeDictionary(remote[@"value"]);
+        if ([entry[@"deleted"] boolValue] || !value || !remoteValue ||
+            (![kind isEqualToString:LCUpdaterSyncKindTranslation] &&
+             ![kind isEqualToString:LCUpdaterSyncKindUIPrefs])) {
+            [result addObject:entry];
+            continue;
+        }
+        NSSet<NSString *> *knownKeys =
+            [kind isEqualToString:LCUpdaterSyncKindTranslation]
+                ? [NSSet setWithArray:@[
+                      @"enabled", @"provider", @"baseURL",
+                      @"providers",
+                  ]]
+                : [NSSet setWithArray:@[
+                      @"language", @"entryMode", @"browseLayout",
+                      @"browseSort", @"sourceDetailSort",
+                      @"archiveKeep",
+                  ]];
+        NSMutableDictionary *grafted =
+            [LCUpdaterSyncValueByPreservingUnknownFields(
+                value, remoteValue, knownKeys) mutableCopy];
+        if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
+            NSDictionary *providers =
+                LCSyncSafeDictionary(grafted[@"providers"]);
+            NSDictionary *remoteProviders =
+                LCSyncSafeDictionary(remoteValue[@"providers"]);
+            if (remoteProviders) {
+                NSMutableDictionary *mergedProviders =
+                    [NSMutableDictionary dictionary];
+                if (providers) {
+                    [mergedProviders addEntriesFromDictionary:providers];
+                }
+                for (NSString *provider in remoteProviders) {
+                    NSDictionary *remoteEntry =
+                        LCSyncSafeDictionary(remoteProviders[provider]);
+                    if (!remoteEntry) {
+                        continue;
+                    }
+                    if (!mergedProviders[provider]) {
+                        // Unknown provider (or a known one this
+                        // device cleared): preserve the whole
+                        // entry only for unknown providers; a
+                        // cleared known provider stays cleared.
+                        if (![LCUpdaterTranslationProviders()
+                                containsObject:provider]) {
+                            mergedProviders[provider] = remoteEntry;
+                        }
+                        continue;
+                    }
+                    mergedProviders[provider] =
+                        LCUpdaterSyncValueByPreservingUnknownFields(
+                            LCSyncSafeDictionary(
+                                mergedProviders[provider]),
+                            remoteEntry,
+                            [NSSet setWithArray:@[ @"apiKey", @"model" ]]);
+                }
+                grafted[@"providers"] = [mergedProviders copy];
+            }
+        }
+        if ([LCCanonicalJSONString(grafted)
+                isEqualToString:LCCanonicalJSONString(value) ?: @""]) {
+            [result addObject:entry];
+        } else {
+            NSMutableDictionary *copy = [entry mutableCopy];
+            copy[@"value"] = [grafted copy];
+            [result addObject:[copy copy]];
+        }
+    }
+    return [result copy];
 }
 
 /// Capture the excluded-layer baseline (x/lh/e) for layers this
@@ -3418,7 +3662,8 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     LCUpdaterSyncMergeResult *result =
         LCUpdaterSyncMergeEntries(adjusted, merged, [NSDate date]);
-    return result.entries;
+    return [self entriesByPreservingFutureFieldsInMerged:result.entries
+                                              fromRemote:merged];
 }
 
 - (NSArray<NSDictionary *> *)
@@ -3433,11 +3678,14 @@ didCompleteWithError:(NSError *_Nullable)error {
                                              genuineDirty:NULL
                                           genuineKeys:nil
                                           incompleteKinds:incomplete];
-    LCUpdaterSyncMergeResult *afterResult =
+    LCUpdaterSyncMergeResult *afterMerge =
         LCUpdaterSyncMergeEntries(after, final, [NSDate date]);
-    if (![LCCanonicalJSONString(afterResult.entries)
+    NSArray<NSDictionary *> *afterEntries =
+        [self entriesByPreservingFutureFieldsInMerged:afterMerge.entries
+                                           fromRemote:final];
+    if (![LCCanonicalJSONString(afterEntries)
             isEqualToString:LCCanonicalJSONString(final) ?: @""]) {
-        return afterResult.entries;
+        return afterEntries;
     }
     return final;
 }
@@ -3625,19 +3873,113 @@ didCompleteWithError:(NSError *_Nullable)error {
                                              error:NULL];
 }
 
+#pragma mark Known copies / account provenance
+
+- (NSArray<NSString *> *)knownSyncGistIds {
+    NSArray<NSString *> *ids =
+        LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+            [[self defaults] objectForKey:kSyncGistKnownGistIdsKey]);
+    NSMutableArray<NSString *> *valid = [NSMutableArray array];
+    for (NSString *gistId in ids) {
+        if (LCIsValidGistId(gistId)) {
+            [valid addObject:gistId];
+        }
+    }
+    return [valid copy];
+}
+
+- (void)recordKnownSyncGistIds:(NSArray<NSString *> *)gistIds {
+    NSMutableArray<NSString *> *known =
+        [[self knownSyncGistIds] mutableCopy];
+    for (NSString *gistId in gistIds ?: @[]) {
+        if (LCIsValidGistId(gistId) &&
+            ![known containsObject:gistId]) {
+            [known addObject:gistId];
+        }
+    }
+    // Bound the record; dropping the oldest ids only weakens
+    // the unproven-cleanup warning, never deletes anything.
+    while (known.count > 200) {
+        [known removeObjectAtIndex:0];
+    }
+    [self setDefaultsObject:known.count ? [known copy] : nil
+                     forKey:kSyncGistKnownGistIdsKey];
+}
+
+- (void)removeKnownSyncGistIds:(NSSet<NSString *> *)gistIds {
+    if (!gistIds.count) {
+        return;
+    }
+    NSArray<NSString *> *remaining =
+        LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+            [self knownSyncGistIds], gistIds);
+    [self setDefaultsObject:remaining.count ? remaining : nil
+                     forKey:kSyncGistKnownGistIdsKey];
+}
+
+- (NSNumber *_Nullable)storedAccountId {
+    NSNumber *stored =
+        [[self defaults] objectForKey:kSyncGistAccountIdKey];
+    return [stored isKindOfClass:[NSNumber class]] &&
+                   !LCIsBoolNumber(stored) &&
+                   stored.longLongValue > 0
+               ? stored
+               : nil;
+}
+
+/// The token's GitHub account id, or nil when it cannot be
+/// proven (network, scope, malformed response). Unknown is
+/// never treated as "same account" by destructive paths.
+- (NSNumber *_Nullable)fetchAccountIdWithToken:(NSString *)token {
+    LCSyncHTTPResult *result = [self
+        performRequest:[self requestWithMethod:@"GET"
+                                          path:@"/user"
+token: <redacted>
+                                          body:nil
+                                          etag:nil]];
+    if (result.status != 200) {
+        return nil;
+    }
+    NSDictionary *user =
+        LCSyncSafeDictionary([self jsonObjectFromResult:result]);
+    NSNumber *accountId =
+        [user[@"id"] isKindOfClass:[NSNumber class]] ? user[@"id"]
+                                                     : nil;
+    if (!accountId || LCIsBoolNumber(accountId) ||
+        accountId.longLongValue <= 0 ||
+        !LCSyncSafeString(user[@"login"]).length) {
+        return nil;
+    }
+    _verifiedAccountId = accountId;
+    return accountId;
+}
+
+- (LCUpdaterGistSyncAccountProvenance)accountProvenanceWithToken:
+    (NSString *)token {
+    NSNumber *stored = [self storedAccountId];
+    NSNumber *current = [self fetchAccountIdWithToken:token];
+    return LCUpdaterGistSyncAccountProvenanceFor(
+        stored.longLongValue, current.longLongValue);
+}
+
 /// List every sync-copy candidate in the account: private and
 /// public Gists carrying exactly the sync file and the exact
 /// sync description.
 /// Public copies are listed only so password change / reset /
-/// delete can remove them; they are never adopted, read or
-/// written. *truncated is YES when the page cap was hit with a
-/// full last page, so absence (or a complete duplicate list)
-/// cannot be proven from the result.
+/// delete can merge and remove them; they are never adopted
+/// or written. *truncated is YES when the page cap was hit
+/// with a full last page, so absence (or a complete
+/// duplicate list) cannot be proven from the result.
+/// `recordKnown` records the listed ids as known copies of
+/// this lineage (cleanup/duplicate contexts only: listing
+/// another account during a cancelled enable must not
+/// contaminate the known set).
 - (BOOL)listSyncGistCandidatesWithToken:(NSString *)token
                              candidates:
                                  (NSArray<NSDictionary *> *_Nullable *_Nullable)
                                      candidates
                               truncated:(BOOL *_Nullable)truncated
+                            recordKnown:(BOOL)recordKnown
                                 message:
                                     (NSString *_Nullable *_Nullable)message {
     NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
@@ -3649,7 +3991,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         LCSyncHTTPResult *result = [self
             performRequest:[self requestWithMethod:@"GET"
                                               path:path
-                                             token:token
+token: <redacted>
                                               body:nil
                                               etag:nil]];
         if (result.status != 200) {
@@ -3669,16 +4011,13 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         for (id item in gists) {
             NSDictionary *gist = LCSyncSafeDictionary(item);
-            NSDictionary *files = LCSyncSafeDictionary(gist[@"files"]);
-            NSString *description = LCSyncSafeString(gist[@"description"]);
             NSString *candidate = LCSyncSafeString(gist[@"id"]);
-            // Exact description + sole file: substring match
-            // deleted user backups/forks carrying extra files.
-            if (files.count == 1 && files[kSyncGistGistFileName] &&
-                [description isEqualToString:
-                    kSyncGistGistDescription] &&
-                LCIsValidGistId(candidate) &&
-                [gist[@"public"] isKindOfClass:[NSNumber class]]) {
+            // Exact identity: substring match deleted user
+            // backups/forks carrying extra files.
+            if (LCIsValidGistId(candidate) &&
+                LCUpdaterGistSyncGistIdentityMatches(
+                    gist, candidate, kSyncGistGistDescription,
+                    kSyncGistGistFileName, YES)) {
                 [found addObject:@{
                     @"id" : candidate,
                     @"updated" : LCSyncSafeString(gist[@"updated_at"]) ?: @"",
@@ -3693,6 +4032,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             hitCap = YES;
         }
     }
+    if (recordKnown) {
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
+        for (NSDictionary *candidate in found) {
+            [ids addObject:candidate[@"id"]];
+        }
+        [self recordKnownSyncGistIds:ids];
+    }
     if (candidates) {
         *candidates = found;
     }
@@ -3702,16 +4048,31 @@ didCompleteWithError:(NSError *_Nullable)error {
     return YES;
 }
 
+- (BOOL)listSyncGistCandidatesWithToken:(NSString *)token
+                             candidates:
+                                 (NSArray<NSDictionary *> *_Nullable *_Nullable)
+                                     candidates
+                              truncated:(BOOL *_Nullable)truncated
+                                message:
+                                    (NSString *_Nullable *_Nullable)message {
+    return [self listSyncGistCandidatesWithToken:token
+                                      candidates:candidates
+                                       truncated:truncated
+                                     recordKnown:NO
+                                         message:message];
+}
+
 /// Find the sync Gist by listing the account's Gists. Returns YES
 /// with *gistId nil when none exists yet. Only private Gists
 /// count. Duplicates (two devices created one each before either
 /// stored the id) resolve deterministically to the most recently
 /// updated, ties by smallest id, and set duplicateGistsFound so
 /// the caller can warn; the loser is left untouched until a
-/// password change, reset or delete removes it. A public copy
-/// also sets the warning. When the list is truncated and no
-/// private copy was seen, absence is unproven: fail instead of
-/// letting the caller create yet another copy.
+/// password change, reset, purge or delete merges and removes
+/// it. A public copy also sets the warning. When the list is
+/// truncated and no private copy was seen, absence is
+/// unproven: fail instead of letting the caller create yet
+/// another copy.
 - (BOOL)findGistIdWithToken:(NSString *)token
                      gistId:(NSString *_Nullable *_Nullable)gistId
                     message:(NSString *_Nullable *_Nullable)message {
@@ -3774,48 +4135,124 @@ didCompleteWithError:(NSError *_Nullable)error {
     return YES;
 }
 
-/// Delete one Gist by id from the token's account. A 404 is
-/// success here: the id came from this account's own listing (or
-/// was just verified there), so gone means gone.
-- (BOOL)deleteGistDirect:(NSString *)gistId
-                   token:(NSString *)token
-                 message:(NSString *_Nullable *_Nullable)message {
+/// Probe one Gist's identity without reading its envelope:
+/// 200 = exact sync identity (public only when
+/// `allowPublic`), 404 = not visible to this token, anything
+/// else = unproven. A public Gist fetched by id proves
+/// nothing about ownership, so public identity counts only
+/// with listing proof (`allowPublic` from a candidate list
+/// of this account).
+- (NSInteger)probeGistIdentity:(NSString *)gistId
+token: <redacted>
+                   allowPublic:(BOOL)allowPublic {
+    NSString *path = [@"/gists/" stringByAppendingString:gistId];
+    LCSyncHTTPResult *probe = [self
+        performRequest:[self requestWithMethod:@"GET"
+                                          path:path
+token: <redacted>
+                                          body:nil
+                                          etag:nil]];
+    if (probe.status == 404) {
+        return 404;
+    }
+    if (probe.status != 200) {
+        return probe.status ?: 0;
+    }
+    NSDictionary *gist =
+        LCSyncSafeDictionary([self jsonObjectFromResult:probe]);
+    return LCUpdaterGistSyncGistIdentityMatches(
+               gist, gistId, kSyncGistGistDescription,
+               kSyncGistGistFileName, allowPublic)
+               ? 200
+               : 422;
+}
+
+/// Delete one Gist only after proving it is a sync copy:
+/// exact id/description/file set on a fresh probe, private
+/// (or public with listing proof from this account). A
+/// stored id reused for an ordinary private Gist, a sync
+/// Gist with a file added or description changed, and a
+/// public copy owned by another account are all left
+/// untouched. A 404 is proven gone only with listing proof
+/// (the id was in this account's own listing); without it,
+/// 404 cannot distinguish deleted from wrong account.
+- (BOOL)deleteVerifiedGistId:(NSString *)gistId
+token: <redacted>
+               listedProof:(BOOL)listedProof
+                   message:(NSString *_Nullable *_Nullable)message {
+    NSInteger probe = [self probeGistIdentity:gistId
+token: <redacted>
+                                  allowPublic:listedProof];
+    if (probe == 404) {
+        if (listedProof) {
+            return YES;
+        }
+        if (message) {
+            *message = kSyncGistMsgCloudNotFound;
+        }
+        return NO;
+    }
+    if (probe != 200) {
+        if (message) {
+            *message = probe == 422 ? kSyncGistMsgRemoteInvalid
+                                    : kSyncGistMsgGistPermission;
+        }
+        return NO;
+    }
     NSString *path = [@"/gists/" stringByAppendingString:gistId];
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:@"DELETE"
                                           path:path
-                                         token:token
+token: <redacted>
                                           body:nil
                                           etag:nil]];
-    if (result.status == 204 || result.status == 404) {
+    if (result.status == 204) {
         return YES;
     }
     if (message) {
-        *message = [self messageForResult:result write:YES];
+        // It existed with exact identity at probe time, so a
+        // 404 here is a permission/account problem, not
+        // "already gone".
+        *message = result.status == 404
+                       ? kSyncGistMsgGistPermission
+                       : [self messageForResult:result write:YES];
     }
     return NO;
 }
 
-/// Remove every sync copy except `keepGistId`, public copies
-/// included. Password change and reset write the new envelope to
-/// a fresh Gist first (see the design notes: PATCHing the old
-/// Gist would keep the old ciphertext in its revision history),
-/// persist its id, and then call this to delete the old Gist and
-/// duplicates; a copy left behind would stay decryptable with
-/// the old password (translation keys included), so they are
-/// deleted, not merely warned about. Returns nil when every
-/// other copy is gone, or the old-copy-remains warning when
-/// listing or a deletion failed (the new copy is already in use
-/// by then, so the caller surfaces this as a warning, not a
-/// failure that invites retrying the whole password change).
+/// Remove sync copies except `keepGistId`, but only copies
+/// in `allowedIds`: duplicates the caller already merged
+/// into the keep copy, or recorded as merged by the
+/// rotation that created the keep copy. An unmerged
+/// duplicate (including a manual backup with the same
+/// description that this build cannot decrypt/merge) is
+/// left in place and cleanup reports incomplete instead of
+/// deleting its unique entries. `expectedIds` plus every
+/// known copy id must be proven gone: a known id missing
+/// from the listing (file added, description changed,
+/// another account) is probed, and anything but a proven
+/// deletion / proven-gone keeps cleanup incomplete and the
+/// marker/warning pinned. The keep copy itself must be
+/// listed in this account for cleanup to complete.
 - (NSString *_Nullable)deleteDuplicateGistsExcept:(NSString *)keepGistId
-                                            token:(NSString *)token
+token: <redacted>
                                    warningMessage:(NSString *)warningMessage
+                                      expectedIds:
+                                          (NSSet<NSString *> *)expectedIds
+                                       allowedIds:
+                                           (NSSet<NSString *> *)allowedIds
                                        deletedIds:
                                            (NSSet<NSString *> *_Nullable *_Nullable)
                                                deletedIds {
     if (deletedIds) {
         *deletedIds = nil;
+    }
+    if ([self accountProvenanceWithToken:token] ==
+        LCUpdaterGistSyncAccountDifferent) {
+        LCUpdaterLog(@"Cloud Sync duplicate cleanup: token account "
+                     @"differs from the sync account; nothing deleted");
+        _duplicateGistsFound = YES;
+        return warningMessage;
     }
     NSArray<NSDictionary *> *candidates = nil;
     BOOL truncated = NO;
@@ -3823,56 +4260,117 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (![self listSyncGistCandidatesWithToken:token
                                     candidates:&candidates
                                      truncated:&truncated
+                                   recordKnown:YES
                                        message:&failure]) {
         LCUpdaterLog(@"Cloud Sync duplicate cleanup could not list "
                      @"Gists: %@",
                      failure ?: kSyncGistMsgGeneric);
         return warningMessage;
     }
-    BOOL complete = !truncated;
+    NSMutableSet<NSString *> *candidateIds = [NSMutableSet set];
+    for (NSDictionary *candidate in candidates) {
+        [candidateIds addObject:candidate[@"id"]];
+    }
+    BOOL keepListed = [candidateIds containsObject:keepGistId ?: @""];
+    NSMutableSet<NSString *> *expected = [NSMutableSet set];
+    [expected unionSet:expectedIds ?: [NSSet set]];
+    [expected addObjectsFromArray:[self knownSyncGistIds]];
+    [expected removeObject:keepGistId ?: @""];
+    NSSet<NSString *> *allowed = allowedIds ?: [NSSet set];
     NSMutableSet<NSString *> *deleted = [NSMutableSet set];
+    NSUInteger unmerged = 0;
+    NSUInteger failedDeletes = 0;
     for (NSString *candidateId in
          LCUpdaterSyncGistIdsToDeleteAfterRotation(candidates,
                                                    keepGistId)) {
-        if ([self deleteGistDirect:candidateId
-                              token:token
-                            message:&failure]) {
-            // 204, or 404 for an id from this account's own
-            // listing: that copy is proven gone.
+        if (![allowed containsObject:candidateId]) {
+            unmerged++;
+            LCUpdaterLog(@"Cloud Sync duplicate Gist left in place: "
+                         @"not merged into the current copy");
+            continue;
+        }
+        if ([self deleteVerifiedGistId:candidateId
+token: <redacted>
+                           listedProof:YES
+                               message:&failure]) {
             [deleted addObject:candidateId];
         } else {
-            complete = NO;
+            failedDeletes++;
             LCUpdaterLog(@"Cloud Sync duplicate Gist delete failed: %@",
                          failure ?: kSyncGistMsgGeneric);
         }
     }
+    // Known/expected copies the listing did not show: the
+    // old envelope may still sit in their revision history
+    // under a changed description or an added file. Probe
+    // each; only a proven deletion or a 404 with the keep
+    // copy listed in this account (same lineage, recorded
+    // expected id) proves it gone.
+    NSUInteger unproven = 0;
+    for (NSString *expectedId in expected) {
+        if ([candidateIds containsObject:expectedId] ||
+            [deleted containsObject:expectedId]) {
+            continue;
+        }
+        if (!LCIsValidGistId(expectedId)) {
+            unproven++;
+            continue;
+        }
+        NSInteger probe = [self probeGistIdentity:expectedId
+token: <redacted>
+                                      allowPublic:NO];
+        if (probe == 404 && keepListed && !truncated) {
+            [deleted addObject:expectedId];
+        } else if (probe == 200 &&
+                   [allowed containsObject:expectedId] &&
+                   [self deleteVerifiedGistId:expectedId
+token: <redacted>
+                                  listedProof:NO
+                                      message:&failure]) {
+            [deleted addObject:expectedId];
+        } else {
+            unproven++;
+            LCUpdaterLog(@"Cloud Sync known old copy not proven "
+                         @"deleted (probe %ld); cleanup incomplete",
+                         (long)probe);
+        }
+    }
+    [self removeKnownSyncGistIds:deleted];
     if (deletedIds) {
         *deletedIds = [deleted copy];
     }
-    if (complete) {
+    if (LCUpdaterGistSyncCleanupComplete(truncated, keepListed,
+                                         unproven, unmerged,
+                                         failedDeletes)) {
         _duplicateGistsFound = NO;
         _publicGistsFound = NO;
         _duplicateKeptCurrentFound = NO;
         return nil;
     }
     _duplicateGistsFound = YES;
-    return warningMessage;
+    return unmerged ? kSyncGistMsgDuplicateUnmerged
+                    : warningMessage;
 }
 
 /// Fetch one Gist, optionally conditional on the stored ETag.
 /// 404 is reported as notFound, not an error: the copy may have
 /// been deleted on another device or the token may now belong
-/// to a different account.
+/// to a different account. The response identity is verified
+/// exactly (id, description, sole sync file, private unless
+/// `allowPublic` for merge-before-delete): a stored id
+/// pointing at an ordinary Gist, or a sync Gist with a file
+/// added / description changed, is never read as the copy.
 - (BOOL)fetchGist:(NSString *)gistId
-            token:(NSString *)token
+token: <redacted>
              etag:(NSString *_Nullable)etag
+      allowPublic:(BOOL)allowPublic
            remote:(LCSyncRemote *_Nullable *_Nullable)remote
           message:(NSString *_Nullable *_Nullable)message {
     NSString *path = [@"/gists/" stringByAppendingString:gistId];
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:@"GET"
                                           path:path
-                                         token:token
+token: <redacted>
                                           body:nil
                                           etag:etag]];
     LCSyncRemote *fetched = [[LCSyncRemote alloc] init];
@@ -3899,20 +4397,21 @@ didCompleteWithError:(NSError *_Nullable)error {
         return NO;
     }
     NSDictionary *gist = LCSyncSafeDictionary([self jsonObjectFromResult:result]);
-    if (gist && !([gist[@"public"] isKindOfClass:[NSNumber class]] &&
-                  ![gist[@"public"] boolValue])) {
-        // Never read from or write to a public copy, even when
-        // the stored id points at one (or was made public after
-        // it was stored). Private must be explicit, as in the
-        // candidate listing.
+    if (!LCUpdaterGistSyncGistIdentityMatches(
+            gist, gistId, kSyncGistGistDescription,
+            kSyncGistGistFileName, allowPublic)) {
         if (message) {
-            *message = kSyncGistMsgPublicGist;
+            BOOL publicExact = LCUpdaterGistSyncGistIdentityMatches(
+                gist, gistId, kSyncGistGistDescription,
+                kSyncGistGistFileName, YES);
+            *message = publicExact ? kSyncGistMsgPublicGist
+                                   : kSyncGistMsgRemoteInvalid;
         }
         return NO;
     }
     NSDictionary *file =
         LCSyncSafeDictionary(LCSyncSafeDictionary(gist[@"files"])[kSyncGistGistFileName]);
-    if (!gist || !file) {
+    if (!file) {
         if (message) {
             *message = kSyncGistMsgRemoteInvalid;
         }
@@ -3948,10 +4447,24 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     fetched.envelope = envelope;
     fetched.etag = result.etag;
+    fetched.isPublic = [gist[@"public"] boolValue];
     if (remote) {
         *remote = fetched;
     }
     return YES;
+}
+
+- (BOOL)fetchGist:(NSString *)gistId
+token: <redacted>
+             etag:(NSString *_Nullable)etag
+           remote:(LCSyncRemote *_Nullable *_Nullable)remote
+          message:(NSString *_Nullable *_Nullable)message {
+    return [self fetchGist:gistId
+token: <redacted>
+                      etag:etag
+               allowPublic:NO
+                    remote:remote
+                   message:message];
 }
 
 /// Resolve and fetch the cloud copy: the stored Gist id when
@@ -3978,7 +4491,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     LCSyncRemote *fetched = nil;
     if (![self fetchGist:gistId
-                   token:token
+token: <redacted>
                     etag:etag
                   remote:&fetched
                  message:message]) {
@@ -4004,16 +4517,19 @@ didCompleteWithError:(NSError *_Nullable)error {
         return YES;
     }
     return [self fetchGist:foundId
-                     token:token
+token: <redacted>
                       etag:nil
                     remote:remote
                    message:message];
 }
 
 /// Create (gistId nil) or PATCH the sync Gist with an encrypted
-/// envelope. Outputs the resulting id and ETag.
+/// envelope. Outputs the resulting id and ETag. The response
+/// identity is verified exactly: a PATCH answer naming a
+/// different id, a changed description/file set, or a public
+/// copy is never certified as the sync copy.
 - (BOOL)pushEnvelope:(NSDictionary *)envelope
-               token:(NSString *)token
+token: <redacted>
               gistId:(NSString *_Nullable)gistId
            outGistId:(NSString *_Nullable *_Nullable)outGistId
              outETag:(NSString *_Nullable *_Nullable)outETag
@@ -4044,7 +4560,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     LCSyncHTTPResult *result = [self
         performRequest:[self requestWithMethod:creating ? @"POST" : @"PATCH"
                                           path:path
-                                         token:token
+token: <redacted>
                                           body:body
                                           etag:nil]];
     if (!creating && result.status == 404) {
@@ -4065,20 +4581,24 @@ didCompleteWithError:(NSError *_Nullable)error {
         return NO;
     }
     NSDictionary *gist = LCSyncSafeDictionary([self jsonObjectFromResult:result]);
-    if (!([gist[@"public"] isKindOfClass:[NSNumber class]] &&
-          ![gist[@"public"] boolValue])) {
-        if (message) {
-            *message = kSyncGistMsgPublicGist;
-        }
-        return NO;
-    }
     NSString *resultId = LCSyncSafeString(gist[@"id"]);
-    if (!LCIsValidGistId(resultId)) {
-        resultId = gistId;
-    }
-    if (!LCIsValidGistId(resultId)) {
+    if (!LCIsValidGistId(resultId) ||
+        (!creating && ![resultId isEqualToString:gistId]) ||
+        !LCUpdaterGistSyncGistIdentityMatches(
+            gist, resultId, kSyncGistGistDescription,
+            kSyncGistGistFileName, NO)) {
+        // The write may have landed under the reported id;
+        // surface it so rotation can track the orphan instead
+        // of certifying an unverified identity.
+        if (outGistId && LCIsValidGistId(resultId)) {
+            *outGistId = resultId;
+        }
         if (message) {
-            *message = kSyncGistMsgGeneric;
+            BOOL publicExact = LCUpdaterGistSyncGistIdentityMatches(
+                gist, resultId ?: @"", kSyncGistGistDescription,
+                kSyncGistGistFileName, YES);
+            *message = publicExact ? kSyncGistMsgPublicGist
+                                   : kSyncGistMsgRemoteInvalid;
         }
         return NO;
     }
@@ -4091,65 +4611,17 @@ didCompleteWithError:(NSError *_Nullable)error {
     return YES;
 }
 
+/// Delete the stored copy by id, identity-verified. A 404
+/// probe is NOT success: it cannot distinguish "already
+/// gone" from "wrong account / missing scope", and a public
+/// copy fetched by id proves nothing about ownership.
 - (BOOL)deleteGist:(NSString *)gistId
-                     token:(NSString *)token
+token: <redacted>
                     message:(NSString *_Nullable *_Nullable)message {
-    // A DELETE 404 alone cannot distinguish "already gone" from
-    // "wrong account / missing scope", and reporting success for
-    // the latter would strand the cloud copy while the UI says
-    // it was deleted. Probe first, and cross-check with a list
-    // search when the probe cannot see it.
-    NSString *path = [@"/gists/" stringByAppendingString:gistId];
-    LCSyncHTTPResult *probe = [self
-        performRequest:[self requestWithMethod:@"GET"
-                                          path:path
-                                          token:token
-                                          body:nil
-                                          etag:nil]];
-    if (probe.status == 404) {
-        NSString *foundId = nil;
-        NSString *findFailure = nil;
-        if (![self findGistIdWithToken:token
-                                gistId:&foundId
-                               message:&findFailure]) {
-            if (message) {
-                *message = findFailure ?: kSyncGistMsgGistPermission;
-            }
-            return NO;
-        }
-        if (foundId) {
-            // A sync copy exists in this account but the stored
-            // id is not deletable from here: not a success.
-            if (message) {
-                *message = kSyncGistMsgGistPermission;
-            }
-            return NO;
-        }
-        return YES; // Search confirms nothing exists to delete.
-    }
-    if (probe.status != 200) {
-        if (message) {
-            *message = [self messageForResult:probe write:YES];
-        }
-        return NO;
-    }
-    LCSyncHTTPResult *result = [self
-        performRequest:[self requestWithMethod:@"DELETE"
-                                          path:path
-                                          token:token
-                                          body:nil
-                                          etag:nil]];
-    if (result.status == 204) {
-        return YES;
-    }
-    if (message) {
-        // It existed at probe time, so a 404 here is a
-        // permission/account problem, not "already gone".
-        *message = result.status == 404
-                       ? kSyncGistMsgGistPermission
-                       : [self messageForResult:result write:YES];
-    }
-    return NO;
+    return [self deleteVerifiedGistId:gistId
+token: <redacted>
+                          listedProof:NO
+                              message:message];
 }
 
 #pragma mark Envelope encode / decode
@@ -4292,6 +4764,141 @@ didCompleteWithError:(NSError *_Nullable)error {
         *iterations = iter.unsignedIntegerValue;
     }
     return YES;
+}
+
+/// Parse an envelope with a typed password, trying the
+/// normalized derivation first and the exact spelling second
+/// (envelopes written before Unicode normalization under a
+/// decomposed password). Outputs the key material that
+/// opened it, so the caller adopts/pushes with the same key.
+- (LCUpdaterSyncMergeResult *_Nullable)parseEnvelope:(NSDictionary *)envelope
+                                        withPassword:(NSString *)password
+                                                salt:(NSData *)salt
+                                          iterations:(NSUInteger)iterations
+                                             keyData:(NSData *_Nullable *_Nullable)keyData
+                                             message:(NSString *_Nullable *_Nullable)message {
+    NSData *derived = LCUpdaterSyncDeriveKeyData(
+        password ?: @"", salt, iterations, NULL);
+    LCUpdaterSyncMergeResult *parsed =
+        derived ? [self parseEnvelope:envelope
+                              keyData:derived
+                                 salt:salt
+                           iterations:iterations
+                              message:message]
+                : nil;
+    if (!parsed &&
+        ![LCUpdaterSyncNormalizedPassword(password ?: @"")
+            isEqualToString:password ?: @""]) {
+        NSData *exact = LCUpdaterSyncDeriveKeyDataExact(
+            password ?: @"", salt, iterations, NULL);
+        if (exact) {
+            parsed = [self parseEnvelope:envelope
+                                 keyData:exact
+                                    salt:salt
+                              iterations:iterations
+                                 message:message];
+            if (parsed) {
+                derived = exact;
+            }
+        }
+    }
+    if (parsed && keyData) {
+        *keyData = derived;
+    }
+    return parsed;
+}
+
+/// Merge every duplicate copy (except `keepGistId`) into
+/// `baseEntries` before any of them is deleted. A duplicate
+/// that cannot be fetched with exact identity, decrypted
+/// with `keyData`, or merged without dropping entries is
+/// recorded in `expectedIds` but NOT in `allowedIds`, so
+/// cleanup leaves it in place and reports incomplete
+/// instead of deleting its unique entries — a manual backup
+/// with the same description included. Public duplicates
+/// are fetched for merge only (never adopted/written), so a
+/// public old-password copy can still be merged and then
+/// deleted by the listed cleanup. Returns the merged
+/// entries (baseEntries unchanged when listing fails or no
+/// duplicate merges).
+- (NSArray<NSDictionary *> *)entriesByMergingDuplicatesExcept:
+                                  (NSString *_Nullable)keepGistId
+token: <redacted>
+                                                      keyData:(NSData *_Nullable)keyData
+                                                         salt:(NSData *_Nullable)salt
+                                                   iterations:(NSUInteger)iterations
+                                                  baseEntries:
+                                                      (NSArray<NSDictionary *> *)baseEntries
+                                                   allowedIds:
+                                                       (NSMutableSet<NSString *> *)allowedIds
+                                                  expectedIds:
+                                                      (NSMutableSet<NSString *> *)expectedIds {
+    NSArray<NSDictionary *> *candidates = nil;
+    BOOL truncated = NO;
+    NSString *failure = nil;
+    if (![self listSyncGistCandidatesWithToken:token
+                                    candidates:&candidates
+                                     truncated:&truncated
+                                   recordKnown:YES
+                                       message:&failure]) {
+        LCUpdaterLog(@"Cloud Sync duplicate merge could not list "
+                     @"Gists: %@",
+                     failure ?: kSyncGistMsgGeneric);
+        [expectedIds addObjectsFromArray:[self knownSyncGistIds]];
+        [expectedIds removeObject:keepGistId ?: @""];
+        return baseEntries;
+    }
+    NSArray<NSDictionary *> *merged = baseEntries;
+    for (NSDictionary *candidate in candidates) {
+        NSString *candidateId = candidate[@"id"];
+        if ([candidateId isEqualToString:keepGistId ?: @""]) {
+            continue;
+        }
+        [expectedIds addObject:candidateId];
+        if (!keyData || !salt || !iterations) {
+            continue; // Unmergeable here: never deleted.
+        }
+        LCSyncRemote *remote = nil;
+        NSString *fetchFailure = nil;
+        if (![self fetchGist:candidateId
+token: <redacted>
+                        etag:nil
+                 allowPublic:YES
+                      remote:&remote
+                     message:&fetchFailure] ||
+            remote.notFound) {
+            LCUpdaterLog(@"Cloud Sync duplicate copy not merged "
+                         @"(fetch %@); left in place",
+                         fetchFailure ?: @"not found");
+            continue;
+        }
+        LCUpdaterSyncMergeResult *parsed =
+            [self parseEnvelope:remote.envelope
+                        keyData:keyData
+                           salt:salt
+                     iterations:iterations
+                        message:&fetchFailure];
+        if (!parsed || parsed.droppedRemoteEntryCount ||
+            parsed.droppedOverCapEntryCount) {
+            LCUpdaterLog(@"Cloud Sync duplicate copy not merged "
+                         @"(unreadable entries); left in place");
+            continue;
+        }
+        LCUpdaterSyncMergeResult *combined =
+            LCUpdaterSyncMergeEntries(merged, parsed.entries,
+                                      [NSDate date]);
+        if (combined.droppedEntryCount) {
+            LCUpdaterLog(@"Cloud Sync duplicate copy not merged "
+                         @"(merge would drop entries); left in place");
+            continue;
+        }
+        merged = [self entriesByPreservingFutureFieldsInMerged:
+                           combined.entries
+                                                    fromRemote:
+                                                        parsed.entries];
+        [allowedIds addObject:candidateId];
+    }
+    return merged;
 }
 
 /// Push merged entries when they differ from the remote entries
@@ -4447,11 +5054,57 @@ didCompleteWithError:(NSError *_Nullable)error {
     return kSyncGistMsgOldCopyRemains;
 }
 
+/// Per-marker cleanup proof state (see
+/// kSyncGistPendingCleanupInfoKey). Legacy markers have no
+/// info: expected/deletable are empty and a purge marker is
+/// not proven still-purged, so the next purge rotates.
+- (NSDictionary *)pendingCleanupInfo {
+    return LCSyncSafeDictionary(
+               [[self defaults]
+                   dictionaryForKey:kSyncGistPendingCleanupInfoKey])
+               ?: @{};
+}
+
+- (void)storePendingCleanupInfo:(NSDictionary *)info {
+    [self setDefaultsObject:info.count ? info : nil
+                     forKey:kSyncGistPendingCleanupInfoKey];
+}
+
+- (NSDictionary *_Nullable)pendingCleanupInfoForMarker:(NSString *)markerId {
+    return LCSyncSafeDictionary([self pendingCleanupInfo][markerId]);
+}
+
+- (NSSet<NSString *> *)pendingCleanupIdsForMarker:(NSString *)markerId
+                                              key:(NSString *)key {
+    NSDictionary *info = [self pendingCleanupInfoForMarker:markerId];
+    NSArray<NSString *> *ids =
+        LCUpdaterSyncPendingCleanupIdsFromStoredValue(info[key]);
+    NSMutableSet<NSString *> *valid = [NSMutableSet set];
+    for (NSString *gistId in ids) {
+        if (LCIsValidGistId(gistId)) {
+            [valid addObject:gistId];
+        }
+    }
+    return [valid copy];
+}
+
 /// Record a rotation owing cleanup. Appends: a stranded marker
 /// from an earlier rotation/account must survive this one.
 /// `purge` marks the cleanup as a translation purge so its
-/// warning stays accurate while it is stranded.
-- (void)addPendingCleanupGistId:(NSString *)gistId purge:(BOOL)purge {
+/// warning stays accurate while it is stranded; `purgeAt`
+/// binds the marker to that purge generation, and
+/// expected/deletable record which old copies must be
+/// proven gone and which were already merged into the keep
+/// copy (a retry may delete those without decrypting them
+/// under a since-changed password).
+- (void)addPendingCleanupGistId:(NSString *)gistId
+                          purge:(BOOL)purge
+                        purgeAt:(long long)purgeAt
+                    expectedIds:(NSSet<NSString *> *)expectedIds
+                   deletableIds:(NSSet<NSString *> *)deletableIds {
+    if (!LCIsValidGistId(gistId)) {
+        return;
+    }
     [self storePendingCleanupGistIds:
               LCUpdaterSyncPendingCleanupIdsByAddingId(
                   [self pendingCleanupGistIds], gistId)];
@@ -4461,14 +5114,101 @@ didCompleteWithError:(NSError *_Nullable)error {
                       [self pendingCleanupPurgeGistIds], gistId)
                          forKey:kSyncGistPendingCleanupPurgeIdsKey];
     }
+    NSMutableDictionary *info =
+        [[self pendingCleanupInfo] mutableCopy];
+    NSMutableDictionary *record =
+        [LCSyncSafeDictionary(info[gistId]) mutableCopy]
+            ?: [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *expected =
+        [[self pendingCleanupIdsForMarker:gistId
+                                      key:@"expected"] mutableCopy];
+    [expected unionSet:expectedIds ?: [NSSet set]];
+    [expected removeObject:gistId];
+    NSMutableSet<NSString *> *deletable =
+        [[self pendingCleanupIdsForMarker:gistId
+                                      key:@"deletable"] mutableCopy];
+    [deletable unionSet:deletableIds ?: [NSSet set]];
+    [deletable removeObject:gistId];
+    record[@"expected"] = [expected allObjects];
+    record[@"deletable"] = [deletable allObjects];
+    if (purge) {
+        record[@"purgeAt"] = @(purgeAt);
+        record[@"purgeValid"] = @YES;
+    }
+    info[gistId] = [record copy];
+    [self storePendingCleanupInfo:[info copy]];
+    NSMutableArray<NSString *> *known = [NSMutableArray array];
+    [known addObject:gistId];
+    [known addObjectsFromArray:[expected allObjects]];
+    [self recordKnownSyncGistIds:known];
+}
+
+- (void)addPendingCleanupGistId:(NSString *)gistId purge:(BOOL)purge {
+    [self addPendingCleanupGistId:gistId
+                            purge:purge
+                          purgeAt:0
+                      expectedIds:nil
+                     deletableIds:nil];
 }
 
 - (void)addPendingCleanupGistId:(NSString *)gistId {
     [self addPendingCleanupGistId:gistId purge:NO];
 }
 
+/// Invalidate every purge marker's still-purged proof
+/// (translation re-opened: keys will be re-uploaded into
+/// the marker copy). Markers, expected/deletable state and
+/// warnings stay; only the next purge's tombstone-only
+/// shortcut is revoked, so it rotates again.
+- (void)invalidatePurgeMarkers {
+    NSMutableDictionary *info =
+        [[self pendingCleanupInfo] mutableCopy];
+    BOOL changed = NO;
+    for (NSString *markerId in info.allKeys) {
+        NSMutableDictionary *record =
+            [LCSyncSafeDictionary(info[markerId]) mutableCopy];
+        if (record && [record[@"purgeValid"] boolValue]) {
+            record[@"purgeValid"] = @NO;
+            info[markerId] = [record copy];
+            changed = YES;
+        }
+    }
+    if (changed) {
+        [self storePendingCleanupInfo:[info copy]];
+    }
+}
+
+- (void)invalidatePurgeMarkerForGistId:(NSString *)gistId {
+    if (!gistId.length) {
+        return;
+    }
+    NSMutableDictionary *info =
+        [[self pendingCleanupInfo] mutableCopy];
+    NSMutableDictionary *record =
+        [LCSyncSafeDictionary(info[gistId]) mutableCopy];
+    if (record && [record[@"purgeValid"] boolValue]) {
+        record[@"purgeValid"] = @NO;
+        info[gistId] = [record copy];
+        [self storePendingCleanupInfo:[info copy]];
+    }
+}
+
+/// YES only while the marker copy is still proven purged
+/// for a purge at/after its generation: valid marker, and
+/// no live translation entry stamped after the marker's
+/// purge (a re-upload from any device puts keys back into
+/// its revision history).
+- (BOOL)purgeCopyStillPurgedForGistId:(NSString *)gistId
+                         liveStamp:(long long)liveStamp {
+    NSDictionary *info = [self pendingCleanupInfoForMarker:gistId];
+    return LCUpdaterGistSyncPurgeCopyStillPurged(
+        [info[@"purgeValid"] boolValue],
+        [info[@"purgeAt"] longLongValue], liveStamp);
+}
+
 /// Drop exactly the ids whose cleanup is proven; stranded ids
-/// stay recorded and keep warning.
+/// stay recorded and keep warning. Proven old-copy ids also
+/// leave every marker's expected/deletable state.
 - (void)removePendingCleanupGistIds:(NSSet<NSString *> *)provenIds {
     if (!provenIds.count) {
         return;
@@ -4481,19 +5221,45 @@ didCompleteWithError:(NSError *_Nullable)error {
             [self pendingCleanupPurgeGistIds], provenIds);
     [self setDefaultsObject:purgeIds.count ? purgeIds : nil
                      forKey:kSyncGistPendingCleanupPurgeIdsKey];
+    NSMutableDictionary *info =
+        [[self pendingCleanupInfo] mutableCopy];
+    for (NSString *markerId in info.allKeys) {
+        if ([provenIds containsObject:markerId]) {
+            [info removeObjectForKey:markerId];
+            continue;
+        }
+        NSMutableDictionary *record =
+            [LCSyncSafeDictionary(info[markerId]) mutableCopy];
+        if (!record) {
+            continue;
+        }
+        for (NSString *key in @[ @"expected", @"deletable" ]) {
+            NSArray<NSString *> *remaining =
+                LCUpdaterSyncPendingCleanupIdsByRemovingIds(
+                    LCUpdaterSyncPendingCleanupIdsFromStoredValue(
+                        record[key]),
+                    provenIds);
+            record[key] = remaining;
+        }
+        info[markerId] = [record copy];
+    }
+    [self storePendingCleanupInfo:[info copy]];
+    [self removeKnownSyncGistIds:provenIds];
 }
 
 /// Retry deleting pre-rotation copies when a pending cleanup
 /// is recorded for the current copy. Callers run this only
-/// after a sync round has verified the current copy (fetched
-/// and parsed, or 304 against its persisted ETag): after a
-/// readback verify failure the old copy is the only verified
-/// one and must not be deleted on unverified evidence.
-/// Returns nil when no cleanup is owed for the current copy or
-/// it completed (that id leaves the marker set; stranded ids
+/// after a sync round has verified the current copy and
+/// merged duplicates into it (perform/enable/confirm
+/// pre-merge; recorded deletable ids from the rotation may
+/// be deleted without re-decrypting them): after a readback
+/// verify failure the old copy is the only verified one and
+/// must not be deleted on unverified evidence. Returns nil
+/// when no cleanup is owed for the current copy or it
+/// completed (that id leaves the marker set; stranded ids
 /// from other rotations/accounts remain and resolveWarning
-/// re-derives the warning for them), else the old-copy-remains
-/// warning. Serial queue only.
+/// re-derives the warning for them), else the warning.
+/// Serial queue only.
 - (NSString *_Nullable)retryPendingCleanupWithToken:(NSString *)token
                                       verifyFailed:(BOOL)verifyFailed {
     return [self retryPendingCleanupWithToken:token
@@ -4522,11 +5288,21 @@ didCompleteWithError:(NSError *_Nullable)error {
     NSString *warningMessage =
         [self pendingCleanupWarningMessage] ?:
         kSyncGistMsgOldCopyRemains;
+    NSMutableSet<NSString *> *expected =
+        [[self pendingCleanupIdsForMarker:currentGistId
+                                      key:@"expected"] mutableCopy];
+    [expected unionSet:_duplicateExpectedIds ?: [NSSet set]];
+    NSMutableSet<NSString *> *allowed =
+        [[self pendingCleanupIdsForMarker:currentGistId
+                                      key:@"deletable"] mutableCopy];
+    [allowed unionSet:_duplicateAllowedIds ?: [NSSet set]];
     NSSet<NSString *> *deletedIds = nil;
     NSString *warning =
         [self deleteDuplicateGistsExcept:currentGistId
-                                   token:token
+                                   token: <redacted>
                           warningMessage:warningMessage
+                             expectedIds:expected
+                              allowedIds:allowed
                               deletedIds:&deletedIds];
     // Copies actually deleted are proven gone even when the
     // cleanup as a whole is incomplete; the current copy's id
@@ -4574,6 +5350,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (![self listSyncGistCandidatesWithToken:token
                                     candidates:&candidates
                                      truncated:&truncated
+                                   recordKnown:self.gistId.length > 0
                                        message:&failure]) {
         LCUpdaterLog(@"Cloud Sync duplicate check could not list "
                      @"Gists: %@",
@@ -5006,6 +5783,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     BOOL purgeMarkerRecorded = NO;
     BOOL purgeCleanupAttempted = NO;
     NSString *purgeNewGistId = nil;
+    NSString *purgeOldGistId = nil;
+    long long purgeAtRecorded = 0;
+    BOOL purgeDuplicatesMerged = NO;
+    NSMutableSet<NSString *> *purgeAllowedIds = [NSMutableSet set];
+    NSMutableSet<NSString *> *purgeExpectedIds = [NSMutableSet set];
     for (NSUInteger round = 0; round < 3; round++) {
         if (LCUpdaterGistSyncOperationSuperseded(
                 _activeGeneration,
@@ -5024,6 +5806,31 @@ didCompleteWithError:(NSError *_Nullable)error {
                 *message = kSyncGistMsgNotEnabled;
             }
             return NO;
+        }
+        // A live translation entry about to be pushed into a
+        // purge-rotation copy puts keys back into its
+        // revision history: revoke that copy's still-purged
+        // proof before the push, so a later purge rotates
+        // again instead of tombstone-PATCHing it. (A
+        // pre-toggle live entry while still excluded is
+        // tombstoned by the purge enforcement below and
+        // never lands, so it does not invalidate.)
+        if (currentGistId.length) {
+            for (NSDictionary *entry in currentMerged) {
+                if ([entry[@"kind"] isEqualToString:
+                        LCUpdaterSyncKindTranslation] &&
+                    ![entry[@"deleted"] boolValue] &&
+                    ([[self currentIncludedKinds]
+                         containsObject:
+                             LCUpdaterSyncKindTranslation] ||
+                     ![self purgeCopyStillPurgedForGistId:currentGistId
+                                                liveStamp:
+                                                    [entry[@"updatedAt"]
+                                                        longLongValue]])) {
+                    [self invalidatePurgeMarkerForGistId:currentGistId];
+                    break;
+                }
+            }
         }
         // Translation purge enforcement (see the method doc):
         // re-checked every round, so a toggle-off landing
@@ -5054,8 +5861,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                 }
                 BOOL alreadyPurgedCopy =
                     currentGistId.length &&
-                    [[self pendingCleanupPurgeGistIds]
-                        containsObject:currentGistId];
+                    [self purgeCopyStillPurgedForGistId:currentGistId
+                                              liveStamp:liveStamp];
                 LCUpdaterGistSyncPurgeAction action =
                     LCUpdaterGistSyncPurgeActionFor(
                         YES,
@@ -5076,20 +5883,62 @@ didCompleteWithError:(NSError *_Nullable)error {
                 }
                 if (action ==
                     LCUpdaterGistSyncPurgeRotateToNewGist) {
-                    // Never PATCH the old Gist: its revision
-                    // history holds the pre-purge envelope.
-                    // Create the purged copy fresh; the old
-                    // Gist and duplicates are deleted below,
-                    // after the new copy verifies. On failure
-                    // the stored id still points at the old
-                    // copy and the purge stays pending, so the
-                    // next round retries the rotation instead
-                    // of settling for a tombstone PATCH.
-                    purgeRotationStarted = YES;
-                    currentGistId = nil;
-                    currentRemote = nil;
-                    currentETag = nil;
-                    currentForce = YES;
+                    // Merge duplicates into the purged entries
+                    // before any of them is deleted: a loser
+                    // copy's unique entries must survive, and
+                    // an unmergeable duplicate is left in
+                    // place with cleanup incomplete. The purge
+                    // tombstone is already applied above, so a
+                    // duplicate's pre-toggle keys lose to it
+                    // while keys re-added after the toggle win
+                    // and supersede the purge.
+                    purgeOldGistId = currentGistId;
+                    purgeAtRecorded = purgeAt;
+                    if (!purgeDuplicatesMerged) {
+                        purgeDuplicatesMerged = YES;
+                        [purgeExpectedIds addObject:purgeOldGistId];
+                        [purgeAllowedIds addObject:purgeOldGistId];
+                        currentMerged =
+                            [self entriesByMergingDuplicatesExcept:
+                                      purgeOldGistId
+token: <redacted>
+                                                          keyData:keyData
+                                                             salt:salt
+                                                       iterations:iterations
+                                                      baseEntries:
+                                                          currentMerged
+                                                       allowedIds:
+                                                           purgeAllowedIds
+                                                      expectedIds:
+                                                          purgeExpectedIds];
+                    }
+                    BOOL supersededByDuplicate = NO;
+                    for (NSDictionary *entry in currentMerged) {
+                        if ([entry[@"kind"] isEqualToString:
+                                LCUpdaterSyncKindTranslation] &&
+                            ![entry[@"deleted"] boolValue] &&
+                            [entry[@"updatedAt"] longLongValue] >
+                                purgeAt) {
+                            supersededByDuplicate = YES;
+                        }
+                    }
+                    if (!supersededByDuplicate) {
+                        // Never PATCH the old Gist: its revision
+                        // history holds the pre-purge envelope.
+                        // Create the purged copy fresh; the old
+                        // Gist and merged duplicates are deleted
+                        // below, after the new copy verifies. On
+                        // failure the stored id still points at
+                        // the old copy and the purge stays
+                        // pending, so the next round retries the
+                        // rotation instead of settling for a
+                        // tombstone PATCH.
+                        purgeRotationStarted = YES;
+                        currentGistId = nil;
+                        currentRemote = nil;
+                        currentETag = nil;
+                        currentForce = YES;
+                    }
                 }
             }
         }
@@ -5114,8 +5963,9 @@ didCompleteWithError:(NSError *_Nullable)error {
             // Report the copy this round created/used so
             // rotation can track it as a pending cleanup
             // instead of leaving an untracked orphan.
-            if (outGistId && currentGistId.length) {
-                *outGistId = currentGistId;
+            if (outGistId &&
+                (pushedGistId.length || currentGistId.length)) {
+                *outGistId = pushedGistId ?: currentGistId;
             }
             return NO;
         }
@@ -5134,7 +5984,11 @@ didCompleteWithError:(NSError *_Nullable)error {
             // still owns the enabled flag and last-sync state.
             purgeMarkerRecorded = YES;
             purgeNewGistId = currentGistId;
-            [self addPendingCleanupGistId:purgeNewGistId purge:YES];
+            [self addPendingCleanupGistId:purgeNewGistId
+                                    purge:YES
+                                  purgeAt:purgeAtRecorded
+                              expectedIds:purgeExpectedIds
+                             deletableIds:purgeAllowedIds];
             [self setDefaultsObject:purgeNewGistId
                              forKey:kSyncGistGistIdKey];
             [self setDefaultsObject:currentETag
@@ -5209,6 +6063,23 @@ didCompleteWithError:(NSError *_Nullable)error {
                              readbackFailure ?: @"not found");
             }
         }
+        if (LCUpdaterGistSyncOperationSuperseded(
+                _activeGeneration,
+                [self currentDisableGeneration])) {
+            // Sync was turned off during the push/apply/
+            // readback: do not delete old copies, clear the
+            // purge, or certify meta/ETag after the switch
+            // went off. The queued disable owns the state;
+            // a created copy is reported for orphan tracking.
+            [self clearStoredETag];
+            if (outGistId && currentGistId.length) {
+                *outGistId = currentGistId;
+            }
+            if (message) {
+                *message = kSyncGistMsgNotEnabled;
+            }
+            return NO;
+        }
         if (purgeRotationStarted && purgeMarkerRecorded &&
             !purgeCleanupAttempted && didPush && !verifyFailed &&
             !overwritten) {
@@ -5228,6 +6099,8 @@ didCompleteWithError:(NSError *_Nullable)error {
                                            token:token
                                   warningMessage:
                                       kSyncGistMsgPurgeOldCopyRemains
+                                     expectedIds:purgeExpectedIds
+                                      allowedIds:purgeAllowedIds
                                       deletedIds:&deletedIds];
             NSMutableSet<NSString *> *provenIds = deletedIds
                 ? [NSMutableSet setWithSet:deletedIds]
@@ -5341,7 +6214,11 @@ didCompleteWithError:(NSError *_Nullable)error {
                 *conflictLosses += LCUpdaterSyncConflictLossCount(
                     local, remerged.entries, keys);
             }
-            currentMerged = remerged.entries;
+            currentMerged =
+                [self entriesByPreservingFutureFieldsInMerged:
+                          remerged.entries
+                                                   fromRemote:
+                                                       overwrittenRemote];
             currentRemote = overwrittenRemote;
             currentETag = overwrittenETag;
             currentForce = NO;
@@ -5460,7 +6337,10 @@ didCompleteWithError:(NSError *_Nullable)error {
             *conflictLosses += LCUpdaterSyncConflictLossCount(
                 local, remerged.entries, freshGenuine);
         }
-        currentMerged = remerged.entries;
+        currentMerged =
+            [self entriesByPreservingFutureFieldsInMerged:
+                      remerged.entries
+                                               fromRemote:freshRemote];
         currentRemote = remote.notFound ? nil : freshRemote;
         currentForce = freshForce;
         // Meta now exists and reflects `final`; deferral stamps
@@ -5493,6 +6373,13 @@ didCompleteWithError:(NSError *_Nullable)error {
     } else {
         [[self defaults] removeObjectForKey:kSyncGistLastErrorKey];
     }
+    if (_verifiedAccountId) {
+        [[self defaults] setObject:_verifiedAccountId
+                            forKey:kSyncGistAccountIdKey];
+    }
+    if (gistId) {
+        [self recordKnownSyncGistIds:@[ gistId ]];
+    }
     if (markSynced) {
         [[self defaults] setDouble:[[NSDate date] timeIntervalSince1970]
                             forKey:kSyncGistLastSyncKey];
@@ -5524,6 +6411,29 @@ didCompleteWithError:(NSError *_Nullable)error {
     NSString *token = [self tokenOrMessage:message];
     if (!token) {
         [self recordFailure:kSyncGistMsgNoToken];
+        return NO;
+    }
+    _verifiedAccountId = nil;
+    _duplicateAllowedIds = [NSMutableSet set];
+    _duplicateExpectedIds = [NSMutableSet set];
+    if (!self.gistId && [self hasSyncedBefore]) {
+        // Enabled but the stored id is lost: listing whatever
+        // account the token now points at and adopting (or
+        // creating) its copy silently is the account-switch
+        // hazard. Re-enabling is the confirmed path.
+        if (message) {
+            *message = kSyncGistMsgCloudNotFound;
+        }
+        [self recordFailure:kSyncGistMsgCloudNotFound];
+        return NO;
+    }
+    if ([self storedAccountId] &&
+        [self accountProvenanceWithToken:token] ==
+            LCUpdaterGistSyncAccountDifferent) {
+        if (message) {
+            *message = kSyncGistMsgCloudNotFound;
+        }
+        [self recordFailure:kSyncGistMsgCloudNotFound];
         return NO;
     }
     [self loadKeyCacheIfNeeded];
@@ -5568,13 +6478,22 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     LCSyncRemote *remote = nil;
     NSString *failure = nil;
+    // A pending rotation cleanup forces a full fetch too:
+    // duplicates must be merged into the current copy before
+    // the cleanup retry may delete them, and a 304 round
+    // never merges anything.
+    BOOL pendingCleanupActionable =
+        self.gistId &&
+        [[self pendingCleanupGistIds] containsObject:self.gistId];
     // An incomplete collect forces a full fetch: the 304 fast
     // path would certify a state this device never merged (the
     // unreadable layer's cloud state was never applied or
     // carried), and every later round could 304 past it.
     if (![self fetchRemoteWithToken:token
-                               etag:LCUpdaterSyncETagFastPathAllowed(
-                                        metaEmpty, dirty, incomplete.count)
+                               etag:(LCUpdaterSyncETagFastPathAllowed(
+                                         metaEmpty, dirty,
+                                         incomplete.count) &&
+                                     !pendingCleanupActionable)
                                         ? storedETag
                                         : nil
                              remote:&remote
@@ -5590,6 +6509,15 @@ didCompleteWithError:(NSError *_Nullable)error {
         // account (deleted, or the token switched accounts).
         // Do not silently create a new copy in whatever account
         // the token now points at.
+        if (message) {
+            *message = kSyncGistMsgCloudNotFound;
+        }
+        [self recordFailure:kSyncGistMsgCloudNotFound];
+        return NO;
+    }
+    if (remote.notFound && [self hasSyncedBefore]) {
+        // Never silently create a fresh copy in whatever
+        // account the token points at after syncing before.
         if (message) {
             *message = kSyncGistMsgCloudNotFound;
         }
@@ -5650,6 +6578,25 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         remoteEntries = parsed.entries;
         clockClamped = parsed.clockClamped;
+        if (pendingCleanupActionable) {
+            remoteEntries =
+                [self entriesByMergingDuplicatesExcept:remote.gistId
+token: <redacted>
+                                               keyData:_keyData
+                                                  salt:_keySalt
+                                            iterations:_keyIterations
+                                           baseEntries:remoteEntries
+                                            allowedIds:
+                                                _duplicateAllowedIds
+                                           expectedIds:
+                                               _duplicateExpectedIds];
+        }
+        if (![self storedAccountId]) {
+            // Opportunistically record the account this
+            // verified private copy belongs to; failure to
+            // prove it does not block a normal sync.
+            [self fetchAccountIdWithToken:token];
+        }
     }
     if (!localEntries) {
         localEntries =
@@ -5679,12 +6626,15 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
         localEntries, merged.entries, genuineKeys);
+    NSArray<NSDictionary *> *mergedEntries =
+        [self entriesByPreservingFutureFieldsInMerged:merged.entries
+                                           fromRemote:remoteEntries];
 
     NSString *outGistId = nil;
     NSString *outETag = remote.etag;
     BOOL mismatch = NO;
     NSString *convergeWarning = nil;
-    if (![self pushApplyConverge:merged.entries
+    if (![self pushApplyConverge:mergedEntries
                    remoteEntries:remote.notFound ? nil : remoteEntries
                            force:remote.notFound
                            token:token
@@ -5775,6 +6725,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         // A new enable supersedes any pending merge (and its
         // retained key) from an earlier, unconfirmed attempt.
         [strongSelf clearPendingEnable];
+        strongSelf->_verifiedAccountId = nil;
+        strongSelf->_duplicateAllowedIds = [NSMutableSet set];
+        strongSelf->_duplicateExpectedIds = [NSMutableSet set];
         if (![password isKindOfClass:[NSString class]] || !password.length) {
             finish(NO, NO, nil, kSyncGistMsgWrongPassword);
             return;
@@ -5898,6 +6851,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             [strongSelf adoptKeyData:keyData
                                 salt:salt
                           iterations:LCUpdaterSyncDefaultPBKDF2Iterations];
+            [strongSelf fetchAccountIdWithToken:token];
             // Adopting a copy can make a stranded rotation
             // cleanup actionable (or strand it in this account):
             // retry now, and resolveWarning pins the warning
@@ -5936,15 +6890,14 @@ didCompleteWithError:(NSError *_Nullable)error {
             finish(NO, NO, nil, kSyncGistMsgRemoteInvalid);
             return;
         }
-        NSData *keyData =
-            LCUpdaterSyncDeriveKeyData(password, salt, iterations, NULL);
+        NSData *keyData = nil;
         LCUpdaterSyncMergeResult *parsed =
-            keyData ? [strongSelf parseEnvelope:remote.envelope
-                                        keyData:keyData
-                                           salt:salt
-                                     iterations:iterations
-                                        message:&failure]
-                    : nil;
+            [strongSelf parseEnvelope:remote.envelope
+                         withPassword:password
+                                 salt:salt
+                           iterations:iterations
+                              keyData:&keyData
+                              message:&failure];
         if (!parsed) {
             finish(NO, NO, nil, failure ?: kSyncGistMsgWrongPassword);
             return;
@@ -5960,7 +6913,36 @@ didCompleteWithError:(NSError *_Nullable)error {
         // meta is legitimately empty, which must not demote a
         // plain re-sync into a first-join confirmation.
         BOOL deferChanged = !metaEmpty && !strongSelf.enabled;
-        BOOL deferUnseen = metaEmpty && !alreadyEnabledHere;
+        // Empty meta after syncing before is not a first join:
+        // deferring unseen local edits to epoch 1 would lose
+        // them to the cloud copy with no conflict-loss warning.
+        BOOL deferUnseen = LCUpdaterGistSyncDeferUnseenForJoin(
+            metaEmpty ? 0 : 1, [strongSelf hasSyncedBefore]);
+        BOOL accountDifferent =
+            [strongSelf storedAccountId] &&
+            [strongSelf accountProvenanceWithToken:token] ==
+                LCUpdaterGistSyncAccountDifferent;
+        if (accountDifferent && alreadyEnabledHere) {
+            finish(NO, NO, nil, kSyncGistMsgCloudNotFound);
+            return;
+        }
+        NSArray<NSDictionary *> *remoteEntries = parsed.entries;
+        if ([[strongSelf pendingCleanupGistIds]
+                containsObject:remote.gistId]) {
+            // Merge duplicates before the cleanup retry that
+            // follows a successful converge may delete them.
+            remoteEntries =
+                [strongSelf entriesByMergingDuplicatesExcept:remote.gistId
+token: <redacted>
+                                                     keyData:keyData
+                                                        salt:salt
+                                                  iterations:iterations
+                                                 baseEntries:remoteEntries
+                                                  allowedIds:strongSelf
+                                                                 ->_duplicateAllowedIds
+                                                 expectedIds:strongSelf
+                                                                 ->_duplicateExpectedIds];
+        }
         NSMutableSet *incomplete = [NSMutableSet set];
         // Genuine keys feed the conflict-loss warning on the
         // already-enabled re-sync path below, as in performSync:
@@ -5975,20 +6957,25 @@ didCompleteWithError:(NSError *_Nullable)error {
                                        genuineKeys:genuineKeys
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
-            local, parsed.entries, [NSDate date]);
+            local, remoteEntries, [NSDate date]);
         NSString *quarantineWarning = nil;
         NSString *droppedFailure = [strongSelf
             droppedFailureForParsed:parsed
                              merged:merged
-                      remoteEntries:parsed.entries
+                      remoteEntries:remoteEntries
                   quarantineWarning:&quarantineWarning];
         if (droppedFailure) {
             finish(NO, NO, nil, droppedFailure);
             return;
         }
         BOOL clockClamped = parsed.clockClamped || merged.clockClamped;
+        NSArray<NSDictionary *> *mergedEntries =
+            [strongSelf entriesByPreservingFutureFieldsInMerged:
+                            merged.entries
+                                                     fromRemote:
+                                                         remoteEntries];
         if (!alreadyEnabledHere) {
-            strongSelf->_pendingEntries = merged.entries;
+            strongSelf->_pendingEntries = mergedEntries;
             strongSelf->_pendingKeyData = keyData;
             strongSelf->_pendingKeySalt = salt;
             strongSelf->_pendingKeyIterations = iterations;
@@ -6005,8 +6992,11 @@ didCompleteWithError:(NSError *_Nullable)error {
                 @"remote" : @(LCLiveEntryCount(parsed.entries)),
                 @"merged" : @(LCLiveEntryCount(merged.entries)),
             } mutableCopy];
-            if (strongSelf.gistId &&
-                ![strongSelf.gistId isEqualToString:remote.gistId]) {
+            if (accountDifferent ||
+                (strongSelf.gistId &&
+                 ![strongSelf.gistId isEqualToString:remote.gistId]) ||
+                (!strongSelf.gistId &&
+                 [strongSelf hasSyncedBefore])) {
                 counts[@"accountChanged"] = @YES;
             }
             if (strongSelf->_duplicateGistsFound) {
@@ -6021,8 +7011,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *outETag = remote.etag;
         BOOL mismatch = NO;
         NSString *convergeWarning = nil;
-        if (![strongSelf pushApplyConverge:merged.entries
-                             remoteEntries:parsed.entries
+        if (![strongSelf pushApplyConverge:mergedEntries
+                             remoteEntries:remoteEntries
                                      force:NO
                                      token:token
                                     gistId:remote.gistId
@@ -6045,6 +7035,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             return;
         }
         [strongSelf adoptKeyData:keyData salt:salt iterations:iterations];
+        [strongSelf fetchAccountIdWithToken:token];
         NSString *cleanupWarning = [strongSelf
             retryPendingCleanupWithToken:token
                             verifyFailed:[convergeWarning
@@ -6091,6 +7082,9 @@ didCompleteWithError:(NSError *_Nullable)error {
             [strongSelf finish:completion success:NO message:failure];
             return;
         }
+        strongSelf->_verifiedAccountId = nil;
+        strongSelf->_duplicateAllowedIds = [NSMutableSet set];
+        strongSelf->_duplicateExpectedIds = [NSMutableSet set];
         // Re-fetch and re-merge before pushing: the pending
         // snapshot may be hours old, and force-pushing it would
         // overwrite whatever another device synced meanwhile.
@@ -6154,6 +7148,23 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             remoteEntries = parsed.entries;
             clockClamped = clockClamped || parsed.clockClamped;
+            if ([[strongSelf pendingCleanupGistIds]
+                    containsObject:remote.gistId]) {
+                remoteEntries = [strongSelf
+                    entriesByMergingDuplicatesExcept:remote.gistId
+token: <redacted>
+                                             keyData:strongSelf
+                                                         ->_pendingKeyData
+                                                salt:strongSelf
+                                                         ->_pendingKeySalt
+                                          iterations:strongSelf
+                                                         ->_pendingKeyIterations
+                                         baseEntries:remoteEntries
+                                          allowedIds:strongSelf
+                                                         ->_duplicateAllowedIds
+                                         expectedIds:strongSelf
+                                                         ->_duplicateExpectedIds];
+            }
         }
         NSMutableSet *incomplete = [NSMutableSet set];
         // Genuine keys feed the conflict-loss warning below, as
@@ -6186,11 +7197,16 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
             local, merged.entries, genuineKeys);
+        NSArray<NSDictionary *> *mergedEntries =
+            [strongSelf entriesByPreservingFutureFieldsInMerged:
+                            merged.entries
+                                                     fromRemote:
+                                                         remoteEntries];
         NSString *outGistId = nil;
         NSString *outETag = remote.etag;
         BOOL mismatch = NO;
         NSString *convergeWarning = nil;
-        if (![strongSelf pushApplyConverge:merged.entries
+        if (![strongSelf pushApplyConverge:mergedEntries
                              remoteEntries:remote.notFound ? nil
                                                            : remoteEntries
                                      force:remote.notFound
@@ -6226,6 +7242,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         [strongSelf adoptKeyData:strongSelf->_pendingKeyData
                             salt:strongSelf->_pendingKeySalt
                       iterations:strongSelf->_pendingKeyIterations];
+        [strongSelf fetchAccountIdWithToken:token];
         // Confirming into another account must not silently
         // strand a pending cleanup from the old account: retry
         // if the adopted copy is the marker copy, otherwise
@@ -6286,6 +7303,8 @@ token:token
                     conflictLosses:(NSUInteger)initialConflictLosses
                  quarantineWarning:(NSString *_Nullable)quarantineWarning
                   deleteDuplicates:(BOOL)deleteDuplicates
+                       expectedIds:(NSSet<NSString *> *_Nullable)expectedIds
+                        allowedIds:(NSSet<NSString *> *_Nullable)allowedIds
                            warning:(NSString *_Nullable *_Nullable)warning
                            message:(NSString *_Nullable *_Nullable)message {
     NSString *outGistId = nil;
@@ -6330,7 +7349,11 @@ token:token
         // marker must not be overwritten by this orphan.
         if (outGistId.length &&
             ![outGistId isEqualToString:self.gistId ?: @""]) {
-            [self addPendingCleanupGistId:outGistId];
+            [self addPendingCleanupGistId:outGistId
+                                    purge:NO
+                                  purgeAt:0
+                              expectedIds:expectedIds
+                             deletableIds:allowedIds];
             LCUpdaterLog(@"Cloud Sync rotation failed after "
                          @"creating a new copy; tracked as "
                          @"pending cleanup");
@@ -6351,7 +7374,11 @@ token:token
     // matches the stored id, so a crash between the two
     // writes cannot delete the current copy.
     if (deleteDuplicates) {
-        [self addPendingCleanupGistId:outGistId];
+        [self addPendingCleanupGistId:outGistId
+                                purge:NO
+                              purgeAt:0
+                          expectedIds:expectedIds
+                         deletableIds:allowedIds];
     }
     [self persistEnabled:YES
                   gistId:outGistId
@@ -6381,7 +7408,9 @@ token:token
                                        token:token
                               warningMessage:
                                   kSyncGistMsgOldCopyRemains
-                                  deletedIds:&deletedIds];
+                               expectedIds:expectedIds
+                                allowedIds:allowedIds
+                                deletedIds:&deletedIds];
         // Only proven ids leave the marker set: copies actually
         // deleted, plus this rotation's id when its duplicate
         // deletion completed. A stranded marker from another
@@ -6431,8 +7460,17 @@ token:token
             return;
         }
         [strongSelf clearPendingEnable];
+        strongSelf->_verifiedAccountId = nil;
+        strongSelf->_duplicateAllowedIds = [NSMutableSet set];
+        strongSelf->_duplicateExpectedIds = [NSMutableSet set];
         if (!strongSelf.enabled) {
             [strongSelf finish:completion success:NO message:kSyncGistMsgNotEnabled];
+            return;
+        }
+        if (!strongSelf.gistId && [strongSelf hasSyncedBefore]) {
+            [strongSelf finish:completion
+                       success:NO
+                       message:kSyncGistMsgCloudNotFound];
             return;
         }
         if (!LCUpdaterSyncAssessPassword(newPassword).acceptable) {
@@ -6458,12 +7496,15 @@ token:token
                        message:failure ?: kSyncGistMsgRemoteInvalid];
             return;
         }
-        if (strongSelf.gistId &&
-            ![remote.gistId isEqualToString:strongSelf.gistId]) {
-            // A different copy than this device synced with: the
-            // token may have switched accounts. Re-encrypting it
-            // under a new password is not this device's call;
-            // re-enable (confirmed) or reset explicitly.
+        if (!strongSelf.gistId ||
+            ![remote.gistId isEqualToString:strongSelf.gistId] ||
+            ([strongSelf storedAccountId] &&
+             [strongSelf accountProvenanceWithToken:token] ==
+                 LCUpdaterGistSyncAccountDifferent)) {
+            // A different copy/account than this device synced
+            // with: the token may have switched accounts.
+            // Re-encrypting it under a new password is not this
+            // device's call; re-enable (confirmed) or reset.
             [strongSelf finish:completion
                        success:NO
                        message:kSyncGistMsgCloudNotFound];
@@ -6479,15 +7520,14 @@ token:token
                        message:kSyncGistMsgRemoteInvalid];
             return;
         }
-        NSData *oldKey = LCUpdaterSyncDeriveKeyData(
-            oldPassword ?: @"", oldSalt, oldIterations, NULL);
+        NSData *oldKey = nil;
         LCUpdaterSyncMergeResult *parsed =
-            oldKey ? [strongSelf parseEnvelope:remote.envelope
-                                       keyData:oldKey
-                                          salt:oldSalt
-                                    iterations:oldIterations
-                                       message:&failure]
-                   : nil;
+            [strongSelf parseEnvelope:remote.envelope
+                         withPassword:oldPassword ?: @""
+                                 salt:oldSalt
+                           iterations:oldIterations
+                              keyData:&oldKey
+                              message:&failure];
         if (!parsed) {
             [strongSelf finish:completion
                        success:NO
@@ -6505,25 +7545,45 @@ token:token
             return;
         }
         BOOL metaEmpty = [strongSelf loadMeta].count == 0;
+        // Empty meta after syncing before is not a first join
+        // (see enable): local edits must not be demoted to
+        // epoch 1 and lost to the cloud copy silently.
+        BOOL deferUnseen = LCUpdaterGistSyncDeferUnseenForJoin(
+            metaEmpty ? 0 : 1, [strongSelf hasSyncedBefore]);
+        // Merge duplicates under the old key before rotation
+        // deletes any of them; unmergeable duplicates stay.
+        NSMutableSet<NSString *> *expectedIds = [NSMutableSet set];
+        NSMutableSet<NSString *> *allowedIds = [NSMutableSet set];
+        [expectedIds addObject:remote.gistId];
+        [allowedIds addObject:remote.gistId];
+        NSArray<NSDictionary *> *remoteEntries =
+            [strongSelf entriesByMergingDuplicatesExcept:remote.gistId
+token: <redacted>
+                                                 keyData:oldKey
+                                                    salt:oldSalt
+                                              iterations:oldIterations
+                                             baseEntries:parsed.entries
+                                              allowedIds:allowedIds
+                                             expectedIds:expectedIds];
         NSMutableSet *incomplete = [NSMutableSet set];
         // Genuine keys feed the conflict-loss warning, as in
         // performSync: rotating the password must not silently
         // overwrite a local edit the cloud copy beats.
         NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
         NSArray *local =
-            [strongSelf collectLocalEntriesDeferUnseen:metaEmpty
+            [strongSelf collectLocalEntriesDeferUnseen:deferUnseen
                                                  deferChanged:NO
                                                  dirty:NULL
                                                  genuineDirty:NULL
                                        genuineKeys:genuineKeys
                                        incompleteKinds:incomplete];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
-            local, parsed.entries, [NSDate date]);
+            local, remoteEntries, [NSDate date]);
         NSString *quarantineWarning = nil;
         NSString *droppedFailure = [strongSelf
             droppedFailureForParsed:parsed
                              merged:merged
-                      remoteEntries:parsed.entries
+                      remoteEntries:remoteEntries
                   quarantineWarning:&quarantineWarning];
         if (droppedFailure) {
             [strongSelf finish:completion
@@ -6534,21 +7594,28 @@ token:token
         BOOL clockClamped = parsed.clockClamped || merged.clockClamped;
         NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
             local, merged.entries, genuineKeys);
+        NSArray<NSDictionary *> *mergedEntries =
+            [strongSelf entriesByPreservingFutureFieldsInMerged:
+                            merged.entries
+                                                     fromRemote:
+                                                         remoteEntries];
         NSString *warning = nil;
         if (![strongSelf
-                rotateToNewGistWithEntries:merged.entries
+                rotateToNewGistWithEntries:mergedEntries
 token:token
                                    keyData:newKey
                                       salt:newSalt
                                 iterations:
                                     LCUpdaterSyncDefaultPBKDF2Iterations
-                               deferUnseen:metaEmpty
+                               deferUnseen:deferUnseen
                            incompleteKinds:incomplete
                               clockClamped:&clockClamped
                                genuineKeys:genuineKeys
                             conflictLosses:conflictLosses
                          quarantineWarning:quarantineWarning
                           deleteDuplicates:YES
+                               expectedIds:expectedIds
+                                allowedIds:allowedIds
                                    warning:&warning
                                    message:&failure]) {
             [strongSelf finish:completion
@@ -6569,6 +7636,9 @@ token:token
             return;
         }
         [strongSelf clearPendingEnable];
+        strongSelf->_verifiedAccountId = nil;
+        strongSelf->_duplicateAllowedIds = [NSMutableSet set];
+        strongSelf->_duplicateExpectedIds = [NSMutableSet set];
         if (!LCUpdaterSyncAssessPassword(password).acceptable) {
             [strongSelf finish:completion
                        success:NO
@@ -6585,45 +7655,91 @@ token:token
         // writes a NEW private Gist and deletes the old one
         // (rotateToNewGistWithEntries:), so the old ciphertext
         // does not survive in revision history. Its contents are
-        // decrypted only with the cached key, when available, to
-        // carry over layers this device excludes or cannot read;
-        // without the key those layers are wiped, which the
-        // reset warning lists. Other devices find the new copy
-        // by search and must enable again with the new password.
-        NSString *gistId = strongSelf.gistId;
-        NSString *storedGistId = gistId;
+        // decrypted only with the cached key, when available, and
+        // merged in full so cloud-only entries are not lost when
+        // the old copy is deleted; without the key those layers
+        // are wiped, which the reset warning lists. Other
+        // devices find the new copy by search and must enable
+        // again with the new password.
+        NSString *storedGistId = strongSelf.gistId;
+        NSString *gistId = storedGistId;
         // Deleting listed copies after the reset is only safe
-        // when the old copy is proven to live in this account.
-        // A stored id that is gone/unreachable here may belong
-        // to the previous account, and the listed copies may
-        // be another lineage in this one.
+        // when the old copy is proven to live in this account:
+        // it appears in this account's candidate listing, or it
+        // is a private exact-identity copy and the account is
+        // not proven different. A public copy fetching fine
+        // proves nothing (anyone can read it), and a stored id
+        // gone/unreachable here may belong to the previous
+        // account while listed copies are another lineage.
         BOOL deleteDuplicates = YES;
-        if (!gistId &&
-            ![strongSelf findGistIdWithToken:token
-                                      gistId:&gistId
-                                     message:&failure]) {
-            [strongSelf finish:completion
-                       success:NO
-                       message:failure ?: kSyncGistMsgGeneric];
-            return;
+        NSMutableSet<NSString *> *expectedIds = [NSMutableSet set];
+        NSMutableSet<NSString *> *allowedIds = [NSMutableSet set];
+        if (!gistId) {
+            if ([strongSelf hasSyncedBefore]) {
+                // Synced before but the id is lost: the old copy
+                // may live in another account. Create fresh here
+                // (explicit reset), delete nothing listed.
+                deleteDuplicates = NO;
+            }
+            if (![strongSelf findGistIdWithToken:token
+                                          gistId:&gistId
+                                         message:&failure]) {
+                [strongSelf finish:completion
+                           success:NO
+                           message:failure ?: kSyncGistMsgGeneric];
+                return;
+            }
         }
         NSArray *carryOver = @[];
         LCUpdaterSyncMergeResult *carryParsed = nil;
         NSMutableSet *incomplete = [NSMutableSet set];
+        BOOL storedListed = NO;
+        if (storedGistId) {
+            NSArray<NSDictionary *> *candidates = nil;
+            BOOL truncated = NO;
+            if ([strongSelf listSyncGistCandidatesWithToken:token
+                                                 candidates:&candidates
+                                                  truncated:&truncated
+                                                    message:NULL]) {
+                for (NSDictionary *candidate in candidates) {
+                    if ([candidate[@"id"]
+                            isEqualToString:storedGistId]) {
+                        storedListed = YES;
+                    }
+                }
+            }
+        }
         if (gistId) {
             LCSyncRemote *remote = nil;
             NSString *fetchFailure = nil;
+            // allowPublic only to READ a stored copy that was
+            // made public (carry-over); never write to it, and
+            // readability alone never authorizes deletion.
             if ([strongSelf fetchGist:gistId
-                                token:token
+token: <redacted>
                                  etag:nil
+                          allowPublic:YES
                                remote:&remote
                               message:&fetchFailure]) {
                 if (remote.notFound) {
-                    gistId = nil; // Explicit reset: create fresh.
                     if (storedGistId) {
                         deleteDuplicates = NO;
                     }
+                    gistId = nil; // Explicit reset: create fresh.
                 } else {
+                    BOOL provenInAccount =
+                        storedListed ||
+                        (!remote.isPublic &&
+                         (![strongSelf storedAccountId] ||
+                          [strongSelf accountProvenanceWithToken:token] !=
+                              LCUpdaterGistSyncAccountDifferent));
+                    if (storedGistId && !provenInAccount) {
+                        deleteDuplicates = NO;
+                    }
+                    if (deleteDuplicates) {
+                        [expectedIds addObject:gistId];
+                        [allowedIds addObject:gistId];
+                    }
                     [strongSelf loadKeyCacheIfNeeded];
                     if (strongSelf->_keyData) {
                         LCUpdaterSyncMergeResult *parsed = [strongSelf
@@ -6634,43 +7750,21 @@ token:token
                                   message:NULL];
                         if (parsed) {
                             carryParsed = parsed;
-                            // Collect first to learn incomplete
-                            // kinds before deciding carry-over.
-                            [strongSelf
-                                collectLocalEntriesDeferUnseen:NO
-                                                  deferChanged:NO
-                                                         dirty:NULL
-                                                  genuineDirty:NULL
-                                               genuineKeys:nil
-                                               incompleteKinds:incomplete];
-                            NSSet *included = [strongSelf includedKinds];
-                            NSMutableArray *carry =
-                                [NSMutableArray array];
-                            for (NSDictionary *entry in parsed.entries) {
-                                if (![included containsObject:entry[@"kind"]] ||
-                                    [incomplete containsObject:entry[@"kind"]]) {
-                                    [carry addObject:entry];
-                                }
-                            }
-                            carryOver = carry;
+                            carryOver = parsed.entries;
                         }
                     }
                 }
-            } else if ([fetchFailure isEqualToString:kSyncGistMsgPublicGist]) {
-                // Stored copy was made public: never write to it.
-                // Create a fresh private copy; duplicate cleanup
-                // after the reset deletes the public one so it
-                // does not stay decryptable with the old password.
-                gistId = nil;
             } else if ([fetchFailure
                            isEqualToString:kSyncGistMsgGistPermission] ||
                        [fetchFailure
-                           isEqualToString:kSyncGistMsgCloudNotFound]) {
-                // Stored id belongs to another account now. Reset
-                // is an explicit user action whose warning covers
-                // creating a copy in the current account — but
-                // not deleting this account's existing copies,
-                // which may be another lineage.
+                           isEqualToString:kSyncGistMsgCloudNotFound] ||
+                       [fetchFailure
+                           isEqualToString:kSyncGistMsgRemoteInvalid]) {
+                // Stored id belongs to another account, or is no
+                // longer a sync copy (renamed/extra file): reset
+                // creates a copy in the current account, but must
+                // not delete this account's existing copies or
+                // claim the old one is gone.
                 gistId = nil;
                 deleteDuplicates = NO;
             } else {
@@ -6680,6 +7774,20 @@ token:token
                 return;
             }
         }
+        // Merge duplicates under the cached key before rotation
+        // deletes any of them; unmergeable duplicates (manual
+        // backups, other passwords) are left in place and keep
+        // cleanup incomplete instead of being silently deleted.
+        [strongSelf loadKeyCacheIfNeeded];
+        carryOver = [strongSelf
+            entriesByMergingDuplicatesExcept:gistId ?: @""
+token: <redacted>
+                                     keyData:strongSelf->_keyData
+                                        salt:strongSelf->_keySalt
+                                  iterations:strongSelf->_keyIterations
+                                 baseEntries:carryOver
+                                  allowedIds:allowedIds
+                                 expectedIds:expectedIds];
         NSData *salt = [strongSelf randomSalt];
         NSData *keyData = salt
             ? LCUpdaterSyncDeriveKeyData(
@@ -6689,10 +7797,6 @@ token:token
             [strongSelf finish:completion success:NO message:kSyncGistMsgGeneric];
             return;
         }
-        // Genuine keys feed the conflict-loss warning, as in
-        // performSync: a carried-over entry beating a local edit
-        // (or an edit during the converge round-trip) must not
-        // be silent just because it arrived via reset.
         NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:NO
@@ -6704,11 +7808,9 @@ token:token
         LCUpdaterSyncMergeResult *merged =
             LCUpdaterSyncMergeEntries(local, carryOver, [NSDate date]);
         NSString *quarantineWarning = nil;
-        // Pass the carry-over parse: entries this build dropped
-        // while sanitizing the old copy are in neither carryOver
-        // nor the merge, and reset deletes the old Gist, so
-        // proceeding would lose them permanently. Fail closed
-        // and keep the old copy instead.
+        // Entries dropped while sanitizing the old copy are in
+        // neither carryOver nor the merge, and reset deletes
+        // the old Gist: fail closed and keep it instead.
         NSString *droppedFailure = [strongSelf
             droppedFailureForParsed:carryParsed
                              merged:merged
@@ -6722,10 +7824,14 @@ token:token
         }
         NSUInteger conflictLosses = LCUpdaterSyncConflictLossCount(
             local, merged.entries, genuineKeys);
+        NSArray<NSDictionary *> *mergedEntries =
+            [strongSelf entriesByPreservingFutureFieldsInMerged:
+                            merged.entries
+                                                     fromRemote:carryOver];
         NSString *warning = nil;
         if (![strongSelf
-                rotateToNewGistWithEntries:merged.entries
-token:token
+                rotateToNewGistWithEntries:mergedEntries
+token: <redacted>
                                    keyData:keyData
                                       salt:salt
                                 iterations:
@@ -6737,6 +7843,8 @@ token:token
                             conflictLosses:conflictLosses
                          quarantineWarning:quarantineWarning
                           deleteDuplicates:deleteDuplicates
+                               expectedIds:expectedIds
+                                allowedIds:allowedIds
                                    warning:&warning
                                    message:&failure]) {
             [strongSelf finish:completion
@@ -6757,13 +7865,25 @@ token:token
     // captures the new generation in enqueueOperation:.
     @synchronized (_stateLock) {
         _disableGeneration++;
+        if (_debounceBlock) {
+            dispatch_block_cancel(_debounceBlock);
+            _debounceBlock = nil;
+        }
     }
+    // Turn sync off synchronously too: a queued enable/change
+    // captured before this call must not persist enabled=YES
+    // after the switch went off (pushApplyConverge also
+    // re-checks the generation after its round-trip).
+    [self beginOwnWrite];
+    [[self defaults] setBool:NO forKey:kSyncGistEnabledKey];
+    [self endOwnWrite];
     __weak typeof(self) weakSelf = self;
     [self enqueueOperation:^{
         LCUpdaterGistSync *strongSelf = weakSelf;
         if (!strongSelf) {
             return;
         }
+        strongSelf->_verifiedAccountId = nil;
         BOOL success = YES;
         NSString *message = nil;
         BOOL deleted = NO;
@@ -6774,20 +7894,39 @@ token:token
         // not proven by cleaning this one.
         NSMutableSet<NSString *> *provenDeletedIds = [NSMutableSet set];
         if (deleteRemote) {
-            // Delete every sync copy in the account, duplicates
-            // and public copies included: deleting only the
-            // stored id would leave the others decryptable while
-            // the UI says the cloud copy is gone.
+            // Delete this lineage's sync copies in the account,
+            // duplicates and public copies included — but only
+            // copies proven to be this lineage: the stored id,
+            // ids recorded deletable by a merged cleanup, or a
+            // candidate that decrypts with the cached key. A
+            // manual same-description backup under another
+            // password is left in place and the delete reports
+            // incomplete instead of claiming the cloud is gone.
+            // Every known id (stored, markers, marker-expected,
+            // known set, candidates) must be proven deleted or
+            // gone from this account before completion clears
+            // any state; a copy renamed / given an extra file
+            // is unproven, never silently complete.
             NSString *failure = nil;
             NSString *token = [strongSelf tokenOrMessage:&failure];
             NSString *gistId = strongSelf.gistId;
             BOOL complete = token != nil;
+            if (!gistId && [strongSelf hasSyncedBefore]) {
+                complete = NO;
+            }
+            if (token && [strongSelf storedAccountId] &&
+                [strongSelf accountProvenanceWithToken:token] ==
+                    LCUpdaterGistSyncAccountDifferent) {
+                complete = NO;
+                token = nil; // Delete nothing in another account.
+            }
             NSArray<NSDictionary *> *candidates = nil;
             BOOL truncated = NO;
             if (token &&
                 ![strongSelf listSyncGistCandidatesWithToken:token
                                                   candidates:&candidates
                                                    truncated:&truncated
+                                                 recordKnown:YES
                                                      message:&failure]) {
                 complete = NO;
                 candidates = nil;
@@ -6795,58 +7934,150 @@ token:token
             if (truncated) {
                 complete = NO;
             }
-            BOOL storedListed = NO;
+            NSMutableSet<NSString *> *candidateIds = [NSMutableSet set];
             for (NSDictionary *candidate in candidates ?: @[]) {
-                if ([candidate[@"id"] isEqualToString:gistId]) {
-                    storedListed = YES;
-                }
+                [candidateIds addObject:candidate[@"id"]];
             }
+            BOOL storedListed =
+                gistId && [candidateIds containsObject:gistId];
+            // Expected = everything this device knows may hold
+            // its envelope; allowed = proven this lineage.
+            NSMutableSet<NSString *> *expectedIds = [NSMutableSet set];
+            NSMutableSet<NSString *> *allowedIds = [NSMutableSet set];
+            if (gistId) {
+                [expectedIds addObject:gistId];
+                [allowedIds addObject:gistId];
+            }
+            [expectedIds unionSet:[strongSelf pendingCleanupGistIds]];
+            [expectedIds unionSet:[strongSelf knownSyncGistIds]];
+            [expectedIds unionSet:candidateIds];
+            for (NSString *marker in [strongSelf pendingCleanupGistIds]) {
+                [expectedIds unionSet:
+                    [strongSelf pendingCleanupIdsForMarker:marker
+                                                       key:@"expected"]];
+                [allowedIds unionSet:
+                    [strongSelf pendingCleanupIdsForMarker:marker
+                                                       key:@"deletable"]];
+            }
+            // Stored copy not listed: probe identity before
+            // deleting listed copies. A private exact copy is
+            // proven gone by deleting it; a 404 with other
+            // candidates listed proves it is not in this
+            // account (but then listed copies may be another
+            // lineage and stay untouched, incomplete).
             BOOL storedProvenGone = NO;
             if (token && gistId && !storedListed) {
-                // Stored id is not a listed candidate (renamed,
-                // or another account's copy): the probe-and-search
-                // delete distinguishes "already gone" from
-                // "not deletable from this account". Run it
-                // before deleting the listed copies, whose
-                // presence is what makes a 404 probe ambiguous.
-                if ([strongSelf deleteGist:gistId
-                                       token:token
-                                   message:&failure]) {
-                    [provenDeletedIds addObject:gistId];
+                NSInteger probe =
+                    [strongSelf probeGistIdentity:gistId
+token: <redacted>
+                                      allowPublic:NO];
+                if (probe == 200) {
+                    if ([strongSelf deleteVerifiedGistId:gistId
+token: <redacted>
+                                             listedProof:NO
+                                                 message:&failure]) {
+                        [provenDeletedIds addObject:gistId];
+                        storedProvenGone = YES;
+                    } else {
+                        complete = NO;
+                    }
+                } else if (probe == 404 && candidateIds.count &&
+                           !truncated) {
                     storedProvenGone = YES;
+                    [provenDeletedIds addObject:gistId];
                 } else {
                     complete = NO;
                 }
             }
-            // Account-switch guard: when the stored copy is
-            // not listed and not proven gone from this
-            // account, the listed copies may be another
-            // lineage in a different account. Deleting them
-            // anyway (the old behavior) removed the wrong
-            // account's copy while the real one survived and
-            // the UI reported failure only after the damage.
-            // Delete nothing listed; the retry after
-            // re-enabling in the right account cleans up.
             BOOL mayDeleteListed =
                 LCUpdaterGistSyncMayDeleteListedCopies(
                     gistId.length > 0, storedListed,
                     storedProvenGone,
                     [strongSelf hasSyncedBefore]);
-            if (!mayDeleteListed && candidates.count) {
+            if (!mayDeleteListed && candidateIds.count) {
                 complete = NO;
                 LCUpdaterLog(@"Cloud Sync delete: stored copy not "
                              @"proven in this account; listed "
                              @"copies left untouched");
             }
+            [strongSelf loadKeyCacheIfNeeded];
             for (NSDictionary *candidate in
-                     mayDeleteListed ? (candidates ?: @[]) : @[]) {
-                if ([strongSelf deleteGistDirect:candidate[@"id"]
-                                           token:token
-                                         message:&failure]) {
-                    [provenDeletedIds addObject:candidate[@"id"]];
+                     (token && mayDeleteListed) ? (candidates ?: @[])
+                                                : @[]) {
+                NSString *candidateId = candidate[@"id"];
+                if (![allowedIds containsObject:candidateId]) {
+                    // Decrypt proof with the cached key.
+                    LCSyncRemote *remote = nil;
+                    if (strongSelf->_keyData &&
+                        [strongSelf fetchGist:candidateId
+token: <redacted>
+                                         etag:nil
+                                  allowPublic:YES
+                                       remote:&remote
+                                      message:NULL] &&
+                        !remote.notFound) {
+                        NSData *salt = nil;
+                        NSUInteger iterations = 0;
+                        if ([strongSelf envelope:remote.envelope
+                                            salt:&salt
+                                      iterations:&iterations] &&
+                            [strongSelf parseEnvelope:remote.envelope
+                                              keyData:strongSelf->_keyData
+                                                 salt:salt
+                                           iterations:iterations
+                                              message:NULL]) {
+                            [allowedIds addObject:candidateId];
+                        }
+                    }
+                }
+                if (![allowedIds containsObject:candidateId]) {
+                    complete = NO;
+                    continue;
+                }
+                if ([strongSelf deleteVerifiedGistId:candidateId
+token: <redacted>
+                                         listedProof:YES
+                                             message:&failure]) {
+                    [provenDeletedIds addObject:candidateId];
                 } else {
                     complete = NO;
                 }
+            }
+            // Known ids neither listed nor already proven must
+            // be proven gone from this account, or completion
+            // would falsely clear their markers.
+            if (token) {
+                for (NSString *expectedId in expectedIds) {
+                    if ([provenDeletedIds containsObject:expectedId] ||
+                        [candidateIds containsObject:expectedId]) {
+                        if (![provenDeletedIds
+                                containsObject:expectedId]) {
+                            complete = NO;
+                        }
+                        continue;
+                    }
+                    NSInteger probe =
+                        [strongSelf probeGistIdentity:expectedId
+token: <redacted>
+                                          allowPublic:NO];
+                    if (probe == 404 && candidateIds.count &&
+                        !truncated) {
+                        [provenDeletedIds addObject:expectedId];
+                    } else if (probe == 200 &&
+                               [allowedIds containsObject:expectedId] &&
+                               mayDeleteListed &&
+                               [strongSelf
+                                   deleteVerifiedGistId:expectedId
+token: <redacted>
+                                            listedProof:NO
+                                                message:&failure]) {
+                        [provenDeletedIds addObject:expectedId];
+                    } else {
+                        complete = NO;
+                    }
+                }
+            } else if (expectedIds.count) {
+                complete = NO;
             }
             deleted = complete;
             if (!deleted) {
@@ -6897,6 +8128,10 @@ token:token
             // keeps warning below instead of being falsely
             // cleared by this account's cleanup.
             [strongSelf removePendingCleanupGistIds:provenDeletedIds];
+            [[strongSelf defaults]
+                removeObjectForKey:kSyncGistAccountIdKey];
+            [[strongSelf defaults]
+                removeObjectForKey:kSyncGistKnownGistIdsKey];
         }
         if (!message) {
             // Disabling (with or without deleting this account's

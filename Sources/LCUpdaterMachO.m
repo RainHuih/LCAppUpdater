@@ -50,14 +50,158 @@ static BOOL LCReadU32(const unsigned char *bytes, NSUInteger length, NSUInteger 
 }
 
 static BOOL LCReadU64(const unsigned char *bytes, NSUInteger length, NSUInteger offset, BOOL swap, uint64_t *out) {
-    uint32_t hi = 0;
-    uint32_t lo = 0;
-    if (!LCReadU32(bytes, length, offset, swap, &hi) ||
-        !LCReadU32(bytes, length, offset + 4, swap, &lo)) {
+    // swap = big-endian storage (fat64 as written by lipo):
+    // high word first. Little-endian storage (cigam64):
+    // low word first. Treating both as high-first read a
+    // LE fat64 slice offset/size byte-swapped by word.
+    uint32_t first = 0;
+    uint32_t second = 0;
+    if (!LCReadU32(bytes, length, offset, swap, &first) ||
+        !LCReadU32(bytes, length, offset + 4, swap, &second)) {
         return NO;
     }
-    *out = ((uint64_t)hi << 32) | lo;
+    *out = swap ? (((uint64_t)first << 32) | second)
+                : (((uint64_t)second << 32) | first);
     return YES;
+}
+
+static const uint32_t kLCSegment64 = 0x19;
+
+/// Well-formed load-command chain: ncmds/sizeofcmds in
+/// bounds, every cmdsize >= 8 and 8-aligned (64-bit
+/// commands), the chain ending exactly at
+/// header+sizeofcmds. A 32-byte header alone (ncmds=0 or
+/// a chain running off the slice) is not a dylib dyld
+/// could load, whatever its magic/cpu/filetype say.
+static BOOL LCLoadCommandsAreWellFormed(const unsigned char *bytes,
+                                        NSUInteger length,
+                                        BOOL swap,
+                                        BOOL requireSegment) {
+    uint32_t ncmds = 0;
+    uint32_t sizeofcmds = 0;
+    if (length < kMachHeader64Size ||
+        !LCReadU32(bytes, length, 16, swap, &ncmds) ||
+        !LCReadU32(bytes, length, 20, swap, &sizeofcmds) ||
+        ncmds == 0 || ncmds > kMaxLoadCommands ||
+        sizeofcmds < 8 || sizeofcmds > kMaxLoadCommandBytes ||
+        (uint64_t)sizeofcmds > (uint64_t)length - kMachHeader64Size) {
+        return NO;
+    }
+    uint32_t cmdOffset = kMachHeader64Size;
+    uint32_t commandsEnd = kMachHeader64Size + sizeofcmds;
+    BOOL sawSegment = NO;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (cmdOffset > commandsEnd || commandsEnd - cmdOffset < 8) {
+            return NO;
+        }
+        uint32_t cmd = 0;
+        uint32_t cmdsize = 0;
+        if (!LCReadU32(bytes, length, cmdOffset, swap, &cmd) ||
+            !LCReadU32(bytes, length, cmdOffset + 4, swap, &cmdsize) ||
+            cmdsize < 8 || (cmdsize & 7u) != 0 ||
+            cmdsize > commandsEnd - cmdOffset) {
+            return NO;
+        }
+        if (cmd == kLCSegment64) {
+            if (cmdsize < 72) { // sizeof(segment_command_64)
+                return NO;
+            }
+            sawSegment = YES;
+        }
+        cmdOffset += cmdsize;
+    }
+    return cmdOffset == commandsEnd &&
+        (!requireSegment || sawSegment);
+}
+
+typedef struct {
+    uint32_t cputype;
+    uint64_t offset;
+    uint64_t size;
+} LCFatArch;
+
+/// Parse + validate a fat/fat64 arch table: count in
+/// bounds, every slice in-bounds, clear of the header/
+/// table, aligned as declared, fat64 reserved == 0, and
+/// slices pairwise non-overlapping (a slice aliasing the
+/// header or another slice is malformed, not a second
+/// architecture). Returns arch count, 0 when malformed.
+static uint32_t LCParseFatArchs(const unsigned char *bytes,
+                                NSUInteger length,
+                                uint32_t magic,
+                                LCFatArch *outArchs) {
+    BOOL swap = (magic == kFatCigam || magic == kFatCigam64);
+    BOOL isFat64 = (magic == kFatMagic64 || magic == kFatCigam64);
+    uint32_t count = 0;
+    if (!LCReadU32(bytes, length, 4, swap, &count) ||
+        count == 0 || count > kMaxFatArchs) {
+        return 0;
+    }
+    NSUInteger archSize = isFat64 ? 32 : 20;
+    uint64_t headerEnd = 8 + (uint64_t)count * archSize;
+    if (headerEnd > length) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        NSUInteger offset = 8 + (NSUInteger)i * archSize;
+        uint32_t cputype = 0;
+        uint32_t align = 0;
+        uint64_t sliceOffset = 0;
+        uint64_t sliceSize = 0;
+        if (!LCReadU32(bytes, length, offset, swap, &cputype)) {
+            return 0;
+        }
+        if (isFat64) {
+            uint32_t reserved = 0;
+            if (!LCReadU64(bytes, length, offset + 8, swap,
+                           &sliceOffset) ||
+                !LCReadU64(bytes, length, offset + 16, swap,
+                           &sliceSize) ||
+                !LCReadU32(bytes, length, offset + 24, swap,
+                           &align) ||
+                !LCReadU32(bytes, length, offset + 28, swap,
+                           &reserved) ||
+                reserved != 0) {
+                return 0;
+            }
+        } else {
+            uint32_t offset32 = 0;
+            uint32_t size32 = 0;
+            if (!LCReadU32(bytes, length, offset + 8, swap,
+                           &offset32) ||
+                !LCReadU32(bytes, length, offset + 12, swap,
+                           &size32) ||
+                !LCReadU32(bytes, length, offset + 16, swap,
+                           &align)) {
+                return 0;
+            }
+            sliceOffset = offset32;
+            sliceSize = size32;
+        }
+        if (sliceSize < kMachHeader64Size ||
+            sliceOffset < headerEnd ||
+            sliceOffset > length ||
+            sliceSize > (uint64_t)length - sliceOffset ||
+            align > 31 ||
+            (align > 0 &&
+             (sliceOffset & ((1ULL << align) - 1)) != 0)) {
+            return 0;
+        }
+        outArchs[i].cputype = cputype;
+        outArchs[i].offset = sliceOffset;
+        outArchs[i].size = sliceSize;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        for (uint32_t j = i + 1; j < count; j++) {
+            uint64_t aEnd = outArchs[i].offset + outArchs[i].size;
+            uint64_t bEnd = outArchs[j].offset + outArchs[j].size;
+            if (outArchs[i].offset < bEnd &&
+                outArchs[j].offset < aEnd) {
+                return 0;
+            }
+        }
+    }
+    return count;
 }
 
 static BOOL LCDataLooksLikeArm64DylibSlice(const unsigned char *bytes, NSUInteger length) {
@@ -80,7 +224,8 @@ static BOOL LCDataLooksLikeArm64DylibSlice(const unsigned char *bytes, NSUIntege
         !LCReadU32(bytes, length, 12, swap, &filetype)) {
         return NO;
     }
-    return cputype == kCPUTypeARM64 && filetype == kMHDylib;
+    return cputype == kCPUTypeARM64 && filetype == kMHDylib &&
+        LCLoadCommandsAreWellFormed(bytes, length, swap, YES);
 }
 
 static BOOL LCDataLooksLikeThinArm64Dylib(NSData *data) {
@@ -89,42 +234,16 @@ static BOOL LCDataLooksLikeThinArm64Dylib(NSData *data) {
 
 static BOOL LCDataLooksLikeFatArm64Dylib(NSData *data, uint32_t magic) {
     const unsigned char *bytes = (const unsigned char *)data.bytes;
-    NSUInteger length = data.length;
-    BOOL swap = (magic == kFatCigam || magic == kFatCigam64);
-    BOOL isFat64 = (magic == kFatMagic64 || magic == kFatCigam64);
-    uint32_t count = 0;
-    if (!LCReadU32(bytes, length, 4, swap, &count) || count == 0 || count > kMaxFatArchs) {
+    LCFatArch archs[kMaxFatArchs];
+    uint32_t count = LCParseFatArchs(bytes, data.length, magic, archs);
+    if (count == 0) {
         return NO;
     }
-    NSUInteger archSize = isFat64 ? 32 : 20;
     for (uint32_t i = 0; i < count; i++) {
-        NSUInteger offset = 8 + (NSUInteger)i * archSize;
-        uint32_t cputype = 0;
-        uint64_t sliceOffset = 0;
-        uint64_t sliceSize = 0;
-        if (!LCReadU32(bytes, length, offset, swap, &cputype)) {
-            return NO;
-        }
-        if (isFat64) {
-            if (!LCReadU64(bytes, length, offset + 8, swap, &sliceOffset) ||
-                !LCReadU64(bytes, length, offset + 16, swap, &sliceSize)) {
-                return NO;
-            }
-        } else {
-            uint32_t offset32 = 0;
-            uint32_t size32 = 0;
-            if (!LCReadU32(bytes, length, offset + 8, swap, &offset32) ||
-                !LCReadU32(bytes, length, offset + 12, swap, &size32)) {
-                return NO;
-            }
-            sliceOffset = offset32;
-            sliceSize = size32;
-        }
-        if (cputype != kCPUTypeARM64 || sliceSize < 32 ||
-            sliceOffset > length || sliceSize > (uint64_t)(length - (NSUInteger)sliceOffset)) {
-            continue;
-        }
-        if (LCDataLooksLikeArm64DylibSlice(bytes + (NSUInteger)sliceOffset, (NSUInteger)sliceSize)) {
+        if (archs[i].cputype == kCPUTypeARM64 &&
+            LCDataLooksLikeArm64DylibSlice(
+                bytes + (NSUInteger)archs[i].offset,
+                (NSUInteger)archs[i].size)) {
             return YES;
         }
     }
@@ -197,7 +316,7 @@ static BOOL LCUpdaterSnapshotParsesArm64SliceSignature(const unsigned char *byte
             !LCReadU32(bytes, available, cmdOffset + 4, swap, &cmdsize)) {
             return NO;
         }
-        if (cmdsize < 8 || (cmdsize & 3u) != 0 || cmdsize > commandsEnd - cmdOffset) {
+        if (cmdsize < 8 || (cmdsize & 7u) != 0 || cmdsize > commandsEnd - cmdOffset) {
             return NO;
         }
         if (cmd == kLCCodeSignature) {
@@ -208,7 +327,7 @@ static BOOL LCUpdaterSnapshotParsesArm64SliceSignature(const unsigned char *byte
             uint32_t dataSize = 0;
             if (!LCReadU32(bytes, available, cmdOffset + 8, swap, &dataOffset) ||
                 !LCReadU32(bytes, available, cmdOffset + 12, swap, &dataSize) ||
-                dataOffset < kMachHeader64Size || dataSize == 0 ||
+                dataOffset < commandsEnd || dataSize == 0 ||
                 (uint64_t)dataOffset + (uint64_t)dataSize > sliceSize) {
                 return NO;
             }
@@ -248,56 +367,24 @@ NSUInteger LCUpdaterFindArm64CodeSignatures(NSData *data,
         magic != kFatMagic64 && magic != kFatCigam64) {
         return 0;
     }
-    BOOL swap = (magic == kFatCigam || magic == kFatCigam64);
-    BOOL isFat64 = (magic == kFatMagic64 || magic == kFatCigam64);
-    uint32_t count = 0;
-    if (!LCReadU32(bytes, length, 4, swap, &count) ||
-        count == 0 || count > kMaxFatArchs) {
+    LCFatArch archs[kMaxFatArchs];
+    uint32_t count = LCParseFatArchs(bytes, length, magic, archs);
+    if (count == 0) {
         return 0;
     }
-    NSUInteger archSize = isFat64 ? 32 : 20;
-    if (count > (NSUInteger)(length - 8) / archSize) {
-        return 0;
-    }
-
     NSUInteger foundCount = 0;
     for (uint32_t i = 0; i < count; i++) {
-        NSUInteger offset = 8 + (NSUInteger)i * archSize;
-        uint32_t cputype = 0;
-        uint64_t sliceOffset = 0;
-        uint64_t sliceSize = 0;
-        if (!LCReadU32(bytes, length, offset, swap, &cputype)) {
-            return 0;
-        }
-        if (isFat64) {
-            if (!LCReadU64(bytes, length, offset + 8, swap, &sliceOffset) ||
-                !LCReadU64(bytes, length, offset + 16, swap, &sliceSize)) {
-                return 0;
-            }
-        } else {
-            uint32_t offset32 = 0;
-            uint32_t size32 = 0;
-            if (!LCReadU32(bytes, length, offset + 8, swap, &offset32) ||
-                !LCReadU32(bytes, length, offset + 12, swap, &size32)) {
-                return 0;
-            }
-            sliceOffset = offset32;
-            sliceSize = size32;
-        }
-        if (cputype != kCPUTypeARM64) {
+        if (archs[i].cputype != kCPUTypeARM64) {
             continue;
-        }
-        if (sliceOffset > length || sliceSize < kMachHeader64Size ||
-            sliceSize > (uint64_t)length - sliceOffset) {
-            return 0;
         }
         LCUpdaterMachOCodeSignature signature;
         memset(&signature, 0, sizeof(signature));
-        if (!LCUpdaterSnapshotParsesArm64SliceSignature(bytes + (NSUInteger)sliceOffset,
-                                                        (NSUInteger)sliceSize,
-                                                        sliceOffset,
-                                                        sliceSize,
-                                                        &signature)) {
+        if (!LCUpdaterSnapshotParsesArm64SliceSignature(
+                bytes + (NSUInteger)archs[i].offset,
+                (NSUInteger)archs[i].size,
+                archs[i].offset,
+                archs[i].size,
+                &signature)) {
             return 0;
         }
         if (foundCount >= maxCount) {
@@ -745,46 +832,34 @@ static BOOL LCUpdaterFileDescriptorHasValidExecutableCodeSignature(int fd) {
                 if (LCReadU32(prefix, sizeof(prefix), 4, swap, &count) &&
                     count > 0 && count <= kMaxFatArchs) {
                     NSUInteger archSize = isFat64 ? 32 : 20;
-                    NSUInteger tableSize = (NSUInteger)count * archSize;
-                    unsigned char *table = tableSize <= 4096 ? malloc(tableSize) : NULL;
-                    if (table && LCUpdaterPreadAll(fd, 8, table, tableSize)) {
+                    NSUInteger headerSize = 8 + (NSUInteger)count * archSize;
+                    unsigned char *header = malloc(headerSize);
+                    // Same strict table validation as the
+                    // in-memory parser: slices clear of the
+                    // header, aligned, non-overlapping.
+                    // LCParseFatArchs reads only the table
+                    // area of `header`; bounds are judged
+                    // against the real file size.
+                    if (header &&
+                        LCUpdaterPreadAll(fd, 0, header, headerSize)) {
+                        LCFatArch archs[kMaxFatArchs];
+                        uint32_t parsed = LCParseFatArchs(
+                            header, (NSUInteger)fileSize, magic, archs);
                         NSUInteger checked = 0;
-                        BOOL allValid = YES;
-                        for (uint32_t i = 0; i < count && allValid; i++) {
-                            NSUInteger offset = (NSUInteger)i * archSize;
-                            uint32_t cputype = 0;
-                            uint64_t sliceOffset = 0;
-                            uint64_t sliceSize = 0;
-                            BOOL parsed = LCReadU32(table, tableSize, offset, swap, &cputype);
-                            if (parsed && isFat64) {
-                                parsed = LCReadU64(table, tableSize, offset + 8, swap, &sliceOffset) &&
-                                         LCReadU64(table, tableSize, offset + 16, swap, &sliceSize);
-                            } else if (parsed) {
-                                uint32_t offset32 = 0;
-                                uint32_t size32 = 0;
-                                parsed = LCReadU32(table, tableSize, offset + 8, swap, &offset32) &&
-                                         LCReadU32(table, tableSize, offset + 12, swap, &size32);
-                                sliceOffset = offset32;
-                                sliceSize = size32;
-                            }
-                            if (!parsed) {
-                                allValid = NO;
-                                break;
-                            }
-                            if (cputype != kCPUTypeARM64) {
+                        BOOL allValid = parsed == count;
+                        for (uint32_t i = 0; i < parsed && allValid; i++) {
+                            if (archs[i].cputype != kCPUTypeARM64) {
                                 continue;
                             }
                             checked++;
-                            if (sliceOffset > fileSize ||
-                                sliceSize < kMachHeader64Size ||
-                                sliceSize > fileSize - sliceOffset ||
-                                !LCUpdaterFileSliceHasValidExecutableCodeSignature(fd, sliceOffset, sliceSize)) {
+                            if (!LCUpdaterFileSliceHasValidExecutableCodeSignature(
+                                    fd, archs[i].offset, archs[i].size)) {
                                 allValid = NO;
                             }
                         }
                         result = allValid && checked > 0;
                     }
-                    free(table);
+                    free(header);
                 }
             }
         }

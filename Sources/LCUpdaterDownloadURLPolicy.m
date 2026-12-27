@@ -233,6 +233,60 @@ static BOOL LCUpdaterCredentialItemName(NSString *name) {
     return NO;
 }
 
+static BOOL LCUpdaterCredentialPairsCarry(NSString *pairs);
+
+BOOL LCUpdaterPathSegmentIsCredentialKeyword(NSString *segment) {
+    if (![segment isKindOfClass:[NSString class]] ||
+        segment.length == 0) {
+        return NO;
+    }
+    NSString *decoded =
+        [segment stringByRemovingPercentEncoding] ?: segment;
+    NSString *normalized =
+        LCUpdaterCredentialNameNormalized(decoded);
+    if (normalized.length == 0) {
+        return NO;
+    }
+    if (LCUpdaterCredentialItemName(decoded) ||
+        [normalized isEqualToString:@"unlock"] ||
+        [normalized isEqualToString:@"unlocks"] ||
+        ([normalized hasPrefix:@"unlock"] &&
+            normalized.length <= 12)) {
+        return YES;
+    }
+    return NO;
+}
+
+/// Path-carried credentials: /unlock/<secret>/app.ipa, a
+/// token=<value> segment, or ;token=<value> matrix params.
+/// The canonical redaction marker is a hash, not a secret.
+static BOOL LCUpdaterPathCarriesCredentials(NSString *path) {
+    if (!path.length) {
+        return NO;
+    }
+    NSArray<NSString *> *segments =
+        [path componentsSeparatedByString:@"/"];
+    for (NSUInteger i = 0; i < segments.count; i++) {
+        NSString *segment = segments[i];
+        if (LCUpdaterPathSegmentIsCredentialKeyword(segment) &&
+            i + 1 < segments.count &&
+            segments[i + 1].length &&
+            ![segments[i + 1]
+                hasPrefix:@"__lc_path_sha256="]) {
+            return YES;
+        }
+        // key=value segment and ;key=value matrix params.
+        NSString *pairs = [segment
+            stringByReplacingOccurrencesOfString:@";"
+                                      withString:@"&"];
+        if ([pairs containsString:@"="] &&
+            LCUpdaterCredentialPairsCarry(pairs)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static BOOL LCUpdaterCredentialPairsCarry(NSString *pairs) {
     // Semicolon is a parameter separator to some servers;
     // a credential after ';' is still persisted in the URL.
@@ -276,6 +330,10 @@ BOOL LCUpdaterURLCarriesCredentials(NSURL *url) {
     NSString *rawQuery = components.percentEncodedQuery;
     if (rawQuery.length &&
         LCUpdaterCredentialPairsCarry(rawQuery)) {
+        return YES;
+    }
+    if (LCUpdaterPathCarriesCredentials(
+            components.percentEncodedPath)) {
         return YES;
     }
     // OAuth-implicit style fragment credentials ride in the
@@ -639,7 +697,7 @@ BOOL LCUpdaterIconURLAllowed(NSURL *url) {
     return LCUpdaterIconHostAllowed(absolute.host);
 }
 
-BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
+static BOOL LCUpdaterURLHostResolvesOnlyPublicUncached(NSURL *url) {
     if (![url isKindOfClass:[NSURL class]]) {
         return NO;
     }
@@ -703,4 +761,60 @@ BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
     }
     freeaddrinfo(answers);
     return sawAnswer && onlyPublic;
+}
+
+/// Timed + cached front end. getaddrinfo has no timeout of
+/// its own and callers sit on serial queues (manager,
+/// redirect delegate): a hung resolver froze every download
+/// behind it. Resolve on a global queue with a 3 s budget —
+/// timeout fails closed; the abandoned resolver thread is
+/// bounded by the system resolver and its result discarded.
+/// Verdicts cache per host for 60 s (cap 128 hosts), so
+/// chunk/redirect re-checks of one host resolve once. The
+/// cache never widens the verdict: it stores the exact
+/// fail-closed result of the uncached check.
+BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSString *host = LCUpdaterRedirectNormalizedHost(url);
+    if (host.length == 0) {
+        return NO;
+    }
+    static NSMutableDictionary<NSString *, NSArray *> *cache;
+    static NSLock *cacheLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+        cacheLock = [[NSLock alloc] init];
+    });
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    [cacheLock lock];
+    NSArray *hit = cache[host];
+    if (hit && now - [hit[1] doubleValue] < 60) {
+        BOOL verdict = [hit[0] boolValue];
+        [cacheLock unlock];
+        return verdict;
+    }
+    [cacheLock unlock];
+    __block BOOL verdict = NO;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            verdict = LCUpdaterURLHostResolvesOnlyPublicUncached(url);
+            dispatch_semaphore_signal(done);
+        });
+    if (dispatch_semaphore_wait(
+            done,
+            dispatch_time(DISPATCH_TIME_NOW,
+                          3 * NSEC_PER_SEC)) != 0) {
+        return NO; // resolver timeout: fail closed, uncached
+    }
+    [cacheLock lock];
+    if (cache.count >= 128) {
+        [cache removeAllObjects];
+    }
+    cache[host] = @[@(verdict), @(now)];
+    [cacheLock unlock];
+    return verdict;
 }

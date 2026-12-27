@@ -8,6 +8,7 @@
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#import <stdatomic.h>
 
 static const NSUInteger LCUpdaterLogMaxBytes = 256 * 1024;
 
@@ -130,7 +131,16 @@ static NSData *LCUpdaterLogReadData(NSString *path) {
     }
     NSData *data = nil;
     @try {
-        data = [handle readDataToEndOfFile];
+        // Cap the read at the file budget (tail): a log
+        // grown past the cap by another writer must not
+        // be loaded whole into memory on export/trim.
+        unsigned long long size = [handle seekToEndOfFile];
+        unsigned long long start =
+            size > LCUpdaterLogMaxBytes
+                ? size - LCUpdaterLogMaxBytes : 0;
+        [handle seekToFileOffset:start];
+        data = [handle readDataOfLength:
+            (NSUInteger)(size - start)];
     } @catch (__unused NSException *exception) {
         data = nil;
     }
@@ -138,8 +148,20 @@ static NSData *LCUpdaterLogReadData(NSString *path) {
     return data;
 }
 
+/// Pending-line ceiling: dense logging from many threads
+/// must not backlog the serial queue (and every retained
+/// message) without bound. Excess lines drop; the log is
+/// diagnostics, not an audit trail.
+static _Atomic NSUInteger LCUpdaterLogPending;
+static const NSUInteger LCUpdaterLogMaxPending = 1024;
+
 void LCUpdaterLog(NSString *format, ...) {
     if (!format.length) {
+        return;
+    }
+    if (atomic_fetch_add(&LCUpdaterLogPending, 1) >=
+        LCUpdaterLogMaxPending) {
+        atomic_fetch_sub(&LCUpdaterLogPending, 1);
         return;
     }
     va_list args;
@@ -150,6 +172,7 @@ void LCUpdaterLog(NSString *format, ...) {
     // and the timestamp formatting happens here too — NSDateFormatter is
     // not thread-safe, so it must not be shared across callers.
     dispatch_async(LCUpdaterLogQueue(), ^{
+        atomic_fetch_sub(&LCUpdaterLogPending, 1);
         static NSDateFormatter *formatter;
         static dispatch_once_t once;
         dispatch_once(&once, ^{
@@ -177,6 +200,17 @@ void LCUpdaterLog(NSString *format, ...) {
                 } @catch (__unused NSException *exception) {
                     LCUpdaterLogHandleSize = LCUpdaterLogMaxBytes;
                 }
+            }
+        }
+        if (LCUpdaterLogHandle) {
+            // Re-read the real size: the tracked size goes
+            // stale if another writer grew the file, and
+            // appends would sail past the cap.
+            @try {
+                LCUpdaterLogHandleSize =
+                    [LCUpdaterLogHandle seekToEndOfFile];
+            } @catch (__unused NSException *exception) {
+                LCUpdaterLogHandleSize = LCUpdaterLogMaxBytes;
             }
         }
         if (LCUpdaterLogHandle &&
