@@ -844,9 +844,9 @@ int main(void) {
                             record[@"declaredSHA256"] == nil &&
                             [store lookupReusableArchiveForIdentity:identity
                                                        expectedSize:variant[@"size"]
-                                                     expectedSHA256:variant[@"sha"]].status ==
+                                                     expectedSHA256:variant[@"sha"]].status !=
                                 LCUpdaterArchiveStoreLookupReusable,
-                            [@"invalid declared facts dropped and archive reusable: "
+                            [@"invalid declared facts dropped, lookup fail-closed: "
                                 stringByAppendingString:variantName]);
     }
     failures += LCCheck([LCUpdaterNormalizedDeclaredSize(@"12345")
