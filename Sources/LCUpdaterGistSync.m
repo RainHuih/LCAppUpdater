@@ -721,9 +721,23 @@ didCompleteWithError:(NSError *_Nullable)error {
                selector:@selector(userDefaultsDidChange)
                    name:NSUserDefaultsDidChangeNotification
                  object:nil];
-    // Baseline for the debounce gate; computing it is local only.
-    [self setLastFingerprintLocked:[self configurationFingerprint]];
-    [self pullIfStale];
+    // Baseline for the debounce gate, computed off the
+    // caller's (main) queue: canonical JSON over every
+    // collectable store + Keychain key hashes is a cold-
+    // start frame. A defaults change landing before the
+    // baseline compares against nil and schedules a sync —
+    // one extra round, never a lost edit.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        LCUpdaterGistSync *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf setLastFingerprintLocked:
+            [strongSelf configurationFingerprint]];
+        [strongSelf pullIfStale];
+    });
 }
 
 - (void)applicationWillEnterForeground {
@@ -1549,80 +1563,39 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// overwrites a configured cloud copy with an empty blob.
 - (NSDictionary *_Nullable)collectTranslationWithIncompleteKinds:
     (NSMutableSet<NSString *> *_Nullable)incompleteKinds {
-    __block NSDictionary *collected = nil;
-    __block BOOL incomplete = NO;
-    [self performOnMainQueueSync:^{
-        collected = [self collectTranslationOnMainQueue:&incomplete];
-    }];
-    if (incomplete) {
+    // Off-main snapshot: no provider switching, no main-queue
+    // hop (the old collect froze main for 4 Keychain reads
+    // plus defaults writes, twice per sync round). A stored
+    // but unreadable key makes the layer incomplete, exactly
+    // as the per-provider stored-state check did.
+    NSDictionary *snapshot = LCUpdaterTranslationSyncSnapshot();
+    if ([snapshot[@"incomplete"] boolValue]) {
         [incompleteKinds addObject:LCUpdaterSyncKindTranslation];
         return nil;
     }
-    return collected;
-}
-
-- (NSDictionary *_Nullable)collectTranslationOnMainQueue:
-    (BOOL *_Nullable)incompleteOut {
-    // Provider switching below is transient (original restored
-    // before returning): batch it so it never cancels
-    // in-flight translations or clears alert coalescing.
-    LCUpdaterTranslationBeginConfigBatch();
-    NSDictionary *collected =
-        [self collectTranslationBatchedOnMainQueue:incompleteOut];
-    LCUpdaterTranslationEndConfigBatch();
-    return collected;
-}
-
-- (NSDictionary *_Nullable)collectTranslationBatchedOnMainQueue:
-    (BOOL *_Nullable)incompleteOut {
-    NSUserDefaults *defaults = [self defaults];
-    NSString *originalProvider = LCUpdaterTranslationProvider();
     NSMutableDictionary *providers = [NSMutableDictionary dictionary];
-    BOOL incomplete = NO;
-    [self beginOwnWrite];
+    NSDictionary *snapshotProviders =
+        LCSyncSafeDictionary(snapshot[@"providers"]) ?: @{};
     for (NSString *provider in LCUpdaterTranslationProviders()) {
-        if (![provider isEqualToString:LCUpdaterTranslationProvider()]) {
-            LCUpdaterTranslationSetProvider(provider);
-        }
-        NSString *apiKey = LCUpdaterTranslationAPIKeyRead();
-        // Per-provider stored-state, not the keyHost marker
-        // alone: an unreadable key WITHOUT a marker (unbound
-        // legacy / marker lost) reads absent and syncing would
-        // delete the cloud key, so any stored-but-unreadable
-        // key makes the layer incomplete. A stale marker with
-        // no key anywhere (state None) must not freeze the
-        // layer incomplete forever.
-        if (!apiKey.length &&
-            LCUpdaterTranslationAPIKeyStoredState() !=
-                LCUpdaterTranslationStoredKeyStateNone) {
-            incomplete = YES;
-        }
-        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        NSDictionary *entry =
+            LCSyncSafeDictionary(snapshotProviders[provider]);
+        NSMutableDictionary *clean = [NSMutableDictionary dictionary];
+        NSString *apiKey = LCSyncSafeString(entry[@"apiKey"]);
         if (apiKey.length) {
-            entry[@"apiKey"] = apiKey;
+            clean[@"apiKey"] = apiKey;
         }
-        NSString *model = [defaults
-            stringForKey:[kSyncGistTranslationModelKeyPrefix
-                             stringByAppendingString:provider]];
+        NSString *model = LCSyncSafeString(entry[@"model"]);
         if (model.length) {
-            entry[@"model"] = model;
+            clean[@"model"] = model;
         }
-        if (entry.count) {
-            providers[provider] = entry;
+        if (clean.count) {
+            providers[provider] = clean;
         }
     }
-    if (![originalProvider isEqualToString:LCUpdaterTranslationProvider()]) {
-        LCUpdaterTranslationSetProvider(originalProvider);
-    }
-    [self endOwnWrite];
-    if (incompleteOut) {
-        *incompleteOut = incomplete;
-    }
-    if (incomplete) {
-        return nil;
-    }
-    BOOL enabled = LCUpdaterTranslationEnabled();
-    NSString *baseURL = [defaults stringForKey:kSyncGistTranslationBaseURLKey];
+    BOOL enabled = [snapshot[@"enabled"] boolValue];
+    NSString *originalProvider =
+        LCSyncSafeString(snapshot[@"provider"]) ?: @"openai";
+    NSString *baseURL = LCSyncSafeString(snapshot[@"baseURL"]);
     BOOL configured = enabled || providers.count || baseURL.length ||
                       ![originalProvider isEqualToString:@"openai"];
     if (!configured) {
@@ -1651,50 +1624,35 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// replacing a key's value while it is unreadable does not,
 /// which defers to the cloud copy instead of rolling it back.
 - (NSString *_Nullable)translationIncompleteBaselineHash {
-    __block NSString *hash = nil;
-    [self performOnMainQueueSync:^{
-        LCUpdaterTranslationBeginConfigBatch();
-        NSUserDefaults *defaults = [self defaults];
-        NSString *originalProvider = LCUpdaterTranslationProvider();
-        NSMutableDictionary *providers = [NSMutableDictionary dictionary];
-        [self beginOwnWrite];
-        for (NSString *provider in LCUpdaterTranslationProviders()) {
-            if (![provider isEqualToString:LCUpdaterTranslationProvider()]) {
-                LCUpdaterTranslationSetProvider(provider);
-            }
-            NSMutableDictionary *entry = [NSMutableDictionary dictionary];
-            NSString *model = [defaults
-                stringForKey:[kSyncGistTranslationModelKeyPrefix
-                                 stringByAppendingString:provider]];
-            if (model.length) {
-                entry[@"model"] = model;
-            }
-            if (LCUpdaterTranslationAPIKeyStoredState() !=
-                LCUpdaterTranslationStoredKeyStateNone) {
-                entry[@"hasKey"] = @YES;
-            }
-            if (entry.count) {
-                providers[provider] = entry;
-            }
+    NSDictionary *snapshot = LCUpdaterTranslationSyncSnapshot();
+    NSMutableDictionary *providers = [NSMutableDictionary dictionary];
+    NSDictionary *snapshotProviders =
+        LCSyncSafeDictionary(snapshot[@"providers"]) ?: @{};
+    for (NSString *provider in LCUpdaterTranslationProviders()) {
+        NSDictionary *entry =
+            LCSyncSafeDictionary(snapshotProviders[provider]);
+        NSMutableDictionary *clean = [NSMutableDictionary dictionary];
+        NSString *model = LCSyncSafeString(entry[@"model"]);
+        if (model.length) {
+            clean[@"model"] = model;
         }
-        if (![originalProvider
-                isEqualToString:LCUpdaterTranslationProvider()]) {
-            LCUpdaterTranslationSetProvider(originalProvider);
+        if ([entry[@"hasStored"] boolValue]) {
+            clean[@"hasKey"] = @YES;
         }
-        [self endOwnWrite];
-        NSMutableDictionary *state = [NSMutableDictionary dictionary];
-        state[@"enabled"] = @(LCUpdaterTranslationEnabled());
-        state[@"provider"] = originalProvider;
-        NSString *baseURL =
-            [defaults stringForKey:kSyncGistTranslationBaseURLKey];
-        if (baseURL.length) {
-            state[@"baseURL"] = baseURL;
+        if (clean.count) {
+            providers[provider] = clean;
         }
-        state[@"providers"] = providers;
-        hash = LCValueHash(state);
-        LCUpdaterTranslationEndConfigBatch();
-    }];
-    return hash;
+    }
+    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+    state[@"enabled"] = @([snapshot[@"enabled"] boolValue]);
+    state[@"provider"] =
+        LCSyncSafeString(snapshot[@"provider"]) ?: @"openai";
+    NSString *baseURL = LCSyncSafeString(snapshot[@"baseURL"]);
+    if (baseURL.length) {
+        state[@"baseURL"] = baseURL;
+    }
+    state[@"providers"] = providers;
+    return LCValueHash(state);
 }
 
 /// Stamp collected values against the meta store, producing local
@@ -2046,7 +2004,10 @@ didCompleteWithError:(NSError *_Nullable)error {
 /// hash of each stored translation API key (never the key
 /// itself), so entering, clearing or rotating a key triggers a
 /// sync.
-- (NSString *)configurationFingerprint {
+/// Raw collectable defaults values, for change detection
+/// without canonicalizing/hashing (deep isEqual on the
+/// captured copy is far cheaper than a fingerprint).
+- (NSDictionary *)collectableDefaultsSnapshotCanonical:(BOOL)canonicalOnly {
     NSUserDefaults *defaults = [self defaults];
     NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
     NSArray<NSString *> *keys = @[
@@ -2062,7 +2023,9 @@ didCompleteWithError:(NSError *_Nullable)error {
     ];
     for (NSString *key in keys) {
         id value = [defaults objectForKey:key];
-        if (value && LCCanonicalJSONString(@{@"v" : value})) {
+        if (value &&
+            (!canonicalOnly ||
+             LCCanonicalJSONString(@{@"v" : value}))) {
             snapshot[key] = value;
         }
     }
@@ -2078,6 +2041,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
         }
     }
+    return snapshot;
+}
+
+- (NSString *)configurationFingerprint {
+    NSUserDefaults *defaults = [self defaults];
+    NSMutableDictionary *snapshot =
+        [[self collectableDefaultsSnapshotCanonical:YES] mutableCopy];
     // Translation key rotation for the same origin changes no
     // defaults marker; include a hash of each stored key (never
     // the key itself) so rotating a key triggers the debounce.
@@ -3161,13 +3131,53 @@ didCompleteWithError:(NSError *_Nullable)error {
                                deferChanged:(BOOL)deferChanged
                               incompleteKinds:(NSSet<NSString *> *)incompleteKinds
                                      mismatch:(BOOL *_Nullable)mismatch {
-    // Collect-fresh, apply and meta-save run as one main-queue
-    // unit: user edits are made on the main queue, so none can
-    // land between the fresh collect and the whole-store apply
-    // writes and be overwritten unseen (the after-apply recollect
-    // cannot see an edit apply itself clobbered). The sync queue
-    // already waits on the main queue for translation collect/
-    // apply, and the main queue never waits on the sync queue.
+    // Split-phase: the heavy fresh collect + restamp compare
+    // + merge and the after-apply recollect run here on the
+    // sync queue; only the whole-store apply writes +
+    // saveMeta run on the main queue. The old all-main unit
+    // existed so a main-queue user edit could not land
+    // between collect and apply and be overwritten unseen —
+    // preserved by capturing the collectable defaults before
+    // the collect and re-verifying them unchanged on the
+    // main queue immediately before applying; a change
+    // retries the prepare phase (bounded, then the old
+    // all-main unit). Residual: a same-origin translation
+    // key rotation changes no defaults marker, so it is not
+    // seen by the re-verify; the debounce fingerprint (key
+    // hashes) schedules a follow-up sync that carries it.
+    for (NSUInteger attempt = 0; attempt < 3; attempt++) {
+        NSDictionary *before =
+            [self collectableDefaultsSnapshotCanonical:NO];
+        NSMutableSet *incomplete =
+            [incompleteKinds mutableCopy] ?: [NSMutableSet set];
+        NSArray *final = [self
+            prepareFinalEntriesFromMerged:merged
+                              deferUnseen:deferUnseen
+                             deferChanged:deferChanged
+                          incompleteKinds:incomplete];
+        __block BOOL applied = NO;
+        __block BOOL mismatched = NO;
+        [self performOnMainQueueSync:^{
+            if (![[self collectableDefaultsSnapshotCanonical:NO]
+                    isEqual:before]) {
+                return;
+            }
+            [self applyMergedEntries:final
+                     incompleteKinds:incomplete];
+            mismatched = [self
+                saveMetaFromMergedEntries:final
+                          incompleteKinds:incomplete];
+            applied = YES;
+        }];
+        if (!applied) {
+            continue;
+        }
+        if (mismatch) {
+            *mismatch = mismatched;
+        }
+        return [self afterApplyRecollectFinalEntries:final
+                                     incompleteKinds:incomplete];
+    }
     __block NSArray<NSDictionary *> *final = nil;
     __block BOOL mismatched = NO;
     [self performOnMainQueueSync:^{
@@ -3183,13 +3193,13 @@ didCompleteWithError:(NSError *_Nullable)error {
     return final;
 }
 
+/// Fresh collect + restamp + merge. Any queue (collect is
+/// defaults/Keychain reads; translation via snapshot).
 - (NSArray<NSDictionary *> *)
-    applyAndSaveMetaOnMainQueue:(NSArray<NSDictionary *> *)merged
-                    deferUnseen:(BOOL)deferUnseen
-                   deferChanged:(BOOL)deferChanged
-                incompleteKinds:(NSSet<NSString *> *)incompleteKinds
-                       mismatch:(BOOL *_Nullable)mismatch {
-    NSMutableSet *incomplete = [incompleteKinds mutableCopy] ?: [NSMutableSet set];
+    prepareFinalEntriesFromMerged:(NSArray<NSDictionary *> *)merged
+                      deferUnseen:(BOOL)deferUnseen
+                     deferChanged:(BOOL)deferChanged
+                  incompleteKinds:(NSMutableSet *)incomplete {
     NSArray *fresh = [self collectLocalEntriesDeferUnseen:deferUnseen
                                              deferChanged:deferChanged
                                                     dirty:NULL
@@ -3241,13 +3251,12 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     LCUpdaterSyncMergeResult *result =
         LCUpdaterSyncMergeEntries(adjusted, merged, [NSDate date]);
-    NSArray *final = result.entries;
-    [self applyMergedEntries:final incompleteKinds:incomplete];
-    BOOL mismatched =
-        [self saveMetaFromMergedEntries:final incompleteKinds:incomplete];
-    if (mismatch) {
-        *mismatch = mismatched;
-    }
+    return result.entries;
+}
+
+- (NSArray<NSDictionary *> *)
+    afterApplyRecollectFinalEntries:(NSArray *)final
+                    incompleteKinds:(NSMutableSet *)incomplete {
     // An edit that landed during apply itself: recollect and, if
     // it beats `final`, return it unpushed so the converge loop
     // pushes and re-applies it instead of meta certifying it.
@@ -3264,6 +3273,29 @@ didCompleteWithError:(NSError *_Nullable)error {
         return afterResult.entries;
     }
     return final;
+}
+
+- (NSArray<NSDictionary *> *)
+    applyAndSaveMetaOnMainQueue:(NSArray<NSDictionary *> *)merged
+                    deferUnseen:(BOOL)deferUnseen
+                   deferChanged:(BOOL)deferChanged
+                incompleteKinds:(NSSet<NSString *> *)incompleteKinds
+                       mismatch:(BOOL *_Nullable)mismatch {
+    NSMutableSet *incomplete =
+        [incompleteKinds mutableCopy] ?: [NSMutableSet set];
+    NSArray *final = [self
+        prepareFinalEntriesFromMerged:merged
+                          deferUnseen:deferUnseen
+                         deferChanged:deferChanged
+                      incompleteKinds:incomplete];
+    [self applyMergedEntries:final incompleteKinds:incomplete];
+    BOOL mismatched =
+        [self saveMetaFromMergedEntries:final incompleteKinds:incomplete];
+    if (mismatch) {
+        *mismatch = mismatched;
+    }
+    return [self afterApplyRecollectFinalEntries:final
+                                 incompleteKinds:incomplete];
 }
 
 #pragma mark GitHub Gist API

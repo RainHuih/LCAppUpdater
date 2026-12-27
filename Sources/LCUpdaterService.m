@@ -6902,19 +6902,30 @@ static NSString *LCStripQueryMarker(NSString *text) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         void (^progress)(LCUpdaterSnapshot *) =
             ^(LCUpdaterSnapshot *partial) {
-            // Throttle/coalesce: at most ~1.4 partials/sec
-            // (700ms: 150ms partials flickered the grid);
-            // skipped ones are superseded by the next
-            // completion or the final publish.
+            // Throttle/coalesce: at most one partial per 2s
+            // (700ms partials reloaded every page ~1.4x/sec
+            // through a refresh, eating scroll frames; the
+            // first partial still lands immediately and the
+            // final publish is never throttled). A partial
+            // whose display signature matches the snapshot
+            // already showing is skipped outright — pages
+            // would dedupe it after paying the broadcast.
             NSDate *now = [NSDate date];
             @synchronized (self->_persistLock) {
                 if (lastPartialAt &&
-                    [now timeIntervalSinceDate:lastPartialAt] < 0.7) {
+                    [now timeIntervalSinceDate:lastPartialAt] < 2.0) {
                     return;
                 }
                 if (generation != self->_stateGeneration) { return; }
                 if (self.latestSnapshot != baseSnapshot &&
                     self.latestSnapshot != ownPartial) { return; }
+                NSString *showingSignature =
+                    (ownPartial ?: baseSnapshot).displaySignature;
+                if (partial.displaySignature.length &&
+                    [partial.displaySignature
+                        isEqualToString:showingSignature]) {
+                    return;
+                }
                 lastPartialAt = now;
                 ownPartial = partial;
                 [self publishSnapshot:partial];
@@ -7847,7 +7858,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         @synchronized (lock) {
             NSDate *now = [NSDate date];
             if (lastEmitAt &&
-                [now timeIntervalSinceDate:lastEmitAt] < 0.7) {
+                [now timeIntervalSinceDate:lastEmitAt] < 2.0) {
                 return;
             }
             lastEmitAt = now;

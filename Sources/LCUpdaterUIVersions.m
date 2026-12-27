@@ -18,9 +18,25 @@
 @property (nonatomic, copy) void (^translateHandler)(void);
 - (void)setNotesExpanded:(BOOL)expanded hasMore:(BOOL)hasMore;
 - (void)setTranslateTitle:(nullable NSString *)title;
+/// Same title+style+category as last applied: skip the
+/// pill restyle (font/colors/title sets) on reconfigure.
+- (void)setActionTitle:(nullable NSString *)title
+                 style:(LCPillStyle)style;
 @end
 
-@implementation LCUpdaterVersionCell
+@implementation LCUpdaterVersionCell {
+    NSString *_translateTitleShown;
+    BOOL _translateTitleValid;
+    BOOL _notesExpandedShown;
+    BOOL _notesHasMoreShown;
+    BOOL _notesStateValid;
+    NSString *_notesCategoryShown;
+    BOOL _notesEnglishShown;
+    NSString *_actionTitleShown;
+    LCPillStyle _actionStyleShown;
+    NSString *_actionCategoryShown;
+    BOOL _actionStateValid;
+}
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
     if (self) {
@@ -125,6 +141,13 @@
     }
 }
 - (void)setTranslateTitle:(NSString *)title {
+    if (_translateTitleValid &&
+        ((_translateTitleShown == title) ||
+         [_translateTitleShown isEqualToString:title ?: @""])) {
+        return;
+    }
+    _translateTitleValid = YES;
+    _translateTitleShown = [title copy];
     _translateButton.hidden = !title.length;
     if (title.length) {
         UIButtonConfiguration *config = _translateButton.configuration;
@@ -135,12 +158,42 @@
     }
 }
 - (void)setNotesExpanded:(BOOL)expanded hasMore:(BOOL)hasMore {
+    // Expand/Collapse title is localized + scaled inside:
+    // category/language are part of the shown state.
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    BOOL english = LCUpdaterUsesEnglish();
+    if (_notesStateValid && _notesExpandedShown == expanded &&
+        _notesHasMoreShown == hasMore &&
+        [_notesCategoryShown isEqualToString:category] &&
+        _notesEnglishShown == english) {
+        return;
+    }
+    _notesStateValid = YES;
+    _notesExpandedShown = expanded;
+    _notesHasMoreShown = hasMore;
+    _notesCategoryShown = [category copy];
+    _notesEnglishShown = english;
     _notesLabel.numberOfLines = expanded ? 0 : 3;
     _expandButton.hidden = !hasMore;
     UIButtonConfiguration *config = _expandButton.configuration;
     config.title = expanded ? LCLocalized(@"Collapse") : LCLocalized(@"Expand");
     _expandButton.configuration = config;
     _expandButton.accessibilityLabel = config.title;
+}
+- (void)setActionTitle:(NSString *)title style:(LCPillStyle)style {
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    if (_actionStateValid && _actionStyleShown == style &&
+        [_actionTitleShown isEqualToString:title ?: @""] &&
+        [_actionCategoryShown isEqualToString:category]) {
+        return;
+    }
+    _actionStateValid = YES;
+    _actionTitleShown = [title copy];
+    _actionStyleShown = style;
+    _actionCategoryShown = [category copy];
+    LCStylePillButton(_actionButton, title, style);
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
@@ -162,6 +215,64 @@
 /// current/target rows, pinned into the visible set) so the sections
 /// below stay reachable; the section footer expands to the full list.
 static const NSUInteger kLCUpdaterCollapsedVersionCount = 3;
+
+/// Same-value label writes: reassigning identical text /
+/// attributed text invalidates layout on every reload pass.
+static void LCSetLabelTextIfChanged(UILabel *label, NSString *text) {
+    if (label.text != text &&
+        ![label.text isEqualToString:text ?: @""]) {
+        label.text = text;
+    }
+}
+static void LCSetLabelAttributedIfChanged(UILabel *label,
+                                          NSAttributedString *text) {
+    if (label.attributedText != text &&
+        ![label.attributedText isEqualToAttributedString:
+            text ?: [[NSAttributedString alloc] init]]) {
+        label.attributedText = text;
+    }
+}
+
+/// candidate bundle == already-trimmed-lowercase target,
+/// without allocating trim+lowercase per library app.
+/// ASCII fast path is exact (lowercaseString folds ASCII
+/// A-Z only there); anything else falls back to the
+/// original trim+lowercase comparison.
+static BOOL LCBundledIDMatchesNormalized(NSString *candidate,
+                                         NSString *normalized) {
+    if (!candidate.length || !normalized.length) {
+        return NO;
+    }
+    NSUInteger length = candidate.length;
+    if (length == normalized.length) {
+        BOOL ascii = YES;
+        BOOL equal = YES;
+        for (NSUInteger i = 0; i < length; i++) {
+            unichar c = [candidate characterAtIndex:i];
+            unichar t = [normalized characterAtIndex:i];
+            if (c > 127 || t > 127) { ascii = NO; break; }
+            if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; }
+            if (c != t) { equal = NO; }
+        }
+        if (ascii) {
+            return equal;
+        }
+    } else {
+        // Length differs: only surrounding whitespace can
+        // still match after trimming. No whitespace at
+        // either end means trimmed == raw, so no match.
+        NSCharacterSet *space =
+            [NSCharacterSet whitespaceAndNewlineCharacterSet];
+        if (![space characterIsMember:
+                [candidate characterAtIndex:0]] &&
+            ![space characterIsMember:
+                [candidate characterAtIndex:length - 1]]) {
+            return NO;
+        }
+    }
+    return [LCTrimmedBundleIdentifier(candidate).lowercaseString
+        isEqualToString:normalized];
+}
 
 typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCUpdaterVersionsSectionSources = 0,
@@ -291,6 +402,50 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// queued warmup aborts instead of building an index
     /// nobody will query.
     NSUInteger _matchIndexWarmupGeneration;
+    /// Warmup (match index + picker/rebind precompute) for
+    /// the staged snapshot: the flush defers (async retry,
+    /// capped) while it runs instead of waiting on the
+    /// match-index build lock on the main thread.
+    __weak LCUpdaterSnapshot *_warmupSnapshot;
+    BOOL _warmupDone;
+    NSUInteger _warmupWaitRetries;
+    __weak LCUpdaterSnapshot *_warmupWaitSnapshot;
+    /// Picker group + rebound source precomputed off-main
+    /// in the warmup, validated against the exact inputs
+    /// applySnapshotModel: would scan with.
+    __weak LCUpdaterSnapshot *_pickerStashSnapshot;
+    __weak LCSourceApp *_pickerStashOld;
+    NSString *_pickerStashBundle;
+    BOOL _pickerStashHadPicker;
+    BOOL _pickerStashDirect;
+    BOOL _pickerStashGroupComputed;
+    NSArray<LCSourceApp *> *_pickerStashGroup;
+    LCSourceApp *_pickerStashRebound;
+    BOOL _pickerStashValid;
+    /// Blocked-flush poll count (backoff + hard cap).
+    NSUInteger _flushPollCount;
+    /// Async pin scan token (collapsedVersionIndexes).
+    NSUInteger _pinScanToken;
+    /// Header same-value signature of the last built header.
+    NSString *_headerSignature;
+    /// Rendered-notes cache keyed by source-text identity
+    /// (entry retains the text, so the pointer key cannot
+    /// be recycled under it): markdown render + preview
+    /// truncation + needs-translation, per expanded state
+    /// and content-size category.
+    NSMutableDictionary<NSValue *, NSDictionary *>
+        *_notesRenderCache;
+    /// Translation config snapshot for cell configuration
+    /// bursts (one reloadData configures many rows):
+    /// enabled/target/has-key re-read at most every 100ms
+    /// instead of per cell.
+    NSTimeInterval _translationSnapshotAt;
+    BOOL _translationSnapshotEnabled;
+    NSString *_translationSnapshotTarget;
+    BOOL _translationSnapshotHasKey;
+    /// Picker ordinal per source app (identity-keyed),
+    /// built with _sourcePickerCounts.
+    NSDictionary<NSValue *, NSNumber *> *_sourcePickerOrdinals;
     /// An animated row reload is in flight; a coalesced
     /// reloadData must not land inside that animation.
     BOOL _rowAnimationInFlight;
@@ -388,7 +543,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// log IO cannot perturb the timing being measured.
     /// The frame where a value steps is the jitter frame,
     /// and which value stepped names the mechanism.
-    NSMutableArray<NSString *> *_transitionFrameLog;
+    NSMutableData *_transitionFrameSamples;
     double _transitionSamplerStartTs;
 }
 - (instancetype)initWithTitle:(NSString *)title
@@ -562,6 +717,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // republishes originals. No auto re-translate is armed:
     // attempted flags stay, manual Translate still works.
     [self clearTranslatedNotes];
+    [_notesRenderCache removeAllObjects];
     [_translationHidden removeAllObjects];
     [_descriptionTranslator clearCachedTranslation];
     [self invalidateArchivedIPAs];
@@ -754,6 +910,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (!self.isViewLoaded) {
         return;
     }
+    if (reloadData || header) {
+        // Fresh dirty work re-arms the blocked-flush poll.
+        _flushPollCount = 0;
+    }
     _pendingReloadData = _pendingReloadData || reloadData;
     _pendingHeaderRebuild = _pendingHeaderRebuild || header;
     if (_coalescedReloadScheduled) {
@@ -870,10 +1030,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         // short timer while work stays pending. A covered /
         // not-yet-appeared page waits for viewDidAppear instead
         // of polling.
-        if (_viewAppeared && self.view.window) {
+        if (_viewAppeared && self.view.window &&
+            _flushPollCount < 120) {
+            // Backoff + hard cap: 0.4s x25, then 2s, stop
+            // after 120 polls (~3min blocked). Pending work
+            // stays dirty; viewDidAppear, the transition
+            // hook below, or fresh dirty work re-arms it.
+            _flushPollCount++;
+            NSTimeInterval pollDelay =
+                _flushPollCount <= 25 ? 0.4 : 2.0;
             __weak typeof(self) weakRetry = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.4 * NSEC_PER_SEC)),
+                                         (int64_t)(pollDelay * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCUpdaterVersionsViewController *controller = weakRetry;
                 if (controller &&
@@ -909,6 +1077,41 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             }];
         }
         return;
+    }
+    _flushPollCount = 0;
+    if (_pendingSnapshot && _warmupSnapshot == _pendingSnapshot &&
+        !_warmupDone) {
+        // The staged apply queries the match index; while
+        // the off-main warmup is still building it, that
+        // query waits on the build lock (~310ms measured)
+        // on the main thread. Defer the whole flush and
+        // retry async instead: the model stays staged, the
+        // table keeps the old consistent model, and the
+        // warmup completion schedules the flush. Cap the
+        // wait (60 x 50ms) so a lost warmup falls back to
+        // the old synchronous apply instead of never
+        // publishing.
+        if (_warmupWaitSnapshot != _pendingSnapshot) {
+            _warmupWaitSnapshot = _pendingSnapshot;
+            _warmupWaitRetries = 0;
+        }
+        if (_warmupWaitRetries < 60) {
+            _warmupWaitRetries++;
+            __weak typeof(self) weakWait = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.05 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                LCUpdaterVersionsViewController *controller = weakWait;
+                if (controller &&
+                    (controller->_pendingReloadData ||
+                     controller->_pendingHeaderRebuild ||
+                     controller->_pendingSnapshot)) {
+                    [controller scheduleCoalescedReloadData:NO
+                                                     header:NO];
+                }
+            });
+            return;
+        }
     }
     NSTimeInterval flushStart = [NSDate timeIntervalSinceReferenceDate];
     BOOL reloadData = _pendingReloadData;
@@ -1096,28 +1299,142 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self warmMatchIndexForSnapshot:snapshot];
     [self scheduleCoalescedReloadData:YES header:YES];
 }
-/// Build the snapshot's match index (whole-library scan:
-/// every version's URL policy + claims) on a global queue
-/// so the coalesced flush's applySnapshotModel: does not
-/// first-pay it on the main thread. Only the existing
-/// public match query is used: querying any library app
-/// triggers the same index+claims build applySnapshotModel:
-/// needs (bundle lookup, plus the source-app fallback),
-/// exactly as Browse's background compute prewarms it.
-/// The index is lock-guarded and cached per snapshot, so a
-/// flush that beats the warmup waits on that lock for the
-/// remainder of the build instead of building on main, and
-/// a flush deferred by a transition/modal/drag finds it
-/// already built. Generation + latest-snapshot guards drop
-/// a queued warmup whose snapshot was superseded (or whose
-/// page went away) before it started.
-- (void)warmMatchIndexForSnapshot:(LCUpdaterSnapshot *)snapshot {
-    LCSourceApp *probe = snapshot.library.firstObject;
-    if (!probe) {
-        return;
+/// Picker group + rebound source for a staged snapshot:
+/// the whole-library trim+lowercase group scan and the
+/// two-pass rebind scan applySnapshotModel: used to run
+/// on the main thread inside the flush. Pure over the
+/// captured inputs (model objects are read, never
+/// mutated), so the warmup runs it off-main and apply
+/// falls back to it inline only when no valid stash
+/// exists. Semantics identical to the old inline scan:
+/// group = same-bundle library apps (only when a picker
+/// existed and a group bundle resolves), rebound = first
+/// exact-source same-app candidate, else first canonical-
+/// source one. The newMatch fallback stays in apply.
+- (void)computePickerGroup:(NSArray<LCSourceApp *> **)outGroup
+                   rebound:(LCSourceApp **)outRebound
+            groupComputed:(BOOL *)outGroupComputed
+               forSnapshot:(LCUpdaterSnapshot *)snapshot
+                       old:(LCSourceApp *)old
+                    bundle:(NSString *)bundle
+                 hadPicker:(BOOL)hadPicker {
+    NSMutableArray<LCSourceApp *> *group = [NSMutableArray array];
+    NSString *groupBundle = LCTrimmedBundleIdentifier(
+        old.bundleIdentifier.length
+            ? old.bundleIdentifier
+            : bundle).lowercaseString;
+    BOOL groupComputed = hadPicker && groupBundle.length > 0;
+    if (groupComputed) {
+        for (LCSourceApp *candidate in snapshot.library) {
+            if (LCBundledIDMatchesNormalized(
+                    candidate.bundleIdentifier, groupBundle)) {
+                [group addObject:candidate];
+            }
+        }
     }
+    NSString *oldKey = [self sourceIdentityKeyForApp:old];
+    NSString *oldTargetKey = old
+        ? LCUpdaterTargetSourceKeyForSourceApp(old) : nil;
+    NSArray<LCSourceApp *> *pool =
+        group.count ? group : snapshot.library;
+    LCSourceApp *rebound = nil;
+    for (NSUInteger pass = 0; pass < 2 && !rebound; pass++) {
+        for (LCSourceApp *candidate in pool) {
+            // Cheap identity first; the same-listing check
+            // (target source keys for both sides) only runs
+            // when bundle/name did not already match, and
+            // reuses the precomputed old key.
+            BOOL sameApp = bundle.length
+                ? LCBundledIDMatchesNormalized(
+                      candidate.bundleIdentifier, bundle)
+                : [candidate.name isEqualToString:old.name ?: @""];
+            if (!sameApp) {
+                sameApp = candidate == old ||
+                    (old != nil &&
+                     LCUpdaterListingIdentityMatches(
+                        LCUpdaterTargetSourceKeyForSourceApp(candidate),
+                        candidate.name, candidate.bundleIdentifier,
+                        oldTargetKey, old.name,
+                        old.bundleIdentifier));
+            }
+            if (!sameApp) {
+                continue;
+            }
+            BOOL sameSource = pass == 0
+                ? [candidate.sourceURL.absoluteString
+                      isEqualToString:old.sourceURL.absoluteString ?: @""]
+                : [oldKey isEqualToString:
+                      [self sourceIdentityKeyForApp:candidate] ?: @""];
+            if (sameSource) {
+                rebound = candidate;
+                break;
+            }
+        }
+    }
+    if (outGroup) { *outGroup = [group copy]; }
+    if (outRebound) { *outRebound = rebound; }
+    if (outGroupComputed) { *outGroupComputed = groupComputed; }
+}
+/// Build the snapshot's match index (whole-library scan:
+/// every version's URL policy + claims) and the picker/
+/// rebind precompute on a global queue so the coalesced
+/// flush neither waits on the index build lock nor scans
+/// the library on the main thread: the flush defers
+/// (capped async retry) until this lands, then applies
+/// with the stash. Only the existing public match query
+/// is used: querying any library app triggers the same
+/// index+claims build applySnapshotModel: needs (bundle
+/// lookup, plus the source-app fallback), exactly as
+/// Browse's background compute prewarms it. Generation +
+/// latest-snapshot guards drop a queued warmup whose
+/// snapshot was superseded (or whose page went away)
+/// before it started; a latest-mismatch still marks the
+/// warmup done so the flush falls back inline instead of
+/// waiting out the cap.
+- (void)warmMatchIndexForSnapshot:(LCUpdaterSnapshot *)snapshot {
     NSUInteger generation = __atomic_add_fetch(
         &_matchIndexWarmupGeneration, 1, __ATOMIC_RELAXED);
+    _warmupSnapshot = snapshot;
+    _warmupDone = NO;
+    _pickerStashValid = NO;
+    // Capture apply's picker inputs now (main thread):
+    // bundle derivation mirrors applySnapshotModel:'s.
+    LCSourceApp *old = self.selectedSourceApp;
+    NSString *bundle = LCTrimmedBundleIdentifier(
+        _installed.bundleIdentifier.length
+            ? _installed.bundleIdentifier
+            : (_bundleIdentifier.length ? _bundleIdentifier
+                : old.bundleIdentifier)).lowercaseString ?: @"";
+    BOOL hadPicker = _sourceApps.count > 1;
+    BOOL direct = _directSource;
+    LCSourceApp *probe = snapshot.library.firstObject;
+    if (!probe) {
+        // Empty library: no index to build, picker scan is
+        // over zero apps. Stash synchronously.
+        NSArray<LCSourceApp *> *group = nil;
+        LCSourceApp *rebound = nil;
+        BOOL groupComputed = NO;
+        if (direct || hadPicker) {
+            [self computePickerGroup:&group
+                             rebound:&rebound
+                      groupComputed:&groupComputed
+                         forSnapshot:snapshot
+                                 old:old
+                              bundle:bundle
+                           hadPicker:hadPicker];
+        }
+        _pickerStashSnapshot = snapshot;
+        _pickerStashOld = old;
+        _pickerStashBundle = bundle;
+        _pickerStashHadPicker = hadPicker;
+        _pickerStashDirect = direct;
+        _pickerStashGroupComputed = groupComputed;
+        _pickerStashGroup = group;
+        _pickerStashRebound = rebound;
+        _pickerStashValid = direct || hadPicker;
+        _warmupDone = YES;
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(
                        QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1125,22 +1442,67 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         if (!controller ||
             __atomic_load_n(
                 &controller->_matchIndexWarmupGeneration,
-                __ATOMIC_RELAXED) != generation ||
-            [LCUpdaterService sharedService].latestSnapshot !=
-                snapshot) {
+                __ATOMIC_RELAXED) != generation) {
             return;
         }
-        NSTimeInterval warmStart =
-            [NSDate timeIntervalSinceReferenceDate];
-        LCUpdaterMatchForSourceApp(snapshot, probe);
-        double warmMs =
-            ([NSDate timeIntervalSinceReferenceDate] -
-             warmStart) * 1000.0;
-        if (warmMs > 4.0) {
-            LCUpdaterLog(@"DetailTiming match-warmup: %.1fms "
-                         @"library=%lu",
-                warmMs, (unsigned long)snapshot.library.count);
+        NSArray<LCSourceApp *> *group = nil;
+        LCSourceApp *rebound = nil;
+        BOOL groupComputed = NO;
+        BOOL stashValid = NO;
+        if ([LCUpdaterService sharedService].latestSnapshot ==
+                snapshot) {
+            NSTimeInterval warmStart =
+                [NSDate timeIntervalSinceReferenceDate];
+            LCUpdaterMatchForSourceApp(snapshot, probe);
+            double warmMs =
+                ([NSDate timeIntervalSinceReferenceDate] -
+                 warmStart) * 1000.0;
+            NSTimeInterval pickerStart =
+                [NSDate timeIntervalSinceReferenceDate];
+            if (direct || hadPicker) {
+                [controller computePickerGroup:&group
+                                       rebound:&rebound
+                                groupComputed:&groupComputed
+                                   forSnapshot:snapshot
+                                           old:old
+                                        bundle:bundle
+                                     hadPicker:hadPicker];
+                stashValid = YES;
+            }
+            double pickerMs =
+                ([NSDate timeIntervalSinceReferenceDate] -
+                 pickerStart) * 1000.0;
+            if (warmMs > 4.0 || pickerMs > 4.0) {
+                LCUpdaterLog(@"DetailTiming match-warmup: %.1fms "
+                             @"picker=%.1fms library=%lu",
+                    warmMs, pickerMs,
+                    (unsigned long)snapshot.library.count);
+            }
         }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterVersionsViewController *c = weakSelf;
+            if (!c ||
+                __atomic_load_n(&c->_matchIndexWarmupGeneration,
+                                __ATOMIC_RELAXED) != generation ||
+                c->_warmupSnapshot != snapshot) {
+                return;
+            }
+            c->_pickerStashSnapshot = snapshot;
+            c->_pickerStashOld = old;
+            c->_pickerStashBundle = bundle;
+            c->_pickerStashHadPicker = hadPicker;
+            c->_pickerStashDirect = direct;
+            c->_pickerStashGroupComputed = groupComputed;
+            c->_pickerStashGroup = group;
+            c->_pickerStashRebound = rebound;
+            c->_pickerStashValid = stashValid;
+            c->_warmupDone = YES;
+            if (c->_pendingSnapshot == snapshot &&
+                (c->_pendingReloadData ||
+                 c->_pendingHeaderRebuild)) {
+                [c scheduleCoalescedReloadData:NO header:NO];
+            }
+        });
     });
 }
 - (void)applySnapshotModel:(LCUpdaterSnapshot *)snapshot {
@@ -1174,47 +1536,36 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     BOOL hadPicker = _sourceApps.count > 1;
     if (_directSource || hadPicker) {
-        NSMutableArray<LCSourceApp *> *group = [NSMutableArray array];
-        NSString *groupBundle = LCTrimmedBundleIdentifier(
-            self.selectedSourceApp.bundleIdentifier.length
-                ? self.selectedSourceApp.bundleIdentifier
-                : bundle).lowercaseString;
-        if (hadPicker && groupBundle.length) {
-            for (LCSourceApp *candidate in snapshot.library) {
-                if ([LCTrimmedBundleIdentifier(candidate.bundleIdentifier)
-                        .lowercaseString isEqualToString:groupBundle]) {
-                    [group addObject:candidate];
-                }
-            }
-            _sourceApps = group.count > 1 ? [group copy] : nil;
-        }
-        // Rebind the picked source by exact source URL + bundle
-        // identity first, canonical source identity as fallback.
+        // Picker group + rebound: warmup stash when it was
+        // computed for exactly these inputs, else the same
+        // scan inline (synchronous apply paths, superseded
+        // warmup). bundle here is nil when no identity
+        // resolved; the stash stores @"" for that.
         LCSourceApp *old = self.selectedSourceApp;
-        NSString *oldKey = [self sourceIdentityKeyForApp:old];
-        NSArray<LCSourceApp *> *pool = group.count ? group : snapshot.library;
+        NSArray<LCSourceApp *> *group = nil;
         LCSourceApp *rebound = nil;
-        for (NSUInteger pass = 0; pass < 2 && !rebound; pass++) {
-            for (LCSourceApp *candidate in pool) {
-                BOOL sameApp = LCUpdaterSourceAppsSameListing(
-                        candidate, old) ||
-                    (bundle.length
-                    ? [LCTrimmedBundleIdentifier(candidate.bundleIdentifier)
-                          .lowercaseString isEqualToString:bundle]
-                    : [candidate.name isEqualToString:old.name ?: @""]);
-                if (!sameApp) {
-                    continue;
-                }
-                BOOL sameSource = pass == 0
-                    ? [candidate.sourceURL.absoluteString
-                          isEqualToString:old.sourceURL.absoluteString ?: @""]
-                    : [oldKey isEqualToString:
-                          [self sourceIdentityKeyForApp:candidate] ?: @""];
-                if (sameSource) {
-                    rebound = candidate;
-                    break;
-                }
-            }
+        BOOL groupComputed = NO;
+        if (_pickerStashValid &&
+            _pickerStashSnapshot == snapshot &&
+            _pickerStashOld == old &&
+            _pickerStashHadPicker == hadPicker &&
+            _pickerStashDirect == _directSource &&
+            [_pickerStashBundle isEqualToString:bundle ?: @""]) {
+            group = _pickerStashGroup;
+            rebound = _pickerStashRebound;
+            groupComputed = _pickerStashGroupComputed;
+        } else {
+            [self computePickerGroup:&group
+                             rebound:&rebound
+                      groupComputed:&groupComputed
+                         forSnapshot:snapshot
+                                 old:old
+                              bundle:bundle ?: @""
+                           hadPicker:hadPicker];
+        }
+        _pickerStashValid = NO;
+        if (groupComputed) {
+            _sourceApps = group.count > 1 ? group : nil;
         }
         if (!rebound && group.count) {
             id original = newMatch.targetResolution.targetSource.originalSource;
@@ -1284,6 +1635,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // the user never asked to expand.
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
+    _pinScanToken++;
     [self invalidateArchivedIPAs];
     [self refreshDetailNavigationButtons];
     // Caller (the coalesced flush, or an appearance path that
@@ -1515,6 +1867,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     });
 }
 
+/// One raw transition frame sample. The tick appends
+/// this struct (no string formatting, no per-frame log
+/// IO) so sampling cannot perturb the timing it measures;
+/// lines are formatted once, in one log write, at stop.
+typedef struct {
+    double frame;
+    double tMs;
+    double offsetY;
+    double adjTop;
+    double insetTop;
+    double safeTop;
+    double headerH;
+    double headerW;
+    double boundsW;
+    double contentH;
+    double layouts;
+    double navBarH;
+    BOOL pendingH;
+    BOOL pendingR;
+    BOOL navHidden;
+} LCUpdaterTransitionFrameSample;
 - (void)transitionDisplayLinkTick:(CADisplayLink *)link {
     double ts = link.timestamp;
     if (_transitionLastFrameTs > 0) {
@@ -1525,40 +1898,64 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     _transitionLastFrameTs = ts;
     _transitionFrames++;
-    if (_transitionFrameLog.count < 240) {
+    if (_transitionFrameSamples.length <
+            240 * sizeof(LCUpdaterTransitionFrameSample)) {
         UITableView *table = self.tableView;
-        [_transitionFrameLog addObject:[NSString stringWithFormat:
-            @"f=%lu t=%.1f offsetY=%.2f adjTop=%.2f insetTop=%.2f "
-            @"safeTop=%.2f headerH=%.2f headerW=%.2f boundsW=%.2f "
-            @"contentH=%.2f layouts=%lu pendingH=%@ pendingR=%@ "
-            @"navHidden=%@ navBarH=%.2f",
-            (unsigned long)_transitionFrames,
-            (ts - _transitionSamplerStartTs) * 1000.0,
-            table.contentOffset.y,
-            table.adjustedContentInset.top,
-            table.contentInset.top,
-            self.view.safeAreaInsets.top,
-            table.tableHeaderView.frame.size.height,
-            table.tableHeaderView.frame.size.width,
-            table.bounds.size.width,
-            table.contentSize.height,
-            (unsigned long)_transitionLayouts,
-            _pendingHeaderRebuild ? @"Y" : @"N",
-            _pendingReloadData ? @"Y" : @"N",
-            self.navigationController.navigationBarHidden
-                ? @"Y" : @"N",
-            self.navigationController.navigationBar.frame
-                .size.height]];
+        LCUpdaterTransitionFrameSample sample = {
+            .frame = (double)_transitionFrames,
+            .tMs = (ts - _transitionSamplerStartTs) * 1000.0,
+            .offsetY = table.contentOffset.y,
+            .adjTop = table.adjustedContentInset.top,
+            .insetTop = table.contentInset.top,
+            .safeTop = self.view.safeAreaInsets.top,
+            .headerH = table.tableHeaderView.frame.size.height,
+            .headerW = table.tableHeaderView.frame.size.width,
+            .boundsW = table.bounds.size.width,
+            .contentH = table.contentSize.height,
+            .layouts = (double)_transitionLayouts,
+            .navBarH = self.navigationController.navigationBar
+                .frame.size.height,
+            .pendingH = _pendingHeaderRebuild,
+            .pendingR = _pendingReloadData,
+            .navHidden =
+                self.navigationController.navigationBarHidden,
+        };
+        [_transitionFrameSamples appendBytes:&sample
+                                      length:sizeof(sample)];
     }
 }
 - (void)stopTransitionFrameSampler {
     [_transitionDisplayLink invalidate];
     _transitionDisplayLink = nil;
     _transitionLinkTarget = nil;
-    for (NSString *line in _transitionFrameLog) {
-        LCUpdaterLog(@"DetailTiming frame: %@", line);
+    NSUInteger count = _transitionFrameSamples.length /
+        sizeof(LCUpdaterTransitionFrameSample);
+    if (count) {
+        const LCUpdaterTransitionFrameSample *samples =
+            _transitionFrameSamples.bytes;
+        NSMutableString *dump = [NSMutableString string];
+        for (NSUInteger i = 0; i < count; i++) {
+            const LCUpdaterTransitionFrameSample *f = &samples[i];
+            [dump appendFormat:
+                @"%@DetailTiming frame: f=%lu t=%.1f offsetY=%.2f "
+                @"adjTop=%.2f insetTop=%.2f safeTop=%.2f "
+                @"headerH=%.2f headerW=%.2f boundsW=%.2f "
+                @"contentH=%.2f layouts=%lu pendingH=%@ "
+                @"pendingR=%@ navHidden=%@ navBarH=%.2f",
+                i ? @"\n" : @"",
+                (unsigned long)f->frame, f->tMs, f->offsetY,
+                f->adjTop, f->insetTop, f->safeTop, f->headerH,
+                f->headerW, f->boundsW, f->contentH,
+                (unsigned long)f->layouts,
+                f->pendingH ? @"Y" : @"N",
+                f->pendingR ? @"Y" : @"N",
+                f->navHidden ? @"Y" : @"N", f->navBarH];
+        }
+        // Single write for the whole dump: one log append
+        // instead of up to 240.
+        LCUpdaterLog(@"%@", dump);
     }
-    _transitionFrameLog = nil;
+    _transitionFrameSamples = nil;
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1587,7 +1984,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _transitionLastFrameTs = 0;
         _transitionMaxGapMs = 0;
         _transitionLayouts = 0;
-        _transitionFrameLog = [NSMutableArray array];
+        _transitionFrameSamples = [NSMutableData data];
         _transitionSamplerStartTs = CACurrentMediaTime();
         _transitionLinkTarget =
             [[LCUpdaterWeakDisplayLinkTarget alloc] init];
@@ -1704,6 +2101,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // while covered; the collapsed index cache keys off the
     // old list state and must not survive the return.
     _collapsedVersionIndexes = nil;
+    _pinScanToken++;
     [self refreshDetailNavigationButtons];
     // Returning from translation settings may have added a key or
     // changed the UI language: re-sync and auto-translate now.
@@ -1742,6 +2140,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     _viewAppeared = YES;
+    _flushPollCount = 0;
     BOOL firstAppear = !_hasAppearedOnce;
     _hasAppearedOnce = YES;
     [self logDetailTiming:@"viewDidAppear"];
@@ -1758,41 +2157,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self refreshDetailNavigationButtons];
     if (firstAppear) {
         // Publish pinned collapsed rows deferred during the
-        // push (see collapsedVersionIndexes) — but only
-        // reload when a pin actually changes the visible
-        // set. The unconditional reloadData right after the
-        // transition reconfigured/re-measured every visible
-        // row on every push (the half-beat stall), even
-        // though most apps pin nothing beyond the head.
-        // Deferred one turn so the pin scan itself also
-        // stays out of viewDidAppear.
-        __weak typeof(self) weakSelfPin = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LCUpdaterVersionsViewController *controller = weakSelfPin;
-            if (!controller || !controller->_viewAppeared) {
-                return;
-            }
-            NSTimeInterval pinStart =
-                [NSDate timeIntervalSinceReferenceDate];
-            controller->_collapsedVersionIndexes = nil;
-            NSArray<NSNumber *> *indexes =
-                [controller collapsedVersionIndexes];
-            NSUInteger head = MIN(kLCUpdaterCollapsedVersionCount,
-                                  controller->_versions.count);
-            BOOL pinsBeyondHead = NO;
-            for (NSNumber *index in indexes) {
-                if (index.unsignedIntegerValue >= head) {
-                    pinsBeyondHead = YES;
-                    break;
-                }
-            }
-            LCUpdaterLog(@"DetailTiming pin-check: %.1fms pins=%@",
-                ([NSDate timeIntervalSinceReferenceDate] - pinStart) * 1000.0,
-                pinsBeyondHead ? @"yes" : @"no");
-            if (pinsBeyondHead && !controller->_showAllVersions) {
-                [controller scheduleCoalescedReloadData:YES header:NO];
-            }
-        });
+        // push (see collapsedVersionIndexes): the scan now
+        // runs off-main and reloads only when a pin actually
+        // changes the visible set. Clearing the cache and
+        // asking once schedules it; head rows stay published
+        // until it lands.
+        _collapsedVersionIndexes = nil;
+        _pinScanToken++;
+        [self collapsedVersionIndexes];
     }
     // Config may have moved while covered without a
     // viewWillAppear reload path running first (staged
@@ -1990,6 +2362,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     [self clearRowTranslationState];
     _showAllVersions = NO;
     _collapsedVersionIndexes = nil;
+    _pinScanToken++;
     LCUpdaterLightHaptic();
     // The Follow menu gates on the picked source (self-plugin /
     // blank bundle): refresh it, or it stays stale across the
@@ -2192,6 +2565,67 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCSourceVersion *sizeVersion = target ?: _versions.firstObject;
     NSString *fileSizeLine = LCUpdaterFileSizeLine(
         [self displaySizeForVersion:sizeVersion]);
+    // Same-value skip: rebuilding the header view +
+    // fitting layout on every flush (translation landings,
+    // archived-size landing, trait/layout marks) re-laid
+    // out the top of the page even when nothing it shows
+    // changed. Signature covers every input the builder
+    // and the handlers read: model identities + the
+    // resolution/primary fields (fresh resolution objects
+    // with equal fields still skip), strings by value,
+    // width, category/legibility/language. The metrics
+    // check (LCTableHeaderNeedsRefresh) stays authoritative
+    // for width/signature drift inside LCSizeTableHeader.
+    NSString *headerSignature = [NSString stringWithFormat:
+        @"w=%.1f|t=%@|inst=%p/%@/%@/%@/%p|res=%ld/%@/%@/%@/%@/%@/%@/%p/%p/%p/%@/%@"
+        @"|prim=%ld/%@/%@/%@|tgt=%p|lock=%p|vers=%lu/%p|map=%p"
+        @"|sub=%@|bundle=%@|icon=%@|direct=%d|ptitle=%@|latest=%@"
+        @"|size=%@|manage=%d|primary=%d|cat=%@|leg=%ld|en=%d",
+        self.tableView.bounds.size.width,
+        _pageTitle ?: @"",
+        (void *)_installed, _installed.displayName ?: @"",
+        _installed.version ?: @"", _installed.buildVersion ?: @"",
+        // Installed icon, else the loader cache the builder
+        // paints synchronously: a cache landing after a
+        // placeholder header must not be skipped over.
+        (void *)(_installed.icon ?:
+            [[LCUpdaterIconLoader sharedLoader]
+                cachedIconForURL:_iconURL]),
+        (long)_resolution.state, _resolution.targetIdentity ?: @"",
+        _resolution.targetSourceKey ?: @"",
+        _resolution.metadataSourceKey ?: @"",
+        _resolution.targetCandidate.version ?: @"",
+        _resolution.targetCandidate.buildVersion ?: @"",
+        _resolution.targetCandidate.downloadURL.absoluteString ?: @"",
+        (void *)_resolution.targetCandidate.originalVersion,
+        (void *)_resolution.targetSource.originalSource,
+        (void *)_resolution.metadataSource.originalSource,
+        _resolution.metadataName ?: @"",
+        _resolution.metadataSubtitle ?: @"",
+        (long)primaryResolution.state,
+        primaryResolution.targetIdentity ?: @"",
+        primaryResolution.targetCandidate.version ?: @"",
+        primaryResolution.targetCandidate.buildVersion ?: @"",
+        (void *)target, (void *)headerLockedApp,
+        (unsigned long)_versions.count,
+        (void *)_versions.firstObject, (void *)_displayMap,
+        _descriptionTranslator.displaySubtitle ?: @"",
+        _bundleIdentifier ?: @"",
+        _iconURL.absoluteString ?: @"",
+        _directSource, primaryTitle ?: @"", latestLine ?: @"",
+        fileSizeLine ?: @"", manageHandler != nil,
+        primaryHandler != nil,
+        self.traitCollection.preferredContentSizeCategory ?: @"",
+        (long)self.traitCollection.legibilityWeight,
+        LCUpdaterUsesEnglish()];
+    if ([headerSignature isEqualToString:_headerSignature] &&
+        self.tableView.tableHeaderView &&
+        self.tableView.tableHeaderView.frame.size.height >= 1.0 &&
+        !LCTableHeaderNeedsRefresh(
+            self.tableView, self.tableView.bounds.size.width)) {
+        return;
+    }
+    _headerSignature = headerSignature;
     // Primary action is the header pill (color-coded);
     // no sticky bottom CTA (Hui 2026-12-25: it distracts).
     LCSizeTableHeader(self.tableView,
@@ -2265,57 +2699,125 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 /// Indexes into _versions shown while collapsed: the latest
 /// kLCUpdaterCollapsedVersionCount rows, plus any current/target row
 /// beyond them (pinned into the visible set, original order kept).
+/// The pin scan resolves every version beyond the head (URL
+/// policy + alias checks each); it runs off-main and lands
+/// via a coalesced reload, so data-source queries only ever
+/// return the cached result or the head rows — never scan
+/// synchronously on the main thread (first paint, return
+/// from cover, and snapshot apply all hit this).
 - (NSArray<NSNumber *> *)collapsedVersionIndexes {
     if (_collapsedVersionIndexes) {
         return _collapsedVersionIndexes;
     }
     NSUInteger head = MIN(kLCUpdaterCollapsedVersionCount, _versions.count);
-    NSMutableIndexSet *indexes =
-        [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, head)];
-    if (!_resolution) {
-        // Resolution is set in viewDidLoad; don't cache a guess.
-        NSMutableArray<NSNumber *> *result = [NSMutableArray array];
-        [indexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
-            (void)stop;
-            [result addObject:@(idx)];
-        }];
-        return result;
+    NSMutableArray<NSNumber *> *headResult = [NSMutableArray array];
+    for (NSUInteger i = 0; i < head; i++) {
+        [headResult addObject:@(i)];
     }
-    if (!_hasAppearedOnce) {
-        // First paint during the push: head rows only. The pin
-        // scan resolves every remaining version (URL policy +
-        // alias checks each) and ran inside numberOfRows on the
-        // main thread before the transition could start;
-        // viewDidAppear clears this and reloads with pins.
-        NSMutableArray<NSNumber *> *result = [NSMutableArray array];
-        [indexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
-            (void)stop;
-            [result addObject:@(idx)];
-        }];
-        return result;
-    }
-    LCSourceVersion *target = LCUpdaterTargetVersionForResolution(_resolution);
-    for (NSUInteger i = head; i < _versions.count; i++) {
-        LCSourceVersion *version = _versions[i];
-        BOOL pinned = version == target;
-        if (!pinned && (_installed || _resolution.targetIdentity.length)) {
-            LCUpdaterTargetResolution *rowResolution =
-                [self rowResolutionForVersion:version];
-            pinned = rowResolution.state == LCUpdaterTargetStateCurrent ||
-                (_resolution.targetIdentity.length &&
-                 [rowResolution.targetIdentity isEqualToString:_resolution.targetIdentity]);
+    if (!_resolution || !_hasAppearedOnce ||
+        _versions.count <= head) {
+        // No resolution yet (set in viewDidLoad), first
+        // paint during the push, or nothing beyond the
+        // head to pin: head only, uncached (viewDidAppear
+        // re-asks and schedules the scan).
+        if (_resolution && _hasAppearedOnce) {
+            _collapsedVersionIndexes = [headResult copy];
         }
-        if (pinned) {
-            [indexes addIndex:i];
-        }
+        return headResult;
     }
-    NSMutableArray<NSNumber *> *result = [NSMutableArray array];
-    [indexes enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
-        (void)stop;
-        [result addObject:@(idx)];
-    }];
-    _collapsedVersionIndexes = [result copy];
+    // Cache head rows now so every data-source query in
+    // this reload agrees; the scan replaces the cache and
+    // reloads when pins land.
+    _collapsedVersionIndexes = [headResult copy];
+    [self schedulePinScan];
     return _collapsedVersionIndexes;
+}
+/// Off-main pin scan for the current model identity.
+/// Captured inputs only; landing validates token +
+/// versions/resolution/installed identity, merges the
+/// computed row resolutions into the main-thread cache,
+/// and reloads only when a pin beyond the head changes
+/// the visible set.
+- (void)schedulePinScan {
+    NSUInteger token = ++_pinScanToken;
+    NSArray<LCSourceVersion *> *versions = _versions;
+    LCUpdaterTargetResolution *resolution = _resolution;
+    LCInstalledApp *installed = _installed;
+    NSString *installedKey = [NSString stringWithFormat:@"%@\n%@",
+        installed.version ?: @"", installed.buildVersion ?: @""];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        NSTimeInterval pinStart =
+            [NSDate timeIntervalSinceReferenceDate];
+        NSUInteger head = MIN(kLCUpdaterCollapsedVersionCount,
+                              versions.count);
+        NSMutableIndexSet *indexes = [NSMutableIndexSet
+            indexSetWithIndexesInRange:NSMakeRange(0, head)];
+        NSMutableDictionary<NSValue *,
+            LCUpdaterTargetResolution *> *resolutions =
+            [NSMutableDictionary dictionary];
+        LCSourceVersion *target =
+            LCUpdaterTargetVersionForResolution(resolution);
+        for (NSUInteger i = head; i < versions.count; i++) {
+            LCSourceVersion *version = versions[i];
+            BOOL pinned = version == target;
+            if (!pinned &&
+                (installed || resolution.targetIdentity.length)) {
+                LCUpdaterTargetResolution *rowResolution =
+                    LCUpdaterResolutionForSingleVersion(version,
+                                                        installed);
+                if (rowResolution) {
+                    resolutions[[NSValue
+                        valueWithNonretainedObject:version]] =
+                        rowResolution;
+                }
+                pinned = rowResolution.state ==
+                        LCUpdaterTargetStateCurrent ||
+                    (resolution.targetIdentity.length &&
+                     [rowResolution.targetIdentity
+                         isEqualToString:resolution.targetIdentity]);
+            }
+            if (pinned) {
+                [indexes addIndex:i];
+            }
+        }
+        NSMutableArray<NSNumber *> *result = [NSMutableArray array];
+        [indexes enumerateIndexesUsingBlock:^(NSUInteger idx,
+                                              BOOL *stop) {
+            (void)stop;
+            [result addObject:@(idx)];
+        }];
+        BOOL pinsBeyondHead = result.count > head;
+        double pinMs = ([NSDate timeIntervalSinceReferenceDate] -
+                        pinStart) * 1000.0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterVersionsViewController *controller = weakSelf;
+            if (!controller ||
+                controller->_pinScanToken != token ||
+                controller->_versions != versions ||
+                controller->_resolution != resolution ||
+                controller->_installed != installed) {
+                return;
+            }
+            LCUpdaterLog(@"DetailTiming pin-check: %.1fms pins=%@",
+                pinMs, pinsBeyondHead ? @"yes" : @"no");
+            // Merge resolutions the scan already paid for,
+            // when the row cache still keys to this model.
+            if (controller->_rowResolutionCacheVersions == versions &&
+                [controller->_rowResolutionCacheInstalledKey
+                    isEqualToString:installedKey]) {
+                [controller->_rowResolutionCache
+                    addEntriesFromDictionary:resolutions];
+            }
+            controller->_collapsedVersionIndexes = [result copy];
+            if (pinsBeyondHead && !controller->_showAllVersions &&
+                controller->_viewAppeared) {
+                [controller scheduleCoalescedReloadData:YES
+                                                 header:NO];
+            }
+        });
+    });
 }
 - (BOOL)versionsCollapsed {
     return !_showAllVersions &&
@@ -2473,6 +2975,112 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     }
     return cell;
 }
+/// Translation config snapshot for a burst of cell
+/// configurations: enabled/target/has-key are re-read at
+/// most every 100ms (one reloadData configures many rows
+/// in a few ms) instead of per cell. Config edits land
+/// via syncTranslationConfigIfChanged + reload, well
+/// outside the window.
+- (void)refreshTranslationSnapshotIfStale {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (_translationSnapshotAt > 0 &&
+        now - _translationSnapshotAt < 0.1) {
+        return;
+    }
+    _translationSnapshotAt = now;
+    _translationSnapshotEnabled = LCUpdaterTranslationEnabled();
+    _translationSnapshotTarget = LCUpdaterTranslationTargetLanguage();
+    _translationSnapshotHasKey =
+        LCUpdaterTranslationAPIKeyRead().length > 0;
+}
+/// Render-cache entry for one source text object
+/// (identity-keyed, entry retains the text). Holds the
+/// markdown render for one expanded/kind/category and
+/// the needs-translation verdict for one target, so
+/// reload/scroll reconfiguration of the same row does
+/// not re-hash/re-parse notes or re-scan 4k characters.
+- (NSMutableDictionary *)notesRenderEntryForText:(NSString *)text {
+    if (!text.length) {
+        return nil;
+    }
+    if (!_notesRenderCache) {
+        _notesRenderCache = [NSMutableDictionary dictionary];
+    }
+    NSValue *key = [NSValue valueWithNonretainedObject:text];
+    NSMutableDictionary *entry = _notesRenderCache[key];
+    if (entry[@"text"] != text) {
+        if (_notesRenderCache.count > 48) {
+            [_notesRenderCache removeAllObjects];
+        }
+        entry = [NSMutableDictionary dictionary];
+        entry[@"text"] = text;
+        _notesRenderCache[key] = entry;
+    }
+    return entry;
+}
+- (NSAttributedString *)attributedNotesForText:(NSString *)text
+                                      expanded:(BOOL)expanded
+                                     truncated:(BOOL *)outTruncated {
+    NSMutableDictionary *entry = [self notesRenderEntryForText:text];
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    if (entry && [entry[@"renderKind"] integerValue] == 0 &&
+        [entry[@"renderExpanded"] boolValue] == expanded &&
+        [entry[@"renderCategory"] isEqualToString:category] &&
+        entry[@"renderAttributed"]) {
+        if (outTruncated) {
+            *outTruncated = [entry[@"renderTruncated"] boolValue];
+        }
+        return entry[@"renderAttributed"];
+    }
+    BOOL previewTruncated = NO;
+    NSString *renderedText = expanded ? text
+        : LCUpdaterBoundedTextPrefix(text, 420, 340, @"…",
+                                     &previewTruncated);
+    NSAttributedString *notes = LCNotesAttributedString(renderedText);
+    if (entry && notes) {
+        entry[@"renderKind"] = @0;
+        entry[@"renderExpanded"] = @(expanded);
+        entry[@"renderCategory"] = category;
+        entry[@"renderAttributed"] = notes;
+        entry[@"renderTruncated"] = @(previewTruncated);
+    }
+    if (outTruncated) {
+        *outTruncated = previewTruncated;
+    }
+    return notes;
+}
+- (NSAttributedString *)attributedDescriptionForText:(NSString *)text {
+    NSMutableDictionary *entry = [self notesRenderEntryForText:text];
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    if (entry && [entry[@"renderKind"] integerValue] == 1 &&
+        [entry[@"renderCategory"] isEqualToString:category] &&
+        entry[@"renderAttributed"]) {
+        return entry[@"renderAttributed"];
+    }
+    NSAttributedString *notes = LCDescriptionAttributedString(text);
+    if (entry && notes) {
+        entry[@"renderKind"] = @1;
+        entry[@"renderCategory"] = category;
+        entry[@"renderAttributed"] = notes;
+    }
+    return notes;
+}
+- (BOOL)needsTranslationForText:(NSString *)text
+                         target:(NSString *)target {
+    NSMutableDictionary *entry = [self notesRenderEntryForText:text];
+    if (entry && entry[@"needsValue"] &&
+        [entry[@"needsTarget"] isEqualToString:target ?: @""]) {
+        return [entry[@"needsValue"] boolValue];
+    }
+    BOOL needs = LCUpdaterTextNeedsTranslation(text, target);
+    if (entry) {
+        entry[@"needsTarget"] = target ?: @"";
+        entry[@"needsValue"] = @(needs);
+    }
+    return needs;
+}
 - (UITableViewCell *)detailCellForRowAtIndexPath:(NSIndexPath *)indexPath
                                        tableView:(UITableView *)tableView {
     LCUpdaterVersionsSectionKind kind = [self sectionKindAtIndex:indexPath.section];
@@ -2490,9 +3098,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             LCUpdaterDisplayIdentityForSourceApp(app, _displayMap);
         cell.textLabel.font = LCScaledFont(16, UIFontWeightRegular);
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
-        cell.textLabel.text = identity.wideDisplayName.length
+        LCSetLabelTextIfChanged(cell.textLabel,
+            identity.wideDisplayName.length
             ? identity.wideDisplayName
-            : (app.sourceName.length ? app.sourceName : LCLocalized(@"Source"));
+            : (app.sourceName.length ? app.sourceName : LCLocalized(@"Source")));
         cell.detailTextLabel.font = LCScaledFont(13, UIFontWeightRegular);
         cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -2524,6 +3133,23 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                     @(counts[nameKey].unsignedIntegerValue + 1);
             }
             _sourcePickerCounts = [counts copy];
+            NSMutableDictionary<NSValue *, NSNumber *> *ordinals =
+                [NSMutableDictionary dictionary];
+            NSMutableDictionary<NSString *, NSNumber *> *seen =
+                [NSMutableDictionary dictionary];
+            for (LCSourceApp *member in _sourceApps) {
+                NSString *key =
+                    LCUpdaterTargetSourceKeyForSourceApp(member);
+                if (!key.length) {
+                    continue;
+                }
+                NSUInteger ordinal =
+                    seen[key].unsignedIntegerValue + 1;
+                seen[key] = @(ordinal);
+                ordinals[[NSValue
+                    valueWithNonretainedObject:member]] = @(ordinal);
+            }
+            _sourcePickerOrdinals = [ordinals copy];
         }
         NSString *sourceKey = LCUpdaterTargetSourceKeyForSourceApp(app);
         NSUInteger sameSource = sourceKey.length
@@ -2533,22 +3159,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             NSString *nameKey = [NSString stringWithFormat:
                 @"%@\n%@", sourceKey, app.name];
             if (_sourcePickerCounts[nameKey].unsignedIntegerValue > 1) {
-                NSUInteger ordinal = 0;
-                for (LCSourceApp *member in _sourceApps) {
-                    if ([sourceKey isEqualToString:
-                            LCUpdaterTargetSourceKeyForSourceApp(member)]) {
-                        ordinal++;
-                        if (member == app) {
-                            break;
-                        }
-                    }
-                }
+                NSUInteger ordinal = _sourcePickerOrdinals[
+                    [NSValue valueWithNonretainedObject:app]]
+                    .unsignedIntegerValue;
                 detail = LCLocalizedFormat(@"%@ (%lu)",
                                             detail,
                                             (unsigned long)ordinal);
             }
         }
-        cell.detailTextLabel.text = detail;
+        LCSetLabelTextIfChanged(cell.detailTextLabel, detail);
         BOOL selected = indexPath.row == _selectedSourceIndex;
         cell.accessoryType = selected
             ? UITableViewCellAccessoryCheckmark
@@ -2584,13 +3203,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         cell.textLabel.textColor = [UIColor labelColor];
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
         NSString *displayDescription = _descriptionTranslator.displayDescription;
-        NSAttributedString *notes = LCDescriptionAttributedString(displayDescription);
+        NSAttributedString *notes =
+            [self attributedDescriptionForText:displayDescription];
         if (notes.length) {
-            cell.textLabel.attributedText = notes;
+            LCSetLabelAttributedIfChanged(cell.textLabel, notes);
         } else {
             NSString *bounded = LCUpdaterBoundedTextPrefix(displayDescription, 30000, 20000, @"…", NULL);
-            cell.textLabel.text = [bounded stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            LCSetLabelTextIfChanged(cell.textLabel,
+                [bounded stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]]);
         }
         cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
@@ -2682,15 +3303,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         _resolution.targetIdentity.length &&
         [rowResolution.targetIdentity isEqualToString:_resolution.targetIdentity] &&
         versionIndex != 0;
-    cell.versionLabel.text = [version displayVersion];
+    LCSetLabelTextIfChanged(cell.versionLabel,
+                            [version displayVersion]);
     BOOL latest = versionIndex == 0 && !current;
     BOOL ignoredRow = _match.ignored && _match.hasUpdate &&
         [version.version isEqualToString:
             _match.targetResolution.targetCandidate.version];
     cell.badgeLabel.hidden = !(targetNotFirst || current || latest || ignoredRow);
-    cell.badgeLabel.text = ignoredRow ? LCLocalized(@"Ignored")
+    LCSetLabelTextIfChanged(cell.badgeLabel,
+        ignoredRow ? LCLocalized(@"Ignored")
         : (current ? LCLocalized(@"Current")
-        : (targetNotFirst ? LCLocalized(@"Target") : LCLocalized(@"Latest")));
+        : (targetNotFirst ? LCLocalized(@"Target") : LCLocalized(@"Latest"))));
     NSMutableArray *meta = [NSMutableArray array];
     NSString *date = LCFormatDate(version.releaseDate);
     if (date.length) {
@@ -2716,11 +3339,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (targetNotFirst) {
         [meta addObject:LCLocalized(@"Target Version")];
     }
-    cell.metaLabel.text = [meta componentsJoinedByString:@" · "];
+    LCSetLabelTextIfChanged(cell.metaLabel,
+        [meta componentsJoinedByString:@" · "]);
     cell.metaLabel.hidden = meta.count == 0;
+    [self refreshTranslationSnapshotIfStale];
     NSString *translatedNotes =
         [self translatedNotesForKey:@(versionIndex)];
-    BOOL showingTranslation = LCUpdaterTranslationEnabled() &&
+    BOOL showingTranslation = _translationSnapshotEnabled &&
         translatedNotes.length &&
         ![_translationHidden containsObject:@(versionIndex)];
     BOOL expanded = [_expandedRows containsObject:@(versionIndex)];
@@ -2731,11 +3356,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // per-cell main-thread cost behind transition jank (#38).
     // Expanded rows render the full text.
     BOOL previewTruncated = NO;
-    NSString *renderedText = expanded ? notesText
-        : LCUpdaterBoundedTextPrefix(notesText, 420, 340, @"…",
-                                     &previewTruncated);
-    NSAttributedString *notes = LCNotesAttributedString(renderedText);
-    cell.notesLabel.attributedText = notes;
+    NSAttributedString *notes =
+        [self attributedNotesForText:notesText
+                            expanded:expanded
+                           truncated:&previewTruncated];
+    LCSetLabelAttributedIfChanged(cell.notesLabel, notes);
     cell.notesLabel.hidden = notes.length == 0;
     // Compact rows: notes preview ~3 lines, expand on demand. "Has more"
     // is approximated by length so short notes show no expand button.
@@ -2746,10 +3371,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     cell.expandHandler = ^{
         [weakSelfForExpand toggleNotesExpandedForRow:expandRow];
     };
-    BOOL needsTranslation = LCUpdaterTextNeedsTranslation(
-        version.localizedDescription,
-        LCUpdaterTranslationTargetLanguage());
-    if (LCUpdaterTranslationEnabled() &&
+    BOOL needsTranslation = [self needsTranslationForText:
+        version.localizedDescription
+        target:_translationSnapshotTarget];
+    if (_translationSnapshotEnabled &&
         version.localizedDescription.length &&
         (needsTranslation || showingTranslation ||
          [_translatingRows containsObject:@(versionIndex)])) {
@@ -2786,7 +3411,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             !translatedNotes.length &&
             ![_translatingRows containsObject:@(versionIndex)] &&
             ![_autoTranslateAttempted containsObject:@(versionIndex)] &&
-            LCUpdaterTranslationAPIKeyRead()) {
+            _translationSnapshotHasKey) {
             [_autoTranslateAttempted addObject:@(versionIndex)];
             NSUInteger generation = _translationGeneration;
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -2824,9 +3449,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     if (hasAction) {
         NSString *actionTitle = needsUnlock ? LCLocalized(@"Unlock")
             : LCUpdaterResolutionActionTitle(rowResolution);
-        LCStylePillButton(cell.actionButton, actionTitle,
-            needsUnlock ? LCPillStylePrimary
-                        : LCUpdaterResolutionActionStyle(rowResolution));
+        [cell setActionTitle:actionTitle
+                       style:needsUnlock ? LCPillStylePrimary
+                        : LCUpdaterResolutionActionStyle(rowResolution)];
         cell.actionButton.accessibilityLabel = LCLocalizedFormat(@"%@, %@ from %@",
             actionTitle, version.displayVersion, sourceIdentity.accessibleLabel ?: @"");
         cell.actionButton.accessibilityHint = LCUpdaterInstallAccessibilityHint();

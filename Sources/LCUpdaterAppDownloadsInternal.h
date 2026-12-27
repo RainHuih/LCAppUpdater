@@ -123,6 +123,30 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @interface LCUpdaterAppDownloadManager () <NSURLSessionDownloadDelegate, NSURLSessionDataDelegate>
 @property (nonatomic, strong) NSURLSession *session;
 @property (nonatomic, strong) dispatch_queue_t queue;
+/// Serial queue for multi-thread chunk file writes only, so
+/// seek+write never occupies the manager queue (state, prune,
+/// SHA) and vice versa. Drained before any handle close /
+/// chunk-completion handling on the manager queue.
+@property (nonatomic, strong) dispatch_queue_t writeQueue;
+/// Guards the cached snapshots below (read on main, written
+/// on the manager queue). Held only for pointer/flag swaps.
+@property (nonatomic, strong) NSLock *cacheLock;
+@property (nonatomic, strong, nullable) NSArray<LCUpdaterAppDownload *> *cachedDownloads;
+@property (nonatomic, assign) BOOL cachedDownloadsKnown;
+@property (nonatomic, assign) NSUInteger cachedActiveDownloadCount;
+@property (nonatomic, strong, nullable) NSArray<LCUpdaterArchivedIPA *> *cachedArchivedIPAs;
+@property (nonatomic, assign) int64_t cachedArchivedBytes;
+@property (nonatomic, strong, nullable) NSDate *archiveCacheDate;
+@property (nonatomic, assign) BOOL archiveCacheStale;
+@property (nonatomic, assign) BOOL archiveRefreshInFlight;
+@property (nonatomic, assign) NSUInteger archiveCacheGeneration;
+@property (nonatomic, assign) BOOL archiveRefreshNotifyPending;
+@property (nonatomic, copy, nullable) NSString *archiveCacheSignature;
+@property (nonatomic, assign) BOOL backgroundTaskSyncScheduled;
+@property (nonatomic, assign) BOOL backgroundTaskSyncAgain;
+@property (nonatomic, assign) int64_t pendingMultiWriteBytes;
+@property (nonatomic, assign) BOOL reconcileTickQueued;
+@property (nonatomic, assign) BOOL reconcileQueued;
 /// Tracked downloads, newest first.
 @property (nonatomic, strong) NSMutableArray<LCUpdaterAppDownload *> *downloads;
 /// Remote URL string -> download in flight.

@@ -729,6 +729,11 @@ static const char LCUpdaterAppDownloadsQueueSpecificKey;
         dispatch_queue_set_specific(_queue,
             &LCUpdaterAppDownloadsQueueSpecificKey,
             (__bridge void *)self, NULL);
+        _writeQueue = dispatch_queue_create(
+            "com.lcappupdater.appdownloads.write",
+            DISPATCH_QUEUE_SERIAL);
+        _cacheLock = [[NSLock alloc] init];
+        _archiveCacheStale = YES;
         _downloads = [NSMutableArray array];
         _byURL = [NSMutableDictionary dictionary];
         _byTask = [NSMutableDictionary dictionary];
@@ -926,7 +931,11 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     }
 }
 - (void)renewInFlightExemptionsForForeground {
-    dispatch_sync(_queue, ^{
+    // Async: the foreground caller is on the main queue and
+    // must not wait behind a SHA/prune on the manager queue.
+    // Ordering is preserved — reconcileInstallHandoffs
+    // enqueues after this on the same serial queue.
+    dispatch_async(_queue, ^{
         if (!self->_inFlightExemptionExpiries.count) return;
         NSDate *now = [NSDate date];
         for (NSString *path in
@@ -2330,10 +2339,48 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }];
 }
 
+/// Cache signature over what rendering/backup rows show, so
+/// an async refresh only re-notifies when something visible
+/// actually changed (no reload loop with structural posts).
+- (NSString *)archiveCacheSignatureForArchives:
+    (NSArray<LCUpdaterArchivedIPA *> *)archives {
+    NSMutableString *signature = [NSMutableString string];
+    for (LCUpdaterArchivedIPA *item in archives) {
+        [signature appendFormat:@"%@|%lld|%.3f|%d|%@|%@\n",
+            item.fileName ?: @"", (long long)item.size,
+            item.modifiedDate.timeIntervalSince1970,
+            item.preUpdateBackup ? 1 : 0,
+            item.actualBundleIdentifier ?: @"",
+            item.actualVersion ?: @""];
+    }
+    return signature;
+}
+
+/// Manager-queue only: publish a fresh scan into the cache.
+/// Returns YES when the visible signature changed.
+- (BOOL)storeArchivedIPAsCache:(NSArray<LCUpdaterArchivedIPA *> *)archives {
+    int64_t total = 0;
+    for (LCUpdaterArchivedIPA *item in archives) {
+        total += item.size;
+    }
+    NSString *signature =
+        [self archiveCacheSignatureForArchives:archives];
+    [_cacheLock lock];
+    BOOL changed = ![_archiveCacheSignature isEqualToString:signature];
+    _cachedArchivedIPAs = archives;
+    _cachedArchivedBytes = total;
+    _archiveCacheDate = [NSDate date];
+    _archiveCacheStale = NO;
+    _archiveCacheSignature = signature;
+    [_cacheLock unlock];
+    return changed;
+}
+
 - (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAs {
     __block NSArray<LCUpdaterArchivedIPA *> *result = nil;
     dispatch_sync(_queue, ^{
         result = [self scanArchivedIPAs];
+        [self storeArchivedIPAsCache:result];
     });
     return result ?: @[];
 }
@@ -2343,6 +2390,115 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     for (LCUpdaterArchivedIPA *item in [self archivedIPAs]) {
         total += item.size;
     }
+    return total;
+}
+
+- (void)refreshArchivedIPAsCacheWithCompletion:
+    (nullable void (^)(NSArray<LCUpdaterArchivedIPA *> *))completion {
+    [self refreshArchivedIPAsCacheNotify:YES completion:completion];
+}
+
+/// notify NO for invalidation-driven refreshes: the
+/// structural post that invalidated already tells observers
+/// to reload, and a second post from the refresh would
+/// reload every page twice. Notify YES when a cached read
+/// discovered staleness (external change, no post coming).
+- (void)refreshArchivedIPAsCacheNotify:(BOOL)notify
+    completion:
+    (nullable void (^)(NSArray<LCUpdaterArchivedIPA *> *))completion {
+    [_cacheLock lock];
+    if (_archiveRefreshInFlight) {
+        if (notify) {
+            _archiveRefreshNotifyPending = YES;
+        }
+        NSArray<LCUpdaterArchivedIPA *> *cached =
+            _cachedArchivedIPAs ?: @[];
+        [_cacheLock unlock];
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(cached);
+            });
+        }
+        return;
+    }
+    _archiveRefreshInFlight = YES;
+    NSUInteger generation = _archiveCacheGeneration;
+    [_cacheLock unlock];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_queue, ^{
+        LCUpdaterAppDownloadManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        NSArray<LCUpdaterArchivedIPA *> *archives =
+            [strongSelf scanArchivedIPAs];
+        BOOL changed =
+            [strongSelf storeArchivedIPAsCache:archives];
+        [strongSelf->_cacheLock lock];
+        strongSelf->_archiveRefreshInFlight = NO;
+        if (strongSelf->_archiveCacheGeneration != generation) {
+            strongSelf->_archiveCacheStale = YES;
+        }
+        // A structural change landing during the scan marked
+        // the cache stale again; one trailing refresh covers
+        // it instead of serving the pre-change scan as fresh.
+        BOOL again = strongSelf->_archiveCacheStale;
+        [strongSelf->_cacheLock unlock];
+        [strongSelf->_cacheLock lock];
+        BOOL notifyPending =
+            strongSelf->_archiveRefreshNotifyPending;
+        strongSelf->_archiveRefreshNotifyPending = NO;
+        [strongSelf->_cacheLock unlock];
+        if (changed && (notify || notifyPending)) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:
+                        LCUpdaterAppDownloadsDidChangeNotification
+                                  object:nil
+                                userInfo:nil];
+            });
+        }
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(archives);
+            });
+        }
+        if (again) {
+            [strongSelf refreshArchivedIPAsCacheNotify:notify
+                                           completion:nil];
+        }
+    });
+}
+
+/// Mark the archive cache stale and refresh it off the
+/// caller's queue. Structural changes only; progress ticks
+/// never touch archives.
+- (void)invalidateArchivedIPAsCache {
+    [_cacheLock lock];
+    _archiveCacheStale = YES;
+    _archiveCacheGeneration++;
+    [_cacheLock unlock];
+    [self refreshArchivedIPAsCacheNotify:NO completion:nil];
+}
+
+- (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAsCached {
+    [_cacheLock lock];
+    NSArray<LCUpdaterArchivedIPA *> *cached =
+        _cachedArchivedIPAs;
+    BOOL stale = _archiveCacheStale || !_archiveCacheDate ||
+        [[NSDate date] timeIntervalSinceDate:_archiveCacheDate] > 30;
+    [_cacheLock unlock];
+    if (stale) {
+        [self refreshArchivedIPAsCacheWithCompletion:nil];
+    }
+    return cached ?: @[];
+}
+
+- (int64_t)totalArchivedBytesCached {
+    (void)[self archivedIPAsCached];
+    [_cacheLock lock];
+    int64_t total = _cachedArchivedBytes;
+    [_cacheLock unlock];
     return total;
 }
 
@@ -2767,12 +2923,45 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             installedVersion, installedBuild);
 }
 
+/// Manager-queue only: publish the downloads list + active
+/// count into the cache main-thread readers use.
+- (void)storeDownloadsCacheOnQueue {
+    NSArray<LCUpdaterAppDownload *> *copy = [_downloads copy];
+    NSUInteger active = 0;
+    for (LCUpdaterAppDownload *download in copy) {
+        if (download.state ==
+            LCUpdaterAppDownloadStateDownloading) {
+            active++;
+        }
+    }
+    [_cacheLock lock];
+    _cachedDownloads = copy;
+    _cachedDownloadsKnown = YES;
+    _cachedActiveDownloadCount = active;
+    [_cacheLock unlock];
+}
+
 - (NSArray<LCUpdaterAppDownload *> *)allDownloads {
     __block NSArray<LCUpdaterAppDownload *> *result = nil;
     dispatch_sync(_queue, ^{
         result = [_downloads copy];
+        [self storeDownloadsCacheOnQueue];
     });
     return result ?: @[];
+}
+
+- (NSArray<LCUpdaterAppDownload *> *)allDownloadsCached {
+    [_cacheLock lock];
+    NSArray<LCUpdaterAppDownload *> *cached = _cachedDownloads;
+    BOOL known = _cachedDownloadsKnown;
+    [_cacheLock unlock];
+    if (!known) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(_queue, ^{
+            [weakSelf storeDownloadsCacheOnQueue];
+        });
+    }
+    return cached ?: @[];
 }
 
 - (void)relocalizeDownloadErrorMessages {
@@ -2965,8 +3154,25 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             if (!strongSelf) {
                 return;
             }
+            // Coalesce ticks: a reconcile scan (archive scan
+            // + fingerprint sweep) can outlast the 1s fast
+            // interval while the queue is busy; queueing a
+            // scan per tick then starves downloads behind
+            // back-to-back reconciles. The running scan's
+            // verdict re-arms the timer, so skipping a tick
+            // only delays detection to the next interval.
+            [strongSelf->_cacheLock lock];
+            if (strongSelf->_reconcileTickQueued) {
+                [strongSelf->_cacheLock unlock];
+                return;
+            }
+            strongSelf->_reconcileTickQueued = YES;
+            [strongSelf->_cacheLock unlock];
             dispatch_async(strongSelf->_queue, ^{
                 BOOL stillPending = [strongSelf reconcileInstallHandoffsOnQueueForce:NO];
+                [strongSelf->_cacheLock lock];
+                strongSelf->_reconcileTickQueued = NO;
+                [strongSelf->_cacheLock unlock];
                 [strongSelf syncReconcileTimerForPending:stillPending];
             });
         }];
@@ -3238,9 +3444,29 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 }
 
 - (void)reconcileInstallHandoffs {
+    // Coalesce bursts (five foreground notifications land in
+    // one runloop turn, each asking for a full reconcile
+    // scan): one queued scan covers them all. A request
+    // arriving while a scan runs queues exactly one more.
+    [_cacheLock lock];
+    if (_reconcileQueued) {
+        [_cacheLock unlock];
+        return;
+    }
+    _reconcileQueued = YES;
+    [_cacheLock unlock];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(_queue, ^{
-        BOOL pending = [self reconcileInstallHandoffsOnQueueForce:YES];
-        [self syncReconcileTimerForPending:pending];
+        LCUpdaterAppDownloadManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf->_cacheLock lock];
+        strongSelf->_reconcileQueued = NO;
+        [strongSelf->_cacheLock unlock];
+        BOOL pending =
+            [strongSelf reconcileInstallHandoffsOnQueueForce:YES];
+        [strongSelf syncReconcileTimerForPending:pending];
     });
 }
 
@@ -4854,6 +5080,22 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// unrelated download still listed otherwise left the deleted
 /// IPA's row in Download Manager).
 - (void)postChangeNotificationProgressOnly:(BOOL)progressOnly {
+    // Keep the main-thread caches current at the one funnel
+    // every membership/state change posts through. On the
+    // manager queue this is a small copy; off-queue callers
+    // schedule the seed instead of touching queue state.
+    if (dispatch_get_specific(
+            &LCUpdaterAppDownloadsQueueSpecificKey)) {
+        [self storeDownloadsCacheOnQueue];
+    } else {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(_queue, ^{
+            [weakSelf storeDownloadsCacheOnQueue];
+        });
+    }
+    if (!progressOnly) {
+        [self invalidateArchivedIPAsCache];
+    }
     [self syncDownloadBackgroundTask];
     NSDictionary *userInfo = progressOnly
         ? @{LCUpdaterAppDownloadsProgressKey: @YES} : nil;
@@ -4864,39 +5106,72 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                         userInfo:userInfo];
     });
 }
-/// Main-queue state sync: hold a background task while any
-/// download is in the downloading state, release otherwise.
+/// Hold a background task while any download is in the
+/// downloading state, release otherwise. The active count
+/// is computed on the manager queue (coalesced: progress
+/// posts arrive 4x/sec/download) and applied on the main
+/// queue — the old shape called allDownloads from main,
+/// dispatch_sync-ing behind SHA/prune/write work on the
+/// manager queue and freezing scrolling every 250ms while
+/// a large IPA verified.
 - (void)syncDownloadBackgroundTask {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        BOOL active = self.pendingCompletionDeliveries > 0;
-        for (LCUpdaterAppDownload *download in [self allDownloads]) {
-            if (download.state == LCUpdaterAppDownloadStateDownloading) {
-                active = YES;
-                break;
+    [_cacheLock lock];
+    if (_backgroundTaskSyncScheduled) {
+        _backgroundTaskSyncAgain = YES;
+        [_cacheLock unlock];
+        return;
+    }
+    _backgroundTaskSyncScheduled = YES;
+    [_cacheLock unlock];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_queue, ^{
+        LCUpdaterAppDownloadManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf storeDownloadsCacheOnQueue];
+        [strongSelf->_cacheLock lock];
+        NSUInteger activeCount =
+            strongSelf->_cachedActiveDownloadCount;
+        [strongSelf->_cacheLock unlock];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL active = activeCount > 0 ||
+                strongSelf.pendingCompletionDeliveries > 0;
+            UIApplication *app =
+                [UIApplication sharedApplication];
+            if (active && !strongSelf.downloadBackgroundTaskHeld) {
+                strongSelf.downloadBackgroundTask = [app
+                    beginBackgroundTaskWithName:
+                        @"LCAppUpdater.Download"
+                    expirationHandler:^{
+                        if (strongSelf.downloadBackgroundTaskHeld) {
+                            strongSelf.downloadBackgroundTaskHeld = NO;
+                            [app endBackgroundTask:
+                                strongSelf.downloadBackgroundTask];
+                            strongSelf.downloadBackgroundTask =
+                                UIBackgroundTaskInvalid;
+                        }
+                    }];
+                strongSelf.downloadBackgroundTaskHeld =
+                    strongSelf.downloadBackgroundTask !=
+                        UIBackgroundTaskInvalid;
+            } else if (!active &&
+                       strongSelf.downloadBackgroundTaskHeld) {
+                strongSelf.downloadBackgroundTaskHeld = NO;
+                [app endBackgroundTask:
+                    strongSelf.downloadBackgroundTask];
+                strongSelf.downloadBackgroundTask =
+                    UIBackgroundTaskInvalid;
             }
-        }
-        UIApplication *app = [UIApplication sharedApplication];
-        if (active && !self.downloadBackgroundTaskHeld) {
-            __weak typeof(self) weakSelf = self;
-            self.downloadBackgroundTask = [app
-                beginBackgroundTaskWithName:@"LCAppUpdater.Download"
-                expirationHandler:^{
-                    LCUpdaterAppDownloadManager *manager = weakSelf;
-                    if (manager && manager.downloadBackgroundTaskHeld) {
-                        manager.downloadBackgroundTaskHeld = NO;
-                        [app endBackgroundTask:
-                            manager.downloadBackgroundTask];
-                        manager.downloadBackgroundTask =
-                            UIBackgroundTaskInvalid;
-                    }
-                }];
-            self.downloadBackgroundTaskHeld =
-                self.downloadBackgroundTask != UIBackgroundTaskInvalid;
-        } else if (!active && self.downloadBackgroundTaskHeld) {
-            self.downloadBackgroundTaskHeld = NO;
-            [app endBackgroundTask:self.downloadBackgroundTask];
-            self.downloadBackgroundTask = UIBackgroundTaskInvalid;
-        }
+            [strongSelf->_cacheLock lock];
+            strongSelf->_backgroundTaskSyncScheduled = NO;
+            BOOL again = strongSelf->_backgroundTaskSyncAgain;
+            strongSelf->_backgroundTaskSyncAgain = NO;
+            [strongSelf->_cacheLock unlock];
+            if (again) {
+                [strongSelf syncDownloadBackgroundTask];
+            }
+        });
     });
 }
 
@@ -5834,6 +6109,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// touching the partial file or resume record. Must be on _queue.
 - (void)stopMultiTasksForDownload:(LCUpdaterAppDownload *)download {
     download.multiGeneration++;
+    [self drainMultiWritesOnQueue];
     if (download.probeTask) {
         [_byDataTask removeObjectForKey:download.probeTask];
         [download.probeTask cancel];
@@ -5908,6 +6184,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// single download (ZIP magic, declared-size advisory, SHA-256 at
 /// commit, archive handoff). Must be called on _queue.
 - (void)finishMultiDownload:(LCUpdaterAppDownload *)download {
+    [self drainMultiWritesOnQueue];
     [download.multiHandle closeFile];
     download.multiHandle = nil;
     NSString *partial = download.multiPartialPath;
@@ -6010,6 +6287,16 @@ didReceiveResponse:(NSURLResponse *)response
 - (void)URLSession:(__unused NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
+    // Backpressure: if the write queue is >32MB behind, wait
+    // for it here (session delegate queue) instead of
+    // buffering unbounded chunk data in memory. The manager
+    // queue itself only validates + reserves offsets.
+    [_cacheLock lock];
+    int64_t pendingWrites = _pendingMultiWriteBytes;
+    [_cacheLock unlock];
+    if (pendingWrites > 32LL * 1024 * 1024) {
+        dispatch_sync(_writeQueue, ^{});
+    }
     dispatch_sync(_queue, ^{
         LCUpdaterRangeTaskContext *context = _byDataTask[dataTask];
         LCUpdaterAppDownload *download = context.download;
@@ -6027,29 +6314,76 @@ didReceiveResponse:(NSURLResponse *)response
             [dataTask cancel];
             return;
         }
-        @try {
-            [download.multiHandle
-                seekToFileOffset:(unsigned long long)
-                    (context.chunk.offset + context.receivedInAttempt)];
-            [download.multiHandle writeData:data];
-        } @catch (NSException *exception) {
-            LCUpdaterLog(@"Download range write failed: %@ (%@)",
-                         download.appName, exception.reason ?: @"");
+        NSFileHandle *handle = download.multiHandle;
+        if (!handle) {
             download.finishError = LCUpdaterDownloadErrorWithKey(
                 @"Could not save the downloaded IPA file.", nil);
             [dataTask cancel];
             return;
         }
+        int64_t offset =
+            context.chunk.offset + context.receivedInAttempt;
+        NSUInteger generation = context.generation;
         context.receivedInAttempt += (int64_t)data.length;
+        [_cacheLock lock];
+        _pendingMultiWriteBytes += (int64_t)data.length;
+        [_cacheLock unlock];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(_writeQueue, ^{
+            LCUpdaterAppDownloadManager *strongSelf = weakSelf;
+            NSException *failure = nil;
+            @try {
+                [handle seekToFileOffset:
+                    (unsigned long long)offset];
+                [handle writeData:data];
+            } @catch (NSException *exception) {
+                failure = exception;
+            }
+            if (strongSelf) {
+                [strongSelf->_cacheLock lock];
+                strongSelf->_pendingMultiWriteBytes -=
+                    (int64_t)data.length;
+                [strongSelf->_cacheLock unlock];
+            }
+            if (failure && strongSelf) {
+                LCUpdaterLog(
+                    @"Download range write failed: %@ (%@)",
+                    download.appName, failure.reason ?: @"");
+                dispatch_async(strongSelf->_queue, ^{
+                    if (generation == download.multiGeneration &&
+                        download.state ==
+                            LCUpdaterAppDownloadStateDownloading &&
+                        !download.finishError) {
+                        download.finishError =
+                            LCUpdaterDownloadErrorWithKey(
+                                @"Could not save the downloaded IPA file.",
+                                nil);
+                        [dataTask cancel];
+                    }
+                });
+            }
+        });
         [self updateMultiReceivedBytes:download];
         [self postProgressNotificationForDownload:download];
     });
+}
+
+/// Manager-queue only: wait for queued chunk writes before
+/// closing the partial handle or judging a chunk complete
+/// (receivedInAttempt counts reserved bytes, which may not
+/// be on disk yet). Write errors land back on the manager
+/// queue asynchronously, so draining cannot deadlock.
+- (void)drainMultiWritesOnQueue {
+    dispatch_sync(_writeQueue, ^{});
 }
 
 - (void)handleRangeTaskCompletion:(LCUpdaterRangeTaskContext *)context
                              task:(NSURLSessionDataTask *)task
                             error:(nullable NSError *)error {
     // Called on _queue from didCompleteWithError:.
+    if (!context.isProbe) {
+        [self drainMultiWritesOnQueue];
+    }
     [_byDataTask removeObjectForKey:task];
     LCUpdaterAppDownload *download = context.download;
     if (context.isProbe) {

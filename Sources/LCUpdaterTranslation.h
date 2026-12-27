@@ -139,6 +139,24 @@ LCUpdaterTranslationStoredKeyState
 LCUpdaterTranslationAPIKeyStoredState(void);
 BOOL LCUpdaterTranslationAPIKeyHasStored(void);
 
+/// Whole-layer snapshot for cloud-sync collect, readable
+/// from any queue WITHOUT switching the selected provider
+/// (the old collect switched providers on the main queue,
+/// freezing it for 4 Keychain reads + defaults writes).
+/// Defaults are captured atomically under the config
+/// capture lock, Keychain reads run lock-free against that
+/// capture, and a defaults change mid-read retries (then
+/// reports incomplete). Shape:
+/// @{enabled, provider, baseURL?, incomplete,
+///   providers: {provider: {apiKey?, model?, hasStored}}}
+/// apiKey follows the same origin gate as
+/// LCUpdaterTranslationAPIKeyRead for that provider;
+/// hasStored mirrors StoredState != None for that provider;
+/// incomplete mirrors the sync collect rule (a stored but
+/// unreadable key). Model/baseURL are the raw stored
+/// strings, exactly as sync collect read them.
+NSDictionary *LCUpdaterTranslationSyncSnapshot(void);
+
 /// Every stored translation key: all four providers, Keychain and
 /// UserDefaults fallback copies, plus legacy single-account
 /// storage. For diagnostics exact-secret removal only; origin

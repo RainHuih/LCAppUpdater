@@ -94,6 +94,32 @@ void LCUpdaterLog(NSString *format, ...) {
         NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [formatter stringFromDate:[NSDate date]], LCUpdaterLogRedacted(message)];
         NSData *lineData = LCUpdaterLogLineData(line);
         NSURL *url = LCUpdaterLogFileURL();
+        // Append-only fast path: the old shape read the whole
+        // (up to 256KB) file and atomically rewrote it for
+        // every line, so dense logging backlogged the log
+        // queue and any synchronous contents read behind it.
+        // Only a line that would cross the cap pays the
+        // read+trim+rewrite.
+        NSFileHandle *handle =
+            [NSFileHandle fileHandleForWritingAtPath:url.path];
+        unsigned long long size = 0;
+        if (handle) {
+            @try {
+                size = [handle seekToEndOfFile];
+            } @catch (__unused NSException *exception) {
+                size = LCUpdaterLogMaxBytes;
+            }
+        }
+        if (handle && size + lineData.length <= LCUpdaterLogMaxBytes) {
+            @try {
+                [handle writeData:lineData];
+                [handle closeFile];
+                return;
+            } @catch (__unused NSException *exception) {
+                // Fall through to the rewrite path.
+            }
+        }
+        [handle closeFile];
         NSData *existing = LCUpdaterLogDataAfterTrimming(
             [NSData dataWithContentsOfURL:url],
             lineData.length,
@@ -134,5 +160,37 @@ void LCUpdaterLogClear(void) {
     dispatch_sync(LCUpdaterLogQueue(), ^{
         [[NSFileManager defaultManager]
             removeItemAtURL:LCUpdaterLogFileURL() error:nil];
+    });
+}
+
+void LCUpdaterLogContentsAsync(
+    void (^completion)(NSString *contents)) {
+    if (!completion) {
+        return;
+    }
+    dispatch_async(LCUpdaterLogQueue(), ^{
+        NSData *data = [NSData dataWithContentsOfURL:
+            LCUpdaterLogFileURL()];
+        NSString *contents = @"";
+        if (data.length) {
+            contents = [[NSString alloc] initWithData:data
+                encoding:NSUTF8StringEncoding]
+                ?: [[NSString alloc] initWithData:data
+                    encoding:NSISOLatin1StringEncoding]
+                ?: @"";
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(contents);
+        });
+    });
+}
+
+void LCUpdaterLogClearAsync(void (^ _Nullable completion)(void)) {
+    dispatch_async(LCUpdaterLogQueue(), ^{
+        [[NSFileManager defaultManager]
+            removeItemAtURL:LCUpdaterLogFileURL() error:nil];
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
     });
 }

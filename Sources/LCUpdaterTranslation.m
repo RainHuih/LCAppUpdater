@@ -1673,6 +1673,152 @@ BOOL LCUpdaterTranslationAPIKeyHasStored(void) {
         LCUpdaterTranslationStoredKeyStateNone;
 }
 
+NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
+    NSUserDefaults *defaults =
+        [NSUserDefaults standardUserDefaults];
+    for (NSUInteger attempt = 0; attempt < 3; attempt++) {
+        // Atomic defaults capture under the capture lock
+        // (setters/key-write hold it across commit).
+        [LCConfigCaptureLock() lock];
+        BOOL enabled = [defaults boolForKey:kEnabledKey];
+        NSString *savedProvider =
+            LCTrimmed([defaults stringForKey:kProviderKey]);
+        NSString *storedBaseRaw =
+            [defaults stringForKey:kBaseURLKey];
+        NSString *storedBase = LCTrimmed(storedBaseRaw);
+        NSString *provider = LCProviderFromStoredValues(
+            savedProvider, storedBase);
+        NSString *legacyFallback =
+            LCTrimmed([defaults stringForKey:kFallbackKey]);
+        NSMutableDictionary<NSString *, NSDictionary *> *captured =
+            [NSMutableDictionary dictionary];
+        for (NSString *candidate in
+             LCUpdaterTranslationProviders()) {
+            NSMutableDictionary *entry =
+                [NSMutableDictionary dictionary];
+            NSString *boundOrigin = LCTrimmed([defaults
+                stringForKey:LCKeyHostKeyForProvider(candidate)]);
+            NSString *fallback = LCTrimmed([defaults
+                stringForKey:LCFallbackKeyForProvider(candidate)]);
+            NSString *storeMarker = LCTrimmed([defaults
+                stringForKey:LCKeyStoreKeyForProvider(candidate)]);
+            NSString *model = [defaults stringForKey:
+                [kModelKeyPrefix
+                    stringByAppendingString:candidate]];
+            NSString *effectiveOrigin =
+                LCUpdaterTranslationOriginForBaseURL(
+                    LCBaseURLForProvider(candidate, storedBase));
+            entry[@"provider"] = candidate;
+            entry[@"store"] =
+                LCUpdaterTranslationAuthoritativeKeyStore(
+                    storeMarker, fallback != nil) ?: @"";
+            if (effectiveOrigin) {
+                entry[@"effectiveOrigin"] = effectiveOrigin;
+            }
+            if (boundOrigin) {
+                entry[@"boundOrigin"] = boundOrigin;
+            }
+            if (fallback) {
+                entry[@"fallback"] = fallback;
+            }
+            if (model.length) {
+                entry[@"model"] = model;
+            }
+            captured[candidate] = entry;
+        }
+        [LCConfigCaptureLock() unlock];
+
+        // Keychain reads against the capture, lock-free.
+        NSMutableDictionary *providers =
+            [NSMutableDictionary dictionary];
+        BOOL incomplete = NO;
+        BOOL legacyKeychainExists =
+            LCKeychainItemExists(kKeychainAccount);
+        for (NSString *candidate in
+             LCUpdaterTranslationProviders()) {
+            NSDictionary *entry = captured[candidate];
+            NSString *apiKey =
+                LCUpdaterTranslationAPIKeyReadUncached(entry);
+            BOOL hasStored = apiKey.length > 0 ||
+                entry[@"fallback"] != nil ||
+                legacyFallback.length > 0 ||
+                legacyKeychainExists ||
+                LCKeychainItemExists(
+                    LCKeychainAccountForProvider(candidate));
+            if (!apiKey.length && hasStored) {
+                incomplete = YES;
+            }
+            NSMutableDictionary *providerEntry =
+                [NSMutableDictionary dictionary];
+            if (apiKey.length) {
+                providerEntry[@"apiKey"] = apiKey;
+            }
+            if (entry[@"model"]) {
+                providerEntry[@"model"] = entry[@"model"];
+            }
+            providerEntry[@"hasStored"] = @(hasStored);
+            providers[candidate] = providerEntry;
+        }
+
+        // Consistency re-read: a defaults edit during the
+        // Keychain reads retries instead of mixing states.
+        [LCConfigCaptureLock() lock];
+        BOOL consistent =
+            enabled == [defaults boolForKey:kEnabledKey] &&
+            [savedProvider ?: @"" isEqualToString:
+                LCTrimmed([defaults stringForKey:kProviderKey])
+                    ?: @""] &&
+            [storedBaseRaw ?: @"" isEqualToString:
+                [defaults stringForKey:kBaseURLKey] ?: @""];
+        if (consistent) {
+            for (NSString *candidate in
+                 LCUpdaterTranslationProviders()) {
+                NSDictionary *entry = captured[candidate];
+                NSString *boundOrigin = LCTrimmed([defaults
+                    stringForKey:
+                        LCKeyHostKeyForProvider(candidate)]);
+                NSString *fallback = LCTrimmed([defaults
+                    stringForKey:
+                        LCFallbackKeyForProvider(candidate)]);
+                NSString *model = [defaults stringForKey:
+                    [kModelKeyPrefix
+                        stringByAppendingString:candidate]];
+                if (![entry[@"boundOrigin"] ?: @""
+                        isEqualToString:boundOrigin ?: @""] ||
+                    ![entry[@"fallback"] ?: @""
+                        isEqualToString:fallback ?: @""] ||
+                    ![entry[@"model"] ?: @""
+                        isEqualToString:model ?: @""]) {
+                    consistent = NO;
+                    break;
+                }
+            }
+        }
+        [LCConfigCaptureLock() unlock];
+        if (!consistent) {
+            continue;
+        }
+        NSMutableDictionary *snapshot =
+            [NSMutableDictionary dictionary];
+        snapshot[@"enabled"] = @(enabled);
+        snapshot[@"provider"] = provider ?: @"openai";
+        if (storedBaseRaw.length) {
+            snapshot[@"baseURL"] = storedBaseRaw;
+        }
+        snapshot[@"providers"] = providers;
+        snapshot[@"incomplete"] = @(incomplete);
+        return snapshot;
+    }
+    // Config kept flapping: report incomplete so sync
+    // defers the layer instead of pushing a mixed state.
+    return @{
+        @"enabled": @NO,
+        @"provider": @"openai",
+        @"providers": @{},
+        @"incomplete": @YES,
+    };
+}
+
 /// Remove legacy single-account storage from BOTH stores.
 /// Every successful key write/clear runs this: a legacy copy
 /// left behind is an invisible plaintext/Keychain secret the

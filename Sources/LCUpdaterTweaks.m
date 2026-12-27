@@ -1298,6 +1298,14 @@ static const void *kLCTweakItemIdentityKey = &kLCTweakItemIdentityKey;
 /// replaces (#8: results live in the shared cache independently of the
 /// initiating controller's lifetime).
 - (void)storeUpdateResult:(LCUpdaterTweakUpdateInfo *)info forRelativePath:(NSString *)relativePath {
+    [self storeUpdateResult:info
+         forRelativePath:relativePath
+                  notify:YES];
+}
+
+- (void)storeUpdateResult:(LCUpdaterTweakUpdateInfo *)info
+        forRelativePath:(NSString *)relativePath
+                 notify:(BOOL)notify {
     if (!info || !relativePath.length) {
         return;
     }
@@ -1305,8 +1313,33 @@ static const void *kLCTweakItemIdentityKey = &kLCTweakItemIdentityKey;
     [[self sharedStateLock] lock];
     [self mutableSharedUpdateResults][relativePath] = info;
     [[self sharedStateLock] unlock];
-    [[NSNotificationCenter defaultCenter]
-        postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
+    if (notify) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
+    }
+}
+
+/// Batch store for check-all: N results used to post N
+/// change notifications in one runloop turn, each fanning
+/// out to badge recompute + page reloads. Store silently,
+/// post once at the end (only when something stored).
+- (void)storeUpdateResults:(NSDictionary<NSString *, LCUpdaterTweakUpdateInfo *> *)results
+                   forKeys:(NSArray<NSString *> *)keys {
+    BOOL stored = NO;
+    for (NSString *key in keys) {
+        LCUpdaterTweakUpdateInfo *info = results[key];
+        if (!info || !key.length) {
+            continue;
+        }
+        [self storeUpdateResult:info
+             forRelativePath:key
+                      notify:NO];
+        stored = YES;
+    }
+    if (stored) {
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:LCUpdaterTweakUpdatesDidChangeNotification object:nil];
+    }
 }
 
 + (NSString *)fingerprintForSource:(LCUpdaterTweakSource *)source {
@@ -2949,8 +2982,19 @@ static NSNumber *LCTweakContentLength(NSString *value) {
 }
 
 - (NSArray<NSString *> *)availableTweakUpdateIdentifiers {
+    return [self availableTweakUpdateIdentifiersPruningStale:YES];
+}
+
+/// pruningStale NO for callers that just pruned (check-all
+/// completion): prune + identifiers each scan enabled paths
+/// and re-derive badge entries, so the pair cost 2-3 full
+/// scans in one main-queue turn.
+- (NSArray<NSString *> *)availableTweakUpdateIdentifiersPruningStale:
+    (BOOL)pruningStale {
     [self restorePersistedTweakCheckResultIfNeeded];
-    [self pruneStaleUpdateResults];
+    if (pruningStale) {
+        [self pruneStaleUpdateResults];
+    }
     NSString *own = [self ownRelativePath];
     NSMutableSet<NSString *> *enabled = nil;
     NSMutableSet<NSString *> *disabled = nil;
@@ -3083,17 +3127,17 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         // decision is policy (tested); this only applies it.
         NSArray<NSString *> *storeKeys = LCUpdaterBadgeMergeStoreKeys(
             [manager badgePolicyEntriesForResults:results]);
-        for (NSString *key in storeKeys) {
-            [manager storeUpdateResult:results[key] forRelativePath:key];
-        }
+        [manager storeUpdateResults:results forKeys:storeKeys];
         // Sources deleted/renamed/re-identified since their result was
         // cached must not keep contributing to the badge.
         [manager pruneStaleUpdateResults];
+        NSArray<NSString *> *identifiers =
+            [manager availableTweakUpdateIdentifiersPruningStale:NO];
         [manager persistTweakCheckResultSucceeded:
                      manager->_backgroundTweakCheckSucceeded
-            identifiers:[manager availableTweakUpdateIdentifiers]];
+            identifiers:identifiers];
         LCUpdaterLog(@"Background tweak update check: %lu available",
-                     (unsigned long)[manager availableTweakUpdateCount]);
+                     (unsigned long)identifiers.count);
         LCUpdaterEvaluateUpdateNotification();
     }];
 }

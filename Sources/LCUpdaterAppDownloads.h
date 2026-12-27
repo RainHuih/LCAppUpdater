@@ -187,6 +187,20 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 /// newest first. Finished downloads leave this list — they are archives
 /// by then.
 - (NSArray<LCUpdaterAppDownload *> *)allDownloads;
+/// Non-blocking snapshots for main-thread rendering: return
+/// the last cached list immediately (empty before the first
+/// seed) and refresh it asynchronously on the manager queue
+/// when stale. Membership may lag one structural change;
+/// the change notification that follows a refresh lets
+/// observers re-render. Exact callers (backup designation,
+/// diagnostics) keep using the synchronous accessors above.
+- (NSArray<LCUpdaterAppDownload *> *)allDownloadsCached;
+- (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAsCached;
+- (int64_t)totalArchivedBytesCached;
+/// Force an asynchronous archive-cache refresh; completion
+/// (main queue) receives the fresh list.
+- (void)refreshArchivedIPAsCacheWithCompletion:
+    (nullable void (^)(NSArray<LCUpdaterArchivedIPA *> *))completion;
 /// Re-render failed downloads' errorMessage in the current UI
 /// language (call after the language picker writes the override;
 /// failed downloads outlive the rebuilt manager UI).

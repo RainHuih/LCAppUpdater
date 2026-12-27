@@ -15,6 +15,7 @@
 #import "LCUpdaterVersionOrder.h"
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <objc/runtime.h>
 
 NSString * const LCUpdaterNotifyUpdatesDefaultsKey =
     @"LCAppUpdaterNotifyUpdates";
@@ -731,20 +732,63 @@ static NSArray<NSString *> *LCUpdaterFollowSourceReposForKeys(
 /// not an error fallback serving cached bytes, and not a
 /// disabled source (whose apps the library excludes too).
 /// Seed-pending baselines seed only from such a version.
-static LCUpdaterFollowSourceSelection *
-LCUpdaterSourceSelectionForBundleKeys(
-    LCUpdaterSnapshot *snapshot, NSArray<NSString *> *bundleKeys,
-    NSArray<NSString *> *sourceRepos) {
-    NSMutableArray<LCUpdaterFollowSourceVersion *> *versions =
-        [NSMutableArray array];
+/// Per-snapshot index for source selection: evaluation used
+/// to rescan every status app (and rebuild the wanted-key
+/// set inside the inclusion check) once per followed app —
+/// O(follows x library) on the main queue. The index is
+/// built once per snapshot (associated object, so its
+/// lifetime is the snapshot's) and validated by a cheap
+/// fingerprint (generation + counts + display signature)
+/// in case a status was toggled in place. Entries keep
+/// scan order (seq) so version collection order — and
+/// every tie-break downstream — is unchanged.
+@interface LCUpdaterFollowSelectionContext : NSObject
+@property (nonatomic, strong) NSSet<NSString *> *installedKeys;
+@property (nonatomic, strong) NSSet<NSString *> *libraryKeys;
+@property (nonatomic, strong) NSDictionary<NSString *, NSArray<NSDictionary *> *> *byBundleKey;
+@property (nonatomic, strong) NSDictionary<NSString *, NSArray<NSDictionary *> *> *byRepo;
+@property (nonatomic, strong) NSDictionary<NSValue *, NSDictionary *> *byAppPointer;
+@property (nonatomic, copy) NSString *fingerprint;
+@end
+@implementation LCUpdaterFollowSelectionContext
+@end
+
+static NSString *LCUpdaterFollowSelectionFingerprint(
+    LCUpdaterSnapshot *snapshot) {
+    NSUInteger apps = 0;
+    NSUInteger fetched = 0;
+    for (LCSourceStatus *status in
+         [(snapshot.jsonStatuses ?: @[])
+             arrayByAddingObjectsFromArray:
+                 snapshot.gitHubStatuses ?: @[]]) {
+        apps += status.apps.count;
+        if (status.payloadSuccessfullyFetched &&
+            !status.usedCache && !status.errorMessage.length) {
+            fetched++;
+        }
+    }
+    return [NSString stringWithFormat:@"%lu|%lu|%lu|%lu|%lu|%@",
+        (unsigned long)snapshot.stateGeneration,
+        (unsigned long)apps, (unsigned long)fetched,
+        (unsigned long)snapshot.library.count,
+        (unsigned long)snapshot.installedApps.count,
+        snapshot.displaySignature ?: @""];
+}
+
+static LCUpdaterFollowSelectionContext *
+LCUpdaterFollowSelectionContextForSnapshot(
+    LCUpdaterSnapshot *snapshot) {
+    static const char kContextKey;
+    NSString *fingerprint =
+        LCUpdaterFollowSelectionFingerprint(snapshot);
+    LCUpdaterFollowSelectionContext *context =
+        objc_getAssociatedObject(snapshot, &kContextKey);
+    if (context &&
+        [context.fingerprint isEqualToString:fingerprint]) {
+        return context;
+    }
     LCUpdaterService *service = [LCUpdaterService sharedService];
-    // Bound source apps for the wanted keys, by pointer: the
-    // binding identity is what a blank-bundle source app has
-    // instead of a bundle key. Gated by the same rule that
-    // drops the binding pair (installed + bundle-listed means
-    // the binding is ignored for matching).
-    NSMutableSet<NSString *> *installedKeys =
-        [NSMutableSet set];
+    NSMutableSet<NSString *> *installedKeys = [NSMutableSet set];
     for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
         NSString *key =
             LCUpdaterFollowBundleKey(app.bundleIdentifier);
@@ -760,13 +804,90 @@ LCUpdaterSourceSelectionForBundleKeys(
             [libraryKeys addObject:key];
         }
     }
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
+        *byBundleKey = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *>
+        *byRepo = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSValue *, NSDictionary *> *byAppPointer =
+        [NSMutableDictionary dictionary];
+    NSUInteger seq = 0;
+    NSArray<LCSourceStatus *> *statuses =
+        [(snapshot.jsonStatuses ?: @[])
+            arrayByAddingObjectsFromArray:
+                snapshot.gitHubStatuses ?: @[]];
+    for (LCSourceStatus *status in statuses) {
+        if (![service isSourceEnabled:status]) {
+            continue;
+        }
+        BOOL successfullyFetched =
+            status.payloadSuccessfullyFetched &&
+            !status.usedCache && !status.errorMessage.length;
+        for (LCSourceApp *app in status.apps ?: @[]) {
+            NSDictionary *entry = @{
+                @"app": app,
+                @"seq": @(seq++),
+                @"fetched": @(successfullyFetched),
+            };
+            byAppPointer[[NSValue valueWithPointer:
+                (__bridge void *)app]] = entry;
+            NSString *key =
+                LCUpdaterFollowBundleKey(app.bundleIdentifier);
+            if (key) {
+                if (!byBundleKey[key]) {
+                    byBundleKey[key] = [NSMutableArray array];
+                }
+                [byBundleKey[key] addObject:entry];
+            } else if (app.isGitHub &&
+                       app.gitHubFullName.length) {
+                NSString *repo = [app.gitHubFullName
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet
+                            whitespaceAndNewlineCharacterSet]]
+                    .lowercaseString;
+                if (repo.length) {
+                    if (!byRepo[repo]) {
+                        byRepo[repo] = [NSMutableArray array];
+                    }
+                    [byRepo[repo] addObject:entry];
+                }
+            }
+        }
+    }
+    context = [[LCUpdaterFollowSelectionContext alloc] init];
+    context.installedKeys = installedKeys;
+    context.libraryKeys = libraryKeys;
+    context.byBundleKey = byBundleKey;
+    context.byRepo = byRepo;
+    context.byAppPointer = byAppPointer;
+    context.fingerprint = fingerprint;
+    objc_setAssociatedObject(snapshot, &kContextKey, context,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return context;
+}
+
+static LCUpdaterFollowSourceSelection *
+LCUpdaterSourceSelectionForBundleKeys(
+    LCUpdaterSnapshot *snapshot, NSArray<NSString *> *bundleKeys,
+    NSArray<NSString *> *sourceRepos) {
+    NSMutableArray<LCUpdaterFollowSourceVersion *> *versions =
+        [NSMutableArray array];
+    LCUpdaterService *service = [LCUpdaterService sharedService];
+    LCUpdaterFollowSelectionContext *context =
+        LCUpdaterFollowSelectionContextForSnapshot(snapshot);
+    // Bound source apps for the wanted keys, by pointer: the
+    // binding identity is what a blank-bundle source app has
+    // instead of a bundle key. Gated by the same rule that
+    // drops the binding pair (installed + bundle-listed means
+    // the binding is ignored for matching). No stored binding
+    // means no library scan at all.
     NSMutableSet<NSValue *> *boundApps = [NSMutableSet set];
     for (NSString *bundleKey in bundleKeys ?: @[]) {
         NSString *key = LCUpdaterFollowBundleKey(bundleKey);
         if (!key ||
             !LCUpdaterFollowBindingIdentityUsable(
-                [installedKeys containsObject:key],
-                [libraryKeys containsObject:key])) {
+                [context.installedKeys containsObject:key],
+                [context.libraryKeys containsObject:key]) ||
+            ![service appBindingForBundleIdentifier:key]) {
             continue;
         }
         LCInstalledApp *probe = [[LCInstalledApp alloc] init];
@@ -779,10 +900,38 @@ LCUpdaterSourceSelectionForBundleKeys(
                 [NSValue valueWithPointer:(__bridge void *)bound]];
         }
     }
-    NSArray<LCSourceStatus *> *statuses =
-        [(snapshot.jsonStatuses ?: @[])
-            arrayByAddingObjectsFromArray:
-                snapshot.gitHubStatuses ?: @[]];
+    // Matched entries from the index, restored to scan order.
+    NSMutableDictionary<NSNumber *, NSDictionary *> *matched =
+        [NSMutableDictionary dictionary];
+    for (NSString *bundleKey in bundleKeys ?: @[]) {
+        NSString *key = LCUpdaterFollowBundleKey(bundleKey);
+        for (NSDictionary *entry in
+             key ? context.byBundleKey[key] : nil) {
+            matched[entry[@"seq"]] = entry;
+        }
+    }
+    for (id repoValue in sourceRepos ?: @[]) {
+        if (![repoValue isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *repo = [(NSString *)repoValue
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet
+                    whitespaceAndNewlineCharacterSet]]
+            .lowercaseString;
+        for (NSDictionary *entry in context.byRepo[repo]) {
+            matched[entry[@"seq"]] = entry;
+        }
+    }
+    for (NSValue *pointer in boundApps) {
+        NSDictionary *entry = context.byAppPointer[pointer];
+        if (entry) {
+            matched[entry[@"seq"]] = entry;
+        }
+    }
+    NSArray<NSNumber *> *orderedSeqs =
+        [matched.allKeys sortedArrayUsingSelector:
+            @selector(compare:)];
     // A matching app listed by a successfully fetched status
     // counts as present even when it carries no usable
     // version entry (empty/blank versions produce none
@@ -790,53 +939,48 @@ LCUpdaterSourceSelectionForBundleKeys(
     // "present, nothing downloadable" answer from absent /
     // cache-only, where the fetched state is still unknown.
     BOOL presentInFetchedPayload = NO;
-    for (LCSourceStatus *status in statuses) {
-        if (![service isSourceEnabled:status]) {
+    for (NSNumber *seq in orderedSeqs) {
+        NSDictionary *entry = matched[seq];
+        LCSourceApp *app = entry[@"app"];
+        BOOL successfullyFetched = [entry[@"fetched"] boolValue];
+        BOOL bound = [boundApps containsObject:
+            [NSValue valueWithPointer:(__bridge void *)app]];
+        if (!LCUpdaterFollowSourceAppIncluded(
+                app.bundleIdentifier, app.isGitHub,
+                app.gitHubFullName, bundleKeys, sourceRepos,
+                bound)) {
             continue;
         }
-        BOOL successfullyFetched =
-            status.payloadSuccessfullyFetched &&
-            !status.usedCache && !status.errorMessage.length;
-        for (LCSourceApp *app in status.apps ?: @[]) {
-            BOOL bound = [boundApps containsObject:
-                [NSValue valueWithPointer:(__bridge void *)app]];
-            if (!LCUpdaterFollowSourceAppIncluded(
-                    app.bundleIdentifier, app.isGitHub,
-                    app.gitHubFullName, bundleKeys, sourceRepos,
-                    bound)) {
+        if (LCUpdaterAppMatchIsSelfPlugin(app.gitHubFullName,
+                app.sourceURL.absoluteString)) {
+            return nil;
+        }
+        if (successfullyFetched) {
+            presentInFetchedPayload = YES;
+        }
+        for (LCSourceVersion *version in app.versions ?: @[]) {
+            if (!LCUpdaterTrimmedVersionComponent(
+                    version.version)) {
                 continue;
             }
-            if (LCUpdaterAppMatchIsSelfPlugin(app.gitHubFullName,
-                    app.sourceURL.absoluteString)) {
-                return nil;
-            }
-            if (successfullyFetched) {
-                presentInFetchedPayload = YES;
-            }
-            for (LCSourceVersion *version in app.versions ?: @[]) {
-                if (!LCUpdaterTrimmedVersionComponent(
-                        version.version)) {
-                    continue;
-                }
-                LCUpdaterFollowSourceVersion *entry =
-                    [[LCUpdaterFollowSourceVersion alloc] init];
-                entry.bundleIdentifier = app.bundleIdentifier;
-                entry.appName = app.name;
-                entry.version = LCUpdaterTrimmedVersionComponent(
-                    version.version);
-                entry.buildVersion =
-                    LCUpdaterTrimmedVersionComponent(
-                        version.buildVersion);
-                entry.downloadable =
-                    LCUpdaterFollowVersionIsDownloadable(
-                        app.locked, version.downloadRejected,
-                        LCUpdaterEvaluateArchiveDownloadURL(
-                            version.downloadURL,
-                            version.sourceURL ?: app.sourceURL,
-                            app.isGitHub).allowed);
-                entry.successfullyFetched = successfullyFetched;
-                [versions addObject:entry];
-            }
+            LCUpdaterFollowSourceVersion *versionEntry =
+                [[LCUpdaterFollowSourceVersion alloc] init];
+            versionEntry.bundleIdentifier = app.bundleIdentifier;
+            versionEntry.appName = app.name;
+            versionEntry.version =
+                LCUpdaterTrimmedVersionComponent(version.version);
+            versionEntry.buildVersion =
+                LCUpdaterTrimmedVersionComponent(
+                    version.buildVersion);
+            versionEntry.downloadable =
+                LCUpdaterFollowVersionIsDownloadable(
+                    app.locked, version.downloadRejected,
+                    LCUpdaterEvaluateArchiveDownloadURL(
+                        version.downloadURL,
+                        version.sourceURL ?: app.sourceURL,
+                        app.isGitHub).allowed);
+            versionEntry.successfullyFetched = successfullyFetched;
+            [versions addObject:versionEntry];
         }
     }
     LCUpdaterFollowSourceSelection *selection =
