@@ -1657,6 +1657,13 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         });
     }
 }
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // Push / pop / close: the search keyboard must not
+    // ride over the next page. Query and the active
+    // search stay; only first responder goes.
+    [_search.searchBar resignFirstResponder];
+}
 - (CGFloat)fixedRowHeight {
     NSString *category =
         self.traitCollection.preferredContentSizeCategory ?: @"";
@@ -2326,7 +2333,15 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         return;
     }
     CGPoint point = [tap locationInView:self.tableView];
-    if (![self.tableView indexPathForRowAtPoint:point]) {
+    NSIndexPath *indexPath =
+        [self.tableView indexPathForRowAtPoint:point];
+    // The empty-state row ("No matching apps") is a row,
+    // so it used to count as on-row and never resigned;
+    // it has no navigation of its own (its Retry button
+    // still fires: this tap never consumes touches).
+    if (!indexPath ||
+        [[self.tableView cellForRowAtIndexPath:indexPath]
+            isKindOfClass:[LCUpdaterEmptyCell class]]) {
         [_search.searchBar resignFirstResponder];
     }
 }
@@ -2336,6 +2351,13 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     _search.active = NO;
     [self rebuildDisplayedApps];
     [self reloadAfterRebuild];
+}
+- (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
+    // Same as Installed/Browse: blank-tap / Search-key
+    // resign records the query (deduped in the recorder)
+    // instead of waiting for search dismissal, which a
+    // following Cancel clears first.
+    LCUpdaterRecordSearchQuery(searchBar.text);
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     LCUpdaterRecordSearchQuery(searchBar.text);
@@ -2353,6 +2375,10 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     if ([query isKindOfClass:[NSString class]]) {
         searchController.searchBar.text = query;
         [self updateSearchResultsForSearchController:searchController];
+        // Picking a suggestion is a finished search, like
+        // the Search key: record it and drop the keyboard.
+        LCUpdaterRecordSearchQuery(query);
+        [searchController.searchBar resignFirstResponder];
     }
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
@@ -2750,6 +2776,11 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         page.selectedSourceApp = app;
         page.sourceDisplayMap = _displayMap;
         [self.navigationController pushViewController:page animated:YES];
+    } else if (indexPath.section == 2) {
+        // Empty-state row / stale-list no-op tap (also the
+        // VoiceOver path, where the blank-area tap gesture
+        // never fires): drop the search keyboard.
+        [_search.searchBar resignFirstResponder];
     }
 }
 @end

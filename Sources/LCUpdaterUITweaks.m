@@ -719,6 +719,10 @@ LCRecommendedDetailCache(void) {
 /// (LCRecommendedSection, -1 = top).
 @property (nonatomic, assign) BOOL showsInstallAction;
 @property (nonatomic, assign) NSInteger initialSectionKind;
+/// Manage Release Notes row: open the newest release's
+/// notes once loaded (Version History only scrolls to
+/// the list, so the two rows are not the same place).
+@property (nonatomic, assign) BOOL opensLatestReleaseNotes;
 @end
 
 typedef NS_ENUM(NSInteger, LCRecommendedSection) {
@@ -743,6 +747,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL _loading;
     BOOL _loadFailed;
     NSUInteger _loadGeneration;
+    BOOL _didOpenLatestReleaseNotes;
+    BOOL _didScrollToInitialSection;
 }
 - (instancetype)initWithRepo:(NSString *)repo
                  description:(NSString *)description
@@ -830,11 +836,37 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self scrollToInitialSection];
+    // Once only: returning from the notes sheet used to
+    // yank the list back to the initial section.
+    if (!_didScrollToInitialSection) {
+        _didScrollToInitialSection =
+            [self scrollToInitialSection];
+    }
+    [self openLatestReleaseNotesIfNeeded];
 }
-- (void)scrollToInitialSection {
-    if (_initialSectionKind < 0) {
+- (void)openLatestReleaseNotesIfNeeded {
+    if (!_opensLatestReleaseNotes ||
+        _didOpenLatestReleaseNotes || !self.view.window ||
+        _loading) {
         return;
+    }
+    NSArray<NSString *> *row = _releaseRows.firstObject;
+    if (row.count > 2 && row[2].length) {
+        _didOpenLatestReleaseNotes = YES;
+        LCUpdaterPresentFullNotes(self,
+            LCLocalizedFormat(@"Release Notes · %@", row[0]),
+            row[2], YES);
+    } else if (_releaseRows.count) {
+        // Loaded, but the newest release has no notes:
+        // stay on the version list instead of a dead tap.
+        // (Load failure stays unmarked: Retry can still
+        // open the notes once they arrive.)
+        _didOpenLatestReleaseNotes = YES;
+    }
+}
+- (BOOL)scrollToInitialSection {
+    if (_initialSectionKind < 0) {
+        return YES;
     }
     NSArray<NSNumber *> *sections = [self sections];
     for (NSUInteger i = 0; i < sections.count; i++) {
@@ -847,9 +879,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                                        inSection:(NSInteger)i]
                 atScrollPosition:UITableViewScrollPositionTop
                         animated:NO];
-            return;
+            return YES;
         }
     }
+    return NO; // section not loaded yet; retry on apply
 }
 /// Summary header card mirroring LCMakeAppSummaryHeader:
 /// 48pt tile, title 19, tagline/meta 12, circular 32pt
@@ -1000,6 +1033,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [sections addObject:@(LCRecommendedSectionCopy)];
     return sections;
 }
+- (NSInteger)sectionKindAt:(NSInteger)section {
+    NSArray<NSNumber *> *sections = [self sections];
+    if (section < 0 || section >= (NSInteger)sections.count) {
+        return -1;
+    }
+    return sections[(NSUInteger)section].integerValue;
+}
 - (NSInteger)numberOfSectionsInTableView:
     (UITableView *)tableView {
     (void)tableView;
@@ -1008,7 +1048,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
     (void)tableView;
-    switch ([self sections][(NSUInteger)section].integerValue) {
+    switch ([self sectionKindAt:section]) {
         case LCRecommendedSectionReleases:
             return (NSInteger)_releaseRows.count;
         case LCRecommendedSectionReadme:
@@ -1020,7 +1060,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (NSString *)tableView:(UITableView *)tableView
     titleForHeaderInSection:(NSInteger)section {
     (void)tableView;
-    switch ([self sections][(NSUInteger)section].integerValue) {
+    switch ([self sectionKindAt:section]) {
         case LCRecommendedSectionDescription:
             return LCLocalized(@"Description");
         case LCRecommendedSectionReleases:
@@ -1034,15 +1074,12 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (UITableViewCell *)tableView:(UITableView *)tableView
     cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    LCRecommendedSection kind = (LCRecommendedSection)
-        [self sections][(NSUInteger)indexPath.section].integerValue;
-    if (kind == LCRecommendedSectionReleases) {
-        NSArray<NSString *> *row =
-            _releaseRows[(NSUInteger)indexPath.row];
-        if (row.count > 2 && row[2].length) {
-            LCUpdaterPresentFullNotes(self, row[0], row[2], YES);
-        }
-    } else if (kind == LCRecommendedSectionCopy) {
+    NSInteger kindValue = [self sectionKindAt:indexPath.section];
+    if (kindValue < 0) {
+        return [[UITableViewCell alloc] init];
+    }
+    LCRecommendedSection kind = (LCRecommendedSection)kindValue;
+    if (kind == LCRecommendedSectionCopy) {
         UITableViewCell *cell = [tableView
             dequeueReusableCellWithIdentifier:@"rec-copy"];
         if (!cell) {
@@ -1072,16 +1109,18 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
               reuseIdentifier:@"rec-release"];
         }
         NSArray<NSString *> *row =
-            _releaseRows[(NSUInteger)indexPath.row];
+            indexPath.row >= 0 &&
+                    indexPath.row < (NSInteger)_releaseRows.count
+                ? _releaseRows[(NSUInteger)indexPath.row] : nil;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.textLabel.font =
             LCScaledMono(14, UIFontWeightRegular);
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
-        cell.textLabel.text = row[0];
+        cell.textLabel.text = row.count > 0 ? row[0] : nil;
         cell.detailTextLabel.font =
             LCScaledFont(13, UIFontWeightRegular);
         cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
-        cell.detailTextLabel.text = row[1];
+        cell.detailTextLabel.text = row.count > 1 ? row[1] : nil;
         BOOL hasNotes = row.count > 2 && row[2].length > 0;
         cell.selectionStyle = hasNotes
             ? UITableViewCellSelectionStyleDefault
@@ -1154,9 +1193,23 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    LCRecommendedSection kind = (LCRecommendedSection)
-        [self sections][(NSUInteger)indexPath.section].integerValue;
-    if (kind == LCRecommendedSectionCopy) {
+    NSInteger kindValue = [self sectionKindAt:indexPath.section];
+    if (kindValue < 0) {
+        return;
+    }
+    LCRecommendedSection kind = (LCRecommendedSection)kindValue;
+    if (kind == LCRecommendedSectionReleases) {
+        NSArray<NSString *> *row =
+            indexPath.row >= 0 &&
+                    indexPath.row < (NSInteger)_releaseRows.count
+                ? _releaseRows[(NSUInteger)indexPath.row] : nil;
+        if (row.count > 2 && row[2].length) {
+            LCUpdaterLightHaptic();
+            LCUpdaterPresentFullNotes(self,
+                LCLocalizedFormat(@"Release Notes · %@", row[0]),
+                row[2], YES);
+        }
+    } else if (kind == LCRecommendedSectionCopy) {
         [UIPasteboard generalPasteboard].string = _repo;
         LCUpdaterLightHaptic();
         LCUpdaterShowToastOnController(self,
@@ -1384,7 +1437,11 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [self reloadHeader];
     [self.tableView reloadData];
     if (self.view.window) {
-        [self scrollToInitialSection];
+        if (!_didScrollToInitialSection) {
+            _didScrollToInitialSection =
+                [self scrollToInitialSection];
+        }
+        [self openLatestReleaseNotesIfNeeded];
     }
 }
 @end
@@ -1890,6 +1947,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    // Push / tab switch / close: the search keyboard must
+    // not ride over the next page. Query stays.
+    [_searchBar resignFirstResponder];
     if (!_folder.length) {
         LCUpdaterSyncRootNavigationBar(self, NO, animated);
     }
@@ -2479,7 +2539,14 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return;
     }
     CGPoint point = [tap locationInView:self.tableView];
-    if (![self.tableView indexPathForRowAtPoint:point]) {
+    NSIndexPath *indexPath =
+        [self.tableView indexPathForRowAtPoint:point];
+    // The empty-state row ("No Results") is a row, so it
+    // used to count as on-row and never resigned; it has
+    // no navigation of its own, treat it as blank area.
+    if (!indexPath ||
+        [[self.tableView cellForRowAtIndexPath:indexPath]
+            isKindOfClass:[LCUpdaterEmptyCell class]]) {
         [_searchBar resignFirstResponder];
     }
 }
@@ -2983,6 +3050,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         return;
     }
     if (_visibleTweaks.count == 0) {
+        // Empty-state row (also the VoiceOver path, where
+        // the blank-area tap gesture never fires).
+        [_searchBar resignFirstResponder];
         return;
     }
     LCUpdaterTweakItem *item = _visibleTweaks[indexPath.row];
@@ -3588,19 +3658,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                             [page updateBatchControls];
                         }
                     });
-                    // Card dropped after its queue window
-                    // (~30s) never calls back: don't strand
-                    // the batch buttons disabled.
-                    dispatch_after(
-                        dispatch_time(DISPATCH_TIME_NOW,
-                                      (int64_t)(35 * NSEC_PER_SEC)),
-                        dispatch_get_main_queue(), ^{
-                        LCUpdaterTweaksViewController *page = weakSelf;
-                        if (page && page->_batchInFlight) {
-                            page->_batchInFlight = NO;
-                            [page updateBatchControls];
-                        }
-                    });
                     return;
                 }
                 perform();
@@ -3813,6 +3870,18 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             [host->_toggleInFlightPaths
                 addObject:item.relativePath ?: @""];
         }
+        // Guard may have been taken while the conflict
+        // card was up (install/rollback on this file).
+        if (LCUpdaterOperationGuardBusy(
+                LCUpdaterFileGuardKey(item.relativePath))) {
+            if (host) {
+                [host->_toggleInFlightPaths
+                    removeObject:item.relativePath ?: @""];
+                [host showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
+                [host.tableView reloadData];
+            }
+            return;
+        }
         dispatch_async(
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
@@ -3859,19 +3928,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                         controller, conflicts, perform, ^{
                         LCUpdaterTweaksViewController *page = weakSelf;
                         if (page) {
-                            [page->_toggleInFlightPaths
-                                removeObject:item.relativePath ?: @""];
-                            [page.tableView reloadData];
-                        }
-                    });
-                    dispatch_after(
-                        dispatch_time(DISPATCH_TIME_NOW,
-                                      (int64_t)(35 * NSEC_PER_SEC)),
-                        dispatch_get_main_queue(), ^{
-                        LCUpdaterTweaksViewController *page = weakSelf;
-                        if (page &&
-                            [page->_toggleInFlightPaths containsObject:
-                                 item.relativePath ?: @""]) {
                             [page->_toggleInFlightPaths
                                 removeObject:item.relativePath ?: @""];
                             [page.tableView reloadData];
@@ -5399,6 +5455,9 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                     : names[i]];
             }
             LCUpdaterPushChoiceWhenFree(host, LCLocalized(@"Choose Asset"), titles, ^(NSInteger index) {
+                if (index < 0 || index >= (NSInteger)names.count) {
+                    return;
+                }
                 [weakSelf importGitHubAssetGuarded:names[(NSUInteger)index] repo:repo];
             });
         });
@@ -6683,6 +6742,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-update"];
     }
+    // Reuse reset: checkmark/disclosure/spinner/switch
+    // and selectionStyle from the previous row must not
+    // leak into this one.
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (row == LCUpdaterTweakManageUpdateStatus) {
         LCUpdaterStyleManageCell(cell, @"arrow.triangle.2.circlepath", [UIColor secondaryLabelColor], [UIColor labelColor]);
         cell.textLabel.text = LCLocalized(@"Update Status");
@@ -6712,8 +6777,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell.accessoryView = nil;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = LCLocalized(@"Reinstall");
-        cell.detailTextLabel.text = _source.installedVersion.length
-            ? LCLocalizedFormat(@"Reinstall %@", _source.installedVersion)
+        // Installs the source's current version, which may
+        // differ from the installed one: label that, not
+        // the installed version.
+        NSString *targetVersion = _updateInfo.version.length
+            ? _updateInfo.version : _source.installedVersion;
+        cell.detailTextLabel.text = targetVersion.length
+            ? LCLocalizedFormat(@"Reinstall %@", targetVersion)
             : LCLocalized(@"Download and install again from the update source");
         return cell;
     }
@@ -6771,6 +6841,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-source"];
     }
+    // Reuse reset: checkmark/disclosure/spinner/switch
+    // and selectionStyle from the previous row must not
+    // leak into this one.
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (row == LCUpdaterTweakManageSourceStatus) {
         LCUpdaterStyleManageCell(cell, @"link", [UIColor secondaryLabelColor], [UIColor labelColor]);
         cell.textLabel.text = LCLocalized(@"Current Update Source");
@@ -6819,6 +6895,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-github"];
     }
+    // Reuse reset: checkmark/disclosure/spinner/switch
+    // and selectionStyle from the previous row must not
+    // leak into this one.
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     NSString *symbol = @"doc.text";
     NSString *title = nil;
     switch (row) {
@@ -6855,6 +6937,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-more"];
     }
+    // Reuse reset: checkmark/disclosure/spinner/switch
+    // and selectionStyle from the previous row must not
+    // leak into this one.
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     NSString *symbol = @"doc.on.doc";
     NSString *title = nil;
     NSString *detail = nil;
@@ -6894,6 +6982,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-info"];
     }
+    // Reuse reset: checkmark/disclosure/spinner/switch
+    // and selectionStyle from the previous row must not
+    // leak into this one.
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     NSString *symbol = @"info.circle";
     NSString *title = nil;
     NSString *detail = nil;
@@ -6972,6 +7066,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
                                       reuseIdentifier:@"tweak-manage-action"];
     }
+    // Reuse reset: checkmark/disclosure/spinner/switch
+    // and selectionStyle from the previous row must not
+    // leak into this one.
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     BOOL deleteRow = row == LCUpdaterTweakManageActionDelete;
     LCUpdaterStyleManageCell(cell,
                              deleteRow ? @"trash" : @"pencil",
@@ -6984,6 +7084,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // Stale indexPath after an async publish shrank the
+    // rows: never subscript past the current row list.
+    if (indexPath.row < 0 ||
+        indexPath.row >= [self tableView:tableView
+                     numberOfRowsInSection:indexPath.section]) {
+        return [[UITableViewCell alloc] init];
+    }
     switch ([self sectionKind:indexPath.section]) {
         case LCUpdaterTweakManageSectionUpdates: {
             NSArray<NSNumber *> *rows = [self updateRows];
@@ -7013,6 +7120,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row < 0 ||
+        indexPath.row >= [self tableView:tableView
+                     numberOfRowsInSection:indexPath.section]) {
+        return;
+    }
     LCUpdaterLightHaptic();
     switch ([self sectionKind:indexPath.section]) {
         case LCUpdaterTweakManageSectionUpdates: {
@@ -7062,7 +7174,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageSectionActions:
             if (indexPath.row == LCUpdaterTweakManageActionRename) {
                 [self renameCurrentItem];
-            } else {
+            } else if (indexPath.row ==
+                       LCUpdaterTweakManageActionDelete) {
                 [self deleteCurrentItem];
             }
             return;
@@ -7074,6 +7187,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                         point:(CGPoint)point {
     (void)tableView; (void)point;
     if ([self sectionKind:indexPath.section] != LCUpdaterTweakManageSectionSource ||
+        indexPath.row < 0 ||
         indexPath.row >= (NSInteger)[self sourceRows].count ||
         [self sourceRows][indexPath.row].integerValue !=
             LCUpdaterTweakManageSourceStatus) {
@@ -7102,6 +7216,19 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
     void (^perform)(void) = ^{
+        // Re-check the guard at perform time: an install
+        // may have started while the conflict card was up.
+        if (LCUpdaterOperationGuardBusy(
+                LCUpdaterFileGuardKey(item.relativePath))) {
+            LCUpdaterTweakManageViewController *page = weakSelf;
+            if (page) {
+                page->_toggleInFlight = NO;
+                [page showAlertWithTitle:LCLocalized(@"Operation Failed")
+                    message:LCLocalized(@"Another operation is in progress. Please try again later.")];
+                [page.tableView reloadData];
+            }
+            return;
+        }
         dispatch_async(
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
@@ -7159,17 +7286,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                             [page.tableView reloadData];
                         }
                     });
-                    dispatch_after(
-                        dispatch_time(DISPATCH_TIME_NOW,
-                                      (int64_t)(35 * NSEC_PER_SEC)),
-                        dispatch_get_main_queue(), ^{
-                        LCUpdaterTweakManageViewController *page =
-                            weakSelf;
-                        if (page && page->_toggleInFlight) {
-                            page->_toggleInFlight = NO;
-                            [page.tableView reloadData];
-                        }
-                    });
                     return;
                 }
                 perform();
@@ -7179,41 +7295,57 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     perform();
 }
-- (void)saveFollowIgnore {
+/// Flip Follow/Ignore atomically on the bound source.
+/// Saving this page's whole-source snapshot rolled back
+/// installed state / a rebind that landed since load, and
+/// toasted success even when the save was refused.
+- (BOOL)saveFollowed:(BOOL)followed ignored:(BOOL)ignored {
     if (!_source || _item.isSelfPlugin) {
-        return;
+        return NO;
     }
-    [[LCUpdaterTweakManager sharedManager]
-        saveSource:_source forRelativePath:_item.relativePath];
+    LCUpdaterTweakSource *saved =
+        [[LCUpdaterTweakManager sharedManager]
+            setFollowed:followed ignored:ignored
+            forRelativePath:_item.relativePath
+            expectedFingerprint:
+                [LCUpdaterTweakManager
+                    fingerprintForSource:_source]];
+    if (!saved) {
+        [self refreshFromDisk];
+        LCUpdaterShowToastOnController(self,
+            LCLocalized(@"Operation Failed"),
+            LCUpdaterToastStyleWarning);
+        return NO;
+    }
+    _source = saved;
     [self.tableView reloadData];
     [self notifyChange];
+    return YES;
 }
 - (void)toggleFollowed {
     if (!_source) {
         return;
     }
-    _source.followed = !_source.followed;
-    if (_source.followed) {
-        _source.ignored = NO;
+    BOOL followed = !_source.followed;
+    if (![self saveFollowed:followed ignored:NO]) {
+        return;
     }
     LCUpdaterLightHaptic();
-    [self saveFollowIgnore];
     LCUpdaterShowToastOnController(self,
-        LCLocalized(_source.followed ? @"Following" : @"Unfollowed"),
+        LCLocalized(followed ? @"Following" : @"Unfollowed"),
         LCUpdaterToastStyleSuccess);
 }
 - (void)toggleIgnored {
     if (!_source) {
         return;
     }
-    _source.ignored = !_source.ignored;
-    if (_source.ignored) {
-        _source.followed = NO;
+    BOOL ignored = !_source.ignored;
+    if (![self saveFollowed:NO ignored:ignored]) {
+        return;
     }
     LCUpdaterLightHaptic();
-    [self saveFollowIgnore];
     LCUpdaterShowToastOnController(self,
-        LCLocalized(_source.ignored ? @"Ignored" : @"Restored"),
+        LCLocalized(ignored ? @"Ignored" : @"Restored"),
         LCUpdaterToastStyleSuccess);
 }
 - (void)confirmUnlinkSource {
@@ -7221,6 +7353,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         return;
     }
     LCUpdaterTweakItem *item = _item;
+    NSString *fingerprint =
+        [LCUpdaterTweakManager fingerprintForSource:_source];
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:LCLocalized(@"Unlink")
         message:LCLocalizedFormat(
@@ -7235,12 +7369,24 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         actionWithTitle:LCLocalized(@"Unlink")
                   style:UIAlertActionStyleDestructive
                 handler:^(__unused UIAlertAction *action) {
-        [[LCUpdaterTweakManager sharedManager]
-            removeSourceForRelativePath:item.relativePath];
+        BOOL removed = [[LCUpdaterTweakManager sharedManager]
+            removeSourceForRelativePath:item.relativePath
+                  expectedFingerprint:fingerprint];
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!removed) {
+            // Rebound while the card was up: keep the new
+            // binding, refresh to show it.
+            if (controller) {
+                [controller refreshFromDisk];
+                LCUpdaterShowToastOnController(controller,
+                    LCLocalized(@"Operation Failed"),
+                    LCUpdaterToastStyleWarning);
+            }
+            return;
+        }
         [[LCUpdaterTweakManager sharedManager]
             discardCachedUpdateResultsForRelativePath:
                 item.relativePath];
-        LCUpdaterTweakManageViewController *controller = weakSelf;
         if (!controller) {
             return;
         }
@@ -7399,6 +7545,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             page.initialSectionKind = LCRecommendedSectionReadme;
             break;
         case LCUpdaterTweakManageGitHubReleaseNotes:
+            page.initialSectionKind = LCRecommendedSectionReleases;
+            page.opensLatestReleaseNotes = YES;
+            break;
         case LCUpdaterTweakManageGitHubVersionHistory:
             page.initialSectionKind = LCRecommendedSectionReleases;
             break;
@@ -7648,11 +7797,20 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
         };
         sheet.onConfirm = ^{
-            [weakSelf startInstallForItem:item info:info];
+            [weakSelf startInstallForItem:item info:info
+                               reinstall:reinstall];
         };
         LCUpdaterPresentConfirmSheet(controller, sheet);
     };
-    if (!item.isSelfPlugin && [source.kind isEqualToString:@"github"] && !info.downloadedData.length) {
+    // Prepare whenever bytes are missing: GitHub updates,
+    // and direct/.deb reinstalls whose unchanged payload
+    // the check discarded.
+    BOOL needsPrepare = !item.isSelfPlugin &&
+        (!info.downloadedData.length ||
+         (([source.kind isEqualToString:@"deb"] ||
+           [source.assetName.lowercaseString hasSuffix:@".deb"]) &&
+          !info.extractedDylibPaths.count));
+    if (needsPrepare) {
         UIViewController *wait = LCUpdaterMakeTweakDownloadCard(item.displayName, info.version, LCLocalized(@"Downloading and verifying…"));
         if (!LCUpdaterBeginWaitingOperation(
                 LCUpdaterFileGuardKey(item.relativePath), wait)) {
@@ -7662,6 +7820,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         }
         LCUpdaterPresentWaitingAlert(self, wait, ^{
             [[LCUpdaterTweakManager sharedManager] prepareUpdateForItem:item updateInfo:info
+                                                             reinstall:reinstall
                                                              completion:^(BOOL prepared, NSString *message) {
                 LCUpdaterDismissWaitingAlert(wait, ^{
                     if (!prepared) {
@@ -7683,7 +7842,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     presentSheet();
 }
 
-- (void)startInstallForItem:(LCUpdaterTweakItem *)item info:(LCUpdaterTweakUpdateInfo *)info {
+- (void)startInstallForItem:(LCUpdaterTweakItem *)item
+                       info:(LCUpdaterTweakUpdateInfo *)info
+                  reinstall:(BOOL)reinstall {
     UIViewController *wait = LCUpdaterMakeTweakDownloadCard(item.displayName, info.version, LCLocalized(@"Downloading, verifying and re-signing…"));
     if (!LCUpdaterBeginWaitingOperation(
             LCUpdaterFileGuardKey(item.relativePath), wait)) {
@@ -7694,7 +7855,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     void (^onChange)(void) = _onChange;
     __weak typeof(self) weakSelf = self;
     LCUpdaterPresentWaitingAlert(self, wait, ^{
-        [[LCUpdaterTweakManager sharedManager] installUpdateForItem:item updateInfo:info completion:^(BOOL success, NSString *message, BOOL needsRestart) {
+        [[LCUpdaterTweakManager sharedManager] installUpdateForItem:item updateInfo:info reinstall:reinstall completion:^(BOOL success, NSString *message, BOOL needsRestart) {
             [[LCUpdaterTweakManager sharedManager] unpinUpdateResult:info];
             [[LCUpdaterTweakManager sharedManager] discardCachedUpdateResultsForRelativePath:item.relativePath];
             LCUpdaterDismissWaitingAlert(wait, ^{
@@ -8123,22 +8284,37 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             [field.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8]
         ]];
         if (_kindIndex == 0) {
+            // A preset (Search GitHub / import) is the
+            // user's explicit new binding and wins over the
+            // existing source; the old order silently
+            // re-saved the old repo, and kept its asset name
+            // for the new repo. Same-repo preset keeps the
+            // existing asset.
+            BOOL presetRebind = _presetRepo.length &&
+                [_presetRepo caseInsensitiveCompare:
+                     _existing.repo ?: @""] != NSOrderedSame;
             if (indexPath.row == 0) {
                 field.placeholder = @"owner/repo";
                 field.keyboardType = UIKeyboardTypeDefault;
-                field.text = _repoField ? _repoField.text : (_existing.repo.length ? _existing.repo : _presetRepo);
+                field.text = _repoField ? _repoField.text
+                    : (_presetRepo.length ? _presetRepo
+                                          : _existing.repo);
                 _repoField = field;
             } else {
                 field.placeholder = LCLocalized(@"Asset name (optional)");
                 field.text = _assetField ? _assetField.text
-                    : (_existing.assetName.length ? _existing.assetName
-                                                  : self.presetAssetName);
+                    : (self.presetAssetName.length
+                           ? self.presetAssetName
+                           : (presetRebind ? @""
+                                           : _existing.assetName));
                 _assetField = field;
             }
         } else {
             field.placeholder = @"https://…";
             field.keyboardType = UIKeyboardTypeURL;
-            field.text = _urlField ? _urlField.text : (_existing.urlString.length ? _existing.urlString : _presetURL);
+            field.text = _urlField ? _urlField.text
+                : (_presetURL.length ? _presetURL
+                                     : _existing.urlString);
             _urlField = field;
         }
         return cell;
@@ -8319,7 +8495,6 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     self.navigationItem.rightBarButtonItem.enabled = NO;
     self.modalInPresentation = YES;
     self.navigationController.modalInPresentation = YES;
-    LCUpdaterTweakSource *existing = _existing;
     NSString *relativePath = _item.relativePath;
     NSArray<LCUpdaterTweakItem *> *siblings =
         self.additionalItems ?: @[];
@@ -8330,6 +8505,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     // resolution, so reconcile here. Re-saving the same target keeps its
     // installed version/SHA and HEAD baseline; changing the target clears
     // them and must not backfill the SHA from the old target's cached state.
+    // Re-read the bound source now, not the editor-open
+    // snapshot: an install/sync/follow toggle landing while
+    // the editor was open must not be rolled back by
+    // Prepare copying the stale snapshot's fields.
+    LCUpdaterTweakSource *existing =
+        [[LCUpdaterTweakManager sharedManager]
+            sourceForRelativePath:relativePath];
     BOOL allowBackfill = LCUpdaterPrepareTweakSourceForSave(source, existing);
     if (presetVersion.length && !source.installedVersion.length) {
         source.installedVersion = presetVersion;
@@ -8354,6 +8536,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         copy.assetName = source.assetName;
         copy.installedVersion = source.installedVersion ?: @"";
         copy.installedSHA256 = @"";
+        // Same package, same user intent: siblings used to
+        // lose Follow/Ignore the main binding carried.
+        copy.followed = source.followed;
+        copy.ignored = source.followed ? NO : source.ignored;
         BOOL siblingBackfill =
             LCUpdaterPrepareTweakSourceForSave(copy, nil);
         [[LCUpdaterTweakManager sharedManager] saveSource:copy
@@ -8471,7 +8657,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         // may have opened while the asset list loaded).
         LCUpdaterPushChoiceWhenFree(strongSelf, LCLocalized(@"Choose Asset"), names, ^(NSInteger index) {
             LCUpdaterTweakSourceViewController *controller = weakSelf;
-            if (!controller || controller->_cancelled) return;
+            if (!controller || controller->_cancelled ||
+                index < 0 || index >= (NSInteger)names.count) return;
             if (![controller fieldsStillMatchResolvingSource:source]) {
                 [controller showErrorMessage:LCLocalized(
                     @"The source changed while loading. "

@@ -490,6 +490,7 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
     }
     __weak UIViewController *weakHost = host;
     __weak UIViewController *weakPresenter = presenter;
+    LCUpdaterDismissKeyboardForPresentation(presenter);
     [presenter presentViewController:card animated:YES completion:^{
         if (card.presentingViewController ||
             weakPresenter.presentedViewController == card) {
