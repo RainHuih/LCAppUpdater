@@ -108,3 +108,4 @@ run_test LCUpdaterStorage "" Sources/LCUpdaterUserDefaultsStorage.m Tests/LCUpda
 run_test LCUpdaterFileHashPolicy "" Sources/LCUpdaterFileHashPolicy.m Tests/LCUpdaterFileHashPolicyTests.m
 run_test LCUpdaterSync "" Sources/LCUpdaterSyncCrypto.m Sources/LCUpdaterSyncPayload.m Tests/LCUpdaterSyncTests.m
 run_test LCUpdaterAppDownloads "" Tests/LCUpdaterAppDownloadsTests.m
+run_test LCUpdaterTweaks "" Tests/LCUpdaterTweaksTests.m

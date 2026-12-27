@@ -1,9 +1,10 @@
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterDownloadSpeedPolicy.h"
 #import "LCUpdaterIPAInfo.h"
 #include <math.h>
 static int fails=0;
-#define CHECK(c) do{if(!(c)){NSLog(@"FAIL %s",#c);fails++;}}while(0)
+#define CHECK(c) do{if(!(c)){fprintf(stderr, "FAIL: %s\n", #c);fails++;}}while(0)
 // Build a minimal stored-method zip with one entry.
 static NSData *MakeZip(NSString *name, NSData *data){
  NSMutableData *out=[NSMutableData data];
@@ -36,7 +37,7 @@ int main(void){@autoreleasepool{
  CHECK(fabs(LCUpdaterDownloadETASeconds(-50,100,10)-10)<0.001);
  NSDictionary *plist=@{@"CFBundleIdentifier":@"com.example.app",@"CFBundleShortVersionString":@"2.3.4",@"CFBundleVersion":@"56",@"CFBundleDisplayName":@"Example",@"MinimumOSVersion":@"15.0"};
  NSData *pd=[NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
- NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:@"lc-test.ipa"];
+ NSString *path=[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"lc-test-%@.ipa",NSUUID.UUID.UUIDString]];
  [MakeZip(@"Payload/Example.app/Info.plist",pd) writeToFile:path atomically:YES];
  LCUpdaterIPAInfo *info=LCUpdaterReadIPAInfo(path);
  CHECK(info!=nil);
@@ -107,6 +108,7 @@ int main(void){@autoreleasepool{
  LCUpdaterIPAInfo *buildNewer=[[LCUpdaterIPAInfo alloc]init];
  buildNewer.bundleIdentifier=@"com.example.app"; buildNewer.version=@"1.2.3"; buildNewer.buildVersion=@"47";
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(buildNewer,@"com.example.app",@"1.2.3",@"46",YES,@"1.2.3",@"45")==LCUpdaterIPAIdentityWarning);
+ [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
  if(fails){NSLog(@"%d failures",fails);return 1;}
  NSLog(@"speed/ipa tests passed");return 0;
 }}

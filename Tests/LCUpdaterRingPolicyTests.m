@@ -1,12 +1,13 @@
 // LCAppUpdater — download-ring geometry tests.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import <math.h>
 #import "LCUpdaterRingPolicy.h"
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { failures++; NSLog(@"FAIL: %s", name); } \
+    if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n", name); } \
 } while (0)
 #define CLOSE(a, b) (fabs((a) - (b)) < 1e-9)
 

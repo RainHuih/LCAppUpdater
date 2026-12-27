@@ -1,6 +1,7 @@
 // LCAppUpdater — macOS tests for tweak source state and backup lifecycle.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterTweakState.h"
 
 // Defined in LCUpdaterTweakState.m; header declaration pending.

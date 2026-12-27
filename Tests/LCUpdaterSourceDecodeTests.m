@@ -4,10 +4,11 @@
 // stale out value from a previous case can never mask a failure
 // to set/clear one.
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterSourceDecode.h"
 
 static int fails = 0;
-#define CHECK(c) do { if (!(c)) { NSLog(@"FAIL %d", __LINE__); fails++; } } while (0)
+#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL: line %d\n", __LINE__); fails++; } } while (0)
 
 typedef struct {
     LCUpdaterSourceDecodeResult result;
@@ -174,6 +175,6 @@ int main(void) { @autoreleasepool {
         CHECK([o.out isEqualToData:
             LCJSON(@"{\"name\":\"x\",\"apps\":[]}")]);
     }
-    NSLog(fails ? @"%d FAIL" : @"ALL PASS", fails);
+    if (fails) { fprintf(stderr, "FAIL: %d failure(s)\n", fails); } else { printf("ALL PASS\n"); }
     return fails ? 1 : 0;
 }}

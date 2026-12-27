@@ -11,6 +11,7 @@
 // keep-count and cap pruning skip it while everything else prunes.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterRollbackPolicy.h"
 

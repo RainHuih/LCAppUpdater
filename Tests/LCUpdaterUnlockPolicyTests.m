@@ -1,12 +1,13 @@
 // LCAppUpdater — locked source unlock protocol tests.
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterUnlockPolicy.h"
 
 static int failures = 0;
 static void Check(BOOL condition, NSString *name) {
     if (!condition) {
         failures++;
-        NSLog(@"FAIL: %@", name);
+        fprintf(stderr, "FAIL: %s\n", name.UTF8String);
     }
 }
 static NSData *JSON(NSString *text) {

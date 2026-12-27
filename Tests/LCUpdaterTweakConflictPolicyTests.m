@@ -1,11 +1,12 @@
 // LCAppUpdater — tweak enable-conflict precheck tests.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterTweakConflictPolicy.h"
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { failures++; NSLog(@"FAIL: %s", name); } \
+    if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n", name); } \
 } while (0)
 
 static LCUpdaterTweakConflictDescriptor *D(NSString *path, NSString *name,

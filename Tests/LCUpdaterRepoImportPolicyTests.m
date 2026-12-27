@@ -3,6 +3,7 @@
 // and the routing verdict the single import entry relies on.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterRepoImportPolicy.h"
 
 static int LCFail(NSString *name) {

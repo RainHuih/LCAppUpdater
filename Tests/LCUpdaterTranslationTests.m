@@ -7,12 +7,13 @@
 // writing a key, so they never touch the host Keychain (the
 // mismatch/missing-binding gate runs before any Keychain read).
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import <string.h>
 #import "LCUpdaterTranslation.h"
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { failures++; NSLog(@"FAIL: %s", name); } \
+    if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n", name); } \
 } while (0)
 
 static NSData *LCJSON(NSString *json) {

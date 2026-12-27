@@ -2,12 +2,14 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterSyncCrypto.h"
 #import "LCUpdaterSyncPayload.h"
+#import "LCUpdaterGistSync.h"
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
-    if (!(cond)) { NSLog(@"FAIL: %s", name); failures++; } \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s\n", name); failures++; } \
     else { NSLog(@"PASS: %s", name); } \
 } while (0)
 
@@ -1675,6 +1677,107 @@ static void TestReviewFixesRound2(void) {
 }
 
 
+static void TestGistSyncEngineDecisions(void) {
+    // Translation purge rotation: an existing Gist is never
+    // PATCHed (its revision history would keep the removed
+    // API keys decryptable); a fresh create only tombstones;
+    // keys re-added after the toggle supersede the purge.
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, NO, YES,
+                                          kSyncTestNow - 60,
+                                          kSyncTestNow, YES, NO) ==
+              LCUpdaterGistSyncPurgeRotateToNewGist,
+          "purge with existing gist rotates to new gist");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, NO, NO, 0,
+                                          kSyncTestNow, YES, NO) ==
+              LCUpdaterGistSyncPurgeRotateToNewGist,
+          "purge rotates even when current envelope is clean (history)");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, NO, YES,
+                                          kSyncTestNow - 60,
+                                          kSyncTestNow, NO, NO) ==
+              LCUpdaterGistSyncPurgeTombstoneOnly,
+          "purge on create only tombstones");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, NO, YES,
+                                          kSyncTestNow + 60,
+                                          kSyncTestNow, YES, NO) ==
+              LCUpdaterGistSyncPurgeSuperseded,
+          "keys re-added after toggle supersede purge");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, NO, YES,
+                                          kSyncTestNow,
+                                          kSyncTestNow, YES, NO) ==
+              LCUpdaterGistSyncPurgeRotateToNewGist,
+          "same-second live entry is pre-toggle and rotates");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(NO, NO, YES,
+                                          kSyncTestNow - 60,
+                                          kSyncTestNow, YES, NO) ==
+              LCUpdaterGistSyncPurgeNone,
+          "no purge pending does nothing");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, YES, YES,
+                                          kSyncTestNow - 60,
+                                          kSyncTestNow, YES, NO) ==
+              LCUpdaterGistSyncPurgeNone,
+          "re-included layer cancels purge action");
+    CHECK(LCUpdaterGistSyncPurgeActionFor(YES, NO, NO, 0,
+                                          kSyncTestNow, YES, YES) ==
+              LCUpdaterGistSyncPurgeTombstoneOnly,
+          "already-purged copy does not re-rotate while cleanup retries");
+
+    // Empty meta is not a first join when any synced-before
+    // evidence survives.
+    CHECK(!LCUpdaterGistSyncHasSyncedBefore(NO, 0, NO, NO),
+          "no evidence means never synced");
+    CHECK(LCUpdaterGistSyncHasSyncedBefore(YES, 0, NO, NO),
+          "gist id is synced-before evidence");
+    CHECK(LCUpdaterGistSyncHasSyncedBefore(NO, 0, YES, NO),
+          "last sync date is synced-before evidence");
+    CHECK(LCUpdaterGistSyncHasSyncedBefore(NO, 0, NO, YES),
+          "established empty meta is synced-before evidence");
+    CHECK(LCUpdaterGistSyncDeferUnseenForJoin(0, NO),
+          "true first join defers unseen");
+    CHECK(!LCUpdaterGistSyncDeferUnseenForJoin(0, YES),
+          "empty meta after sync does not defer unseen");
+    CHECK(!LCUpdaterGistSyncDeferUnseenForJoin(3, NO),
+          "non-empty meta does not defer unseen");
+
+    // Duplicate discovery throttle.
+    CHECK(LCUpdaterGistSyncDuplicateCheckDue(0, 100000, 86400),
+          "duplicate check due when never run");
+    CHECK(!LCUpdaterGistSyncDuplicateCheckDue(100000, 100000 + 3600,
+                                              86400),
+          "duplicate check throttled within interval");
+    CHECK(LCUpdaterGistSyncDuplicateCheckDue(100000, 100000 + 86400,
+                                             86400),
+          "duplicate check due after interval");
+    CHECK(LCUpdaterGistSyncDuplicateCheckDue(200000, 100000, 86400),
+          "duplicate check due when last stamp is in the future");
+
+    // Account-switch delete guard.
+    CHECK(LCUpdaterGistSyncMayDeleteListedCopies(YES, YES, NO, YES),
+          "stored copy listed may delete listed copies");
+    CHECK(LCUpdaterGistSyncMayDeleteListedCopies(YES, NO, YES, YES),
+          "stored copy proven gone may delete listed copies");
+    CHECK(!LCUpdaterGistSyncMayDeleteListedCopies(YES, NO, NO, YES),
+          "stored copy unproven blocks listed deletion");
+    CHECK(!LCUpdaterGistSyncMayDeleteListedCopies(NO, NO, NO, YES),
+          "no stored id after sync blocks listed deletion");
+    CHECK(LCUpdaterGistSyncMayDeleteListedCopies(NO, NO, NO, NO),
+          "never synced may delete listed copies on explicit delete");
+
+    // Apply narrowing preservation.
+    CHECK(LCUpdaterGistSyncApplyPreservesLocal(NO, NO),
+          "uncovered local item preserved by apply");
+    CHECK(!LCUpdaterGistSyncApplyPreservesLocal(YES, NO),
+          "covered local item replaced by apply");
+    CHECK(!LCUpdaterGistSyncApplyPreservesLocal(NO, YES),
+          "tombstoned local item deleted by apply");
+
+    // Disable generation supersedes in-flight operations.
+    CHECK(!LCUpdaterGistSyncOperationSuperseded(3, 3),
+          "same generation not superseded");
+    CHECK(LCUpdaterGistSyncOperationSuperseded(3, 4),
+          "disable bump supersedes captured operation");
+}
+
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -1688,6 +1791,7 @@ int main(void) {
         TestDroppedDecisionAndPendingCleanup();
         TestReviewFixes20261227();
         TestReviewFixesRound2();
+        TestGistSyncEngineDecisions();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

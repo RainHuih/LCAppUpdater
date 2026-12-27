@@ -7,6 +7,7 @@
 // eligible/protected without double-counting duplicates.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterStoragePolicy.h"
 
 static int failures = 0;
