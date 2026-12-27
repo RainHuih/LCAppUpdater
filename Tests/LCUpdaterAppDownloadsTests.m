@@ -8,6 +8,7 @@
 // coverage of the pure policies stays in their own test files.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 
 static int failures = 0;
 #define CHECK(cond, name) do { \
@@ -43,6 +44,18 @@ static BOOL Ordered(NSString *text, NSString *first, NSString *second) {
     NSRange b = [text rangeOfString:second];
     return a.location != NSNotFound && b.location != NSNotFound &&
         a.location < b.location;
+}
+
+/// Substring from `start` to the next `end` (method-body slice,
+/// so "no dispatch_sync in X" cannot be fooled by other methods).
+static NSString *Slice(NSString *text, NSString *start, NSString *end) {
+    NSRange a = [text rangeOfString:start];
+    if (a.location == NSNotFound) { return @""; }
+    NSRange rest = NSMakeRange(a.location, text.length - a.location);
+    NSRange b = [text rangeOfString:end options:0 range:rest];
+    if (b.location == NSNotFound) { return @""; }
+    return [text substringWithRange:
+        NSMakeRange(a.location, b.location - a.location)];
 }
 
 int main(void) {
@@ -120,6 +133,173 @@ int main(void) {
               "other-cache dead failed counter removed");
         CHECK(!Contains(prune, @"#import \"LCUpdaterMachO.h\""),
               "prune unused imports removed");
+        // --- Cached/async/pin/writeQueue contracts (perf batch) ---
+        // Cached readers never wait on the serial queue.
+        NSString *cachedArchives = Slice(downloads,
+            @"- (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAsCached",
+            @"- (int64_t)totalArchivedBytesCached");
+        CHECK(cachedArchives.length &&
+              !Contains(cachedArchives, @"dispatch_sync"),
+              "archivedIPAsCached never dispatch_sync");
+        CHECK(Contains(cachedArchives, @"_cacheLock") &&
+              Contains(cachedArchives, @"refreshArchivedIPAsCacheWithCompletion"),
+              "archivedIPAsCached lock-guarded, refreshes when stale");
+        NSString *cachedDownloads = Slice(downloads,
+            @"- (NSArray<LCUpdaterAppDownload *> *)allDownloadsCached",
+            @"- (void)relocalizeDownloadErrorMessages");
+        CHECK(cachedDownloads.length &&
+              !Contains(cachedDownloads, @"dispatch_sync") &&
+              Contains(cachedDownloads, @"dispatch_async(_queue"),
+              "allDownloadsCached async warm-up, no sync wait");
+        NSString *cachedBytes = Slice(downloads,
+            @"- (int64_t)totalArchivedBytesCached",
+            @"#pragma mark - Pre-update backup");
+        CHECK(cachedBytes.length &&
+              !Contains(cachedBytes, @"dispatch_sync") &&
+              !Contains(cachedBytes, @"[self archivedIPAs]"),
+              "totalArchivedBytesCached does not rescan");
+        // Refresh is single-flight with generation discard.
+        NSString *refresh = Slice(downloads,
+            @"- (void)refreshArchivedIPAsCacheNotify:",
+            @"- (void)invalidateArchivedIPAsCache");
+        CHECK(Contains(refresh, @"_archiveRefreshInFlight") &&
+              Contains(refresh, @"_archiveCacheGeneration != generation") &&
+              Contains(refresh, @"dispatch_async(_queue"),
+              "archive refresh single-flight + generation check");
+        NSString *invalidate = Slice(downloads,
+            @"- (void)invalidateArchivedIPAsCache",
+            @"- (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAsCached");
+        CHECK(Contains(invalidate, @"_archiveCacheGeneration++") &&
+              Contains(invalidate, @"_archiveCacheStale = YES"),
+              "invalidate bumps generation and marks stale");
+        // downloadAppAsync: onStarted delivered before completion.
+        NSString *asyncDL = Slice(downloads,
+            @"- (void)downloadAppAsync:",
+            @"/// Queue-private core of downloadApp:");
+        CHECK(asyncDL.length &&
+              !Contains(asyncDL, @"dispatch_sync") &&
+              Ordered(asyncDL, @"startedDelivered = YES",
+                      @"pending()"),
+              "downloadAppAsync gates completion behind onStarted");
+        // writeQueue: serial, 32MB backpressure, drain before judge.
+        CHECK(Contains(downloads,
+                  @"\"com.lcappupdater.appdownloads.write\",\n            DISPATCH_QUEUE_SERIAL"),
+              "writeQueue is serial");
+        CHECK(Contains(downloads, @"pendingWrites > 32LL * 1024 * 1024") &&
+              Contains(downloads, @"_pendingMultiWriteBytes +=") &&
+              Contains(downloads, @"_pendingMultiWriteBytes -="),
+              "writeQueue 32MB backpressure accounting");
+        NSString *drain = Slice(downloads,
+            @"- (void)drainMultiWritesOnQueue",
+            @"- (void)handleRangeTaskCompletion:");
+        CHECK(Contains(drain, @"dispatch_sync(_writeQueue"),
+              "drain waits writeQueue");
+        CHECK(Ordered(downloads,
+                  @"- (void)handleRangeTaskCompletion:",
+                  @"[self drainMultiWritesOnQueue];"),
+              "range completion drains writes first");
+        // Confirm pin: synchronous under cacheLock, counted, expiring.
+        NSString *pin = Slice(prune,
+            @"- (void)beginConfirmPresentingForArchiveAtPath:",
+            @"- (void)endConfirmPresentingForArchiveAtPath:");
+        CHECK(pin.length &&
+              !Contains(pin, @"dispatch_sync") &&
+              Contains(pin, @"[self.cacheLock lock]") &&
+              Contains(pin, @"count + 1") &&
+              Contains(pin, @"LCUpdaterConfirmPinInterval"),
+              "confirm pin sync under cacheLock with expiry");
+        NSString *unpin = Slice(prune,
+            @"- (void)endConfirmPresentingForArchiveAtPath:",
+            @"- (void)deleteArchivedIPA:");
+        CHECK(Contains(unpin, @"count - 1") &&
+              Contains(unpin, @"removeObjectForKey:key"),
+              "confirm unpin decrements and removes at zero");
+        // Fresh/persisted split stays wired in ArchiveStore.
+        NSString *store = ReadSource(@"LCUpdaterArchiveStore.m");
+        CHECK(Contains(store, @"LCUpdaterNormalizedFreshSourceKey") &&
+              Contains(store, @"LCUpdaterNormalizedPersistedSourceKey") &&
+              Contains(store,
+                  @"LCUpdaterCanonicalArchiveURLStringFromFreshString"),
+              "archive store routes fresh vs persisted keys");
+
+        // Core MAJOR batch (2026-12-27): each guard below is
+        // pinned so a refactor cannot silently drop it.
+        NSString *entry = ReadSource(@"LCUpdaterEntry.m");
+        CHECK(Contains(entry,
+                  @"LCUpdaterLegacyEntryBundleVerified") &&
+              Contains(entry, @"CFBundleIdentifier") &&
+              Contains(entry, @"O_NOFOLLOW"),
+              "legacy cleanup verifies bundle id before delete");
+        NSString *service = ReadSource(@"LCUpdaterService.m");
+        NSString *tokenStore =
+            ReadSource(@"LCUpdaterTokenStore.m");
+        CHECK(!Contains(service, @"kDeviceUDIDKey") &&
+              !Contains(service, @"kPendingDeviceUDIDKey") &&
+              Contains(service, @"LCUpdaterDeviceUDIDWrite") &&
+              Contains(tokenStore, @"kLegacyDeviceUDIDDefaultsKey") &&
+              Contains(tokenStore, @"removeObjectForKey:legacyKey"),
+              "UDID keychain-only, plaintext defaults migrated away");
+        NSString *urlPolicy =
+            ReadSource(@"LCUpdaterDownloadURLPolicy.m");
+        CHECK(Contains(urlPolicy,
+                  @"downgrade refused, same-host included") &&
+              Contains(urlPolicy, @"getaddrinfo") &&
+              Contains(urlPolicy,
+                  @"LCUpdaterURLHostResolvesOnlyPublic"),
+              "https downgrade refused + DNS rebinding guard");
+        CHECK(Contains(downloads,
+                  @"LCUpdaterURLHostResolvesOnlyPublic(request.URL)") &&
+              Contains(service,
+                  @"LCUpdaterURLHostResolvesOnlyPublic(request.URL)"),
+              "redirect delegates resolve-check public names");
+        NSString *archivePolicy =
+            ReadSource(@"LCUpdaterArchivePolicy.m");
+        CHECK(Contains(archivePolicy,
+                  @"LCUpdaterZipEntryNameIsSafe") &&
+              Contains(archivePolicy, @"seenEntryNames") &&
+              Contains(archivePolicy, @"payloadAppRoot"),
+              "IPA ZIP traversal/symlink/duplicate/multi-app refused");
+        CHECK(Contains(store, @"LCUpdaterArchiveStoreSyncFD") &&
+              Ordered(store, @"stagedSynced",
+                      @"renameat(parentFd") &&
+              Contains(store,
+                  @"published archive could not be synced"),
+              "archive commit fsyncs file and directories");
+        CHECK(Contains(prune, @"LCUpdaterPruneDeleteScannedFile") &&
+              Contains(prune, @"item.fileInode") &&
+              Contains(prune, @"entry.fileInode") &&
+              Contains(downloads, @"archived.fileInode"),
+              "prune deletes bind scan inode/size/mtime");
+        NSString *selfUpdate =
+            ReadSource(@"LCUpdaterSelfUpdate.m");
+        CHECK(Contains(selfUpdate, @"inode:%llu:%llu") &&
+              Contains(selfUpdate, @"endInstallClaim:") &&
+              Contains(selfUpdate, @"token:installClaimToken") &&
+              Contains(selfUpdate, @"stagedVerified") &&
+              Contains(selfUpdate, @"destinationUnchanged") &&
+              Contains(selfUpdate, @"temporaryInfo.st_nlink == 1"),
+              "install claim ownership + staged/destination TOCTOU");
+        CHECK(Contains(downloads,
+                  @"Resume directory is not a real directory") &&
+              Contains(downloads,
+                  @"resumeFilePathForFileName") &&
+              Contains(downloads, @"O_NOFOLLOW | O_CLOEXEC"),
+              "resume journal symlink + basename guards");
+        NSString *logSource = ReadSource(@"LCUpdaterLog.m");
+        CHECK(Contains(logSource, @"LCUpdaterLogOpenHandle") &&
+              Contains(logSource, @"S_ISLNK(info.st_mode)"),
+              "log journal symlink refused");
+        CHECK(Contains(downloads,
+                  @"LCUpdaterRangeUsableETag(download.multiETag).length) {") &&
+              !Contains(downloads,
+                  @"validator = usableETag.length"),
+              "range resume requires strong ETag");
+        NSString *deb = ReadSource(@"LCUpdaterDeb.m");
+        CHECK(Contains(deb, @"LCDebIdentityFromMembers") &&
+              Contains(deb, @"debian-binary") &&
+              Contains(deb, @"iphoneos-arm64"),
+              "deb identity proven before extraction");
+
     }
     return failures ? 1 : 0;
 }

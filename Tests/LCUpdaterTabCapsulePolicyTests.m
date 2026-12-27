@@ -1,6 +1,7 @@
 // LCAppUpdater — macOS tests for tab capsule geometry policy.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import <math.h>
 #import "LCUpdaterTabCapsulePolicy.h"
 
