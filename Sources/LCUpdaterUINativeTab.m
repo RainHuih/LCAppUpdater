@@ -3463,6 +3463,10 @@ static void *LCUpdaterPluginTabsKVOContext =
     [self closeEmbeddedNativeTab];
     if (_sourcesOverlayAttached) {
         [self selectHostTabAwayFromSources];
+    } else if (LCUpdaterHostTabRegistered()) {
+        // Official tab: hand off to the host Apps tab so
+        // its install UI is what the user sees.
+        LCUpdaterSelectHostAppsTab();
     }
 }
 
@@ -5298,6 +5302,11 @@ static void *LCUpdaterPluginTabsKVOContext =
 #pragma mark - Docked tab-accessory fallback
 
 - (BOOL)entryFallbackActive {
+    // Official host tab is the entry on new LC; the
+    // missing overlay is not a fallback state there.
+    if (LCUpdaterHostTabRegistered()) {
+        return NO;
+    }
     return _sourcesOverlayFallbackActive &&
         !_sourcesOverlayAttached;
 }
@@ -5846,6 +5855,13 @@ static void *LCUpdaterPluginTabsKVOContext =
         [self selectHostTabAwayFromSources];
         return;
     }
+    if (LCUpdaterHostTabRegistered() && inNative) {
+        // Official tab is not presented; dismiss would
+        // forward to an unrelated presenter. Leave via
+        // the host Apps tab instead.
+        LCUpdaterSelectHostAppsTab();
+        return;
+    }
     if (LCUpdaterPluginContainer(controller)) {
         [(UIViewController *)LCUpdaterPluginContainer(controller)
             dismissViewControllerAnimated:YES completion:nil];
@@ -5894,6 +5910,14 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (!LCUpdaterIsHostUI()) {
         return;
     }
+    if (LCUpdaterHostTabRegistered()) {
+        // New LC: official Update tab is the entry.
+        // No overlay discovery/capsule (double entry,
+        // device-verified); download outcome cards are
+        // not overlay UI and still register.
+        LCUpdaterRegisterPendingDownloadOutcomes();
+        return;
+    }
     // Sources Overlay is the entry; dock fallback shows
     // only when no Sources page can be found.
     [self syncNativeTab];
@@ -5939,6 +5963,9 @@ static void *LCUpdaterPluginTabsKVOContext =
 }
 
 - (void)updateOverlayVisibility {
+    if (LCUpdaterHostTabRegistered()) {
+        return;
+    }
     // Never run host-tree sync inside a plugin nav
     // transition: the 0.15s tick / 1Hz full sync landing
     // mid-push is main-thread work competing with the
@@ -6023,6 +6050,9 @@ static void *LCUpdaterPluginTabsKVOContext =
         dispatch_async(dispatch_get_main_queue(), ^{
             [self reloadOverlayPreference];
         });
+        return;
+    }
+    if (LCUpdaterHostTabRegistered()) {
         return;
     }
     if (!_visibilityTimer) {
@@ -6186,6 +6216,14 @@ static void *LCUpdaterPluginTabsKVOContext =
     return container;
 }
 
+- (UIViewController *)makeSettingsViewController {
+    LCUpdaterTokenViewController *settings =
+        [[LCUpdaterTokenViewController alloc]
+            initWithStyle:UITableViewStyleInsetGrouped];
+    settings.title = LCLocalized(@"Settings");
+    return settings;
+}
+
 - (void)presentManager {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -6194,6 +6232,13 @@ static void *LCUpdaterPluginTabsKVOContext =
         return;
     }
     if (!LCUpdaterIsHostUI()) {
+        return;
+    }
+    // New LC: jump to our official tab instead of
+    // stacking a sheet. A hidden tab rejects selectTab;
+    // fall through to the sheet so entry never vanishes.
+    if (LCUpdaterHostTabRegistered() &&
+        LCUpdaterSelectHostTab()) {
         return;
     }
     // Direct guards, checked before any top-controller walk (the

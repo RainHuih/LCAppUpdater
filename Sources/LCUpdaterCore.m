@@ -553,11 +553,47 @@ static void LCAppUpdaterMigrateToUIAddOns(void) {
 // Official host tab API (LiveContainer 3.8.17+,
 // LCUITweakHelper registerTabBarItem:...). Resolved
 // dynamically: older LiveContainer has no such class and
-// keeps the Sources overlay. Registration timing vs the
-// host reading tabBarItems is unverified on device, so
-// the overlay stays as fallback for now (possible double
-// entry on new LC until device-verified; suppressing the
-// overlay without proof the tab appeared risks no entry).
+// keeps the Sources overlay (single build, auto-split).
+// Device-verified 2026-12-27 (1ed8ee2): the Update tab
+// appears and the overlay capsule coexisted, so a
+// successful registration now suppresses the overlay.
+// The official tab has no badge API: new LC shows no
+// update-count badge on the tab (accepted; counts stay
+// visible inside the manager). Do not keep the overlay
+// alive just for the badge.
+static BOOL LCAppUpdaterHostTabRegisteredFlag = NO;
+
+BOOL LCUpdaterHostTabRegistered(void) {
+    return LCAppUpdaterHostTabRegisteredFlag;
+}
+
+static BOOL LCAppUpdaterSelectHostTabNamed(NSString *tag) {
+    Class helper = objc_getClass("LCUITweakHelper");
+    SEL sel = NSSelectorFromString(@"selectTab:");
+    if (!helper || ![helper respondsToSelector:sel]) {
+        return NO;
+    }
+    @try {
+        BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(
+            helper, sel, tag);
+        LCUpdaterLog(@"Host tab selectTab %@ %@",
+                     tag, ok ? @"ok" : @"rejected");
+        return ok;
+    } @catch (NSException *exception) {
+        LCUpdaterLog(@"Host tab selectTab %@ failed: %@",
+                     tag, exception);
+        return NO;
+    }
+}
+
+BOOL LCUpdaterSelectHostTab(void) {
+    return LCAppUpdaterSelectHostTabNamed(@"lcappupdater");
+}
+
+BOOL LCUpdaterSelectHostAppsTab(void) {
+    return LCAppUpdaterSelectHostTabNamed(@"apps");
+}
+
 static void LCAppUpdaterRegisterHostTab(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -565,7 +601,9 @@ static void LCAppUpdaterRegisterHostTab(void) {
         SEL sel = NSSelectorFromString(
             @"registerTabBarItem:tag:tabBarText:"
             @"tabBarSystemImage:");
-        if (!helper || ![helper respondsToSelector:sel]) {
+        BOOL helperPresent =
+            helper && [helper respondsToSelector:sel];
+        if (!helperPresent) {
             LCUpdaterLog(@"Host tab API unavailable, "
                          @"overlay only");
             return;
@@ -579,11 +617,36 @@ static void LCAppUpdaterRegisterHostTab(void) {
                 helper, sel, builder, @"lcappupdater",
                 LCLocalized(@"Update"),
                 @"arrow.down.circle.fill");
+            LCAppUpdaterHostTabRegisteredFlag =
+                LCUpdaterHostTabSuppressesOverlay(
+                    helperPresent, YES);
             LCUpdaterLog(@"Host tab registered "
-                         @"tag=lcappupdater");
+                         @"tag=lcappupdater; overlay "
+                         @"suppressed, no tab badge API");
         } @catch (NSException *exception) {
-            LCUpdaterLog(@"Host tab registration failed: %@",
-                         exception);
+            LCUpdaterLog(@"Host tab registration failed: %@, "
+                         @"overlay kept", exception);
+            return;
+        }
+        // Plugin-manager settings page (same helper).
+        // Builder must be a block defined in this image:
+        // the host derives our identifier from dladdr.
+        SEL settingsSel = NSSelectorFromString(
+            @"registerSettingsPage:");
+        if ([helper respondsToSelector:settingsSel]) {
+            UIViewController * (^settingsBuilder)(void) = ^{
+                return [[LCUpdaterUI sharedUI]
+                    makeSettingsViewController];
+            };
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    helper, settingsSel, settingsBuilder);
+                LCUpdaterLog(@"Host settings page registered");
+            } @catch (NSException *exception) {
+                LCUpdaterLog(@"Host settings page "
+                             @"registration failed: %@",
+                             exception);
+            }
         }
     });
 }

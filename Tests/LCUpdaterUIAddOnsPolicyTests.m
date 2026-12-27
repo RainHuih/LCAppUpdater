@@ -66,6 +66,14 @@ int main(void) {
               "renamed variant no sibling");
         CHECK(LCUpdaterUIAddOnsTargetPath(nil) == nil,
               "nil root no target");
+        CHECK(LCUpdaterHostTabSuppressesOverlay(YES, YES),
+              "helper+registered suppresses overlay");
+        CHECK(!LCUpdaterHostTabSuppressesOverlay(NO, YES),
+              "no helper keeps overlay");
+        CHECK(!LCUpdaterHostTabSuppressesOverlay(YES, NO),
+              "registration failure keeps overlay");
+        CHECK(!LCUpdaterHostTabSuppressesOverlay(NO, NO),
+              "old LC keeps overlay");
     }
     return failures ? 1 : 0;
 }

@@ -25,6 +25,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 3.8.17+). Embeds its pages on first appear like the
 /// overlay container.
 - (UIViewController *)makeManagerViewController;
+/// Fresh settings page for the host plugin manager
+/// (registerSettingsPage, LiveContainer 3.8.17+).
+- (UIViewController *)makeSettingsViewController;
 /// Close from a plugin root page: dismiss the fallback sheet,
 /// or switch back to the previous LiveContainer tab when the plugin
 /// is embedded in the Sources overlay container.

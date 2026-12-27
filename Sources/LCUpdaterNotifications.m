@@ -13,6 +13,7 @@
 #import "LCUpdaterService.h"
 #import "LCUpdaterTweaks.h"
 #import "LCUpdaterVersionOrder.h"
+#import "LCUpdaterUI.h"
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
@@ -201,6 +202,20 @@ void LCUpdaterSetDownloadNotificationTapHandler(
         [identifier hasPrefix:@"LCAppUpdater.download."] &&
         [response.actionIdentifier
             isEqualToString:UNNotificationDefaultActionIdentifier];
+    BOOL updateTap =
+        ([identifier isEqualToString:kNotificationIdentifier] ||
+         [identifier hasPrefix:
+             kFollowNotificationIdentifierPrefix]) &&
+        [response.actionIdentifier
+            isEqualToString:UNNotificationDefaultActionIdentifier];
+    if (updateTap) {
+        // Jump to the manager: official host tab on new
+        // LC (presentManager selectTabs), sheet/overlay
+        // guards on old LC.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[LCUpdaterUI sharedUI] presentManager];
+        });
+    }
     if (downloadTap && kDownloadNotificationTapHandler) {
         // Present the pending outcome card now, on the tap —
         // the card is built fresh against the current host, so

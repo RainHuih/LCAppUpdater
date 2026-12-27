@@ -19,6 +19,11 @@ static BOOL LCPathIsUnderRoot(NSString *path, NSString *root) {
     return [p hasPrefix:[r stringByAppendingString:@"/"]];
 }
 
+BOOL LCUpdaterHostTabSuppressesOverlay(BOOL helperPresent,
+                                       BOOL tabRegistered) {
+    return helperPresent && tabRegistered;
+}
+
 BOOL LCUpdaterPathIsInUIAddOns(NSString *path,
                               NSString *tweaksRoot) {
     if (!path.length || !tweaksRoot.length) {

@@ -10,6 +10,20 @@ NS_ASSUME_NONNULL_BEGIN
 /// (not a guest app and not LiveProcess). Conservative: missing LC APIs → NO.
 BOOL LCUpdaterIsHostUI(void);
 
+/// YES when the official host tab (LCUITweakHelper,
+/// LiveContainer 3.8.17+) registered successfully. The
+/// Sources overlay is suppressed then; old LC keeps it.
+BOOL LCUpdaterHostTabRegistered(void);
+
+/// Select our official host tab via LCUITabSelection.
+/// NO when unavailable or the user hid the tab (caller
+/// falls back to presenting the manager sheet).
+BOOL LCUpdaterSelectHostTab(void);
+
+/// Select the host Apps tab (close/install handoff from
+/// our official tab). NO when unavailable.
+BOOL LCUpdaterSelectHostAppsTab(void);
+
 /// Active foreground window scene, or nil.
 UIWindowScene * _Nullable LCUpdaterActiveScene(void);
 

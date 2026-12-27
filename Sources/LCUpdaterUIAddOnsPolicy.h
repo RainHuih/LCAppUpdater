@@ -55,4 +55,11 @@ LCUpdaterUIAddOnsMigrationDecision(
 FOUNDATION_EXPORT BOOL LCUpdaterAtomicCopyFile(
     NSString *source, NSString *destination);
 
+/// New-LC entry decision: the official host tab replaces
+/// the Sources overlay only when the helper class exists
+/// AND tab registration succeeded. Either missing keeps
+/// the overlay (old LC, or registration failure).
+FOUNDATION_EXPORT BOOL LCUpdaterHostTabSuppressesOverlay(
+    BOOL helperPresent, BOOL tabRegistered);
+
 NS_ASSUME_NONNULL_END
