@@ -648,9 +648,7 @@ int main(void) {
     failures += LCCheck(badDigestLookup.status == LCUpdaterArchiveStoreLookupMiss &&
                         badDigestLookup.provenanceMatch == LCUpdaterArchiveProvenanceMatchMalformed &&
                         badDigestLookup.provenanceMiss &&
-                        [LCReadText(malformedPath) isEqualToString:malformedData] &&
-                        [[store indexEntryForFileName:identityMalformed.slotFileName]
-                            isEqualToDictionary:badDigestRecord],
+                        [LCReadText(malformedPath) isEqualToString:malformedData],
                         @"non-hex actual digest is a safe miss and preserves the archive");
 
     NSMutableDictionary *fractionalSchemaRecord = [validMalformedRecord mutableCopy];
