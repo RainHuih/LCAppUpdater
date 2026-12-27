@@ -108,8 +108,31 @@ BOOL LCUpdaterIsHostUI(void) {
         return NO;
     }
     id guest = LCCallClass(defaults, NSSelectorFromString(@"guestAppInfo"));
-    if ([guest isKindOfClass:[NSDictionary class]] && [(NSDictionary *)guest count] > 0) {
-        return NO;
+    if ([guest isKindOfClass:[NSDictionary class]] &&
+        [(NSDictionary *)guest count] > 0) {
+        // LiveContainer 3.8.17 Nightly plugin manager
+        // (#39): host UIAddOns load sets guestAppInfo to
+        // exactly @{LCTweakFolder: UIAddOns}. A real guest
+        // carries the full LCAppInfo.plist dictionary
+        // (LCDataUUID etc.) and lcGuestAppId below. Only
+        // the single-key UIAddOns shape is host UI.
+        NSDictionary *guestInfo = (NSDictionary *)guest;
+        BOOL isUIAddOns = guestInfo.count == 1 &&
+            [guestInfo[@"LCTweakFolder"]
+                isKindOfClass:[NSString class]] &&
+            [guestInfo[@"LCTweakFolder"]
+                isEqualToString:@"UIAddOns"];
+        static dispatch_once_t hostLogOnce;
+        dispatch_once(&hostLogOnce, ^{
+            LCUpdaterLog(
+                @"IsHostUI guestAppInfo keys=%@ uiAddOns=%d",
+                [guestInfo.allKeys
+                    componentsJoinedByString:@","],
+                isUIAddOns);
+        });
+        if (!isUIAddOns) {
+            return NO;
+        }
     }
     // 1.5.4: LCGridLayout's LGHost() gate. lcGuestAppId is set to the
     // guest bundle ID whenever a guest app is loaded in-process
@@ -118,6 +141,10 @@ BOOL LCUpdaterIsHostUI(void) {
     // stays as defence in depth.
     id guestId = LCCallClass(defaults, NSSelectorFromString(@"lcGuestAppId"));
     if ([guestId isKindOfClass:[NSString class]] && [(NSString *)guestId length] > 0) {
+        static dispatch_once_t guestLogOnce;
+        dispatch_once(&guestLogOnce, ^{
+            LCUpdaterLog(@"IsHostUI rejected: lcGuestAppId set");
+        });
         return NO;
     }
     id hostBundle = LCCallClass(defaults, NSSelectorFromString(@"lcMainBundle"));

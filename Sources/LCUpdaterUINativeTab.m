@@ -800,6 +800,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @property (nonatomic, strong, nullable) id uiTab;
 @property (nonatomic, strong, nullable) UIViewController *controller;
 @property (nonatomic, assign) NSInteger index;
+/// Host generation both sides were captured from. A
+/// rebuild supplies a new host object; sides captured
+/// from different hosts are different generations of the
+/// tab and must never merge into one restore pair.
+@property (nonatomic, weak, nullable)
+    UITabBarController *host;
 @end
 
 @implementation LCUpdaterReplacedHostTab
@@ -918,8 +924,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         [page.view removeFromSuperview];
         [page removeFromParentViewController];
     }
+    BOOL addedChild = NO;
     if (page.parentViewController != self) {
         [self addChildViewController:page];
+        addedChild = YES;
     }
     page.view.translatesAutoresizingMaskIntoConstraints = NO;
     // Opaque page backing: a clear nav-controller view let
@@ -959,7 +967,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         size.width > 0 && size.height > 0;
     [_pageInstalledSizes setObject:[NSValue valueWithCGSize:size]
                             forKey:page];
-    [page didMoveToParentViewController:self];
+    // didMove pairs with addChild only: repairing a pruned
+    // view of a page that is still our child must not
+    // re-fire the containment callback.
+    if (addedChild) {
+        [page didMoveToParentViewController:self];
+    }
 }
 @end
 
@@ -2032,6 +2045,12 @@ static void *LCUpdaterPluginTabsKVOContext =
 @property (nonatomic, weak, nullable) id sourcesBadgeTab;
 @property (nonatomic, copy, nullable) NSString *savedSourcesTabBadgeValue;
 @property (nonatomic, assign) BOOL sourcesBadgeApplied;
+/// Badge string we last applied. Retained across a clear
+/// that could not locate the current item/tab (host
+/// mid-rebuild), so a later clear can recognize — and
+/// remove — our badge propagated onto rebuilt objects.
+@property (nonatomic, copy, nullable)
+    NSString *sourcesBadgeAppliedValue;
 - (LCUpdaterNativeTabViewController *)makeNativeTabContainer;
 - (void)syncNativeTab;
 - (void)syncNativeDock;
@@ -2071,6 +2090,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (void)setSelectedNativeTab:(id _Nullable)tab
                      forHost:(UITabBarController *)host;
 - (NSString * _Nullable)nativeTabTitleOfTab:(id _Nullable)tab;
+- (UIViewController * _Nullable)controllerOfNativeTab:(id _Nullable)tab;
 - (NSString * _Nullable)canonicalNativeHostTitle:(NSString * _Nullable)title;
 - (NSUInteger)sourcesIndexInNativeTabs:(NSArray * _Nullable)tabs;
 - (NSUInteger)tweaksIndexInNativeTabs:(NSArray * _Nullable)tabs;
@@ -2080,7 +2100,7 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (NSUInteger)tweaksIndexInControllers:(NSArray<UIViewController *> * _Nullable)controllers;
 - (NSUInteger)knownTopLevelHostTabCountForControllers:(NSArray<UIViewController *> *)controllers items:(NSArray<UITabBarItem *> * _Nullable)items;
 - (LCUpdaterReplacedHostTab * _Nullable)replacedHostTabOfKind:(LCUpdaterReplacedHostTabKind)kind;
-- (void)cacheReplacedHostTabOfKind:(LCUpdaterReplacedHostTabKind)kind uiTab:(id _Nullable)uiTab controller:(UIViewController * _Nullable)controller index:(NSUInteger)index;
+- (void)cacheReplacedHostTabOfKind:(LCUpdaterReplacedHostTabKind)kind uiTab:(id _Nullable)uiTab controller:(UIViewController * _Nullable)controller index:(NSUInteger)index host:(UITabBarController * _Nullable)host;
 - (void)pruneReplacedHostTabsPresentInNativeTabs:(NSArray * _Nullable)tabs;
 - (void)pruneReplacedHostTabsPresentInControllers:(NSArray<UIViewController *> * _Nullable)controllers;
 @end
@@ -2318,7 +2338,13 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (void)stopBadgePollTimer {
     [_badgePollTimer invalidate];
     _badgePollTimer = nil;
-    _badgePollInFlight = NO;
+    // _badgePollInFlight is NOT cleared here: it tracks a
+    // cache refresh that is still outstanding, and clearing
+    // it on a handoff restart let a second refresh run
+    // concurrently with the superseded one. The outstanding
+    // completion clears it (badgePollTick), generation
+    // match or not; the poll deadline bounds the wait if a
+    // completion never lands.
 }
 
 /// Ends the poll: bumps the generation so any tick completion still in
@@ -2372,11 +2398,18 @@ static void *LCUpdaterPluginTabsKVOContext =
     // whatever the TTL (0 included) or previous source errors.
     [[LCUpdaterService sharedService] refreshCacheOnlyWithCompletion:^(LCUpdaterSnapshot *snapshot) {
         LCUpdaterUI *strongSelf = weakSelf;
-        if (!strongSelf || generation != strongSelf->_badgePollGeneration ||
+        if (!strongSelf) {
+            return;
+        }
+        // Exactly one refresh can be outstanding (the tick
+        // gate), so this completion always owns the flag —
+        // clear it even when superseded, or the new
+        // handoff's poll would stall behind a dead flag.
+        strongSelf->_badgePollInFlight = NO;
+        if (generation != strongSelf->_badgePollGeneration ||
             !strongSelf->_badgeRefreshPending) {
             return; // superseded handoff; do not touch its state
         }
-        strongSelf->_badgePollInFlight = NO;
         [strongSelf updateBadgeWithSnapshot:snapshot];
         BOOL landed =
             [strongSelf badgePollTargetLandedInSnapshot:snapshot];
@@ -2654,7 +2687,8 @@ static void *LCUpdaterPluginTabsKVOContext =
 - (void)cacheReplacedHostTabOfKind:(LCUpdaterReplacedHostTabKind)kind
                              uiTab:(id)uiTab
                         controller:(UIViewController *)controller
-                             index:(NSUInteger)index {
+                             index:(NSUInteger)index
+                              host:(UITabBarController *)host {
     if (!_replacedHostTabs) {
         _replacedHostTabs = [NSMutableArray array];
     }
@@ -2665,14 +2699,39 @@ static void *LCUpdaterPluginTabsKVOContext =
         entry.kind = kind;
         [_replacedHostTabs addObject:entry];
     }
-    // Merge, never clobber: caching from one representation
-    // (uiTab-only or controller-only) must not erase the
-    // other side captured earlier, or a representation flip
-    // between hide and restore loses the tab for good.
+    if (entry.host != host) {
+        // New host generation: sides captured from the old
+        // host are a discarded tab generation. Merging the
+        // fresh side with them restored a stale controller
+        // into the rebuilt host on a representation flip.
+        entry.uiTab = nil;
+        entry.controller = nil;
+        entry.host = host;
+    }
+    // Merge, never clobber — within one generation:
+    // caching from one representation (uiTab-only or
+    // controller-only) must not erase the other side
+    // captured earlier, or a representation flip between
+    // hide and restore loses the tab for good. When the
+    // correspondence is checkable (the tab has
+    // materialized its controller) and the sides disagree,
+    // the older side is a previous page generation of the
+    // same host and is dropped instead of merged.
     if (uiTab) {
+        UIViewController *tabController =
+            [self controllerOfNativeTab:uiTab];
+        if (tabController && entry.controller &&
+            tabController != entry.controller) {
+            entry.controller = nil;
+        }
         entry.uiTab = uiTab;
     }
     if (controller) {
+        UIViewController *tabController = entry.uiTab
+            ? [self controllerOfNativeTab:entry.uiTab] : nil;
+        if (tabController && tabController != controller) {
+            entry.uiTab = nil;
+        }
         entry.controller = controller;
     }
     entry.index = (NSInteger)index;
@@ -3014,7 +3073,7 @@ static void *LCUpdaterPluginTabsKVOContext =
     NSMutableArray<NSString *> *itemTitles = [NSMutableArray array];
     NSUInteger canonicalItems = 0;
     for (UITabBarItem *item in items ?: @[]) {
-        [itemTitles addObject:item.title ?: @""];
+        [itemTitles addObject:[self nativeTabDiagTitle:item.title]];
         if ([self canonicalNativeHostTitle:item.title]) {
             canonicalItems++;
         }
@@ -3051,6 +3110,27 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     NSUInteger fromTabs = MAX(
         LCUpdaterNativeTabKnownItemTitleCount(tabTitles), canonical);
+    // #39: host tab structure changed in LC 3.8.17
+    // Nightly (plugin manager / Sources page). Log the
+    // titles once per process so a device diagnostics
+    // export shows the real structure instead of guesses.
+    static dispatch_once_t hostTitlesLogOnce;
+    dispatch_once(&hostTitlesLogOnce, ^{
+        NSMutableArray<NSString *> *itemTitles =
+            [NSMutableArray array];
+        for (UITabBarItem *item in host.tabBar.items ?: @[]) {
+            [itemTitles addObject:[self nativeTabDiagTitle:item.title]];
+        }
+        NSMutableArray<NSString *> *safeTabTitles =
+            [NSMutableArray array];
+        for (NSString *title in tabTitles) {
+            [safeTabTitles addObject:
+                [self nativeTabDiagTitle:title]];
+        }
+        LCUpdaterLog(@"Native tab host titles items=%@ tabs=%@",
+            [itemTitles componentsJoinedByString:@"|"],
+            [safeTabTitles componentsJoinedByString:@"|"]);
+    });
     return MAX(base, fromTabs);
 }
 
@@ -4088,18 +4168,28 @@ static void *LCUpdaterPluginTabsKVOContext =
                 return target;
             }
         }
-        UIWindowScene *scene = LCUpdaterActiveScene();
-        for (UIWindow *window in scene.windows) {
-            if (window.hidden || !window.rootViewController ||
-                window.windowLevel != UIWindowLevelNormal) {
-                continue;
-            }
+        // Selected-hosting fallback, restricted to the
+        // host's own window: scanning every scene window
+        // attached the overlay to another window's current
+        // page (secondary LiveContainer) while the
+        // recorded host's Sources page stayed native.
+        // A hosting page that belongs to a different tab
+        // bar is likewise not this host's Sources page.
+        UIWindow *hostWindow = host.isViewLoaded
+            ? host.view.window : nil;
+        if (hostWindow && !hostWindow.hidden &&
+            hostWindow.windowLevel == UIWindowLevelNormal &&
+            hostWindow.rootViewController) {
             UIViewController *hosting =
                 LCUpdaterFindSelectedHostingController(
-                    window.rootViewController, NULL);
+                    hostWindow.rootViewController, NULL);
+            UITabBarController *owner =
+                hosting.tabBarController;
             if (hosting &&
+                (!owner || owner == host) &&
                 ![self isOwnSourcesOverlayCandidate:hosting] &&
-                hosting.isViewLoaded && hosting.view.window) {
+                hosting.isViewLoaded &&
+                hosting.view.window == hostWindow) {
                 return hosting;
             }
         }
@@ -4112,29 +4202,43 @@ static void *LCUpdaterPluginTabsKVOContext =
                                       depth:0
                                      budget:&budget];
     if (candidates.count == 0) {
-        UIWindowScene *scene = LCUpdaterActiveScene();
-        for (UIWindow *window in scene.windows) {
-            if (window.hidden || !window.rootViewController ||
-                window.windowLevel != UIWindowLevelNormal) {
-                continue;
-            }
+        // Same window restriction as the hosting fallback
+        // above: only the host's own window root is
+        // searched for a page hosted beside the bar.
+        UIWindow *hostWindow = host.isViewLoaded
+            ? host.view.window : nil;
+        if (hostWindow && !hostWindow.hidden &&
+            hostWindow.windowLevel == UIWindowLevelNormal &&
+            hostWindow.rootViewController) {
             [self collectSourcesOverlayCandidatesIn:
-                      window.rootViewController
+                      hostWindow.rootViewController
                                                into:candidates
                                               depth:0
                                              budget:&budget];
-            if (candidates.count > 0 || budget == 0) {
-                break;
-            }
         }
     }
+    UIWindow *hostWindow = host.isViewLoaded
+        ? host.view.window : nil;
     UIViewController *best = nil;
     for (UIViewController *candidate in candidates) {
         if (!candidate.isViewLoaded) {
             continue;
         }
+        // A candidate on screen in a different window, or
+        // owned by a different tab bar, is another
+        // window's/bar's page — never attach to it. A
+        // retained off-window candidate stays eligible.
+        if (candidate.view.window &&
+            candidate.view.window != hostWindow) {
+            continue;
+        }
+        UITabBarController *owner =
+            candidate.tabBarController;
+        if (owner && owner != host) {
+            continue;
+        }
         if (candidate.view.window) {
-            return candidate; // in-window wins outright
+            return candidate; // in host window wins outright
         }
         if (!best) {
             best = candidate;
@@ -4143,66 +4247,99 @@ static void *LCUpdaterPluginTabsKVOContext =
     return best;
 }
 
-/// Still the live Sources page: container parented to it,
-/// and it remains attached to the host — controller
-/// ancestry, view ancestry under the host view, or (the
-/// vc==0 SwiftUI shape, page hosted beside the bar) the
-/// same normal window as the host with its view under
-/// that window's root view. Merely being in some normal
-/// window, or the host alone being in a window while the
-/// candidate is detached/off-window, is NOT valid: that
-/// kept a discarded page "valid" forever and the overlay
-/// never re-mounted on the rebuilt page.
-- (BOOL)sourcesOverlayCandidateStillValid:
-    (UIViewController *)candidate
-    host:(UITabBarController *)host {
-    if (!candidate || !_nativeTabContainer ||
-        _nativeTabContainer.parentViewController != candidate ||
-        !candidate.isViewLoaded) {
+/// Same page subtree: equal, or one is the other's
+/// controller ancestor (nav stack vs its root page,
+/// hosting controller vs the page inside it).
+- (BOOL)controller:(UIViewController *)a
+    isRelatedToController:(UIViewController *)b {
+    if (!a || !b) {
         return NO;
     }
-    for (UIViewController *ancestor = candidate;
-         ancestor; ancestor = ancestor.parentViewController) {
-        if (ancestor == host) {
+    for (UIViewController *ancestor = a; ancestor;
+         ancestor = ancestor.parentViewController) {
+        if (ancestor == b) {
             return YES;
         }
-        if (ancestor.presentingViewController) {
-            return NO;
-        }
     }
-    if (host.isViewLoaded) {
-        for (UIView *view = candidate.view; view;
-             view = view.superview) {
-            if (view == host.view) {
-                return YES;
-            }
-        }
-    }
-    // Retained off-window page (another tab selected)
-    // reaches here only via the ancestry checks above;
-    // detached + off-window is discarded, however live
-    // the host is. In-window sibling hosting (vc==0)
-    // must share the host's own normal window and sit
-    // under its root view — a page in another window or
-    // floating directly on the window (sheet/orphan)
-    // is not the host's Sources page.
-    UIWindow *window = candidate.view.window;
-    if (!window || window.hidden ||
-        window.windowLevel != UIWindowLevelNormal ||
-        !host.isViewLoaded || host.view.window != window) {
-        return NO;
-    }
-    UIViewController *root = window.rootViewController;
-    if (!root.isViewLoaded) {
-        return NO;
-    }
-    for (UIView *view = candidate.view; view;
-         view = view.superview) {
-        if (view == root.view) {
+    for (UIViewController *ancestor = b; ancestor;
+         ancestor = ancestor.parentViewController) {
+        if (ancestor == a) {
             return YES;
         }
     }
     return NO;
+}
+
+/// Still the live Sources page of the CURRENT host.
+/// Every sync re-verifies, with no short-circuit:
+/// 1. the recorded host itself is still structurally
+///    live — in the active scene's normal window under
+///    its root, no presented ancestor. A discarded host
+///    retained by SwiftUI fails here even though the
+///    candidate's ancestry still reaches it; trusting
+///    that ancestry kept the overlay on an invisible
+///    old page and the entry was lost with no fallback.
+/// 2. the candidate is still the host's Sources page:
+///    with a real viewControllers list it must be the
+///    current Sources entry's subtree (a same-host page
+///    replacement invalidates the old candidate); in
+///    the vc==0 SwiftUI shape, while Sources is selected
+///    it must be on screen in the host's window under
+///    the root view or the selected page's subtree,
+///    and while another tab shows it may be the
+///    retained pre-attached page (host ancestry / view
+///    ancestry / host window), re-verified on selection.
+- (BOOL)sourcesOverlayCandidateStillValid:
+    (UIViewController *)candidate
+    host:(UITabBarController *)host {
+    if (!candidate || !host || !_nativeTabContainer ||
+        _nativeTabContainer.parentViewController != candidate ||
+        !candidate.isViewLoaded ||
+        ![self isStructurallyValidNativeHost:host]) {
+        return NO;
+    }
+    for (UIViewController *ancestor = candidate;
+         ancestor; ancestor = ancestor.parentViewController) {
+        if (ancestor.presentingViewController) {
+            return NO;
+        }
+    }
+    NSUInteger sourcesIndex =
+        [self sourcesOverlayIndexForHost:host];
+    if (sourcesIndex == NSNotFound) {
+        return NO; // no Sources entry on this host anymore
+    }
+    if (sourcesIndex < host.viewControllers.count) {
+        UIViewController *current =
+            [self sourcesOverlayAttachTargetFor:
+                host.viewControllers[sourcesIndex]];
+        return [self controller:candidate
+            isRelatedToController:current] ||
+            [self controller:candidate
+                isRelatedToController:
+                    host.viewControllers[sourcesIndex]];
+    }
+    NSInteger selectedIndex =
+        [self sourcesOverlaySelectedIndexForHost:host];
+    UIWindow *hostWindow = host.view.window;
+    UIViewController *root = hostWindow.rootViewController;
+    BOOL inHostWindowUnderRoot =
+        candidate.view.window == hostWindow &&
+        root.isViewLoaded &&
+        [candidate.view isDescendantOfView:root.view];
+    if (selectedIndex == (NSInteger)sourcesIndex) {
+        return inHostWindowUnderRoot ||
+            [self controller:candidate
+                isRelatedToController:
+                    host.selectedViewController];
+    }
+    // Another tab selected: retained pre-attach page.
+    if ([self controller:candidate
+            isRelatedToController:host] ||
+        inHostWindowUnderRoot) {
+        return YES;
+    }
+    return [candidate.view isDescendantOfView:host.view];
 }
 
 /// First navigation controller at or below the candidate
@@ -4303,6 +4440,12 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
     }
     if (!nav || !navIsTabLocal) {
+        // Locality lost (nav gone or no longer this tab's
+        // stack): a nav bar we hid earlier must come back
+        // now, not at detach — the owner may be unchanged,
+        // so no other restore path fires and the native
+        // page/detail stays bar-less.
+        [self restoreSourcesOverlayNavBar];
         return;
     }
     if (_sourcesOverlayNavController != nav) {
@@ -4367,8 +4510,11 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (_lastBadgeTotal == 0) {
         // Nothing to show: restore once and stop touching
         // the native item, so a host-set badge is never
-        // fought by the re-assert poll.
-        if (_sourcesBadgeApplied) {
+        // fought by the re-assert poll. A retained applied
+        // value (clear ran while the host was unlocatable)
+        // still owes one sweep of the current item/tab.
+        if (_sourcesBadgeApplied ||
+            _sourcesBadgeAppliedValue) {
             [self clearSourcesOverlayBadge];
         }
         return;
@@ -4446,12 +4592,16 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
     }
     _sourcesBadgeApplied = item != nil || tab != nil;
+    if (_sourcesBadgeApplied) {
+        _sourcesBadgeAppliedValue = badge;
+    }
 }
 
 - (void)clearSourcesOverlayBadge {
     if (_sourcesBadgeItem && _sourcesBadgeApplied) {
         _sourcesBadgeItem.badgeValue = _savedSourcesBadgeValue;
     }
+    SEL badgeGetter = NSSelectorFromString(@"badgeValue");
     SEL badgeSetter = NSSelectorFromString(@"setBadgeValue:");
     if (_sourcesBadgeTab && _sourcesBadgeApplied &&
         [_sourcesBadgeTab respondsToSelector:badgeSetter]) {
@@ -4459,11 +4609,53 @@ static void *LCUpdaterPluginTabsKVOContext =
             _sourcesBadgeTab, badgeSetter,
             _savedSourcesTabBadgeValue);
     }
+    // Re-locate the CURRENT item/tab: a host rebuild may
+    // have propagated our badge onto fresh objects, and
+    // restoring only the recorded ones left the stale
+    // count on screen (later zero-total polls never
+    // re-checked). Only an exact match of the value we
+    // applied is removed — anything else is the host's
+    // own badge and stays.
+    UITabBarController *host = _hostTabBarController;
+    NSUInteger index = [self sourcesOverlayIndexForHost:host];
+    NSArray *tabs = host ? [self nativeTabsOfHost:host] : nil;
+    BOOL located = host && index != NSNotFound &&
+        (index < host.tabBar.items.count ||
+         index < tabs.count);
+    if (located && _sourcesBadgeAppliedValue) {
+        if (index < host.tabBar.items.count) {
+            UITabBarItem *item = host.tabBar.items[index];
+            if (item != _sourcesBadgeItem &&
+                [item.badgeValue isEqualToString:
+                    _sourcesBadgeAppliedValue]) {
+                item.badgeValue = nil;
+            }
+        }
+        if (index < tabs.count) {
+            id tab = tabs[index];
+            id current = [tab respondsToSelector:badgeGetter]
+                ? ((id (*)(id, SEL))objc_msgSend)(
+                      tab, badgeGetter)
+                : nil;
+            if (tab != _sourcesBadgeTab &&
+                [current isEqual:_sourcesBadgeAppliedValue] &&
+                [tab respondsToSelector:badgeSetter]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(
+                    tab, badgeSetter, nil);
+            }
+        }
+    }
     _sourcesBadgeItem = nil;
     _savedSourcesBadgeValue = nil;
     _sourcesBadgeTab = nil;
     _savedSourcesTabBadgeValue = nil;
     _sourcesBadgeApplied = NO;
+    if (located) {
+        _sourcesBadgeAppliedValue = nil;
+    }
+    // Not located (host gone / Sources index unknown):
+    // keep the applied value so the next clear/zero-total
+    // apply sweeps the rebuilt objects once they appear.
 }
 
 /// Attach (or re-assert) the plugin container over the
@@ -4620,7 +4812,8 @@ static void *LCUpdaterPluginTabsKVOContext =
               LCUpdaterReplacedHostTabKindTweaks
                                uiTab:incoming[tweaksIndex]
                           controller:nil
-                               index:tweaksIndex];
+                               index:tweaksIndex
+                                host:tabs];
     NSMutableArray *kept = [incoming mutableCopy];
     [kept removeObjectAtIndex:tweaksIndex];
     return kept;
@@ -4663,7 +4856,8 @@ static void *LCUpdaterPluginTabsKVOContext =
               LCUpdaterReplacedHostTabKindTweaks
                                uiTab:nil
                           controller:incoming[tweaksIndex]
-                               index:tweaksIndex];
+                               index:tweaksIndex
+                                host:tabs];
     NSMutableArray<UIViewController *> *kept =
         [incoming mutableCopy];
     [kept removeObjectAtIndex:tweaksIndex];
@@ -4739,7 +4933,8 @@ static void *LCUpdaterPluginTabsKVOContext =
                       LCUpdaterReplacedHostTabKindTweaks
                                        uiTab:tweaksTab
                                   controller:nil
-                                       index:tweaksIndex];
+                                       index:tweaksIndex
+                                        host:host];
             NSMutableArray *kept = [tabs mutableCopy];
             [kept removeObjectAtIndex:tweaksIndex];
             [self applyNativeTabs:kept
@@ -4767,6 +4962,17 @@ static void *LCUpdaterPluginTabsKVOContext =
         LCUpdaterReplacedHostTab *cached =
             [self replacedHostTabOfKind:
                 LCUpdaterReplacedHostTabKindTweaks];
+        if (cached && cached.host != host) {
+            // Captured from a previous host generation:
+            // inserting its tab/controller into this host
+            // resurrects a discarded page. Keep the entry
+            // (the original host may return, e.g. window
+            // switch) but never restore across generations;
+            // a hide on this host re-caches fresh sides.
+            [self logHideTweaksReconcile:
+                @"Sources overlay: Tweaks restore skipped (cached tab from previous host)"];
+            return;
+        }
         if (cached && !cached.uiTab && cached.controller) {
             // Representation flip: hidden as a controller,
             // host now speaks [UITab]. Build the tab around
@@ -4827,7 +5033,8 @@ static void *LCUpdaterPluginTabsKVOContext =
                   LCUpdaterReplacedHostTabKindTweaks
                                    uiTab:nil
                               controller:tweaksController
-                                   index:tweaksIndex];
+                                   index:tweaksIndex
+                                    host:host];
         NSMutableArray<UIViewController *> *kept =
             [controllers mutableCopy];
         [kept removeObjectAtIndex:tweaksIndex];
@@ -4857,6 +5064,13 @@ static void *LCUpdaterPluginTabsKVOContext =
     LCUpdaterReplacedHostTab *cached =
         [self replacedHostTabOfKind:
             LCUpdaterReplacedHostTabKindTweaks];
+    if (cached && cached.host != host) {
+        // Previous host generation — see the [UITab]
+        // restore branch above; never insert across hosts.
+        [self logHideTweaksReconcile:
+            @"Sources overlay: Tweaks restore skipped (cached tab from previous host)"];
+        return;
+    }
     if (cached && !cached.controller && cached.uiTab) {
         // Representation flip the other way: hidden as a
         // UITab, host now speaks viewControllers. Insert
@@ -4900,9 +5114,23 @@ static void *LCUpdaterPluginTabsKVOContext =
     if (_embeddedOpen) {
         // Dock fallback overlay owns the container
         // (single-container invariant); attach resumes
-        // after it closes. Hide Tweaks reconcile still runs
-        // so toggling it while embedded hides/restores the
-        // host Tweaks tab instead of waiting for close.
+        // after it closes. Host discovery still runs: if
+        // the host was rebuilt while embedded, the recorded
+        // pointer is a discarded bar and tab-switch
+        // detection / Hide Tweaks / badge would keep
+        // acting on it, so tapping the new host's tabs
+        // never closed the overlay. Discovery's steady
+        // path returns the recorded host cheaply while it
+        // remains structurally live; a nil result keeps
+        // the old pointer rather than losing the host.
+        UITabBarController *discovered =
+            [self findNativeHostTabBarController];
+        if (discovered) {
+            _hostTabBarController = discovered;
+        }
+        // Hide Tweaks reconcile still runs so toggling it
+        // while embedded hides/restores the host Tweaks
+        // tab instead of waiting for close.
         if (_hostTabBarController) {
             [self reconcileOverlayTweaksTabForHost:
                       _hostTabBarController];
@@ -5021,11 +5249,6 @@ static void *LCUpdaterPluginTabsKVOContext =
             @"Sources overlay host lost (rebuild?), detaching");
         [self detachSourcesOverlay];
     }
-    if (_sourcesOverlayMissingSince == 0) {
-        _sourcesOverlayMissingSince = now;
-    }
-    NSTimeInterval missingFor =
-        now - _sourcesOverlayMissingSince;
     // Dock fallback only when there is no Sources entry to
     // tap: no host / no Sources tab (secondary LC), or
     // discovery keeps failing while Sources itself is
@@ -5035,8 +5258,20 @@ static void *LCUpdaterPluginTabsKVOContext =
     BOOL discoveryFailedOnSources =
         sourcesIndex != NSNotFound &&
         selectedIndex == (NSInteger)sourcesIndex;
-    BOOL fallback = missingFor > 2.5 &&
-        (noSourcesEntry || discoveryFailedOnSources);
+    BOOL fallbackEligible =
+        noSourcesEntry || discoveryFailedOnSources;
+    // The grace clock runs only while fallback-eligible:
+    // starting it on any missing candidate let time spent
+    // on other tabs pre-pay the 2.5s, so the first Sources
+    // tap flashed the dock before attach landed.
+    if (!fallbackEligible) {
+        _sourcesOverlayMissingSince = 0;
+    } else if (_sourcesOverlayMissingSince == 0) {
+        _sourcesOverlayMissingSince = now;
+    }
+    NSTimeInterval missingFor = _sourcesOverlayMissingSince
+        ? now - _sourcesOverlayMissingSince : 0;
+    BOOL fallback = fallbackEligible && missingFor > 2.5;
     if (fallback && !_sourcesOverlayFallbackActive) {
         LCUpdaterLog(
             @"Sources overlay fallback on: host=%@ "
@@ -5365,6 +5600,11 @@ static void *LCUpdaterPluginTabsKVOContext =
         [_nativeTabContainer willMoveToParentViewController:nil];
         [_nativeTabContainer.view removeFromSuperview];
         [_nativeTabContainer removeFromParentViewController];
+    } else {
+        // Parent relation pruned but the view left behind:
+        // an orphan view would keep covering the host with
+        // the overlay already marked closed.
+        [_nativeTabContainer.view removeFromSuperview];
     }
     // Same stale-anchor guard as detachSourcesOverlay:
     // closing while the root is off screen may fire no
@@ -5490,9 +5730,30 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     if (_embeddedOpen && root && root.isViewLoaded &&
         _nativeTabContainer.isViewLoaded) {
-        if (_nativeTabContainer.view.superview != root.view) {
-            // SwiftUI pruned the unknown subview: re-attach
-            // the still-open overlay instead of stranding it.
+        if (_nativeTabContainer.parentViewController != root) {
+            // SwiftUI pruned the child relation (with or
+            // without the view): restore containment, not
+            // just the subview, or appearance/safe-area
+            // propagation stays broken and close leaves an
+            // orphan view. didMove pairs with this addChild.
+            if (_nativeTabContainer.parentViewController) {
+                [_nativeTabContainer
+                    willMoveToParentViewController:nil];
+                [_nativeTabContainer.view
+                    removeFromSuperview];
+                [_nativeTabContainer
+                    removeFromParentViewController];
+            }
+            [root addChildViewController:_nativeTabContainer];
+            [root.view addSubview:_nativeTabContainer.view];
+            [_nativeTabContainer
+                didMoveToParentViewController:root];
+            _embeddedRootViewController = root;
+        } else if (_nativeTabContainer.view.superview !=
+                   root.view) {
+            // View pruned, containment intact: re-attach
+            // the still-open overlay instead of stranding
+            // it (no didMove — no new addChild).
             [root.view addSubview:_nativeTabContainer.view];
         }
         _nativeTabContainer.view.frame =

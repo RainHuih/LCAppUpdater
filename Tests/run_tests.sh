@@ -109,3 +109,4 @@ run_test LCUpdaterFileHashPolicy "" Sources/LCUpdaterFileHashPolicy.m Tests/LCUp
 run_test LCUpdaterSync "" Sources/LCUpdaterSyncCrypto.m Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterBatchPolicy.m Sources/LCUpdaterSyncPayload.m Tests/LCUpdaterSyncTests.m
 run_test LCUpdaterAppDownloads "" Tests/LCUpdaterAppDownloadsTests.m
 run_test LCUpdaterTweaks "" Tests/LCUpdaterTweaksTests.m
+run_test LCUpdaterNativeTab "" Tests/LCUpdaterNativeTabTests.m

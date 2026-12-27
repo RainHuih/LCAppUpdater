@@ -20,6 +20,7 @@
 #import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <float.h>
 #import <string.h>
 #import <mach-o/loader.h>
 #import <objc/message.h>
@@ -41,6 +42,41 @@ typedef id (*LCTweakSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *))
 static NSString *LCTweakNameKey(NSString *name) {
     return [[name precomposedStringWithCanonicalMapping]
         lowercaseString] ?: @"";
+}
+
+/// Leaf name truncated to at most `maxBytes` UTF-8 bytes on a
+/// composed-character boundary. Staging names append a suffix
+/// to the tweak's own name ("<name>.lcXXXXXX" backup staging,
+/// "<name>.<UUID>.rename" case-only rename): a legal
+/// 247-255-byte file name overflowed NAME_MAX with the suffix
+/// and the backup/rename failed every time. The suffix (with
+/// its randomness) still distinguishes staging dirs; only the
+/// copied prefix shortens.
+static NSString *LCTweakLeafTruncatedToBytes(NSString *leaf,
+                                             NSUInteger maxBytes) {
+    if ([leaf lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <=
+        maxBytes) {
+        return leaf;
+    }
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger used = 0;
+    NSUInteger index = 0;
+    while (index < leaf.length) {
+        NSRange range =
+            [leaf rangeOfComposedCharacterSequenceAtIndex:index];
+        NSString *piece = [leaf substringWithRange:range];
+        NSUInteger bytes =
+            [piece lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (used + bytes > maxBytes) {
+            break;
+        }
+        [out appendString:piece];
+        used += bytes;
+        index = NSMaxRange(range);
+    }
+    // One composed sequence longer than the budget: keep a
+    // plain marker so the staging name stays recognizable.
+    return out.length ? out : @"lc";
 }
 
 /// Defined in LCUpdaterTweakState.m (not yet in its header):
@@ -253,6 +289,102 @@ static NSString *LCTweakMatchedDebDylibPath(
         }
     }
     return extracted.count == 1 ? extracted.firstObject : nil;
+}
+
+/// Root name key of an extracted .deb member: the extractor
+/// renames a same-basename twin (rootless/rootful copies, or
+/// NFC/NFD spellings of one name) to "<stem>-2.dylib",
+/// "-3", ... instead of refusing it, so the twin matches no
+/// existing copy and used to install beside the first as a
+/// second enabled copy — the double injection the conflict
+/// precheck exists to prevent, bypassed inside one package.
+/// Strip a trailing "-<n>" (n >= 2) from the stem; the caller
+/// only treats it as a twin when the unstripped root is also
+/// present, so a lone legit "Foo-2.dylib" member is kept.
+static NSString *LCTweakDebMemberRootKey(NSString *fileName) {
+    NSString *key = LCTweakNameKey(fileName);
+    if (![key hasSuffix:@".dylib"]) {
+        return key;
+    }
+    NSString *stem = [key substringToIndex:
+        key.length - @".dylib".length];
+    NSRange hyphen = [stem rangeOfString:@"-"
+                                 options:NSBackwardsSearch];
+    if (hyphen.location == NSNotFound || hyphen.location == 0) {
+        return key;
+    }
+    NSString *digits = [stem substringFromIndex:hyphen.location + 1];
+    if (!digits.length || digits.length > 6) {
+        return key;
+    }
+    for (NSUInteger i = 0; i < digits.length; i++) {
+        unichar c = [digits characterAtIndex:i];
+        if (c < '0' || c > '9') {
+            return key;
+        }
+    }
+    if (digits.integerValue < 2) {
+        return key;
+    }
+    return [[stem substringToIndex:hyphen.location]
+        stringByAppendingString:@".dylib"];
+}
+
+/// Drops same-root twins from an extracted .deb member list,
+/// keeping one copy per root name (the member actually named
+/// as the root when present, else the first) and reporting
+/// the duplicated root display names so the duplicate card
+/// can prompt before anything installs. Members whose root
+/// appears only once — including a lone "Foo-2.dylib" — are
+/// all kept, in extractor order.
+static NSArray<NSString *> *LCTweakDebMembersDeduped(
+        NSArray<NSString *> *extracted,
+        NSArray<NSString *> **outDuplicateNames) {
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *>
+        *byRoot = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *rootOrder = [NSMutableArray array];
+    for (NSString *path in extracted) {
+        NSString *root = LCTweakDebMemberRootKey(path.lastPathComponent);
+        NSMutableArray<NSString *> *group = byRoot[root];
+        if (!group) {
+            group = [NSMutableArray array];
+            byRoot[root] = group;
+            [rootOrder addObject:root];
+        }
+        [group addObject:path];
+    }
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    NSMutableArray<NSString *> *duplicates = [NSMutableArray array];
+    for (NSString *root in rootOrder) {
+        NSArray<NSString *> *group = byRoot[root];
+        BOOL rootPresent = NO;
+        for (NSString *path in group) {
+            if ([LCTweakNameKey(path.lastPathComponent)
+                    isEqualToString:root]) {
+                rootPresent = YES;
+                break;
+            }
+        }
+        if (group.count == 1 || !rootPresent) {
+            [kept addObjectsFromArray:group];
+            continue;
+        }
+        NSString *chosen = nil;
+        for (NSString *path in group) {
+            if ([LCTweakNameKey(path.lastPathComponent)
+                    isEqualToString:root]) {
+                chosen = path;
+                break;
+            }
+        }
+        [kept addObject:chosen ?: group.firstObject];
+        [duplicates addObject:
+            (chosen ?: group.firstObject).lastPathComponent];
+    }
+    if (outDuplicateNames) {
+        *outDuplicateNames = duplicates;
+    }
+    return kept;
 }
 
 /// In-flight operation key for a relative path: enabled and
@@ -520,6 +652,11 @@ static BOOL LCTweakFileSizeWithinCap(NSString *path, int64_t cap) {
 
 static const int64_t kLCTweakMaxExtractedBytes = 256 * 1024 * 1024;
 static const int64_t kLCTweakMaxManifestBytes = 4 * 1024 * 1024;
+/// Backup metadata sidecar: a handful of keep-3 entries, each
+/// a version/source/date triple. 256 KiB is far above any
+/// legitimate sidecar; larger reads as absent (and the next
+/// record rewrites it) instead of being read whole.
+static const int64_t kLCTweakMaxBackupMetadataBytes = 256 * 1024;
 static const int64_t kLCTweakMaxPlistBytes = 1024 * 1024;
 
 /// Bounded whole-file read: open (no-follow unless the caller
@@ -770,6 +907,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
 @property (nonatomic, copy) NSDictionary<NSNumber *, LCUpdaterTweakItem *> *conflictsByIndex;
 @property (nonatomic, copy, readwrite) NSArray<LCUpdaterTweakItem *> *existingItems;
 @property (nonatomic, copy, readwrite) NSArray<LCUpdaterTweakItem *> *conflictDisabledItems;
+@property (nonatomic, copy, readwrite) NSArray<NSString *> *duplicateMemberNames;
 @property (nonatomic, assign) BOOL consumed;
 /// In-flight operation keys claimed for this plan's install.
 @property (nonatomic, copy, nullable) NSArray<NSString *> *claimedKeys;
@@ -780,7 +918,12 @@ static void LCTweakTryPatchRPath(NSString *path) {
 
 @implementation LCUpdaterDebImportPlan
 - (BOOL)hasExistingCopies {
-    return self.existingItems.count > 0;
+    // In-package twins count too: the plan installs only one
+    // copy of each duplicated root name, and the duplicate
+    // card must prompt for that instead of silently dropping
+    // (or, before, silently double-installing) the twin.
+    return self.existingItems.count > 0 ||
+        self.duplicateMemberNames.count > 0;
 }
 - (BOOL)hasConflictPair {
     return self.conflictDisabledItems.count > 0;
@@ -798,6 +941,19 @@ static void LCTweakTryPatchRPath(NSString *path) {
         }
         if (!seen) {
             [names addObject:item.displayName];
+        }
+    }
+    for (NSString *name in self.duplicateMemberNames ?: @[]) {
+        BOOL seen = NO;
+        for (NSString *existing in names) {
+            if ([LCTweakNameKey(existing) isEqualToString:
+                    LCTweakNameKey(name)]) {
+                seen = YES;
+                break;
+            }
+        }
+        if (!seen) {
+            [names addObject:name];
         }
     }
     return names;
@@ -1796,6 +1952,15 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         if ([fileName hasPrefix:@"."]) {
             continue;
         }
+        // LiveContainer 3.8.17 plugin manager (#39):
+        // Tweaks/UIAddOns is host-managed plugin storage,
+        // not a user tweak folder. Listing it here would
+        // let enable/disable/rename act on host plugins
+        // (including this one) behind the host's back.
+        if (prefix.length == 0 &&
+            [fileName isEqualToString:@"UIAddOns"]) {
+            continue;
+        }
         NSString *fullPath = [directory stringByAppendingPathComponent:fileName];
         NSString *relativePath = prefix.length
             ? [prefix stringByAppendingFormat:@"/%@", fileName]
@@ -2265,6 +2430,22 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     NSString *newRelativePath = [parentPrefix isEqualToString:@""]
         ? newFileName
         : [parentPrefix stringByAppendingFormat:@"/%@", newFileName];
+    // Backups move before the registry: a failed migration
+    // used to only log while the toggle reported success,
+    // leaving rollback to find a split/orphaned backup set.
+    // Now the file move rolls back and the failure surfaces.
+    if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath], item.relativePath, newRelativePath, item.isFolder)) {
+        LCUpdaterLog(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
+        [[NSFileManager defaultManager] moveItemAtPath:newPath
+                                                toPath:fullPath
+                                                 error:nil];
+        [self releaseOperationKeys:@[item.relativePath]];
+        if (error) {
+            *error = LCTweakError(LCLocalized(
+                @"The tweak's backups could not be moved, so the change was cancelled."));
+        }
+        return NO;
+    }
     [self migrateRegistryFromPrefix:item.relativePath toPrefix:newRelativePath];
     [self migrateSourceErrorsFromPrefix:item.relativePath
                                toPrefix:newRelativePath];
@@ -2273,9 +2454,6 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     // patched on-disk hash and reports a phantom update.
     [self migrateOriginalHashesFromPrefix:item.relativePath toPrefix:newRelativePath];
     [self discardCachedUpdateResultsForRelativePath:item.relativePath];
-    if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath], item.relativePath, newRelativePath, item.isFolder)) {
-        LCUpdaterLog(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
-    }
     [self releaseOperationKeys:@[item.relativePath]];
     return YES;
 }
@@ -2555,8 +2733,14 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     NSError *moveError = nil;
     BOOL moved = NO;
     if (caseOnlyRename) {
-        NSString *tempPath = [fullPath stringByAppendingFormat:
-            @".%@.rename", NSUUID.UUID.UUIDString];
+        // ".<UUID>.rename" is 44 bytes: truncate the copied
+        // leaf prefix so a near-NAME_MAX name can still rename.
+        NSString *tempName = [NSString stringWithFormat:@"%@.%@.rename",
+            LCTweakLeafTruncatedToBytes(item.fileName, 255 - 44),
+            NSUUID.UUID.UUIDString];
+        NSString *tempPath = [[fullPath
+            stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:tempName];
         moved = [[NSFileManager defaultManager]
                     moveItemAtPath:fullPath
                             toPath:tempPath error:&moveError] &&
@@ -2584,14 +2768,26 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         return nil;
     }
+    // Backups first (see setItem:enabled:): a failed backup
+    // migration cancels the rename instead of reporting
+    // success over a split backup set.
+    if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath], item.relativePath, newRelativePath, item.isFolder)) {
+        LCUpdaterLog(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
+        [[NSFileManager defaultManager] moveItemAtPath:newPath
+                                                toPath:fullPath
+                                                 error:nil];
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = LCTweakError(LCLocalized(
+                @"The tweak's backups could not be moved, so the change was cancelled."));
+        }
+        return nil;
+    }
     [self migrateRegistryFromPrefix:item.relativePath toPrefix:newRelativePath];
     [self migrateSourceErrorsFromPrefix:item.relativePath
                                toPrefix:newRelativePath];
     [self migrateOriginalHashesFromPrefix:item.relativePath toPrefix:newRelativePath];
     [self discardCachedUpdateResultsForRelativePath:item.relativePath];
-    if (!LCUpdaterMoveTweakBackups([self tweakBackupsRootPath], item.relativePath, newRelativePath, item.isFolder)) {
-        LCUpdaterLog(@"Backup migration failed for %@ -> %@", item.relativePath, newRelativePath);
-    }
     LCUpdaterTweakItem *renamed =
         [self itemForFileName:newFileName fullPath:newPath relativePath:newRelativePath];
     [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
@@ -4387,7 +4583,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     NSString *sidecar =
         [dir stringByAppendingPathComponent:@"metadata.json"];
     NSMutableDictionary *all = [NSMutableDictionary dictionary];
-    NSData *existing = [NSData dataWithContentsOfFile:sidecar];
+    NSData *existing = LCTweakReadFileCapped(
+        sidecar, kLCTweakMaxBackupMetadataBytes, NO, NO);
     if (existing.length) {
         id json = [NSJSONSerialization JSONObjectWithData:existing
                                                   options:0
@@ -4397,6 +4594,44 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         }
     }
     all[fileName] = entry;
+    // Entries only ever accumulated: prune deleted the
+    // timestamp .dylib files (keep-3) but never their
+    // metadata, so the sidecar grew without bound. Drop
+    // entries whose backup file is gone, then cap the rest
+    // (a listing failure keeps the count cap as backstop).
+    NSArray<NSString *> *present =
+        [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:dir error:nil];
+    if (present) {
+        NSSet<NSString *> *presentSet = [NSSet setWithArray:present];
+        for (NSString *key in [all.allKeys copy]) {
+            if (![key isEqualToString:fileName] &&
+                ![presentSet containsObject:key]) {
+                [all removeObjectForKey:key];
+            }
+        }
+    }
+    while (all.count > 32) {
+        NSString *oldestKey = nil;
+        double oldestDate = DBL_MAX;
+        for (NSString *key in all) {
+            if ([key isEqualToString:fileName]) {
+                continue;
+            }
+            id date = [all[key] isKindOfClass:[NSDictionary class]]
+                ? ((NSDictionary *)all[key])[@"date"] : nil;
+            double value = [date isKindOfClass:[NSNumber class]]
+                ? [(NSNumber *)date doubleValue] : 0;
+            if (value < oldestDate) {
+                oldestDate = value;
+                oldestKey = key;
+            }
+        }
+        if (!oldestKey) {
+            break;
+        }
+        [all removeObjectForKey:oldestKey];
+    }
     NSData *data = [NSJSONSerialization dataWithJSONObject:all
                                                    options:0
                                                      error:nil];
@@ -4413,7 +4648,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     }
     NSString *sidecar = [path.stringByDeletingLastPathComponent
         stringByAppendingPathComponent:@"metadata.json"];
-    NSData *data = [NSData dataWithContentsOfFile:sidecar];
+    NSData *data = LCTweakReadFileCapped(
+        sidecar, kLCTweakMaxBackupMetadataBytes, NO, NO);
     if (!data.length) {
         return nil;
     }
@@ -4548,8 +4784,21 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     if (!backupsRoot.length || !key.length) {
         return NO;
     }
-    NSString *stagingRelative = [relativePath stringByAppendingFormat:
-        @".lc%@", [NSUUID.UUID.UUIDString substringToIndex:6]];
+    // ".lc" + 6 hex = 9 bytes: a 247-255-byte leaf name is
+    // legal on disk but overflowed NAME_MAX as a staging key,
+    // so its backup failed deterministically. Truncate the
+    // copied leaf prefix to fit; the final backup directory
+    // keeps the full name.
+    NSString *stagingParent =
+        [relativePath stringByDeletingLastPathComponent];
+    NSString *stagingLeaf = [NSString stringWithFormat:@"%@.lc%@",
+        LCTweakLeafTruncatedToBytes(relativePath.lastPathComponent,
+                                    255 - 9),
+        [NSUUID.UUID.UUIDString substringToIndex:6]];
+    NSString *stagingRelative = stagingParent.length
+        ? [stagingParent stringByAppendingFormat:@"/%@",
+              stagingLeaf]
+        : stagingLeaf;
     NSString *stagingKey = LCUpdaterTweakBackupKey(stagingRelative, NO);
     if (!stagingKey.length) {
         return NO;
@@ -4875,13 +5124,32 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     if (!source) {
         return;
     }
+    // `source` is a snapshot from before the download/signing
+    // window. Saving it whole rolled back a Follow/Ignore
+    // toggle (or HEAD baseline) that landed meanwhile — the
+    // completion identity check cannot see flags. Re-read the
+    // bound source under the lock and record onto it when the
+    // identity still matches; when it does not, the snapshot
+    // is the importing binding that wins, but the per-tweak
+    // Follow/Ignore intent still carries over.
+    [[self sharedStateLock] lock];
+    LCUpdaterTweakSource *current =
+        [self sourceForRelativePath:relativePath];
+    LCUpdaterTweakSource *record = source;
+    if (current && [current hasSameIdentityAsSource:source]) {
+        record = current;
+    } else if (current) {
+        source.followed = current.followed;
+        source.ignored = current.followed ? NO : current.ignored;
+    }
     if (version.length) {
-        source.installedVersion = version;
+        record.installedVersion = version;
     }
     if (sha256.length) {
-        source.installedSHA256 = sha256;
+        record.installedSHA256 = sha256;
     }
-    [self saveSource:source forRelativePath:relativePath];
+    [self saveSource:record forRelativePath:relativePath];
+    [[self sharedStateLock] unlock];
 }
 
 /// Registry bookkeeping after a replace lands on an existing
@@ -4960,6 +5228,14 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             updated.installedVersion = bound.installedVersion;
             updated.installedSHA256 = payloadSHA ?: bound.installedSHA256;
         }
+        // Follow/Ignore are per-tweak user intent, not source
+        // identity (LCUpdaterPrepareTweakSourceForSave keeps
+        // them on re-point): the fresh `updated` defaulted both
+        // to NO, so every replace/deb install silently cleared
+        // the badge/notification semantics. `bound` was just
+        // re-read under the lock, so its flags are current.
+        updated.followed = bound.followed;
+        updated.ignored = bound.followed ? NO : bound.ignored;
         // HEAD baseline describes the remote file against the old
         // installed bytes; either replace invalidates that pairing.
         updated.headETag = nil;
@@ -5646,6 +5922,16 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         // a whole multi-dylib .deb here so no future caller
         // can reintroduce installing unconfirmed members.
         fail(LCTweakError(LCLocalized(@"This .deb contains no .dylib with the same name as the installed file.")));
+        return;
+    }
+    // Same-root twins ("Foo.dylib" + extractor-renamed
+    // "Foo-2.dylib") must never both install enabled; the
+    // plan path dedupes and prompts, this installer refuses.
+    NSArray<NSString *> *duplicateMembers = nil;
+    (void)LCTweakDebMembersDeduped(paths, &duplicateMembers);
+    if (duplicateMembers.count) {
+        fail(LCTweakError(LCLocalized(
+            @"A file with the same name already exists.")));
         return;
     }
     // Preflight: resolve every destination first. A loader /
@@ -6483,6 +6769,19 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             return;
         }
     }
+    // Same-basename twins inside the package (extractor
+    // renamed the second "-2"): keep one copy per root name
+    // and surface the duplicate on the plan, so the card
+    // prompts and only one copy ever installs enabled.
+    NSArray<NSString *> *duplicateMemberNames = nil;
+    extracted = LCTweakDebMembersDeduped(extracted,
+                                         &duplicateMemberNames);
+    if (duplicateMemberNames.count) {
+        LCUpdaterLog(@"Deb contains duplicate member(s) %@; "
+                     @"installing one copy each",
+                     [duplicateMemberNames
+                         componentsJoinedByString:@", "]);
+    }
     // The bound copy this .deb belongs to: the explicit target,
     // else the folder item bound to the importing source. Several
     // distinct bound tweaks for one asset cannot be told apart.
@@ -6640,6 +6939,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     plan.conflictsByIndex = conflicts;
     plan.existingItems = existing;
     plan.conflictDisabledItems = conflictItems;
+    plan.duplicateMemberNames = duplicateMemberNames ?: @[];
     done(plan, nil);
 }
 
@@ -6683,7 +6983,17 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     // Preflight every extracted dylib and every destination
     // before installing or deleting anything, so an invalid
     // member, a stale target, or a duplicate destination
-    // cannot leave a partial install behind.
+    // cannot leave a partial install behind. Same-root twins
+    // were deduped at prepare time; re-check so no plan can
+    // install both copies enabled.
+    NSArray<NSString *> *duplicateMembers = nil;
+    (void)LCTweakDebMembersDeduped(plan.extractedPaths,
+                                   &duplicateMembers);
+    if (duplicateMembers.count) {
+        fail(LCTweakError(LCLocalized(
+            @"A file with the same name already exists.")));
+        return;
+    }
     NSMutableSet<NSString *> *seenDestinations = [NSMutableSet set];
     NSMutableArray<NSString *> *claimPaths = [NSMutableArray array];
     NSMutableArray<NSString *> *destinations = [NSMutableArray array];
