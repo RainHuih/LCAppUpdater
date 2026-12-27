@@ -380,14 +380,14 @@ static BOOL LCKeychainWriteAccount(NSString *account,
 }
 
 // Guarded by LCUDIDLock.
-static NSString *gCachedDeviceUDID;
+static __strong NSString *gCachedDeviceUDID;
 static BOOL gDeviceUDIDLoaded;
-static NSString *gCachedPendingDeviceUDID;
+static __strong NSString *gCachedPendingDeviceUDID;
 static BOOL gPendingDeviceUDIDLoaded;
 
 static NSString *LCUDIDRead(NSString *account,
                             NSString *legacyKey,
-                            NSString **cache,
+                            __strong NSString **cache,
                             BOOL *loaded) {
     @synchronized (LCUDIDLock()) {
         if (*loaded) {

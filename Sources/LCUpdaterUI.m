@@ -3930,9 +3930,9 @@ static void LCMarkdownRefreshVisibleRows(
     if (!plainText.length || !parsed) {
         return;
     }
-    NSMutableDictionary<UITableView *,
+    NSMapTable<UITableView *,
         NSMutableSet<NSIndexPath *> *> *rows =
-        [NSMutableDictionary dictionary];
+        [NSMapTable weakToStrongObjectsMapTable];
     NSMutableArray<UIView *> *stack = [NSMutableArray array];
     for (UIScene *scene in
          UIApplication.sharedApplication.connectedScenes) {
@@ -3977,10 +3977,10 @@ static void LCMarkdownRefreshVisibleRows(
                 NSIndexPath *indexPath = cell && table
                     ? [table indexPathForCell:cell] : nil;
                 if (indexPath) {
-                    NSMutableSet *set = rows[table];
+                    NSMutableSet *set = [rows objectForKey:table];
                     if (!set) {
                         set = [NSMutableSet set];
-                        rows[table] = set;
+                        [rows setObject:set forKey:table];
                     }
                     [set addObject:indexPath];
                 } else {
@@ -3992,8 +3992,8 @@ static void LCMarkdownRefreshVisibleRows(
         }
         [stack addObjectsFromArray:view.subviews];
     }
-    for (UITableView *table in rows) {
-        [table reloadRowsAtIndexPaths:rows[table].allObjects
+    for (UITableView *table in rows.keyEnumerator) {
+        [table reloadRowsAtIndexPaths:[rows objectForKey:table].allObjects
                      withRowAnimation:UITableViewRowAnimationNone];
     }
 }
