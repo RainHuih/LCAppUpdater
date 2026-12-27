@@ -714,6 +714,11 @@ LCRecommendedDetailCache(void) {
                  description:(NSString *)description
                    installed:(BOOL)installed
                    onInstall:(void (^)(UIViewController *presenter))onInstall;
+/// Manage-page entry: no Install pill (already bound),
+/// and land scrolled to one section kind
+/// (LCRecommendedSection, -1 = top).
+@property (nonatomic, assign) BOOL showsInstallAction;
+@property (nonatomic, assign) NSInteger initialSectionKind;
 @end
 
 typedef NS_ENUM(NSInteger, LCRecommendedSection) {
@@ -750,6 +755,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         _descText = [description copy];
         _installed = installed;
         _onInstall = [onInstall copy];
+        _showsInstallAction = YES;
+        _initialSectionKind = -1;
         self.title = [repo lastPathComponent];
     }
     return self;
@@ -821,6 +828,29 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [self reloadHeader];
     }
 }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self scrollToInitialSection];
+}
+- (void)scrollToInitialSection {
+    if (_initialSectionKind < 0) {
+        return;
+    }
+    NSArray<NSNumber *> *sections = [self sections];
+    for (NSUInteger i = 0; i < sections.count; i++) {
+        if (sections[i].integerValue == _initialSectionKind &&
+            [self tableView:self.tableView
+                numberOfRowsInSection:(NSInteger)i] > 0) {
+            [self.tableView
+                scrollToRowAtIndexPath:
+                    [NSIndexPath indexPathForRow:0
+                                       inSection:(NSInteger)i]
+                atScrollPosition:UITableViewScrollPositionTop
+                        animated:NO];
+            return;
+        }
+    }
+}
 /// Summary header card mirroring LCMakeAppSummaryHeader:
 /// 48pt tile, title 19, tagline/meta 12, circular 32pt
 /// action at the top right, card inset 16 / top 8.
@@ -883,7 +913,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     text.axis = UILayoutConstraintAxisVertical;
     text.spacing = 3;
     text.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButton *action = [UIButton
+    UIButton *action = [LCUpdaterExpandedHitButton
         buttonWithType:UIButtonTypeCustom];
     action.translatesAutoresizingMaskIntoConstraints = NO;
     UIButtonConfiguration *config =
@@ -907,6 +937,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         LCLocalized(_installed ? @"Installed" : @"Install");
     [action addTarget:self action:@selector(installTapped)
       forControlEvents:UIControlEventTouchUpInside];
+    action.hidden = !_showsInstallAction;
     [card addSubview:tile];
     [card addSubview:text];
     [card addSubview:action];
@@ -928,8 +959,10 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         [text.bottomAnchor constraintLessThanOrEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [action.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
         [action.topAnchor constraintEqualToAnchor:card.topAnchor constant:kCellPaddingY],
-        [action.widthAnchor constraintEqualToConstant:32],
-        [action.heightAnchor constraintEqualToConstant:32],
+        [action.widthAnchor constraintEqualToConstant:
+            _showsInstallAction ? 32 : 0],
+        [action.heightAnchor constraintEqualToConstant:
+            _showsInstallAction ? 32 : 0],
         [card.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:16],
         [card.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor constant:-16],
         [card.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:8],
@@ -1003,7 +1036,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     LCRecommendedSection kind = (LCRecommendedSection)
         [self sections][(NSUInteger)indexPath.section].integerValue;
-    if (kind == LCRecommendedSectionCopy) {
+    if (kind == LCRecommendedSectionReleases) {
+        NSArray<NSString *> *row =
+            _releaseRows[(NSUInteger)indexPath.row];
+        if (row.count > 2 && row[2].length) {
+            LCUpdaterPresentFullNotes(self, row[0], row[2], YES);
+        }
+    } else if (kind == LCRecommendedSectionCopy) {
         UITableViewCell *cell = [tableView
             dequeueReusableCellWithIdentifier:@"rec-copy"];
         if (!cell) {
@@ -1043,7 +1082,13 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             LCScaledFont(13, UIFontWeightRegular);
         cell.detailTextLabel.adjustsFontForContentSizeCategory = YES;
         cell.detailTextLabel.text = row[1];
-        cell.accessoryType = UITableViewCellAccessoryNone;
+        BOOL hasNotes = row.count > 2 && row[2].length > 0;
+        cell.selectionStyle = hasNotes
+            ? UITableViewCellSelectionStyleDefault
+            : UITableViewCellSelectionStyleNone;
+        cell.accessoryType = hasNotes
+            ? UITableViewCellAccessoryDisclosureIndicator
+            : UITableViewCellAccessoryNone;
         return cell;
     }
     if (kind == LCRecommendedSectionReadme &&
@@ -1270,12 +1315,22 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         id date = entry[@"published_at"];
         if ([tag isKindOfClass:[NSString class]] &&
             [(NSString *)tag length]) {
+            id body = entry[@"body"];
+            NSString *notes = [body isKindOfClass:[NSString class]]
+                ? (NSString *)body : @"";
+            if (notes.length > 20000) {
+                NSRange range = [notes
+                    rangeOfComposedCharacterSequencesForRange:
+                        NSMakeRange(0, 20000)];
+                notes = [notes substringWithRange:range];
+            }
             [rows addObject:@[tag,
                 [date isKindOfClass:[NSString class]]
                     ? [date substringToIndex:
                           MIN((NSUInteger)10,
                               [(NSString *)date length])]
-                    : @""]];
+                    : @"",
+                notes]];
         }
         if (rows.count >= 5) { break; }
     }
@@ -1328,6 +1383,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         : nil;
     [self reloadHeader];
     [self.tableView reloadData];
+    if (self.view.window) {
+        [self scrollToInitialSection];
+    }
 }
 @end
 
@@ -1364,6 +1422,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     NSMutableSet<NSString *> *_batchSelectedPaths;
     UIMenu *_plusMenu;
     UIView *_batchBar;
+    NSLayoutConstraint *_batchBarBottomConstraint;
     UIButton *_batchEnableButton;
     UIButton *_batchDisableButton;
     UILabel *_batchCountLabel;
@@ -3148,45 +3207,19 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [bar addSubview:stack];
     [host addSubview:bar];
     _batchBar = bar;
-    // Modal sheet: plugin tab bar visible, bar sits above it.
-    // Native container: the floating tab capsule owns the
-    // spot above the host bar; the batch bar takes its exact
-    // place while the capsule fades out. The host safe area
-    // already includes capsule clearance, so anchoring there
-    // would stack the bar a capsule-height too high.
-    UITabBar *tabBar = [LCUpdaterPluginContainer(self)
-        isKindOfClass:[UITabBarController class]]
-        ? ((UITabBarController *)LCUpdaterPluginContainer(self)).tabBar
-        : nil;
-    CGFloat capsuleOffset = tabBar
-        ? 0
-        : LCUpdaterTabCapsuleBottomOffsetInView(host);
-    // Preferred: bottom edge on the capsule resting
-    // bottom from the container-published window top
-    // (same anchor the toast uses, +40). The offset
-    // fallback assumed host bottom == container bottom.
-    CGFloat publishedConstant = tabBar
-        ? NAN
-        : LCUpdaterTabCapsuleBatchBarBottomConstantInView(host);
-    NSLayoutYAxisAnchor *bottomAnchor;
-    CGFloat bottomConstant;
-    if (tabBar && !tabBar.hidden) {
-        bottomAnchor = tabBar.topAnchor;
-        bottomConstant = -10;
-    } else if (isfinite(publishedConstant)) {
-        bottomAnchor = host.bottomAnchor;
-        bottomConstant = publishedConstant;
-    } else if (capsuleOffset > 0) {
-        bottomAnchor = host.bottomAnchor;
-        bottomConstant = -capsuleOffset;
-    } else {
-        bottomAnchor = host.safeAreaLayoutGuide.bottomAnchor;
-        bottomConstant = -10;
-    }
+    // One anchor form (host.bottomAnchor) for every
+    // case, so refreshBatchBarBottomAnchor can recompute
+    // the constant on rotation / late capsule publish /
+    // keyboard without anchor-semantics mixups. Modal:
+    // above the plugin tab bar. Native: the capsule's
+    // resting spot. Keyboard: clear of the keyboard.
+    _batchBarBottomConstraint =
+        [bar.bottomAnchor constraintEqualToAnchor:host.bottomAnchor
+            constant:[self batchBarBottomConstantForHost:host]];
     [NSLayoutConstraint activateConstraints:@[
         [bar.leadingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.leadingAnchor constant:16],
         [bar.trailingAnchor constraintEqualToAnchor:host.safeAreaLayoutGuide.trailingAnchor constant:-16],
-        [bar.bottomAnchor constraintEqualToAnchor:bottomAnchor constant:bottomConstant],
+        _batchBarBottomConstraint,
         [stack.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
         [stack.topAnchor constraintEqualToAnchor:bar.topAnchor constant:6],
@@ -3252,6 +3285,9 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         self.tableView.contentInset = inset;
         self.tableView.verticalScrollIndicatorInsets = inset;
     }
+    if (_batchBar) {
+        [self refreshBatchBarBottomAnchor];
+    }
 }
 - (void)keyboardFrameWillChange:(NSNotification *)note {
     CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey]
@@ -3262,6 +3298,22 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // Floating/split keyboards may not reach the bottom edge.
     if (CGRectGetMinY(inView) >= CGRectGetMaxY(self.view.bounds)) {
         overlap = 0;
+    }
+    // Relevance gate: this notification is global. A
+    // keyboard from a modal editor / another tab / a
+    // floating keyboard beside the list used to grow
+    // this page's bottom inset (and shrink it back on
+    // hide), jumping the list for someone else's typing.
+    // Only our own search bar, docked over our view,
+    // counts. Hiding always applies (overlap 0) so a
+    // resign-then-hide sequence cannot strand the inset.
+    BOOL horizontalOverlap =
+        CGRectGetMaxX(inView) > CGRectGetMinX(self.view.bounds) &&
+        CGRectGetMinX(inView) < CGRectGetMaxX(self.view.bounds);
+    if (overlap > 0 &&
+        (!_searchBar.isFirstResponder || !self.view.window ||
+         !horizontalOverlap)) {
+        return;
     }
     _keyboardBottomInset = overlap;
     // Ride the keyboard's own animation: an instant inset
@@ -3305,7 +3357,59 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     }
     // Rotation / Dynamic Type while selecting: bar height changes.
     if (_batchBar) {
+        [self refreshBatchBarBottomAnchor];
         [self updateBatchBarInset];
+    }
+}
+/// Bottom constant vs host.bottomAnchor. The constant
+/// used to be captured once at show time: rotation, a
+/// late capsule publish, or the keyboard opening left
+/// the bar at the stale Y (under the keyboard, or a
+/// capsule-height off). Recomputed on layout + inset
+/// changes from the same inputs.
+- (CGFloat)batchBarBottomConstantForHost:(UIView *)host {
+    CGFloat hostHeight = CGRectGetHeight(host.bounds);
+    if (_keyboardBottomInset > 0 && _searchBar.isFirstResponder &&
+        host.window) {
+        CGRect viewInHost = [self.view convertRect:self.view.bounds
+                                            toView:host];
+        CGFloat keyboardTop = CGRectGetMaxY(viewInHost) -
+            _keyboardBottomInset;
+        return keyboardTop - 10 - hostHeight;
+    }
+    UITabBar *tabBar = [LCUpdaterPluginContainer(self)
+        isKindOfClass:[UITabBarController class]]
+        ? ((UITabBarController *)LCUpdaterPluginContainer(self)).tabBar
+        : nil;
+    if (tabBar && !tabBar.hidden && tabBar.window == host.window) {
+        CGRect tabInHost = [tabBar convertRect:tabBar.bounds
+                                        toView:host];
+        if (isfinite(tabInHost.origin.y)) {
+            return CGRectGetMinY(tabInHost) - 10 - hostHeight;
+        }
+    }
+    CGFloat published =
+        LCUpdaterTabCapsuleBatchBarBottomConstantInView(host);
+    if (isfinite(published)) {
+        return published;
+    }
+    CGFloat capsuleOffset =
+        LCUpdaterTabCapsuleBottomOffsetInView(host);
+    if (capsuleOffset > 0) {
+        return -capsuleOffset;
+    }
+    return -10 - host.safeAreaInsets.bottom;
+}
+- (void)refreshBatchBarBottomAnchor {
+    if (!_batchBar || !_batchBarBottomConstraint ||
+        !_batchBar.superview) {
+        return;
+    }
+    CGFloat constant =
+        [self batchBarBottomConstantForHost:_batchBar.superview];
+    if (isfinite(constant) &&
+        fabs(_batchBarBottomConstraint.constant - constant) > 0.5) {
+        _batchBarBottomConstraint.constant = constant;
     }
 }
 - (void)removeBatchBar {
@@ -3315,6 +3419,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     BOOL hadBar = _batchBar != nil;
     [_batchBar removeFromSuperview];
     _batchBar = nil;
+    _batchBarBottomConstraint = nil;
     _batchEnableButton = nil;
     _batchDisableButton = nil;
     _batchCountLabel = nil;
@@ -4597,8 +4702,13 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
 /// its own asset choice, duplicate handling and confirmation.
 - (void)confirmInstallRecommendedRepo:(NSString *)repo
                                  name:(NSString *)name {
-    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObject:
-        LCLocalized(@"Tweaks can conflict with each other and may cause crashes. Install one at a time and test.")];
+    // Name the exact repo on the card: title + first
+    // line, so confirming never installs an unnamed
+    // source (search results share this card).
+    NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObjects:
+        repo ?: @"",
+        LCLocalized(@"Tweaks can conflict with each other and may cause crashes. Install one at a time and test."),
+        nil];
     if ([name isEqualToString:@"LCUpdateChecker"]) {
         [lines addObject:LCLocalized(@"LCUpdateChecker and LCAppUpdater both check for updates and may conflict.")];
     } else if ([name isEqualToString:@"LCGridLayout"] ||
@@ -4607,7 +4717,9 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         [lines addObject:LCLocalized(@"UI tweaks such as LCGridLayout, LCSwitcher and LCFloatingMenu may conflict with each other.")];
     }
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Install Tweak?")
+        alertControllerWithTitle:name.length
+            ? LCLocalizedFormat(@"Install %@?", name)
+            : LCLocalized(@"Install Tweak?")
                          message:[lines componentsJoinedByString:@"\n\n"]
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
@@ -5909,7 +6021,9 @@ void LCUpdaterOpenTweakGitHubImport(id<LCUpdaterPageContainer> tabs,
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSectionKind) {
     LCUpdaterTweakManageSectionUpdates = 0,
     LCUpdaterTweakManageSectionSource,
+    LCUpdaterTweakManageSectionGitHub,
     LCUpdaterTweakManageSectionInfo,
+    LCUpdaterTweakManageSectionMore,
     LCUpdaterTweakManageSectionActions,
 };
 
@@ -5917,16 +6031,33 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakManageUpdateRow) {
     LCUpdaterTweakManageUpdateStatus = 0,
     LCUpdaterTweakManageUpdateAction,
     LCUpdaterTweakManageUpdateCheck,
+    LCUpdaterTweakManageUpdateReinstall,
+    LCUpdaterTweakManageUpdateFollow,
+    LCUpdaterTweakManageUpdateIgnore,
     LCUpdaterTweakManageUpdateRollback,
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageSourceRow) {
     LCUpdaterTweakManageSourceStatus = 0,
     LCUpdaterTweakManageSourceAction,
+    LCUpdaterTweakManageSourceSearchGitHub,
+    LCUpdaterTweakManageSourceUnlink,
+};
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageGitHubRow) {
+    LCUpdaterTweakManageGitHubDescription = 0,
+    LCUpdaterTweakManageGitHubReadme,
+    LCUpdaterTweakManageGitHubReleaseNotes,
+    LCUpdaterTweakManageGitHubVersionHistory,
+};
+typedef NS_ENUM(NSInteger, LCUpdaterTweakManageMoreRow) {
+    LCUpdaterTweakManageMoreCopySource = 0,
+    LCUpdaterTweakManageMoreCopyPath,
+    LCUpdaterTweakManageMoreLogs,
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterTweakManageInfoRow) {
-    LCUpdaterTweakManageInfoVersion = 0,
+    LCUpdaterTweakManageInfoEnableSwitch = 0,
+    LCUpdaterTweakManageInfoVersion,
     LCUpdaterTweakManageInfoFileName,
     LCUpdaterTweakManageInfoPath,
     LCUpdaterTweakManageInfoSize,
@@ -6085,6 +6216,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterTweakSource *_source;
     LCUpdaterTweakUpdateInfo *_updateInfo;
     NSDate *_latestBackupDate; // 1.5.16: newest update backup, nil when none exists
+    NSDictionary<NSString *, id> *_latestBackupMetadata;
+    BOOL _toggleInFlight;
+    BOOL _searchingGitHub;
     NSUInteger _folderCount;
     BOOL _checking;
     BOOL _recheckAfterCurrentCheck;
@@ -6225,6 +6359,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             if (backupDate) {
                 state[@"latestBackupDate"] = backupDate;
             }
+            NSDictionary *backupMetadata = [manager
+                latestBackupMetadataForRelativePath:
+                    current.relativePath];
+            if (backupMetadata) {
+                state[@"latestBackupMetadata"] = backupMetadata;
+            }
             state[@"folderCount"] = @(current.isFolder
                 ? [[manager scanFolderItems:current.relativePath] count]
                 : 0);
@@ -6318,6 +6458,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         _source = state[@"source"];
         _updateInfo = state[@"updateInfo"];
         _latestBackupDate = state[@"latestBackupDate"];
+        _latestBackupMetadata = state[@"latestBackupMetadata"];
         _folderCount = [state[@"folderCount"] unsignedIntegerValue];
         [self refreshHeader];
         [self.tableView reloadData];
@@ -6337,17 +6478,49 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     return _item && !_item.isFolder && !_item.isFramework && !_item.isTweakLoader;
 }
 
+- (BOOL)isGitHubSource {
+    return [_source.kind isEqualToString:@"github"] &&
+        _source.repo.length > 0;
+}
 - (NSArray<NSNumber *> *)sections {
     NSMutableArray<NSNumber *> *sections = [NSMutableArray array];
     if ([self supportsUpdate]) {
         [sections addObject:@(LCUpdaterTweakManageSectionUpdates)];
         [sections addObject:@(LCUpdaterTweakManageSectionSource)];
+        if ([self isGitHubSource]) {
+            [sections addObject:@(LCUpdaterTweakManageSectionGitHub)];
+        }
     }
     [sections addObject:@(LCUpdaterTweakManageSectionInfo)];
+    if (_item && !_item.isFolder) {
+        [sections addObject:@(LCUpdaterTweakManageSectionMore)];
+    }
     if (_item && !_item.isTweakLoader) {
         [sections addObject:@(LCUpdaterTweakManageSectionActions)];
     }
     return sections;
+}
+- (NSArray<NSNumber *> *)sourceRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray arrayWithObject:
+        @(LCUpdaterTweakManageSourceStatus)];
+    if (_item.isSelfPlugin) {
+        return rows;
+    }
+    [rows addObject:@(LCUpdaterTweakManageSourceAction)];
+    [rows addObject:@(LCUpdaterTweakManageSourceSearchGitHub)];
+    if (_source) {
+        [rows addObject:@(LCUpdaterTweakManageSourceUnlink)];
+    }
+    return rows;
+}
+- (NSArray<NSNumber *> *)moreRows {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+    if (_source) {
+        [rows addObject:@(LCUpdaterTweakManageMoreCopySource)];
+    }
+    [rows addObject:@(LCUpdaterTweakManageMoreCopyPath)];
+    [rows addObject:@(LCUpdaterTweakManageMoreLogs)];
+    return rows;
 }
 
 - (LCUpdaterTweakManageSectionKind)sectionKind:(NSInteger)section {
@@ -6365,6 +6538,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     if (_source) {
         [rows addObject:@(LCUpdaterTweakManageUpdateCheck)];
+        if (!_updateInfo.available) {
+            [rows addObject:@(LCUpdaterTweakManageUpdateReinstall)];
+        }
+        if (!_item.isSelfPlugin) {
+            [rows addObject:@(LCUpdaterTweakManageUpdateFollow)];
+            [rows addObject:@(LCUpdaterTweakManageUpdateIgnore)];
+        }
     }
     // 1.5.16: every update keeps a backup (last 3); offer the newest one
     // here. The row disappears when there is no backup yet.
@@ -6382,6 +6562,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [rows addObject:@(LCUpdaterTweakManageInfoType)];
         return rows;
     }
+    if (!_item.isTweakLoader && !_item.isSelfPlugin) {
+        [rows addObject:@(LCUpdaterTweakManageInfoEnableSwitch)];
+    }
     if (!_item.isTweakLoader && !_item.isFramework) {
         [rows addObject:@(LCUpdaterTweakManageInfoVersion)];
     }
@@ -6393,7 +6576,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     if (_item.modificationDate) {
         [rows addObject:@(LCUpdaterTweakManageInfoModified)];
     }
-    if (!_item.isTweakLoader) {
+    if (_item.isTweakLoader || _item.isSelfPlugin) {
         [rows addObject:@(LCUpdaterTweakManageInfoState)];
     }
     [rows addObject:@(LCUpdaterTweakManageInfoType)];
@@ -6438,11 +6621,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         case LCUpdaterTweakManageSectionUpdates:
             return (NSInteger)[self updateRows].count;
         case LCUpdaterTweakManageSectionSource:
-            // #34: the official self source is fixed — status row
-            // only, no Edit/Set action.
-            return _item.isSelfPlugin ? 1 : 2;
+            return (NSInteger)[self sourceRows].count;
+        case LCUpdaterTweakManageSectionGitHub:
+            return 4;
         case LCUpdaterTweakManageSectionInfo:
             return (NSInteger)[self infoRows].count;
+        case LCUpdaterTweakManageSectionMore:
+            return (NSInteger)[self moreRows].count;
         case LCUpdaterTweakManageSectionActions:
             return 2;
     }
@@ -6456,6 +6641,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return LCLocalized(@"Update");
         case LCUpdaterTweakManageSectionSource:
             return LCLocalized(@"Update Source");
+        case LCUpdaterTweakManageSectionGitHub:
+            return @"GitHub";
+        case LCUpdaterTweakManageSectionMore:
+            return LCLocalized(@"More");
         case LCUpdaterTweakManageSectionInfo:
             return _item.isFolder ? LCLocalized(@"Folder Info") : LCLocalized(@"Tweak Info");
         case LCUpdaterTweakManageSectionActions:
@@ -6469,6 +6658,25 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     return nil;
 }
 
+- (NSString *)rollbackDetailText {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *version = _latestBackupMetadata[@"version"];
+    NSString *origin = _latestBackupMetadata[@"source"];
+    NSDate *date = _latestBackupMetadata[@"date"];
+    if ([version isKindOfClass:[NSString class]] && version.length) {
+        [parts addObject:version];
+    }
+    if ([origin isKindOfClass:[NSString class]] && origin.length) {
+        [parts addObject:origin];
+    }
+    NSDate *shown = [date isKindOfClass:[NSDate class]]
+        ? date : _latestBackupDate;
+    if (shown) {
+        [parts addObject:LCLocalizedFormat(@"Backed up on %@",
+            LCFormatDateTime(shown))];
+    }
+    return [parts componentsJoinedByString:@" · "];
+}
 - (UITableViewCell *)updateCellForRow:(LCUpdaterTweakManageUpdateRow)row tableView:(UITableView *)tableView {
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-update"];
     if (!cell) {
@@ -6499,12 +6707,45 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         }
         return cell;
     }
+    if (row == LCUpdaterTweakManageUpdateReinstall) {
+        LCUpdaterStyleManageCell(cell, @"arrow.clockwise", [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        cell.accessoryView = nil;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = LCLocalized(@"Reinstall");
+        cell.detailTextLabel.text = _source.installedVersion.length
+            ? LCLocalizedFormat(@"Reinstall %@", _source.installedVersion)
+            : LCLocalized(@"Download and install again from the update source");
+        return cell;
+    }
+    if (row == LCUpdaterTweakManageUpdateFollow ||
+        row == LCUpdaterTweakManageUpdateIgnore) {
+        BOOL followRow = row == LCUpdaterTweakManageUpdateFollow;
+        BOOL active = followRow ? _source.followed : _source.ignored;
+        LCUpdaterStyleManageCell(cell,
+            followRow ? (active ? @"bell.fill" : @"bell")
+                      : (active ? @"eye.slash.fill" : @"eye.slash"),
+            [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        cell.accessoryView = nil;
+        cell.accessoryType = active
+            ? UITableViewCellAccessoryCheckmark
+            : UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = followRow
+            ? LCLocalized(active ? @"Unfollow" : @"Follow")
+            : LCLocalized(active ? @"Restore Updates" : @"Ignore Updates");
+        cell.detailTextLabel.text = followRow
+            ? LCLocalized(@"Always alert me about updates for this tweak")
+            : LCLocalized(@"Hide updates for this tweak from badges and alerts");
+        return cell;
+    }
     if (row == LCUpdaterTweakManageUpdateRollback) {
         // 1.5.16: roll back to the newest pre-update backup.
         LCUpdaterStyleManageCell(cell, @"arrow.uturn.backward", [UIColor systemBlueColor], [UIColor systemBlueColor]);
         cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.textLabel.text = LCLocalized(@"Roll Back to Previous Version");
-        cell.detailTextLabel.text = LCLocalizedFormat(@"Backed up on %@", LCFormatDateTime(_latestBackupDate));
+        cell.detailTextLabel.text = [self rollbackDetailText];
         return cell;
     }
     LCUpdaterStyleManageCell(cell, @"arrow.down.circle", [UIColor systemBlueColor], [UIColor systemBlueColor]);
@@ -6541,10 +6782,109 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
+    if (row == LCUpdaterTweakManageSourceSearchGitHub) {
+        LCUpdaterStyleManageCell(cell, @"magnifyingglass",
+                                 [UIColor systemBlueColor], [UIColor systemBlueColor]);
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = LCLocalized(@"Search GitHub");
+        cell.detailTextLabel.text =
+            LCLocalized(@"Find a repository and bind it as the update source");
+        return cell;
+    }
+    if (row == LCUpdaterTweakManageSourceUnlink) {
+        LCUpdaterStyleManageCell(cell, @"link.badge.minus",
+                                 [UIColor systemRedColor], [UIColor systemRedColor]);
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = LCLocalized(@"Unlink");
+        cell.detailTextLabel.text =
+            LCLocalized(@"Remove the update source binding");
+        return cell;
+    }
     LCUpdaterStyleManageCell(cell, _source ? @"pencil" : @"plus.circle",
                              [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.textLabel.text = _source ? LCLocalized(@"Edit Update Source") : LCLocalized(@"Set Update Source");
     cell.detailTextLabel.text = nil;
+    return cell;
+}
+- (UITableViewCell *)gitHubCellForRow:(LCUpdaterTweakManageGitHubRow)row tableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-github"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"tweak-manage-github"];
+    }
+    NSString *symbol = @"doc.text";
+    NSString *title = nil;
+    switch (row) {
+        case LCUpdaterTweakManageGitHubDescription:
+            symbol = @"text.alignleft";
+            title = LCLocalized(@"Description");
+            break;
+        case LCUpdaterTweakManageGitHubReadme:
+            symbol = @"doc.text";
+            title = @"README";
+            break;
+        case LCUpdaterTweakManageGitHubReleaseNotes:
+            symbol = @"list.bullet.rectangle";
+            title = LCLocalized(@"Release Notes");
+            break;
+        case LCUpdaterTweakManageGitHubVersionHistory:
+            symbol = @"clock.arrow.circlepath";
+            title = LCLocalized(@"Version History");
+            break;
+    }
+    LCUpdaterStyleManageCell(cell, symbol,
+                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.textLabel.text = title;
+    cell.detailTextLabel.text = _source.repo;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    return cell;
+}
+- (UITableViewCell *)moreCellForRow:(LCUpdaterTweakManageMoreRow)row tableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak-manage-more"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"tweak-manage-more"];
+    }
+    NSString *symbol = @"doc.on.doc";
+    NSString *title = nil;
+    NSString *detail = nil;
+    switch (row) {
+        case LCUpdaterTweakManageMoreCopySource: {
+            BOOL github = [_source.kind isEqualToString:@"github"];
+            title = LCLocalized(github ? @"Copy owner/repo" : @"Copy URL");
+            detail = github ? _source.repo : _source.urlString;
+            break;
+        }
+        case LCUpdaterTweakManageMoreCopyPath:
+            title = LCLocalized(@"Copy File Path");
+            detail = _item.relativePath;
+            break;
+        case LCUpdaterTweakManageMoreLogs:
+            symbol = @"doc.plaintext";
+            title = LCLocalized(@"View Logs");
+            detail = nil;
+            break;
+    }
+    LCUpdaterStyleManageCell(cell, symbol,
+                             [UIColor systemBlueColor], [UIColor systemBlueColor]);
+    cell.accessoryView = nil;
+    cell.accessoryType = row == LCUpdaterTweakManageMoreLogs
+        ? UITableViewCellAccessoryDisclosureIndicator
+        : UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.textLabel.text = title;
+    cell.detailTextLabel.text = detail;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     return cell;
 }
 
@@ -6558,6 +6898,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     NSString *title = nil;
     NSString *detail = nil;
     switch (row) {
+        case LCUpdaterTweakManageInfoEnableSwitch:
+            symbol = @"power";
+            title = LCLocalized(@"Enabled");
+            detail = _item.isEnabled
+                ? LCLocalized(@"Enabled") : LCLocalized(@"Disabled");
+            break;
         case LCUpdaterTweakManageInfoVersion:
             symbol = @"tag";
             title = LCLocalized(@"Current Version");
@@ -6602,7 +6948,21 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterStyleManageCell(cell, symbol, [UIColor secondaryLabelColor], [UIColor labelColor]);
     cell.textLabel.text = title;
     cell.detailTextLabel.text = detail;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    if (row == LCUpdaterTweakManageInfoEnableSwitch) {
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.on = _item.isEnabled;
+        toggle.enabled = !_toggleInFlight;
+        toggle.accessibilityLabel = LCLocalizedFormat(
+            @"Enable %@", _item.displayName ?: @"");
+        [toggle addTarget:self action:@selector(enableSwitchChanged:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    } else {
+        cell.accessoryView = nil;
+    }
+    cell.accessoryType = UITableViewCellAccessoryNone;
     return cell;
 }
 
@@ -6630,8 +6990,16 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
             return [self updateCellForRow:(LCUpdaterTweakManageUpdateRow)rows[indexPath.row].integerValue
                                tableView:tableView];
         }
-        case LCUpdaterTweakManageSectionSource:
-            return [self sourceCellForRow:(LCUpdaterTweakManageSourceRow)indexPath.row tableView:tableView];
+        case LCUpdaterTweakManageSectionSource: {
+            NSArray<NSNumber *> *rows = [self sourceRows];
+            return [self sourceCellForRow:(LCUpdaterTweakManageSourceRow)rows[indexPath.row].integerValue tableView:tableView];
+        }
+        case LCUpdaterTweakManageSectionGitHub:
+            return [self gitHubCellForRow:(LCUpdaterTweakManageGitHubRow)indexPath.row tableView:tableView];
+        case LCUpdaterTweakManageSectionMore: {
+            NSArray<NSNumber *> *rows = [self moreRows];
+            return [self moreCellForRow:(LCUpdaterTweakManageMoreRow)rows[indexPath.row].integerValue tableView:tableView];
+        }
         case LCUpdaterTweakManageSectionInfo: {
             NSArray<NSNumber *> *rows = [self infoRows];
             return [self infoCellForRow:(LCUpdaterTweakManageInfoRow)rows[indexPath.row].integerValue
@@ -6655,16 +7023,40 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 [self confirmUpdate];
             } else if (row == LCUpdaterTweakManageUpdateCheck) {
                 [self checkForUpdates];
+            } else if (row == LCUpdaterTweakManageUpdateReinstall) {
+                [self confirmReinstall];
+            } else if (row == LCUpdaterTweakManageUpdateFollow) {
+                [self toggleFollowed];
+            } else if (row == LCUpdaterTweakManageUpdateIgnore) {
+                [self toggleIgnored];
             } else if (row == LCUpdaterTweakManageUpdateRollback) {
                 [self confirmRollback];
             }
             return;
         }
-        case LCUpdaterTweakManageSectionSource:
-            if (indexPath.row == LCUpdaterTweakManageSourceAction) {
+        case LCUpdaterTweakManageSectionSource: {
+            NSArray<NSNumber *> *rows = [self sourceRows];
+            LCUpdaterTweakManageSourceRow row =
+                (LCUpdaterTweakManageSourceRow)rows[indexPath.row].integerValue;
+            if (row == LCUpdaterTweakManageSourceAction) {
                 [self openSourceEditor];
+            } else if (row == LCUpdaterTweakManageSourceSearchGitHub) {
+                [self searchGitHubToBindSource];
+            } else if (row == LCUpdaterTweakManageSourceUnlink) {
+                [self confirmUnlinkSource];
             }
             return;
+        }
+        case LCUpdaterTweakManageSectionGitHub:
+            [self openGitHubDetailForRow:
+                (LCUpdaterTweakManageGitHubRow)indexPath.row];
+            return;
+        case LCUpdaterTweakManageSectionMore: {
+            NSArray<NSNumber *> *rows = [self moreRows];
+            [self handleMoreRow:
+                (LCUpdaterTweakManageMoreRow)rows[indexPath.row].integerValue];
+            return;
+        }
         case LCUpdaterTweakManageSectionInfo:
             return;
         case LCUpdaterTweakManageSectionActions:
@@ -6682,12 +7074,405 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                                         point:(CGPoint)point {
     (void)tableView; (void)point;
     if ([self sectionKind:indexPath.section] != LCUpdaterTweakManageSectionSource ||
-        indexPath.row != LCUpdaterTweakManageSourceStatus) {
+        indexPath.row >= (NSInteger)[self sourceRows].count ||
+        [self sourceRows][indexPath.row].integerValue !=
+            LCUpdaterTweakManageSourceStatus) {
         return nil;
     }
     return LCUpdaterTweakSourceCopyMenu(_source);
 }
 
+- (void)enableSwitchChanged:(UISwitch *)toggle {
+    BOOL enabled = toggle.isOn;
+    LCUpdaterTweakItem *item = _item;
+    if (_toggleInFlight || !item || item.isFolder ||
+        item.isTweakLoader || item.isSelfPlugin ||
+        item.isEnabled == enabled) {
+        [self.tableView reloadData];
+        return;
+    }
+    if (LCUpdaterOperationGuardBusy(
+            LCUpdaterFileGuardKey(item.relativePath))) {
+        [self showAlertWithTitle:LCLocalized(@"Operation Failed")
+            message:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        [self.tableView reloadData];
+        return;
+    }
+    _toggleInFlight = YES;
+    [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    void (^perform)(void) = ^{
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL ok = [[LCUpdaterTweakManager sharedManager]
+                setItem:item enabled:enabled error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterTweakManageViewController *controller =
+                    weakSelf;
+                if (!controller) {
+                    return;
+                }
+                controller->_toggleInFlight = NO;
+                if (!ok) {
+                    [controller showError:error];
+                    [controller refreshFromDisk];
+                    return;
+                }
+                LCUpdaterNotifyHaptic(YES);
+                [controller notifyChange];
+                [controller refreshFromDiskWithCompletion:^{
+                    LCUpdaterTweakManageViewController *page =
+                        weakSelf;
+                    if (!page) {
+                        return;
+                    }
+                    NSString *message = enabled
+                        ? LCLocalizedFormat(@"Enabled %@.", item.displayName)
+                        : LCLocalizedFormat(@"Disabled %@.", item.displayName);
+                    if (!LCUpdaterShowRestartPrompt(page, message)) {
+                        LCUpdaterShowToastOnController(page, message,
+                            LCUpdaterToastStyleSuccess);
+                    }
+                }];
+            });
+        });
+    };
+    if (enabled) {
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSArray<LCUpdaterTweakConflict *> *conflicts =
+                LCUpdaterConflictsForEnablingItems(@[item]);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterTweakManageViewController *controller =
+                    weakSelf;
+                if (!controller) {
+                    return;
+                }
+                if (conflicts.count) {
+                    LCUpdaterConfirmEnableDespiteConflicts(
+                        controller, conflicts, perform, ^{
+                        LCUpdaterTweakManageViewController *page =
+                            weakSelf;
+                        if (page) {
+                            page->_toggleInFlight = NO;
+                            [page.tableView reloadData];
+                        }
+                    });
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)(35 * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        LCUpdaterTweakManageViewController *page =
+                            weakSelf;
+                        if (page && page->_toggleInFlight) {
+                            page->_toggleInFlight = NO;
+                            [page.tableView reloadData];
+                        }
+                    });
+                    return;
+                }
+                perform();
+            });
+        });
+        return;
+    }
+    perform();
+}
+- (void)saveFollowIgnore {
+    if (!_source || _item.isSelfPlugin) {
+        return;
+    }
+    [[LCUpdaterTweakManager sharedManager]
+        saveSource:_source forRelativePath:_item.relativePath];
+    [self.tableView reloadData];
+    [self notifyChange];
+}
+- (void)toggleFollowed {
+    if (!_source) {
+        return;
+    }
+    _source.followed = !_source.followed;
+    if (_source.followed) {
+        _source.ignored = NO;
+    }
+    LCUpdaterLightHaptic();
+    [self saveFollowIgnore];
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(_source.followed ? @"Following" : @"Unfollowed"),
+        LCUpdaterToastStyleSuccess);
+}
+- (void)toggleIgnored {
+    if (!_source) {
+        return;
+    }
+    _source.ignored = !_source.ignored;
+    if (_source.ignored) {
+        _source.followed = NO;
+    }
+    LCUpdaterLightHaptic();
+    [self saveFollowIgnore];
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(_source.ignored ? @"Ignored" : @"Restored"),
+        LCUpdaterToastStyleSuccess);
+}
+- (void)confirmUnlinkSource {
+    if (!_source || _item.isSelfPlugin) {
+        return;
+    }
+    LCUpdaterTweakItem *item = _item;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Unlink")
+        message:LCLocalizedFormat(
+            @"Remove the update source binding for %@? The tweak file stays.",
+            item.displayName)
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Cancel")
+                  style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Unlink")
+                  style:UIAlertActionStyleDestructive
+                handler:^(__unused UIAlertAction *action) {
+        [[LCUpdaterTweakManager sharedManager]
+            removeSourceForRelativePath:item.relativePath];
+        [[LCUpdaterTweakManager sharedManager]
+            discardCachedUpdateResultsForRelativePath:
+                item.relativePath];
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        LCUpdaterNotifyHaptic(YES);
+        [controller notifyChange];
+        [controller refreshFromDisk];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Unlinked"), LCUpdaterToastStyleSuccess);
+    }]];
+    LCUpdaterPresentFromHost(self, alert);
+}
+- (void)searchGitHubToBindSource {
+    if (_searchingGitHub || _item.isSelfPlugin) {
+        return;
+    }
+    UIAlertController *prompt = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Search GitHub")
+        message:LCLocalized(
+            @"Keyword, owner/repo, or leave empty to browse")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [prompt addTextFieldWithConfigurationHandler:
+        ^(UITextField *textField) {
+        textField.placeholder = _item.displayName;
+        textField.autocapitalizationType =
+            UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [prompt addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Cancel")
+                  style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [prompt addAction:[UIAlertAction
+        actionWithTitle:LCLocalized(@"Search GitHub")
+                  style:UIAlertActionStyleDefault
+                handler:^(__unused UIAlertAction *action) {
+        NSString *input = [prompt.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [weakSelf runGitHubSearchToBindWithInput:
+            input.length ? input : weakSelf->_item.displayName];
+    }]];
+    LCUpdaterPresentFromHost(self, prompt);
+}
+- (void)runGitHubSearchToBindWithInput:(NSString *)input {
+    if (_searchingGitHub) {
+        return;
+    }
+    _searchingGitHub = YES;
+    UIViewController *wait = LCUpdaterMakeWaitingCard(
+        LCLocalized(@"Search GitHub"), LCLocalized(@"Searching GitHub…"));
+    if (!LCUpdaterBeginWaitingOperation(@"tweak-manage-search-github", wait)) {
+        _searchingGitHub = NO;
+        [self showAlertWithTitle:LCLocalized(@"Operation Failed")
+            message:LCLocalized(@"Another operation is in progress. Please try again later.")];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    LCUpdaterPresentWaitingAlert(self, wait, ^{
+        [[LCUpdaterService sharedService]
+            searchGitHubTweakCandidatesForInput:input
+            completion:^(NSArray<LCUpdaterGitHubCandidate *> *candidates,
+                         NSError *error) {
+            LCUpdaterTweakManageViewController *controller = weakSelf;
+            if (!controller) {
+                LCUpdaterDismissWaitingAlert(wait, nil);
+                return;
+            }
+            controller->_searchingGitHub = NO;
+            LCUpdaterDismissWaitingAlert(wait, ^{
+                if (error) {
+                    [controller showError:error];
+                    return;
+                }
+                if (!candidates.count) {
+                    LCUpdaterShowToastOnController(controller,
+                        LCLocalized(@"No tweak found. Paste owner/repo or check Recommended."),
+                        LCUpdaterToastStyleInfo);
+                    return;
+                }
+                NSMutableArray<NSString *> *titles =
+                    [NSMutableArray array];
+                for (LCUpdaterGitHubCandidate *candidate in candidates) {
+                    NSMutableArray<NSString *> *lines =
+                        [NSMutableArray arrayWithObject:candidate.fullName];
+                    if (candidate.repoDescription.length) {
+                        [lines addObject:candidate.repoDescription];
+                    }
+                    [lines addObject:[NSString stringWithFormat:
+                        @"★ %ld", (long)candidate.stars]];
+                    [titles addObject:
+                        [lines componentsJoinedByString:@"\n"]];
+                }
+                LCUpdaterPushChoiceWhenFree(controller,
+                    LCLocalized(@"Search GitHub"), titles,
+                    ^(NSInteger index) {
+                    LCUpdaterTweakManageViewController *host = weakSelf;
+                    if (host && index >= 0 &&
+                        index < (NSInteger)candidates.count) {
+                        [host openSourceEditorWithPresetRepo:
+                            candidates[(NSUInteger)index].fullName];
+                    }
+                });
+            });
+        }];
+    }, ^{
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (controller) {
+            controller->_searchingGitHub = NO;
+        }
+    });
+}
+- (void)openSourceEditorWithPresetRepo:(NSString *)repo {
+    if (_item.isSelfPlugin) {
+        return;
+    }
+    LCUpdaterTweakSourceViewController *page =
+        [[LCUpdaterTweakSourceViewController alloc]
+            initWithItem:_item presetKind:@"github"
+              presetURL:nil presetRepo:repo];
+    __weak typeof(self) weakSelf = self;
+    page.onSaved = ^{
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        [[LCUpdaterTweakManager sharedManager]
+            discardCachedUpdateResultsForRelativePath:
+                controller->_item.relativePath];
+        [controller notifyChange];
+        [controller refreshFromDiskWithCompletion:^{
+            [weakSelf checkForUpdates];
+        }];
+    };
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:page];
+    LCUpdaterPresentFromHost(self, nav);
+}
+- (void)openGitHubDetailForRow:(LCUpdaterTweakManageGitHubRow)row {
+    if (![self isGitHubSource]) {
+        return;
+    }
+    LCUpdaterRecommendedDetailViewController *page =
+        [[LCUpdaterRecommendedDetailViewController alloc]
+            initWithRepo:_source.repo
+             description:LCLocalized(@"No description available.")
+               installed:YES
+               onInstall:nil];
+    page.showsInstallAction = NO;
+    switch (row) {
+        case LCUpdaterTweakManageGitHubDescription:
+            page.initialSectionKind = LCRecommendedSectionDescription;
+            break;
+        case LCUpdaterTweakManageGitHubReadme:
+            page.initialSectionKind = LCRecommendedSectionReadme;
+            break;
+        case LCUpdaterTweakManageGitHubReleaseNotes:
+        case LCUpdaterTweakManageGitHubVersionHistory:
+            page.initialSectionKind = LCRecommendedSectionReleases;
+            break;
+    }
+    [self.navigationController pushViewController:page animated:YES];
+}
+- (void)handleMoreRow:(LCUpdaterTweakManageMoreRow)row {
+    switch (row) {
+        case LCUpdaterTweakManageMoreCopySource: {
+            BOOL github = [_source.kind isEqualToString:@"github"];
+            NSString *value = github ? _source.repo : _source.urlString;
+            if (value.length) {
+                [UIPasteboard generalPasteboard].string = value;
+                LCUpdaterShowToastOnController(self,
+                    LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
+            }
+            break;
+        }
+        case LCUpdaterTweakManageMoreCopyPath:
+            if (_item.relativePath.length) {
+                [UIPasteboard generalPasteboard].string =
+                    _item.relativePath;
+                LCUpdaterShowToastOnController(self,
+                    LCLocalized(@"Copied"), LCUpdaterToastStyleSuccess);
+            }
+            break;
+        case LCUpdaterTweakManageMoreLogs: {
+            LCUpdaterLogViewController *logs =
+                [[LCUpdaterLogViewController alloc] init];
+            [self.navigationController pushViewController:logs
+                                                 animated:YES];
+            break;
+        }
+    }
+}
+- (void)confirmReinstall {
+    if (!_source || _checking) {
+        return;
+    }
+    if (_updateInfo && !_updateInfo.available) {
+        [self confirmInstallWithInfo:_updateInfo reinstall:YES];
+        return;
+    }
+    // No check result yet: check first, then reinstall
+    // whatever the source currently offers.
+    _checking = YES;
+    [self.tableView reloadData];
+    LCUpdaterTweakItem *item = _item;
+    __weak typeof(self) weakSelf = self;
+    [[LCUpdaterTweakManager sharedManager]
+        checkUpdateForItem:item
+        completion:^(LCUpdaterTweakUpdateInfo *info, NSError *error) {
+        LCUpdaterTweakManageViewController *controller = weakSelf;
+        if (info && !error) {
+            [[LCUpdaterTweakManager sharedManager]
+                storeUpdateResult:info
+                forRelativePath:item.relativePath];
+        }
+        if (!controller) {
+            return;
+        }
+        controller->_checking = NO;
+        [controller refreshFromDiskWithCompletion:^{
+            LCUpdaterTweakManageViewController *page = weakSelf;
+            if (!page) {
+                return;
+            }
+            if (error || !info) {
+                [page showError:error];
+                return;
+            }
+            [page confirmInstallWithInfo:info reinstall:YES];
+        }];
+    }];
+}
 - (void)notifyChange {
     if (_onChange) {
         _onChange();
@@ -6798,8 +7583,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 }
 
 - (void)confirmUpdate {
-    LCUpdaterTweakUpdateInfo *info = _updateInfo;
-    if (!info || !info.available) {
+    [self confirmInstallWithInfo:_updateInfo reinstall:NO];
+}
+- (void)confirmInstallWithInfo:(LCUpdaterTweakUpdateInfo *)info
+                     reinstall:(BOOL)reinstall {
+    if (!info || (!info.available && !reinstall)) {
         return;
     }
     LCUpdaterTweakItem *item = _item;
@@ -6848,9 +7636,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         sheet.notesRawText = info.notes;
         sheet.backupStatus = LCLocalized(
             @"Backup: current version will be backed up before updating");
-        sheet.footnote = info.unknownInstalled
+        sheet.footnote = reinstall
+            ? LCLocalized(@"The current version will be downloaded and installed again.")
+            : info.unknownInstalled
             ? LCLocalized(@"Current version is unknown; the latest version will be installed.") : nil;
-        sheet.confirmTitle = LCLocalized(@"Update");
+        sheet.confirmTitle = LCLocalized(reinstall ? @"Reinstall" : @"Update");
         sheet.iconImage = LCUpdaterTweakSymbol(item);
         sheet.placeholderSymbol = @"puzzlepiece";
         sheet.onCancel = ^{
@@ -6942,8 +7732,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     LCUpdaterTweakItem *item = _item;
     NSString *dateLabel = LCFormatDateTime(_latestBackupDate);
+    NSString *detail = [self rollbackDetailText];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Roll Back Tweak")
-                                                                   message:LCLocalizedFormat(@"This will restore the backup from %@. The current version will be backed up first, so you can roll back again afterwards.", dateLabel)
+                                                                   message:[NSString stringWithFormat:@"%@\n\n%@",
+        detail.length ? detail : dateLabel,
+        LCLocalizedFormat(@"This will restore the backup from %@. The current version will be backed up first, so you can roll back again afterwards.", dateLabel)]
                                                             preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel")
@@ -7200,8 +7993,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [UIColor labelColor];
     UISheetPresentationController *sheet =
         self.navigationController.sheetPresentationController;
-    sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
-                      UISheetPresentationControllerDetent.largeDetent];
+    // Large first: medium clipped the asset/preview
+    // rows and the Save row sat under the fold.
+    sheet.detents = @[UISheetPresentationControllerDetent.largeDetent,
+                      UISheetPresentationControllerDetent.mediumDetent];
     sheet.prefersGrabberVisible = YES;
 }
 - (void)viewDidAppear:(BOOL)animated {
