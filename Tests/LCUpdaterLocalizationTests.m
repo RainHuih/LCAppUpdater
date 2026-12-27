@@ -68,7 +68,7 @@ int main(void) {
         CHECK([LCLocalized(@"The purged cloud copy is in use, but an older cloud copy could not be deleted and may still contain the translation API keys you removed. Delete the older LCAppUpdater sync Gist in GitHub; Cloud Sync will keep retrying the deletion.")
                   hasPrefix:@"已清除翻译设置"],
               "purge old-copy warning Chinese");
-        CHECK([LCLocalized(@"Multiple cloud sync copies were found. This device keeps using its current copy and has not deleted the others, which may include a public copy. Delete the other LCAppUpdater sync Gists in GitHub, or change the sync password, reset, or delete the cloud copy to remove them.")
+        CHECK([LCLocalized(@"Multiple cloud sync copies were found. This device keeps using its current copy and has not deleted the others, which may include a public copy. Enable Cloud Sync again with your sync password to merge them, delete the other LCAppUpdater sync Gists in GitHub, or change the sync password, reset, or delete the cloud copy to remove them.")
                   hasPrefix:@"发现多个云同步副本"],
               "duplicate kept-current warning Chinese");
         // Foreign English system text must not leak into Chinese UI.
