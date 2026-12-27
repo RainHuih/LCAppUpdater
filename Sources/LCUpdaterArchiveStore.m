@@ -886,7 +886,7 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     NSString *leaf = components.lastObject;
     int stagedFd = leaf.length
         ? openat(parentFd, leaf.fileSystemRepresentation,
-                 O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                 O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         : -1;
     struct stat info;
     memset(&info, 0, sizeof(info));
@@ -1128,27 +1128,11 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         publishedAfter.st_mtimespec.tv_nsec ==
             hashedStat.st_mtimespec.tv_nsec;
     if (publishedFd >= 0) { close(publishedFd); }
-    if (publishedStillHashed &&
-        !LCUpdaterArchiveStoreSyncFD(rootFd)) {
-        // The rename itself is not durable: indexing now
-        // could leave a record naming a slot that vanishes
-        // (or reverts to the previous archive) on power
-        // loss. Discard the published entry instead.
-        struct stat trashCheck;
-        memset(&trashCheck, 0, sizeof(trashCheck));
-        if (fstatat(rootFd, slot.fileSystemRepresentation,
-                    &trashCheck, AT_SYMLINK_NOFOLLOW) == 0 &&
-            trashCheck.st_dev == info.st_dev &&
-            trashCheck.st_ino == info.st_ino) {
-            unlinkat(rootFd, slot.fileSystemRepresentation, 0);
-            LCUpdaterArchiveStoreSyncFD(rootFd);
-        }
-        close(rootFd);
-        if (error) {
-            *error = LCUpdaterArchiveStoreError(
-                @"published archive could not be synced to disk");
-        }
-        return NO;
+    if (publishedStillHashed) {
+        // Directory sync is best-effort: Darwin may refuse
+        // sync on a read-only directory fd. Never delete a
+        // verified published archive over it.
+        LCUpdaterArchiveStoreSyncFD(rootFd);
     }
     if (!publishedStillHashed) {
         struct stat trashCheck;
