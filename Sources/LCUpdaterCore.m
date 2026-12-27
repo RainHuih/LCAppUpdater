@@ -13,6 +13,11 @@
 #import "LCUpdaterTweaks.h"
 #import "LCUpdaterEntry.h"
 #import "LCUpdaterGistSync.h"
+#import "LCUpdaterLocalization.h"
+#import "LCUpdaterUIAddOnsPolicy.h"
+#import "LCUpdaterFileHashPolicy.h"
+#import <dlfcn.h>
+#import <sys/stat.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -453,6 +458,136 @@ NSString *LCUpdaterHomePath(void) {
 // inside a guest are no-ops, and _started makes repeats
 // free. Legacy cleanup runs once, on the first attempt
 // that sees the host UI.
+
+// #39 follow-up: LiveContainer 3.8.17+ loads host UI
+// plugins only from Tweaks/UIAddOns. Copy ourselves there
+// on host start so upgrading LiveContainer needs no manual
+// file move. Best-effort on a utility queue; failure logs
+// and never blocks startup. A .disabled copy means the
+// user turned us off in the host manager: never resurrect.
+static void LCAppUpdaterMigrateToUIAddOns(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_UTILITY, 0), ^{
+            Dl_info info;
+            if (!dladdr((const void *)LCUpdaterIsHostUI,
+                        &info) || !info.dli_fname) {
+                LCUpdaterLog(@"UIAddOns migration skipped: "
+                             @"no self path");
+                return;
+            }
+            NSString *selfPath =
+                [NSString stringWithUTF8String:info.dli_fname];
+            struct stat selfStat;
+            if (lstat(selfPath.fileSystemRepresentation,
+                      &selfStat) != 0 ||
+                !S_ISREG(selfStat.st_mode)) {
+                LCUpdaterLog(@"UIAddOns migration skipped: "
+                             @"self not a regular file");
+                return;
+            }
+            NSMutableArray<NSString *> *roots =
+                [NSMutableArray arrayWithObject:
+                    [LCUpdaterHomePath()
+                        stringByAppendingPathComponent:
+                            @"Documents/Tweaks"]];
+            NSString *group = LCUpdaterAppGroupPath();
+            if (group.length) {
+                [roots addObject:[group
+                    stringByAppendingPathComponent:
+                        @"LiveContainer/Tweaks"]];
+            }
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSString *root in roots) {
+                NSString *target =
+                    LCUpdaterUIAddOnsTargetPath(root);
+                NSString *disabled = [target
+                    stringByAppendingString:@".disabled"];
+                BOOL disabledExists =
+                    [fm fileExistsAtPath:disabled];
+                BOOL targetExists =
+                    [fm fileExistsAtPath:target];
+                BOOL identical = NO;
+                if (targetExists && !disabledExists) {
+                    NSString *selfSHA =
+                        LCSHA256HexOfFileAtPath(selfPath);
+                    NSString *targetSHA =
+                        LCSHA256HexOfFileAtPath(target);
+                    identical = selfSHA.length &&
+                        [selfSHA isEqualToString:targetSHA];
+                }
+                LCUpdaterUIAddOnsMigrationAction action =
+                    LCUpdaterUIAddOnsMigrationDecision(
+                        selfPath, root, disabledExists,
+                        targetExists, identical);
+                if (action != LCUpdaterUIAddOnsMigrationCopy) {
+                    LCUpdaterLog(
+                        @"UIAddOns migration skipped "
+                        @"action=%ld root=%@",
+                        (long)action, root.lastPathComponent);
+                    continue;
+                }
+                NSError *error = nil;
+                NSString *dir =
+                    target.stringByDeletingLastPathComponent;
+                if (![fm createDirectoryAtPath:dir
+                   withIntermediateDirectories:YES
+                                    attributes:nil
+                                         error:&error]) {
+                    LCUpdaterLog(
+                        @"UIAddOns migration failed: "
+                        @"mkdir %@", error);
+                    continue;
+                }
+                BOOL ok = LCUpdaterAtomicCopyFile(selfPath,
+                                                  target);
+                LCUpdaterLog(@"UIAddOns migration %@ -> %@",
+                             ok ? @"copied" : @"failed",
+                             target);
+            }
+        });
+    });
+}
+
+// Official host tab API (LiveContainer 3.8.17+,
+// LCUITweakHelper registerTabBarItem:...). Resolved
+// dynamically: older LiveContainer has no such class and
+// keeps the Sources overlay. Registration timing vs the
+// host reading tabBarItems is unverified on device, so
+// the overlay stays as fallback for now (possible double
+// entry on new LC until device-verified; suppressing the
+// overlay without proof the tab appeared risks no entry).
+static void LCAppUpdaterRegisterHostTab(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class helper = objc_getClass("LCUITweakHelper");
+        SEL sel = NSSelectorFromString(
+            @"registerTabBarItem:tag:tabBarText:"
+            @"tabBarSystemImage:");
+        if (!helper || ![helper respondsToSelector:sel]) {
+            LCUpdaterLog(@"Host tab API unavailable, "
+                         @"overlay only");
+            return;
+        }
+        UIViewController * (^builder)(void) = ^{
+            return [[LCUpdaterUI sharedUI]
+                makeManagerViewController];
+        };
+        @try {
+            ((void (*)(id, SEL, id, id, id, id))objc_msgSend)(
+                helper, sel, builder, @"lcappupdater",
+                LCLocalized(@"Update"),
+                @"arrow.down.circle.fill");
+            LCUpdaterLog(@"Host tab registered "
+                         @"tag=lcappupdater");
+        } @catch (NSException *exception) {
+            LCUpdaterLog(@"Host tab registration failed: %@",
+                         exception);
+        }
+    });
+}
+
 static void LCAppUpdaterAttemptStart(void) {
     static BOOL cleanupDone = NO;
     if (!LCUpdaterIsHostUI()) {
@@ -468,6 +603,8 @@ static void LCAppUpdaterAttemptStart(void) {
         LCUpdaterEntryModeMigrateIfNeeded();
         LCUpdaterClearStaleEntrySelection();
         LCUpdaterRemoveLegacyEntryApp();
+        LCAppUpdaterMigrateToUIAddOns();
+        LCAppUpdaterRegisterHostTab();
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!LCUpdaterIsHostUI()) {

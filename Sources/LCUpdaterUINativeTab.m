@@ -6176,6 +6176,16 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
 }
 
+// Host official tab API entry: same native container the
+// overlay embeds, built fresh per builder call. The host
+// owns the tab; pages embed on first appear.
+- (UIViewController *)makeManagerViewController {
+    LCUpdaterNativeTabViewController *container =
+        [self makeNativeTabContainer];
+    _nativeTabContainer = container;
+    return container;
+}
+
 - (void)presentManager {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{

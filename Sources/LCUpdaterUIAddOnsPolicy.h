@@ -1,0 +1,58 @@
+// LCAppUpdater — UIAddOns migration decisions (Foundation
+// only, host-testable). LiveContainer 3.8.17+ loads host UI
+// plugins only from Documents/Tweaks/UIAddOns (#39); the
+// plugin copies itself there from the legacy Tweaks root so
+// upgrading LiveContainer needs no manual file move.
+// Copyright (c) 2026 LCAppUpdater contributors. MIT License.
+
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, LCUpdaterUIAddOnsMigrationAction) {
+    /// Self already loads from UIAddOns; nothing to do.
+    LCUpdaterUIAddOnsMigrationSkipAlreadyThere,
+    /// Self is not under a Tweaks root we own; do not copy
+    /// arbitrary loaded images into host plugin storage.
+    LCUpdaterUIAddOnsMigrationSkipOutsideTweaks,
+    /// LCAppUpdater.dylib.disabled exists in UIAddOns: the
+    /// user turned the plugin off in the host manager.
+    /// Never resurrect it.
+    LCUpdaterUIAddOnsMigrationSkipDisabled,
+    /// UIAddOns copy already byte-identical (same SHA).
+    LCUpdaterUIAddOnsMigrationSkipIdentical,
+    /// Copy (or overwrite a stale copy) into UIAddOns.
+    LCUpdaterUIAddOnsMigrationCopy,
+};
+
+/// YES when path sits directly in <root>/UIAddOns.
+FOUNDATION_EXPORT BOOL LCUpdaterPathIsInUIAddOns(
+    NSString * _Nullable path, NSString * _Nullable tweaksRoot);
+
+/// <root>/UIAddOns/LCAppUpdater.dylib, or nil without root.
+FOUNDATION_EXPORT NSString * _Nullable
+LCUpdaterUIAddOnsTargetPath(NSString * _Nullable tweaksRoot);
+
+/// The other copy location for self-update sync: root copy
+/// <-> UIAddOns copy. Nil when destination is neither
+/// (renamed variant, subfolder, outside the root).
+FOUNDATION_EXPORT NSString * _Nullable
+LCUpdaterUIAddOnsSiblingPath(NSString * _Nullable destination,
+                            NSString * _Nullable tweaksRoot);
+
+FOUNDATION_EXPORT LCUpdaterUIAddOnsMigrationAction
+LCUpdaterUIAddOnsMigrationDecision(
+    NSString * _Nullable selfPath,
+    NSString * _Nullable tweaksRoot,
+    BOOL disabledCopyExists,
+    BOOL targetExists,
+    BOOL targetIdentical);
+
+/// Atomic copy: temp file in the destination directory,
+/// fsync, rename over the destination, fsync directory.
+/// Destination symlink is replaced, never followed.
+/// NO on any failure (temp cleaned up).
+FOUNDATION_EXPORT BOOL LCUpdaterAtomicCopyFile(
+    NSString *source, NSString *destination);
+
+NS_ASSUME_NONNULL_END

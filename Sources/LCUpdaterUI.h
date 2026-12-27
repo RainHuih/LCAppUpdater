@@ -20,6 +20,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)sourcesOverlayAttached;
 - (void)updateBadgeWithSnapshot:(nullable LCUpdaterSnapshot *)snapshot;
 - (void)presentManager;
+/// Fresh manager container for the host's official tab API
+/// (LCUITweakHelper registerTabBarItem, LiveContainer
+/// 3.8.17+). Embeds its pages on first appear like the
+/// overlay container.
+- (UIViewController *)makeManagerViewController;
 /// Close from a plugin root page: dismiss the fallback sheet,
 /// or switch back to the previous LiveContainer tab when the plugin
 /// is embedded in the Sources overlay container.

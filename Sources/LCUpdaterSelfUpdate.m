@@ -9,6 +9,7 @@
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterLog.h"
 #import "LCUpdaterFileHashPolicy.h"
+#import "LCUpdaterUIAddOnsPolicy.h"
 #import "LCUpdaterModel.h"
 #import "LCUpdaterReleaseSelection.h"
 #import "LCUpdaterService.h"
@@ -3106,6 +3107,59 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                     destination.stringByDeletingLastPathComponent,
                     YES);
             if (synced) {
+                // Dual-copy sync (#39): the signed destination
+                // is authoritative; mirror it to the sibling
+                // location (Tweaks root <-> UIAddOns) so a
+                // stale copy never loads after a LiveContainer
+                // upgrade/downgrade. Copy of the signed file,
+                // no second signing pass. A .disabled sibling
+                // is the user's off switch: never resurrect.
+                // A missing root sibling is not created (new
+                // LC loads UIAddOns only); a missing UIAddOns
+                // sibling is created (pre-upgrade migration).
+                if ([destination.lastPathComponent
+                        isEqualToString:@"LCAppUpdater.dylib"]) {
+                    NSString *parent = destination
+                        .stringByDeletingLastPathComponent;
+                    NSString *root =
+                        [parent.lastPathComponent
+                            isEqualToString:@"UIAddOns"]
+                        ? parent.stringByDeletingLastPathComponent
+                        : parent;
+                    NSString *sibling =
+                        LCUpdaterUIAddOnsSiblingPath(destination,
+                                                    root);
+                    if (sibling.length) {
+                        NSString *disabled = [sibling
+                            stringByAppendingString:@".disabled"];
+                        BOOL siblingExists =
+                            [fm fileExistsAtPath:sibling];
+                        BOOL siblingIsUIAddOns =
+                            LCUpdaterPathIsInUIAddOns(sibling,
+                                                      root);
+                        if ([fm fileExistsAtPath:disabled]) {
+                            LCUpdaterLog(
+                                @"Self-update sibling sync "
+                                @"skipped: disabled copy");
+                        } else if (siblingExists ||
+                                   siblingIsUIAddOns) {
+                            [fm createDirectoryAtPath:
+                                sibling
+                                    .stringByDeletingLastPathComponent
+                                withIntermediateDirectories:YES
+                                                 attributes:nil
+                                                      error:nil];
+                            BOOL mirrored =
+                                LCUpdaterAtomicCopyFile(
+                                    destination, sibling);
+                            LCUpdaterLog(
+                                @"Self-update sibling sync %@ "
+                                @"-> %@",
+                                mirrored ? @"copied" : @"failed",
+                                sibling);
+                        }
+                    }
+                }
                 [fm removeItemAtPath:backup error:nil];
                 completion(YES, successMessage, needsRestart);
                 return;
