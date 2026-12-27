@@ -1246,6 +1246,203 @@ static void TestDroppedDecisionAndPendingCleanup(void) {
           "stranded set without stored copy does not act");
 }
 
+static void TestReviewFixes20261227(void) {
+    // Proxy-embedded credentials: every authority is scanned,
+    // and percent-decoded parameter values are rescanned.
+    for (NSString *url in @[
+             @"https://proxy.example/https://user:pass@host.example/feed.json",
+             @"https://proxy.example/http://token@host.example/feed.json",
+             @"https://example.com/feed.json?next=https%3A%2F%2Fuser%3Apass%40host.example%2Ffeed.json",
+             @"https://example.com/feed.json?next=%2F%2Fuser%3Apass%40host.example%2Ffeed.json",
+             @"https://example.com/feed.json?next=https://host.example/feed.json%3Ftoken%3Dsecret",
+             @"https%3A%2F%2Fuser%3Apass%40host.example%2Ffeed.json",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"source", @"s1", kSyncTestNow, @"device-a",
+                  @{@"url" : url})) == nil,
+              ([[NSString stringWithFormat:
+                    @"embedded credential URL rejected: %@", url]
+                  UTF8String]));
+    }
+    // Innocent proxy / redirect spellings stay allowed: only
+    // the credential inside an embedded URL is rejected.
+    for (NSString *url in @[
+             @"https://proxy.example/https://host.example/feed.json",
+             @"https://example.com/feed.json?next=https%3A%2F%2Fhost.example%2Ffeed.json",
+             @"https://example.com/feed.json?next=https://host.example/feed.json",
+             @"https://example.com/@user/feed.json",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"source", @"s1", kSyncTestNow, @"device-a",
+                  @{@"url" : url})) != nil,
+              ([[NSString stringWithFormat:
+                    @"innocent embedded URL allowed: %@", url]
+                  UTF8String]));
+    }
+
+    // Sensitive-key value/data/code suffixes strip, without
+    // hurting author/path-style innocent names.
+    NSDictionary *suffixDirty = Entry(
+        @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+        @{@"kind" : @"direct",
+          @"url" : @"https://example.com/t.dylib",
+          @"authValue" : @"secret", @"bearerValue" : @"secret",
+          @"sessionData" : @"secret", @"jwtValue" : @"secret",
+          @"otpCode" : @"secret", @"pinCode" : @"secret",
+          @"author" : @"kept", @"authorValue" : @"kept",
+          @"path" : @"kept"});
+    NSDictionary *clean = LCUpdaterSyncSanitizedEntry(suffixDirty);
+    CHECK(clean != nil, "suffix-sensitive entry sanitizes");
+    for (NSString *field in @[
+             @"authValue", @"bearerValue", @"sessionData",
+             @"jwtValue", @"otpCode", @"pinCode",
+         ]) {
+        CHECK(clean[@"value"][field] == nil,
+              ([[NSString stringWithFormat:@"%@ stripped", field]
+                  UTF8String]));
+    }
+    CHECK([clean[@"value"][@"author"] isEqualToString:@"kept"] &&
+              [clean[@"value"][@"authorValue"]
+                  isEqualToString:@"kept"] &&
+              [clean[@"value"][@"path"] isEqualToString:@"kept"],
+          "author/authorValue/path not stripped by suffix rule");
+
+    // GitHub tweakSource repo is one owner/repo string with
+    // GitHub's charset; traversal and URL forms are rejected.
+    for (NSString *repo in @[
+             @"../../gists", @"owner/repo/extra",
+             @"https://github.com/owner/repo", @"owner/re po",
+             @"../repo", @"owner/..", @"owner", @"/repo",
+             @"owner/",
+         ]) {
+        CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+                  @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+                  @{@"kind" : @"github", @"repo" : repo})) == nil,
+              ([[NSString stringWithFormat:
+                    @"tweak repo rejected: %@", repo] UTF8String]));
+    }
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+              @{@"kind" : @"github",
+                @"repo" : @"RainHuih/LCAppUpdater"})) != nil,
+          "tweak repo owner/repo allowed");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"tweakSource", @"t1", kSyncTestNow, @"device-a",
+              @{@"kind" : @"github", @"repo" : @"o/my.repo"})) != nil,
+          "tweak repo with dot allowed");
+
+    // Purge stamp is capped like every collect stamp.
+    long long cap = kSyncTestNow + (long long)LCUpdaterSyncMaxClockSkew;
+    CHECK(LCUpdaterSyncPurgeStamp(cap + 100000, kSyncTestNow) == cap,
+          "far-future purge stamp capped");
+    CHECK(LCUpdaterSyncPurgeStamp(kSyncTestNow - 60, kSyncTestNow) ==
+              kSyncTestNow - 60,
+          "past purge stamp unchanged");
+
+    // Order recollect convergence: subset, superset and
+    // drop+append all converge; reordering common ids does not.
+    NSDictionary *mergedOrder =
+        @{@"json" : @[ @"s1", @"s2", @"s3" ], @"repos" : @[ @"r1" ]};
+    CHECK(LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder,
+              @{@"json" : @[ @"s1", @"s3" ], @"repos" : @[ @"r1" ]}),
+          "order recollected subset converges");
+    CHECK(LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder,
+              @{@"json" : @[ @"s1", @"s2", @"s3", @"s4" ],
+                @"repos" : @[ @"r1", @"r2" ]}),
+          "order recollected superset converges");
+    CHECK(LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder,
+              @{@"json" : @[ @"s1", @"s3", @"s9" ],
+                @"repos" : @[]}),
+          "order recollected drop+append converges");
+    CHECK(!LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder,
+              @{@"json" : @[ @"s3", @"s1" ], @"repos" : @[ @"r1" ]}),
+          "order recollected reorder does not converge");
+    CHECK(!LCUpdaterSyncOrderRecollectConverges(
+              mergedOrder, @{@"json" : @[ @1 ]}),
+          "order recollected malformed list does not converge");
+    CHECK(!LCUpdaterSyncOrderRecollectConverges(nil, mergedOrder),
+          "order converge needs both values");
+
+    // Defaults bool guard: only NSNumber/NSString answer.
+    CHECK(LCUpdaterSyncSafeBoolValue(@YES, NO), "safe bool NSNumber");
+    CHECK(!LCUpdaterSyncSafeBoolValue(@NO, YES),
+          "safe bool NSNumber NO beats fallback");
+    CHECK(LCUpdaterSyncSafeBoolValue(@"yes", NO),
+          "safe bool NSString");
+    CHECK(LCUpdaterSyncSafeBoolValue(@[ @YES ], YES),
+          "safe bool array falls back");
+    CHECK(!LCUpdaterSyncSafeBoolValue(@{@"x" : @YES}, NO),
+          "safe bool dictionary falls back");
+    CHECK(LCUpdaterSyncSafeBoolValue(nil, YES),
+          "safe bool nil falls back");
+
+    // Canonical source survivor: direct https over http.
+    CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"http://example.com/feed.json",
+              @"https://example.com/feed.json"),
+          "https spelling replaces http");
+    CHECK(!LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"https://example.com/feed.json",
+              @"http://example.com/feed.json"),
+          "http spelling does not replace https");
+    CHECK(!LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"http://example.com/feed.json",
+              @"https://proxy.example/https://example.com/feed.json"),
+          "proxy https does not replace direct http");
+    CHECK(LCUpdaterSyncHTTPSURLReplacesHTTP(
+              @"http://proxy.example/https://example.com/feed.json",
+              @"https://example.com/feed.json"),
+          "direct https replaces proxy http");
+
+    // Fresh-entry restamp: a differing entry with no merged
+    // snapshot is new since the merge and must re-stamp.
+    CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, YES, 1, 0),
+          "deferUnseen new entry restamps");
+    CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(
+              YES, YES, YES, 1, kSyncTestNow),
+          "deferring differing entry restamps");
+    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(
+              YES, YES, YES, kSyncTestNow + 10, kSyncTestNow),
+          "already-newer fresh entry keeps stamp");
+    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, NO, 1, 0),
+          "non-deferring new entry keeps stamp");
+    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(NO, NO, YES, 1, 0),
+          "unchanged entry does not restamp");
+
+    // HTTP delegate status: error/tooLarge void the response.
+    CHECK(LCUpdaterSyncHTTPStatusForDelegate(200, NO, NO) == 200,
+          "clean HTTP status kept");
+    CHECK(LCUpdaterSyncHTTPStatusForDelegate(200, YES, NO) == 0,
+          "transport error voids HTTP 200");
+    CHECK(LCUpdaterSyncHTTPStatusForDelegate(200, NO, YES) == 0,
+          "oversized body voids HTTP 200");
+    CHECK(LCUpdaterSyncHTTPStatusForDelegate(404, NO, NO) == 404,
+          "HTTP error status kept without transport error");
+
+    // Quarantine hashes the original dropped value: the merge
+    // result carries its canonical JSON, captured before any
+    // edit made during the round-trip.
+    NSDictionary *invalid = Entry(
+        @"source", @"s1", kSyncTestNow, @"device-a",
+        @{@"url" : @"https://user:pass@example.com/feed.json"});
+    LCUpdaterSyncMergeResult *result = LCUpdaterSyncMergeEntries(
+        @[ invalid ], nil,
+        [NSDate dateWithTimeIntervalSince1970:kSyncTestNow]);
+    NSString *canonical =
+        result.droppedLocalValueCanonicalJSONs[@"source\ns1"];
+    CHECK([result.droppedLocalKeys containsObject:@"source\ns1"],
+          "dropped local key recorded for quarantine");
+    CHECK(canonical != nil &&
+              [canonical rangeOfString:@"user:pass@example.com"]
+                      .location != NSNotFound,
+          "quarantine canonical JSON is the original dropped value");
+}
+
+
 int main(void) {
     @autoreleasepool {
         TestPasswordStrength();
@@ -1257,6 +1454,7 @@ int main(void) {
         TestCollectStamp();
         TestDroppedSplitAndPolicyHelpers();
         TestDroppedDecisionAndPendingCleanup();
+        TestReviewFixes20261227();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

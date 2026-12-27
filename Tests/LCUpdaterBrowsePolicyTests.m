@@ -222,6 +222,30 @@ int main(void) {
                         @"searchable fields use the same whitespace rule");
     failures += LCCheck(LCUpdaterBrowseMatchesQuery(@"   \n\t", @"App", nil, nil, nil),
                         @"whitespace-only normalized query matches all entries");
+    // Pre-normalized query variant: identical semantics, query
+    // normalized once by the list-filtering caller.
+    NSString *normalizedQuery =
+        LCUpdaterNormalizeBrowseQuery(@"  Community   ALPHA ").lowercaseString;
+    failures += LCCheck(
+        LCUpdaterBrowseMatchesNormalizedQuery(normalizedQuery, nil, nil,
+                                              @"Community\nAlpha", nil) &&
+        !LCUpdaterBrowseMatchesNormalizedQuery(normalizedQuery, @"Beta",
+                                               @"com.beta", @"Src", @"o/r") &&
+        LCUpdaterBrowseMatchesNormalizedQuery(@"", @"Beta", nil, nil, nil) &&
+        LCUpdaterBrowseMatchesNormalizedQuery(nil, @"Beta", nil, nil, nil),
+        @"pre-normalized query matches like the per-entry variant");
+    // Already-normalized fields pass through unchanged; messy
+    // fields still collapse (fast path must not change results).
+    failures += LCCheck(
+        [LCUpdaterNormalizeBrowseSearchableField(@"Already Clean Name")
+            isEqualToString:@"Already Clean Name"] &&
+        [LCUpdaterNormalizeBrowseSearchableField(@"com.example.app")
+            isEqualToString:@"com.example.app"] &&
+        [LCUpdaterNormalizeBrowseSearchableField(@"  lead  trail  ")
+            isEqualToString:@"lead trail"] &&
+        [LCUpdaterNormalizeBrowseSearchableField(@"a\u00a0b")
+            isEqualToString:@"a b"],
+        @"normalize fast path preserves normalized fields only");
 
     // Ordered browse state table used by all layouts.
     LCUpdaterBrowseStateResolution *loading =

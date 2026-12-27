@@ -75,7 +75,12 @@ NSString *LCUpdaterStorageDuplicateGroupKey(NSString *bundleIdentifier,
     if (!bundle.length || !release.length) {
         return nil;
     }
-    return [NSString stringWithFormat:@"%@\n%@", bundle, release];
+    // Length-prefixed: a newline inside either field could
+    // shift the boundary and collide two distinct
+    // (bundle, version) pairs onto one duplicate group.
+    return [NSString stringWithFormat:@"%lu:%@\n%lu:%@",
+            (unsigned long)bundle.length, bundle,
+            (unsigned long)release.length, release];
 }
 
 /// Identity key for one file across spellings: standardized

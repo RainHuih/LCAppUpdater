@@ -86,6 +86,18 @@ typedef NS_ENUM(NSInteger, LCUpdaterSyncPayloadError) {
 /// Dropped local entries whose kind/id were not readable, so
 /// non-overlap with the cloud copy cannot be proven.
 @property (nonatomic, readonly) NSUInteger droppedLocalUnreadableCount;
+/// Canonical JSON of {"v": originalValue} for dropped local
+/// entries, keyed by the same "kind\nid" keys as
+/// droppedLocalKeys, captured at merge time. Quarantine hashes
+/// must come from the value that was actually dropped: hashing
+/// a later recollect instead would quarantine whatever the
+/// entry was edited to during the round-trip (a valid edit
+/// would then defer silently). Memory only — hash it, never
+/// persist or log it. Absent when the original value was not
+/// JSON-serializable or exceeded the size cap; such an entry
+/// is not quarantined and warns again next round.
+@property (nonatomic, readonly)
+    NSDictionary<NSString *, NSString *> *droppedLocalValueCanonicalJSONs;
 /// Expired tombstones removed after merging.
 @property (nonatomic, readonly) NSUInteger prunedTombstoneCount;
 - (instancetype)init NS_UNAVAILABLE;
@@ -140,6 +152,66 @@ long long LCUpdaterSyncCollectStamp(
 /// ratcheting +1 per edit and win every merge forever.
 long long LCUpdaterSyncCappedCollectStamp(long long stamp,
                                           long long now);
+
+/// Stamp for the translation-purge tombstone: the fixed
+/// toggle-time stamp, capped like every other collect stamp.
+/// The stored toggle stamp bypassed the cap, so a device whose
+/// clock was far ahead at toggle-off (or a tampered defaults
+/// value) emitted a far-future tombstone that deleted keys
+/// re-added at real times and never cleared as landed.
+long long LCUpdaterSyncPurgeStamp(long long purgeAt, long long now);
+
+/// YES when a recollected order value is what applying the
+/// merged order legitimately produces: per list, the ids both
+/// sides name keep their relative order, while ids may drop
+/// out (the merged order names a tombstoned/absent entry apply
+/// cannot place) and extra ids may appear (preserved local
+/// items apply appends). That recollected order is the local
+/// truth and must converge-push, not read as an apply mismatch
+/// deferring to the cloud order forever. A reordering of the
+/// common ids, or a malformed list, is not convergent.
+BOOL LCUpdaterSyncOrderRecollectConverges(
+    NSDictionary<NSString *, id> *_Nullable mergedValue,
+    NSDictionary<NSString *, id> *_Nullable recollectedValue);
+
+/// Bool from a defaults/meta value of untrusted type: only
+/// NSNumber and NSString answer boolValue safely (an NSArray
+/// or NSDictionary stored under the key would crash on it);
+/// anything else, including nil, yields `fallback`.
+BOOL LCUpdaterSyncSafeBoolValue(id _Nullable value, BOOL fallback);
+
+/// YES when `candidate` should survive over `existing` for two
+/// spellings of one canonical JSON source: a direct https
+/// spelling replaces an http one, so collecting duplicates
+/// never syncs the weaker transport just because it was
+/// stored first. A proxy-prefixed https spelling does not
+/// replace a direct http one (the proxy is transport, not
+/// the source).
+BOOL LCUpdaterSyncHTTPSURLReplacesHTTP(NSString *_Nullable existing,
+                                       NSString *_Nullable candidate);
+
+/// YES when a freshly collected entry that differs from the
+/// merged snapshot must be re-stamped "now" before the final
+/// merge: under deferUnseen/deferChanged its deferral stamp
+/// (epoch 1 / last-synced+1) is for pre-existing local state,
+/// not for an edit made during the round-trip. A differing
+/// entry with NO merged snapshot is new since the merge and
+/// must re-stamp too; comparing its epoch-1 stamp against a
+/// missing snapshot's 0 left it stamped epoch 1 in the cloud.
+BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
+                                         BOOL hasSnapshot,
+                                         BOOL deferring,
+                                         long long entryStamp,
+                                         long long snapshotStamp);
+
+/// HTTP status the engine may act on: a transport error or an
+/// oversized (cancelled) body voids the response, so the
+/// status reads 0 even when response headers carried a 200 —
+/// callers checking status == 200 must not parse a truncated
+/// body as a complete copy.
+NSInteger LCUpdaterSyncHTTPStatusForDelegate(NSInteger status,
+                                             BOOL hasError,
+                                             BOOL tooLarge);
 
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,

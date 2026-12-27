@@ -182,6 +182,34 @@ int main(void) {
                   LCUpdaterTranslationFailureClassNone,
               "redirect failure does not trip breaker");
 
+        // --- Session configuration: ephemeral, no shared
+        // cache/cookies for Authorization-bearing requests ---
+        NSURLSessionConfiguration *sessionConfig =
+            LCUpdaterTranslationSessionConfiguration();
+        CHECK(sessionConfig.URLCache == nil,
+              "translation session has no URL cache");
+        CHECK(sessionConfig.requestCachePolicy ==
+                  NSURLRequestReloadIgnoringLocalCacheData,
+              "translation session ignores local cache");
+        CHECK(sessionConfig.HTTPCookieStorage == nil,
+              "translation session has no cookie storage");
+        CHECK(sessionConfig.HTTPCookieAcceptPolicy ==
+                  NSHTTPCookieAcceptPolicyNever,
+              "translation session never accepts cookies");
+        CHECK(!sessionConfig.HTTPShouldSetCookies,
+              "translation session does not set cookies");
+
+        // --- Key clear failure is its own result, distinct
+        // from a successful clear and from the consent gate
+        // (a failed SecItemDelete must not read as cleared).
+        CHECK(LCUpdaterTranslationKeyWriteFailed !=
+                  LCUpdaterTranslationKeyWriteKeychain &&
+              LCUpdaterTranslationKeyWriteFailed !=
+                  LCUpdaterTranslationKeyWritePlaintextConsented &&
+              LCUpdaterTranslationKeyWriteFailed !=
+                  LCUpdaterTranslationKeyWriteNeedsPlaintextConsent,
+              "key write failure result is distinct");
+
         // --- Request body: reasoning vs ordinary models ---
         NSDictionary *reasoningBody =
             LCUpdaterTranslationRequestBody(

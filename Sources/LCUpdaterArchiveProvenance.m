@@ -129,7 +129,21 @@ static NSString *LCUpdaterCanonicalizePath(NSString *path) {
     return joined.length ? joined : (absolute ? @"/" : @"");
 }
 
-NSString *LCUpdaterCanonicalArchiveURLString(NSURL *url) {
+/// Canonicalization split (marker forgery): a NEW url (the
+/// NSURL entry point — fresh source/download URLs) always
+/// hashes its whole query/userinfo, including a literal
+/// "__lc_query_sha256=<64hex>" / "__lc_userinfo_sha256=<64hex>"
+/// spelling, so a crafted URL cannot collide with the
+/// canonical form of a different, credential-bearing URL.
+/// Only persisted validation (the NSString entry point,
+/// used on stored canonical strings / index records /
+/// bindings / resume+handoff restore) recognizes an existing
+/// marker, keeping stored entries idempotent: lookup
+/// compares the stored record verbatim against the fresh
+/// identity, and commit re-canonicalizes the record's
+/// already-canonical fields through the persisted path.
+static NSString *LCUpdaterCanonicalArchiveURLStringInternal(
+    NSURL *url, BOOL preservePersistedMarker) {
     if (![url isKindOfClass:[NSURL class]]) {
         return nil;
     }
@@ -240,12 +254,13 @@ NSString *LCUpdaterCanonicalArchiveURLString(NSURL *url) {
     NSString *normalizedPath = LCUpdaterCanonicalizePath(path);
     NSMutableString *out = [NSMutableString stringWithFormat:@"%@://", scheme];
     if (userinfo.length) {
-        // Preserve identity distinction without persisting credentials.
-        // The marker form is recognized on re-canonicalization so restored
-        // canonical strings keep the same identity (idempotent).
+        // Preserve identity distinction without persisting
+        // credentials. The marker form is recognized only
+        // when validating a persisted canonical string.
         NSString *markerPrefix = @"__lc_userinfo_sha256=";
         NSString *digest = nil;
-        if ([userinfo hasPrefix:markerPrefix]) {
+        if (preservePersistedMarker &&
+            [userinfo hasPrefix:markerPrefix]) {
             NSString *candidate = [userinfo substringFromIndex:markerPrefix.length];
             NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:
                 @"0123456789abcdef"];
@@ -270,7 +285,8 @@ NSString *LCUpdaterCanonicalArchiveURLString(NSURL *url) {
     if (query != nil) {
         NSString *markerPrefix = @"__lc_query_sha256=";
         NSString *digest = nil;
-        if ([query hasPrefix:markerPrefix]) {
+        if (preservePersistedMarker &&
+            [query hasPrefix:markerPrefix]) {
             NSString *candidate = [query substringFromIndex:markerPrefix.length];
             NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:
                 @"0123456789abcdef"];
@@ -292,12 +308,22 @@ NSString *LCUpdaterCanonicalArchiveURLString(NSURL *url) {
     return out;
 }
 
+NSString *LCUpdaterCanonicalArchiveURLString(NSURL *url) {
+    // New-URL canonicalization: never trust a marker spelling
+    // in the input (see the internal function's comment).
+    return LCUpdaterCanonicalArchiveURLStringInternal(url, NO);
+}
+
 NSString *LCUpdaterCanonicalArchiveURLStringFromString(NSString *string) {
+    // Persisted validation: stored canonical strings keep
+    // their marker identity. Callers holding a fresh,
+    // untrusted URL must go through the NSURL entry point.
     if (![string isKindOfClass:[NSString class]] || string.length == 0) {
         return nil;
     }
     NSURL *url = [NSURL URLWithString:string];
-    return url ? LCUpdaterCanonicalArchiveURLString(url) : nil;
+    return url ? LCUpdaterCanonicalArchiveURLStringInternal(url, YES)
+               : nil;
 }
 
 NSString *LCUpdaterGitHubSourceKey(NSString *fullName) {
@@ -356,8 +382,14 @@ NSString *LCUpdaterSourceKeyFromCanonicalSourceURL(
     // longer github.com path is a JSON (or other) source hosted
     // in a repo — deriving gh:owner/repo from it would alias
     // that source to the repository's releases.
+    // A non-default port or userinfo (in canonical form, the
+    // hashed userinfo marker) is a different origin than
+    // plain github.com: deriving gh:owner/repo would alias
+    // it to the repository source. The canonicalizer strips
+    // the default port, so any port present is non-default.
     if ([url.host.lowercaseString isEqualToString:@"github.com"] &&
-        url.pathComponents.count == 3 && !url.query.length) {
+        url.pathComponents.count == 3 && !url.query.length &&
+        !url.port && !url.user.length && !url.password.length) {
         NSString *key = LCUpdaterGitHubSourceKey(
             [NSString stringWithFormat:@"%@/%@",
                 url.pathComponents[1], url.pathComponents[2]]);
@@ -536,16 +568,36 @@ static NSString *LCUpdaterSanitizedBindingString(NSString *text) {
 /// and string size are attacker- or corruption-controlled. A
 /// crafted 100k-deep value must drop, not overflow the stack;
 /// the budget is shared across one whole bindings dictionary
-/// so breadth cannot multiply the work either. Legit bindings
+/// so breadth cannot multiply the work either. Node count
+/// alone did not bound bytes (200k nodes x 64 KB strings, or
+/// one unbounded NSData), so a shared byte budget is charged
+/// for every string/key/data payload kept. Legit bindings
 /// are flat scalars — every cap here is far above real shape.
+static BOOL LCUpdaterBindingChargeBytes(NSUInteger *byteBudget,
+                                        NSUInteger bytes) {
+    if (bytes > *byteBudget) {
+        return NO;
+    }
+    *byteBudget -= bytes;
+    return YES;
+}
+static NSUInteger LCUpdaterBindingStringBytes(NSString *text) {
+    NSUInteger utf8 =
+        [text lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    return MAX(utf8, text.length);
+}
 static id LCUpdaterSanitizedBindingValue(id value, NSUInteger depth,
-                                         NSUInteger *budget) {
+                                         NSUInteger *budget,
+                                         NSUInteger *byteBudget) {
     if (depth > 6 || *budget == 0) {
         return nil;
     }
     (*budget)--;
     if ([value isKindOfClass:[NSString class]]) {
-        if ([(NSString *)value length] > 64 * 1024) {
+        if ([(NSString *)value length] > 64 * 1024 ||
+            !LCUpdaterBindingChargeBytes(
+                byteBudget,
+                LCUpdaterBindingStringBytes((NSString *)value))) {
             return nil;
         }
         return LCUpdaterSanitizedBindingString((NSString *)value);
@@ -557,8 +609,14 @@ static id LCUpdaterSanitizedBindingValue(id value, NSUInteger depth,
                 [(NSString *)key length] > 64 * 1024) {
                 continue;
             }
+            if (!LCUpdaterBindingChargeBytes(
+                    byteBudget,
+                    LCUpdaterBindingStringBytes((NSString *)key))) {
+                continue;
+            }
             id sanitized = LCUpdaterSanitizedBindingValue(
-                ((NSDictionary *)value)[key], depth + 1, budget);
+                ((NSDictionary *)value)[key], depth + 1, budget,
+                byteBudget);
             if (sanitized) {
                 out[LCUpdaterSanitizedBindingString((NSString *)key)] = sanitized;
             }
@@ -572,16 +630,26 @@ static id LCUpdaterSanitizedBindingValue(id value, NSUInteger depth,
                 break;
             }
             id sanitized = LCUpdaterSanitizedBindingValue(
-                item, depth + 1, budget);
+                item, depth + 1, budget, byteBudget);
             [out addObject:sanitized ?: [NSNull null]];
         }
         return out;
     }
+    if ([value isKindOfClass:[NSData class]]) {
+        // No legit binding carries data; cap it like a string
+        // and charge its bytes (it was previously unbounded).
+        if ([(NSData *)value length] > 64 * 1024 ||
+            !LCUpdaterBindingChargeBytes(
+                byteBudget, [(NSData *)value length])) {
+            return nil;
+        }
+        return value;
+    }
     if ([value isKindOfClass:[NSNumber class]] ||
         [value isKindOfClass:[NSDate class]] ||
-        [value isKindOfClass:[NSData class]] ||
         [value isKindOfClass:[NSNull class]]) {
-        return value;
+        return LCUpdaterBindingChargeBytes(byteBudget, 16)
+            ? value : nil;
     }
     return nil;
 }
@@ -639,7 +707,8 @@ static NSString *LCUpdaterSanitizedBindingRepo(NSString *repo) {
 }
 
 static NSDictionary *LCUpdaterSanitizedAppBindingWithBudget(
-    NSDictionary *binding, NSUInteger *budget) {
+    NSDictionary *binding, NSUInteger *budget,
+    NSUInteger *byteBudget) {
     if (![binding isKindOfClass:[NSDictionary class]]) {
         return nil;
     }
@@ -654,7 +723,18 @@ static NSDictionary *LCUpdaterSanitizedAppBindingWithBudget(
             continue;
         }
         NSString *field = (NSString *)key;
+        if (!LCUpdaterBindingChargeBytes(
+                byteBudget,
+                LCUpdaterBindingStringBytes(field))) {
+            break;
+        }
         id value = binding[field];
+        if ([value isKindOfClass:[NSString class]] &&
+            !LCUpdaterBindingChargeBytes(
+                byteBudget,
+                LCUpdaterBindingStringBytes((NSString *)value))) {
+            continue;
+        }
         if ([value isKindOfClass:[NSString class]] &&
             [(NSString *)value length] > 64 * 1024) {
             continue;
@@ -677,7 +757,7 @@ static NSDictionary *LCUpdaterSanitizedAppBindingWithBudget(
             }
         } else {
             id sanitized = LCUpdaterSanitizedBindingValue(
-                value, 1, budget);
+                value, 1, budget, byteBudget);
             if (sanitized) {
                 out[LCUpdaterSanitizedBindingString(field)] = sanitized;
             }
@@ -688,8 +768,10 @@ static NSDictionary *LCUpdaterSanitizedAppBindingWithBudget(
 
 NSDictionary *LCUpdaterSanitizedAppBinding(NSDictionary *binding) {
     NSUInteger budget = 10000;
+    NSUInteger byteBudget = 256 * 1024;
     return LCUpdaterSanitizedAppBindingWithBudget(binding,
-                                                  &budget);
+                                                  &budget,
+                                                  &byteBudget);
 }
 
 NSDictionary *LCUpdaterSanitizedAppBindings(NSDictionary *bindings) {
@@ -700,8 +782,18 @@ NSDictionary *LCUpdaterSanitizedAppBindings(NSDictionary *bindings) {
     // One budget for the whole store (1000 kept bindings of
     // flat scalars need ~10k nodes; this is 20x headroom).
     NSUInteger budget = 200000;
+    // 1000 legit bindings of flat scalars are well under
+    // 1 MB; 4 MB bounds a crafted store's persisted size.
+    NSUInteger byteBudget = 4 * 1024 * 1024;
     for (id key in bindings) {
         if (budget == 0) {
+            break;
+        }
+        budget--; // every entry examined costs, dict or not
+        if ([key isKindOfClass:[NSString class]] &&
+            !LCUpdaterBindingChargeBytes(
+                &byteBudget,
+                LCUpdaterBindingStringBytes((NSString *)key))) {
             break;
         }
         if (![key isKindOfClass:[NSString class]] ||
@@ -710,7 +802,8 @@ NSDictionary *LCUpdaterSanitizedAppBindings(NSDictionary *bindings) {
         }
         NSDictionary *sanitized =
             LCUpdaterSanitizedAppBindingWithBudget(bindings[key],
-                                                   &budget);
+                                                   &budget,
+                                                   &byteBudget);
         if (sanitized) {
             NSString *bundleKey = [LCUpdaterSanitizedBindingString(
                 (NSString *)key) stringByTrimmingCharactersInSet:

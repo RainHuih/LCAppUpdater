@@ -148,6 +148,9 @@ static NSString *LCDiagnosticsRedactedURLToken(NSString *token) {
                         .lowercaseString];
         }
     }
+    if ([prefix isEqualToString:@"file://"]) {
+        return @"file://<local>";
+    }
     // Userinfo ends at the last '@' before any path/query.
     NSUInteger authorityEnd = rest.length;
     for (NSUInteger i = 0; i < rest.length; i++) {
@@ -332,7 +335,9 @@ static NSString *LCDiagnosticsRedactURLsInText(NSString *text) {
 /// are judged by what they ultimately spell.
 static NSString *LCDiagnosticsPercentDecoded(NSString *token) {
     NSString *decoded = token;
-    for (NSUInteger round = 0; round < 3; round++) {
+    // Bounded, but deep enough that quadruple-encoded forms
+    // are judged by what they ultimately spell.
+    for (NSUInteger round = 0; round < 8; round++) {
         NSString *next = [decoded stringByRemovingPercentEncoding];
         if (!next || [next isEqualToString:decoded]) {
             break;
@@ -665,6 +670,12 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"(/private)?/var/(mobile/)?[Cc]ontainers/[^/\\s]+/[^/\\s]+(?:/[0-9A-Fa-f-]{36})?",
         @"~");
     result = LCDiagnosticsReplace(result, @"/Users/[^/\\s]+", @"~");
+    // file: URLs without the // authority form
+    // (file:/private/.../SECRET, file:relative/path) do not
+    // match the URL-token pattern below; the file:// form
+    // is reduced there.
+    result = LCDiagnosticsReplace(result,
+        @"\\bfile:(?!//)[^\\s<>\"'']+", @"file://<local>");
     // Credential-bearing URLs anywhere in the text.
     result = LCDiagnosticsRedactURLsInText(result);
     // Whole percent-encoded URLs/assignments have no literal
@@ -702,7 +713,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2***");
     // API-key headers without a colon.
     result = LCDiagnosticsReplace(result,
-        @"\\b(x-api-key|api-key|apikey)(\\s+)(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+)",
+        @"\\b(x-api-key|api-key|apikey)(\\s+)(?:\"[^\"]*\"|'[^']*'|[^\\s,;]+(?:,[^\\s,;]+)*)",
         @"$1$2***");
     // Chinese credential labels, with 是/为/colon or bare value,
     // including grouped codes ("解锁码 ABCD-1234-EFGH").
@@ -760,7 +771,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2***$2");
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
-            @"([\"'][_-]*%@[\"']\\s*[:=]\\s*)[^\\s\"',;&\\]}]+", name],
+            @"([\"'][_-]*%@[\"']\\s*[:=]\\s*)[^\\s\"',;&\\]}]+(?:,[^\\s\"',;&\\]}]+)*", name],
         @"$1***");
     // key=value / key: value assignments with compound names and
     // quoted values containing spaces. Bare "code" is excluded so
@@ -773,7 +784,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2$3***$3");
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
-            @"\\b([_-]*%@)(\\s*[:=]\\s*)[^\\s\"',;&\\]}]+", name],
+            @"\\b([_-]*%@)(\\s*[:=]\\s*)[^\\s\"',;&\\]}]+(?:,[^\\s\"',;&\\]}]+)*", name],
         @"$1$2***");
     // Query/fragment parameters with compound names, including
     // inside opaque-scheme strings ("json:ghraw:…?access_token=").
@@ -796,7 +807,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2***$2");
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
-            @"(\\b[\"']?[_-]*%@[\"']?\\s*[:=]\\s*)[^\\s\"',;&\\]}]+",
+            @"(\\b[\"']?[_-]*%@[\"']?\\s*[:=]\\s*)[^\\s\"',;&\\]}]+(?:,[^\\s\"',;&\\]}]+)*",
             explicitName],
         @"$1***");
     // Generic camelCase credential names: a credential core
@@ -820,7 +831,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"$1$2***$2");
     result = LCDiagnosticsReplaceCaseSensitive(result,
         [NSString stringWithFormat:
-            @"(\\b[\"']?[_-]*%@[\"']?\\s*[:=]\\s*)[^\\s\"',;&\\]}]+",
+            @"(\\b[\"']?[_-]*%@[\"']?\\s*[:=]\\s*)[^\\s\"',;&\\]}]+(?:,[^\\s\"',;&\\]}]+)*",
             camelName],
         @"$1***");
     // Bare "code=" assignment (equals only): an OAuth/unlock
@@ -830,7 +841,7 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
         @"(\\b[\"']?[_-]*code[\"']?\\s*=\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2",
         @"$1$2***$2");
     result = LCDiagnosticsReplace(result,
-        @"(\\b[\"']?[_-]*code[\"']?\\s*=\\s*)(?![=])[^\\s\"',;&\\]}]+",
+        @"(\\b[\"']?[_-]*code[\"']?\\s*=\\s*)(?![=])[^\\s\"',;&\\]}]+(?:,[^\\s\"',;&\\]}]+)*",
         @"$1***");
     // Unterminated quoted credential value: the quoted passes
     // above need a closing quote, so a value that runs to end
@@ -863,12 +874,12 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     result = LCDiagnosticsReplace(result,
         [NSString stringWithFormat:
             @"\\b([\"']?[_-]*%@[\"']?\\s+(?:is\\s+|was\\s+)?)(?:([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2|"
-            @"(?=[^\\s,;]*[0-9])[^\\s,;]+|[A-Za-z0-9._~+/=-]{8,})", name],
+            @"(?=[^\\s,;]*[0-9])[^\\s,;]+(?:,[^\\s,;]+)*|[A-Za-z0-9._~+/=-]{8,})", name],
         @"$1***");
     result = LCDiagnosticsReplaceCaseSensitive(result,
         [NSString stringWithFormat:
             @"\\b([\"']?[_-]*%@[\"']?\\s+(?:is\\s+|was\\s+)?)(?:([\"'])(?:\\\\.|(?!\\2)[^\\r\\n])*\\2|"
-            @"(?=[^\\s,;]*[0-9])[^\\s,;]+|[A-Za-z0-9._~+/=-]{8,})", camelName],
+            @"(?=[^\\s,;]*[0-9])[^\\s,;]+(?:,[^\\s,;]+)*|[A-Za-z0-9._~+/=-]{8,})", camelName],
         @"$1***");
     // Known token shapes (GitHub, OpenAI-style, Slack, AWS,
     // Google, Groq, Hugging Face, GitLab, npm, xAI, Telegram).

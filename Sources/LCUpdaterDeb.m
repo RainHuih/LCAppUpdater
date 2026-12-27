@@ -21,6 +21,15 @@ static const NSUInteger kLCDebMaxMemberBytes = 256 * 1024 * 1024;
 static const NSUInteger kLCDebMaxGunzipBytes = 256 * 1024 * 1024;
 static const NSUInteger kLCDebMaxDebBytes = 272 * 1024 * 1024;
 
+/// Dedupe key for extracted names: APFS is
+/// normalization-insensitive, so NFC/NFD twins are one file.
+/// Lowercase alone let the second twin overwrite the first
+/// in the extraction folder; compose canonically first.
+static NSString *LCDebNameKey(NSString *name) {
+    return [[name precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+
 static NSError *LCDebError(LCUpdaterDebError code, NSString *message) {
     // Callers pass the English key; localize here so every .deb error
     // reaches the UI in the UI language, not raw English.
@@ -507,13 +516,13 @@ static NSArray<NSString *> * _Nullable LCDebExtractTar(NSData *tarData,
                 NSString *base = [name lastPathComponent];
                 NSString *candidate = base;
                 NSUInteger suffix = 2;
-                while ([usedNames containsObject:candidate.lowercaseString]) {
+                while ([usedNames containsObject:LCDebNameKey(candidate)]) {
                     candidate = [[base stringByDeletingPathExtension]
                         stringByAppendingFormat:@"-%lu.%@", (unsigned long)suffix,
                         [base pathExtension]];
                     suffix++;
                 }
-                [usedNames addObject:candidate.lowercaseString];
+                [usedNames addObject:LCDebNameKey(candidate)];
                 NSString *destination = [directory stringByAppendingPathComponent:candidate];
                 // A03: containment re-check after standardization.
                 NSString *stdDir = [directory stringByStandardizingPath];

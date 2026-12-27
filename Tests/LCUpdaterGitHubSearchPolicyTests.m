@@ -432,6 +432,22 @@ int main(void) {
         }
         failures += LCExpect(smuggleFree,
                              @"tweak keyword qualifiers dropped");
+        // '+'-joined qualifier: decodes to a space at the
+        // query layer, so it must split before sanitizing.
+        NSArray *plusSmuggled = LCUpdaterGitHubTweakQueries(
+            @"grid+fork:true");
+        BOOL plusFree = plusSmuggled.count == 3;
+        for (NSString *query in plusSmuggled) {
+            plusFree = plusFree &&
+                ![query containsString:@"fork:true"] &&
+                [query containsString:@"fork:false"] &&
+                [query containsString:@"grid"];
+        }
+        failures += LCExpect(plusFree &&
+            [LCUpdaterGitHubSearchURL(
+                 LCUpdaterGitHubAppNameQuery(@"C++ App")).query
+                containsString:@"C%2B%2B"],
+            @"plus qualifier split, literal plus encoded");
         // Tab/newline in an app name collapses instead of
         // smuggling a second query term; over-long bundle
         // IDs and repo components are rejected.
@@ -486,6 +502,32 @@ int main(void) {
             [((LCUpdaterGitHubCandidate *)mergedChecked[0])
                 .latestIPATag isEqualToString:@"v1"],
             @"merge keeps release check from either copy");
+        // Merge of two checked copies keeps the newer IPA tag.
+        LCUpdaterGitHubCandidate *olderChecked =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"hank", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(olderChecked, @[
+            @{@"tag_name": @"v1", @"draft": @NO,
+              @"published_at": @"2025-11-01T00:00:00Z",
+              @"assets": @[@{@"name": @"App.ipa"}]}]);
+        LCUpdaterGitHubCandidate *newerChecked =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"hank", @"App", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaTopic);
+        LCUpdaterApplyGitHubReleasesToCandidate(newerChecked, @[
+            @{@"tag_name": @"v2", @"draft": @NO,
+              @"published_at": @"2025-12-20T00:00:00Z",
+              @"assets": @[@{@"name": @"App.ipa"}]}]);
+        NSArray *mergedNewer = LCUpdaterMergeGitHubCandidates(
+            @[olderChecked, newerChecked]);
+        failures += LCExpect(
+            mergedNewer.count == 1 &&
+            [((LCUpdaterGitHubCandidate *)mergedNewer[0])
+                .latestIPATag isEqualToString:@"v2"],
+            @"merge keeps newer IPA tag, not stale first copy");
         // A candidate with no repo name must not score as
         // mentioning LiveContainer (nil NSRange location 0).
         LCUpdaterGitHubCandidate *nameless =

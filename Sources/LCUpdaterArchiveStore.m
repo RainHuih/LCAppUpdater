@@ -5,6 +5,7 @@
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterFileHashPolicy.h"
 #import <errno.h>
+#import <math.h>
 #import <fcntl.h>
 #import <unistd.h>
 #import <stdio.h>
@@ -50,68 +51,207 @@ static BOOL LCUpdaterDeclaredSizeIsMalformed(NSNumber *value) {
         !LCUpdaterNormalizedDeclaredSize(value);
 }
 
+/// Index sanitizer: key whitelist + type/length caps. The
+/// previous copy-through persisted unknown nested values
+/// verbatim (credential URLs inside nested dicts included),
+/// with no length or nesting bound. Only fields a reader
+/// actually consumes survive, each in its expected type;
+/// URL fields are canonicalized (persisted-marker form) and
+/// a non-string URL drops instead of persisting.
+static BOOL LCUpdaterIndexNumberIsFinite(id value) {
+    return [value isKindOfClass:[NSNumber class]] &&
+        isfinite([(NSNumber *)value doubleValue]);
+}
 static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entry) {
-    NSMutableDictionary *copy = [entry mutableCopy];
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return @{};
+    }
+    NSMutableDictionary *copy = [NSMutableDictionary dictionary];
+    NSDictionary<NSString *, NSNumber *> *stringCaps = @{
+        @"file": @512, @"appName": @2048,
+        @"bundleIdentifier": @512, @"version": @2048,
+        @"downloadScheme": @16,
+        @"declaredVersion": @512, @"declaredBuild": @512,
+        @"actualBundleIdentifier": @512,
+        @"actualVersion": @512, @"actualBuild": @512,
+        @"preUpdateBackupForVersion": @512,
+        @"preUpdateBackupForBuild": @512,
+        @"preUpdateBackupUpdateFile": @512,
+    };
+    for (NSString *key in stringCaps) {
+        id value = entry[key];
+        if ([value isKindOfClass:[NSString class]] &&
+            [(NSString *)value length] > 0 &&
+            [(NSString *)value length] <=
+                stringCaps[key].unsignedIntegerValue) {
+            copy[key] = value;
+        }
+    }
     for (NSString *key in @[@"canonicalSourceURL", @"canonicalDownloadURL",
                             @"sourceURL", @"downloadURL", @"url",
                             @"assetKey"]) {
-        id value = copy[key];
-        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length]) {
+        id value = entry[key];
+        if ([value isKindOfClass:[NSString class]] &&
+            [(NSString *)value length] > 0 &&
+            [(NSString *)value length] <= 16384) {
             NSString *canonical =
                 LCUpdaterCanonicalArchiveURLStringFromString((NSString *)value);
             if (canonical.length) {
                 copy[key] = canonical;
-            } else {
-                [copy removeObjectForKey:key];
             }
         }
+        // Non-string / over-long URL: dropped, never persisted.
     }
-    id sourceKey = copy[@"sourceKey"];
-    if (sourceKey) {
+    id sourceKey = entry[@"sourceKey"];
+    if ([sourceKey isKindOfClass:[NSString class]] &&
+        [(NSString *)sourceKey length] <= 16384) {
         NSString *normalized =
-            [sourceKey isKindOfClass:[NSString class]]
-            ? LCUpdaterNormalizedSourceKey((NSString *)sourceKey)
-            : nil;
+            LCUpdaterNormalizedSourceKey((NSString *)sourceKey);
         if (normalized.length) {
             copy[@"sourceKey"] = normalized;
-        } else {
-            [copy removeObjectForKey:@"sourceKey"];
         }
     }
-    for (NSString *key in @[@"declaredVersion", @"declaredBuild",
-                            @"actualBundleIdentifier",
-                            @"actualVersion", @"actualBuild"]) {
-        id value = copy[key];
-        if (value &&
-            (![value isKindOfClass:[NSString class]] ||
-             [(NSString *)value length] == 0 ||
-             [(NSString *)value length] > 512)) {
-            [copy removeObjectForKey:key];
+    // Numeric fields: finite NSNumber only.
+    for (NSString *key in @[LCUpdaterArchiveIndexSchemaKey,
+                            @"fileInode", @"fileMtime", @"fileSize",
+                            @"preUpdateBackupSince",
+                            @"preUpdateBackupHandoffDate"]) {
+        if (LCUpdaterIndexNumberIsFinite(entry[key])) {
+            copy[key] = entry[key];
         }
     }
-    NSNumber *declaredSize = LCUpdaterNormalizedDeclaredSize(copy[@"declaredSize"]);
+    // actualSize is preserved even when malformed (bounded
+    // scalar only): dropping it here would turn a
+    // present-but-malformed recorded size into an absent
+    // one, and the fingerprint sweep would adopt instead
+    // of dropping the entry.
+    id actualSize = entry[@"actualSize"];
+    if ([actualSize isKindOfClass:[NSNumber class]] ||
+        [actualSize isKindOfClass:[NSNull class]] ||
+        ([actualSize isKindOfClass:[NSString class]] &&
+         [(NSString *)actualSize length] <= 64)) {
+        copy[@"actualSize"] = actualSize;
+    }
+    NSString *actualSHA =
+        LCUpdaterNormalizedDeclaredSHA256(entry[@"actualSHA256"]);
+    if (actualSHA.length) {
+        copy[@"actualSHA256"] = actualSHA;
+    }
+    for (NSString *key in @[@"preUpdateBackup",
+                            @"preUpdateBackupDeletePending"]) {
+        if ([entry[key] isKindOfClass:[NSNumber class]]) {
+            copy[key] = entry[key];
+        }
+    }
+    // Backup designations: bounded array of bounded records
+    // (or legacy bare token strings), whitelisted fields.
+    id designations = entry[@"preUpdateBackupDesignations"];
+    if ([designations isKindOfClass:[NSArray class]]) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (id element in (NSArray *)designations) {
+            if (kept.count >= 64) {
+                break;
+            }
+            if ([element isKindOfClass:[NSString class]] &&
+                [(NSString *)element length] > 0 &&
+                [(NSString *)element length] <= 128) {
+                [kept addObject:element];
+            } else if ([element isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *record = (NSDictionary *)element;
+                NSMutableDictionary *clean =
+                    [NSMutableDictionary dictionary];
+                for (NSString *key in @[@"token", @"forVersion",
+                                        @"forBuild", @"updateFile"]) {
+                    id value = record[key];
+                    NSUInteger cap =
+                        [key isEqualToString:@"token"] ? 128 : 512;
+                    if ([value isKindOfClass:[NSString class]] &&
+                        [(NSString *)value length] > 0 &&
+                        [(NSString *)value length] <= cap) {
+                        clean[key] = value;
+                    }
+                }
+                for (NSString *key in @[@"since", @"handoff"]) {
+                    if (LCUpdaterIndexNumberIsFinite(record[key])) {
+                        clean[key] = record[key];
+                    }
+                }
+                if ([record[@"actualTarget"]
+                        isKindOfClass:[NSNumber class]]) {
+                    clean[@"actualTarget"] = record[@"actualTarget"];
+                }
+                if (clean.count) {
+                    [kept addObject:clean];
+                }
+            }
+        }
+        if (kept.count) {
+            copy[@"preUpdateBackupDesignations"] = kept;
+        }
+    }
+    NSNumber *declaredSize = LCUpdaterNormalizedDeclaredSize(entry[@"declaredSize"]);
     if (declaredSize) {
         copy[@"declaredSize"] = declaredSize;
         copy[@"size"] = declaredSize;
-    } else {
-        [copy removeObjectForKey:@"declaredSize"];
+    } else if (!entry[LCUpdaterArchiveIndexSchemaKey]) {
         // `size` is only a compatibility projection of declaredSize in
-        // schema-2 records; legacy entries keep their own size field.
-        if (copy[LCUpdaterArchiveIndexSchemaKey]) {
-            [copy removeObjectForKey:@"size"];
+        // schema-2 records; legacy entries keep their own size field
+        // (normalized, never verbatim).
+        NSNumber *legacySize =
+            LCUpdaterNormalizedDeclaredSize(entry[@"size"]);
+        if (legacySize) {
+            copy[@"size"] = legacySize;
         }
     }
-    NSString *declaredSHA = LCUpdaterNormalizedDeclaredSHA256(copy[@"declaredSHA256"]);
+    NSString *declaredSHA = LCUpdaterNormalizedDeclaredSHA256(entry[@"declaredSHA256"]);
     if (declaredSHA.length) {
         copy[@"declaredSHA256"] = declaredSHA;
         copy[@"sha256"] = declaredSHA;
-    } else {
-        [copy removeObjectForKey:@"declaredSHA256"];
-        if (copy[LCUpdaterArchiveIndexSchemaKey]) {
-            [copy removeObjectForKey:@"sha256"];
+    } else if (!entry[LCUpdaterArchiveIndexSchemaKey]) {
+        NSString *legacySHA =
+            LCUpdaterNormalizedDeclaredSHA256(entry[@"sha256"]);
+        if (legacySHA.length) {
+            copy[@"sha256"] = legacySHA;
         }
     }
     return copy;
+}
+
+/// Total byte cap (the count cap alone allowed 2000 maximal
+/// entries): drop oldest until the serialized index fits.
+/// A dropped entry only orphans its archive file.
+static NSArray<NSDictionary *> *
+LCUpdaterArchiveStoreCappedIndexEntries(
+    NSArray<NSDictionary *> *entries) {
+    NSMutableArray<NSDictionary *> *kept =
+        [entries mutableCopy] ?: [NSMutableArray array];
+    if (kept.count > 2000) {
+        [kept removeObjectsInRange:
+            NSMakeRange(0, kept.count - 2000)];
+    }
+    const NSUInteger byteCap = 4 * 1024 * 1024;
+    NSUInteger total = 0;
+    NSMutableArray<NSNumber *> *sizes =
+        [NSMutableArray arrayWithCapacity:kept.count];
+    for (NSDictionary *entry in kept) {
+        NSData *data = [NSPropertyListSerialization
+            dataWithPropertyList:entry
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0
+                           error:nil];
+        NSUInteger size = data.length ?: 4096;
+        [sizes addObject:@(size)];
+        total += size;
+    }
+    NSUInteger drop = 0;
+    while (total > byteCap && drop < kept.count) {
+        total -= sizes[drop].unsignedIntegerValue;
+        drop++;
+    }
+    if (drop) {
+        [kept removeObjectsInRange:NSMakeRange(0, drop)];
+    }
+    return kept;
 }
 
 @implementation LCUpdaterArchiveStore
@@ -134,8 +274,15 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     if (!stored) {
         return @[];
     }
+    // Bound the scan: newest entries sit at the end, so a
+    // crafted oversized store only ever sanitizes the tail
+    // the write cap would keep.
+    NSArray *tail = stored.count > 2000
+        ? [stored subarrayWithRange:
+               NSMakeRange(stored.count - 2000, 2000)]
+        : stored;
     NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
-    for (id item in (NSArray *)stored) {
+    for (id item in tail) {
         if ([item isKindOfClass:[NSDictionary class]]) {
             [out addObject:LCUpdaterArchiveStoreSanitizedIndexEntry((NSDictionary *)item)];
         }
@@ -171,7 +318,9 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     for (NSDictionary *entry in entries) {
         [sanitized addObject:LCUpdaterArchiveStoreSanitizedIndexEntry(entry)];
     }
-    [self.storage setObject:sanitized forKey:self.indexDefaultsKey];
+    [self.storage
+        setObject:LCUpdaterArchiveStoreCappedIndexEntries(sanitized)
+           forKey:self.indexDefaultsKey];
 }
 
 - (void)sanitizePersistedIndexEntries {
@@ -180,7 +329,9 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
     if (!stored) {
         return;
     }
-    NSArray<NSDictionary *> *sanitized = [self indexEntries];
+    NSArray<NSDictionary *> *sanitized =
+        LCUpdaterArchiveStoreCappedIndexEntries(
+            [self indexEntries]);
     if (![sanitized isEqualToArray:(NSArray *)stored]) {
         [self.storage setObject:sanitized forKey:self.indexDefaultsKey];
     }
@@ -533,6 +684,11 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
             info.st_mtimespec.tv_sec &&
         leafStat.st_mtimespec.tv_nsec ==
             info.st_mtimespec.tv_nsec;
+    // Post-hash baseline for the final recheck: ctime is
+    // compared against this, not the pre-hash stat (the
+    // hash read itself may move atime/ctime). Any write or
+    // utimens mtime-reset after this point moves ctime.
+    struct stat hashedStat = leafStat;
     close(stagedFd);
     if (!leafIsHashed) {
         if (!parentIsRoot) { close(parentFd); }
@@ -584,14 +740,26 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
         }
         return NO;
     }
-    // Final inode recheck on the parent fd, immediately
-    // before the rename it authorizes.
+    // Final recheck on the parent fd, immediately before
+    // the rename it authorizes: same inode AND same
+    // size/mtime/ctime as the hashed file (inode alone let
+    // a same-size in-place tamper publish bytes whose SHA
+    // no longer matched the record).
     memset(&leafStat, 0, sizeof(leafStat));
     if (fstatat(parentFd, leaf.fileSystemRepresentation,
                 &leafStat, AT_SYMLINK_NOFOLLOW) != 0 ||
         !S_ISREG(leafStat.st_mode) ||
-        leafStat.st_dev != info.st_dev ||
-        leafStat.st_ino != info.st_ino) {
+        leafStat.st_dev != hashedStat.st_dev ||
+        leafStat.st_ino != hashedStat.st_ino ||
+        leafStat.st_size != hashedStat.st_size ||
+        leafStat.st_mtimespec.tv_sec !=
+            hashedStat.st_mtimespec.tv_sec ||
+        leafStat.st_mtimespec.tv_nsec !=
+            hashedStat.st_mtimespec.tv_nsec ||
+        leafStat.st_ctimespec.tv_sec !=
+            hashedStat.st_ctimespec.tv_sec ||
+        leafStat.st_ctimespec.tv_nsec !=
+            hashedStat.st_ctimespec.tv_nsec) {
         if (!parentIsRoot) { close(parentFd); }
         close(rootFd);
         if (error) {
@@ -623,7 +791,15 @@ static NSDictionary *LCUpdaterArchiveStoreSanitizedIndexEntry(NSDictionary *entr
         S_ISREG(published.st_mode) &&
         published.st_dev == info.st_dev &&
         published.st_ino == info.st_ino &&
-        published.st_size == info.st_size;
+        published.st_size == info.st_size &&
+        // Rename preserves mtime (ctime changes, so it
+        // cannot be checked here): a same-size in-place
+        // tamper after hashing moves mtime and must not
+        // publish under the hashed record.
+        published.st_mtimespec.tv_sec ==
+            hashedStat.st_mtimespec.tv_sec &&
+        published.st_mtimespec.tv_nsec ==
+            hashedStat.st_mtimespec.tv_nsec;
     if (!publishedIsHashed) {
         struct stat trashCheck;
         memset(&trashCheck, 0, sizeof(trashCheck));

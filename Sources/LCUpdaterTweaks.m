@@ -31,6 +31,23 @@ NSString * const LCUpdaterTweakUpdatesDidChangeNotification = @"LCUpdaterTweakUp
 typedef id (*LCTweakIdImp)(id, SEL);
 typedef id (*LCTweakSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *));
 
+/// Name key for every dedupe/match/claim comparison: APFS is
+/// normalization-insensitive, so NFC and NFD spellings of one
+/// name are the same file. Lowercase alone let normalization
+/// twins bypass dedupe and overwrite each other; canonical
+/// composition first makes them one key.
+static NSString *LCTweakNameKey(NSString *name) {
+    return [[name precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+
+/// Defined in LCUpdaterTweakState.m (not yet in its header):
+/// keep-count prune that never deletes the named just-published
+/// backup, even when future-dated backups sort newer than it.
+extern BOOL LCUpdaterTweakPruneBackupsExemptingFile(
+    NSString *backupsRoot, NSString *relativePath,
+    NSUInteger keepCount, NSString *exemptFileName);
+
 static NSError *LCTweakError(NSString *message) {
     return [NSError errorWithDomain:@"LCAppUpdater.Tweaks" code:1 userInfo:@{NSLocalizedDescriptionKey: message ?: LCLocalized(@"Unknown Error")}];
 }
@@ -80,7 +97,7 @@ static BOOL LCTweakURLIsWeb(NSURL *url) {
 /// disabled copies of one tweak share a key, letter case
 /// folded, so operations on either spelling serialize.
 static NSString *LCTweakOperationKey(NSString *relativePath) {
-    NSString *key = relativePath.lowercaseString ?: @"";
+    NSString *key = LCTweakNameKey(relativePath);
     if ([key hasSuffix:@".disabled"]) {
         key = [key substringToIndex:key.length - @".disabled".length];
     }
@@ -112,6 +129,61 @@ static BOOL LCTweakPathHasNoSymlinkComponents(NSString *root,
         }
     }
     return components.count > 0;
+}
+
+/// Rest of `key` after `prefix` when key equals prefix or sits
+/// under it (case/normalization-insensitive), else nil. The
+/// rest is cut by component count, not character count: an
+/// NFD key is longer than its NFC prefix, so substring by
+/// prefix length would corrupt the migrated name.
+static NSString *LCTweakRestAfterPrefix(NSString *key,
+                                        NSString *prefix) {
+    if (!key.length || !prefix.length) {
+        return nil;
+    }
+    if ([LCTweakNameKey(key) isEqualToString:LCTweakNameKey(prefix)]) {
+        return @"";
+    }
+    NSString *childPrefix = [prefix stringByAppendingString:@"/"];
+    if (![LCTweakNameKey(key) hasPrefix:LCTweakNameKey(childPrefix)]) {
+        return nil;
+    }
+    NSArray<NSString *> *keyParts =
+        [key componentsSeparatedByString:@"/"];
+    NSUInteger prefixParts =
+        [prefix componentsSeparatedByString:@"/"].count;
+    if (keyParts.count <= prefixParts) {
+        return nil;
+    }
+    return [[keyParts subarrayWithRange:
+        NSMakeRange(prefixParts, keyParts.count - prefixParts)]
+        componentsJoinedByString:@"/"];
+}
+
+/// Whole-file read caps for local imports, matching the
+/// validators downstream (Mach-O dylib cap, .deb cap):
+/// reading first and checking size after let a multi-GB
+/// local file jetsam the plugin before any validation ran.
+static const int64_t kLCTweakMaxDylibBytes = 32 * 1024 * 1024;
+static const int64_t kLCTweakMaxDebBytes = 272 * 1024 * 1024;
+
+/// YES when path is a regular file (a symlink is followed
+/// for the size check only; callers that must not follow
+/// links check that separately) with 0 < size <= cap.
+/// lstat/stat first, so an oversized file is refused
+/// without being read into memory.
+static BOOL LCTweakFileSizeWithinCap(NSString *path, int64_t cap) {
+    struct stat fileStat;
+    if (!path.length ||
+        lstat(path.fileSystemRepresentation, &fileStat) != 0) {
+        return NO;
+    }
+    if (S_ISLNK(fileStat.st_mode) &&
+        stat(path.fileSystemRepresentation, &fileStat) != 0) {
+        return NO;
+    }
+    return S_ISREG(fileStat.st_mode) && fileStat.st_size > 0 &&
+        fileStat.st_size <= cap;
 }
 
 static BOOL LCTweakImportFileNameIsValid(NSString *fileName);
@@ -322,8 +394,8 @@ static void LCTweakTryPatchRPath(NSString *path) {
     for (LCUpdaterTweakItem *item in self.existingItems) {
         BOOL seen = NO;
         for (NSString *name in names) {
-            if ([name caseInsensitiveCompare:item.displayName] ==
-                    NSOrderedSame) {
+            if ([LCTweakNameKey(name) isEqualToString:
+                    LCTweakNameKey(item.displayName)]) {
                 seen = YES;
                 break;
             }
@@ -357,7 +429,19 @@ static void LCTweakTryPatchRPath(NSString *path) {
 /// instead of racing the running operation on the same file.
 /// Claims are all-or-nothing and released by key list.
 - (BOOL)claimOperationKeys:(NSArray<NSString *> *)relativePaths;
+/// allowBackup: install/replace/rollback claims, whose own
+/// pipeline takes the pre-replace backup through
+/// backupDylibAtDestination: while the claim is held. A backup
+/// may join such a claim; it must still refuse a claim held by
+/// delete/rename/sign/import (Back Up All counts that busy).
+- (BOOL)claimOperationKeys:(NSArray<NSString *> *)relativePaths
+               allowBackup:(BOOL)allowBackup;
 - (void)releaseOperationKeys:(NSArray<NSString *> *)relativePaths;
+/// Crash-recovery for persistent install journals plus
+/// residue sweep; runs once per process before the first scan
+/// returns items (see journalSnapshotForDestinations:).
+- (void)recoverStaleJournalsAndResidueIfNeeded;
+- (nullable NSString *)relativePathForDestination:(NSString *)destination;
 /// The on-disk path for an item, or nil when the item does not
 /// describe a plain file/folder under the Tweaks root (stale
 /// or forged fullPath/relativePath, symlink, missing). Every
@@ -425,6 +509,15 @@ static void LCTweakTryPatchRPath(NSString *path) {
     NSDictionary<NSString *, id> *_registryKeyIndex;
     // Normalized relative paths with an operation in flight.
     NSMutableSet<NSString *> *_inFlightOperationKeys;
+    // Subset of the above claimed by install/replace/rollback:
+    // their pipeline's own backup may join the claim.
+    NSMutableSet<NSString *> *_backupAllowedOperationKeys;
+    // Keys with a backup copy running right now (one at a
+    // time per tweak, even inside an install claim).
+    NSMutableSet<NSString *> *_backupInFlightKeys;
+    BOOL _journalRecoveryDone;
+    BOOL _residueSweepDone;
+    NSLock *_journalRecoveryLock;
 }
 
 static NSString * const kLastTweakCheckResultKey =
@@ -502,8 +595,8 @@ static NSString * const kLastTweakCheckResultKey =
         }
     }
     for (LCUpdaterTweakItem *item in all) {
-        NSString *path = LCUpdaterTweakPathByStrippingDisabled(
-            item.relativePath).lowercaseString;
+        NSString *path = LCTweakNameKey(
+            LCUpdaterTweakPathByStrippingDisabled(item.relativePath));
         if (item.isEnabled) {
             [enabled addObject:path];
         } else {
@@ -520,8 +613,8 @@ static NSString * const kLastTweakCheckResultKey =
     if ([relativePath.lowercaseString hasSuffix:@".disabled"]) {
         return YES;
     }
-    NSString *path = LCUpdaterTweakPathByStrippingDisabled(
-        relativePath).lowercaseString;
+    NSString *path = LCTweakNameKey(
+        LCUpdaterTweakPathByStrippingDisabled(relativePath));
     // Conflict pair (Foo.dylib + Foo.dylib.disabled): the enabled
     // file is the live tweak, so it still counts.
     return [disabled containsObject:path] &&
@@ -550,6 +643,11 @@ static NSString * const kLastTweakCheckResultKey =
 /// claimed path — or on a parent folder / child of it — is
 /// refused up front instead.
 - (BOOL)claimOperationKeys:(NSArray<NSString *> *)relativePaths {
+    return [self claimOperationKeys:relativePaths allowBackup:NO];
+}
+
+- (BOOL)claimOperationKeys:(NSArray<NSString *> *)relativePaths
+               allowBackup:(BOOL)allowBackup {
     NSMutableSet<NSString *> *keys = [NSMutableSet set];
     for (NSString *path in relativePaths ?: @[]) {
         NSString *key = LCTweakOperationKey(path);
@@ -574,6 +672,12 @@ static NSString * const kLastTweakCheckResultKey =
             }
         }
         [_inFlightOperationKeys unionSet:keys];
+        if (allowBackup) {
+            if (!_backupAllowedOperationKeys) {
+                _backupAllowedOperationKeys = [NSMutableSet set];
+            }
+            [_backupAllowedOperationKeys unionSet:keys];
+        }
         return YES;
     }
 }
@@ -581,8 +685,84 @@ static NSString * const kLastTweakCheckResultKey =
 - (void)releaseOperationKeys:(NSArray<NSString *> *)relativePaths {
     @synchronized (self) {
         for (NSString *path in relativePaths ?: @[]) {
-            [_inFlightOperationKeys
-                removeObject:LCTweakOperationKey(path)];
+            NSString *key = LCTweakOperationKey(path);
+            [_inFlightOperationKeys removeObject:key];
+            [_backupAllowedOperationKeys removeObject:key];
+        }
+    }
+}
+
+/// Claims one tweak for a backup copy. Unclaimed: the backup
+/// takes the operation claim itself, so delete/rename/install
+/// refuse while it copies (Back Up All used to race them).
+/// Claimed by an install/replace/rollback (allowBackup): the
+/// backup is that operation's own pre-replace copy, so it
+/// joins — but only one backup at a time. Claimed by anything
+/// else, or a backup already running: NO, and the caller
+/// counts it failed instead of copying a moving file.
+/// *outSelfClaimed says whether releaseBackupClaimForRelativePath:
+/// must also drop the operation claim.
+- (BOOL)claimBackupForRelativePath:(NSString *)relativePath
+                      selfClaimed:(BOOL *)outSelfClaimed {
+    if (outSelfClaimed) {
+        *outSelfClaimed = NO;
+    }
+    NSString *key = LCTweakOperationKey(relativePath);
+    if (!key.length) {
+        return NO;
+    }
+    @synchronized (self) {
+        if (!_inFlightOperationKeys) {
+            _inFlightOperationKeys = [NSMutableSet set];
+        }
+        if (!_backupInFlightKeys) {
+            _backupInFlightKeys = [NSMutableSet set];
+        }
+        for (NSString *held in _backupInFlightKeys) {
+            if ([held isEqualToString:key] ||
+                [held hasPrefix:[key stringByAppendingString:@"/"]] ||
+                [key hasPrefix:[held stringByAppendingString:@"/"]]) {
+                return NO;
+            }
+        }
+        BOOL conflicting = NO;
+        BOOL joinsInstall = NO;
+        for (NSString *held in _inFlightOperationKeys) {
+            if ([held isEqualToString:key]) {
+                if ([_backupAllowedOperationKeys containsObject:held]) {
+                    joinsInstall = YES;
+                } else {
+                    conflicting = YES;
+                }
+            } else if ([held hasPrefix:
+                           [key stringByAppendingString:@"/"]] ||
+                       [key hasPrefix:
+                           [held stringByAppendingString:@"/"]]) {
+                conflicting = YES;
+            }
+        }
+        if (conflicting) {
+            return NO;
+        }
+        [_backupInFlightKeys addObject:key];
+        if (!joinsInstall) {
+            [_inFlightOperationKeys addObject:key];
+            if (outSelfClaimed) {
+                *outSelfClaimed = YES;
+            }
+        }
+        return YES;
+    }
+}
+
+- (void)releaseBackupClaimForRelativePath:(NSString *)relativePath
+                              selfClaimed:(BOOL)selfClaimed {
+    NSString *key = LCTweakOperationKey(relativePath);
+    @synchronized (self) {
+        [_backupInFlightKeys removeObject:key];
+        if (selfClaimed) {
+            [_inFlightOperationKeys removeObject:key];
+            [_backupAllowedOperationKeys removeObject:key];
         }
     }
 }
@@ -603,12 +783,47 @@ static NSString * const kLastTweakCheckResultKey =
     // delete/replace outside the Tweaks root or onto a
     // different tweak that took the name.
     if (!item.fullPath.length ||
-        [item.fullPath.stringByStandardizingPath
-            caseInsensitiveCompare:expected.stringByStandardizingPath] !=
-            NSOrderedSame) {
+        ![LCTweakNameKey(item.fullPath.stringByStandardizingPath)
+            isEqualToString:
+                LCTweakNameKey(expected.stringByStandardizingPath)]) {
+        return nil;
+    }
+    // The item's own description must match the name its
+    // relative path ends in: setItem:/rename build the new
+    // path from displayName, so a forged "../" displayName
+    // moved the file out of the root, and a stale isFolder
+    // flag let a file swapped for a directory be deleted
+    // recursively as if it were still the scanned dylib.
+    NSString *onDiskName = item.relativePath.lastPathComponent;
+    BOOL disabled = [LCTweakNameKey(onDiskName)
+        hasSuffix:@".disabled"];
+    NSString *displayName = disabled
+        ? [onDiskName substringToIndex:
+              onDiskName.length - @".disabled".length]
+        : onDiskName;
+    if (![LCTweakNameKey(item.fileName)
+            isEqualToString:LCTweakNameKey(onDiskName)] ||
+        ![LCTweakNameKey(item.displayName)
+            isEqualToString:LCTweakNameKey(displayName)] ||
+        item.isEnabled == disabled ||
+        (item.isFolder && item.isFramework) ||
+        (item.isFramework &&
+         ![LCTweakNameKey(displayName) hasSuffix:@".framework"]) ||
+        item.isTweakLoader !=
+            (!item.isFolder && !item.isFramework &&
+             [LCTweakNameKey(displayName)
+                 isEqualToString:@"tweakloader.dylib"])) {
         return nil;
     }
     if (!LCTweakPathHasNoSymlinkComponents(root, item.relativePath)) {
+        return nil;
+    }
+    struct stat finalStat;
+    if (lstat(expected.fileSystemRepresentation, &finalStat) != 0 ||
+        S_ISLNK(finalStat.st_mode) ||
+        ((item.isFolder || item.isFramework)
+             ? !S_ISDIR(finalStat.st_mode)
+             : !S_ISREG(finalStat.st_mode))) {
         return nil;
     }
     return expected;
@@ -719,14 +934,11 @@ static NSString * const kLastTweakCheckResultKey =
     [[self sharedStateLock] lock];
     NSMutableDictionary<NSString *, NSArray *> *errors =
         [self sharedSourceErrors];
-    NSString *childPrefix = [oldPrefix stringByAppendingString:@"/"];
     for (NSString *key in errors.allKeys) {
-        if (![key isEqualToString:oldPrefix] &&
-            ![key hasPrefix:childPrefix]) {
+        NSString *rest = LCTweakRestAfterPrefix(key, oldPrefix);
+        if (!rest) {
             continue;
         }
-        NSString *rest = [key isEqualToString:oldPrefix]
-            ? @"" : [key substringFromIndex:childPrefix.length];
         NSString *newKey = rest.length
             ? [newPrefix stringByAppendingFormat:@"/%@", rest]
             : newPrefix;
@@ -743,10 +955,8 @@ static NSString * const kLastTweakCheckResultKey =
     [[self sharedStateLock] lock];
     NSMutableDictionary<NSString *, NSArray *> *errors =
         [self sharedSourceErrors];
-    NSString *childPrefix = [prefix stringByAppendingString:@"/"];
     for (NSString *key in errors.allKeys) {
-        if ([key isEqualToString:prefix] ||
-            [key hasPrefix:childPrefix]) {
+        if (LCTweakRestAfterPrefix(key, prefix)) {
             [errors removeObjectForKey:key];
         }
     }
@@ -792,10 +1002,9 @@ static NSString * const kLastTweakCheckResultKey =
         return;
     }
     [[self sharedStateLock] lock];
-    NSString *childPrefix = [relativePath stringByAppendingString:@"/"];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
     for (NSString *key in [self mutableSharedUpdateResults]) {
-        if ([key isEqualToString:relativePath] || [key hasPrefix:childPrefix]) {
+        if (LCTweakRestAfterPrefix(key, relativePath)) {
             [keys addObject:key];
         }
     }
@@ -916,11 +1125,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         [[self sharedStateLock] unlock];
         return;
     }
-    NSString *childPrefix = [oldPrefix stringByAppendingString:@"/"];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
     for (NSString *key in all) {
-        if ([key caseInsensitiveCompare:oldPrefix] == NSOrderedSame ||
-            [key.lowercaseString hasPrefix:childPrefix.lowercaseString]) {
+        if (LCTweakRestAfterPrefix(key, oldPrefix)) {
             [keys addObject:key];
         }
     }
@@ -929,7 +1136,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         return;
     }
     for (NSString *key in keys) {
-        NSString *rest = key.length == oldPrefix.length ? @"" : [key substringFromIndex:childPrefix.length];
+        NSString *rest = LCTweakRestAfterPrefix(key, oldPrefix) ?: @"";
         NSString *newKey = rest.length ? [newPrefix stringByAppendingFormat:@"/%@", rest] : newPrefix;
         all[newKey] = all[key];
         [all removeObjectForKey:key];
@@ -949,11 +1156,9 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         [[self sharedStateLock] unlock];
         return;
     }
-    NSString *childPrefix = [prefix stringByAppendingString:@"/"];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
     for (NSString *key in all) {
-        if ([key caseInsensitiveCompare:prefix] == NSOrderedSame ||
-            [key.lowercaseString hasPrefix:childPrefix.lowercaseString]) {
+        if (LCTweakRestAfterPrefix(key, prefix)) {
             [keys addObject:key];
         }
     }
@@ -1089,6 +1294,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 }
 
 - (NSArray<LCUpdaterTweakItem *> *)scanRootItems {
+    [self recoverStaleJournalsAndResidueIfNeeded];
     NSString *root = [self tweaksRootPath];
     if (!root.length) {
         return @[];
@@ -1097,6 +1303,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
 }
 
 - (NSArray<LCUpdaterTweakItem *> *)scanFolderItems:(NSString *)relativeFolderPath {
+    [self recoverStaleJournalsAndResidueIfNeeded];
     NSString *root = [self tweaksRootPath];
     if (!root.length || !LCTweakRelativePathIsSafe(relativeFolderPath)) {
         return @[];
@@ -1166,7 +1373,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                 if (![key isKindOfClass:[NSString class]]) {
                     continue;
                 }
-                NSString *lower = [(NSString *)key lowercaseString];
+                NSString *lower = LCTweakNameKey((NSString *)key);
                 id existing = built[lower];
                 built[lower] = (existing &&
                                 ![existing isEqual:key])
@@ -1176,7 +1383,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         index = _registryCache == registry ? _registryKeyIndex : nil;
     }
-    id match = index[relativePath.lowercaseString];
+    id match = index[LCTweakNameKey(relativePath)];
     return [match isKindOfClass:[NSString class]] ? match : nil;
 }
 
@@ -1337,12 +1544,11 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     [[self sharedStateLock] lock];
     NSMutableDictionary *registry = [[self loadRegistry] mutableCopy];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
-    NSString *childPrefix = [oldPrefix stringByAppendingString:@"/"];
     for (NSString *key in registry) {
-        // Case-insensitive: a case-only rename must still move
-        // its registry entry to the new spelling.
-        if ([key caseInsensitiveCompare:oldPrefix] == NSOrderedSame ||
-            [key.lowercaseString hasPrefix:childPrefix.lowercaseString]) {
+        // Case/normalization-insensitive: a case-only rename
+        // must still move its registry entry to the new
+        // spelling.
+        if (LCTweakRestAfterPrefix(key, oldPrefix)) {
             [keys addObject:key];
         }
     }
@@ -1351,7 +1557,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         return;
     }
     for (NSString *key in keys) {
-        NSString *rest = key.length == oldPrefix.length ? @"" : [key substringFromIndex:childPrefix.length];
+        NSString *rest = LCTweakRestAfterPrefix(key, oldPrefix) ?: @"";
         NSString *newKey = rest.length ? [newPrefix stringByAppendingFormat:@"/%@", rest] : newPrefix;
         registry[newKey] = registry[key];
         [registry removeObjectForKey:key];
@@ -1367,10 +1573,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     [[self sharedStateLock] lock];
     NSMutableDictionary *registry = [[self loadRegistry] mutableCopy];
     NSMutableArray<NSString *> *keys = [NSMutableArray array];
-    NSString *childPrefix = [prefix stringByAppendingString:@"/"];
     for (NSString *key in registry) {
-        if ([key caseInsensitiveCompare:prefix] == NSOrderedSame ||
-            [key.lowercaseString hasPrefix:childPrefix.lowercaseString]) {
+        if (LCTweakRestAfterPrefix(key, prefix)) {
             [keys addObject:key];
         }
     }
@@ -1411,16 +1615,21 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     if (item.isEnabled == enabled) {
         return YES;
     }
-    NSString *fullPath = [self validatedFullPathForItem:item];
-    if (!fullPath) {
+    // Claim first, validate inside: validating first left a
+    // window where a concurrent rename/delete swapped the
+    // file between the check and the move.
+    if (!LCTweakRelativePathIsSafe(item.relativePath) ||
+        ![self claimOperationKeys:@[item.relativePath]]) {
         if (error) {
-            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
+            *error = LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later."));
         }
         return NO;
     }
-    if (![self claimOperationKeys:@[item.relativePath]]) {
+    NSString *fullPath = [self validatedFullPathForItem:item];
+    if (!fullPath) {
+        [self releaseOperationKeys:@[item.relativePath]];
         if (error) {
-            *error = LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later."));
+            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
         }
         return NO;
     }
@@ -1482,19 +1691,26 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         return NO;
     }
+    // Claim first, validate inside (when the caller does not
+    // already hold the claim): validating first left a window
+    // where the file could be swapped before the delete.
     // Delete by validated path only: item.fullPath alone could
     // name a different file (stale scan, name reused) or a
     // path outside the Tweaks root entirely.
-    NSString *fullPath = [self validatedFullPathForItem:item];
-    if (!fullPath) {
+    if (claim && (!LCTweakRelativePathIsSafe(item.relativePath) ||
+                  ![self claimOperationKeys:@[item.relativePath]])) {
         if (error) {
-            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
+            *error = LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later."));
         }
         return NO;
     }
-    if (claim && ![self claimOperationKeys:@[item.relativePath]]) {
+    NSString *fullPath = [self validatedFullPathForItem:item];
+    if (!fullPath) {
+        if (claim) {
+            [self releaseOperationKeys:@[item.relativePath]];
+        }
         if (error) {
-            *error = LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later."));
+            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
         }
         return NO;
     }
@@ -1567,7 +1783,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     NSError *listError = nil;
     NSArray<NSString *> *existing = [fm contentsOfDirectoryAtPath:root error:&listError];
     for (NSString *item in existing ?: @[]) {
-        if ([item caseInsensitiveCompare:trimmed] == NSOrderedSame) {
+        if ([LCTweakNameKey(item) isEqualToString:
+                LCTweakNameKey(trimmed)]) {
             if (error) {
                 *error = LCTweakError(LCLocalizedFormat(@"A file or folder with that name already exists: %@.", trimmed));
             }
@@ -1661,23 +1878,27 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     if ([newFileName isEqualToString:item.fileName]) {
         return item;
     }
-    NSString *fullPath = [self validatedFullPathForItem:item];
-    if (!fullPath) {
-        if (error) {
-            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
-        }
-        return nil;
-    }
     NSString *parentPrefix = [item.relativePath stringByDeletingLastPathComponent];
     NSString *newRelativePath = [parentPrefix isEqualToString:@""]
         ? newFileName
         : [parentPrefix stringByAppendingFormat:@"/%@", newFileName];
-    // Claim both names: a concurrent import/rename onto the
-    // target, or an operation on the source, must not race
-    // the move and the registry migration behind it.
-    if (![self claimOperationKeys:@[item.relativePath, newRelativePath]]) {
+    // Claim both names first, validate inside: a concurrent
+    // import/rename onto the target, or an operation on the
+    // source, must not race the move and the registry
+    // migration behind it — and the source must not be
+    // swapped between validation and the move.
+    if (!LCTweakRelativePathIsSafe(item.relativePath) ||
+        ![self claimOperationKeys:@[item.relativePath, newRelativePath]]) {
         if (error) {
             *error = LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later."));
+        }
+        return nil;
+    }
+    NSString *fullPath = [self validatedFullPathForItem:item];
+    if (!fullPath) {
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = LCTweakError(LCLocalized(@"The tweak file to replace was not found."));
         }
         return nil;
     }
@@ -1687,8 +1908,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     // and a direct move may refuse. Route it through a temp
     // name so the new spelling actually lands.
     BOOL caseOnlyRename =
-        [newFileName caseInsensitiveCompare:item.fileName] ==
-            NSOrderedSame;
+        [LCTweakNameKey(newFileName) isEqualToString:
+            LCTweakNameKey(item.fileName)];
     if (!caseOnlyRename &&
         [[NSFileManager defaultManager] fileExistsAtPath:newPath]) {
         [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
@@ -1790,7 +2011,8 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     NSArray<LCUpdaterTweakItem *> *items = relativeFolderPath.length
         ? [self scanFolderItems:relativeFolderPath]
         : [self scanRootItems];
-    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableArray<LCUpdaterTweakItem *> *candidates =
+        [NSMutableArray array];
     NSMutableArray<NSString *> *claimPaths = [NSMutableArray array];
     for (LCUpdaterTweakItem *item in items) {
         if (item.isFolder || item.isFramework || !item.isEnabled) {
@@ -1799,14 +2021,10 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         if (![item.displayName.lowercaseString hasSuffix:@".dylib"]) {
             continue;
         }
-        NSString *fullPath = [self validatedFullPathForItem:item];
-        if (!fullPath) {
-            continue;
-        }
-        [urls addObject:[NSURL fileURLWithPath:fullPath]];
+        [candidates addObject:item];
         [claimPaths addObject:item.relativePath];
     }
-    if (urls.count == 0) {
+    if (candidates.count == 0) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
                 completion(YES, LCLocalized(@"There are no tweaks in this folder that need signing."));
@@ -1814,10 +2032,28 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         });
         return;
     }
+    // Claim first, validate inside: a file swapped between
+    // validation and signing must not be signed in its place.
     if (![self claimOperationKeys:claimPaths]) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
                 completion(NO, LCLocalized(@"Another operation is in progress. Please try again later."));
+            }
+        });
+        return;
+    }
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    for (LCUpdaterTweakItem *item in candidates) {
+        NSString *fullPath = [self validatedFullPathForItem:item];
+        if (fullPath) {
+            [urls addObject:[NSURL fileURLWithPath:fullPath]];
+        }
+    }
+    if (urls.count == 0) {
+        [self releaseOperationKeys:claimPaths];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) {
+                completion(YES, LCLocalized(@"There are no tweaks in this folder that need signing."));
             }
         });
         return;
@@ -1936,20 +2172,41 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     if (!source || !response || !relativePath.length) {
         return;
     }
+    // The check ran unclaimed: the tweak may have been
+    // renamed (registry migrated to the new path) or replaced
+    // by a different tweak under the old name while the
+    // download was in flight. Writing the baseline then
+    // resurrects a ghost binding at the old path. Only record
+    // it when the same source is still bound there and the
+    // file still exists under the root.
+    LCUpdaterTweakSource *current =
+        [self sourceForRelativePath:relativePath];
+    NSString *root = [self tweaksRootPath];
+    if (!current ||
+        ![current hasSameIdentityAsSource:source] ||
+        !root.length ||
+        !LCTweakRelativePathIsSafe(relativePath) ||
+        !LCTweakPathHasNoSymlinkComponents(root, relativePath)) {
+        return;
+    }
+    // Apply to the currently bound source, not the check's
+    // snapshot: an install that landed meanwhile updated the
+    // installed version/SHA, and saving the snapshot would
+    // roll that back.
     NSString *etag = [self headerValue:@"ETag" fromResponse:response];
     if (etag.length) {
-        source.headETag = etag;
+        current.headETag = etag;
     }
     NSString *modified = [self headerValue:@"Last-Modified" fromResponse:response];
     if (modified.length) {
-        source.headLastModified = modified;
+        current.headLastModified = modified;
     }
     NSNumber *length = LCTweakContentLength(
         [self headerValue:@"Content-Length" fromResponse:response]);
     if (length) {
-        source.headContentLength = length;
+        current.headContentLength = length;
     }
-    [self saveSource:source forRelativePath:relativePath];
+    [self saveSource:current forRelativePath:relativePath];
 }
 
 /// 1.5.16 (Livebox idea): ask the server for headers first. When the
@@ -2163,10 +2420,10 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 done(nil, debError ?: LCTweakError(LCLocalized(@"Could not extract the .deb file.")));
                 return;
             }
-            NSString *wanted = [item.displayName lowercaseString];
+            NSString *wanted = LCTweakNameKey(item.displayName);
             NSString *match = nil;
             for (NSString *path in extracted) {
-                if ([[path lastPathComponent].lowercaseString isEqualToString:wanted]) {
+                if ([LCTweakNameKey(path.lastPathComponent) isEqualToString:wanted]) {
                     match = path;
                     break;
                 }
@@ -2416,7 +2673,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         if (LCUpdaterBadgeKeyIsSelfPlugin(path, own) ||
             [self pathIsDisabled:path enabledPaths:enabled
                         disabledPaths:disabled] ||
-            ![enabled containsObject:path.lowercaseString] ||
+            ![enabled containsObject:LCTweakNameKey(path)] ||
             ![self sourceForRelativePath:path]) {
             // Disabled, deleted, or source removed since the
             // persisted check: not a live update anymore.
@@ -2532,36 +2789,93 @@ static NSNumber *LCTweakContentLength(NSString *value) {
 // A .deb can install several dylibs one by one; a failure
 // halfway used to leave the earlier ones installed and
 // recorded, with no way back. Before a multi install, every
-// destination is snapshotted to a temp journal (existing
-// bytes copied aside, absent destinations marked). Registry
+// destination is snapshotted to a journal (existing bytes
+// copied aside, absent destinations marked). Registry
 // recording is deferred until all members land; on any
 // failure the journal restores the exact original bytes
 // (already patched/signed, so no re-sign is needed) and
 // removes files the install created.
+//
+// The journal is persistent (sibling of the Tweaks root,
+// like the backups root), not NSTemporaryDirectory: a crash
+// or kill mid-install used to lose it, leaving a partial
+// install with no rollback. The manifest (destination ->
+// snapshot mapping) is written and fsynced before the first
+// destination is touched; the next launch's first scan
+// rolls any uncommitted journal back. A committed marker is
+// written before the journal is discarded on success, so a
+// crash during discard does not roll a finished install
+// back. A journal with no manifest crashed during the
+// snapshot phase, before anything was installed, and is
+// simply removed.
+
+static void LCTweakFsyncPath(NSString *path) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+- (nullable NSString *)tweakJournalsRootPath {
+    NSString *root = [self tweaksRootPath];
+    if (!root.length) {
+        return nil;
+    }
+    return [[root stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"LCAppUpdaterTweakJournals"];
+}
 
 - (nullable NSDictionary *)journalSnapshotForDestinations:
     (NSArray<NSString *> *)destinations {
-    NSString *dir = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:
-            [@"LCAppUpdaterTweakJournal-" stringByAppendingString:
-                NSUUID.UUID.UUIDString]];
+    NSString *journalsRoot = [self tweakJournalsRootPath];
+    if (!journalsRoot.length) {
+        return nil;
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
+    struct stat rootStat;
+    if (lstat(journalsRoot.fileSystemRepresentation, &rootStat) != 0) {
+        if (![fm createDirectoryAtPath:journalsRoot
+           withIntermediateDirectories:YES
+                            attributes:nil error:nil]) {
+            return nil;
+        }
+    } else if (S_ISLNK(rootStat.st_mode) ||
+               !S_ISDIR(rootStat.st_mode)) {
+        // A planted symlink/file where journals live would
+        // redirect snapshots (and recovery writes) elsewhere.
+        return nil;
+    }
+    NSString *dir = [journalsRoot stringByAppendingPathComponent:
+        NSUUID.UUID.UUIDString];
     if (![fm createDirectoryAtPath:dir
-       withIntermediateDirectories:YES
+       withIntermediateDirectories:NO
                         attributes:nil error:nil]) {
         return nil;
     }
     NSMutableDictionary<NSString *, id> *snapshots =
         [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
     NSUInteger index = 0;
     for (NSString *destination in destinations) {
         if (snapshots[destination]) {
             continue;
         }
+        NSString *relativePath =
+            [self relativePathForDestination:destination];
+        if (!relativePath.length) {
+            [fm removeItemAtPath:dir error:nil];
+            return nil;
+        }
         struct stat destStat;
         if (lstat(destination.fileSystemRepresentation, &destStat) != 0) {
             if (errno == ENOENT) {
                 snapshots[destination] = [NSNull null];
+                [entries addObject:@{
+                    @"destination": destination,
+                    @"relativePath": relativePath,
+                    @"snapshot": [NSNull null],
+                }];
                 continue;
             }
             [fm removeItemAtPath:dir error:nil];
@@ -2571,44 +2885,94 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             [fm removeItemAtPath:dir error:nil];
             return nil;
         }
-        NSString *snapshot = [dir stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"%lu.dylib",
-                (unsigned long)index++]];
+        NSString *snapshotName = [NSString stringWithFormat:@"%lu.dylib",
+            (unsigned long)index++];
+        NSString *snapshot =
+            [dir stringByAppendingPathComponent:snapshotName];
         if (![fm copyItemAtPath:destination toPath:snapshot error:nil]) {
             [fm removeItemAtPath:dir error:nil];
             return nil;
         }
+        LCTweakFsyncPath(snapshot);
         snapshots[destination] = snapshot;
+        [entries addObject:@{
+            @"destination": destination,
+            @"relativePath": relativePath,
+            @"snapshot": snapshotName,
+        }];
     }
+    NSDictionary *manifest = @{@"version": @1, @"entries": entries};
+    NSData *manifestData = [NSJSONSerialization
+        dataWithJSONObject:manifest options:0 error:nil];
+    NSString *manifestPath =
+        [dir stringByAppendingPathComponent:@"manifest.json"];
+    if (!manifestData.length ||
+        ![manifestData writeToFile:manifestPath
+                           options:NSDataWritingAtomic error:nil]) {
+        [fm removeItemAtPath:dir error:nil];
+        return nil;
+    }
+    LCTweakFsyncPath(manifestPath);
+    LCTweakFsyncPath(dir);
+    LCTweakFsyncPath(journalsRoot);
     return @{@"dir": dir, @"snapshots": [snapshots copy]};
 }
 
 - (BOOL)rollbackJournal:(NSDictionary *)journal {
     NSDictionary<NSString *, id> *snapshots = journal[@"snapshots"];
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = [self tweaksRootPath];
     BOOL restored = YES;
     for (NSString *destination in snapshots) {
         id snapshot = snapshots[destination];
+        // Never write through a symlinked parent folder, even
+        // one planted after the snapshot was taken.
+        NSString *relativePath =
+            [self relativePathForDestination:destination];
+        NSString *parent = [relativePath
+            stringByDeletingLastPathComponent];
+        if (!relativePath.length || !root.length ||
+            (parent.length &&
+             !LCTweakPathHasNoSymlinkComponents(root, parent))) {
+            restored = NO;
+            continue;
+        }
         struct stat destStat;
         BOOL exists = lstat(destination.fileSystemRepresentation,
                             &destStat) == 0;
         if ([snapshot isKindOfClass:[NSNull class]]) {
             // Created by the failed install: remove it. A
             // symlink planted there meanwhile is removed as a
-            // link, never followed.
-            if (exists &&
-                ![fm removeItemAtPath:destination error:nil]) {
+            // link, never followed. A directory swapped in is
+            // not recursively deleted; the journal is kept.
+            if (exists && S_ISDIR(destStat.st_mode) &&
+                !S_ISLNK(destStat.st_mode)) {
+                restored = NO;
+            } else if (exists &&
+                       ![fm removeItemAtPath:destination error:nil]) {
                 restored = NO;
             }
             continue;
         }
+        struct stat snapshotStat;
+        if (lstat([(NSString *)snapshot fileSystemRepresentation],
+                  &snapshotStat) != 0 ||
+            !S_ISREG(snapshotStat.st_mode)) {
+            restored = NO;
+            continue;
+        }
         NSData *data = [NSData dataWithContentsOfFile:(NSString *)snapshot];
-        if (!data.length) {
+        // A 0-byte original is a valid snapshot: nil (read
+        // failure) fails, empty data restores an empty file.
+        if (!data) {
             restored = NO;
             continue;
         }
         if (exists && S_ISLNK(destStat.st_mode)) {
             [fm removeItemAtPath:destination error:nil];
+        } else if (exists && S_ISDIR(destStat.st_mode)) {
+            restored = NO;
+            continue;
         }
         if (![data writeToFile:destination
                        options:NSDataWritingAtomic error:nil]) {
@@ -2617,14 +2981,371 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         }
         chmod(destination.fileSystemRepresentation, 0755);
     }
-    [self discardJournal:journal];
+    if (restored) {
+        [self discardJournal:journal];
+    }
+    // On failure the journal stays on disk: the next launch
+    // retries the rollback instead of losing the originals.
     return restored;
 }
 
 - (void)discardJournal:(NSDictionary *)journal {
     NSString *dir = journal[@"dir"];
-    if (dir.length) {
-        [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+    if (!dir.length) {
+        return;
+    }
+    // Committed marker first: a crash between here and the
+    // removal must read as "finished", not roll back.
+    NSString *marker =
+        [dir stringByAppendingPathComponent:@"committed"];
+    [[NSData data] writeToFile:marker
+                       options:NSDataWritingAtomic error:nil];
+    LCTweakFsyncPath(dir);
+    [[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+}
+
+/// YES for a UUID-shaped name component (the replace/import
+/// pipelines embed one in their residue file names).
+static BOOL LCTweakComponentIsUUID(NSString *component) {
+    if (component.length != 36) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < component.length; i++) {
+        unichar c = [component characterAtIndex:i];
+        BOOL hyphen = (i == 8 || i == 13 || i == 18 || i == 23);
+        if (hyphen ? c != '-'
+                   : !((c >= '0' && c <= '9') ||
+                       (c >= 'a' && c <= 'f') ||
+                       (c >= 'A' && c <= 'F'))) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// The tweak name a residue file belongs to, or nil when the
+/// name is not replace/import residue: ".<UUID>.lcimport"
+/// staging and "<name>.<UUID>.rollback" replace copies.
+static NSString *LCTweakResidueBaseName(NSString *name) {
+    if ([name hasPrefix:@"."] && [name hasSuffix:@".lcimport"]) {
+        NSString *middle = [name substringWithRange:
+            NSMakeRange(1, name.length - 1 - @".lcimport".length)];
+        return LCTweakComponentIsUUID(middle) ? @"" : nil;
+    }
+    if ([name hasSuffix:@".rollback"]) {
+        NSString *stem = [name substringToIndex:
+            name.length - @".rollback".length];
+        NSString *uuid = stem.lastPathComponent;
+        // stem is "<fileName>.<UUID>": lastPathComponent does
+        // not split on dots, so cut at the final dot instead.
+        NSRange dot = [stem rangeOfString:@"."
+                                  options:NSBackwardsSearch];
+        if (dot.location == NSNotFound) {
+            return nil;
+        }
+        uuid = [stem substringFromIndex:dot.location + 1];
+        NSString *base = [stem substringToIndex:dot.location];
+        return LCTweakComponentIsUUID(uuid) && base.length
+            ? base : nil;
+    }
+    return nil;
+}
+
+/// YES for a backup staging directory name ("<key>.lc" plus
+/// the 6 hex chars backupDylibAtDestinationInUse: appends).
+static BOOL LCTweakNameIsBackupStaging(NSString *name) {
+    if (name.length <= 9) {
+        return NO;
+    }
+    NSString *tail = [name substringFromIndex:name.length - 9];
+    if (![tail hasPrefix:@".lc"]) {
+        return NO;
+    }
+    for (NSUInteger i = 3; i < tail.length; i++) {
+        unichar c = [tail characterAtIndex:i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+              (c >= 'A' && c <= 'F'))) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+- (BOOL)operationKeyIsClaimed:(NSString *)relativePath {
+    NSString *key = LCTweakOperationKey(relativePath);
+    @synchronized (self) {
+        for (NSString *held in _inFlightOperationKeys ?: @[]) {
+            if ([held isEqualToString:key] ||
+                [held hasPrefix:[key stringByAppendingString:@"/"]] ||
+                [key hasPrefix:[held stringByAppendingString:@"/"]]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+/// One-time startup recovery, run before the first scan
+/// returns items: roll back uncommitted install journals a
+/// crash left behind, then sweep aged replace/import/backup
+/// residue. Residue is age-gated (1h) and claim-checked so a
+/// live operation's staging files are never swept.
+- (void)recoverStaleJournalsAndResidueIfNeeded {
+    // Serialize concurrent first scans: items must not be
+    // handed out while a journal rollback is still running.
+    NSLock *lock = nil;
+    @synchronized (self) {
+        if (!_journalRecoveryLock) {
+            _journalRecoveryLock = [[NSLock alloc] init];
+        }
+        lock = _journalRecoveryLock;
+    }
+    [lock lock];
+    @synchronized (self) {
+        if (_journalRecoveryDone) {
+            [lock unlock];
+            return;
+        }
+        _journalRecoveryDone = YES;
+    }
+    [self recoverStaleJournalsAndResidueWork];
+    [lock unlock];
+}
+
+- (void)recoverStaleJournalsAndResidueWork {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *root = [self tweaksRootPath];
+    BOOL retryLater = NO;
+    NSString *journalsRoot = [self tweakJournalsRootPath];
+    struct stat journalsStat;
+    if (journalsRoot.length &&
+        lstat(journalsRoot.fileSystemRepresentation,
+              &journalsStat) == 0 &&
+        S_ISDIR(journalsStat.st_mode) &&
+        !S_ISLNK(journalsStat.st_mode)) {
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:journalsRoot error:nil]
+                 ?: @[]) {
+            NSString *dir =
+                [journalsRoot stringByAppendingPathComponent:name];
+            struct stat dirStat;
+            if (lstat(dir.fileSystemRepresentation, &dirStat) != 0 ||
+                !S_ISDIR(dirStat.st_mode) ||
+                S_ISLNK(dirStat.st_mode)) {
+                continue;
+            }
+            NSString *marker =
+                [dir stringByAppendingPathComponent:@"committed"];
+            NSString *manifestPath =
+                [dir stringByAppendingPathComponent:@"manifest.json"];
+            struct stat markerStat;
+            if (lstat(marker.fileSystemRepresentation,
+                      &markerStat) == 0) {
+                [fm removeItemAtPath:dir error:nil];
+                continue;
+            }
+            NSData *manifestData =
+                [NSData dataWithContentsOfFile:manifestPath];
+            if (!manifestData.length) {
+                // No manifest: crashed while snapshotting,
+                // before any destination was touched.
+                [fm removeItemAtPath:dir error:nil];
+                continue;
+            }
+            id parsed = [NSJSONSerialization
+                JSONObjectWithData:manifestData options:0 error:nil];
+            NSArray *entries = [parsed isKindOfClass:[NSDictionary class]]
+                ? parsed[@"entries"] : nil;
+            if (![entries isKindOfClass:[NSArray class]]) {
+                LCUpdaterLog(@"Install journal %@ is unreadable; "
+                             @"leaving it in place", name);
+                continue;
+            }
+            NSMutableDictionary<NSString *, id> *snapshots =
+                [NSMutableDictionary dictionary];
+            NSMutableArray<NSString *> *claimPaths =
+                [NSMutableArray array];
+            BOOL valid = root.length > 0;
+            for (id entry in entries) {
+                if (![entry isKindOfClass:[NSDictionary class]]) {
+                    valid = NO;
+                    break;
+                }
+                NSString *destination = entry[@"destination"];
+                NSString *relativePath = entry[@"relativePath"];
+                id snapshotName = entry[@"snapshot"];
+                if (![destination isKindOfClass:[NSString class]] ||
+                    ![relativePath isKindOfClass:[NSString class]] ||
+                    !LCTweakRelativePathIsSafe(relativePath) ||
+                    ![LCTweakNameKey(destination) isEqualToString:
+                        LCTweakNameKey([root
+                            stringByAppendingPathComponent:
+                                relativePath])]) {
+                    valid = NO;
+                    break;
+                }
+                if ([snapshotName isKindOfClass:[NSNull class]]) {
+                    snapshots[destination] = [NSNull null];
+                } else if ([snapshotName isKindOfClass:[NSString class]] &&
+                           [snapshotName hasSuffix:@".dylib"] &&
+                           [snapshotName rangeOfString:@"/"].location ==
+                               NSNotFound &&
+                           ![snapshotName hasPrefix:@"."]) {
+                    snapshots[destination] =
+                        [dir stringByAppendingPathComponent:snapshotName];
+                } else {
+                    valid = NO;
+                    break;
+                }
+                [claimPaths addObject:relativePath];
+            }
+            if (!valid) {
+                LCUpdaterLog(@"Install journal %@ failed "
+                             @"validation; leaving it in place", name);
+                continue;
+            }
+            if (![self claimOperationKeys:claimPaths]) {
+                retryLater = YES;
+                continue;
+            }
+            BOOL rolledBack = [self rollbackJournal:@{
+                @"dir": dir, @"snapshots": [snapshots copy]}];
+            [self releaseOperationKeys:claimPaths];
+            LCUpdaterLog(@"Recovered install journal %@: %@",
+                         name, rolledBack ? @"rolled back"
+                                          : @"rollback failed, kept");
+        }
+    }
+    @synchronized (self) {
+        if (retryLater) {
+            // A destination was busy (should not happen before
+            // the first scan): retry on a later scan.
+            _journalRecoveryDone = NO;
+        }
+        if (_residueSweepDone) {
+            return;
+        }
+        _residueSweepDone = YES;
+    }
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-3600];
+    // Pre-persistent journals in the temp directory carry no
+    // destination mapping; aged ones are pure residue.
+    NSString *tempDir = NSTemporaryDirectory();
+    for (NSString *name in
+         [fm contentsOfDirectoryAtPath:tempDir error:nil] ?: @[]) {
+        if (![name hasPrefix:@"LCAppUpdaterTweakJournal-"]) {
+            continue;
+        }
+        NSString *path = [tempDir stringByAppendingPathComponent:name];
+        NSDictionary *attrs =
+            [fm attributesOfItemAtPath:path error:nil];
+        if ([attrs[NSFileType] isEqualToString:NSFileTypeDirectory] &&
+            [attrs[NSFileModificationDate] compare:cutoff] ==
+                NSOrderedAscending) {
+            [fm removeItemAtPath:path error:nil];
+        }
+    }
+    if (!root.length) {
+        return;
+    }
+    // .rollback / .lcimport residue in the root and its
+    // per-app folders (one level; frameworks are bundles,
+    // not replace destinations).
+    NSMutableArray<NSString *> *directories =
+        [NSMutableArray arrayWithObject:root];
+    for (NSString *name in
+         [fm contentsOfDirectoryAtPath:root error:nil] ?: @[]) {
+        NSString *path = [root stringByAppendingPathComponent:name];
+        struct stat entryStat;
+        if (lstat(path.fileSystemRepresentation, &entryStat) == 0 &&
+            S_ISDIR(entryStat.st_mode) &&
+            !S_ISLNK(entryStat.st_mode) &&
+            ![LCTweakNameKey(name) hasSuffix:@".framework"]) {
+            [directories addObject:path];
+        }
+    }
+    for (NSString *directory in directories) {
+        NSString *prefix = [directory isEqualToString:root]
+            ? @"" : [[directory lastPathComponent]
+                        stringByAppendingString:@"/"];
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:directory error:nil]
+                 ?: @[]) {
+            NSString *base = LCTweakResidueBaseName(name);
+            if (!base) {
+                continue;
+            }
+            NSString *path =
+                [directory stringByAppendingPathComponent:name];
+            struct stat entryStat;
+            if (lstat(path.fileSystemRepresentation, &entryStat) != 0 ||
+                !S_ISREG(entryStat.st_mode) ||
+                S_ISLNK(entryStat.st_mode) ||
+                [[NSDate dateWithTimeIntervalSince1970:
+                      entryStat.st_mtime] compare:cutoff] !=
+                    NSOrderedAscending) {
+                continue;
+            }
+            if (base.length &&
+                [self operationKeyIsClaimed:
+                    [prefix stringByAppendingString:base]]) {
+                continue;
+            }
+            [fm removeItemAtPath:path error:nil];
+        }
+    }
+    // Backup staging directories (".lcXXXXXX") under the
+    // backups root, one folder level deep. Only removed
+    // when aged and holding nothing but timestamped backup
+    // files, so a lookalike real backup tree survives.
+    NSString *backupsRoot = [self tweakBackupsRootPath];
+    if (!backupsRoot.length) {
+        return;
+    }
+    NSMutableArray<NSString *> *backupParents =
+        [NSMutableArray arrayWithObject:backupsRoot];
+    for (NSString *name in
+         [fm contentsOfDirectoryAtPath:backupsRoot error:nil] ?: @[]) {
+        NSString *path =
+            [backupsRoot stringByAppendingPathComponent:name];
+        struct stat entryStat;
+        if (lstat(path.fileSystemRepresentation, &entryStat) == 0 &&
+            S_ISDIR(entryStat.st_mode) &&
+            !S_ISLNK(entryStat.st_mode)) {
+            [backupParents addObject:path];
+        }
+    }
+    for (NSString *parent in backupParents) {
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:parent error:nil] ?: @[]) {
+            if (!LCTweakNameIsBackupStaging(name)) {
+                continue;
+            }
+            NSString *path =
+                [parent stringByAppendingPathComponent:name];
+            struct stat entryStat;
+            if (lstat(path.fileSystemRepresentation, &entryStat) != 0 ||
+                !S_ISDIR(entryStat.st_mode) ||
+                S_ISLNK(entryStat.st_mode) ||
+                [[NSDate dateWithTimeIntervalSince1970:
+                      entryStat.st_mtime] compare:cutoff] !=
+                    NSOrderedAscending) {
+                continue;
+            }
+            BOOL onlyBackups = YES;
+            for (NSString *child in
+                 [fm contentsOfDirectoryAtPath:path error:nil] ?: @[]) {
+                if (child.length < 21 ||
+                    ![LCTweakNameKey(child) hasSuffix:@".dylib"] ||
+                    [child characterAtIndex:8] != '-') {
+                    onlyBackups = NO;
+                    break;
+                }
+            }
+            if (onlyBackups) {
+                [fm removeItemAtPath:path error:nil];
+            }
+        }
     }
 }
 
@@ -2695,9 +3416,25 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     if (!destination.length) {
         return NO;
     }
+    // Claim the tweak for the copy: Back Up All used to back
+    // up files while a delete/rename/install was moving them
+    // (and two backups of one tweak could interleave their
+    // staging/prune). Busy counts as a failed backup for
+    // that item; an install's own pre-replace backup joins
+    // its claim instead (see claimBackupForRelativePath:).
+    NSString *relativePath =
+        [self relativePathForDestination:destination];
+    BOOL selfClaimed = NO;
+    if (!relativePath.length ||
+        ![self claimBackupForRelativePath:relativePath
+                              selfClaimed:&selfClaimed]) {
+        return NO;
+    }
     [self beginBackupUseForDestination:destination];
     BOOL result = [self backupDylibAtDestinationInUse:destination];
     [self endBackupUseForDestination:destination];
+    [self releaseBackupClaimForRelativePath:relativePath
+                                selfClaimed:selfClaimed];
     return result;
 }
 
@@ -2785,6 +3522,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     BOOL finalExists =
         lstat(finalDir.fileSystemRepresentation, &finalStat) == 0;
     BOOL published = NO;
+    NSString *publishedName = nil;
     if (!finalExists) {
         // First backup for this tweak: rename the whole
         // staging directory into place atomically. A
@@ -2793,6 +3531,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         published = rename(stagingDir.fileSystemRepresentation,
                            finalDir.fileSystemRepresentation) == 0;
         if (published) {
+            publishedName = createdName;
             fsyncPath(finalDir);
             fsyncPath(finalDir.stringByDeletingLastPathComponent);
         } else {
@@ -2820,6 +3559,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             if (link(stagingFile.fileSystemRepresentation,
                      target.fileSystemRepresentation) == 0) {
                 published = YES;
+                publishedName = candidate;
             } else if (errno != EEXIST) {
                 break;
             }
@@ -2846,7 +3586,11 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         !S_ISLNK(stagingStat.st_mode)) {
         [fm removeItemAtPath:stagingDir error:nil];
     }
-    (void)LCUpdaterTweakPruneBackups(backupsRoot, relativePath, 3);
+    // Exempt the just-published file: future-dated backups
+    // (clock skew) sort newer, and plain keep-3 deleted the
+    // backup that had just been created.
+    (void)LCUpdaterTweakPruneBackupsExemptingFile(
+        backupsRoot, relativePath, 3, publishedName);
     return YES;
 }
 
@@ -2882,16 +3626,21 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         done(NO, LCLocalized(@"This tweak cannot be rolled back."), NO);
         return;
     }
+    // Claim first (allowBackup: the replace pipeline takes
+    // its own pre-rollback backup under this claim), then
+    // validate inside it.
+    if (!LCTweakRelativePathIsSafe(item.relativePath) ||
+        ![self claimOperationKeys:@[item.relativePath]
+                      allowBackup:YES]) {
+        done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
+        return;
+    }
+    operationClaimed = YES;
     NSString *fullPath = [self validatedFullPathForItem:item];
     if (!fullPath) {
         done(NO, LCLocalized(@"The tweak file to replace was not found."), NO);
         return;
     }
-    if (![self claimOperationKeys:@[item.relativePath]]) {
-        done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
-        return;
-    }
-    operationClaimed = YES;
     LCUpdaterTweakBackupMarkInUse([self tweakBackupsRootPath],
                                   item.relativePath);
     backupUseMarked = YES;
@@ -3152,10 +3901,10 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 done(NO, message.length ? message : LCLocalized(@"Could not extract the .deb file."));
                 return;
             }
-            NSString *wanted = [item.displayName lowercaseString];
+            NSString *wanted = LCTweakNameKey(item.displayName);
             NSString *match = nil;
             for (NSString *path in extracted) {
-                if ([[path lastPathComponent].lowercaseString isEqualToString:wanted]) {
+                if ([LCTweakNameKey(path.lastPathComponent) isEqualToString:wanted]) {
                     match = path;
                     break;
                 }
@@ -3289,10 +4038,10 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 return;
             }
             NSString *tempDir = [[extracted.firstObject stringByDeletingLastPathComponent] copy];
-            NSString *wanted = item.displayName.lowercaseString;
+            NSString *wanted = LCTweakNameKey(item.displayName);
             NSString *match = nil;
             for (NSString *path in extracted) {
-                if ([path.lastPathComponent.lowercaseString isEqualToString:wanted]) {
+                if ([LCTweakNameKey(path.lastPathComponent) isEqualToString:wanted]) {
                     match = path;
                     break;
                 }
@@ -3389,7 +4138,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             return;
         }
         if (!claimHeld &&
-            ![self claimOperationKeys:@[item.relativePath]]) {
+            ![self claimOperationKeys:@[item.relativePath]
+                          allowBackup:YES]) {
             done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
             return;
         }
@@ -3412,7 +4162,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     // The .deb path claims every destination it touches in
     // installExtractedDylibs; single-file paths claim here.
     if (!debInstall && !claimHeld) {
-        if (![self claimOperationKeys:@[item.relativePath]]) {
+        if (![self claimOperationKeys:@[item.relativePath]
+                          allowBackup:YES]) {
             done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
             return;
         }
@@ -3628,17 +4379,40 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 fail(LCTweakError(LCLocalized(@"The tweak file to replace was not found.")));
                 return;
             }
-            NSString *targetDestination =
-                [root stringByAppendingPathComponent:targetRelativePath];
-            struct stat targetStat;
-            if (lstat(targetDestination.fileSystemRepresentation,
-                      &targetStat) != 0 ||
-                !S_ISREG(targetStat.st_mode)) {
+            // Resolve through the scanned item and
+            // validatedFullPathForItem:, like every other
+            // replace target: lstat on the final component
+            // alone let an intermediate symlink folder
+            // ("Link/Foo.dylib", Link -> outside the root)
+            // redirect the install outside the Tweaks root.
+            NSString *targetFolder =
+                [targetRelativePath stringByDeletingLastPathComponent];
+            NSArray<LCUpdaterTweakItem *> *targetItems =
+                [targetFolder isEqualToString:folder]
+                    ? folderItems
+                    : (targetFolder.length
+                           ? [self scanFolderItems:targetFolder]
+                           : [self scanRootItems]);
+            LCUpdaterTweakItem *targetItem = nil;
+            for (LCUpdaterTweakItem *candidate in targetItems) {
+                if (!candidate.isFolder && !candidate.isFramework &&
+                    [LCTweakNameKey(candidate.relativePath)
+                        isEqualToString:
+                            LCTweakNameKey(targetRelativePath)]) {
+                    targetItem = candidate;
+                    break;
+                }
+            }
+            NSString *targetDestination = targetItem &&
+                    !targetItem.isTweakLoader &&
+                    !targetItem.isSelfPlugin
+                ? [self validatedFullPathForItem:targetItem] : nil;
+            if (!targetDestination) {
                 fail(LCTweakError(LCLocalized(@"The tweak file to replace was not found.")));
                 return;
             }
             destination = targetDestination;
-            relativePath = targetRelativePath;
+            relativePath = targetItem.relativePath;
             exists = YES;
             targetUsed = YES;
         }
@@ -3651,8 +4425,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
             for (LCUpdaterTweakItem *candidate in folderItems) {
                 if (candidate.isFolder || candidate.isFramework ||
                     candidate.isTweakLoader || candidate.isSelfPlugin ||
-                    [candidate.displayName caseInsensitiveCompare:fileName] !=
-                        NSOrderedSame) {
+                    ![LCTweakNameKey(candidate.displayName)
+                        isEqualToString:LCTweakNameKey(fileName)]) {
                     continue;
                 }
                 if (candidate.isEnabled) {
@@ -3696,7 +4470,7 @@ static NSNumber *LCTweakContentLength(NSString *value) {
                 }
             }
         }
-        NSString *destinationKey = destination.lowercaseString;
+        NSString *destinationKey = LCTweakNameKey(destination);
         if ([seenDestinations containsObject:destinationKey]) {
             fail(LCTweakError(LCLocalized(@"This .deb contains a file that cannot be installed as a tweak.")));
             return;
@@ -3716,9 +4490,28 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         [claimPaths addObject:entry[@"relativePath"]];
         [destinations addObject:entry[@"destination"]];
     }
-    if (![self claimOperationKeys:claimPaths]) {
+    if (![self claimOperationKeys:claimPaths allowBackup:YES]) {
         fail(LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later.")));
         return;
+    }
+    // Revalidate inside the claim: preflight ran unclaimed, so
+    // an existing destination could have been swapped for a
+    // symlink (or a directory) since it was checked.
+    for (NSDictionary *entry in entries) {
+        if (![entry[@"exists"] boolValue]) {
+            continue;
+        }
+        struct stat entryStat;
+        if (!LCTweakPathHasNoSymlinkComponents(
+                root, entry[@"relativePath"]) ||
+            lstat([entry[@"destination"] fileSystemRepresentation],
+                  &entryStat) != 0 ||
+            !S_ISREG(entryStat.st_mode)) {
+            [self releaseOperationKeys:claimPaths];
+            fail(LCTweakError(LCLocalized(
+                @"The tweak file to replace was not found.")));
+            return;
+        }
     }
     // Journal snapshot copies every destination: keep that
     // file IO off the caller's (main) queue. The claim above
@@ -3794,10 +4587,10 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         for (void (^record)(void) in pendingRecords) {
             record();
         }
-        dispatch_async(dispatch_get_global_queue(
-                           QOS_CLASS_UTILITY, 0), ^{
-            [self discardJournal:journal];
-        });
+        // Synchronous discard: the committed marker must land
+        // before completion, or a crash in between would roll
+        // this finished, recorded install back at next launch.
+        [self discardJournal:journal];
         [self releaseOperationKeys:claimPaths];
         dispatch_async(dispatch_get_main_queue(), ^{
             if (completion) {
@@ -4092,8 +4885,8 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     for (LCUpdaterTweakItem *item in items) {
         if (item.isFolder || item.isFramework || item.isTweakLoader ||
             item.isSelfPlugin ||
-            [item.displayName caseInsensitiveCompare:displayName] !=
-                NSOrderedSame) {
+            ![LCTweakNameKey(item.displayName)
+                isEqualToString:LCTweakNameKey(displayName)]) {
             continue;
         }
         if (item.isEnabled) {
@@ -4133,22 +4926,33 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             }
         });
     };
-    NSString *fullPath = [self validatedFullPathForItem:targetItem];
     if (!targetItem || targetItem.isFolder || targetItem.isFramework ||
         targetItem.isTweakLoader || targetItem.isSelfPlugin ||
         [self isSelfPluginRelativePath:targetItem.relativePath] ||
         LCTweakNameIsLoaderOrSelf(targetItem.displayName) ||
-        !fullPath) {
+        !LCTweakRelativePathIsSafe(targetItem.relativePath)) {
         done(nil, LCTweakError(LCLocalized(
             @"The tweak file to replace was not found.")));
         return;
     }
-    if (![self claimOperationKeys:claimPaths]) {
+    // Claim first (allowBackup for the pipeline's own
+    // pre-replace backup), validate inside: the target — and
+    // the conflict copy whose binding may transfer — must
+    // not be swapped between validation and the replace.
+    if (![self claimOperationKeys:claimPaths allowBackup:YES]) {
         done(nil, LCTweakError(LCLocalized(
             @"Another operation is in progress. Please try again later.")));
         return;
     }
     operationClaimed = YES;
+    NSString *fullPath = [self validatedFullPathForItem:targetItem];
+    if (!fullPath ||
+        (conflictDisabledItem &&
+         ![self validatedFullPathForItem:conflictDisabledItem])) {
+        done(nil, LCTweakError(LCLocalized(
+            @"The tweak file to replace was not found.")));
+        return;
+    }
     // Capture registry state before the replace: the entry that
     // must move to the new bytes (and, in a conflict pair, the
     // binding that may sit on the disabled copy).
@@ -4298,7 +5102,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         if (!item.isFolder && !item.isFramework && !item.isTweakLoader &&
             !item.isSelfPlugin) {
             [tweaks addObject:item];
-            NSString *key = item.displayName.lowercaseString;
+            NSString *key = LCTweakNameKey(item.displayName);
             NSMutableArray<LCUpdaterTweakItem *> *bucket =
                 tweaksByName[key];
             if (!bucket) {
@@ -4332,7 +5136,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         }
         NSMutableSet<NSString *> *boundNames = [NSMutableSet set];
         for (LCUpdaterTweakItem *item in bound) {
-            [boundNames addObject:item.displayName.lowercaseString];
+            [boundNames addObject:LCTweakNameKey(item.displayName)];
         }
         if (boundNames.count > 1) {
             [[NSFileManager defaultManager] removeItemAtPath:tempDir
@@ -4355,7 +5159,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         NSString *name = path.lastPathComponent;
         [extractedNames addObject:name];
         [nameMatchExists addObject:
-            @(tweaksByName[name.lowercaseString] != nil)];
+            @(tweaksByName[LCTweakNameKey(name)] != nil)];
     }
     NSInteger boundIndex = LCUpdaterDebBoundTargetIndex(
         extractedNames, boundItem.displayName, nameMatchExists);
@@ -4379,7 +5183,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         LCUpdaterTweakItem *enabled = nil;
         LCUpdaterTweakItem *disabled = nil;
         for (LCUpdaterTweakItem *item in
-             tweaksByName[name.lowercaseString] ?: @[]) {
+             tweaksByName[LCTweakNameKey(name)] ?: @[]) {
             if (item.isEnabled) {
                 enabled = enabled ?: item;
             } else {
@@ -4396,7 +5200,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             LCUpdaterTweakItem *twinEnabled = nil;
             LCUpdaterTweakItem *twinDisabled = nil;
             for (LCUpdaterTweakItem *item in
-                 tweaksByName[boundItem.displayName.lowercaseString] ?: @[]) {
+                 tweaksByName[LCTweakNameKey(boundItem.displayName)] ?: @[]) {
                 if (item.isEnabled) {
                     twinEnabled = twinEnabled ?: item;
                 } else {
@@ -4570,7 +5374,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 @"The tweak file to replace was not found.")));
             return;
         }
-        NSString *destinationKey = destination.lowercaseString;
+        NSString *destinationKey = LCTweakNameKey(destination);
         if ([seenDestinations containsObject:destinationKey]) {
             fail(LCTweakError(LCLocalized(
                 @"This .deb contains a file that cannot be installed as a tweak.")));
@@ -4583,10 +5387,25 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             [claimPaths addObject:conflict.relativePath];
         }
     }
-    if (![self claimOperationKeys:claimPaths]) {
+    if (![self claimOperationKeys:claimPaths allowBackup:YES]) {
         fail(LCTweakError(LCLocalized(
             @"Another operation is in progress. Please try again later.")));
         return;
+    }
+    // Revalidate inside the claim: preflight ran unclaimed,
+    // so a target/conflict could have been swapped since.
+    for (NSNumber *indexKey in plan.targetsByIndex) {
+        LCUpdaterTweakItem *target = plan.targetsByIndex[indexKey];
+        LCUpdaterTweakItem *conflict =
+            plan.conflictsByIndex[indexKey];
+        if (![self validatedFullPathForItem:target] ||
+            (conflict &&
+             ![self validatedFullPathForItem:conflict])) {
+            [self releaseOperationKeys:claimPaths];
+            fail(LCTweakError(LCLocalized(
+                @"The tweak file to replace was not found.")));
+            return;
+        }
     }
     plan.claimedKeys = claimPaths;
     // Journal snapshot copies every destination: off the
@@ -4670,7 +5489,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 LCUpdaterTweakItem *conflict =
                     plan.conflictsByIndex[key];
                 NSString *conflictKey =
-                    conflict.relativePath.lowercaseString;
+                    LCTweakNameKey(conflict.relativePath);
                 if (!conflictKey.length ||
                     [deleted containsObject:conflictKey]) {
                     continue;
@@ -4685,10 +5504,10 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             }
         }
         NSDictionary *journal = plan.installJournal;
-        dispatch_async(dispatch_get_global_queue(
-                           QOS_CLASS_UTILITY, 0), ^{
-            [self discardJournal:journal];
-        });
+        // Synchronous discard: the committed marker must land
+        // before completion, or a crash in between would roll
+        // this finished, recorded install back at next launch.
+        [self discardJournal:journal];
         [self releaseOperationKeys:plan.claimedKeys];
         plan.claimedKeys = nil;
         plan.installJournal = nil;
@@ -4987,8 +5806,8 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
         // Case-insensitive: the filesystem is, and a link
         // spelled with different letter case still resolves
         // inside the bundle.
-        NSString *resolvedLower = resolved.lowercaseString;
-        NSString *bundleLower = canonicalBundle.lowercaseString;
+        NSString *resolvedLower = LCTweakNameKey(resolved);
+        NSString *bundleLower = LCTweakNameKey(canonicalBundle);
         if (![resolvedLower isEqualToString:bundleLower] &&
             ![resolvedLower hasPrefix:
                 [bundleLower stringByAppendingString:@"/"]]) {
@@ -5045,6 +5864,16 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
         done(nil, LCTweakError(LCLocalized(@"Tweaks folder not found.")));
         return;
     }
+    // Claim before creating/checking anything at the
+    // destination, like the dylib import path.
+    claimedPath = relativeFolderPath.length
+        ? [relativeFolderPath stringByAppendingFormat:@"/%@", bundleName]
+        : bundleName;
+    if (![self claimOperationKeys:@[claimedPath]]) {
+        done(nil, LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later.")));
+        return;
+    }
+    operationClaimed = YES;
     NSString *directory = relativeFolderPath.length ? [root stringByAppendingPathComponent:relativeFolderPath] : root;
     if (relativeFolderPath.length) {
         NSString *cumulative = root;
@@ -5070,14 +5899,6 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
         done(nil, dirError ?: LCTweakError(LCLocalized(@"Unknown Error")));
         return;
     }
-    claimedPath = relativeFolderPath.length
-        ? [relativeFolderPath stringByAppendingFormat:@"/%@", bundleName]
-        : bundleName;
-    if (![self claimOperationKeys:@[claimedPath]]) {
-        done(nil, LCTweakError(LCLocalized(@"Another operation is in progress. Please try again later.")));
-        return;
-    }
-    operationClaimed = YES;
     NSString *destination = [directory stringByAppendingPathComponent:bundleName];
     struct stat destinationStat;
     if (lstat(destination.fileSystemRepresentation,
@@ -5121,6 +5942,11 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
         done(nil, LCTweakError(LCLocalized(@"The executable in this .framework points outside the bundle. Import cancelled.")));
         return;
     }
+    if (!LCTweakFileSizeWithinCap(canonicalSource,
+                                  kLCTweakMaxDylibBytes)) {
+        done(nil, LCTweakError(LCLocalized(@"This .framework does not contain a valid arm64 Mach-O executable.")));
+        return;
+    }
     NSData *executableData = [NSData dataWithContentsOfFile:canonicalSource];
     if (!executableData.length || !LCUpdaterDataIsMachODylib(executableData)) {
         done(nil, LCTweakError(LCLocalized(@"This .framework does not contain a valid arm64 Mach-O executable.")));
@@ -5154,6 +5980,18 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
     if (![canonicalDestination hasPrefix:[canonicalBundle stringByAppendingString:@"/"]]) {
         [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
         done(nil, LCTweakError(LCLocalized(@"The executable in this .framework points outside the bundle. Import cancelled.")));
+        return;
+    }
+    // Reverify the copied executable, not just the source:
+    // a truncated/swapped copy was chmodded, patched and
+    // signed on the source check alone.
+    NSData *copiedData = LCTweakFileSizeWithinCap(
+            canonicalDestination, kLCTweakMaxDylibBytes)
+        ? [NSData dataWithContentsOfFile:canonicalDestination]
+        : nil;
+    if (!copiedData.length || !LCUpdaterDataIsMachODylib(copiedData)) {
+        [fm removeItemAtPath:destination error:nil];
+        done(nil, LCTweakError(LCLocalized(@"This .framework does not contain a valid arm64 Mach-O executable.")));
         return;
     }
     chmod(destinationExecutable.fileSystemRepresentation, 0755);
@@ -5207,8 +6045,17 @@ static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {
         }];
         return;
     }
+    // Size-check by lstat before reading: a multi-GB local
+    // file used to be loaded whole (jetsam) before the
+    // Mach-O/.deb caps downstream ever saw it.
+    int64_t cap = [kind isEqualToString:@"deb"]
+        ? kLCTweakMaxDebBytes : kLCTweakMaxDylibBytes;
+    if (!LCTweakFileSizeWithinCap(fileURL.path, cap)) {
+        done(nil, kind, LCTweakError(LCLocalized(@"Could not read this file.")));
+        return;
+    }
     NSData *data = [NSData dataWithContentsOfURL:fileURL];
-    if (!data.length) {
+    if (!data.length || (int64_t)data.length > cap) {
         done(nil, kind, LCTweakError(LCLocalized(@"Could not read this file.")));
         return;
     }

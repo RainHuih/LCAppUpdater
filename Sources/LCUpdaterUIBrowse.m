@@ -378,6 +378,50 @@ static void LCUpdaterConfigurePendingGridCell(
     cell.detailsHandler = nil;
 }
 
+LCUpdaterBrowseCellVM *LCUpdaterBuildSourceAppCellVM(
+    LCSourceApp *app, LCUpdaterSnapshot *snapshot,
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap,
+    BOOL *outPending) {
+    if (outPending) { *outPending = NO; }
+    if (!app) { return nil; }
+    LCAppUpdateMatch *match = nil;
+    LCInstalledApp *installed = nil;
+    if (snapshot.library.count >= 1500) {
+        // Same non-blocking gate as Browse cells: never build
+        // the whole match index on the main thread for one row.
+        LCUpdaterMatchLookupState state =
+            LCUpdaterMatchAndInstalledForSourceAppIfReady(
+                snapshot, app, &match, &installed);
+        if (state == LCUpdaterMatchLookupStatePending) {
+            if (outPending) { *outPending = YES; }
+            return nil;
+        }
+    } else {
+        LCUpdaterMatchAndInstalledForSourceApp(
+            snapshot, app, &match, &installed);
+    }
+    LCUpdaterTargetResolution *resolution =
+        LCUpdaterResolveSourceTargetForInstalledBundle(
+            LCUpdaterTargetSourceFromSourceApp(app),
+            installed.bundleIdentifier, installed.version,
+            installed.buildVersion);
+    return LCUpdaterBuildBrowseCellVM(
+        app, snapshot, displayMap ?: @{}, NO, resolution,
+        nil, match, installed, YES, nil);
+}
+void LCUpdaterApplySourceAppCellVM(LCUpdaterAppCell *cell,
+                                   LCUpdaterBrowseCellVM *vm,
+                                   UIViewController *controller) {
+    if (cell && vm) {
+        LCUpdaterApplyBrowseCellVM(cell, vm, controller);
+    }
+}
+void LCUpdaterConfigurePendingSourceAppCell(LCUpdaterAppCell *cell,
+                                            LCSourceApp *app) {
+    if (cell && app) {
+        LCUpdaterConfigurePendingListCell(cell, app);
+    }
+}
 void LCUpdaterConfigureSourceAppCell(LCUpdaterAppCell *cell,
                                             LCSourceApp *app,
                                             LCUpdaterSnapshot *snapshot,
@@ -464,7 +508,8 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSArray<LCSourceApp *> *entries,
     NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroups,
     NSString *metrics,
-    NSArray<LCInstalledApp *> *installedApps) {
+    NSArray<LCInstalledApp *> *installedApps,
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap) {
     NSMutableArray<NSString *> *keys =
         [NSMutableArray arrayWithCapacity:entries.count + 2];
     [keys addObject:metrics ?: @""];
@@ -498,6 +543,19 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             latest.downloadURL.absoluteString ?: @"",
             latest.version ?: @"",
             latest.releaseDate ?: @""];
+        // Resolved display identity, not just app.sourceName:
+        // a collision marker appearing/disappearing (another
+        // source added/removed/renamed, measured head changed)
+        // rewrites the rendered source label + accessibility
+        // text while every raw field above stays identical, so
+        // keying the raw name deduped the repaint away.
+        LCUpdaterSourceDisplayIdentity *identity =
+            LCUpdaterDisplayIdentityForSourceApp(app, displayMap);
+        [key appendFormat:@"|%@|%@|%@|%@",
+            identity.wideDisplayName ?: @"",
+            identity.gridDisplayName ?: @"",
+            identity.accessibleLabel ?: @"",
+            identity.marker ?: @""];
         NSString *bundle =
             LCTrimmedBundleIdentifier(app.bundleIdentifier)
                 .lowercaseString;
@@ -507,13 +565,16 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
             // locked flag, developer, and target build /
             // prerelease / link — not just the
             // representative's — so all of them key here.
-            [key appendFormat:@"|%@:%@:%@:%d:%d:%@",
+            LCUpdaterSourceDisplayIdentity *memberIdentity =
+                LCUpdaterDisplayIdentityForSourceApp(member, displayMap);
+            [key appendFormat:@"|%@:%@:%@:%d:%d:%@:%@",
                 member.sourceName ?: @"",
                 member.latestVersion.displayVersion ?: @"",
                 member.latestVersion.buildVersion ?: @"",
                 member.locked,
                 member.latestVersion.prerelease,
-                member.developerName ?: @""];
+                member.developerName ?: @"",
+                memberIdentity.wideDisplayName ?: @""];
         }
         [keys addObject:key];
     }
@@ -617,6 +678,7 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     NSString *_pendingComputedQuery;
     NSString *_pendingComputedFocusedKey;
     BOOL _pendingComputedScheduled;
+    BOOL _pendingFlushDeferredScheduled;
     CGFloat _cachedRowHeight;
     NSString *_cachedRowHeightCategory;
 }
@@ -996,9 +1058,25 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     // Snapshot applies deferred while covered / in a
-    // transition flush now that the page has settled.
-    [self flushPendingSnapshotApply];
-    [self flushPendingComputedFilter];
+    // transition flush now that the page has settled — but
+    // on the NEXT runloop turn, not inside the appearance
+    // frame: landing the pending snapshot/filter reload
+    // synchronously here stacked it on top of the tab-switch
+    // install + layout in the same frame (the switch hitch).
+    // The flushes keep their own covered/scroll gates, so a
+    // switch away before the turn runs just re-stashes.
+    if ((_pendingSnapshotApply || _pendingComputedFilter) &&
+        !_pendingFlushDeferredScheduled) {
+        _pendingFlushDeferredScheduled = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterBrowseViewController *controller = weakSelf;
+            if (!controller) { return; }
+            controller->_pendingFlushDeferredScheduled = NO;
+            [controller flushPendingSnapshotApply];
+            [controller flushPendingComputedFilter];
+        });
+    }
 }
 /// Fixed itemSize: every grid item is the same size, so the
 /// per-item delegate made flow layout ask 8000 times on
@@ -1646,7 +1724,11 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
         [previousKey isEqualToString:_retrySourceKey];
     _snapshot = snapshot;
     _snapshotGeneration++;
-    _displayMapSignature = nil;
+    // _displayMapSignature deliberately kept: rebuildSourceMenu
+    // signatures the display inputs themselves, so a publish
+    // that changed no source identity reuses the measured map
+    // (and the cell VMs keyed to it) instead of re-measuring
+    // every source head on every progressive publish.
     [self clearBrowseCellCaches];
     [_topCollapser refreshMetrics];
     NSArray *allSources = [(_snapshot.jsonStatuses ?: @[]) arrayByAddingObjectsFromArray:_snapshot.gitHubStatuses ?: @[]];
@@ -1685,9 +1767,12 @@ static NSArray<NSString *> *LCUpdaterBrowseEntryContentKeys(
     BOOL focusWasRemoved = selectedRemoved &&
         ((wasRetrying && focusedBefore == _errorRetryButton) ||
          (retryWasRemovedSource && [focusedBefore isKindOfClass:[UIButton class]]));
-    _displayMap = LCUpdaterSourceDisplayMap(_snapshot);
-    [self refreshWarningHeader];
+    // No unmeasured display map here: rebuildSourceMenu builds
+    // the measured map (or reuses the cached one) and must run
+    // before the warning header reads it. Building both maps
+    // per apply also churned the VM generation pointer twice.
     [self rebuildSourceMenu];
+    [self refreshWarningHeader];
     [self applyFilter];
     LCUpdaterLog(@"Browse snapshot applied: %lu entries, "
                  @"manualRefresh=%d trigger=%@ sig=%@ library=%lu",
@@ -2183,10 +2268,26 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     if (viewport < 1.0) {
         viewport = UIScreen.mainScreen.bounds.size.width;
     }
-    NSString *signature = [NSString stringWithFormat:@"%lu|%ld|%.2f|%@|%d",
-        (unsigned long)_snapshotGeneration, (long)_layout, viewport,
+    // Signature over the measured map's actual inputs (every
+    // status identity field + surface metrics + language),
+    // not the snapshot generation: progressive publishes that
+    // only add apps reuse the cached map instead of
+    // re-measuring all source heads each time.
+    NSMutableString *signature = [NSMutableString stringWithFormat:
+        @"%ld|%.2f|%@|%d|%@|%@",
+        (long)_layout, viewport,
         self.traitCollection.preferredContentSizeCategory ?: @"",
-        UIAccessibilityIsBoldTextEnabled() ? 1 : 0];
+        UIAccessibilityIsBoldTextEnabled() ? 1 : 0,
+        LCLocalized(@"Unnamed Source"), LCLocalized(@"Source")];
+    for (LCSourceStatus *status in
+             LCUpdaterAllSourceStatuses(_snapshot)) {
+        [signature appendFormat:@"\n%@\t%@\t%@\t%d\t%@",
+            LCUpdaterSourceKeyForStatus(status) ?: @"",
+            status.name ?: @"",
+            status.url.absoluteString ?: @"",
+            status.isGitHub,
+            status.gitHubFullName ?: @""];
+    }
     if (![signature isEqualToString:_displayMapSignature]) {
         _displayMapSignature = signature;
         _displayMap = LCUpdaterSourceDisplayMapWithMeasuredSurfaces(
@@ -2480,6 +2581,8 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSString *selectedKey = _selectedSourceKey;
     LCUpdaterSnapshot *snapshot = _snapshot;
     LCUpdaterBrowseSort sort = _sort;
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
+        *displayMap = _displayMap;
     if (totalApps < 1500) {
         // Invalidate any in-flight background compute: without
         // the bump its generation still matches and the stale
@@ -2489,9 +2592,13 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
             __ATOMIC_RELAXED);
         NSDictionary *computed = [self computeFilterWithSources:sources
             nameSorted:nameSorted selectedKey:selectedKey query:query
-            sort:sort snapshot:snapshot metricsKey:metricsKey];
-        [self applyComputedFilter:computed query:query
-            focusedInstallKey:focusedInstallKey];
+            sort:sort snapshot:snapshot metricsKey:metricsKey
+            displayMap:_displayMap
+            generation:_applyFilterGeneration];
+        if (computed) {
+            [self applyComputedFilter:computed query:query
+                focusedInstallKey:focusedInstallKey];
+        }
         [self clearSortFeedback];
         return;
     }
@@ -2539,7 +2646,9 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         }
         NSDictionary *computed = [weakSelf computeFilterWithSources:sources
             nameSorted:nameSorted selectedKey:selectedKey query:query
-            sort:sort snapshot:snapshot metricsKey:metricsKey];
+            sort:sort snapshot:snapshot metricsKey:metricsKey
+            displayMap:displayMap generation:generation];
+        if (!computed) { return; } // superseded mid-compute
         dispatch_async(dispatch_get_main_queue(), ^{
             LCUpdaterBrowseViewController *controller = weakSelf;
             if (!controller ||
@@ -2558,7 +2667,18 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     query:(NSString *)query
     sort:(LCUpdaterBrowseSort)sort
     snapshot:(LCUpdaterSnapshot *)snapshot
-    metricsKey:(NSString *)metricsKey {
+    metricsKey:(NSString *)metricsKey
+    displayMap:(NSDictionary<NSString *,
+        LCUpdaterSourceDisplayIdentity *> *)displayMap
+    generation:(NSUInteger)generation {
+    // Generation abort: a newer applyFilter supersedes this
+    // round; bail between phases (and inside the long loops)
+    // instead of finishing O(N) work whose result the apply
+    // guard would only drop. Nil = superseded.
+    BOOL (^superseded)(void) = ^BOOL {
+        return __atomic_load_n(&_applyFilterGeneration,
+                               __ATOMIC_RELAXED) != generation;
+    };
     // Build the claims/match index here, on the compute
     // queue, unconditionally: single-source views never call
     // MatchForSourceApp below, so the first visible cell used
@@ -2589,6 +2709,10 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     NSMutableArray<LCSourceApp *> *entries = [NSMutableArray array];
     NSMutableArray<LCSourceApp *> *fullEntries = [NSMutableArray array];
     NSMutableSet<LCSourceApp *> *matched = [NSMutableSet set];
+    // Normalize + lowercase the query once for the whole list,
+    // not once per entry inside the match helper.
+    NSString *normalizedQuery =
+        LCUpdaterNormalizeBrowseQuery(query).lowercaseString;
     for (NSUInteger i = 0; i < sources.count; i++) {
         LCSourceStatus *status = sources[i];
         if (selectedSourceKey &&
@@ -2598,15 +2722,21 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         // Filtering preserves per-source name order, so the
         // default sort needs no further work.
         NSArray<LCSourceApp *> *apps = nameSorted[i];
+        NSUInteger scanned = 0;
         for (LCSourceApp *app in apps) {
+            if ((++scanned & 0xFF) == 0 && superseded()) {
+                return nil;
+            }
             [fullEntries addObject:app];
-            if (LCUpdaterBrowseMatchesQuery(query, app.name, app.bundleIdentifier,
-                                            app.sourceName, app.gitHubFullName)) {
+            if (LCUpdaterBrowseMatchesNormalizedQuery(
+                    normalizedQuery, app.name, app.bundleIdentifier,
+                    app.sourceName, app.gitHubFullName)) {
                 [matched addObject:app];
                 [entries addObject:app];
             }
         }
     }
+    if (superseded()) { return nil; }
     NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroupsResult = nil;
     if (!selectedSourceKey) {
         // All view: one entry per bundle ID, grouped from the FULL
@@ -2674,6 +2804,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         mergedGroupsResult = merged;
         entries = mergedEntries;
     }
+    if (superseded()) { return nil; }
     NSDictionary<NSString *, NSArray<LCSourceApp *> *> *mergedGroups = mergedGroupsResult;
     NSArray<LCSourceApp *> *sortedEntries = LCUpdaterBrowseSortedItems(entries, sort,
         ^NSString *(LCSourceApp *app) { return app.name; },
@@ -2702,7 +2833,7 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
         @"entryKeys": LCUpdaterBrowseEntryKeys(sortedEntries),
         @"entryContentKeys": LCUpdaterBrowseEntryContentKeys(
             sortedEntries, mergedGroupsResult, metricsKey,
-            snapshot.installedApps),
+            snapshot.installedApps, displayMap),
         @"nameSorted": nameSorted ?: @[],
         @"sources": sources ?: @[],
     };

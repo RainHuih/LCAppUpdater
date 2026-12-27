@@ -31,12 +31,18 @@ NS_ASSUME_NONNULL_BEGIN
 /// foreground and defaults-change observers all check this first.
 @property (nonatomic, readonly) BOOL enabled;
 /// Sync translation settings including per-provider API keys.
-/// Default YES. Persisted; changing it takes effect on the next
-/// sync and never deletes the cloud copy of the layer: turning
-/// it off only stops this device sending/applying it, the keys
-/// already in the cloud copy stay there until the cloud copy
-/// itself is deleted (disable with Delete Cloud Copy, then
-/// enable again with the layer off). Turning a layer off also
+/// Default YES. Persisted. Turning it off stops this device
+/// sending/applying the layer AND purges it from the cloud
+/// copy: the next sync round pushes a translation tombstone
+/// stamped at the toggle time (capped like every collect
+/// stamp), so the API keys already in the cloud copy are
+/// removed, not merely stopped. Local keys are kept on this
+/// device; another device still including translation keeps
+/// its local keys too and defers to the tombstone until its
+/// translation settings are edited, which re-uploads them.
+/// Keys re-added on another device after the toggle stamp
+/// survive the purge. Turning it back on before the purge
+/// lands cancels the purge. Turning a layer off also
 /// captures its local baseline synchronously (a per-kind hash
 /// snapshot), so an edit made while excluded is never mistaken
 /// for the exclusion-time state.
@@ -91,13 +97,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// it reported needsConfirmation. The cloud copy is re-fetched
 /// and re-merged first, so a stale pending snapshot never
 /// overwrites concurrent syncs. Fails when no merge is pending
-/// (for example after an app restart — enable again).
+/// (for example after an app restart — enable again). A
+/// pending merge expires fifteen minutes after it was
+/// prepared: a timer then discards it and its retained key
+/// material whether or not confirm is ever tapped, and a
+/// confirm after expiry fails the same way.
 - (void)confirmPendingEnableWithCompletion:
     (void (^)(BOOL success, NSString *_Nullable message))completion;
 
 /// Discard a pending first-enable merge and its retained key
 /// material (the user cancelled the confirmation). A pending
-/// merge also expires on its own after fifteen minutes.
+/// merge also expires on its own after fifteen minutes: the
+/// expiry timer clears the same state, key material included,
+/// without waiting for a confirm or cancel.
 - (void)cancelPendingEnable;
 
 /// Pull, merge, apply and push now. Fails when sync is off, the

@@ -199,6 +199,19 @@ int main(void) {
               backDates[@"/tmp/arch.ipa"] == nil &&
               backDates[@"/tmp/failback.ipa"] == nil,
               "pending backup dates backup-only");
+        // Direct fields are length-capped like facts.
+        NSString *huge = [@"" stringByPaddingToLength:5000
+                                           withString:@"x"
+                                      startingAtIndex:0];
+        NSDictionary *cappedRecord =
+            LCUpdaterPendingDownloadOutcomeRecord(
+                nil, huge, huge, huge, YES, huge, 1000, huge);
+        CHECK([cappedRecord[@"appName"] length] == 2048 &&
+              [cappedRecord[@"version"] length] == 2048 &&
+              [cappedRecord[@"bundleIdentifier"] length] == 2048 &&
+              [cappedRecord[@"message"] length] == 2048 &&
+              [cappedRecord[@"token"] length] == 2048,
+              "direct pending-outcome fields capped");
         if (failures) { NSLog(@"%d background download test(s) failed", failures); return 1; }
         NSLog(@"background download policy tests passed");
     }

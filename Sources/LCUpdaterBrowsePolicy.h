@@ -122,6 +122,17 @@ FOUNDATION_EXPORT BOOL LCUpdaterBrowseMatchesQuery(
     NSString * _Nullable sourceName,
     NSString * _Nullable gitHubFullName);
 
+/// Same match for callers filtering a whole list: the query is
+/// normalized + lowercased ONCE by the caller
+/// (LCUpdaterNormalizeBrowseQuery(query).lowercaseString) instead
+/// of per entry. An empty normalized query matches everything.
+FOUNDATION_EXPORT BOOL LCUpdaterBrowseMatchesNormalizedQuery(
+    NSString * _Nullable normalizedLowercaseQuery,
+    NSString * _Nullable name,
+    NSString * _Nullable bundleIdentifier,
+    NSString * _Nullable sourceName,
+    NSString * _Nullable gitHubFullName);
+
 /// Sort browse entries. Items are opaque; the extractor blocks supply the
 /// fields each ordering needs (any may return nil). Default sort returns
 /// the input order unchanged (the caller supplies sources-by-name,

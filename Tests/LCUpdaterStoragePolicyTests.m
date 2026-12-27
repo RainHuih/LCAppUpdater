@@ -150,6 +150,11 @@ int main(void) {
                    isEqualToString:
                        LCUpdaterStorageDuplicateGroupKey(@"com.a", @"1.3")],
               "different versions are different groups");
+        // Newline boundary shift must not collide groups.
+        CHECK(![LCUpdaterStorageDuplicateGroupKey(@"com.a\n1.0", @"2")
+                   isEqualToString:
+                       LCUpdaterStorageDuplicateGroupKey(@"com.a", @"1.0\n2")],
+              "newline in bundle/version does not collide groups");
 
         // --- Duplicate keeper: newest wins when nothing protected.
         NSArray<LCUpdaterStorageItem *> *dupes = @[

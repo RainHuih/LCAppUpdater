@@ -497,6 +497,23 @@ void LCApplyIcon(UIImageView *view, UIImage * _Nullable icon);
 - (instancetype)initWithRepo:(LCGitHubRepo *)repo installed:(NSArray<LCInstalledApp *> *)installed;
 @end
 
+/// Opaque Browse cell VM (LCUpdaterUIBrowse.m) so Source
+/// Detail can cache/prefetch VMs like Browse instead of
+/// rebuilding one per dequeue. Build returns nil with
+/// *outPending YES on large lists while the match index is
+/// still building (cache nothing; configure the pending
+/// placeholder and rebuild on the ready notification).
+@class LCUpdaterBrowseCellVM;
+LCUpdaterBrowseCellVM * _Nullable LCUpdaterBuildSourceAppCellVM(
+    LCSourceApp *app,
+    LCUpdaterSnapshot * _Nullable snapshot,
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> * _Nullable displayMap,
+    BOOL * _Nullable outPending);
+void LCUpdaterApplySourceAppCellVM(LCUpdaterAppCell *cell,
+                                   LCUpdaterBrowseCellVM *vm,
+                                   UIViewController * _Nullable controller);
+void LCUpdaterConfigurePendingSourceAppCell(LCUpdaterAppCell *cell,
+                                            LCSourceApp *app);
 void LCUpdaterConfigureSourceAppCell(LCUpdaterAppCell *cell,
                                             LCSourceApp *app,
                                             LCUpdaterSnapshot * _Nullable snapshot,

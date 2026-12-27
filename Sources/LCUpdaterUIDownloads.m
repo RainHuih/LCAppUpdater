@@ -530,6 +530,12 @@ void LCUpdaterInstallArchivedIPA(
     NSDictionary<NSString *, LCSourceApp *> *_libraryByNameVersion;
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
         *_sourceDisplayMap;
+    // Snapshot the indexes above were built from. Weak: a
+    // replaced snapshot deallocs and the next reload
+    // rebuilds; identity (not content) is the key because
+    // snapshots are published whole, never mutated after.
+    __weak LCUpdaterSnapshot *_indexedSnapshot;
+    BOOL _hasSnapshotIndex;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -670,71 +676,83 @@ void LCUpdaterInstallArchivedIPA(
     LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
     _downloads = [manager allDownloads];
     _archives = [manager archivedIPAs];
-    NSMutableDictionary<NSString *, NSString *> *installed =
-        [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, NSString *> *installedBuilds =
-        [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, UIImage *> *installedIcons =
-        [NSMutableDictionary dictionary];
     LCUpdaterSnapshot *snapshot =
         [LCUpdaterService sharedService].latestSnapshot;
-    for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
-        if (app.bundleIdentifier.length && app.version.length) {
-            installed[app.bundleIdentifier.lowercaseString] = app.version;
-            if (app.buildVersion.length) {
-                installedBuilds[app.bundleIdentifier.lowercaseString] =
-                    app.buildVersion;
-            }
-        }
-        if (app.bundleIdentifier.length && app.icon) {
-            installedIcons[app.bundleIdentifier.lowercaseString] =
-                app.icon;
-        }
-    }
-    _installedVersionsByBundle = installed;
-    _installedBuildsByBundle = installedBuilds;
-    _installedIconsByBundle = installedIcons;
-    // Index the library once per reload (not per row):
-    // bundle ID -> app, and "name|version" -> app for
-    // archives whose declared/actual bundle matches no
-    // library entry. Prefer candidates carrying an icon.
-    NSMutableDictionary<NSString *, LCSourceApp *> *byBundle =
-        [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSString *, LCSourceApp *> *byNameVersion =
-        [NSMutableDictionary dictionary];
-    for (LCSourceApp *app in snapshot.library ?: @[]) {
-        if (app.bundleIdentifier.length) {
-            NSString *key = app.bundleIdentifier.lowercaseString;
-            LCSourceApp *existing = byBundle[key];
-            if (!existing ||
-                (!existing.iconURL && app.iconURL)) {
-                byBundle[key] = app;
-            }
-        }
-        if (!app.name.length) {
-            continue;
-        }
-        NSString *nameKey = app.name.lowercaseString;
-        for (LCSourceVersion *version in app.versions ?: @[]) {
-            for (NSString *text in @[version.version ?: @"",
-                                     version.absoluteVersion ?: @"",
-                                     version.displayVersion ?: @""]) {
-                if (!text.length) {
-                    continue;
+    // Rebuilding the installed/library indexes walks the
+    // whole snapshot (thousands of apps x versions) on the
+    // main thread; reloadFromManager runs on every
+    // structural download change and every appear. The
+    // indexes only depend on the snapshot, so rebuild
+    // only when a new snapshot was published. The archive
+    // scan above stays: it is the freshness source for
+    // the rows themselves.
+    if (!_hasSnapshotIndex || _indexedSnapshot != snapshot) {
+        NSMutableDictionary<NSString *, NSString *> *installed =
+            [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSString *> *installedBuilds =
+            [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, UIImage *> *installedIcons =
+            [NSMutableDictionary dictionary];
+        for (LCInstalledApp *app in snapshot.installedApps ?: @[]) {
+            if (app.bundleIdentifier.length && app.version.length) {
+                installed[app.bundleIdentifier.lowercaseString] = app.version;
+                if (app.buildVersion.length) {
+                    installedBuilds[app.bundleIdentifier.lowercaseString] =
+                        app.buildVersion;
                 }
-                NSString *key = [NSString stringWithFormat:
-                    @"%@|%@", nameKey, text.lowercaseString];
-                LCSourceApp *existing = byNameVersion[key];
+            }
+            if (app.bundleIdentifier.length && app.icon) {
+                installedIcons[app.bundleIdentifier.lowercaseString] =
+                    app.icon;
+            }
+        }
+        _installedVersionsByBundle = installed;
+        _installedBuildsByBundle = installedBuilds;
+        _installedIconsByBundle = installedIcons;
+        // Index the library once per snapshot (not per row):
+        // bundle ID -> app, and "name|version" -> app for
+        // archives whose declared/actual bundle matches no
+        // library entry. Prefer candidates carrying an icon.
+        NSMutableDictionary<NSString *, LCSourceApp *> *byBundle =
+            [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, LCSourceApp *> *byNameVersion =
+            [NSMutableDictionary dictionary];
+        for (LCSourceApp *app in snapshot.library ?: @[]) {
+            if (app.bundleIdentifier.length) {
+                NSString *key = app.bundleIdentifier.lowercaseString;
+                LCSourceApp *existing = byBundle[key];
                 if (!existing ||
                     (!existing.iconURL && app.iconURL)) {
-                    byNameVersion[key] = app;
+                    byBundle[key] = app;
+                }
+            }
+            if (!app.name.length) {
+                continue;
+            }
+            NSString *nameKey = app.name.lowercaseString;
+            for (LCSourceVersion *version in app.versions ?: @[]) {
+                for (NSString *text in @[version.version ?: @"",
+                                         version.absoluteVersion ?: @"",
+                                         version.displayVersion ?: @""]) {
+                    if (!text.length) {
+                        continue;
+                    }
+                    NSString *key = [NSString stringWithFormat:
+                        @"%@|%@", nameKey, text.lowercaseString];
+                    LCSourceApp *existing = byNameVersion[key];
+                    if (!existing ||
+                        (!existing.iconURL && app.iconURL)) {
+                        byNameVersion[key] = app;
+                    }
                 }
             }
         }
+        _libraryByBundle = byBundle;
+        _libraryByNameVersion = byNameVersion;
+        _sourceDisplayMap = LCUpdaterSourceDisplayMap(snapshot);
+        _indexedSnapshot = snapshot;
+        _hasSnapshotIndex = YES;
     }
-    _libraryByBundle = byBundle;
-    _libraryByNameVersion = byNameVersion;
-    _sourceDisplayMap = LCUpdaterSourceDisplayMap(snapshot);
     [self.tableView reloadData];
 }
 /// Library app behind an archived IPA, when the snapshot
@@ -865,7 +883,13 @@ void LCUpdaterInstallArchivedIPA(
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1 && _archives.count > 0) {
-        int64_t total = [[LCUpdaterAppDownloadManager sharedManager] totalArchivedBytes];
+        // Sum the archives already scanned for the rows;
+        // totalArchivedBytes re-scans the directory (queue
+        // sync + stat per file) on every footer query.
+        int64_t total = 0;
+        for (LCUpdaterArchivedIPA *archived in _archives) {
+            total += archived.size;
+        }
         NSString *size = LCFormatSize(@(total));
         if (size.length) {
             NSUInteger keep = LCUpdaterAppArchiveKeepCount();
@@ -898,10 +922,16 @@ void LCUpdaterInstallArchivedIPA(
         if (multi) {
             cell.textLabel.text =
                 LCLocalized(@"Multi-Thread Download");
-            UISwitch *toggle = [[UISwitch alloc] init];
+            UISwitch *toggle =
+                [cell.accessoryView
+                    isKindOfClass:[UISwitch class]]
+                    ? (UISwitch *)cell.accessoryView
+                    : [[UISwitch alloc] init];
             toggle.on = LCUpdaterMultiThreadDownloadEnabled();
             toggle.accessibilityLabel =
                 LCLocalized(@"Multi-Thread Download");
+            [toggle removeTarget:nil action:NULL
+                forControlEvents:UIControlEventValueChanged];
             [toggle addTarget:self
                        action:@selector(multiThreadDownloadToggled:)
              forControlEvents:UIControlEventValueChanged];

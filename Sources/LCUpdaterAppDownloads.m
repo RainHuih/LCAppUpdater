@@ -618,6 +618,11 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 /// Chunk indices waiting out a retry delay: worker launch must
 /// not immediately relaunch them with attempts reset.
 @property (nonatomic, strong, nullable) NSMutableSet<NSNumber *> *multiRetryPendingChunks;
+/// Failed-attempt count per chunk index, preserved across the
+/// retry delay and pause/resume so worker launch (which enforces
+/// the connection cap) relaunches retries with their count
+/// instead of the retry timer launching past the cap.
+@property (nonatomic, strong, nullable) NSMutableDictionary<NSNumber *, NSNumber *> *multiChunkAttempts;
 @end
 
 @implementation LCUpdaterArchivedIPA
@@ -4888,11 +4893,26 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSString *key = download.provenanceKey.length
         ? download.provenanceKey
         : [self provenanceKeyForIdentity:[self identityForDownload:download]];
-    NSMutableArray *waiters = key.length ? _waitersByURL[key] : nil;
-    if (key.length) {
+    // A stale object (e.g. an old Failed row) completing after a
+    // newer download took over the same provenance slot must not
+    // steal the new download's waiters or registration.
+    LCUpdaterAppDownload *slotOwner = key.length ? _byURL[key] : nil;
+    BOOL ownsSlot = !slotOwner || slotOwner == download;
+    NSMutableArray *waiters =
+        (key.length && ownsSlot) ? _waitersByURL[key] : nil;
+    if (key.length && ownsSlot) {
         [_waitersByURL removeObjectForKey:key];
         [_byURL removeObjectForKey:key];
     }
+    // Terminal state: the resume record has no further use.
+    // Success via verify, SHA/HTTP/stage failure and cancel all
+    // land here; leaving the blob/map behind resurrects a ghost
+    // Paused entry after relaunch (multi already cleared its
+    // entry in finishMultiDownload:, single never did). The
+    // map-entry clear is file-name matched, so a stale object
+    // cannot delete a newer download's record.
+    [self clearResumeDataForDownload:download];
+    download.resumeFileName = nil;
     if (download.task) {
         [_byTask removeObjectForKey:download.task];
         download.task = nil;
@@ -5037,6 +5057,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             LCUpdaterNormalizedDeclaredSHA256(request.expectedSHA256);
         BOOL sizeChanged = newSize &&
             ![newSize isEqualToNumber:existing.expectedSize ?: @0];
+        BOOL shaChanged = newSHA.length &&
+            ![newSHA isEqualToString:existing.expectedSHA256 ?: @""];
         if (newSHA.length) {
             existing.expectedSHA256 = newSHA;
         }
@@ -5046,7 +5068,24 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 existing.expectedBytes = newSize.longLongValue;
             }
         }
-        if (sizeChanged && existing.multiTotalBytes > 0) {
+        if ((sizeChanged || shaChanged) &&
+            existing.state == LCUpdaterAppDownloadStatePaused) {
+            // Paused bytes were fetched against the old declared
+            // metadata: a single-connection resume blob would
+            // splice the old partial onto the corrected resource
+            // (multi already dropped its partial on size change).
+            // Drop the resume state; the attach below restarts
+            // fresh against the corrected size/SHA.
+            if (existing.multiTotalBytes > 0) {
+                [self discardMultiDownload:existing];
+            } else {
+                [self clearResumeDataForDownload:existing];
+                existing.resumeFileName = nil;
+            }
+            existing.receivedBytes = 0;
+            existing.expectedBytes =
+                existing.expectedSize.longLongValue;
+        } else if (sizeChanged && existing.multiTotalBytes > 0) {
             if (existing.state ==
                     LCUpdaterAppDownloadStateDownloading) {
                 // Restart after the attach below registers its
@@ -5113,6 +5152,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     for (LCUpdaterAppDownload *old in [_downloads copy]) {
         NSString *oldKey = [self provenanceKeyForIdentity:[self identityForDownload:old]];
         if (old.state == LCUpdaterAppDownloadStateFailed && [oldKey isEqualToString:key]) {
+            [self clearResumeDataForDownload:old];
+            old.resumeFileName = nil;
             [_downloads removeObject:old];
         }
     }
@@ -5152,6 +5193,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             NSString *oldKey = [self provenanceKeyForIdentity:[self identityForDownload:old]];
             if ((old.state == LCUpdaterAppDownloadStatePaused || old.state == LCUpdaterAppDownloadStateFailed) &&
                 [oldKey isEqualToString:key]) {
+                [self clearResumeDataForDownload:old];
+                old.resumeFileName = nil;
                 [_downloads removeObject:old];
             }
         }
@@ -5531,6 +5574,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.multiLastModified = lastModified;
     download.multiResolvedURL = resolvedURL;
     download.multiRetryPendingChunks = [NSMutableSet set];
+    download.multiChunkAttempts = [NSMutableDictionary dictionary];
     download.multiChunks = chunks;
     download.multiCompletedChunks = [NSMutableSet set];
     download.multiActiveChunks = [NSMutableDictionary dictionary];
@@ -5564,6 +5608,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     }
     if (!download.multiRetryPendingChunks) {
         download.multiRetryPendingChunks = [NSMutableSet set];
+    }
+    if (!download.multiChunkAttempts) {
+        download.multiChunkAttempts = [NSMutableDictionary dictionary];
     }
     if (!download.multiHandle && download.multiPartialPath.length) {
         // Resume reopens the partial by path: validate it is
@@ -5610,7 +5657,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             continue;
         }
         [self launchChunk:i forDownload:download
-               generation:generation attempts:0];
+               generation:generation
+                 attempts:download.multiChunkAttempts[@(i)]
+                              .unsignedIntegerValue];
     }
     [self postChangeNotification];
 }
@@ -5711,6 +5760,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.multiLastModified = nil;
     download.multiResolvedURL = nil;
     download.multiRetryPendingChunks = nil;
+    download.multiChunkAttempts = nil;
     [self clearResumeDataForDownload:download];
     download.resumeFileName = nil;
 }
@@ -5772,6 +5822,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.multiLastModified = nil;
     download.multiResolvedURL = nil;
     download.multiRetryPendingChunks = nil;
+    download.multiChunkAttempts = nil;
     [self clearResumeMapEntryForDownload:download];
     download.resumeFileName = nil;
     if (![self stageFinishedFileAtPath:partial download:download]) {
@@ -5932,6 +5983,8 @@ didReceiveResponse:(NSURLResponse *)response
         context.receivedInAttempt == context.chunk.length;
     if (chunkComplete) {
         [download.multiCompletedChunks addObject:@(context.chunkIndex)];
+        [download.multiChunkAttempts
+            removeObjectForKey:@(context.chunkIndex)];
         [self updateMultiReceivedBytes:download];
         @try { [download.multiHandle synchronizeFile]; }
         @catch (__unused NSException *e) {}
@@ -5964,6 +6017,11 @@ didReceiveResponse:(NSURLResponse *)response
             NSUInteger generation = download.multiGeneration;
             NSUInteger index = context.chunkIndex;
             [download.multiRetryPendingChunks addObject:@(index)];
+            if (!download.multiChunkAttempts) {
+                download.multiChunkAttempts =
+                    [NSMutableDictionary dictionary];
+            }
+            download.multiChunkAttempts[@(index)] = @(attempts);
             [self updateMultiReceivedBytes:download];
             [self startChunkWorkersForDownload:download];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -5974,8 +6032,13 @@ didReceiveResponse:(NSURLResponse *)response
                     download.state == LCUpdaterAppDownloadStateDownloading &&
                     ![download.multiCompletedChunks containsObject:@(index)] &&
                     !download.multiActiveChunks[@(index)]) {
-                    [self launchChunk:index forDownload:download
-                           generation:generation attempts:attempts];
+                    // Relaunch through worker launch, never
+                    // directly: the freed slot may already have
+                    // been refilled, and a direct launch here
+                    // pushed active chunks past the connection
+                    // cap (up to 2x). Attempts ride in
+                    // multiChunkAttempts.
+                    [self startChunkWorkersForDownload:download];
                 }
             });
             return;
@@ -6011,6 +6074,14 @@ didReceiveResponse:(NSURLResponse *)response
             return;
         }
         if (download.state != LCUpdaterAppDownloadStateDownloading) {
+            return;
+        }
+        if (download.pausing) {
+            // Double-tap: state stays Downloading until the
+            // resume-data block lands, and a second
+            // cancelByProducingResumeData: on the same task
+            // delivers nil data that would clear the blob the
+            // first pause just stored.
             return;
         }
         if (download.cancelRequested) {
@@ -6050,6 +6121,16 @@ didReceiveResponse:(NSURLResponse *)response
         [task cancelByProducingResumeData:^(NSData *resumeData) {
             dispatch_async(self->_queue, ^{
                 [self->_byTask removeObjectForKey:task];
+                if (download.task != task) {
+                    // Superseded (or already completed by the
+                    // didComplete pausing branch): this block
+                    // owns nothing; never nil a newer task or
+                    // transition state under it.
+                    if (!download.task) {
+                        download.pausing = NO;
+                    }
+                    return;
+                }
                 download.task = nil;
                 download.pausing = NO;
                 if (download.state == LCUpdaterAppDownloadStateFinished) {
@@ -6124,6 +6205,25 @@ didReceiveResponse:(NSURLResponse *)response
         if (download.state != LCUpdaterAppDownloadStatePaused && download.state != LCUpdaterAppDownloadStateFailed) {
             return;
         }
+        {
+            // Stale row: a newer download owns this provenance
+            // slot. Resuming the stale object would overwrite
+            // _byURL and hijack the live download's waiters;
+            // dismiss the stale row instead.
+            NSString *slotKey = download.provenanceKey.length
+                ? download.provenanceKey
+                : [self provenanceKeyForIdentity:
+                      [self identityForDownload:download]];
+            LCUpdaterAppDownload *slotOwner =
+                slotKey.length ? self->_byURL[slotKey] : nil;
+            if (slotOwner && slotOwner != download) {
+                [self->_downloads removeObject:download];
+                [self clearResumeDataForDownload:download];
+                download.resumeFileName = nil;
+                [self postChangeNotification];
+                return;
+            }
+        }
         // A failed download restarts from scratch (retry); a paused one
         // resumes when resume data survived, else also restarts.
         BOOL restart = download.state == LCUpdaterAppDownloadStateFailed;
@@ -6139,6 +6239,7 @@ didReceiveResponse:(NSURLResponse *)response
         download.errorMessageArguments = nil;
         download.finishError = nil;
         download.cancelRequested = NO;
+        download.pausing = NO;
         // Re-register: failed downloads left _byURL in completeDownload:,
         // and a resumed download must be findable again (a second
         // downloadApp: for the same URL attaches instead of duplicating).
@@ -6184,6 +6285,28 @@ didReceiveResponse:(NSURLResponse *)response
         }
         if (download.state == LCUpdaterAppDownloadStateFinished || download.state == LCUpdaterAppDownloadStateCancelled) {
             return;
+        }
+        if (download.state == LCUpdaterAppDownloadStatePaused ||
+            download.state == LCUpdaterAppDownloadStateFailed) {
+            // Stale row with a newer download in the same slot:
+            // dismiss only this row. Completing it would steal
+            // the live download's waiters/registration and
+            // clearing by key would delete its resume record
+            // (the map clear is file-matched as a second guard).
+            NSString *slotKey = download.provenanceKey.length
+                ? download.provenanceKey
+                : [self provenanceKeyForIdentity:
+                      [self identityForDownload:download]];
+            LCUpdaterAppDownload *slotOwner =
+                slotKey.length ? self->_byURL[slotKey] : nil;
+            if (slotOwner && slotOwner != download) {
+                [self->_downloads removeObject:download];
+                download.state = LCUpdaterAppDownloadStateCancelled;
+                [self clearResumeDataForDownload:download];
+                download.resumeFileName = nil;
+                [self postChangeNotification];
+                return;
+            }
         }
         LCUpdaterLog(@"Download cancelled: %@ %@", download.appName, download.version);
         // Recorded before cancelling: if a pause is in flight
@@ -6275,6 +6398,10 @@ didReceiveResponse:(NSURLResponse *)response
         @"received": @(download.receivedBytes)
     };
     [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
+    // Kill-process durability, same as the multi journal: a
+    // blob on disk whose map entry never reached defaults
+    // restores as nothing.
+    [[NSUserDefaults standardUserDefaults] synchronize];
     return YES;
 }
 
@@ -6298,13 +6425,57 @@ didReceiveResponse:(NSURLResponse *)response
 }
 
 - (void)clearResumeMapEntryForDownload:(LCUpdaterAppDownload *)download {
-    NSString *key = [self provenanceKeyForIdentity:[self identityForDownload:download]];
-    if (key.length == 0) {
+    // Stored registration key first (completeDownload:'s rule:
+    // never recompute from mutable fields alone), recomputed
+    // key as well so an entry journaled under either is found.
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    if (download.provenanceKey.length) {
+        [keys addObject:download.provenanceKey];
+    }
+    NSString *computedKey = [self provenanceKeyForIdentity:
+        [self identityForDownload:download]];
+    if (computedKey.length &&
+        ![keys containsObject:computedKey]) {
+        [keys addObject:computedKey];
+    }
+    if (!keys.count) {
         return;
     }
     NSMutableDictionary *map = [[[NSUserDefaults standardUserDefaults] dictionaryForKey:LCUpdaterAppDownloadResumeMapDefaultsKey] ?: @{} mutableCopy];
-    [map removeObjectForKey:key];
+    BOOL removed = NO;
+    for (NSString *key in keys) {
+        NSDictionary *entry = LCSafeDictionary(map[key]);
+        if (!entry) {
+            continue;
+        }
+        // The entry belongs to whichever download's file it
+        // names. A stale object clearing by key alone would
+        // delete a newer same-slot download's resume record;
+        // only remove the entry when it names this download's
+        // file (or, with no file, when no newer download owns
+        // the slot).
+        NSString *entryFile = LCSafeString(entry[@"file"]);
+        if (download.resumeFileName.length) {
+            if (entryFile.length &&
+                ![entryFile isEqualToString:download.resumeFileName]) {
+                continue;
+            }
+        } else {
+            LCUpdaterAppDownload *slotOwner = _byURL[key];
+            if (slotOwner && slotOwner != download) {
+                continue;
+            }
+        }
+        [map removeObjectForKey:key];
+        removed = YES;
+    }
+    if (!removed) {
+        return;
+    }
     [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
+    // Same kill-process durability as the store paths: an
+    // unsynced removal resurrects a ghost Paused on relaunch.
+    [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
 - (void)clearResumeDataForDownload:(LCUpdaterAppDownload *)download {
@@ -6362,6 +6533,49 @@ didReceiveResponse:(NSURLResponse *)response
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
+/// Delete resume-directory files no map record references
+/// (crash between blob/partial write and journal, superseded
+/// single blob after a multi restart, …): partials are
+/// preallocated at full IPA size, so orphans are gigabytes.
+/// Only our own suffixes, only regular files/symlink leaves,
+/// only past an age guard so a file a live path just wrote
+/// (journal not yet landed) is never swept. Called at restore
+/// (init, before any download starts) with the kept file names.
+- (void)sweepOrphanResumeFilesInDirectory:(NSString *)resumeDir
+                        keepingFileNames:(NSSet<NSString *> *)kept {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDate *cutoff = [NSDate dateWithTimeIntervalSinceNow:-3600];
+    NSUInteger swept = 0;
+    int64_t sweptBytes = 0;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:resumeDir
+                                                   error:nil] ?: @[]) {
+        if (![name isEqualToString:name.lastPathComponent] ||
+            [kept containsObject:name] ||
+            !([name hasSuffix:@".resume"] ||
+              [name hasSuffix:@".multipart"])) {
+            continue;
+        }
+        NSString *path =
+            [resumeDir stringByAppendingPathComponent:name];
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) != 0 ||
+            !(S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) ||
+            st.st_mtime >= (time_t)cutoff.timeIntervalSince1970) {
+            continue;
+        }
+        if ([fm removeItemAtPath:path error:nil]) {
+            swept++;
+            if (S_ISREG(st.st_mode) && st.st_size > 0) {
+                sweptBytes += (int64_t)st.st_size;
+            }
+        }
+    }
+    if (swept) {
+        LCUpdaterLog(@"Resume orphan sweep: %lu files, %lld bytes",
+                     (unsigned long)swept, sweptBytes);
+    }
+}
+
 /// Rebuild paused entries from the resume map, so a paused download
 /// survives a LiveContainer relaunch and can be resumed from the
 /// Downloads page. Records are rewritten credential-free; legacy,
@@ -6382,10 +6596,17 @@ didReceiveResponse:(NSURLResponse *)response
     }
     NSDictionary *map = [[NSUserDefaults standardUserDefaults] dictionaryForKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
     if (!map.count) {
+        // No records: every aged resume file is an orphan.
+        [self sweepOrphanResumeFilesInDirectory:resumeDir
+                              keepingFileNames:[NSSet set]];
         return;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableDictionary *cleaned = [NSMutableDictionary dictionary];
+    // File names already claimed by an accepted record: two
+    // records naming one file would share a partial/blob and
+    // cross-write each other's bytes on resume.
+    NSMutableSet<NSString *> *claimedFileNames = [NSMutableSet set];
     BOOL changed = NO;
     for (NSString *mapKey in map) {
         NSDictionary *d = LCSafeDictionary(map[mapKey]);
@@ -6403,7 +6624,31 @@ didReceiveResponse:(NSURLResponse *)response
         BOOL fileNameSafe = fileName.length &&
             [fileName isEqualToString:fileName.lastPathComponent] &&
             ![fileName isEqualToString:@"."] && ![fileName isEqualToString:@".."];
-        if (!url || !sourceURL || !fileNameSafe ||
+        if (fileNameSafe &&
+            [claimedFileNames containsObject:fileName]) {
+            // Duplicate file claim: drop this record only; the
+            // file belongs to the accepted record and must not
+            // be deleted or shared.
+            changed = YES;
+            continue;
+        }
+        // Present-but-malformed declared size/SHA must drop the
+        // record, not normalize to nil: nil silently disables
+        // the SHA check the record claimed to carry. NSNull /
+        // empty string are the stored "undeclared" forms.
+        id sizeRaw = d[@"size"];
+        id shaRaw = d[@"sha256"];
+        BOOL metadataMalformed =
+            (sizeRaw && sizeRaw != [NSNull null] &&
+             !LCUpdaterNormalizedDeclaredSize(sizeRaw)) ||
+            (shaRaw && shaRaw != [NSNull null] &&
+             (![shaRaw isKindOfClass:[NSString class]] ||
+              ([(NSString *)shaRaw
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet
+                            whitespaceAndNewlineCharacterSet]].length &&
+               !LCUpdaterNormalizedDeclaredSHA256(shaRaw))));
+        if (!url || !sourceURL || !fileNameSafe || metadataMalformed ||
             version.integerValue != LCUpdaterArchiveProvenanceSchemaVersion ||
             ![fm fileExistsAtPath:[self resumeFilePathForFileName:fileName]]) {
             if (fileNameSafe) {
@@ -6432,7 +6677,16 @@ didReceiveResponse:(NSURLResponse *)response
         download.state = LCUpdaterAppDownloadStatePaused;
         download.resumeFileName = fileName;
         download.expectedBytes = download.expectedSize.longLongValue;
-        download.receivedBytes = [LCSafeNumber(d[@"received"]) longLongValue];
+        // Clamp received into [0, total]: a corrupt record must
+        // not restore >100% progress or a negative/overflowing
+        // byte count into the free-space and resume math.
+        int64_t restoredReceived =
+            [LCSafeNumber(d[@"received"]) longLongValue];
+        int64_t receivedCap = download.expectedBytes > 0
+            ? download.expectedBytes
+            : LCUpdaterRangeDownloadMaxBytes;
+        download.receivedBytes = restoredReceived < 0
+            ? 0 : MIN(restoredReceived, receivedCap);
         LCUpdaterArchiveIdentity *identity = [self identityForDownload:download];
         NSString *computedKey = [self provenanceKeyForIdentity:identity];
         if (!identity.isValid || ![computedKey isEqualToString:mapKey]) {
@@ -6492,6 +6746,7 @@ didReceiveResponse:(NSURLResponse *)response
             download.multiChunks = plan;
             download.multiCompletedChunks = completed;
             download.multiActiveChunks = [NSMutableDictionary dictionary];
+            download.multiChunkAttempts = [NSMutableDictionary dictionary];
             download.multiETag = LCSafeString(multi[@"etag"]);
             download.multiLastModified = LCSafeString(multi[@"lastModified"]);
             download.expectedBytes = total;
@@ -6511,6 +6766,7 @@ didReceiveResponse:(NSURLResponse *)response
                 @"lastModified": download.multiLastModified ?: @"",
             };
         }
+        [claimedFileNames addObject:fileName];
         [_downloads addObject:download];
         download.provenanceKey = mapKey;
         _byURL[mapKey] = download;
@@ -6544,6 +6800,8 @@ didReceiveResponse:(NSURLResponse *)response
     if (changed) {
         [[NSUserDefaults standardUserDefaults] setObject:cleaned forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
     }
+    [self sweepOrphanResumeFilesInDirectory:resumeDir
+                          keepingFileNames:claimedFileNames];
 }
 
 #pragma mark - Session delegate

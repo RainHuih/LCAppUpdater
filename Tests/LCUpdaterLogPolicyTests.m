@@ -36,8 +36,53 @@ int main(void) {
                   isEqualToString:@"key sk-1234567 end"],
               @"short sk kept");
         CHECK([LCUpdaterLogRedactedLine(@"udid=ABC123&x=1", nil, nil)
-                  isEqualToString:@"***&x=1"],
+                  isEqualToString:@"udid=***&x=1"],
               @"udid param redacted");
+        // Widened shapes: JSON fields, Authorization/Cookie
+        // headers, URL userinfo, e-mail, bare UDIDs, and a
+        // comma inside an assignment value.
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"{\"token\": \"abc123secret\", \"x\": 1}", nil, nil)
+                  isEqualToString:@"{\"token\": \"***\", \"x\": 1}"],
+              @"json token redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"{'access_token': 'abc123secret'}", nil, nil)
+                  isEqualToString:@"{'access_token': '***'}"],
+              @"json single-quoted token redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"Authorization: Token abc123secret", nil, nil)
+                  isEqualToString:@"Authorization: ***"],
+              @"authorization header redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"Cookie: session=abc123secret; theme=dark", nil, nil)
+                  isEqualToString:@"Cookie: ***"],
+              @"cookie header redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"fetch https://user:pass123@src.example.com/a.json",
+                  nil, nil)
+                  isEqualToString:
+                      @"fetch https://***@src.example.com/a.json"],
+              @"url userinfo redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"mail someone@example.com please", nil, nil)
+                  isEqualToString:@"mail *** please"],
+              @"email redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"device 0123456789abcdef0123456789abcdef01234567 seen",
+                  nil, nil)
+                  isEqualToString:@"device *** seen"],
+              @"bare legacy udid redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"device 00008110001a2b3c4d5e6f70 seen", nil, nil)
+                  isEqualToString:@"device *** seen"],
+              @"bare modern udid redacted");
+        CHECK([LCUpdaterLogRedactedLine(@"token=abc,def end", nil, nil)
+                  isEqualToString:@"token=*** end"],
+              @"comma in token value redacted whole");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"token: abc123secret end", nil, nil)
+                  isEqualToString:@"token: *** end"],
+              @"colon assignment redacted");
         CHECK([LCUpdaterLogRedactedLine(@"id 00008030-001234567890ABCD end",
                                         nil, nil)
                   isEqualToString:@"id *** end"],
@@ -78,6 +123,32 @@ int main(void) {
         // nil existing behaves as empty.
         CHECK(LCUpdaterLogDataAfterTrimming(nil, 5, 25).length == 0,
               @"trim nil existing empty");
+        // Incoming line at/over the cap: nothing old survives.
+        CHECK(LCUpdaterLogDataAfterTrimming(log, 25, 25).length == 0,
+              @"trim incoming at cap drops existing");
+        CHECK(LCUpdaterLogDataAfterTrimming(log, 300, 25).length == 0,
+              @"trim incoming over cap drops existing");
+        // Large incoming: kept + incoming must fit the cap
+        // (budget cut, not just oldest-half).
+        NSData *budgetKept = LCUpdaterLogDataAfterTrimming(log, 20, 25);
+        CHECK(budgetKept.length + 20 <= 25 &&
+              [[[NSString alloc] initWithData:budgetKept
+                                     encoding:NSUTF8StringEncoding]
+                  isEqualToString:@"dddd\n"],
+              @"trim large incoming keeps within budget");
+        // Non-UTF-8 existing bytes are trimmed by line, not
+        // wiped whole.
+        const unsigned char raw[] = {
+            0xFF, 0xFE, 'a', '\n', 'b', 'b', 'b', 'b', '\n',
+            'c', 'c', 'c', 'c', '\n', 'd', 'd', 'd', 'd', '\n'};
+        NSData *binary = [NSData dataWithBytes:raw length:sizeof(raw)];
+        NSData *binaryKept =
+            LCUpdaterLogDataAfterTrimming(binary, 10, 25);
+        CHECK(binaryKept.length == 5 &&
+              [[[NSString alloc] initWithData:binaryKept
+                                     encoding:NSUTF8StringEncoding]
+                  isEqualToString:@"dddd\n"],
+              @"trim non-utf8 existing keeps newest lines");
         if (failures) {
             NSLog(@"%d failures", failures);
             return 1;

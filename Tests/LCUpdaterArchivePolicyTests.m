@@ -729,7 +729,22 @@ int main(void) {
                 (int64_t)st.st_mtimespec.tv_sec,
                 (int64_t)st.st_mtimespec.tv_nsec, nil),
             @"single-file root unchanged delete");
+        // Quarantine delete leaves no .lc-delete residue.
+        BOOL residue = NO;
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:root error:nil]) {
+            residue = residue ||
+                [name hasPrefix:@".lc-delete-"];
+        }
+        failures += LCExpect(!residue,
+            @"quarantine delete leaves no residue");
     }
+    // Prune planner: bundle-ID group keys are case-insensitive.
+    failures += LCExpectPaths(
+        @"prune group key bundle case shares keep count",
+        @[LCEntry(@"/a/new.ipa", @"Com.Example.App", 10),
+          LCEntry(@"/a/old.ipa", @"com.example.app", 10)],
+        1, INT64_MAX, nil, nil, @[@"/a/old.ipa"]);
 
     // --- Alias attribution: unique + inside window only. ---
     {
@@ -1702,6 +1717,23 @@ int main(void) {
         !LCUpdaterKeepZeroArchiveMatchesInstalled(
             @"com.example.app", @"1.1.4", nil,
             @"com.example.app", @"1.1.4", nil,
+            @"com.example.app", @"1.1.5", @"15", YES) &&
+        // Known actual build, unreadable actual version:
+        // declared fallback must not prune the rollback.
+        !LCUpdaterKeepZeroArchiveMatchesInstalled(
+            @"com.example.app", @"1.1.5", @"15",
+            @"com.example.app", nil, @"999",
+            @"com.example.app", @"1.1.5", @"15", YES) &&
+        // Known actual bundle only: still authoritative.
+        !LCUpdaterKeepZeroArchiveMatchesInstalled(
+            @"com.example.app", @"1.1.5", @"15",
+            @"com.example.app", nil, nil,
+            @"com.example.app", @"1.1.5", @"15", YES) &&
+        // Fully unreadable actual identity: declared
+        // fallback still matches.
+        LCUpdaterKeepZeroArchiveMatchesInstalled(
+            @"com.example.app", @"1.1.5", @"15",
+            nil, nil, nil,
             @"com.example.app", @"1.1.5", @"15", YES),
         @"keep-0 installed archive match");
 
@@ -1988,15 +2020,18 @@ int main(void) {
             LCUpdaterAmbiguousFinishedHandoffPaths(
                 @[h1, h3], @[m]).count == 0,
             @"ambiguous finished: concurrent same target only");
+        // Absent adopts; present-but-malformed drops (it is
+        // not absent, so it must not adopt the fingerprint).
         failures += LCExpect(
             LCUpdaterRecordedSizeMatches(nil, 100) &&
-            LCUpdaterRecordedSizeMatches(@"x", 100) &&
-            LCUpdaterRecordedSizeMatches(@YES, 100) &&
-            LCUpdaterRecordedSizeMatches(@0, 100) &&
-            LCUpdaterRecordedSizeMatches(@100.5, 100) &&
+            !LCUpdaterRecordedSizeMatches(@"x", 100) &&
+            !LCUpdaterRecordedSizeMatches(@YES, 100) &&
+            !LCUpdaterRecordedSizeMatches(@0, 100) &&
+            !LCUpdaterRecordedSizeMatches(@100.5, 100) &&
+            !LCUpdaterRecordedSizeMatches([NSNull null], 100) &&
             LCUpdaterRecordedSizeMatches(@100, 100) &&
             !LCUpdaterRecordedSizeMatches(@99, 100),
-            @"recorded size: legacy adopts, mismatch drops");
+            @"recorded size: absent adopts, malformed/mismatch drops");
         failures += LCExpect(
             !LCUpdaterCompletedDeleteBlockedByExemptions(
                 LCUpdaterArchiveExemptionPendingOutcome, YES) &&
@@ -2127,7 +2162,7 @@ int main(void) {
         // 2^63 recorded size: (double)INT64_MAX rounds up to
         // it; must be treated as malformed, not cast (UB).
         failures += LCExpect(
-            LCUpdaterRecordedSizeMatches(
+            !LCUpdaterRecordedSizeMatches(
                 @(9223372036854775808.0), 100),
             @"recorded size 2^63 malformed, no UB cast");
     }
@@ -2185,15 +2220,36 @@ int main(void) {
                encoding:NSUTF8StringEncoding error:nil];
         [makeZip(@"README.txt") writeToFile:noPayloadPath
                                  atomically:YES];
+        // CD-only fake: intact EOCD/CD naming Payload/*.app
+        // but no local header. Name/method mismatches too.
+        NSMutableData *cdOnly = [valid mutableCopy];
+        memset(cdOnly.mutableBytes, 0, 4);
+        NSString *cdOnlyPath =
+            [tempRoot stringByAppendingPathComponent:@"cdonly.ipa"];
+        [cdOnly writeToFile:cdOnlyPath atomically:YES];
+        NSMutableData *nameMismatch = [valid mutableCopy];
+        ((uint8_t *)nameMismatch.mutableBytes)[30] ^= 0xFF;
+        NSString *nameMismatchPath =
+            [tempRoot stringByAppendingPathComponent:@"name.ipa"];
+        [nameMismatch writeToFile:nameMismatchPath atomically:YES];
+        NSMutableData *methodMismatch = [valid mutableCopy];
+        ((uint8_t *)methodMismatch.mutableBytes)[8] = 8;
+        NSString *methodMismatchPath =
+            [tempRoot stringByAppendingPathComponent:@"method.ipa"];
+        [methodMismatch writeToFile:methodMismatchPath
+                         atomically:YES];
         failures += LCExpect(
             LCUpdaterFileLooksLikeIPAArchive(validPath) &&
             !LCUpdaterFileLooksLikeIPAArchive(truncPath) &&
             !LCUpdaterFileLooksLikeIPAArchive(garbagePath) &&
             !LCUpdaterFileLooksLikeIPAArchive(noPayloadPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(cdOnlyPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(nameMismatchPath) &&
+            !LCUpdaterFileLooksLikeIPAArchive(methodMismatchPath) &&
             !LCUpdaterFileLooksLikeIPAArchive(
                 [tempRoot stringByAppendingPathComponent:
                               @"missing.ipa"]),
-            @"structural IPA check complete/truncated/garbage");
+            @"structural IPA check complete/truncated/garbage/CD-only");
     }
 
     [fm removeItemAtPath:tempRoot error:nil];

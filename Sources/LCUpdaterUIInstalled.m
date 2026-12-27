@@ -115,7 +115,8 @@ static NSArray<NSString *> *LCUpdaterInstalledItemKeys(NSArray *items) {
 /// Content counterpart (see Browse): rendered name/versions/
 /// icon/state. Identity+content unchanged -> skip reload.
 static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
-    NSArray *items, NSString *metrics) {
+    NSArray *items, NSString *metrics,
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap) {
     NSMutableArray<NSString *> *keys =
         [NSMutableArray arrayWithCapacity:items.count + 1];
     [keys addObject:metrics ?: @""];
@@ -154,6 +155,18 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             source.latestVersion.releaseDate ?: @"",
             source.developerName ?: @"",
             installed.icon != nil];
+        // Resolved display identity (collision marker / wide /
+        // accessible label), not just source.sourceName: another
+        // source appearing can rewrite this row's source label
+        // with every raw field unchanged.
+        LCUpdaterSourceDisplayIdentity *identity = source
+            ? LCUpdaterDisplayIdentityForSourceApp(source, displayMap)
+            : nil;
+        keys[keys.count - 1] = [keys.lastObject
+            stringByAppendingFormat:@"|%@|%@|%@",
+            identity.wideDisplayName ?: @"",
+            identity.accessibleLabel ?: @"",
+            identity.marker ?: @""];
     }
     return keys;
 }
@@ -196,13 +209,19 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     NSString *_cachedRowHeightCategory;
     NSSet *_updateMatchSet;
     LCUpdaterSnapshot *_updateMatchSetSnapshot;
-    NSArray<NSString *> *_lastReloadedItemKeys; // C08
-    NSArray<NSString *> *_lastReloadedItemContentKeys;
-    NSArray<NSNumber *> *_lastReloadedSectionKinds;
+    // C08 per-surface reload signatures: each surface remembers
+    // the identity/content it last rendered, so switching
+    // layout only repaints what that surface actually missed
+    // (skip / visible-rows / full) instead of a stale flag
+    // forcing full reloadData + layoutIfNeeded on every switch.
+    NSArray<NSString *> *_lastTableItemKeys;
+    NSArray<NSString *> *_lastTableContentKeys;
+    NSArray<NSNumber *> *_lastTableSectionKinds;
+    NSArray<NSString *> *_lastCollectionItemKeys;
+    NSArray<NSString *> *_lastCollectionContentKeys;
     BOOL _scrollToTopOnNextReload;
-    /// Hidden surface missed a reload (visible-only
-    /// reloadContent); flushed when it becomes visible.
-    BOOL _hiddenSurfaceStale;
+    NSUInteger _searchGeneration;
+    NSString *_lastFilterMenuSignature;
     // Manual-refresh spinner ownership, mirroring Browse:
     // only the owning refresh's completion (or watchdog)
     // may end the spinner.
@@ -444,9 +463,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             [self refreshControlMenus];
             [_collectionView.collectionViewLayout
                 invalidateLayout];
-            _lastReloadedItemKeys = nil;
-            _lastReloadedItemContentKeys = nil;
-            _lastReloadedSectionKinds = nil;
+            _lastTableItemKeys = nil;
+            _lastTableContentKeys = nil;
+            _lastTableSectionKinds = nil;
+            _lastCollectionItemKeys = nil;
+            _lastCollectionContentKeys = nil;
             [self reloadContent];
             if (!_tableView.hidden) {
                 [_tableView layoutIfNeeded];
@@ -718,7 +739,9 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // rebuild+reload lands mid-rebound.
     if (_manualRefreshInFlight ||
         _tableView.isDragging || _tableView.isDecelerating ||
-        _collectionView.isDragging || _collectionView.isDecelerating) {
+        _tableView.isTracking ||
+        _collectionView.isDragging || _collectionView.isDecelerating ||
+        _collectionView.isTracking) {
         [self scheduleSnapshotApplyFlushAfter:0.3];
         return;
     }
@@ -763,7 +786,15 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // Progressive publishes during a manual pull-refresh
     // stash latest-only (see Browse); the settled final
     // snapshot applies once after the in-flight flag clears.
-    if (!_manualRefreshInFlight &&
+    // Scrolling counts as busy too (Browse parity): a
+    // progressive publish landing mid-fling rebuilt items +
+    // filter menu + reload on the main thread in scroll
+    // frames. Stash latest; flush settles it.
+    BOOL scrolling = _tableView.isDragging ||
+        _tableView.isDecelerating || _tableView.isTracking ||
+        _collectionView.isDragging ||
+        _collectionView.isDecelerating || _collectionView.isTracking;
+    if (!_manualRefreshInFlight && !scrolling &&
         [self snapshotApplyCanRun] && since >= 0.4) {
         _lastSnapshotApplyAt = [NSDate date];
         return NO;
@@ -1093,50 +1124,24 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
         LCUpdaterUILocale().localeIdentifier ?: @"",
         (long)_layout, self.view.bounds.size.width];
+    metricsKey = [metricsKey stringByAppendingFormat:@"|%ld|%@",
+        (long)_filter,
+        LCUpdaterNormalizeBrowseQuery(_searchBar.text)];
     NSArray<NSString *> *itemContentKeys =
-        LCUpdaterInstalledItemContentKeys(_items, metricsKey);
-    BOOL sameIdentity = _items.count > 0 &&
-        [itemKeys isEqualToArray:_lastReloadedItemKeys] &&
-        [_sectionKinds isEqualToArray:_lastReloadedSectionKinds];
-    // Progressive partial elsewhere: identity+versions
-    // unchanged, filter menu/counts already refreshed by
-    // rebuildItems — skip reload (flicker / offset jump).
-    // Table/collection hidden state set above still applies.
-    if (_hiddenSurfaceStale) {
-        // This surface was hidden for the last reload;
-        // it must repaint even if identity/content keys
-        // match the visible surface's last reload.
-        _hiddenSurfaceStale = NO;
-        [UIView performWithoutAnimation:^{
-            if (showTable) {
-                [_tableView reloadData];
-                [_tableView layoutIfNeeded];
-            } else {
-                [_collectionView.collectionViewLayout
-                    invalidateLayout];
-                [_collectionView reloadData];
-                [_collectionView layoutIfNeeded];
-            }
-        }];
-        _lastReloadedItemKeys = itemKeys;
-        _lastReloadedItemContentKeys = itemContentKeys;
-        _lastReloadedSectionKinds = _sectionKinds;
-        if (_scrollToTopOnNextReload) {
-            _scrollToTopOnNextReload = NO;
-            _overscrollClampAnimatedPending = NO;
-            UIScrollView *visible =
-                showTable ? (UIScrollView *)_tableView
-                          : (UIScrollView *)_collectionView;
-            visible.contentOffset = CGPointMake(
-                0, -visible.adjustedContentInset.top);
-        } else {
-            [self clampOverscrollOffsets];
-        }
-        return;
-    }
+        LCUpdaterInstalledItemContentKeys(_items, metricsKey, _displayMap);
+    NSArray<NSString *> *surfaceKeys =
+        showTable ? _lastTableItemKeys : _lastCollectionItemKeys;
+    NSArray<NSString *> *surfaceContentKeys =
+        showTable ? _lastTableContentKeys : _lastCollectionContentKeys;
+    BOOL sameIdentity = [itemKeys isEqualToArray:surfaceKeys] &&
+        (!showTable ||
+         [_sectionKinds isEqualToArray:_lastTableSectionKinds]);
+    // Progressive partial elsewhere / layout switch back to a
+    // surface that already rendered exactly this: skip reload
+    // (flicker / offset jump). Table/collection hidden state
+    // set above still applies.
     if (sameIdentity && !_scrollToTopOnNextReload &&
-        [itemContentKeys isEqualToArray:
-            _lastReloadedItemContentKeys]) {
+        [itemContentKeys isEqualToArray:surfaceContentKeys]) {
         // No reload to strand the offset, but a refresh
         // that just ended can still leave the overscroll
         // gap (and short content its pin) unclosed.
@@ -1155,11 +1160,10 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     [UIView performWithoutAnimation:^{
         // Visible surface only (Browse parity): reloading
         // + laying out the hidden surface configured ~35
-        // unseen cells per publish. The hidden surface is
-        // marked stale and flushed by the branch above
+        // unseen cells per publish. The hidden surface keeps
+        // its own signature and repaints only what it missed
         // when a layout switch makes it visible.
-        _hiddenSurfaceStale = YES;
-        if (sameIdentity) {
+        if (sameIdentity && _items.count > 0) {
             if (showTable) {
                 NSArray<NSIndexPath *> *rows =
                     _tableView.indexPathsForVisibleRows;
@@ -1232,9 +1236,14 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
             }
         }
     }];
-    _lastReloadedItemKeys = itemKeys;
-    _lastReloadedItemContentKeys = itemContentKeys;
-    _lastReloadedSectionKinds = _sectionKinds;
+    if (showTable) {
+        _lastTableItemKeys = itemKeys;
+        _lastTableContentKeys = itemContentKeys;
+        _lastTableSectionKinds = _sectionKinds;
+    } else {
+        _lastCollectionItemKeys = itemKeys;
+        _lastCollectionContentKeys = itemContentKeys;
+    }
     if (scrollToTop) {
         // Filter/sort/layout already landed exactly on
         // the resting top above; drop any pending
@@ -1351,6 +1360,25 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     if (!_filterMenuButton) {
         return;
     }
+    // Signature gate: rebuildItems calls this on every
+    // snapshot/search keystroke, but filter + counts +
+    // localized titles usually did not change — rebuilding
+    // the UIMenu + button configuration was pure churn.
+    NSString *signature = [NSString stringWithFormat:
+        @"%ld|%lu|%lu|%lu|%lu|%@|%@|%@|%@|%@",
+        (long)_filter,
+        (unsigned long)_counts[0], (unsigned long)_counts[1],
+        (unsigned long)_counts[2], (unsigned long)_counts[3],
+        [self titleForFilter:LCUpdaterInstalledFilterAll],
+        [self titleForFilter:LCUpdaterInstalledFilterUpdates],
+        [self titleForFilter:LCUpdaterInstalledFilterLatest],
+        [self titleForFilter:LCUpdaterInstalledFilterUnmatched],
+        LCLocalized(@"Filter")];
+    if (_filterMenuButton.menu && _filterMenuButton.configuration &&
+        [signature isEqualToString:_lastFilterMenuSignature]) {
+        return;
+    }
+    _lastFilterMenuSignature = signature;
     __weak typeof(self) weakSelf = self;
     NSMutableArray<UIMenuElement *> *actions =
         [NSMutableArray arrayWithCapacity:4];
@@ -1711,9 +1739,11 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
                     [controller refreshControlMenus];
                     [controller->_collectionView.collectionViewLayout
                         invalidateLayout];
-                    controller->_lastReloadedItemKeys = nil;
-                    controller->_lastReloadedItemContentKeys = nil;
-                    controller->_lastReloadedSectionKinds = nil;
+                    controller->_lastTableItemKeys = nil;
+                    controller->_lastTableContentKeys = nil;
+                    controller->_lastTableSectionKinds = nil;
+                    controller->_lastCollectionItemKeys = nil;
+                    controller->_lastCollectionContentKeys = nil;
                     [controller reloadContent];
                     [controller->_collectionView layoutIfNeeded];
                     [controller->_tableView layoutIfNeeded];
@@ -1741,8 +1771,7 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     // Embedded plain bar only; the search controller path
     // already routes through updateSearchResultsForSearchController:.
     if (searchBar == _embeddedSearchBar) {
-        [self rebuildItems];
-        [self reloadContent];
+        [self applySearchQueryChange];
     }
 }
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
@@ -1773,8 +1802,28 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     }
 }
 - (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
-    [self rebuildItems];
-    [self reloadContent];
+    [self applySearchQueryChange];
+}
+/// Debounce typing like Browse (0.25s, generation-guarded);
+/// clearing the query applies immediately. Rebuilding items
+/// + reloading per keystroke churned the list mid-typing.
+- (void)applySearchQueryChange {
+    NSUInteger generation = ++_searchGeneration;
+    if (LCUpdaterNormalizeBrowseQuery(_searchBar.text).length == 0) {
+        [self rebuildItems];
+        [self reloadContent];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterInstalledViewController *controller = weakSelf;
+        if (controller && controller->_searchGeneration == generation) {
+            [controller rebuildItems];
+            [controller reloadContent];
+        }
+    });
 }
 /// Watchdog mirroring Browse: never strand the refresh
 /// control spinning, but never kill it mid-refresh
@@ -2236,6 +2285,20 @@ static NSArray<NSString *> *LCUpdaterInstalledItemContentKeys(
     return (NSInteger)_items.count;
 }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.item < 0 ||
+        indexPath.item >= (NSInteger)_items.count) {
+        // Stale index path (reload raced a count shrink):
+        // blank cell instead of an out-of-bounds crash.
+        LCUpdaterBrowseGridCell *blank = [collectionView
+            dequeueReusableCellWithReuseIdentifier:@"grid"
+                                      forIndexPath:indexPath];
+        [blank configureName:@"" meta:nil metaColor:nil
+                 updateBadge:NO currentBadge:NO
+                     iconURL:nil icon:nil];
+        [blank setDetailsAccessibilityLabel:@""];
+        blank.detailsHandler = nil;
+        return blank;
+    }
     id item = _items[indexPath.item];
     LCInstalledApp *installed = [self installedOfItem:item];
     LCAppUpdateMatch *match = [item isKindOfClass:[LCAppUpdateMatch class]] ? item : nil;

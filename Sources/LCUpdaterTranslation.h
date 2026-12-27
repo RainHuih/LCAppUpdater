@@ -87,6 +87,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterTranslationKeyWriteResult) {
     LCUpdaterTranslationKeyWriteKeychain = 0, // includes clear
     LCUpdaterTranslationKeyWritePlaintextConsented,
     LCUpdaterTranslationKeyWriteNeedsPlaintextConsent,
+    /// A clear whose Keychain delete failed (other than
+    /// item-not-found): the defaults binding/marker/fallback
+    /// are still removed, so the surviving item reads as
+    /// stored-but-unusable and stays visible/clearable,
+    /// but the key was NOT proven deleted and callers must
+    /// not report it cleared.
+    LCUpdaterTranslationKeyWriteFailed,
 };
 /// Plaintext fallback requires explicit consent, same gate as
 /// the GitHub token: with allowPlaintext NO and a Keychain
@@ -265,6 +272,15 @@ NSString *LCUpdaterTranslationCacheKey(NSString *text,
 /// notes): a 3xx is a configuration error, never followed and
 /// never a circuit-breaker trip.
 BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status);
+
+/// Session configuration for every translation request
+/// (chat completions and the model list): ephemeral, with
+/// no URL cache and no cookie storage/acceptance. These
+/// requests carry the user's API key in Authorization and
+/// their source text in the body; the default session's
+/// shared cache/cookie jar must never retain either, nor
+/// replay cookies to the configured endpoint.
+NSURLSessionConfiguration *LCUpdaterTranslationSessionConfiguration(void);
 
 /// Chat-completions request body for one chunk. OpenAI-preset
 /// reasoning models (o-series, gpt-5 family) reject a custom

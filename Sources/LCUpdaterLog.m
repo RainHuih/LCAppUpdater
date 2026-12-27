@@ -8,11 +8,32 @@
 
 static const NSUInteger LCUpdaterLogMaxBytes = 256 * 1024;
 
+/// The one serial queue every log file access runs on:
+/// appends, contents reads, and clears are ordered against
+/// each other, so a clear cannot be undone by a queued append
+/// resurrecting cleared lines, and an export cannot miss
+/// lines still queued for writing.
+static dispatch_queue_t LCUpdaterLogQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.lcappupdater.log",
+                                      DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
 NSURL *LCUpdaterLogFileURL(void) {
+    // The header promises nonnull: fall back through the
+    // temporary directory to /tmp rather than return nil
+    // when Caches is unavailable.
     NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
     NSString *dir = caches.firstObject;
     if (!dir.length) {
-        return nil;
+        dir = NSTemporaryDirectory();
+    }
+    if (!dir.length) {
+        dir = @"/tmp";
     }
     return [[NSURL fileURLWithPath:dir] URLByAppendingPathComponent:@"LCAppUpdater.log"];
 }
@@ -22,6 +43,33 @@ static NSString *LCUpdaterLogRedacted(NSString *line) {
         line,
         [[LCUpdaterService sharedService] gitHubToken],
         LCUpdaterHomePath());
+}
+
+/// One log line capped at the file cap: a single line longer
+/// than the whole budget is truncated (at a UTF-8 boundary,
+/// with a marker) instead of blowing past the cap the
+/// trimming policy enforces for everything else.
+static NSData *LCUpdaterLogLineData(NSString *line) {
+    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding]
+        ?: [NSData data];
+    if (data.length <= LCUpdaterLogMaxBytes) {
+        return data;
+    }
+    static NSString * const marker = @"…[truncated]\n";
+    NSUInteger markerBytes =
+        [marker lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger budget = LCUpdaterLogMaxBytes - markerBytes;
+    NSData *cut = [data subdataWithRange:NSMakeRange(0, budget)];
+    // Back off a split multi-byte sequence (at most 3 bytes).
+    while (cut.length &&
+           ![[NSString alloc] initWithData:cut
+                                  encoding:NSUTF8StringEncoding]) {
+        cut = [cut subdataWithRange:
+            NSMakeRange(0, cut.length - 1)];
+    }
+    NSMutableData *result = [NSMutableData dataWithData:cut];
+    [result appendData:[marker dataUsingEncoding:NSUTF8StringEncoding]];
+    return result;
 }
 
 void LCUpdaterLog(NSString *format, ...) {
@@ -35,12 +83,7 @@ void LCUpdaterLog(NSString *format, ...) {
     // Serialized: two threads appending at once must not interleave lines,
     // and the timestamp formatting happens here too — NSDateFormatter is
     // not thread-safe, so it must not be shared across callers.
-    static dispatch_queue_t queue;
-    static dispatch_once_t queueOnce;
-    dispatch_once(&queueOnce, ^{
-        queue = dispatch_queue_create("com.lcappupdater.log", DISPATCH_QUEUE_SERIAL);
-    });
-    dispatch_async(queue, ^{
+    dispatch_async(LCUpdaterLogQueue(), ^{
         static NSDateFormatter *formatter;
         static dispatch_once_t once;
         dispatch_once(&once, ^{
@@ -49,32 +92,47 @@ void LCUpdaterLog(NSString *format, ...) {
             formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss";
         });
         NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [formatter stringFromDate:[NSDate date]], LCUpdaterLogRedacted(message)];
+        NSData *lineData = LCUpdaterLogLineData(line);
         NSURL *url = LCUpdaterLogFileURL();
-        if (!url) {
-            return;
-        }
         NSData *existing = LCUpdaterLogDataAfterTrimming(
             [NSData dataWithContentsOfURL:url],
-            [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding],
+            lineData.length,
             LCUpdaterLogMaxBytes);
         NSMutableData *combined = [NSMutableData dataWithData:existing ?: [NSData data]];
-        [combined appendData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [combined appendData:lineData];
         [combined writeToURL:url atomically:YES];
     });
 }
 
 NSString *LCUpdaterLogContents(void) {
-    NSURL *url = LCUpdaterLogFileURL();
-    if (!url) {
-        return @"";
-    }
-    NSData *data = [NSData dataWithContentsOfURL:url];
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    // On the log queue: waits for queued appends, so an
+    // export includes every line logged before the call.
+    __block NSString *contents = @"";
+    dispatch_sync(LCUpdaterLogQueue(), ^{
+        NSData *data = [NSData dataWithContentsOfURL:
+            LCUpdaterLogFileURL()];
+        if (!data.length) {
+            return;
+        }
+        // Lossy fallback: a non-UTF-8 file (corruption,
+        // another writer) exports as Latin-1 instead of
+        // reading as empty.
+        contents = [[NSString alloc] initWithData:data
+                                         encoding:NSUTF8StringEncoding]
+            ?: [[NSString alloc] initWithData:data
+                                     encoding:NSISOLatin1StringEncoding]
+            ?: @"";
+    });
+    return contents;
 }
 
 void LCUpdaterLogClear(void) {
-    NSURL *url = LCUpdaterLogFileURL();
-    if (url) {
-        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
-    }
+    // On the log queue: appends queued before the clear are
+    // removed with the file; appends after it start a fresh
+    // log. Off-queue removal let a queued append rewrite the
+    // cleared lines back.
+    dispatch_sync(LCUpdaterLogQueue(), ^{
+        [[NSFileManager defaultManager]
+            removeItemAtURL:LCUpdaterLogFileURL() error:nil];
+    });
 }

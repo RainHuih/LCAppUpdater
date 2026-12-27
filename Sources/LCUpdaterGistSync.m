@@ -7,9 +7,12 @@
 //    key / pending-merge state needs no further locking. Public
 //    completions always run on the main queue.
 //  * Every push is pull-merge-apply-push: a layer this device
-//    excludes (translation / UI prefs) is never applied here, but
-//    the remote entries ride through the merge and are pushed
-//    back untouched, so excluding a layer cannot delete it.
+//    excludes (translation / UI prefs) is never applied here,
+//    and the remote entries ride through the merge untouched —
+//    with one exception: turning translation off purges the
+//    layer from the cloud copy via a toggle-stamped tombstone
+//    (see kSyncGistTranslationPurgeKey), so the API keys do
+//    not stay in the cloud after the user opted out.
 //  * Local change detection uses a meta store in UserDefaults:
 //    per entry, the hash of the last synced value plus its
 //    updatedAt/deviceId (tombstones included). A changed hash
@@ -67,6 +70,9 @@ static const NSUInteger kSyncGistMaxResponseLength = 4 * 1024 * 1024;
 /// read back.
 static const NSUInteger kSyncGistMaxEnvelopeLength = 1000000;
 static const NSTimeInterval kSyncGistForegroundPullInterval = 5 * 60;
+/// A pending first-enable merge (and its key material) expires
+/// this long after enable prepared it, confirmed or not.
+static const NSTimeInterval kSyncGistPendingEnableExpiry = 15 * 60;
 static const NSTimeInterval kSyncGistDefaultsDebounceInterval = 5;
 static const NSUInteger kSyncGistMaxGistListPages = 20;
 
@@ -178,6 +184,8 @@ static NSString *const kSyncGistMsgPublicGist =
     @"The cloud copy is in a public Gist. Cloud Sync only uses a private Gist; delete the public copy or reset Cloud Sync.";
 static NSString *const kSyncGistMsgDuplicateGists =
     @"Multiple cloud sync copies were found. The most recently updated private copy is used.";
+static NSString *const kSyncGistMsgPublicDuplicateGists =
+    @"A public cloud sync copy was found. It was not used and has not been deleted; the most recently updated private copy is used. Delete the public LCAppUpdater sync Gist in GitHub, or change the sync password, reset, or delete the cloud copy to remove it.";
 static NSString *const kSyncGistMsgKeyMemoryOnly =
     @"The sync key could not be saved in the Keychain. It is kept in memory only, so you will need your password after restarting the app.";
 static NSString *const kSyncGistMsgKeyForgetFailed =
@@ -426,6 +434,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 @property (nonatomic, strong, nullable) NSDate *pendingDate;
 @property (nonatomic, assign) BOOL keyMemoryOnly;
 @property (nonatomic, assign) BOOL duplicateGistsFound;
+@property (nonatomic, assign) BOOL publicGistsFound;
 @property (nonatomic, strong, nullable) dispatch_block_t recheckBlock;
 - (NSMutableDictionary<NSString *, NSDictionary *> *)
     collectRawValuesWithIncompleteKinds:
@@ -469,7 +478,9 @@ didCompleteWithError:(NSError *_Nullable)error {
 
 - (BOOL)includeTranslation {
     id stored = [[self defaults] objectForKey:kSyncGistIncludeTranslationKey];
-    return stored ? [stored boolValue] : YES;
+    // Type-guarded: a junk-typed defaults value (array/dict)
+    // must not crash on boolValue; it reads as the default.
+    return LCUpdaterSyncSafeBoolValue(stored, YES);
 }
 
 - (void)setIncludeTranslation:(BOOL)includeTranslation {
@@ -974,6 +985,35 @@ didCompleteWithError:(NSError *_Nullable)error {
     _pendingDate = nil;
 }
 
+/// Arm the pending-merge expiry timer. Expiry was previously
+/// only checked when confirm was tapped, so an abandoned
+/// confirmation retained the derived key material in memory
+/// indefinitely, contradicting the header contract. The
+/// timer runs on the serial queue (pending state is
+/// serial-queue only) and captures the pending date, so a
+/// timer armed for an earlier pending merge cannot clear a
+/// newer one. Serial queue only.
+- (void)schedulePendingEnableExpiry {
+    NSDate *pendingDate = _pendingDate;
+    if (!pendingDate) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW,
+                      (int64_t)(kSyncGistPendingEnableExpiry *
+                                NSEC_PER_SEC)),
+        _queue, ^{
+            LCUpdaterGistSync *strongSelf = weakSelf;
+            if (!strongSelf ||
+                ![strongSelf->_pendingDate
+                    isEqualToDate:pendingDate]) {
+                return;
+            }
+            [strongSelf clearPendingEnable];
+        });
+}
+
 - (void)cancelPendingEnable {
     __weak typeof(self) weakSelf = self;
     [self enqueueOperation:^{
@@ -1220,19 +1260,19 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (hash.length) {
             clean[@"h"] = hash;
         }
-        if ([record[@"del"] boolValue]) {
+        if (LCUpdaterSyncSafeBoolValue(record[@"del"], NO)) {
             clean[@"del"] = @YES;
         }
-        if ([record[@"x"] boolValue]) {
+        if (LCUpdaterSyncSafeBoolValue(record[@"x"], NO)) {
             clean[@"x"] = @YES;
         }
-        if ([record[@"i"] boolValue]) {
+        if (LCUpdaterSyncSafeBoolValue(record[@"i"], NO)) {
             clean[@"i"] = @YES;
         }
-        if ([record[@"a"] boolValue]) {
+        if (LCUpdaterSyncSafeBoolValue(record[@"a"], NO)) {
             clean[@"a"] = @YES;
         }
-        if ([record[@"e"] boolValue]) {
+        if (LCUpdaterSyncSafeBoolValue(record[@"e"], NO)) {
             clean[@"e"] = @YES;
         }
         NSString *localHash = LCSyncSafeString(record[@"lh"]);
@@ -1292,8 +1332,24 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *canonical = LCUpdaterCanonicalJSONSourceKey(url);
         NSString *entryID =
             LCSHA256Hex(canonical ?: [@"raw:" stringByAppendingString:url]);
-        if (!values[LCEntryKey(LCUpdaterSyncKindSource, entryID)]) {
+        NSString *key = LCEntryKey(LCUpdaterSyncKindSource, entryID);
+        if (!values[key]) {
             [jsonOrder addObject:entryID];
+        } else if (LCUpdaterSyncHTTPSURLReplacesHTTP(
+                       LCSyncSafeDictionary(
+                           values[key][@"value"])[@"url"],
+                       url)) {
+            // http/https spellings of one source share the
+            // canonical id; first-wins in add() synced the
+            // http spelling when it was stored first, silently
+            // downgrading the other device. The https spelling
+            // survives in place (order position unchanged).
+            values[key] = @{
+                @"kind" : LCUpdaterSyncKindSource,
+                @"id" : entryID,
+                @"value" : @{@"url" : url},
+            };
+            continue;
         }
         add(LCUpdaterSyncKindSource, entryID, @{@"url" : url});
     }
@@ -1838,9 +1894,16 @@ didCompleteWithError:(NSError *_Nullable)error {
                              kSyncGistTranslationPurgeKey]) {
         id purgeStamp = [[self defaults]
             objectForKey:kSyncGistTranslationPurgeKey];
-        long long purgeAt = [purgeStamp isKindOfClass:
-            [NSNumber class]] && [purgeStamp longLongValue] > 1
-            ? [purgeStamp longLongValue] : now;
+        // Capped like every other collect stamp: the stored
+        // toggle stamp bypassed the cap, so a far-ahead clock
+        // at toggle-off emitted a far-future tombstone that
+        // kept deleting keys re-added at real times.
+        long long purgeAt = LCUpdaterSyncPurgeStamp(
+            [purgeStamp isKindOfClass:[NSNumber class]] &&
+                    [purgeStamp longLongValue] > 1
+                ? [purgeStamp longLongValue]
+                : now,
+            now);
         [entries addObject:@{
             @"kind" : LCUpdaterSyncKindTranslation,
             @"id" : @"translation",
@@ -2862,6 +2925,34 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *recollectedHash =
             raw ? LCValueHash(raw[@"value"]) : nil;
         if (![recollectedHash isEqualToString:record[@"h"] ?: @""]) {
+            if ([kind isEqualToString:LCUpdaterSyncKindOrder] &&
+                (!raw || LCUpdaterSyncOrderRecollectConverges(
+                             LCSyncSafeDictionary(entry[@"value"]),
+                             LCSyncSafeDictionary(raw[@"value"])))) {
+                // Apply legitimately produces a different
+                // order than the merged one: ids naming
+                // tombstoned/absent entries drop out, preserved
+                // local items append (recollected subset /
+                // superset), and with both lists empty the
+                // order entry vanishes entirely. That is the
+                // local truth, not a degraded copy: flagging
+                // it `a` deferred collect to the cloud order
+                // every round, so apply re-dropped the same
+                // ids and the apply warning looped forever.
+                // Record the recollected hash stamped just
+                // past the merged order instead; the
+                // after-apply recollect in applyAndSaveMeta
+                // then beats `final` and the converge loop
+                // pushes the recollected order (or its
+                // tombstone when raw is nil).
+                record[@"h"] = recollectedHash ?: @"";
+                record[@"t"] = @(LCUpdaterSyncCappedCollectStamp(
+                    [entry[@"updatedAt"] longLongValue] + 1,
+                    (long long)[[NSDate date]
+                        timeIntervalSince1970]));
+                record[@"d"] = [self deviceId];
+                continue;
+            }
             record[@"a"] = @YES;
             record[@"h"] = recollectedHash ?: @"";
             mismatch = YES;
@@ -2937,9 +3028,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             (![entry[@"deleted"] boolValue] &&
              ![LCCanonicalJSONString(entry[@"value"])
                  isEqualToString:LCCanonicalJSONString(snapshot[@"value"])]);
-        if (differs && (deferUnseen || deferChanged) &&
-            [entry[@"updatedAt"] longLongValue] <=
-                [snapshot[@"updatedAt"] longLongValue]) {
+        // No snapshot at all means the entry is new since the
+        // merge (created during the round-trip): it must
+        // re-stamp too. Comparing its epoch-1 deferral stamp
+        // against a missing snapshot's 0 never fired, so the
+        // new entry pushed stamped epoch 1 and lost to any
+        // later tombstone/edit from another device.
+        if (LCUpdaterSyncFreshEntryNeedsRestamp(
+                differs, snapshot != nil,
+                deferUnseen || deferChanged,
+                [entry[@"updatedAt"] longLongValue],
+                [snapshot[@"updatedAt"] longLongValue])) {
             NSMutableDictionary *restamped = [entry mutableCopy];
             restamped[@"updatedAt"] =
                 @(LCUpdaterSyncCappedCollectStamp(
@@ -3023,13 +3122,24 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     [session finishTasksAndInvalidate];
     result.data = delegate.body;
-    result.status = delegate.response.statusCode;
+    // A transport error (connection dropped mid-body) or an
+    // oversized cancelled body voids the response: status
+    // reads 0 even when headers carried a 200, so callers
+    // checking status == 200 never parse a truncated body as
+    // a complete copy. delegate.error was previously unread.
+    result.status = LCUpdaterSyncHTTPStatusForDelegate(
+        delegate.response.statusCode, delegate.error != nil,
+        delegate.tooLarge);
     result.etag = [delegate.response valueForHTTPHeaderField:@"ETag"];
     result.linkHeader = [delegate.response valueForHTTPHeaderField:@"Link"];
     result.oauthScopes =
         [delegate.response valueForHTTPHeaderField:@"X-OAuth-Scopes"];
     if (delegate.tooLarge) {
         result.messageKey = kSyncGistMsgTooLarge;
+        return result;
+    }
+    if (delegate.error) {
+        result.messageKey = kSyncGistMsgNetwork;
         return result;
     }
     if (delegate.response &&
@@ -3248,6 +3358,11 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     if (privateCount > 1 || publicFound || (truncated && bestId)) {
         _duplicateGistsFound = YES;
+        // A public copy is never adopted or deleted by a
+        // normal sync round; the warning must say so instead
+        // of the generic duplicate message, which reads as
+        // if every copy found were private and handled.
+        _publicGistsFound = publicFound;
         LCUpdaterLog(@"Cloud Sync found %lu private and %@ public sync "
                      @"Gists%@; using the most recently updated private copy",
                      (unsigned long)privateCount,
@@ -3342,6 +3457,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     if (complete) {
         _duplicateGistsFound = NO;
+        _publicGistsFound = NO;
         return nil;
     }
     _duplicateGistsFound = YES;
@@ -3975,6 +4091,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     // let resolveWarning substitute the generic duplicate
     // message for it.
     _duplicateGistsFound = NO;
+    _publicGistsFound = NO;
     return warning;
 }
 
@@ -4022,7 +4139,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         shown = keyWarning;
     } else if (_duplicateGistsFound) {
         _duplicateGistsFound = NO;
-        shown = kSyncGistMsgDuplicateGists;
+        shown = _publicGistsFound ? kSyncGistMsgPublicDuplicateGists
+                                  : kSyncGistMsgDuplicateGists;
+        _publicGistsFound = NO;
     } else if (candidates.count) {
         shown = candidates.firstObject;
         [candidates removeObjectAtIndex:0];
@@ -4187,11 +4306,21 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
         }
         for (NSString *key in merged.droppedLocalKeys ?: @[]) {
-            // Guard the raw entry: LCValueHash(nil) hashes a
-            // null placeholder, which would store a hash no
-            // real value can ever match.
-            NSDictionary *raw = values[key];
-            NSString *hash = raw ? LCValueHash(raw[@"value"]) : nil;
+            // Hash the original dropped value captured at
+            // merge time, never a recollect: the entry may
+            // have been edited during the round-trip, and
+            // quarantining the recollected value would defer
+            // that edit (valid or not) silently at epoch 1.
+            // The canonical JSON is {"v": value}, exactly
+            // what LCValueHash hashes, so the stored hash
+            // matches collect's hash of the unchanged entry.
+            // No captured original (non-JSON / oversized):
+            // leave it unquarantined so it warns again
+            // instead of deferring an unproven value.
+            NSString *canonical =
+                merged.droppedLocalValueCanonicalJSONs[key];
+            NSString *hash =
+                canonical.length ? LCSHA256Hex(canonical) : nil;
             if (hash.length) {
                 quarantine[key] = hash;
             }
@@ -4224,8 +4353,16 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (!stored) {
         return;
     }
-    long long purgeAt = [stored isKindOfClass:[NSNumber class]]
-                            ? [stored longLongValue] : 0;
+    // Compare against the capped stamp collect actually
+    // emits: with a far-future stored stamp, a live entry
+    // re-added after the capped tombstone still stamped
+    // at/before the raw toggle value, so the purge never
+    // read as landed and re-emitted every round.
+    long long purgeAt = LCUpdaterSyncPurgeStamp(
+        [stored isKindOfClass:[NSNumber class]]
+            ? [stored longLongValue]
+            : 0,
+        (long long)[[NSDate date] timeIntervalSince1970]);
     for (NSDictionary *entry in entries) {
         if (![entry[@"kind"]
                 isEqualToString:LCUpdaterSyncKindTranslation]) {
@@ -4978,6 +5115,7 @@ didCompleteWithError:(NSError *_Nullable)error {
                 strongSelf->_pendingDeferChanged = NO;
                 strongSelf->_pendingCreateNew = YES;
                 strongSelf->_pendingDate = [NSDate date];
+                [strongSelf schedulePendingEnableExpiry];
                 finish(YES, YES,
                        @{
                            @"local" : @(LCLiveEntryCount(local)),
@@ -5119,6 +5257,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             strongSelf->_pendingDeferChanged = deferChanged;
             strongSelf->_pendingCreateNew = NO;
             strongSelf->_pendingDate = [NSDate date];
+            [strongSelf schedulePendingEnableExpiry];
             NSMutableDictionary *counts = [@{
                 @"local" : @(LCLiveEntryCount(local)),
                 @"remote" : @(LCLiveEntryCount(parsed.entries)),
@@ -5196,7 +5335,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (!strongSelf->_pendingEntries || !strongSelf->_pendingKeyData ||
             !strongSelf->_pendingDate ||
             [[NSDate date] timeIntervalSinceDate:strongSelf->_pendingDate] >
-                15 * 60) {
+                kSyncGistPendingEnableExpiry) {
             // Pending key material is not retained indefinitely:
             // an unconfirmed merge expires and must be enabled
             // again with the password.
@@ -5500,6 +5639,7 @@ token:token
         // do not let resolveWarning substitute the generic
         // duplicate message for it.
         _duplicateGistsFound = NO;
+        _publicGistsFound = NO;
     }
     NSString *resolved = [self
         resolveWarningWithConvergeWarning:cleanupWarning ?:
@@ -5909,6 +6049,7 @@ token:token
                              failure ?: kSyncGistMsgGeneric);
             } else {
                 strongSelf->_duplicateGistsFound = NO;
+                strongSelf->_publicGistsFound = NO;
             }
         }
         // Sync stops on this device either way; a failed delete

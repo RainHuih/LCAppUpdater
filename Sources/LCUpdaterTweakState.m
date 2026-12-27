@@ -51,6 +51,14 @@ static NSNumber *LCTweakStateSafeNumber(id value) {
     return number;
 }
 
+/// Name key: APFS is normalization-insensitive, so NFC/NFD
+/// spellings are one file; lowercase alone treated twins as
+/// distinct keys. Compose canonically, then fold case.
+static NSString *LCTweakStateNameKey(NSString *name) {
+    return [[name precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+
 NSString *LCUpdaterRegistryKeyForPath(NSDictionary *registry,
                                       NSString *relativePath) {
     if (![registry isKindOfClass:[NSDictionary class]] ||
@@ -61,10 +69,11 @@ NSString *LCUpdaterRegistryKeyForPath(NSDictionary *registry,
         return relativePath;
     }
     NSString *match = nil;
+    NSString *wanted = LCTweakStateNameKey(relativePath);
     for (id key in registry) {
         if ([key isKindOfClass:[NSString class]] &&
-            [(NSString *)key caseInsensitiveCompare:relativePath] ==
-                NSOrderedSame) {
+            [LCTweakStateNameKey((NSString *)key)
+                isEqualToString:wanted]) {
             if (match) {
                 return nil; // ambiguous variants: never guess
             }
@@ -251,6 +260,10 @@ NSString *LCUpdaterTweakBackupKey(NSString *relativePath, BOOL isFolder) {
         [relativePath.lowercaseString hasSuffix:disabledSuffix]) {
         key = [relativePath substringToIndex:relativePath.length - @".disabled".length];
     }
+    // Canonical composition: NFC/NFD twins share one backup
+    // directory key (and one in-use mark), matching the
+    // normalization-insensitive filesystem underneath.
+    key = [key precomposedStringWithCanonicalMapping] ?: key;
     return LCTweakBackupKeyIsSafe(key) ? key : @"";
 }
 
@@ -1402,9 +1415,11 @@ static NSArray<NSString *> *LCTweakBackupCandidateNames(
     return candidates;
 }
 
-static BOOL LCTweakPruneBackupDirectory(int directoryFd,
+static BOOL LCTweakPruneBackupDirectoryExempting(
+                                        int directoryFd,
                                         const char *canonicalRoot,
-                                        NSUInteger keepCount) {
+                                        NSUInteger keepCount,
+                                        NSString *exemptName) {
     if (!LCTweakFDIsWithinRoot(directoryFd, canonicalRoot)) {
         return NO;
     }
@@ -1418,9 +1433,21 @@ static BOOL LCTweakPruneBackupDirectory(int directoryFd,
     if (sorted.count <= keepCount) {
         return YES;
     }
+    // The exempt (just-published) backup counts toward
+    // keepCount but is never the one removed: with
+    // future-dated backups sorting newer than it, plain
+    // keep-newest deleted the backup that was just created.
+    // Remove the oldest non-exempt names instead.
     NSUInteger removeCount = sorted.count - keepCount;
-    for (NSUInteger i = 0; i < removeCount; i++) {
+    NSUInteger removed = 0;
+    for (NSUInteger i = 0; i < sorted.count && removed < removeCount;
+         i++) {
         NSString *name = sorted[i];
+        if (exemptName.length &&
+            [name isEqualToString:exemptName]) {
+            continue;
+        }
+        removed++;
         NSValue *identity = identities[name];
         if (!identity || !LCTweakFDIsWithinRoot(directoryFd, canonicalRoot)) {
             return NO;
@@ -1440,6 +1467,14 @@ static BOOL LCTweakPruneBackupDirectory(int directoryFd,
         }
     }
     return YES;
+}
+
+static BOOL LCTweakPruneBackupDirectory(int directoryFd,
+                                        const char *canonicalRoot,
+                                        NSUInteger keepCount) {
+    return LCTweakPruneBackupDirectoryExempting(directoryFd,
+                                                canonicalRoot,
+                                                keepCount, nil);
 }
 
 static NSString *LCTweakNewestBackupName(int directoryFd,
@@ -1704,7 +1739,8 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
     }
     // Pruning is best-effort: the new backup was created safely even if an
     // older entry cannot be removed.
-    (void)LCTweakPruneBackupDirectory(dirFd, canonicalRoot, keepCount);
+    (void)LCTweakPruneBackupDirectoryExempting(dirFd, canonicalRoot,
+                                              keepCount, candidateName);
     if (outFileName) {
         *outFileName = [candidateName copy];
     }
@@ -1733,6 +1769,37 @@ BOOL LCUpdaterTweakPruneBackups(NSString *backupsRoot,
         return saved == ENOENT ? YES : NO;
     }
     BOOL ok = LCTweakPruneBackupDirectory(dirFd, canonicalRoot, keepCount);
+    close(dirFd);
+    close(rootFd);
+    return ok;
+}
+
+/// Keep-count prune that never deletes exemptFileName (the
+/// backup just published by the caller), even when
+/// future-dated backups sort newer than it. Declared for
+/// callers in LCUpdaterTweaks.m until the header catches up.
+BOOL LCUpdaterTweakPruneBackupsExemptingFile(NSString *backupsRoot,
+                                            NSString *relativePath,
+                                            NSUInteger keepCount,
+                                            NSString *exemptFileName) {
+    NSString *key = LCUpdaterTweakBackupKey(relativePath, NO);
+    if (!backupsRoot.length || !key.length) {
+        return NO;
+    }
+    char canonicalRoot[PATH_MAX];
+    int rootFd = LCTweakOpenRootDirectory(backupsRoot, NO, canonicalRoot);
+    if (rootFd < 0) {
+        return errno == ENOENT ? YES : NO;
+    }
+    int dirFd = LCTweakOpenBackupDirectory(rootFd, canonicalRoot, key, NO);
+    if (dirFd < 0) {
+        int saved = errno;
+        close(rootFd);
+        return saved == ENOENT ? YES : NO;
+    }
+    BOOL ok = LCTweakPruneBackupDirectoryExempting(dirFd, canonicalRoot,
+                                                   keepCount,
+                                                   exemptFileName);
     close(dirFd);
     close(rootFd);
     return ok;

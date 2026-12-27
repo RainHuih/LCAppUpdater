@@ -122,6 +122,17 @@ int main(void) {
                         [LCUpdaterCanonicalArchiveURLStringFromString(canonical)
                             isEqualToString:canonical],
                         @"canonicalizer hashes the query and is idempotent");
+    // Marker forgery: a NEW url whose literal query is the
+    // marker spelling must hash that spelling, not collide
+    // with the legit canonical form. Persisted validation
+    // (FromString) still recognizes the stored marker.
+    failures += LCCheck(
+        ![LCUpdaterCanonicalArchiveURLString(
+              [NSURL URLWithString:canonical])
+            isEqualToString:canonical] &&
+        [LCUpdaterCanonicalArchiveURLStringFromString(canonical)
+            isEqualToString:canonical],
+        @"new URL marker spelling hashed, persisted marker kept");
     NSString *credentialA = LCUpdaterCanonicalArchiveURLString(
         [NSURL URLWithString:@"https://user:pass-a@example.com/apps.json?token=secret-a"]);
     NSString *credentialB = LCUpdaterCanonicalArchiveURLString(
@@ -136,6 +147,18 @@ int main(void) {
                         [LCUpdaterCanonicalArchiveURLStringFromString(credentialA)
                             isEqualToString:credentialA],
                         @"userinfo/query distinguish identity only as hashes, never plaintext");
+    failures += LCCheck(
+        ![LCUpdaterCanonicalArchiveURLString(
+              [NSURL URLWithString:credentialA])
+            isEqualToString:credentialA] &&
+        [LCUpdaterCanonicalArchiveURLStringFromString(credentialA)
+            isEqualToString:credentialA] &&
+        // A forged-marker source URL must not match a binding
+        // stored for the legit credential-bearing source.
+        !LCUpdaterBindingMatchesSource(
+            @{@"kind": @"json", @"url": credentialA},
+            NO, nil, [NSURL URLWithString:credentialA], @"App"),
+        @"userinfo marker forgery does not collide or bind");
     failures += LCCheck([LCUpdaterCanonicalArchiveURLString(
                             [NSURL URLWithString:@"file://LOCALHOST/tmp/app.ipa"])
                             isEqualToString:@"file:///tmp/app.ipa"] &&
@@ -1138,6 +1161,42 @@ int main(void) {
              @"https://github.com/Owner/Repo/")
             isEqualToString:@"gh:owner/repo"],
         @"github JSON URL does not derive gh:owner/repo");
+    // Non-default port / userinfo is a different origin:
+    // no gh: derivation.
+    failures += LCCheck(
+        ![LCUpdaterSourceKeyFromCanonicalSourceURL(
+              @"https://github.com:8443/Owner/Repo")
+            isEqualToString:@"gh:owner/repo"] &&
+        ![LCUpdaterSourceKeyFromCanonicalSourceURL(
+              @"https://__lc_userinfo_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@github.com/Owner/Repo")
+            isEqualToString:@"gh:owner/repo"],
+        @"github port/userinfo source does not derive gh key");
+    // Binding sanitizer byte budget: unbounded NSData drops,
+    // and many large strings cannot exceed the byte cap.
+    {
+        NSMutableArray *blobs = [NSMutableArray array];
+        NSString *chunk = [@"" stringByPaddingToLength:60000
+                                            withString:@"b"
+                                       startingAtIndex:0];
+        for (NSUInteger i = 0; i < 20; i++) {
+            [blobs addObject:chunk];
+        }
+        NSDictionary *fat = LCUpdaterSanitizedAppBinding(@{
+            @"kind": @"json",
+            @"url": @"https://example.com/apps.json",
+            @"blob": [NSMutableData dataWithLength:1024 * 1024],
+            @"nested": blobs,
+        });
+        NSUInteger keptBytes = 0;
+        for (id item in fat[@"nested"] ?: @[]) {
+            if ([item isKindOfClass:[NSString class]]) {
+                keptBytes += [(NSString *)item length];
+            }
+        }
+        failures += LCCheck(fat[@"blob"] == nil &&
+                            keptBytes <= 256 * 1024,
+                            @"binding sanitizer byte budget bounds data/strings");
+    }
 
     failures += LCCheck(
         [LCUpdaterCanonicalArchiveURLStringFromString(
@@ -1243,6 +1302,55 @@ int main(void) {
                 [entries.lastObject[@"file"]
                     isEqualToString:@"cap2005.ipa"],
             @"archive index capped at newest 2000");
+    }
+    // Index sanitizer whitelist: nested credential URLs,
+    // unknown keys, non-string URLs and over-long fields
+    // never persist; malformed actualSize is preserved so
+    // the fingerprint sweep drops rather than adopts.
+    {
+        [store putIndexEntry:@{
+            @"file": @"evil.ipa",
+            @"appName": [@"" stringByPaddingToLength:5000
+                                          withString:@"a"
+                                     startingAtIndex:0],
+            @"canonicalSourceURL": @42,
+            @"nested": @{@"mirror":
+                @"https://user:pass@example.com/a.json?token=secret"},
+            @"unknownKey": @"https://user:pass@example.com/",
+            @"actualSize": @0,
+        }];
+        NSDictionary *evil =
+            [store indexEntryForFileName:@"evil.ipa"];
+        NSString *evilText = evil.description;
+        failures += LCCheck(evil &&
+            evil[@"canonicalSourceURL"] == nil &&
+            evil[@"nested"] == nil &&
+            evil[@"unknownKey"] == nil &&
+            evil[@"appName"] == nil &&
+            [evil[@"actualSize"] isEqual:@0] &&
+            ![evilText containsString:@"secret"] &&
+            ![evilText containsString:@"pass"],
+            @"index sanitizer whitelist drops nested/non-string/unknown");
+    }
+    // Index byte cap: count alone is not the bound.
+    {
+        NSMutableArray *seed = [NSMutableArray array];
+        NSString *fatKey = [@"" stringByPaddingToLength:8000
+                                             withString:@"k"
+                                        startingAtIndex:0];
+        for (NSUInteger i = 0; i < 600; i++) {
+            [seed addObject:@{
+                @"file": [NSString stringWithFormat:
+                    @"fat%04lu.ipa", (unsigned long)i],
+                @"sourceKey": fatKey}];
+        }
+        [storage setObject:seed forKey:indexKey];
+        [store sanitizePersistedIndexEntries];
+        NSArray *entries = [store indexEntries];
+        failures += LCCheck(entries.count < 600 &&
+            [entries.lastObject[@"file"]
+                isEqualToString:@"fat0599.ipa"],
+            @"archive index byte cap drops oldest");
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:archiveDir error:nil];

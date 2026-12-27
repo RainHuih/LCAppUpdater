@@ -19,6 +19,30 @@ NSString *LCUpdaterNormalizeBrowseSearchableField(NSString *field) {
     if (![field isKindOfClass:[NSString class]] || field.length == 0) {
         return @"";
     }
+    // Fast path: most searchable fields (names, bundle IDs,
+    // repo names) are already normalized — no edge whitespace,
+    // no whitespace run, no non-space whitespace. Returning the
+    // field itself skips the split/filter/join allocations this
+    // ran per field per entry per keystroke on large lists.
+    NSCharacterSet *whitespace =
+        [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    BOOL previousWasSpace = YES; // leading whitespace fails here
+    BOOL alreadyNormalized = YES;
+    for (NSUInteger i = 0; i < field.length; i++) {
+        unichar c = [field characterAtIndex:i];
+        if ([whitespace characterIsMember:c]) {
+            if (c != ' ' || previousWasSpace) {
+                alreadyNormalized = NO;
+                break;
+            }
+            previousWasSpace = YES;
+        } else {
+            previousWasSpace = NO;
+        }
+    }
+    if (alreadyNormalized && !previousWasSpace) {
+        return field;
+    }
     NSArray<NSString *> *parts =
         [field componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSMutableArray<NSString *> *nonempty = [NSMutableArray array];
@@ -115,12 +139,11 @@ static BOOL LCUpdaterBrowseFieldContainsQuery(NSString *field, NSString *query) 
     return normalized.length > 0 && [normalized containsString:query];
 }
 
-BOOL LCUpdaterBrowseMatchesQuery(NSString *query,
-                                 NSString *name,
-                                 NSString *bundleIdentifier,
-                                 NSString *sourceName,
-                                 NSString *gitHubFullName) {
-    NSString *normalized = LCUpdaterNormalizeBrowseQuery(query).lowercaseString;
+BOOL LCUpdaterBrowseMatchesNormalizedQuery(NSString *normalized,
+                                           NSString *name,
+                                           NSString *bundleIdentifier,
+                                           NSString *sourceName,
+                                           NSString *gitHubFullName) {
     if (normalized.length == 0) {
         return YES;
     }
@@ -128,6 +151,16 @@ BOOL LCUpdaterBrowseMatchesQuery(NSString *query,
            LCUpdaterBrowseFieldContainsQuery(bundleIdentifier, normalized) ||
            LCUpdaterBrowseFieldContainsQuery(sourceName, normalized) ||
            LCUpdaterBrowseFieldContainsQuery(gitHubFullName, normalized);
+}
+
+BOOL LCUpdaterBrowseMatchesQuery(NSString *query,
+                                 NSString *name,
+                                 NSString *bundleIdentifier,
+                                 NSString *sourceName,
+                                 NSString *gitHubFullName) {
+    return LCUpdaterBrowseMatchesNormalizedQuery(
+        LCUpdaterNormalizeBrowseQuery(query).lowercaseString,
+        name, bundleIdentifier, sourceName, gitHubFullName);
 }
 
 @implementation LCUpdaterBrowseStateResolution

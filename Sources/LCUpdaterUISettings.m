@@ -3,6 +3,32 @@
 
 #import "LCUpdaterUIInternal.h"
 
+/// Switch for a settings row, reused across cell
+/// reconfigures instead of allocating a fresh UISwitch on
+/// every render (reloadRows on return, reloadData on
+/// toggle). `existing` carries a switch captured before a
+/// shared-identifier cell reset its accessoryView; nil
+/// falls back to the cell's current accessoryView.
+static UISwitch *LCSettingsSwitchInCell(UITableViewCell *cell,
+                                        UISwitch *existing,
+                                        id target, SEL action,
+                                        BOOL on, NSString *label) {
+    UISwitch *toggle = existing
+        ?: ([cell.accessoryView isKindOfClass:[UISwitch class]]
+                ? (UISwitch *)cell.accessoryView
+                : [[UISwitch alloc] init]);
+    [toggle removeTarget:nil action:NULL
+        forControlEvents:UIControlEventValueChanged];
+    [toggle addTarget:target action:action
+     forControlEvents:UIControlEventValueChanged];
+    toggle.on = on;
+    toggle.accessibilityLabel = label;
+    cell.accessoryView = toggle;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    return toggle;
+}
+
 #pragma mark - Settings
 
 @interface LCUpdaterChoiceViewController : UITableViewController
@@ -204,7 +230,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Self-sizing rows: GitHub search candidates carry a second
     // score/reason line that a fixed 44pt row would clip.
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    // Two-line candidates run past 44; estimating 44 made
+    // the scroll position jump as real heights landed.
+    self.tableView.estimatedRowHeight = 48;
     [self applyCancelButton];
 }
 - (void)setShowsCancelButton:(BOOL)showsCancelButton {
@@ -248,7 +276,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView; (void)indexPath;
-    return 44;
+    return 48;
 }
 
 // Untitled sections: no default insetGrouped header
@@ -481,6 +509,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     LCUpdaterStyleSettingsCell(cell);
     cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    UISwitch *existingSwitch =
+        [cell.accessoryView isKindOfClass:[UISwitch class]]
+            ? (UISwitch *)cell.accessoryView : nil;
     cell.accessoryView = nil;
     cell.textLabel.textColor = [UIColor labelColor];
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -492,15 +523,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                  [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"Enable Translation");
         cell.detailTextLabel.text = nil;
-        UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.on = LCUpdaterTranslationEnabled();
-        toggle.accessibilityLabel = LCLocalized(@"Enable Translation");
-        [toggle addTarget:self
-                   action:@selector(translationEnabledToggled:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        LCSettingsSwitchInCell(cell, existingSwitch, self,
+            @selector(translationEnabledToggled:),
+            LCUpdaterTranslationEnabled(),
+            LCLocalized(@"Enable Translation"));
     } else if (indexPath.section == 1) {
         LCUpdaterSetCellIconTile(cell, @"trash",
                                  [UIColor systemRedColor]);
@@ -919,6 +945,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // shows self-update state; downloads only its row.
     BOOL _settingsHeaderNeedsRefresh;
     BOOL _settingsDownloadsRowNeedsRefresh;
+    // Diagnostics export gathers off-main; guards re-entry
+    // while a bundle is being built.
+    BOOL _exportingDiagnostics;
     // Plan A subtraction: 0 main, 1 updates-more,
     // 2 interface, 3 sync&backup, 4 github, 5 diagnostics.
     NSInteger _settingsPage;
@@ -954,7 +983,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // 1.3.0: no Save button. Settings save instantly, so closing with X
     // can never silently lose an edit.
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    // Subtitle rows (Manage counts, alerts state) run past
+    // 44; estimating 44 made the scroll position jump as
+    // real heights landed on return.
+    self.tableView.estimatedRowHeight = 48;
     if (@available(iOS 15.0, *)) {
         // Compact grouping: inset-grouped defaults leave
         // large gaps between the seven sections.
@@ -965,7 +997,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Sources/snapshot changes touch no header state and
     // no static row content: they must not dirty the page.
     // (Storage/app-count rows read live on render.)
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsSummaryChanged) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(downloadsSummaryChanged:) name:LCUpdaterAppDownloadsDidChangeNotification object:nil];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1007,16 +1039,42 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         NSInteger lastUpdateRow =
             [self tableView:self.tableView
                 numberOfRowsInSection:0] - 1;
-        for (NSArray<NSNumber *> *pair in @[
-                 @[@(lastUpdateRow), @0], @[@0, @1], @[@0, @2],
-                 @[@0, @3], @[@1, @3], @[@0, @4],
-                 @[@0, @5], @[@0, @6]]) {
-            [entries addObject:[NSIndexPath
-                indexPathForRow:pair[0].integerValue
-                      inSection:pair[1].integerValue]];
+        // Every row whose value a subpage can change,
+        // including a config restore in Sync & Backup:
+        // interval (0,0), alerts (0,1), beta (0,2) and
+        // source refresh interval (1,1) were missing, so a
+        // restore left them showing pre-restore values
+        // until the page was rebuilt. Pairs are
+        // @[row, section]; bounds-checked because a count
+        // change above may not have landed in the table's
+        // cached counts yet.
+        NSMutableArray<NSArray<NSNumber *> *> *pairs =
+            [NSMutableArray arrayWithArray:@[
+                @[@0, @0], @[@1, @0], @[@2, @0],
+                @[@(lastUpdateRow), @0],
+                @[@0, @1], @[@1, @1], @[@0, @2],
+                @[@0, @3], @[@1, @3], @[@0, @4],
+                @[@0, @5], @[@0, @6]]];
+        if (lastUpdateRow == 4) {
+            // Dev row present (restore can flip it too;
+            // appearing/disappearing changes the count and
+            // took the full-reload path above).
+            [pairs addObject:@[@3, @0]];
         }
-        [self.tableView reloadRowsAtIndexPaths:entries
-            withRowAnimation:UITableViewRowAnimationNone];
+        for (NSArray<NSNumber *> *pair in pairs) {
+            NSInteger row = pair[0].integerValue;
+            NSInteger section = pair[1].integerValue;
+            if (section < [self.tableView numberOfSections] &&
+                row < [self.tableView
+                    numberOfRowsInSection:section]) {
+                [entries addObject:[NSIndexPath
+                    indexPathForRow:row inSection:section]];
+            }
+        }
+        if (entries.count) {
+            [self.tableView reloadRowsAtIndexPaths:entries
+                withRowAnimation:UITableViewRowAnimationNone];
+        }
         if (_settingsDownloadsRowNeedsRefresh) {
             _settingsDownloadsRowNeedsRefresh = NO;
             NSIndexPath *path =
@@ -1111,20 +1169,26 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (_settingsPage != 0) { [self.tableView reloadData]; return; }
     [self refreshHeaderCard];
 }
-- (void)downloadsSummaryChanged {
+- (void)downloadsSummaryChanged:(NSNotification *)note {
+    // Pure progress ticks (4x/s during a download) change
+    // neither the downloading/paused counts nor the stored
+    // size the summary row shows — state transitions and
+    // archive changes post without the progress key — so
+    // ignore them outright instead of re-scanning the
+    // archive store (queue sync + directory scan in
+    // totalArchivedBytes) on the main thread per tick.
+    if ([note.userInfo[LCUpdaterAppDownloadsProgressKey]
+            boolValue]) {
+        return;
+    }
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self downloadsSummaryChanged];
+            [self downloadsSummaryChanged:note];
         });
         return;
     }
     if (!self.isViewLoaded) { return; }
-    // Progress ticks fire 4x/s during a download; the
-    // summary row re-scans the archive store (dispatch_sync
-    // + directory scan) per reload. Off-window: skip, the
-    // row re-renders on appear. On-window progress-only
-    // ticks still reload (count text), structural changes
-    // always do.
+    // Off-window: skip, the row re-renders on appear.
     if (!self.view.window) {
         _settingsDownloadsRowNeedsRefresh = YES;
         return;
@@ -1216,7 +1280,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     version.lineBreakMode = NSLineBreakByTruncatingTail;
     UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[name, version, state]];
     text.axis = UILayoutConstraintAxisVertical;
-    text.spacing = 2.0;
+    text.spacing = 4.0;
     text.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:icon];
     [card addSubview:text];
@@ -1518,13 +1582,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [self styleSettingsCell:cell];
         [self setSettingsRowIcon:cell symbol:@"arrow.left.arrow.right" tint:[UIColor systemBlueColor]];
         cell.textLabel.text = LCLocalized(@"Fallback Source");
-        UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.on = LCUpdaterFallbackSourceEnabled();
-        toggle.accessibilityLabel = LCLocalized(@"Fallback Source");
-        [toggle addTarget:self action:@selector(fallbackSourceToggled:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        LCSettingsSwitchInCell(cell, nil, self,
+            @selector(fallbackSourceToggled:), LCUpdaterFallbackSourceEnabled(),
+            LCLocalized(@"Fallback Source"));
         return cell;
     }
     if (indexPath.section == 0 && indexPath.row >= 2) {
@@ -1567,13 +1627,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"testtube.2" tint:[UIColor systemOrangeColor]];
             cell.textLabel.text = LCLocalized(@"Beta");
-            UISwitch *toggle = [[UISwitch alloc] init];
-            toggle.on = LCUpdaterBetaChannelEnabled();
-            toggle.accessibilityLabel = LCLocalized(@"Beta");
-            [toggle addTarget:self action:@selector(betaChannelToggled:)
-             forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = toggle;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            LCSettingsSwitchInCell(cell, nil, self,
+                @selector(betaChannelToggled:), LCUpdaterBetaChannelEnabled(),
+                LCLocalized(@"Beta"));
             return cell;
         }
         if (indexPath.row == 1) {
@@ -1584,13 +1640,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"hammer.fill" tint:[UIColor systemPurpleColor]];
             cell.textLabel.text = LCLocalized(@"Dev");
-            UISwitch *toggle = [[UISwitch alloc] init];
-            toggle.on = LCUpdaterDevChannelEnabled();
-            toggle.accessibilityLabel = LCLocalized(@"Dev");
-            [toggle addTarget:self action:@selector(devChannelToggled:)
-             forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = toggle;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            LCSettingsSwitchInCell(cell, nil, self,
+                @selector(devChannelToggled:), LCUpdaterDevChannelEnabled(),
+                LCLocalized(@"Dev"));
             return cell;
         }
         // Row 2 (only when a newer version has notes): full release notes.
@@ -1729,13 +1781,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             [self styleSettingsCell:cell];
             [self setSettingsRowIcon:cell symbol:@"arrow.triangle.branch" tint:[UIColor systemBlueColor]];
             cell.textLabel.text = LCLocalized(@"Multi-Thread Download");
-            UISwitch *toggle = [[UISwitch alloc] init];
-            toggle.on = LCUpdaterMultiThreadDownloadEnabled();
-            toggle.accessibilityLabel = LCLocalized(@"Multi-Thread Download");
-            [toggle addTarget:self action:@selector(multiThreadDownloadToggled:)
-             forControlEvents:UIControlEventValueChanged];
-            cell.accessoryView = toggle;
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            LCSettingsSwitchInCell(cell, nil, self,
+                @selector(multiThreadDownloadToggled:), LCUpdaterMultiThreadDownloadEnabled(),
+                LCLocalized(@"Multi-Thread Download"));
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"archivekeep"];
@@ -1877,15 +1925,12 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             _notifyAuthorizationKnown && !_notifyAuthorized;
         cell.detailTextLabel.text = notifyUnauthorized
             ? LCLocalized(@"Notifications Are Off") : nil;
-        UISwitch *toggle = [[UISwitch alloc] init];
         // ON-but-unauthorized shows OFF: turning it on re-requests
         // permission instead of silently staying enabled-but-dead.
-        toggle.on = notifyEnabled && !notifyUnauthorized;
-        toggle.accessibilityLabel = LCLocalized(@"Update Alerts");
-        [toggle addTarget:self action:@selector(notifyUpdatesToggled:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        LCSettingsSwitchInCell(cell, nil, self,
+            @selector(notifyUpdatesToggled:),
+            notifyEnabled && !notifyUnauthorized,
+            LCLocalized(@"Update Alerts"));
         return cell;
     }
     if (indexPath.section == 12) {
@@ -2551,100 +2596,132 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     LCUpdaterPresentResult(self, alert);
 }
 - (void)exportDiagnostics {
-    LCUpdaterService *service = [LCUpdaterService sharedService];
-    NSArray<NSURL *> *jsonURLs = [service jsonSourceURLs];
-    NSArray<LCGitHubRepo *> *repos = [service gitHubRepos];
-    NSMutableArray<NSString *> *sources = [NSMutableArray array];
-    for (NSURL *url in jsonURLs) {
-        if (url.absoluteString.length) {
-            [sources addObject:url.absoluteString];
-        }
-    }
-    for (LCGitHubRepo *repo in repos) {
-        if (repo.fullName.length) {
-            [sources addObject:
-                [@"github.com/" stringByAppendingString:repo.fullName]];
-        }
-    }
-    // Settings: the config-backup whitelist, raw values; the policy
-    // filters by class, drops credential-looking keys and scrubs
-    // every value (source URLs become host-only there).
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSDictionary<NSString *, Class> *whitelist = LCConfigBackupWhitelist();
-    NSMutableDictionary *rawSettings = [NSMutableDictionary dictionary];
-    (void)[service ignoredApps]; // migrate legacy ignores first
-    LCUpdaterEntryModeMigrateIfNeeded();
-    for (NSString *key in whitelist) {
-        if ([key isEqualToString:LCUpdaterLegacyIgnoredVersionsDefaultsKey]) {
-            continue;
-        }
-        id value = [defaults objectForKey:key];
-        if (value) {
-            rawSettings[key] = value;
-        }
-    }
-    NSArray<NSString *> *secrets =
-        LCUpdaterDiagnosticsExactSecrets();
-    NSDictionary *settings =
-        LCUpdaterDiagnosticsSanitizedSettingsWithSecrets(
-            rawSettings, whitelist, secrets);
-    LCUpdaterSnapshot *snapshot = service.latestSnapshot;
-    NSUInteger appCount = snapshot
-        ? snapshot.installedApps.count
-        : [service scanInstalledApps].count;
-    LCUpdaterAppDownloadManager *downloads =
-        [LCUpdaterAppDownloadManager sharedManager];
-    struct utsname systemInfo;
-    NSString *deviceModel = uname(&systemInfo) == 0
-        ? [NSString stringWithUTF8String:systemInfo.machine] : nil;
-    NSDictionary *hostInfo = [NSBundle mainBundle].infoDictionary;
-    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
-    NSString *bundle = LCUpdaterDiagnosticsBundleText(@{
-        @"pluginVersion": LCUpdaterVersion ?: @"",
-        @"exportedAt": [iso stringFromDate:[NSDate date]],
-        @"iosVersion": [UIDevice currentDevice].systemVersion ?: @"",
-        @"deviceModel": deviceModel ?: @"",
-        @"hostBundleIdentifier":
-            [NSBundle mainBundle].bundleIdentifier ?: @"",
-        @"hostVersion":
-            hostInfo[@"CFBundleShortVersionString"] ?: @"",
-        @"hostBuild": hostInfo[@"CFBundleVersion"] ?: @"",
-        @"counts": @{
-            @"sources": @(jsonURLs.count + repos.count),
-            @"jsonSources": @(jsonURLs.count),
-            @"gitHubSources": @(repos.count),
-            @"installedApps": @(appCount),
-            @"tweaks": @(LCUpdaterAllTweakItemsOnDisk().count),
-            @"downloads": @([downloads allDownloads].count),
-            @"archivedIPAs": @([downloads archivedIPAs].count),
-        },
-        @"sources": sources,
-        @"settings": settings,
-        @"log": LCUpdaterLogContents(),
-        @"secrets": secrets,
-    });
-    NSString *path = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:@"LCAppUpdater-Diagnostics.txt"];
-    NSError *error = nil;
-    if (![bundle writeToFile:path
-                  atomically:YES
-                    encoding:NSUTF8StringEncoding
-                       error:&error]) {
-        [self showConfigBackupAlertWithTitle:LCLocalized(@"Export Failed")
-                                     message:LCLocalized(@"Could not create the diagnostics file.")
-                                     success:NO];
+    if (_exportingDiagnostics) {
         return;
     }
-    UIActivityViewController *share = [[UIActivityViewController alloc]
-        initWithActivityItems:@[[NSURL fileURLWithPath:path]]
-        applicationActivities:nil];
-    // iPad popover anchor: Export row on Diagnostics page.
-    NSIndexPath *rowPath = [NSIndexPath indexPathForRow:2 inSection:0];
-    share.popoverPresentationController.sourceView = self.tableView;
-    share.popoverPresentationController.sourceRect =
-        [self.tableView rectForRowAtIndexPath:rowPath];
-    LCUpdaterPresentFromHost(self, share);
+    _exportingDiagnostics = YES;
+    // Capture main-thread values first; the gather below
+    // (installed-app scan fallback, tweak/archive directory
+    // scans, log read, sanitizing, file write) used to run
+    // synchronously on the main thread and hitch the page.
+    // It now runs on a background queue and only the
+    // share/alert presentation returns to main.
+    NSString *iosVersion =
+        [UIDevice currentDevice].systemVersion ?: @"";
+    NSDictionary *hostInfo = [NSBundle mainBundle].infoDictionary;
+    NSString *hostBundleId =
+        [NSBundle mainBundle].bundleIdentifier ?: @"";
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LCUpdaterService *service = [LCUpdaterService sharedService];
+        NSArray<NSURL *> *jsonURLs = [service jsonSourceURLs];
+        NSArray<LCGitHubRepo *> *repos = [service gitHubRepos];
+        NSMutableArray<NSString *> *sources = [NSMutableArray array];
+        for (NSURL *url in jsonURLs) {
+            if (url.absoluteString.length) {
+                [sources addObject:url.absoluteString];
+            }
+        }
+        for (LCGitHubRepo *repo in repos) {
+            if (repo.fullName.length) {
+                [sources addObject:
+                    [@"github.com/" stringByAppendingString:repo.fullName]];
+            }
+        }
+        // Settings: the config-backup whitelist, raw values; the policy
+        // filters by class, drops credential-looking keys and scrubs
+        // every value (source URLs become host-only there).
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        NSDictionary<NSString *, Class> *whitelist = LCConfigBackupWhitelist();
+        NSMutableDictionary *rawSettings = [NSMutableDictionary dictionary];
+        (void)[service ignoredApps]; // migrate legacy ignores first
+        LCUpdaterEntryModeMigrateIfNeeded();
+        for (NSString *key in whitelist) {
+            if ([key isEqualToString:LCUpdaterLegacyIgnoredVersionsDefaultsKey]) {
+                continue;
+            }
+            id value = [defaults objectForKey:key];
+            if (value) {
+                rawSettings[key] = value;
+            }
+        }
+        NSArray<NSString *> *secrets =
+            LCUpdaterDiagnosticsExactSecrets();
+        NSDictionary *settings =
+            LCUpdaterDiagnosticsSanitizedSettingsWithSecrets(
+                rawSettings, whitelist, secrets);
+        LCUpdaterSnapshot *snapshot = service.latestSnapshot;
+        NSUInteger appCount = snapshot
+            ? snapshot.installedApps.count
+            : [service scanInstalledApps].count;
+        LCUpdaterAppDownloadManager *downloads =
+            [LCUpdaterAppDownloadManager sharedManager];
+        struct utsname systemInfo;
+        NSString *deviceModel = uname(&systemInfo) == 0
+            ? [NSString stringWithUTF8String:systemInfo.machine] : nil;
+        NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+        NSString *bundle = LCUpdaterDiagnosticsBundleText(@{
+            @"pluginVersion": LCUpdaterVersion ?: @"",
+            @"exportedAt": [iso stringFromDate:[NSDate date]],
+            @"iosVersion": iosVersion,
+            @"deviceModel": deviceModel ?: @"",
+            @"hostBundleIdentifier": hostBundleId,
+            @"hostVersion":
+                hostInfo[@"CFBundleShortVersionString"] ?: @"",
+            @"hostBuild": hostInfo[@"CFBundleVersion"] ?: @"",
+            @"counts": @{
+                @"sources": @(jsonURLs.count + repos.count),
+                @"jsonSources": @(jsonURLs.count),
+                @"gitHubSources": @(repos.count),
+                @"installedApps": @(appCount),
+                @"tweaks": @(LCUpdaterAllTweakItemsOnDisk().count),
+                @"downloads": @([downloads allDownloads].count),
+                @"archivedIPAs": @([downloads archivedIPAs].count),
+            },
+            @"sources": sources,
+            @"settings": settings,
+            @"log": LCUpdaterLogContents(),
+            @"secrets": secrets,
+        });
+        NSString *path = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:@"LCAppUpdater-Diagnostics.txt"];
+        NSError *error = nil;
+        BOOL written = [bundle writeToFile:path
+                                atomically:YES
+                                  encoding:NSUTF8StringEncoding
+                                     error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterTokenViewController *controller = weakSelf;
+            if (!controller) {
+                return;
+            }
+            controller->_exportingDiagnostics = NO;
+            if (!written) {
+                [controller showConfigBackupAlertWithTitle:
+                        LCLocalized(@"Export Failed")
+                    message:LCLocalized(
+                        @"Could not create the diagnostics file.")
+                    success:NO];
+                return;
+            }
+            UIActivityViewController *share =
+                [[UIActivityViewController alloc]
+                    initWithActivityItems:
+                        @[[NSURL fileURLWithPath:path]]
+                    applicationActivities:nil];
+            // iPad popover anchor: Export row on Diagnostics page.
+            NSIndexPath *rowPath =
+                [NSIndexPath indexPathForRow:2 inSection:0];
+            share.popoverPresentationController.sourceView =
+                controller.tableView;
+            share.popoverPresentationController.sourceRect =
+                [controller.tableView rectForRowAtIndexPath:rowPath];
+            LCUpdaterPresentFromHost(controller, share);
+        });
+    });
 }
+
 /// Config backup (1.5.6): explain first, then pick a file. The old
 /// subtitles said the same thing on every visit; now the explanation
 /// only appears when the row is tapped, and the file picker follows

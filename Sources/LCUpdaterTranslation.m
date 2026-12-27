@@ -1531,11 +1531,21 @@ BOOL LCUpdaterTranslationAPIKeyHasStored(void) {
 /// Remove legacy single-account storage from BOTH stores.
 /// Every successful key write/clear runs this: a legacy copy
 /// left behind is an invisible plaintext/Keychain secret the
-/// user believes they replaced or deleted.
-static void LCCleanLegacyKeyStores(NSUserDefaults *defaults) {
-    SecItemDelete((__bridge CFDictionaryRef)
+/// user believes they replaced or deleted. Returns NO when
+/// the Keychain delete failed (item-not-found is success:
+/// already gone), so a clear can report the failure instead
+/// of claiming the key is deleted.
+static BOOL LCCleanLegacyKeyStores(NSUserDefaults *defaults) {
+    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)
         LCKeychainQueryForAccount(kKeychainAccount));
     [defaults removeObjectForKey:kFallbackKey];
+    if (status != errSecSuccess &&
+        status != errSecItemNotFound) {
+        LCUpdaterLog(@"Translation legacy key Keychain delete "
+                     @"failed: %d", (int)status);
+        return NO;
+    }
+    return YES;
 }
 
 NSArray<NSString *> *LCUpdaterTranslationAllStoredAPIKeys(void) {
@@ -1604,13 +1614,21 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         OSStatus deleteStatus = SecItemDelete(
             (__bridge CFDictionaryRef)LCKeychainQueryForAccount(
                 LCKeychainAccountForProvider(provider)));
-        if (deleteStatus != errSecSuccess &&
-            deleteStatus != errSecItemNotFound) {
+        BOOL deleted = deleteStatus == errSecSuccess ||
+            deleteStatus == errSecItemNotFound;
+        if (!deleted) {
             LCUpdaterLog(@"Translation key Keychain delete failed: %d",
                          (int)deleteStatus);
         }
-        // Legacy single-account cleanup, both stores.
-        LCCleanLegacyKeyStores(defaults);
+        // Legacy single-account cleanup, both stores. Its
+        // failure counts too: a surviving legacy item is
+        // still a stored secret the user asked to clear.
+        deleted = LCCleanLegacyKeyStores(defaults) && deleted;
+        // Defaults go regardless: with the origin binding
+        // and store marker removed, a surviving Keychain
+        // item is unreadable here and reads as
+        // stored-but-unusable (visible, clearable) instead
+        // of silently staying usable after a "clear".
         [defaults removeObjectForKey:fallbackKey];
         [defaults removeObjectForKey:keyHostKey];
         [defaults removeObjectForKey:keyStoreKey];
@@ -1619,7 +1637,11 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
             // Deleting the key aborts work captured under it.
             LCConfigDidChange();
         }
-        return LCUpdaterTranslationKeyWriteKeychain;
+        // Propagate the failure: only logging it reported
+        // a cleared key while the secret remained.
+        return deleted
+            ? LCUpdaterTranslationKeyWriteKeychain
+            : LCUpdaterTranslationKeyWriteFailed;
     }
     NSString *previousKey = LCUpdaterTranslationAPIKeyRead();
     // Bind to the origin effective right now. With no effective
@@ -1649,7 +1671,9 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
         }
         [defaults setObject:@"keychain" forKey:keyStoreKey];
         [defaults removeObjectForKey:fallbackKey];
-        LCCleanLegacyKeyStores(defaults);
+        // Best-effort on write (failure logged inside):
+        // the new key is already authoritative.
+        (void)LCCleanLegacyKeyStores(defaults);
         LCInvalidateAPIKeyMemo();
         if (![key isEqualToString:previousKey ?: @""]) {
             // Rotating (or first binding) the key aborts work
@@ -1676,7 +1700,7 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
     }
     [defaults setObject:key forKey:fallbackKey];
     [defaults setObject:@"fallback" forKey:keyStoreKey];
-    LCCleanLegacyKeyStores(defaults);
+    (void)LCCleanLegacyKeyStores(defaults);
     LCInvalidateAPIKeyMemo();
     if (![key isEqualToString:previousKey ?: @""]) {
         LCConfigDidChange();
@@ -1689,6 +1713,26 @@ LCUpdaterTranslationAPIKeyWrite(NSString *key, BOOL allowPlaintext) {
 
 BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status) {
     return status >= 300 && status < 400;
+}
+
+NSURLSessionConfiguration *
+LCUpdaterTranslationSessionConfiguration(void) {
+    // Ephemeral, never the default session: the default
+    // configuration shares the process URLCache and cookie
+    // jar, and these requests carry the user's API key
+    // (Authorization) plus their source text — neither a
+    // cached response nor stored/replayed cookies may
+    // outlive the one-shot request.
+    NSURLSessionConfiguration *configuration =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    configuration.URLCache = nil;
+    configuration.requestCachePolicy =
+        NSURLRequestReloadIgnoringLocalCacheData;
+    configuration.HTTPCookieStorage = nil;
+    configuration.HTTPCookieAcceptPolicy =
+        NSHTTPCookieAcceptPolicyNever;
+    configuration.HTTPShouldSetCookies = NO;
+    return configuration;
 }
 
 /// One-shot request delegate: redirect refusal + streaming
@@ -1918,7 +1962,7 @@ static void LCPerformCappedRequest(
             completion(data, response, error);
         }];
     NSURLSessionConfiguration *configuration =
-        [NSURLSessionConfiguration defaultSessionConfiguration];
+        LCUpdaterTranslationSessionConfiguration();
     // Resource (not just idle) bound: a slow-drip response
     // must not hold a gate slot indefinitely.
     configuration.timeoutIntervalForResource = 180;

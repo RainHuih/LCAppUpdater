@@ -100,9 +100,26 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     LCUpdaterPresentFromHost(host, alert);
 }
 
+/// Reuse the cell's existing switch instead of allocating a
+/// new UISwitch (+ target registration) on every dequeue.
+static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
+                                      NSString *label, id target,
+                                      SEL action) {
+    UISwitch *toggle = [cell.accessoryView isKindOfClass:[UISwitch class]]
+        ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
+    [toggle removeTarget:nil action:NULL
+        forControlEvents:UIControlEventValueChanged];
+    [toggle addTarget:target action:action
+        forControlEvents:UIControlEventValueChanged];
+    toggle.on = on;
+    toggle.accessibilityLabel = label;
+    cell.accessoryView = toggle;
+    return toggle;
+}
+
 @interface LCUpdaterSourceDetailViewController : UITableViewController
     <UISearchResultsUpdating, UISearchBarDelegate,
-     UISearchControllerDelegate>
+     UISearchControllerDelegate, UITableViewDataSourcePrefetching>
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo * _Nullable)repo;
 @end
 
@@ -284,16 +301,57 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
     // Display-derived copy: displaySignature deliberately
     // NOT copied (contents differ from the sealed parent);
     // it takes the signature LRU fallback.
+    // Counts must follow the deletion immediately, not at the
+    // next publish: library is the kept enabled statuses' apps,
+    // and matches sourced from the deleted source leave
+    // updates/upToDate (updateCount = visible updates).
+    NSMutableArray<LCSourceApp *> *library = [NSMutableArray array];
+    for (LCSourceStatus *item in keepJSON) {
+        if (item.enabled) { [library addObjectsFromArray:item.apps ?: @[]]; }
+    }
+    for (LCSourceStatus *item in keepGitHub) {
+        if (item.enabled) { [library addObjectsFromArray:item.apps ?: @[]]; }
+    }
+    BOOL (^matchFromDeleted)(LCAppUpdateMatch *) =
+        ^BOOL(LCAppUpdateMatch *match) {
+        LCSourceApp *app = match.sourceApp;
+        if (!app) { return NO; }
+        if (status.isGitHub) {
+            return app.gitHubFullName.length &&
+                [app.gitHubFullName caseInsensitiveCompare:
+                    status.gitHubFullName] == NSOrderedSame;
+        }
+        NSString *appKey =
+            LCUpdaterCanonicalJSONSourceKey(app.sourceURL.absoluteString);
+        NSString *statusKey =
+            LCUpdaterCanonicalJSONSourceKey(status.url.absoluteString);
+        return appKey.length && statusKey.length
+            ? [appKey isEqualToString:statusKey]
+            : [app.sourceURL.absoluteString
+                  isEqualToString:status.url.absoluteString];
+    };
+    NSMutableArray<LCAppUpdateMatch *> *updates = [NSMutableArray array];
+    for (LCAppUpdateMatch *match in _snapshot.updates ?: @[]) {
+        if (!matchFromDeleted(match)) { [updates addObject:match]; }
+    }
+    NSMutableArray<LCAppUpdateMatch *> *upToDate = [NSMutableArray array];
+    for (LCAppUpdateMatch *match in _snapshot.upToDate ?: @[]) {
+        if (!matchFromDeleted(match)) { [upToDate addObject:match]; }
+    }
+    NSUInteger visibleUpdates = 0;
+    for (LCAppUpdateMatch *match in updates) {
+        if (!match.ignored) { visibleUpdates++; }
+    }
     LCUpdaterSnapshot *display = [[LCUpdaterSnapshot alloc] init];
     display.installedApps = _snapshot.installedApps;
     display.unmatchedApps = _snapshot.unmatchedApps;
-    display.updates = _snapshot.updates;
-    display.upToDate = _snapshot.upToDate;
-    display.library = _snapshot.library;
+    display.updates = updates;
+    display.upToDate = upToDate;
+    display.library = library;
     display.jsonStatuses = keepJSON;
     display.gitHubStatuses = keepGitHub;
     display.refreshedAt = _snapshot.refreshedAt;
-    display.updateCount = _snapshot.updateCount;
+    display.updateCount = visibleUpdates;
     display.stateGeneration = _snapshot.stateGeneration;
     _snapshot = display;
     // Display no longer matches the last applied signature; a
@@ -702,13 +760,9 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
         LCUpdaterSetCellIconTile(cell, @"arrow.left.arrow.right",
                                  [UIColor systemBlueColor]);
         cell.textLabel.text = LCLocalized(@"Fallback Source");
-        UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.on = LCUpdaterFallbackSourceEnabled();
-        toggle.accessibilityLabel = LCLocalized(@"Fallback Source");
-        [toggle addTarget:self
-                   action:@selector(fallbackSourceToggled:)
-         forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = toggle;
+        LCUpdaterReuseSwitch(cell, LCUpdaterFallbackSourceEnabled(),
+                             LCLocalized(@"Fallback Source"), self,
+                             @selector(fallbackSourceToggled:));
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
@@ -1042,6 +1096,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     LCUpdaterBrowseSort _sort;
     NSArray<LCSourceApp *> *_displayedApps;
     NSUInteger _searchGeneration;
+    NSUInteger _rebuildGeneration;
+    // Index-aligned lazy cell VMs (NSNull = not built), like
+    // Browse; dropped when displayed apps / snapshot / display
+    // map / state generation / language change.
+    NSMutableArray *_cellVMs;
+    NSUInteger _cellVMBuiltCount;
+    LCUpdaterSnapshot *_cellVMSnapshot;
+    NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *>
+        *_cellVMDisplayMap;
+    NSUInteger _cellVMStateGeneration;
+    NSString *_cellVMLanguage;
     NSString *_lastDisplaySignature; // C08
     // Manual-refresh / retry spinner ownership, mirroring
     // Browse.
@@ -1065,6 +1130,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     self.tableView.estimatedRowHeight = 44;
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
+    self.tableView.prefetchDataSource = self;
     _refresh = [[UIRefreshControl alloc] init];
     [_refresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
@@ -1100,6 +1166,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
     self.definesPresentationContext = YES;
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(matchIndexDidBecomeReady:) name:LCUpdaterMatchIndexDidBecomeReadyNotification object:nil];
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -1321,20 +1388,27 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
 }
 /// This source's apps after the search query and sort, in the
 /// same matching/ordering semantics as the Sources list
-/// (default = the order the source lists them in).
-- (void)rebuildDisplayedApps {
-    NSString *query =
-        LCUpdaterNormalizeBrowseQuery(_search.searchBar.text);
+/// (default = the order the source lists them in). Large
+/// sources compute on a serial background queue (generation-
+/// guarded, latest wins) instead of filtering + sorting
+/// thousands of apps on the main thread per publish /
+/// keystroke / appearance; the query is normalized once for
+/// the whole list. Small sources stay synchronous so first
+/// paint and the applySnapshot visible-rows path are exact.
+- (NSArray<LCSourceApp *> *)computeDisplayedAppsForStatus:(LCSourceStatus *)status
+                                                    query:(NSString *)query
+                                                     sort:(LCUpdaterBrowseSort)sort {
+    NSString *normalizedQuery =
+        LCUpdaterNormalizeBrowseQuery(query).lowercaseString;
     NSMutableArray<LCSourceApp *> *matched = [NSMutableArray array];
-    for (LCSourceApp *app in _status.apps ?: @[]) {
-        if (LCUpdaterBrowseMatchesQuery(query, app.name,
-                                        app.bundleIdentifier,
-                                        app.sourceName,
-                                        app.gitHubFullName)) {
+    for (LCSourceApp *app in status.apps ?: @[]) {
+        if (LCUpdaterBrowseMatchesNormalizedQuery(
+                normalizedQuery, app.name, app.bundleIdentifier,
+                app.sourceName, app.gitHubFullName)) {
             [matched addObject:app];
         }
     }
-    _displayedApps = LCUpdaterBrowseSortedItems(matched, _sort,
+    return LCUpdaterBrowseSortedItems(matched, sort,
         ^NSString *(LCSourceApp *app) { return app.name; },
         ^NSDate *(LCSourceApp *app) {
             return app.latestVersion.releaseDate;
@@ -1343,6 +1417,144 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         ^NSString *(LCSourceApp *app) {
             return LCTrimmedBundleIdentifier(app.bundleIdentifier);
         });
+}
+- (void)installDisplayedApps:(NSArray<LCSourceApp *> *)apps {
+    _displayedApps = apps ?: @[];
+    _cellVMs = nil;
+    _cellVMBuiltCount = 0;
+}
+- (void)rebuildDisplayedApps {
+    NSUInteger generation = ++_rebuildGeneration;
+    LCSourceStatus *status = _status;
+    NSString *query = _search.searchBar.text;
+    LCUpdaterBrowseSort sort = _sort;
+    if (status.apps.count < 1500) {
+        [self installDisplayedApps:
+            [self computeDisplayedAppsForStatus:status
+                                          query:query sort:sort]];
+        return;
+    }
+    static dispatch_queue_t rebuildQueue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        rebuildQueue = dispatch_queue_create(
+            "com.lcappupdater.source-detail", DISPATCH_QUEUE_SERIAL);
+    });
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(rebuildQueue, ^{
+        LCUpdaterSourceDetailViewController *queued = weakSelf;
+        if (!queued || queued->_rebuildGeneration != generation) {
+            return; // superseded before it even started
+        }
+        NSArray<LCSourceApp *> *apps =
+            [queued computeDisplayedAppsForStatus:status
+                                            query:query sort:sort];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterSourceDetailViewController *controller = weakSelf;
+            if (!controller ||
+                controller->_rebuildGeneration != generation) {
+                return;
+            }
+            [controller installDisplayedApps:apps];
+            [controller.tableView reloadData];
+        });
+    });
+}
+/// Lazy VM for a displayed row, cached index-aligned like
+/// Browse (cap-bounded); nil + *outPending while the large-
+/// list match index builds off-main.
+- (LCUpdaterBrowseCellVM *)cellVMAtRow:(NSUInteger)row
+                               pending:(BOOL *)outPending {
+    if (outPending) { *outPending = NO; }
+    if (row >= _displayedApps.count) { return nil; }
+    // Cheap hit path: pointer/count stamps only. Language +
+    // state-generation validation runs on miss (a language
+    // switch rebuilds controllers; a state change publishes a
+    // new snapshot, which the pointer stamp already catches).
+    if (_cellVMs.count == _displayedApps.count &&
+        _cellVMSnapshot == _snapshot &&
+        _cellVMDisplayMap == _displayMap) {
+        id slot = _cellVMs[row];
+        if ([slot isKindOfClass:[LCUpdaterBrowseCellVM class]]) {
+            return slot;
+        }
+    }
+    NSString *language = [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+    NSUInteger stateGeneration =
+        [[LCUpdaterService sharedService] stateGeneration];
+    if (_cellVMs.count != _displayedApps.count ||
+        _cellVMSnapshot != _snapshot ||
+        _cellVMDisplayMap != _displayMap ||
+        _cellVMStateGeneration != stateGeneration ||
+        ![_cellVMLanguage isEqualToString:language]) {
+        _cellVMs = [NSMutableArray arrayWithCapacity:_displayedApps.count];
+        for (NSUInteger i = 0; i < _displayedApps.count; i++) {
+            [_cellVMs addObject:[NSNull null]];
+        }
+        _cellVMBuiltCount = 0;
+        _cellVMSnapshot = _snapshot;
+        _cellVMDisplayMap = _displayMap;
+        _cellVMStateGeneration = stateGeneration;
+        _cellVMLanguage = language;
+    }
+    BOOL pending = NO;
+    LCUpdaterBrowseCellVM *vm = LCUpdaterBuildSourceAppCellVM(
+        _displayedApps[row], _snapshot, _displayMap, &pending);
+    if (pending) {
+        if (outPending) { *outPending = YES; }
+        return nil;
+    }
+    if (!vm) { return nil; }
+    if (_cellVMBuiltCount >= 2000) {
+        for (NSUInteger i = 0; i < _cellVMs.count; i++) {
+            _cellVMs[i] = [NSNull null];
+        }
+        _cellVMBuiltCount = 0;
+    }
+    _cellVMs[row] = vm;
+    _cellVMBuiltCount++;
+    return vm;
+}
+- (void)tableView:(UITableView *)tableView
+    prefetchRowsAtIndexPaths:(NSArray<NSIndexPath *> *)indexPaths {
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    for (NSIndexPath *indexPath in indexPaths) {
+        if (indexPath.section != 2) { continue; }
+        // Prefetch is a hint, not a deadline: stop building
+        // VMs once this callback has spent its frame budget.
+        if ([NSDate timeIntervalSinceReferenceDate] - start > 0.004) {
+            break;
+        }
+        BOOL pending = NO;
+        (void)[self cellVMAtRow:(NSUInteger)indexPath.row
+                        pending:&pending];
+        if (indexPath.row >= 0 &&
+            indexPath.row < (NSInteger)_displayedApps.count) {
+            NSURL *iconURL = _displayedApps[indexPath.row].iconURL;
+            if (iconURL &&
+                ![[LCUpdaterIconLoader sharedLoader]
+                    cachedIconForURL:iconURL]) {
+                [[LCUpdaterIconLoader sharedLoader]
+                    loadIconURL:iconURL completion:nil];
+            }
+        }
+    }
+}
+- (void)matchIndexDidBecomeReady:(NSNotification *)note {
+    if (note.object != _snapshot || !self.isViewLoaded) { return; }
+    // Pending placeholders reconfigure in place.
+    NSMutableArray<NSIndexPath *> *rows = [NSMutableArray array];
+    for (NSIndexPath *indexPath in
+             self.tableView.indexPathsForVisibleRows ?: @[]) {
+        if (indexPath.section == 2) { [rows addObject:indexPath]; }
+    }
+    if (rows.count) {
+        [self.tableView reloadRowsAtIndexPaths:rows
+                              withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     LCUpdaterRecordSearchQuery(searchBar.text);
@@ -1541,7 +1753,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         cell.textLabel.textColor = [UIColor labelColor];
         cell.detailTextLabel.text = nil;
         cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.accessoryView = nil;
+        // Keep an existing switch for reuse; other rows clear it.
+        if (![cell.accessoryView isKindOfClass:[UISwitch class]]) {
+            cell.accessoryView = nil;
+        }
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         LCUpdaterStyleSettingsCell(cell);
         LCUpdaterSourceManageRow rowKind =
@@ -1550,29 +1765,30 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
             LCUpdaterSetCellIconTile(cell, @"power", [UIColor systemGreenColor]);
             cell.textLabel.text = LCLocalized(@"Enabled");
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            UISwitch *toggle = [[UISwitch alloc] init];
-            toggle.on = _status.enabled;
-            [toggle addTarget:self action:@selector(sourceEnabledToggled:)
-             forControlEvents:UIControlEventValueChanged];
-            toggle.accessibilityLabel = LCLocalized(@"Enabled");
-            cell.accessoryView = toggle;
+            LCUpdaterReuseSwitch(cell, _status.enabled,
+                                 LCLocalized(@"Enabled"), self,
+                                 @selector(sourceEnabledToggled:));
         } else if (rowKind == LCUpdaterSourceManageRowImportTweak) {
+            cell.accessoryView = nil;
             LCUpdaterSetCellIconTile(cell, @"shippingbox", [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Import as Tweak");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (rowKind == LCUpdaterSourceManageRowBind) {
+            cell.accessoryView = nil;
             LCUpdaterSetCellIconTile(cell, @"link", [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Link Installed App");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.detailTextLabel.text = _repo.bundleIdentifier.length ? _repo.bundleIdentifier : LCLocalized(@"Not Linked");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (rowKind == LCUpdaterSourceManageRowRetry) {
+            cell.accessoryView = nil;
             LCUpdaterSetCellIconTile(cell, @"arrow.clockwise", [UIColor systemBlueColor]);
             cell.textLabel.text = LCLocalized(@"Retry This Source");
             cell.textLabel.textColor = [UIColor systemBlueColor];
             cell.detailTextLabel.text = LCLocalized(@"Reloads only this source, not the others");
         } else {
+            cell.accessoryView = nil;
             LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);
             cell.textLabel.text = _status.isGitHub ? LCLocalized(@"Delete Repository") : LCLocalized(@"Delete Source");
             cell.textLabel.textColor = [UIColor systemRedColor];
@@ -1598,9 +1814,25 @@ typedef NS_ENUM(NSInteger, LCUpdaterSourceManageRow) {
         return empty;
     }
     LCUpdaterAppCell *cell = [tableView dequeueReusableCellWithIdentifier:@"app" forIndexPath:indexPath];
+    if (indexPath.row < 0 ||
+        indexPath.row >= (NSInteger)_displayedApps.count) {
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.actionHandler = nil;
+        return cell;
+    }
     LCSourceApp *app = _displayedApps[indexPath.row];
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    LCUpdaterConfigureSourceAppCell(cell, app, _snapshot, _displayMap ?: @{}, self, NO, nil);
+    BOOL pending = NO;
+    LCUpdaterBrowseCellVM *vm =
+        [self cellVMAtRow:(NSUInteger)indexPath.row pending:&pending];
+    if (vm) {
+        LCUpdaterApplySourceAppCellVM(cell, vm, self);
+    } else if (pending) {
+        LCUpdaterConfigurePendingSourceAppCell(cell, app);
+    } else {
+        LCUpdaterConfigureSourceAppCell(cell, app, _snapshot,
+                                        _displayMap ?: @{}, self, NO, nil);
+    }
     return cell;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {

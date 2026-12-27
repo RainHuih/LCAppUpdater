@@ -8,6 +8,7 @@
 #import <fcntl.h>
 #import <limits.h>
 #import <math.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <sys/param.h>
@@ -518,6 +519,75 @@ BOOL LCUpdaterPathIsContainedInDirectory(NSString *path,
     return YES;
 }
 
+/// Delete-by-name race fix: verifying the leaf with
+/// fstatat and then unlinkat(leaf) deletes whatever a swap
+/// put at that name in between. Instead rename the leaf to
+/// an unpredictable quarantine name in the same directory
+/// (RENAME_EXCL: never overwrites), verify the quarantined
+/// entry is the exact inode (and fingerprint, when given)
+/// that was authorized, and only then unlink it. A mismatch
+/// renames back (exclusively; if the leaf name was recreated
+/// meanwhile the quarantined file is left in place rather
+/// than deleted or overwriting the new entry).
+static BOOL LCUpdaterQuarantineDeleteContained(
+    int parentFd, NSString *leaf, dev_t expectedDev,
+    ino_t expectedInode, BOOL checkFingerprint,
+    int64_t expectedSize, int64_t expectedMtimeSec,
+    int64_t expectedMtimeNsec, NSError **error) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        NSString *quarantine = [NSString stringWithFormat:
+            @".lc-delete-%@", NSUUID.UUID.UUIDString];
+        if (renameatx_np(parentFd, leaf.fileSystemRepresentation,
+                         parentFd,
+                         quarantine.fileSystemRepresentation,
+                         RENAME_EXCL) != 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            LCUpdaterSetPOSIXError(error, errno);
+            return NO;
+        }
+        struct stat quarantined;
+        memset(&quarantined, 0, sizeof(quarantined));
+        BOOL matches =
+            fstatat(parentFd, quarantine.fileSystemRepresentation,
+                    &quarantined, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(quarantined.st_mode) &&
+            quarantined.st_dev == expectedDev &&
+            quarantined.st_ino == expectedInode &&
+            (!checkFingerprint ||
+             ((int64_t)quarantined.st_size == expectedSize &&
+              (int64_t)quarantined.st_mtimespec.tv_sec ==
+                  expectedMtimeSec &&
+              (int64_t)quarantined.st_mtimespec.tv_nsec ==
+                  expectedMtimeNsec));
+        if (!matches) {
+            // Not the authorized file: put it back under its
+            // name if that name is still free.
+            renameatx_np(parentFd,
+                         quarantine.fileSystemRepresentation,
+                         parentFd, leaf.fileSystemRepresentation,
+                         RENAME_EXCL);
+            LCUpdaterSetPOSIXError(error, EPERM);
+            return NO;
+        }
+        if (unlinkat(parentFd,
+                     quarantine.fileSystemRepresentation,
+                     0) != 0) {
+            int saved = errno;
+            renameatx_np(parentFd,
+                         quarantine.fileSystemRepresentation,
+                         parentFd, leaf.fileSystemRepresentation,
+                         RENAME_EXCL);
+            LCUpdaterSetPOSIXError(error, saved);
+            return NO;
+        }
+        return YES;
+    }
+    LCUpdaterSetPOSIXError(error, EEXIST);
+    return NO;
+}
+
 BOOL LCUpdaterRemoveContainedRegularFile(NSString *path,
                                          NSString *rootDirectory,
                                          NSError **error) {
@@ -533,8 +603,9 @@ BOOL LCUpdaterRemoveContainedRegularFile(NSString *path,
         return NO;
     }
 
-    // Revalidate immediately before unlinking. unlinkat removes only the final
-    // directory entry and never follows a symlink if the entry is swapped.
+    // Revalidate, then delete via quarantine rename (below):
+    // a plain unlinkat(leaf) would remove whatever a swap put
+    // at that name after the check.
     struct stat checkStat;
     memset(&checkStat, 0, sizeof(checkStat));
     if (fstatat(parentFd, leaf.fileSystemRepresentation, &checkStat, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -550,14 +621,11 @@ BOOL LCUpdaterRemoveContainedRegularFile(NSString *path,
         LCUpdaterSetPOSIXError(error, EPERM);
         return NO;
     }
-    if (unlinkat(parentFd, leaf.fileSystemRepresentation, 0) != 0) {
-        int saved = errno;
-        close(parentFd);
-        LCUpdaterSetPOSIXError(error, saved);
-        return NO;
-    }
+    BOOL removed = LCUpdaterQuarantineDeleteContained(
+        parentFd, leaf, leafStat.st_dev, leafStat.st_ino,
+        NO, 0, 0, 0, error);
     close(parentFd);
-    return YES;
+    return removed;
 }
 
 BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
@@ -591,8 +659,9 @@ BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
     }
     // The enumerated snapshot must still be this exact file:
     // same inode, size and mtime, rechecked on the parent fd
-    // immediately before unlinkat so a swapped-in symlink or a
-    // rewritten cache file is kept, never deleted.
+    // and again on the quarantined entry before unlink, so a
+    // swapped-in symlink or a rewritten cache file is kept,
+    // never deleted.
     struct stat checkStat;
     memset(&checkStat, 0, sizeof(checkStat));
     if (fstatat(parentFd, leaf.fileSystemRepresentation, &checkStat,
@@ -613,14 +682,12 @@ BOOL LCUpdaterRemoveContainedRegularFileIfUnchanged(
         LCUpdaterSetPOSIXError(error, EPERM);
         return NO;
     }
-    if (unlinkat(parentFd, leaf.fileSystemRepresentation, 0) != 0) {
-        int saved = errno;
-        close(parentFd);
-        LCUpdaterSetPOSIXError(error, saved);
-        return NO;
-    }
+    BOOL removed = LCUpdaterQuarantineDeleteContained(
+        parentFd, leaf, leafStat.st_dev, leafStat.st_ino,
+        YES, expectedSize, expectedMtimeSec,
+        expectedMtimeNsec, error);
     close(parentFd);
-    return YES;
+    return removed;
 }
 
 static uint16_t LCUpdaterZipLE16(const uint8_t *p) {
@@ -653,6 +720,51 @@ static BOOL LCUpdaterReadFullyAt(int fd, uint64_t offset,
         total += (size_t)count;
     }
     return YES;
+}
+
+/// A central directory alone proves nothing: a CD-only fake
+/// (EOCD + CD naming Payload/*.app, no local data) passed the
+/// structural check and poisoned the slot. Every CD entry
+/// must have a matching local header: signature, identical
+/// name and method, and compressed data bounded by the CD
+/// start. CD sizes/offset may be ZIP64-sentinel values
+/// resolved from the CD extra field by the caller.
+static BOOL LCUpdaterZipLocalHeaderMatches(
+    int fd, uint64_t cdOffset, uint64_t localOffset,
+    const uint8_t *name, uint16_t nameLength,
+    uint16_t method, uint16_t flags, uint64_t compressedSize) {
+    uint8_t local[30];
+    if (localOffset > cdOffset || cdOffset - localOffset < sizeof(local) ||
+        !LCUpdaterReadFullyAt(fd, localOffset, local, sizeof(local)) ||
+        LCUpdaterZipLE32(local) != 0x04034b50 ||
+        LCUpdaterZipLE16(local + 8) != method ||
+        (LCUpdaterZipLE16(local + 6) & 0x08) != (flags & 0x08) ||
+        LCUpdaterZipLE16(local + 26) != nameLength) {
+        return NO;
+    }
+    uint64_t dataStart = localOffset + sizeof(local) + nameLength +
+        LCUpdaterZipLE16(local + 28);
+    if (dataStart > cdOffset ||
+        compressedSize > cdOffset - dataStart) {
+        return NO;
+    }
+    // Without a data descriptor the local compressed size is
+    // authoritative too and must agree (ZIP64 sentinel in the
+    // local header defers to the CD value used for bounds).
+    uint32_t localCompressed = LCUpdaterZipLE32(local + 18);
+    if (!(flags & 0x08) && localCompressed != 0xFFFFFFFF &&
+        (uint64_t)localCompressed != compressedSize) {
+        return NO;
+    }
+    if (nameLength == 0) {
+        return YES;
+    }
+    NSMutableData *localName =
+        [NSMutableData dataWithLength:nameLength];
+    return LCUpdaterReadFullyAt(fd, localOffset + sizeof(local),
+                                localName.mutableBytes,
+                                nameLength) &&
+        memcmp(localName.bytes, name, nameLength) == 0;
 }
 
 BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
@@ -753,38 +865,109 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             return NO;
         }
         uint16_t nameLength = LCUpdaterZipLE16(header + 28);
+        uint16_t extraLength = LCUpdaterZipLE16(header + 30);
         uint64_t entryLength = 46 + (uint64_t)nameLength +
-            LCUpdaterZipLE16(header + 30) +
-            LCUpdaterZipLE16(header + 32);
-        uint32_t localOffset = LCUpdaterZipLE32(header + 42);
-        if (entryLength > cdEnd - offset ||
-            (localOffset != 0xFFFFFFFF &&
-             (uint64_t)localOffset >= cdOffset)) {
+            extraLength + LCUpdaterZipLE16(header + 32);
+        if (entryLength > cdEnd - offset) {
+            close(fd);
+            return NO;
+        }
+        uint64_t compressedSize = LCUpdaterZipLE32(header + 20);
+        uint64_t localOffset = LCUpdaterZipLE32(header + 42);
+        if (compressedSize == 0xFFFFFFFF ||
+            LCUpdaterZipLE32(header + 24) == 0xFFFFFFFF ||
+            localOffset == 0xFFFFFFFF) {
+            // ZIP64 extra field (id 0x0001): 8-byte values in
+            // uncompressed, compressed, local-offset order,
+            // present only for sentinel fields.
+            BOOL resolved = NO;
+            uint64_t extraOffset = offset + 46 + nameLength;
+            uint64_t extraEnd = extraOffset + extraLength;
+            while (extraEnd - extraOffset >= 4) {
+                uint8_t field[4];
+                if (!LCUpdaterReadFullyAt(fd, extraOffset, field,
+                                          sizeof(field))) {
+                    break;
+                }
+                uint16_t fieldID = LCUpdaterZipLE16(field);
+                uint16_t fieldSize = LCUpdaterZipLE16(field + 2);
+                if ((uint64_t)fieldSize > extraEnd - extraOffset - 4) {
+                    break;
+                }
+                if (fieldID == 0x0001) {
+                    uint64_t cursor = extraOffset + 4;
+                    uint64_t fieldEnd = cursor + fieldSize;
+                    BOOL ok = YES;
+                    uint64_t *slots[3] = {NULL, NULL, NULL};
+                    uint64_t uncompressed = 0;
+                    if (LCUpdaterZipLE32(header + 24) ==
+                        0xFFFFFFFF) {
+                        slots[0] = &uncompressed;
+                    }
+                    if (compressedSize == 0xFFFFFFFF) {
+                        slots[1] = &compressedSize;
+                    }
+                    if (localOffset == 0xFFFFFFFF) {
+                        slots[2] = &localOffset;
+                    }
+                    for (int i = 0; i < 3 && ok; i++) {
+                        if (!slots[i]) {
+                            continue;
+                        }
+                        uint8_t value[8];
+                        ok = fieldEnd - cursor >= 8 &&
+                            LCUpdaterReadFullyAt(fd, cursor, value,
+                                                 sizeof(value));
+                        if (ok) {
+                            *slots[i] = LCUpdaterZipLE64(value);
+                            cursor += 8;
+                        }
+                    }
+                    resolved = ok;
+                    break;
+                }
+                extraOffset += 4 + fieldSize;
+            }
+            if (!resolved) {
+                close(fd);
+                return NO;
+            }
+        }
+        if (localOffset >= cdOffset && cdOffset > 0) {
+            close(fd);
+            return NO;
+        }
+        NSMutableData *nameData =
+            [NSMutableData dataWithLength:nameLength];
+        if (nameLength &&
+            !LCUpdaterReadFullyAt(fd, offset + 46,
+                                  nameData.mutableBytes,
+                                  nameLength)) {
+            close(fd);
+            return NO;
+        }
+        const uint8_t *name = (const uint8_t *)nameData.bytes;
+        if (!LCUpdaterZipLocalHeaderMatches(
+                fd, cdOffset, localOffset, name, nameLength,
+                LCUpdaterZipLE16(header + 10),
+                LCUpdaterZipLE16(header + 8), compressedSize)) {
             close(fd);
             return NO;
         }
         if (!foundPayloadApp && nameLength > 12 &&
-            nameLength <= 4096) {
-            uint8_t name[4096];
-            if (!LCUpdaterReadFullyAt(fd, offset + 46, name,
-                                      nameLength)) {
-                close(fd);
-                return NO;
+            memcmp(name, "Payload/", 8) == 0) {
+            const uint8_t *component = name + 8;
+            NSUInteger componentLength = nameLength - 8;
+            const uint8_t *slash =
+                memchr(component, '/', componentLength);
+            if (slash) {
+                componentLength =
+                    (NSUInteger)(slash - component);
             }
-            if (memcmp(name, "Payload/", 8) == 0) {
-                const uint8_t *component = name + 8;
-                NSUInteger componentLength = nameLength - 8;
-                const uint8_t *slash =
-                    memchr(component, '/', componentLength);
-                if (slash) {
-                    componentLength =
-                        (NSUInteger)(slash - component);
-                }
-                if (componentLength > 4 &&
-                    memcmp(component + componentLength - 4,
-                           ".app", 4) == 0) {
-                    foundPayloadApp = YES;
-                }
+            if (componentLength > 4 &&
+                memcmp(component + componentLength - 4,
+                       ".app", 4) == 0) {
+                foundPayloadApp = YES;
             }
         }
         offset += entryLength;
@@ -883,7 +1066,13 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
         NSMutableDictionary<NSString *, NSMutableArray<LCUpdaterArchivePlanEntry *> *> *groups = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *groupOrder = [NSMutableArray array];
         for (LCUpdaterArchivePlanEntry *entry in entries) {
-            NSString *key = entry.groupKey.length ? entry.groupKey : entry.path;
+            // Group keys are bundle IDs: case variants are
+            // the same app and share one keep-count group
+            // (path fallback is already lowercased by
+            // pathKey when it is the key elsewhere).
+            NSString *key = entry.groupKey.length
+                ? entry.groupKey.lowercaseString
+                : pathKey(entry.path);
             NSMutableArray<LCUpdaterArchivePlanEntry *> *group = groups[key];
             if (!group) {
                 group = [NSMutableArray array];
@@ -2081,9 +2270,31 @@ BOOL LCUpdaterKeepZeroArchiveMatchesInstalled(
     if (!installationSucceeded) {
         return NO;
     }
-    NSString *bundle = LCUpdaterTrimmedBundleID(actualBundleIdentifier);
-    if (!bundle.length) {
+    NSString *actualBundle =
+        LCUpdaterTrimmedBundleID(actualBundleIdentifier);
+    NSString *version = [actualVersion
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *build = [actualBuild
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Any known actual field makes the actual identity
+    // authoritative: a known actual build (999) with an
+    // unreadable actual version must not fall back to the
+    // declared version/build and prune the rollback copy.
+    // Declared fallback is only for a fully unreadable
+    // package (no actual bundle, version or build).
+    BOOL actualAuthoritative = actualBundle.length > 0 ||
+        version.length > 0 || build.length > 0;
+    NSString *bundle = actualBundle;
+    if (!actualAuthoritative) {
         bundle = LCUpdaterTrimmedBundleID(declaredBundleIdentifier);
+        version = [declaredVersion
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        build = [declaredBuild
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     }
     NSString *installedBundle =
         LCUpdaterTrimmedBundleID(installedBundleIdentifier);
@@ -2091,21 +2302,6 @@ BOOL LCUpdaterKeepZeroArchiveMatchesInstalled(
         [bundle caseInsensitiveCompare:installedBundle] !=
             NSOrderedSame) {
         return NO;
-    }
-    NSString *version = [actualVersion
-        stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSString *build = [actualBuild
-        stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    BOOL actualAuthoritative = version.length > 0;
-    if (!version.length) {
-        version = [declaredVersion
-            stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        build = [declaredBuild
-            stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     }
     NSString *installed = [installedVersion
         stringByTrimmingCharactersInSet:
@@ -2491,8 +2687,16 @@ BOOL LCUpdaterReconcileShouldPrune(
 
 BOOL LCUpdaterRecordedSizeMatches(id recordedSize,
                                   int64_t currentSize) {
-    if (!LCUpdaterConfigNumberIsValid(recordedSize)) {
+    // Absent (legacy/minimal entry) proves nothing: adopt.
+    // Present-but-malformed (@0, @YES, @"x", @100.5, huge)
+    // is not absent: it must drop the entry instead of
+    // adopting the current fingerprint under a recorded
+    // size that never validated.
+    if (!recordedSize) {
         return YES;
+    }
+    if (!LCUpdaterConfigNumberIsValid(recordedSize)) {
+        return NO;
     }
     double value = [(NSNumber *)recordedSize doubleValue];
     // (double)INT64_MAX rounds up to exactly 2^63, so the
@@ -2501,7 +2705,7 @@ BOOL LCUpdaterRecordedSizeMatches(id recordedSize,
     // (global review 2026-12-26).
     if (!(value > 0) || value != floor(value) ||
         value >= (double)INT64_MAX) {
-        return YES;
+        return NO;
     }
     return (int64_t)value == currentSize;
 }

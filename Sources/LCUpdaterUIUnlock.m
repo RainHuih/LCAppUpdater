@@ -376,7 +376,22 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
                                               NSUInteger attempt) {
     // Double-tap guard: a second Unlock tap while a card is up (or
     // still presenting) must not stack another card on top.
+    // It must not vanish silently either: say an unlock is
+    // already in progress (toast on the active card when it
+    // is up, else on whatever covers the host) so the tap
+    // reads as refused, not ignored. Not queued: a queued
+    // card would surface stale over the first unlock's
+    // waiting/result flow; the user re-taps after it ends.
     if (LCUpdaterActiveUnlockCard && LCUpdaterActiveUnlockCard != card) {
+        LCUpdaterLog(@"Unlock card dropped (another unlock active)");
+        UIViewController *target =
+            LCUpdaterActiveUnlockCard.presentingViewController
+                ? (UIViewController *)LCUpdaterActiveUnlockCard
+                : (LCUpdaterPresentableHost(host) ?: host);
+        LCUpdaterShowToastOnController(target,
+            LCLocalized(
+                @"An unlock for this source is already in progress."),
+            LCUpdaterToastStyleWarning);
         return;
     }
     LCUpdaterActiveUnlockCard = card;

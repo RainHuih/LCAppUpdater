@@ -2,6 +2,11 @@
 
 #import <Foundation/Foundation.h>
 #import "LCUpdaterTweakState.h"
+
+// Defined in LCUpdaterTweakState.m; header declaration pending.
+extern BOOL LCUpdaterTweakPruneBackupsExemptingFile(
+    NSString *backupsRoot, NSString *relativePath,
+    NSUInteger keepCount, NSString *exemptFileName);
 #import <sys/stat.h>
 
 static int LCFail(NSString *name) {
@@ -766,6 +771,63 @@ int main(void) {
         !LCUpdaterTweakBackupUnmarkInUse(tempRoot, @"B10.dylib") &&
         !LCUpdaterTweakBackupUnmarkInUse(tempRoot, @"NeverMarked.dylib"),
         @"B10 backup in-use underflow is reported");
+
+    // NFC/NFD twins are one file on APFS: registry lookup
+    // and backup keys must fold normalization, not just case.
+    failures += LCExpect(
+        [LCUpdaterRegistryKeyForPath(
+            @{@"Cafe\u0301.dylib": @1}, @"Caf\u00e9.dylib")
+            isEqualToString:@"Cafe\u0301.dylib"] &&
+        LCUpdaterRegistryKeyForPath(
+            @{@"Caf\u00e9.dylib": @1, @"Cafe\u0301.dylib": @2},
+            @"CAF\u00c9.dylib") == nil &&
+        [LCUpdaterTweakBackupKey(@"Cafe\u0301.dylib.disabled", NO)
+            isEqualToString:
+                LCUpdaterTweakBackupKey(@"Caf\u00e9.dylib", NO)],
+        @"registry and backup keys fold Unicode normalization");
+
+    // Future-dated backups (clock skew) sort newer than a
+    // just-created one: keep-3 prune must not delete the
+    // backup that was just published.
+    {
+        NSString *futureRoot =
+            [tempRoot stringByAppendingPathComponent:@"FutureRoot"];
+        NSDate *future1 = [NSDate dateWithTimeIntervalSince1970:4102444800]; // 2100
+        NSDate *future2 = [future1 dateByAddingTimeInterval:3600];
+        NSDate *future3 = [future1 dateByAddingTimeInterval:7200];
+        NSDate *nowDate = [NSDate dateWithTimeIntervalSince1970:1798761600]; // 2027
+        NSString *createdFuture = nil;
+        BOOL seeded =
+            LCUpdaterTweakCreateBackup(futureRoot, @"Foo.dylib",
+                backupSource1, future1, 10, &createdFuture) &&
+            LCUpdaterTweakCreateBackup(futureRoot, @"Foo.dylib",
+                backupSource1, future2, 10, &createdFuture) &&
+            LCUpdaterTweakCreateBackup(futureRoot, @"Foo.dylib",
+                backupSource1, future3, 10, &createdFuture);
+        NSString *createdNow = nil;
+        BOOL created = LCUpdaterTweakCreateBackup(futureRoot,
+            @"Foo.dylib", backupSource2, nowDate, 3, &createdNow);
+        NSString *futureDir =
+            [futureRoot stringByAppendingPathComponent:@"Foo.dylib"];
+        NSSet<NSString *> *names = LCFileNamesInDirectory(futureDir);
+        failures += LCExpect(seeded && created && createdNow.length &&
+            [names containsObject:createdNow] &&
+            names.count == 3 &&
+            [LCReadText([futureDir
+                stringByAppendingPathComponent:createdNow])
+                isEqualToString:@"backup-v2-bytes"],
+            @"create-backup prune keeps just-created backup despite future-dated backups");
+
+        // Same exemption through the publish-then-prune path:
+        // an older-named file exempted explicitly survives.
+        NSString *exemptName = createdNow;
+        BOOL pruned = LCUpdaterTweakPruneBackupsExemptingFile(
+            futureRoot, @"Foo.dylib", 2, exemptName);
+        names = LCFileNamesInDirectory(futureDir);
+        failures += LCExpect(pruned &&
+            [names containsObject:exemptName] && names.count == 2,
+            @"exempting prune keeps the just-published backup");
+    }
 
     [fm removeItemAtPath:tempRoot error:nil];
     return failures == 0 ? 0 : 1;

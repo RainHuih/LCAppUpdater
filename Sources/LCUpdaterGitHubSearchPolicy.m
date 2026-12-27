@@ -265,6 +265,16 @@ NSURL *LCUpdaterGitHubSearchURL(NSString *query) {
         [NSURLQueryItem queryItemWithName:@"q" value:query],
         [NSURLQueryItem queryItemWithName:@"per_page" value:@"20"],
     ];
+    // NSURLComponents leaves '+' literal in the query, where
+    // the server decodes it as a space: a phrase like "C++"
+    // would break apart (and a smuggled "+fork:true" would
+    // become a qualifier). Percent-encode it explicitly.
+    NSString *encoded = components.percentEncodedQuery;
+    if ([encoded containsString:@"+"]) {
+        components.percentEncodedQuery = [encoded
+            stringByReplacingOccurrencesOfString:@"+"
+                                      withString:@"%2B"];
+    }
     return components.URL;
 }
 
@@ -363,7 +373,21 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterMergeGitHubCandidates(
                 existing.latestIPAReleaseDate =
                     candidate.latestIPAReleaseDate;
             } else {
-                if (candidate.hasIPAAsset && !existing.hasIPAAsset) {
+                // Both checked: the newer IPA release wins.
+                // Keeping the first copy's tag presented a
+                // stale latest-IPA when the second check had
+                // seen a newer release. A dateless tag only
+                // replaces a missing one.
+                BOOL candidateNewer =
+                    candidate.hasIPAAsset &&
+                    (!existing.hasIPAAsset ||
+                     (candidate.latestIPAReleaseDate &&
+                      (!existing.latestIPAReleaseDate ||
+                       [candidate.latestIPAReleaseDate
+                           compare:existing
+                                       .latestIPAReleaseDate] ==
+                           NSOrderedDescending)));
+                if (candidateNewer) {
                     existing.latestIPATag = candidate.latestIPATag;
                     existing.latestIPAReleaseDate =
                         candidate.latestIPAReleaseDate;
@@ -680,10 +704,14 @@ static NSString *LCGHSearchSanitizedKeyword(NSString *keyword) {
     text = [text stringByReplacingOccurrencesOfString:@"\\"
                                            withString:@""];
     NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    // '+' separates too: at the query-encoding layer it
+    // decodes to a space, so "x+fork:true" would otherwise
+    // reach GitHub as the qualifier "fork:true".
+    NSMutableCharacterSet *separators = [[NSCharacterSet
+        whitespaceAndNewlineCharacterSet] mutableCopy];
+    [separators addCharactersInString:@"+"];
     for (NSString *token in [text
-             componentsSeparatedByCharactersInSet:
-                 [NSCharacterSet
-                     whitespaceAndNewlineCharacterSet]]) {
+             componentsSeparatedByCharactersInSet:separators]) {
         if (!token.length) {
             continue;
         }

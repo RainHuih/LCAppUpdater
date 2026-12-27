@@ -118,6 +118,23 @@ int main(void) {
         CHECK(!LCContains(LCUpdaterDiagnosticsScrubbedText(
                   @"mail someone@example.com please"), @"someone@"),
               "email scrubbed");
+        // file: URLs in free text reduce to file://<local>,
+        // with or without the // authority form; the local
+        // path must not survive.
+        NSString *fileText = LCUpdaterDiagnosticsScrubbedText(
+            @"open file:///private/var/mobile/SECRET99.txt and "
+            @"file:/private/tmp/SECRET99.txt done");
+        CHECK(!LCContains(fileText, @"SECRET99") &&
+              !LCContains(fileText, @"/private/") &&
+              LCContains(fileText, @"file://<local>"),
+              "file urls in text reduced to local");
+        // A comma inside an unquoted credential value is part
+        // of the value, not a separator.
+        NSString *commaValue = LCUpdaterDiagnosticsScrubbedText(
+            @"token=abc123,def456 end");
+        CHECK(!LCContains(commaValue, @"abc123") &&
+              !LCContains(commaValue, @"def456"),
+              "comma in token value scrubbed whole");
         // SHA-256 payload hashes are diagnostics, not credentials.
         NSString *sha = @"e3b0c44298fc1c149afbf4c8996fb924"
                         @"27ae41e4649b934ca495991b7852b855";
@@ -511,6 +528,13 @@ int main(void) {
             @"%253Fcode%253DSECRET99 failed");
         CHECK(!LCContains(doubleEncoded, @"SECRET99"),
               "double percent-encoded url scrubbed");
+        // Quadruple-encoded assignment: judged by its final
+        // decoded form, not left encoded after a few rounds.
+        NSString *quadEncoded = LCUpdaterDiagnosticsScrubbedText(
+            @"retry token%2525253DSECRET99 later");
+        CHECK(!LCContains(quadEncoded, @"SECRET99") &&
+              !LCContains(quadEncoded, @"%2525253D"),
+              "quadruple percent-encoded assignment scrubbed");
         NSString *encodedAssign = LCUpdaterDiagnosticsScrubbedText(
             @"retry token%3DSECRET99 later");
         CHECK(!LCContains(encodedAssign, @"SECRET99"),

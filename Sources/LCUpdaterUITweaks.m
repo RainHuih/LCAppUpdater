@@ -149,6 +149,15 @@ static NSString *LCUpdaterTweakShortDate(NSDate *date) {
 /// color across launches, enable/disable renames and version
 /// bumps. Palette is system colors with enough contrast for
 /// the white glyph (no yellow/gray).
+static NSUInteger LCUpdaterTweakTileColorIndex(NSString *name) {
+    const char *bytes = name.lowercaseString.UTF8String ?: "";
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)bytes; *p; p++) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash % 8;
+}
 static UIColor *LCUpdaterTweakTileColor(NSString *name) {
     static NSArray<UIColor *> *palette;
     static dispatch_once_t once;
@@ -164,13 +173,21 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
         [UIColor systemRedColor],
         ];
     });
-    const char *bytes = name.lowercaseString.UTF8String ?: "";
-    uint32_t hash = 2166136261u;
-    for (const unsigned char *p = (const unsigned char *)bytes; *p; p++) {
-        hash ^= *p;
-        hash *= 16777619u;
+    return palette[LCUpdaterTweakTileColorIndex(name) % palette.count];
+}
+
+/// Same-value gates for per-cell label writes: assigning the
+/// same text/color still invalidates layout/display in the
+/// scroll path, so configure skips no-op writes.
+static void LCUpdaterSetLabelText(UILabel *label, NSString *text) {
+    if (label.text != text && ![label.text isEqualToString:text]) {
+        label.text = text;
     }
-    return palette[hash % palette.count];
+}
+static void LCUpdaterSetLabelColor(UILabel *label, UIColor *color) {
+    if (label.textColor != color) {
+        label.textColor = color;
+    }
 }
 
 #pragma mark - Tweaks
@@ -190,10 +207,21 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
 - (void)applyIconTileSymbol:(NSString *)symbol
                       color:(UIColor *)color
                      dimmed:(BOOL)dimmed;
+/// Pill style with same-value gate (title + style + content
+/// size category); configure always calls this before display.
+- (void)applyPillTitle:(NSString *)title style:(LCPillStyle)style;
 @end
 
 @implementation LCUpdaterTweakCell {
     NSLayoutConstraint *_textLeadingConstraint;
+    NSString *_lastTileSymbol;
+    UIColor *_lastTileColor;
+    BOOL _lastTileDimmed;
+    BOOL _tileApplied;
+    NSString *_lastPillTitle;
+    LCPillStyle _lastPillStyle;
+    NSString *_lastPillCategory;
+    BOOL _pillApplied;
 }
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
     self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
@@ -224,7 +252,7 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
         [_enableSwitch addTarget:self action:@selector(handleSwitch) forControlEvents:UIControlEventValueChanged];
         UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _detailLabel]];
         text.axis = UILayoutConstraintAxisVertical;
-        text.spacing = 5.0;
+        text.spacing = 4.0;
         text.translatesAutoresizingMaskIntoConstraints = NO;
         [text setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
         [text setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
@@ -259,9 +287,36 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
         self.switchHandler(self.enableSwitch.isOn);
     }
 }
+- (void)applyPillTitle:(NSString *)title style:(LCPillStyle)style {
+    NSString *category =
+        self.traitCollection.preferredContentSizeCategory;
+    if (_pillApplied && _lastPillStyle == style &&
+        [_lastPillTitle isEqualToString:title] &&
+        [_lastPillCategory isEqualToString:category]) {
+        return;
+    }
+    _pillApplied = YES;
+    _lastPillTitle = [title copy];
+    _lastPillStyle = style;
+    _lastPillCategory = category;
+    LCStylePillButton(self.actionButton, title, style);
+}
 - (void)applyIconTileSymbol:(NSString *)symbol
                       color:(UIColor *)color
                      dimmed:(BOOL)dimmed {
+    // Same-value gate: the helper rebuilds the tile image key
+    // (symbol + UIColor description) and rewrites margins /
+    // separator inset on every call. Palette colors are
+    // singletons, so pointer equality is exact.
+    if (_tileApplied && _lastTileColor == color &&
+        _lastTileDimmed == dimmed &&
+        [_lastTileSymbol isEqualToString:symbol]) {
+        return;
+    }
+    _tileApplied = YES;
+    _lastTileSymbol = [symbol copy];
+    _lastTileColor = color;
+    _lastTileDimmed = dimmed;
     LCUpdaterSetCellIconTile(self, symbol, color);
     // Tile at kCellMargin, 29pt wide, 12pt gap (the helper's
     // own geometry); shift the custom text stack to match.
@@ -280,10 +335,14 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
     // recommended/search/import rows (separate reuse ids, but
     // a row must never inherit the previous row's tile color,
     // dimmed title, pill style or accessibility name).
-    // Configure re-applies every one of these per row.
-    LCUpdaterHideCellIconTile(self);
+    // Configure re-applies every one of these per row. The
+    // tile itself stays (both row kinds always apply one, and
+    // the same-value gate then hits across reuse); only its
+    // dim alpha resets. The pill is not restyled here either:
+    // configure styles it before display, so restyling in
+    // prepareForReuse was a second full style per dequeue.
     [self.contentView viewWithTag:0x4C43].alpha = 1.0;
-    _textLeadingConstraint.constant = kCellMargin;
+    _lastTileDimmed = NO;
     self.titleLabel.text = nil;
     self.titleLabel.textColor = [UIColor labelColor];
     self.titleLabel.alpha = 1.0;
@@ -292,8 +351,6 @@ static UIColor *LCUpdaterTweakTileColor(NSString *name) {
     self.detailLabel.numberOfLines = 1;
     self.actionButton.hidden = NO;
     self.actionButton.enabled = YES;
-    LCStylePillButton(self.actionButton, LCLocalized(@"Update"),
-                      LCPillStylePrimary);
     self.enableSwitch.hidden = NO;
     self.enableSwitch.enabled = YES;
     self.selectionStyle = UITableViewCellSelectionStyleDefault;
@@ -421,6 +478,28 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }];
 }
 
+/// Precomputed row display model: everything cellForRow used
+/// to recompute per dequeue (cleaned name, detail text +
+/// warning flag, tile color, source, update info), built once
+/// per reload. Tile identity is the palette index, never a
+/// UIColor description string.
+@interface LCUpdaterTweakRowModel : NSObject
+@property (nonatomic, copy) NSString *cleanedName;
+@property (nonatomic, copy) NSString *detailText;
+@property (nonatomic, assign) BOOL detailWarning;
+@property (nonatomic, assign) NSUInteger tileColorIndex;
+@property (nonatomic, strong) UIColor *tileColor;
+@property (nonatomic, strong) LCUpdaterTweakSource *source;
+@property (nonatomic, strong) LCUpdaterTweakUpdateInfo *info;
+@end
+@implementation LCUpdaterTweakRowModel
+@end
+
+@interface LCUpdaterTweaksViewController ()
+- (NSString *)detailTextForItem:(LCUpdaterTweakItem *)item
+                         source:(LCUpdaterTweakSource *)source;
+@end
+
 @implementation LCUpdaterTweaksViewController {
     NSString *_folder; // nil = Tweaks root
     NSArray<LCUpdaterTweakItem *> *_tweaks;
@@ -466,6 +545,13 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSLayoutConstraint *_tableTopConstraint;
     LCUpdaterTopBarCollapser *_topCollapser;
     CGFloat _baseBottomInset;
+    NSDictionary<NSString *, LCUpdaterTweakRowModel *> *_rowModels;
+    NSArray<NSDictionary<NSString *, NSString *> *> *_recommendedEntries;
+    NSString *_lastReloadSignature;
+    CGFloat _cachedRowHeight;
+    CGFloat _cachedFolderRowHeight;
+    NSString *_cachedRowHeightCategory;
+    BOOL _cachedRowHeightBold;
 }
 - (instancetype)initWithFolder:(NSString *)relativeFolderPath {
     self = [super initWithStyle:UITableViewStyleInsetGrouped];
@@ -717,8 +803,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // Cell classes are registered in loadView, before the
     // data source is wired and before the layoutIfNeeded
     // above can dequeue (see loadView).
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 72;
+    // Fixed row height (heightForRowAtIndexPath): automatic
+    // dimension measured every row's constraint stack while
+    // scrolling. Accessibility categories fall back to
+    // automatic dimension there.
+    CGFloat estimatedHeight = [self tweakRowHeight];
+    self.tableView.estimatedRowHeight =
+        estimatedHeight == UITableViewAutomaticDimension
+            ? 72 : estimatedHeight;
     [self reload];
 }
 - (void)viewWillAppear:(BOOL)animated {
@@ -729,7 +821,54 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     [_topCollapser expandAnimated:NO];
     // The results cache is shared with the other Tweaks controllers; a
     // bulk check that finished elsewhere shows up on appear.
-    [self reload];
+    // Signature-cached: unchanged disk/registry/results skip
+    // the rescan + row-model rebuild.
+    [self reloadIfChanged];
+}
+/// Fixed height for tweak/folder/recommended rows from the
+/// scaled title/detail line heights + cell padding, cached
+/// per content-size category + bold-text setting. Returns
+/// UITableViewAutomaticDimension for accessibility sizes,
+/// where fixed heights would clip.
+- (CGFloat)tweakRowHeight {
+    NSString *category =
+        self.traitCollection.preferredContentSizeCategory;
+    if (UIContentSizeCategoryIsAccessibilityCategory(category)) {
+        return UITableViewAutomaticDimension;
+    }
+    BOOL bold = UIAccessibilityIsBoldTextEnabled();
+    if (_cachedRowHeight > 0 &&
+        [_cachedRowHeightCategory isEqualToString:category] &&
+        _cachedRowHeightBold == bold) {
+        return _cachedRowHeight;
+    }
+    CGFloat title = LCScaledFont(16, UIFontWeightSemibold).lineHeight;
+    CGFloat detail = LCScaledFont(12, UIFontWeightRegular).lineHeight;
+    // Vertical padding both sides + 4pt text-stack spacing
+    // (spacing scale), rounded up to whole points.
+    _cachedRowHeight = ceil(kCellPaddingY * 2 + title + 4 + detail);
+    // Folder rows are stock subtitle cells with 4pt vertical
+    // layout margins (LCUpdaterStyleSettingsCell).
+    _cachedFolderRowHeight = ceil(4 + title + detail + 4);
+    _cachedRowHeightCategory = category;
+    _cachedRowHeightBold = bold;
+    return _cachedRowHeight;
+}
+- (CGFloat)tableView:(UITableView *)tableView
+    heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // Empty-state row keeps automatic height; every real row
+    // (tweak / folder / recommended) is the fixed height.
+    if (indexPath.section == 0 && _visibleTweaks.count == 0 &&
+        ![self isFolderSection:indexPath.section] &&
+        ![self isRecommendedSection:indexPath.section]) {
+        return UITableViewAutomaticDimension;
+    }
+    CGFloat height = [self tweakRowHeight];
+    if (height != UITableViewAutomaticDimension &&
+        [self isFolderSection:indexPath.section]) {
+        return _cachedFolderRowHeight;
+    }
+    return height;
 }
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView != _tweaksTableView) {
@@ -783,6 +922,78 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (void)close {
     [[LCUpdaterUI sharedUI] closeManagerFromController:self];
 }
+/// Everything a reload's output depends on, cheaply: root /
+/// folder directory mtimes, each known tweak file's mtime +
+/// size (in-place replacement), the source registry, shared
+/// update results, the self-plugin offer, and UI language.
+/// viewWillAppear compares this instead of rescanning disk +
+/// rebuilding row models on every tab switch / pop-back.
+- (NSString *)reloadSignature {
+    LCUpdaterTweakManager *manager = [LCUpdaterTweakManager sharedManager];
+    NSString *root = [manager tweaksRootPath] ?: @"";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableString *signature = [NSMutableString stringWithFormat:
+        @"%@|%@|%@|%@",
+        _folder ?: @"",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @"",
+        [[NSUserDefaults standardUserDefaults]
+            dictionaryForKey:LCUpdaterTweakSourcesDefaultsKey] ?: @{}];
+    NSMutableArray<NSString *> *directories =
+        [NSMutableArray arrayWithObject:root];
+    if (_folder.length) {
+        [directories addObject:
+            [root stringByAppendingPathComponent:_folder]];
+    }
+    for (LCUpdaterTweakItem *folder in _folders ?: @[]) {
+        [directories addObject:
+            [root stringByAppendingPathComponent:folder.relativePath]];
+    }
+    for (NSString *directory in directories) {
+        NSDate *mtime = [fm attributesOfItemAtPath:directory error:nil]
+            [NSFileModificationDate];
+        [signature appendFormat:@"|D%@:%.3f", directory,
+            mtime.timeIntervalSinceReferenceDate];
+    }
+    for (LCUpdaterTweakItem *item in _tweaks ?: @[]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:
+            [root stringByAppendingPathComponent:item.relativePath]
+            error:nil];
+        [signature appendFormat:@"|F%@:%.3f:%llu", item.relativePath,
+            [attrs[NSFileModificationDate]
+                timeIntervalSinceReferenceDate],
+            [attrs[NSFileSize] unsignedLongLongValue]];
+    }
+    NSDictionary *results = [manager sharedUpdateResultsSnapshot];
+    for (NSString *path in [results.allKeys
+             sortedArrayUsingSelector:@selector(compare:)]) {
+        LCUpdaterTweakUpdateInfo *info = results[path];
+        [signature appendFormat:@"|R%@:%d:%@", path, info.available,
+            info.version ?: @""];
+    }
+    LCUpdaterTweakUpdateInfo *selfInfo = [manager selfPluginUpdateInfo];
+    [signature appendFormat:@"|S%d:%@", selfInfo.available,
+        selfInfo.version ?: @""];
+    return signature;
+}
+- (void)reloadIfChanged {
+    if (_lastReloadSignature &&
+        [[self reloadSignature] isEqualToString:_lastReloadSignature]) {
+        // Nothing the rows render changed: refresh only the
+        // search-filtered view + selection state.
+        _updateResults = [[LCUpdaterTweakManager sharedManager]
+            sharedUpdateResultsSnapshot];
+        [self applySearchFilter];
+        [self.tableView reloadData];
+        [self refreshSelectActionAvailability];
+        if (self.isEditing) {
+            [self updateBatchControls];
+        }
+        return;
+    }
+    [self reload];
+}
 - (void)reload {
     _updateResults = [[LCUpdaterTweakManager sharedManager] sharedUpdateResultsSnapshot];
     // A reload re-reads sources from disk; prune warnings whose
@@ -835,7 +1046,37 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }
         _sameNameCounts = same;
     }
+    {
+        // Row models once per reload (see LCUpdaterTweakRowModel):
+        // cellForRow then only assigns gated values.
+        NSMutableDictionary<NSString *, LCUpdaterTweakRowModel *> *models =
+            [NSMutableDictionary dictionaryWithCapacity:_tweaks.count];
+        for (LCUpdaterTweakItem *item in _tweaks) {
+            LCUpdaterTweakRowModel *model =
+                [[LCUpdaterTweakRowModel alloc] init];
+            NSString *cleanedName = nil;
+            LCUpdaterTweakDisplayParts(item.displayName, &cleanedName, nil);
+            model.cleanedName = cleanedName;
+            model.source = [manager sourceForRelativePath:item.relativePath];
+            model.detailText =
+                [self detailTextForItem:item source:model.source];
+            model.detailWarning =
+                [model.detailText containsString:@"⚠"];
+            model.tileColorIndex =
+                LCUpdaterTweakTileColorIndex(cleanedName);
+            model.tileColor = LCUpdaterTweakTileColor(cleanedName);
+            model.info = item.isSelfPlugin
+                ? [manager selfPluginUpdateInfo]
+                : _updateResults[item.relativePath];
+            if (item.relativePath.length) {
+                models[item.relativePath] = model;
+            }
+        }
+        _rowModels = models;
+        _recommendedEntries = LCUpdaterRecommendedTweaks();
+    }
     [self applySearchFilter];
+    _lastReloadSignature = [self reloadSignature];
     // Reload before ending the spinner: endRefreshing
     // first started the bounce-back that reloadData then
     // fought (same root cause as Browse/Installed).
@@ -933,7 +1174,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if ([self isRecommendedSection:section]) {
         // Curated repos + Search GitHub + Import from GitHub.
-        return (NSInteger)LCUpdaterRecommendedTweaks().count + 2;
+        return (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count + 2;
     }
     if ([self isFolderSection:section]) {
         return (NSInteger)_visibleFolders.count;
@@ -1072,10 +1313,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSInteger row = indexPath.row;
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"recommended" forIndexPath:indexPath];
     NSArray<NSDictionary<NSString *, NSString *> *> *entries =
-        LCUpdaterRecommendedTweaks();
+        _recommendedEntries ?: LCUpdaterRecommendedTweaks();
     cell.enableSwitch.hidden = YES;
     cell.switchHandler = nil;
-    cell.detailLabel.textColor = [UIColor secondaryLabelColor];
+    LCUpdaterSetLabelColor(cell.detailLabel,
+                           [UIColor secondaryLabelColor]);
     __weak typeof(self) weakSelf = self;
     if (row < (NSInteger)entries.count) {
         NSDictionary<NSString *, NSString *> *entry =
@@ -1087,9 +1329,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [cell applyIconTileSymbol:@"puzzlepiece.fill"
                             color:LCUpdaterTweakTileColor(name)
                            dimmed:NO];
-        cell.titleLabel.text = name;
-        cell.titleLabel.textColor = [UIColor labelColor];
-        cell.detailLabel.text = LCLocalized(entry[@"description"]);
+        LCUpdaterSetLabelText(cell.titleLabel, name);
+        LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
+        LCUpdaterSetLabelText(cell.detailLabel,
+                              LCLocalized(entry[@"description"]));
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.accessibilityLabel = repo;
@@ -1098,10 +1341,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         cell.actionButton.hidden = NO;
         // Batch selection owns the page, as on tweak rows.
         cell.actionButton.enabled = !installed && !tableView.isEditing;
-        LCStylePillButton(cell.actionButton,
-                          LCLocalized(installed ? @"Installed" : @"Install"),
-                          installed ? LCPillStyleNeutral
-                                    : LCPillStyleSecondary);
+        [cell applyPillTitle:
+                  LCLocalized(installed ? @"Installed" : @"Install")
+                       style:installed ? LCPillStyleNeutral
+                                       : LCPillStyleSecondary];
         if (installed) {
             // Neutral pill at full strength still reads as a
             // button; gray the title to match its disabled
@@ -1125,14 +1368,15 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                         color:searchRow ? [UIColor systemGrayColor]
                                         : [UIColor systemBlueColor]
                        dimmed:NO];
-    cell.titleLabel.text = LCLocalized(searchRow ? @"Search GitHub"
-                                                 : @"Import from GitHub Repo");
-    cell.titleLabel.textColor = [UIColor labelColor];
+    LCUpdaterSetLabelText(cell.titleLabel,
+        LCLocalized(searchRow ? @"Search GitHub"
+                              : @"Import from GitHub Repo"));
+    LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
     // The search row's detail is the exact prefilled query;
     // the import row reuses the existing prompt's wording.
-    cell.detailLabel.text = searchRow
+    LCUpdaterSetLabelText(cell.detailLabel, searchRow
         ? @"LiveContainer tweak"
-        : LCLocalized(@"Enter owner/repo or a GitHub link. Apps and tweaks are detected automatically.");
+        : LCLocalized(@"Enter owner/repo or a GitHub link. Apps and tweaks are detected automatically."));
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.accessibilityLabel = cell.titleLabel.text;
@@ -1153,18 +1397,23 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         if (!cell) {
             cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"folder"];
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            // Settings-style tile (global audit 2026-12-26);
+            // folder glyph, never a tweak app tile. Style +
+            // tile are constant for folder rows: apply once at
+            // creation, not on every dequeue (the style helper
+            // also hides the tile the next call re-shows).
+            LCUpdaterStyleSettingsCell(cell);
+            LCUpdaterSetCellIconTile(cell, @"folder.fill",
+                                     [UIColor systemBlueColor]);
         }
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
         cell.alpha = 1.0;
-        cell.textLabel.text = folder.displayName;
-        cell.textLabel.textColor = [UIColor labelColor];
-        cell.detailTextLabel.text = LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]);
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        // Settings-style tile (global audit 2026-12-26);
-        // folder glyph, never a tweak app tile.
-        LCUpdaterStyleSettingsCell(cell);
-        LCUpdaterSetCellIconTile(cell, @"folder.fill",
-                                 [UIColor systemBlueColor]);
+        LCUpdaterSetLabelText(cell.textLabel, folder.displayName);
+        LCUpdaterSetLabelColor(cell.textLabel, [UIColor labelColor]);
+        LCUpdaterSetLabelText(cell.detailTextLabel,
+            LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]));
+        LCUpdaterSetLabelColor(cell.detailTextLabel,
+                               [UIColor secondaryLabelColor]);
         cell.accessibilityLabel = folder.displayName;
         cell.accessibilityValue = cell.detailTextLabel.text;
         return cell;
@@ -1186,40 +1435,49 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
     LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"tweak" forIndexPath:indexPath];
     LCUpdaterTweakItem *item = _visibleTweaks[indexPath.row];
-    LCUpdaterTweakSource *source = [[LCUpdaterTweakManager sharedManager] sourceForRelativePath:item.relativePath];
-    // Cleaned title for display only; the real file name stays
-    // the accessibility name (and on the manage page), and
-    // every action below still operates on the model item.
-    NSString *cleanedName = nil;
-    LCUpdaterTweakDisplayParts(item.displayName, &cleanedName, nil);
+    // Precomputed row model (reload); fallback computes the
+    // same fields inline if a row somehow has no model.
+    LCUpdaterTweakRowModel *model = _rowModels[item.relativePath];
+    NSString *cleanedName = model.cleanedName;
+    if (!cleanedName) {
+        LCUpdaterTweakDisplayParts(item.displayName, &cleanedName, nil);
+    }
     BOOL dimmed = !item.isEnabled;
     [cell applyIconTileSymbol:@"puzzlepiece.fill"
-                        color:LCUpdaterTweakTileColor(cleanedName)
+                        color:model.tileColor
+                             ?: LCUpdaterTweakTileColor(cleanedName)
                        dimmed:dimmed];
-    cell.titleLabel.text = cleanedName;
-    cell.titleLabel.textColor = dimmed ? [UIColor secondaryLabelColor]
-                                       : [UIColor labelColor];
-    cell.detailLabel.text = [self detailTextForItem:item source:source];
-    cell.detailLabel.textColor = [cell.detailLabel.text containsString:@"⚠"]
-        ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+    LCUpdaterSetLabelText(cell.titleLabel, cleanedName);
+    LCUpdaterSetLabelColor(cell.titleLabel,
+        dimmed ? [UIColor secondaryLabelColor] : [UIColor labelColor]);
+    NSString *detailText = model.detailText ?: [self detailTextForItem:item
+        source:[[LCUpdaterTweakManager sharedManager]
+            sourceForRelativePath:item.relativePath]];
+    LCUpdaterSetLabelText(cell.detailLabel, detailText);
+    LCUpdaterSetLabelColor(cell.detailLabel,
+        (model ? model.detailWarning
+               : [detailText containsString:@"⚠"])
+            ? [UIColor systemRedColor] : [UIColor secondaryLabelColor]);
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessibilityLabel = item.fileName;
-    cell.accessibilityValue = cell.detailLabel.text;
+    cell.accessibilityValue = detailText;
     cell.enableSwitch.hidden = item.isTweakLoader;
-    cell.enableSwitch.on = item.isEnabled;
+    if (cell.enableSwitch.on != item.isEnabled) {
+        cell.enableSwitch.on = item.isEnabled;
+    }
     cell.enableSwitch.accessibilityLabel = item.fileName;
     // Batch selection owns the row: the switch / update button must
     // not fire underneath a selection tap.
     cell.enableSwitch.enabled = !tableView.isEditing;
-    LCUpdaterTweakUpdateInfo *info = item.isSelfPlugin
-        ? [[LCUpdaterTweakManager sharedManager] selfPluginUpdateInfo]
-        : _updateResults[item.relativePath];
+    LCUpdaterTweakUpdateInfo *info = model ? model.info
+        : (item.isSelfPlugin
+            ? [[LCUpdaterTweakManager sharedManager] selfPluginUpdateInfo]
+            : _updateResults[item.relativePath]);
     cell.actionButton.hidden = !(info && info.available);
     cell.actionButton.enabled = !tableView.isEditing;
     cell.actionButton.accessibilityHint = LCLocalized(@"Tap to download first, then confirm before updating this tweak");
-    LCStylePillButton(cell.actionButton, LCLocalized(@"Update"),
-                      LCPillStylePrimary);
+    [cell applyPillTitle:LCLocalized(@"Update") style:LCPillStylePrimary];
     __weak typeof(self) weakSelf = self;
     cell.actionHandler = ^{
         [weakSelf confirmUpdateForItem:item info:info];
@@ -1248,7 +1506,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     if ([self isRecommendedSection:indexPath.section]) {
         // Curated rows act only through their Install pill;
         // the two entry rows act on tap, like the + menu.
-        NSInteger entries = (NSInteger)LCUpdaterRecommendedTweaks().count;
+        NSInteger entries = (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count;
         if (indexPath.row == entries) {
             [self searchGitHubForRecommendedTweaks];
         } else if (indexPath.row == entries + 1) {

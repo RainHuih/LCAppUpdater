@@ -22,6 +22,7 @@
 #import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <time.h>
 #import <unistd.h>
 
 NSString * const LCUpdaterSelfUpdateDefaultRepo = @"RainHuih/LCAppUpdater";
@@ -90,6 +91,17 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
         completionHandler(nil);
         return;
     }
+    // The shared redirect policy tolerates a same-host
+    // https -> http hop for app downloads (upgraded back by
+    // the archive policy). Tweak/self-update assets get no
+    // such upgrade, and a cleartext hop can swap the dylib
+    // in transit, so refuse every downgrade here.
+    NSURL *fromURL = response.URL ?: task.originalRequest.URL;
+    if ([fromURL.scheme.lowercaseString isEqualToString:@"https"] &&
+        [request.URL.scheme.lowercaseString isEqualToString:@"http"]) {
+        completionHandler(nil);
+        return;
+    }
     NSMutableURLRequest *next = [request mutableCopy];
     // Same rule as the initial request (1.5.0): the token only ever goes
     // to https://api.github.com. Checking the host alone would attach it
@@ -108,7 +120,14 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
                (!next.URL.port || next.URL.port.integerValue == 443);
     if (api && self.token.length) {
         [next setValue:[NSString stringWithFormat:@"Bearer %@", self.token] forHTTPHeaderField:@"Authorization"];
-        [next setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];
+        // Only an asset download (octet-stream from the start)
+        // keeps that Accept across the hop; a JSON request
+        // redirected within the API must not suddenly ask for
+        // a binary body.
+        if ([[task.originalRequest valueForHTTPHeaderField:@"Accept"]
+                isEqualToString:@"application/octet-stream"]) {
+            [next setValue:@"application/octet-stream" forHTTPHeaderField:@"Accept"];
+        }
     } else {
         [next setValue:nil forHTTPHeaderField:@"Authorization"];
     }
@@ -121,7 +140,7 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
 // progress until the whole file arrives — the updating alert
 // sat on one static line. A download task reports incremental progress;
 // this delegate forwards it (main queue) and hands the finished data
-// back. Redirects go through the same auth redirector as _session, so
+// back. Redirects go through a per-request auth redirector, so
 // the token rule (only to https://api.github.com) is identical.
 @interface LCUpdaterInstallDownloadDelegate : NSObject <NSURLSessionDownloadDelegate>
 @property (nonatomic, strong) LCUpdaterAuthRedirector *redirector;
@@ -194,6 +213,38 @@ didCompleteWithError:(NSError *)error {
     }
 }
 @end
+
+/// Sanity gate for the initial download/HEAD URL. The initial
+/// URL is source-configured, and a LAN tweak server is a
+/// supported source, so a non-public host alone is not refused
+/// here (provenance is not available at this layer); where the
+/// server sends the request next is judged hop by hop by the
+/// redirector above. What is refused: non-http(s) schemes, a
+/// missing host, and any URL claiming a GitHub host that is
+/// not a proper https GitHub asset URL (cleartext, userinfo,
+/// non-443 port, lookalike suffix) — payload-controlled asset
+/// URLs must not downgrade or point at the LAN under a GitHub
+/// name.
+static BOOL LCUpdaterInitialDownloadURLAllowed(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    NSString *host = url.host.lowercaseString;
+    if (!host.length ||
+        (![scheme isEqualToString:@"http"] &&
+         ![scheme isEqualToString:@"https"])) {
+        return NO;
+    }
+    if ([host isEqualToString:@"github.com"] ||
+        [host isEqualToString:@"api.github.com"] ||
+        [host isEqualToString:@"codeload.github.com"] ||
+        [host hasSuffix:@".githubusercontent.com"] ||
+        [host hasSuffix:@".github.com"]) {
+        return LCUpdaterGitHubAssetURLAllowed(url);
+    }
+    return YES;
+}
 
 /// Capped in-memory download for tweak assets (.dylib/.deb):
 /// the old data-task completion handler accumulated the whole
@@ -346,11 +397,10 @@ static NSString *LCNormalizeRepo(NSString *input) {
             candidate = [NSString stringWithFormat:@"%@/%@", clean[0], repoPart];
         }
     }
-    // Plain owner/repo.git form gets the same suffix strip as
-    // the URL form; owner/my.repo keeps its dot.
-    if ([candidate.lowercaseString hasSuffix:@".git"]) {
-        candidate = [candidate substringToIndex:candidate.length - 4];
-    }
+    // The plain owner/repo form is literal: a repo actually
+    // named foo.git stays foo.git. Only the URL form above
+    // strips .git, where it is clone-URL syntax, not part of
+    // the repository name.
     NSArray *parts = [candidate componentsSeparatedByString:@"/"];
     NSRegularExpression *ok = [NSRegularExpression regularExpressionWithPattern:@"^[A-Za-z0-9._-]+$" options:0 error:nil];
     if (parts.count == 2 &&
@@ -364,6 +414,115 @@ static NSString *LCNormalizeRepo(NSString *input) {
         return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
     }
     return nil;
+}
+
+/// A .rollback copy older than this cannot belong to a live
+/// replace/sign (signing is bounded well below it), so it is
+/// crash residue and safe to sweep.
+static const NSTimeInterval LCUpdaterRollbackStaleAge = 60 * 60;
+
+/// YES when `path` is a stale `<destination>.<UUID>.rollback`
+/// regular file; *outDestination receives the destination it
+/// was backing up. Anything else (fresh file, non-UUID name,
+/// symlink, directory) is left strictly alone.
+static BOOL LCUpdaterIsStaleRollbackFile(NSString *path,
+                                         NSString **outDestination) {
+    NSString *name = path.lastPathComponent;
+    if (![name hasSuffix:@".rollback"]) {
+        return NO;
+    }
+    NSString *stem = [name substringToIndex:
+        name.length - @".rollback".length];
+    NSRange dot = [stem rangeOfString:@"." options:NSBackwardsSearch];
+    if (dot.location == NSNotFound || dot.location == 0) {
+        return NO;
+    }
+    NSString *uuidPart = [stem substringFromIndex:dot.location + 1];
+    if (![[NSUUID alloc] initWithUUIDString:uuidPart]) {
+        return NO;
+    }
+    struct stat info;
+    if (lstat(path.fileSystemRepresentation, &info) != 0 ||
+        !S_ISREG(info.st_mode) ||
+        (NSTimeInterval)(time(NULL) - info.st_mtime) <
+            LCUpdaterRollbackStaleAge) {
+        return NO;
+    }
+    if (outDestination) {
+        *outDestination = [[path stringByDeletingLastPathComponent]
+            stringByAppendingPathComponent:
+                [stem substringToIndex:dot.location]];
+    }
+    return YES;
+}
+
+/// Sweep one stale rollback: restore it only when its
+/// destination is missing (the crash took the destination
+/// with it); when the destination exists the rollback is
+/// residue and is deleted. A fresh rollback — a replace/sign
+/// possibly still in flight in another process — is never
+/// touched (see the age check above).
+static void LCUpdaterSweepStaleRollbackAtPath(NSString *path) {
+    NSString *destination = nil;
+    if (!LCUpdaterIsStaleRollbackFile(path, &destination)) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:destination]) {
+        [fm removeItemAtPath:path error:nil];
+    } else if (rename(path.fileSystemRepresentation,
+                      destination.fileSystemRepresentation) == 0) {
+        LCUpdaterLog(@"Restored stale rollback for %@",
+                     destination.lastPathComponent);
+    }
+}
+
+static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,
+                                                    BOOL recursive) {
+    if (!directory.length) {
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (recursive) {
+        for (NSString *relative in [fm enumeratorAtPath:directory]) {
+            if ([relative hasSuffix:@".rollback"]) {
+                [candidates addObject:
+                    [directory stringByAppendingPathComponent:relative]];
+            }
+        }
+    } else {
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:directory error:nil]) {
+            if ([name hasSuffix:@".rollback"]) {
+                [candidates addObject:
+                    [directory stringByAppendingPathComponent:name]];
+            }
+        }
+    }
+    // Sweep after enumerating: restoring/deleting mid-walk
+    // would mutate the directory being enumerated.
+    for (NSString *path in candidates) {
+        LCUpdaterSweepStaleRollbackAtPath(path);
+    }
+}
+
+/// Sweep stale rollbacks belonging to one destination (its
+/// directory may sit outside the Tweaks roots the startup
+/// sweep walks).
+static void LCUpdaterSweepStaleRollbacksForDestination(
+        NSString *destination) {
+    NSString *directory = destination.stringByDeletingLastPathComponent;
+    NSString *prefix = [destination.lastPathComponent
+        stringByAppendingString:@"."];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in
+         [fm contentsOfDirectoryAtPath:directory error:nil]) {
+        if ([name hasPrefix:prefix] && [name hasSuffix:@".rollback"]) {
+            LCUpdaterSweepStaleRollbackAtPath(
+                [directory stringByAppendingPathComponent:name]);
+        }
+    }
 }
 
 @interface LCUpdaterSelfUpdate ()
@@ -383,8 +542,6 @@ static NSString *LCNormalizeRepo(NSString *input) {
 @end
 
 @implementation LCUpdaterSelfUpdate {
-    NSURLSession *_session;
-    LCUpdaterAuthRedirector *_redirector;
     dispatch_queue_t _queue;
     NSMutableArray *_pending;
     BOOL _checking;
@@ -581,11 +738,6 @@ static NSString *LCNormalizeRepo(NSString *input) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _redirector = [[LCUpdaterAuthRedirector alloc] init];
-        NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-        config.timeoutIntervalForRequest = 30;
-        config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
-        _session = [NSURLSession sessionWithConfiguration:config delegate:_redirector delegateQueue:nil];
         _queue = dispatch_queue_create("com.lcappupdater.selfupdate", DISPATCH_QUEUE_SERIAL);
         _pending = [NSMutableArray array];
         _releasePageCache = [NSMutableDictionary dictionary];
@@ -593,6 +745,23 @@ static NSString *LCNormalizeRepo(NSString *input) {
         _stateLock = [[NSLock alloc] init];
         _installDestinations = [NSMutableSet set];
         [self restorePersistedCheckResult];
+        // Crash residue: a replace/sign killed mid-flight
+        // leaves a .<UUID>.rollback beside the tweak. Sweep
+        // the Tweaks roots off the launch path; only stale
+        // files are touched, and one is restored only when
+        // its destination is missing.
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_UTILITY, 0), ^{
+            LCUpdaterSweepStaleRollbacksInDirectory(
+                [LCUpdaterHomePath() stringByAppendingPathComponent:
+                    @"Documents/Tweaks"], YES);
+            NSString *group = LCUpdaterAppGroupPath();
+            if (group.length) {
+                LCUpdaterSweepStaleRollbacksInDirectory(
+                    [group stringByAppendingPathComponent:
+                        @"LiveContainer/Tweaks"], YES);
+            }
+        });
     }
     return self;
 }
@@ -706,13 +875,29 @@ static NSString *LCNormalizeRepo(NSString *input) {
     return nil;
 }
 
-- (NSMutableURLRequest *)requestForURL:(NSURL *)url accept:(NSString *)accept {
+/// One redirector per request, carrying a token snapshot: a
+/// shared mutable redirector let a concurrent request (or a
+/// token edit mid-flight) swap the credential another
+/// request's redirect would spend.
+- (LCUpdaterAuthRedirector *)authRedirectorWithToken:
+        (NSString **)outToken {
+    NSString *token = [[LCUpdaterService sharedService] gitHubToken];
+    LCUpdaterAuthRedirector *redirector =
+        [[LCUpdaterAuthRedirector alloc] init];
+    redirector.token = token;
+    if (outToken) {
+        *outToken = token;
+    }
+    return redirector;
+}
+
+- (NSMutableURLRequest *)requestForURL:(NSURL *)url
+                                accept:(NSString *)accept
+                                 token:(NSString *)token {
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"GET";
     [request setValue:accept.length ? accept : @"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     [request setValue:@"2022-11-28" forHTTPHeaderField:@"X-GitHub-Api-Version"];
-    NSString *token = [[LCUpdaterService sharedService] gitHubToken];
-    _redirector.token = token;
     // The saved GitHub token is only ever sent to api.github.com. Direct
     // and .deb downloads go to arbitrary hosts; attaching the token there
     // would leak it to whoever controls the URL. (The redirect delegate
@@ -859,7 +1044,10 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         if (completion) {
             [self->_pending addObject:[completion copy]];
         }
-        if (self->_checking) {
+        [self->_stateLock lock];
+        BOOL alreadyChecking = self->_checking;
+        [self->_stateLock unlock];
+        if (alreadyChecking) {
             return;
         }
         // In-memory attempt floor (see
@@ -922,7 +1110,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             });
             return;
         }
+        [self->_stateLock lock];
         self->_checking = YES;
+        [self->_stateLock unlock];
         self->_lastCheckAttemptTime =
             [NSDate timeIntervalSinceReferenceDate];
         LCUpdaterAutoCheckMarkChecked(LCUpdaterAutoCheckLegSelfUpdate);
@@ -1001,7 +1191,13 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                         return;
                     }
                     LCUpdaterSelfUpdateInfo *found = nil;
-                    for (NSDictionary *item in (NSArray *)list) {
+                    for (id rawItem in (NSArray *)list) {
+                        // A non-dictionary element must not be
+                        // subscripted (unrecognized selector).
+                        NSDictionary *item = LCSafeDictionary(rawItem);
+                        if (!item) {
+                            continue;
+                        }
                         if (LCSafeBool(item[@"draft"], item[@"draft"] != nil)) {
                             continue;
                         }
@@ -1134,7 +1330,12 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 }
 
 - (void)fetchJSON:(NSURL *)url completion:(void (^)(id json, NSInteger status, NSError *error))completion {
-    NSURLRequest *request = [self requestForURL:url accept:@"application/vnd.github+json"];
+    NSString *token = nil;
+    LCUpdaterAuthRedirector *redirector =
+        [self authRedirectorWithToken:&token];
+    NSURLRequest *request = [self requestForURL:url
+                                         accept:@"application/vnd.github+json"
+                                          token:token];
     // Capped streaming like tweak assets: a release page is a
     // few MB at most; an unbounded completion-handler body
     // could OOM the host on a hostile/broken response.
@@ -1146,7 +1347,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
     LCUpdaterCappedDataDelegate *delegate =
         [[LCUpdaterCappedDataDelegate alloc] init];
-    delegate.redirector = _redirector;
+    delegate.redirector = redirector;
     delegate.data = [NSMutableData data];
     delegate.maxBytes = 32LL * 1024 * 1024;
     __weak LCUpdaterCappedDataDelegate *weakDelegate = delegate;
@@ -1176,17 +1377,36 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 - (void)downloadDataFromURL:(NSURL *)url
                      accept:(NSString *)accept
                  completion:(void (^)(NSData *, NSInteger, NSError *))completion {
-    NSURLRequest *request = [self requestForURL:url accept:accept];
-    // One-shot capped session (same ephemeral config and auth
-    // redirector as _session): tweak assets are bounded while
+    if (!LCUpdaterInitialDownloadURLAllowed(url)) {
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_DEFAULT, 0), ^{
+            if (completion) {
+                completion(nil, 0, LCUpdateError(
+                    LCLocalized(@"That is not a valid URL.")));
+            }
+        });
+        return;
+    }
+    NSString *token = nil;
+    LCUpdaterAuthRedirector *redirector =
+        [self authRedirectorWithToken:&token];
+    NSURLRequest *request = [self requestForURL:url
+                                         accept:accept
+                                          token:token];
+    // One-shot capped session: tweak assets are bounded while
     // streaming, not after the whole body lands in RAM. The
     // delegate invalidates the session on completion.
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     config.timeoutIntervalForRequest = 30;
+    // The 30 s idle timeout alone lets a slow-drip body hold
+    // the download (and up to the 272 MB cap in RAM) open
+    // indefinitely; bound the whole resource like fetchJSON
+    // and the self-update install do.
+    config.timeoutIntervalForResource = 600;
     config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
     LCUpdaterCappedDataDelegate *delegate =
         [[LCUpdaterCappedDataDelegate alloc] init];
-    delegate.redirector = _redirector;
+    delegate.redirector = redirector;
     delegate.data = [NSMutableData data];
     delegate.completion = completion;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
@@ -1196,12 +1416,38 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 
 - (void)headRequestForURL:(NSURL *)url
                completion:(void (^)(NSHTTPURLResponse *, NSError *))completion {
+    if (!LCUpdaterInitialDownloadURLAllowed(url)) {
+        dispatch_async(dispatch_get_global_queue(
+                           QOS_CLASS_DEFAULT, 0), ^{
+            if (completion) {
+                completion(nil, LCUpdateError(
+                    LCLocalized(@"That is not a valid URL.")));
+            }
+        });
+        return;
+    }
     // requestForURL builds a GET; a HEAD is the same request with the
     // method swapped (same User-Agent, same token rule — the token is only
     // ever attached for api.github.com, never for arbitrary hosts).
-    NSMutableURLRequest *request = [self requestForURL:url accept:@"*/*"];
+    // One-shot session with its own redirector/token snapshot,
+    // invalidated when the task finishes.
+    NSString *token = nil;
+    LCUpdaterAuthRedirector *redirector =
+        [self authRedirectorWithToken:&token];
+    NSMutableURLRequest *request = [self requestForURL:url
+                                                accept:@"*/*"
+                                                 token:token];
     request.HTTPMethod = @"HEAD";
-    NSURLSessionDataTask *task = [_session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = 30;
+    config.timeoutIntervalForResource = 120;
+    config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
+    __block NSURLSession *session = [NSURLSession
+        sessionWithConfiguration:config
+                        delegate:redirector
+                   delegateQueue:nil];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        [session finishTasksAndInvalidate];
         (void)data; // a HEAD has no body by definition
         NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
         if (completion) {
@@ -1726,11 +1972,16 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
                     [segments[4] isEqualToString:@"download"] &&
                     [segments[6] isEqualToString:@"LCAppUpdater.dylib"] &&
                     tag.length &&
-                    ([tag isEqualToString:info.tagName ?: @""] ||
-                     [tag isEqualToString:info.version ?: @""] ||
-                     [tag isEqualToString:
-                         [@"v" stringByAppendingString:
-                             info.version ?: @""]]);
+                    // The tag alone binds the bytes: its version
+                    // must be exactly the offer's version.
+                    // Matching info.tagName as an alternative
+                    // let a tampered persisted offer pair
+                    // version 9.0.0 with tagName v2.0.0 and
+                    // install the old asset (self-consistent
+                    // digest) as a silent downgrade — both
+                    // fields are equally tamperable.
+                    [LCUpdaterSelfUpdateVersionFromTag(tag)
+                        isEqualToString:info.version ?: @""];
             } else {
                 bound = NO;
             }
@@ -1766,9 +2017,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     }
     NSString *accept = assetURL == info.apiAssetURL
         ? @"application/octet-stream" : @"*/*";
-    NSURLRequest *request = [self requestForURL:assetURL accept:accept];
+    NSString *installToken = nil;
+    LCUpdaterAuthRedirector *installRedirector =
+        [self authRedirectorWithToken:&installToken];
+    NSURLRequest *request = [self requestForURL:assetURL
+                                         accept:accept
+                                          token:installToken];
     // 1.5.7: download task (not a data task) so the UI gets real progress.
-    // Same ephemeral config as _session, same redirector, so the token
+    // Same ephemeral config and redirect rules, so the token
     // rule is identical. The session is kept in _installSession until the
     // download finishes, then invalidated (which breaks the
     // session -> delegate -> completion-block -> session retain cycle).
@@ -1777,7 +2033,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     config.timeoutIntervalForResource = 300;
     config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
     LCUpdaterInstallDownloadDelegate *delegate = [[LCUpdaterInstallDownloadDelegate alloc] init];
-    delegate.redirector = _redirector;
+    delegate.redirector = installRedirector;
     delegate.progress = progress;
     // Declared size is exact for GitHub assets (enforced again
     // after download); undeclared falls back to the 32 MB
@@ -1962,6 +2218,35 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         successMessage:(NSString *)successMessage
           needsRestart:(BOOL)needsRestart
             completion:(void (^)(BOOL, NSString *, BOOL))completion {
+    // A symlinked destination must be replaced through its
+    // target: rename() onto the link itself would fork the
+    // tweak (link path gets the new file, target keeps the
+    // old bytes, and anything loading via the target never
+    // updates). A dangling/non-file target fails closed.
+    if (destination.length) {
+        struct stat linkInfo;
+        if (lstat(destination.fileSystemRepresentation, &linkInfo) == 0 &&
+            S_ISLNK(linkInfo.st_mode)) {
+            NSString *resolved =
+                destination.stringByResolvingSymlinksInPath;
+            struct stat targetInfo;
+            if (!resolved.length ||
+                [resolved isEqualToString:destination] ||
+                lstat(resolved.fileSystemRepresentation,
+                      &targetInfo) != 0 ||
+                !S_ISREG(targetInfo.st_mode)) {
+                if (completion) {
+                    completion(NO, LCLocalized(@"The tweak file to replace was not found."), NO);
+                }
+                return;
+            }
+            destination = resolved;
+        }
+        // Crash residue from an earlier replace of this file
+        // (stale only; a live install's rollback is fresh and
+        // the destination claim excludes a same-file race).
+        LCUpdaterSweepStaleRollbacksForDestination(destination);
+    }
     // The tweak's backups stay protected from storage cleanup for
     // the whole replace/sign duration, not just backup creation.
     [[LCUpdaterTweakManager sharedManager]
@@ -2060,6 +2345,18 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             completion(NO, LCLocalizedFormat(@"Automatic signing failed. The old plugin was restored. %@", LCUpdaterLocalizedErrorMessage(signError) ?: LCLocalized(@"Check LiveContainer's signing certificate.")), NO);
         });
     };
+    // A signer that never calls back would hold the install
+    // claim (and the rollback copy) forever. Bound it: on
+    // timeout the old file is restored exactly as for a
+    // signing failure, and a late callback is dropped by the
+    // finished guard. Signing one dylib takes seconds; three
+    // minutes is generous even with a slow certificate check.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 180 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{
+        signedResult(NO, LCUpdateError(LCLocalized(
+            @"Signing did not finish in time.")));
+    });
     if (!utils || !signSel || ![utils respondsToSelector:signSel]) {
         signedResult(NO, LCUpdateError(LCLocalized(@"LiveContainer's signing API is unavailable.")));
         return;
@@ -2089,6 +2386,20 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         return NO;
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    // Snapshot first: the keys below steer the next launch,
+    // so a launcher that refuses (or raises) must not leave
+    // them rewritten for a restart that never happened.
+    NSArray<NSString *> *steeringKeys = @[@"selected",
+        @"selectedContainer", @"launchAppUrlScheme",
+        @"LCOpenSideStore"];
+    NSMutableDictionary<NSString *, id> *previous =
+        [NSMutableDictionary dictionary];
+    for (NSString *key in steeringKeys) {
+        id value = [defaults objectForKey:key];
+        if (value) {
+            previous[key] = value;
+        }
+    }
     [defaults setObject:@"ui" forKey:@"selected"];
     [defaults removeObjectForKey:@"selectedContainer"];
     [defaults removeObjectForKey:@"launchAppUrlScheme"];
@@ -2102,6 +2413,16 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         LCUpdaterLog(@"restart launcher raised %@: %@",
                      exception.name, exception.reason);
         accepted = NO;
+    }
+    if (!accepted) {
+        for (NSString *key in steeringKeys) {
+            id value = previous[key];
+            if (value) {
+                [defaults setObject:value forKey:key];
+            } else {
+                [defaults removeObjectForKey:key];
+            }
+        }
     }
     if (!accepted && error) {
         *error = LCUpdateError(LCLocalized(@"Could not start an automatic restart. Close and reopen LiveContainer manually."));

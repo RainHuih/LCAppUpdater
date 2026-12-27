@@ -172,7 +172,7 @@ static NSString *LCSyncTokenMessage(void) {
     UIStackView *stack = [[UIStackView alloc]
         initWithArrangedSubviews:@[_titleLabel, _bar, _hintLabel]];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 6;
+    stack.spacing = 4;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
@@ -497,13 +497,36 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    // Warning / strength / action-pill rows run well past
+    // 44; a 44 estimate made the scroll position jump as
+    // real heights landed.
+    self.tableView.estimatedRowHeight = 56;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
     if (@available(iOS 15.0, *)) {
         self.tableView.sectionHeaderTopPadding = 2;
     }
     LCApplyCardSectionInset(self.tableView);
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    if (_busy) {
+        // Re-lock after a page pushed over the busy form
+        // (viewWillDisappear restored the shared gesture
+        // for that page).
+        self.navigationItem.hidesBackButton = YES;
+        self.navigationController.interactivePopGestureRecognizer
+            .enabled = NO;
+    }
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // Never leave the shared pop gesture disabled for the
+    // page that replaces this form.
+    self.navigationController.interactivePopGestureRecognizer
+        .enabled = YES;
 }
 
 - (BOOL)formValid {
@@ -776,6 +799,13 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
     }
     [self.view endEditing:YES];
     _busy = YES;
+    // Lock back navigation while the engine runs: popping
+    // mid-submit left the completion to pop whatever page
+    // replaced the form. Restored in finish below (and in
+    // viewWillDisappear if the page leaves some other way).
+    self.navigationItem.hidesBackButton = YES;
+    self.navigationController.interactivePopGestureRecognizer
+        .enabled = NO;
     [self.tableView reloadData];
     NSString *current = _current;
     NSString *password = _password;
@@ -804,6 +834,9 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
                 return;
             }
             controller->_busy = NO;
+            controller.navigationItem.hidesBackButton = NO;
+            controller.navigationController
+                .interactivePopGestureRecognizer.enabled = YES;
             if (success || needsConfirmation) {
                 controller->_current = @"";
                 controller->_password = @"";
@@ -812,8 +845,14 @@ typedef NS_ENUM(NSInteger, LCSyncPasswordMode) {
                                    NSString *) =
                     controller->_onFinished;
                 controller->_onFinished = nil;
-                [controller.navigationController
-                    popViewControllerAnimated:YES];
+                // Only pop when the form is still the top
+                // page: an unconditional pop removed
+                // whatever page had been pushed over it.
+                if (controller.navigationController
+                        .topViewController == controller) {
+                    [controller.navigationController
+                        popViewControllerAnimated:YES];
+                }
                 if (onFinished) {
                     onFinished(success, needsConfirmation, counts,
                                messageKey);
@@ -881,6 +920,16 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     BOOL _busy;
     __weak LCSyncStrengthView *_strengthView;
     __weak UITableViewCell *_enableCell;
+    // Include-layer switches, created once and reconfigured
+    // per render (dequeueCell nils accessoryView, so the
+    // cell cannot carry them across reuse).
+    UISwitch *_includeTranslationSwitch;
+    UISwitch *_includeUIPrefsSwitch;
+    // Last rendered status signature (enabled / last sync /
+    // last error / token presence) for the visible-page
+    // refresh below; nil until first appear.
+    NSString *_statusSignature;
+    BOOL _statusRefreshScheduled;
 }
 
 - (instancetype)init {
@@ -898,7 +947,10 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 44;
+    // Warning / strength / action-pill rows run well past
+    // 44; a 44 estimate made the scroll position jump as
+    // real heights landed.
+    self.tableView.estimatedRowHeight = 56;
     self.tableView.keyboardDismissMode =
         UIScrollViewKeyboardDismissModeOnDrag;
     if (@available(iOS 15.0, *)) {
@@ -907,10 +959,89 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     LCApplyCardSectionInset(self.tableView);
 }
 
+- (NSString *)statusSignature {
+    LCUpdaterGistSync *sync = [LCUpdaterGistSync sharedSync];
+    return [NSString stringWithFormat:@"%d|%f|%@|%d",
+        sync.enabled,
+        sync.lastSyncDate.timeIntervalSince1970,
+        sync.lastErrorText ?: @"", LCSyncHasToken()];
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     // Token / sync state may have changed on another page.
+    _statusSignature = [self statusSignature];
     [self.tableView reloadData];
+    // A background sync (foreground pull, defaults-change
+    // debounce) writes last-sync / last-error to defaults
+    // while this page is up; without an observer the status
+    // section stayed stale until the next visit. Observed
+    // only while visible, signature-gated so the apply's
+    // many defaults writes reload at most the status
+    // section, never the password fields being typed in.
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:NSUserDefaultsDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(syncDefaultsDidChange)
+            name:NSUserDefaultsDidChangeNotification
+          object:nil];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+        name:NSUserDefaultsDidChangeNotification object:nil];
+}
+
+- (void)syncDefaultsDidChange {
+    // Defaults writes can land off the main queue (sync
+    // apply); hop to main first, then coalesce the burst
+    // into one check a runloop later (the flag is only
+    // ever touched on the main queue).
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCUpdaterSyncViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_statusRefreshScheduled) {
+            return;
+        }
+        controller->_statusRefreshScheduled = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [controller refreshStatusIfChanged];
+        });
+    });
+}
+
+- (void)refreshStatusIfChanged {
+    _statusRefreshScheduled = NO;
+    if (!self.isViewLoaded || !self.view.window || _busy) {
+        // Busy: the operation's own completion reloads.
+        // Off-window: viewWillAppear reloads on return.
+        // Either way drop the signature so the next visible
+        // check compares against fresh state.
+        _statusSignature = nil;
+        return;
+    }
+    NSString *signature = [self statusSignature];
+    if ([signature isEqualToString:_statusSignature]) {
+        return;
+    }
+    // No baseline (busy/off-window gap): the enabled state
+    // may have flipped unseen, so reload fully.
+    BOOL enabledChanged = !_statusSignature ||
+        ![signature hasPrefix:
+            [_statusSignature substringToIndex:1]];
+    _statusSignature = signature;
+    if (enabledChanged ||
+        [self.tableView numberOfSections] == 0) {
+        [self.tableView reloadData];
+    } else {
+        // Status/token rows only (section 0 in both
+        // states); password fields keep first responder.
+        [self.tableView
+            reloadSections:[NSIndexSet indexSetWithIndex:0]
+          withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 
 - (BOOL)syncEnabled {
@@ -1160,11 +1291,19 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     cell.textLabel.text = isTranslation
         ? LCLocalized(@"Include Translation Settings")
         : LCLocalized(@"Include UI Preferences");
-    UISwitch *toggle = [[UISwitch alloc] init];
+    UISwitch *toggle = isTranslation
+        ? (_includeTranslationSwitch
+               ?: (_includeTranslationSwitch =
+                       [[UISwitch alloc] init]))
+        : (_includeUIPrefsSwitch
+               ?: (_includeUIPrefsSwitch =
+                       [[UISwitch alloc] init]));
     toggle.on = isTranslation ? sync.includeTranslation
                               : sync.includeUIPrefs;
     toggle.enabled = !_busy;
     toggle.accessibilityLabel = cell.textLabel.text;
+    [toggle removeTarget:nil action:NULL
+        forControlEvents:UIControlEventValueChanged];
     [toggle addTarget:self
                action:isTranslation
                    ? @selector(includeTranslationToggled:)
@@ -1557,7 +1696,17 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
     }];
     [alert addAction:merge];
     alert.preferredAction = merge;
-    LCUpdaterPresentFromHost(self, alert);
+    // PresentResultIfVisibleTop, not PresentFromHost: the
+    // latter drops silently after its retry budget (busy
+    // presenter, page covered/gone), which left _busy set
+    // forever and the pending merge (with its retained
+    // key) hanging. The visible-top variant reports the
+    // drop, so the pending enable is cancelled and the
+    // page unlocks; the user can enable again.
+    LCUpdaterPresentResultIfVisibleTop(self, alert, ^{
+        [[LCUpdaterGistSync sharedSync] cancelPendingEnable];
+        [weakSelf setBusy:NO];
+    });
 }
 
 - (void)syncNowTapped {

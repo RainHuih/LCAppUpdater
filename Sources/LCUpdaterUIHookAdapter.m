@@ -155,42 +155,99 @@ static LCUpdaterSetSelectedTabImp LCUpdaterOrigSetSelectedViewController;
 // selector name -> IMP. In-progress entries let a subclass
 // original that calls super fall through to the next
 // registered IMP instead of recursing into itself.
-static NSMutableDictionary<NSValue *, NSMutableDictionary<NSString *, NSValue *> *> *
-    LCUpdaterSelectionOrigImps;
-static NSMutableArray<NSArray *> *LCUpdaterSelectionImpsInProgress;
+// Copy-on-write C registry: registrations are few (base +
+// host subclasses x 7 setters) and happen once, while
+// resolve/call run on every swizzled setter. Readers load
+// the snapshot pointer atomically and scan plain structs —
+// no @synchronized, NSValue/NSStringFromSelector
+// allocations, or dictionary hashing in the setter path.
+// Superseded snapshots are intentionally leaked (bounded by
+// the registration count) so lock-free readers never race a
+// free. Selector pointer equality is exact: selectors are
+// uniqued by the runtime.
+typedef struct {
+    Class cls;
+    SEL sel;
+    IMP imp;
+} LCUpdaterOrigImpEntry;
+typedef struct {
+    NSUInteger count;
+    LCUpdaterOrigImpEntry entries[];
+} LCUpdaterOrigImpRegistry;
+static _Atomic(LCUpdaterOrigImpRegistry *) LCUpdaterOrigImpRegistryPtr;
 static void LCUpdaterRegisterSelectionOrigImp(Class cls, SEL sel, IMP imp) {
     if (!cls || !sel || !imp) { return; }
     @synchronized ([UITabBarController class]) {
-        if (!LCUpdaterSelectionOrigImps) {
-            LCUpdaterSelectionOrigImps = [NSMutableDictionary dictionary];
-            LCUpdaterSelectionImpsInProgress = [NSMutableArray array];
+        LCUpdaterOrigImpRegistry *old = atomic_load_explicit(
+            &LCUpdaterOrigImpRegistryPtr, memory_order_relaxed);
+        NSUInteger oldCount = old ? old->count : 0;
+        BOOL replaces = NO;
+        for (NSUInteger i = 0; i < oldCount; i++) {
+            if (old->entries[i].cls == cls &&
+                old->entries[i].sel == sel) {
+                replaces = YES;
+                break;
+            }
         }
-        NSValue *key = [NSValue valueWithPointer:(void *)cls];
-        NSMutableDictionary<NSString *, NSValue *> *bySelector =
-            LCUpdaterSelectionOrigImps[key];
-        if (!bySelector) {
-            bySelector = [NSMutableDictionary dictionary];
-            LCUpdaterSelectionOrigImps[key] = bySelector;
+        NSUInteger count = oldCount + (replaces ? 0 : 1);
+        LCUpdaterOrigImpRegistry *registry = malloc(
+            sizeof(LCUpdaterOrigImpRegistry) +
+            count * sizeof(LCUpdaterOrigImpEntry));
+        if (!registry) { return; }
+        registry->count = count;
+        BOOL written = NO;
+        for (NSUInteger i = 0; i < oldCount; i++) {
+            registry->entries[i] = old->entries[i];
+            if (old->entries[i].cls == cls &&
+                old->entries[i].sel == sel) {
+                registry->entries[i].imp = imp;
+                written = YES;
+            }
         }
-        bySelector[NSStringFromSelector(sel)] =
-            [NSValue valueWithPointer:(void *)imp];
+        if (!written) {
+            registry->entries[oldCount] =
+                (LCUpdaterOrigImpEntry){ cls, sel, imp };
+        }
+        atomic_store_explicit(&LCUpdaterOrigImpRegistryPtr, registry,
+                              memory_order_release);
     }
 }
+// In-progress originals on a thread-local stack: a subclass
+// original calling super re-enters the swizzle on the same
+// thread, and resolve must fall through to the next
+// registered IMP instead of recursing. Thread-local also
+// drops the old global array's cross-thread false positives
+// for the same object.
+typedef struct {
+    void *object;
+    SEL sel;
+    IMP imp;
+} LCUpdaterInProgressEntry;
+static __thread LCUpdaterInProgressEntry
+    LCUpdaterInProgressStack[32];
+static __thread NSUInteger LCUpdaterInProgressDepth;
 static IMP LCUpdaterResolveSelectionOrigImp(id object, SEL sel, IMP fallback) {
+    LCUpdaterOrigImpRegistry *registry = atomic_load_explicit(
+        &LCUpdaterOrigImpRegistryPtr, memory_order_acquire);
     IMP firstInProgress = NULL;
-    @synchronized ([UITabBarController class]) {
+    if (registry) {
         for (Class cls = [object class]; cls;
              cls = class_getSuperclass(cls)) {
-            NSValue *value = LCUpdaterSelectionOrigImps[
-                [NSValue valueWithPointer:(void *)cls]][
-                NSStringFromSelector(sel)];
-            if (!value) { continue; }
-            IMP imp = (IMP)[value pointerValue];
+            IMP imp = NULL;
+            for (NSUInteger i = 0; i < registry->count; i++) {
+                if (registry->entries[i].cls == cls &&
+                    registry->entries[i].sel == sel) {
+                    imp = registry->entries[i].imp;
+                    break;
+                }
+            }
+            if (!imp) { continue; }
             BOOL inProgress = NO;
-            for (NSArray *entry in LCUpdaterSelectionImpsInProgress) {
-                if ([entry[0] pointerValue] == (__bridge void *)object &&
-                    [entry[1] pointerValue] == (void *)sel &&
-                    [entry[2] pointerValue] == (void *)imp) {
+            for (NSUInteger i = 0; i < LCUpdaterInProgressDepth; i++) {
+                if (LCUpdaterInProgressStack[i].object ==
+                        (__bridge void *)object &&
+                    LCUpdaterInProgressStack[i].sel == sel &&
+                    LCUpdaterInProgressStack[i].imp == imp) {
                     inProgress = YES;
                     break;
                 }
@@ -212,19 +269,32 @@ static IMP LCUpdaterResolveSelectionOrigImp(id object, SEL sel, IMP fallback) {
 static void LCUpdaterCallSelectionOrig(id object, SEL sel, IMP imp,
                                        void (^call)(IMP)) {
     if (!imp) { return; }
-    NSArray *entry = @[
-        [NSValue valueWithPointer:(__bridge void *)object],
-        [NSValue valueWithPointer:(void *)sel],
-        [NSValue valueWithPointer:(void *)imp]];
-    @synchronized ([UITabBarController class]) {
-        if (!LCUpdaterSelectionImpsInProgress) {
-            LCUpdaterSelectionImpsInProgress = [NSMutableArray array];
-        }
-        [LCUpdaterSelectionImpsInProgress addObject:entry];
+    if (LCUpdaterInProgressDepth >=
+        sizeof(LCUpdaterInProgressStack) /
+            sizeof(LCUpdaterInProgressStack[0])) {
+        // Pathological nesting: call untracked rather than
+        // dropping the setter.
+        call(imp);
+        return;
     }
+    NSUInteger slot = LCUpdaterInProgressDepth++;
+    LCUpdaterInProgressStack[slot] = (LCUpdaterInProgressEntry){
+        (__bridge void *)object, sel, imp };
     @try { call(imp); } @finally {
-        @synchronized ([UITabBarController class]) {
-            [LCUpdaterSelectionImpsInProgress removeObject:entry];
+        // Pop this entry (normally the top; search keeps the
+        // stack consistent if a nested call unwound oddly).
+        for (NSUInteger i = LCUpdaterInProgressDepth; i > 0; i--) {
+            if (LCUpdaterInProgressStack[i - 1].object ==
+                    (__bridge void *)object &&
+                LCUpdaterInProgressStack[i - 1].sel == sel &&
+                LCUpdaterInProgressStack[i - 1].imp == imp) {
+                memmove(&LCUpdaterInProgressStack[i - 1],
+                        &LCUpdaterInProgressStack[i],
+                        (LCUpdaterInProgressDepth - i) *
+                            sizeof(LCUpdaterInProgressEntry));
+                LCUpdaterInProgressDepth--;
+                break;
+            }
         }
     }
 }
@@ -298,11 +368,20 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
         ![hostClass isSubclassOfClass:[UITabBarController class]]) {
         return;
     }
+    // Fast path for the 0.15s sync ticks: last hooked host
+    // class, checked atomically before the synchronized set.
+    static _Atomic(Class) lastHookedClass;
+    if (atomic_load_explicit(&lastHookedClass,
+                             memory_order_relaxed) == hostClass) {
+        return;
+    }
     static NSMutableSet<NSValue *> *loggedClasses;
     @synchronized ([UITabBarController class]) {
         if (!loggedClasses) { loggedClasses = [NSMutableSet set]; }
         NSValue *hostKey = [NSValue valueWithPointer:(void *)hostClass];
         if ([loggedClasses containsObject:hostKey]) {
+            atomic_store_explicit(&lastHookedClass, hostClass,
+                                  memory_order_relaxed);
             return; // already logged + hooked (sync ticks at 0.15s)
         }
         {
@@ -391,6 +470,8 @@ void LCUpdaterInstallSelectionGuardForHostClass(Class hostClass) {
     // must leave the class retryable, not logged-but-
     // unhooked. Concurrent callers block on the lock.
     [loggedClasses addObject:hostKey];
+    atomic_store_explicit(&lastHookedClass, hostClass,
+                          memory_order_relaxed);
     }
 }
 

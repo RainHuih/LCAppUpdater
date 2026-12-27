@@ -23,6 +23,24 @@ NSTimeInterval LCUpdaterSourceCacheTTL(void);
 /// (or a refresh spinner) until some unrelated refresh.
 FOUNDATION_EXPORT NSString * const LCUpdaterSnapshotDidRefreshNotification;
 
+/// How an app's data containers resolved for deletion.
+/// Ambiguous means candidate data exists but ownership could
+/// not be proven for this clone alone (several same-bundle
+/// containers with no LCDataUUID to disambiguate, a container
+/// whose appIdentifier names another bundle, or another
+/// installed bundle referencing the same data UUID): nothing
+/// is returned for deletion and the data stays on disk, so
+/// callers must not report it as deleted.
+typedef NS_ENUM(NSInteger, LCUpdaterDataContainerResolution) {
+    /// No candidate container in the app's own root.
+    LCUpdaterDataContainerResolutionNone = 0,
+    /// Exactly the returned folder(s), verified as this
+    /// app's alone and safe to delete.
+    LCUpdaterDataContainerResolutionFound,
+    /// Candidate data retained: ownership ambiguous/shared.
+    LCUpdaterDataContainerResolutionAmbiguousRetained,
+};
+
 /// B09 thread contract: synchronous accessors/mutators are safe
 /// from any queue (persisted state is lock-guarded; snapshot
 /// properties are atomic). Every completion in this interface
@@ -72,11 +90,21 @@ FOUNDATION_EXPORT NSString * const LCUpdaterSnapshotDidRefreshNotification;
 
 /// Data-container folders for an app (Documents/Data/Application/<UUID>),
 /// matched by LCContainerInfo.plist's appIdentifier and by the app's
-/// LCDataUUID. Empty when the app has no data on disk.
+/// LCDataUUID, in the app's own root only (shared apps resolve
+/// in the App Group root, private apps in the home root).
+/// Only folders verified as this app's alone are returned:
+/// empty both when the app has no data on disk and when
+/// candidate data was retained as ambiguous (see the
+/// resolution variant below to tell the two apart).
 - (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app;
+/// As above, also reporting the three-state resolution.
+- (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app
+    resolution:(LCUpdaterDataContainerResolution * _Nullable)resolution;
 
 /// Uninstalls an installed app: deletes the .app bundle, and when
-/// deleteData is YES also its data containers. Keychain items are NOT
+/// deleteData is YES also its verified data containers; ambiguous
+/// or shared candidate data is retained and the message says so
+/// instead of claiming the data was deleted. Keychain items are NOT
 /// removed — LCUtils.removeAppKeychain is Swift-only and not callable
 /// from ObjC; the result message says so.
 /// Runs off the main thread; completion on the main queue.

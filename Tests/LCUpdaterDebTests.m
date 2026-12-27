@@ -202,6 +202,41 @@ int main(void) {
                                             &error) == nil &&
                   error.code == LCUpdaterDebErrorCorruptArchive);
         }
+        // NFC/NFD twins are one file on APFS: extraction
+        // dedupe must treat them as the same name, or the
+        // second twin overwrites the first in the temp dir.
+        {
+            NSMutableData *tar = [NSMutableData data];
+            AppendTarEntry(tar, @"Caf\u00e9.dylib", '0',
+                           [@"nfc" dataUsingEncoding:NSUTF8StringEncoding],
+                           nil);
+            AppendTarEntry(tar, @"Cafe\u0301.dylib", '0',
+                           [@"nfd" dataUsingEncoding:NSUTF8StringEncoding],
+                           nil);
+            [tar appendData:[NSMutableData dataWithLength:1024]];
+            error = nil;
+            NSArray *paths = LCUpdaterDebExtractDylibs(
+                DebWithTar(tar), &error);
+            CHECK(paths.count == 2);
+            if (paths.count == 2) {
+                NSString *key0 = [[paths[0] lastPathComponent]
+                    precomposedStringWithCanonicalMapping]
+                    .lowercaseString;
+                NSString *key1 = [[paths[1] lastPathComponent]
+                    precomposedStringWithCanonicalMapping]
+                    .lowercaseString;
+                CHECK(![key0 isEqualToString:key1]);
+                CHECK([key0 hasSuffix:@"-2.dylib"] ||
+                      [key1 hasSuffix:@"-2.dylib"]);
+                for (NSString *path in paths) {
+                    CHECK([[NSFileManager defaultManager]
+                        fileExistsAtPath:path]);
+                }
+                [[NSFileManager defaultManager]
+                    removeItemAtPath:[paths.firstObject
+                        stringByDeletingLastPathComponent] error:nil];
+            }
+        }
         if (failures) { NSLog(@"%d failures", failures); return 1; }
         NSLog(@"Deb tests passed");
     }

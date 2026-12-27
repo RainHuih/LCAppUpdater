@@ -133,77 +133,178 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
             return YES;
         }
     }
+    // Short credential names with a value/data/code suffix:
+    // authValue, bearerValue, sessionData, jwtValue, otpCode,
+    // pinCode (and siblings). Anchored at both ends, so
+    // "author" (auth+or) and "path" stay innocent.
+    for (NSString *prefix in exact) {
+        if (![normalized hasPrefix:prefix] ||
+            normalized.length <= prefix.length) {
+            continue;
+        }
+        NSString *suffix =
+            [normalized substringFromIndex:prefix.length];
+        if ([suffix isEqualToString:@"value"] ||
+            [suffix isEqualToString:@"data"] ||
+            [suffix isEqualToString:@"code"]) {
+            return YES;
+        }
+    }
     return NO;
 }
 
 
 /// YES when a string carries URL-embedded credentials: userinfo
-/// in the authority, or a sensitive query/fragment parameter.
+/// in any authority, or a sensitive query/fragment parameter.
 /// Parsed by hand, not NSURL: an invalid URL (bad escapes) parses
 /// to nil and would otherwise sail through with the credential
 /// still in the string, and NSURL.query misses fragment
 /// parameters (OAuth implicit flow) entirely. Any scheme counts
 /// (ftp/git/ssh source URLs carry userinfo too), as does a
 /// scheme-relative //host form and leading whitespace.
-static BOOL LCStringContainsURLCredential(NSString *string,
-                                          NSString *kind) {
+///
+/// Every "://" authority is scanned, not just the first: a
+/// proxy-embedded source (https://proxy.example/https://
+/// user:pass@host/feed) carries the credential in the embedded
+/// authority, and proxy spellings are a legitimate source form
+/// here, so the embedded URL must be inspected rather than the
+/// whole string rejected. Parameter values are percent-decoded
+/// and rescanned, so ?next=https%3A%2F%2Fuser%3Apass%40host
+/// cannot smuggle userinfo past the check either; a decoded
+/// value with no credential (an innocent redirect target or
+/// proxy source) stays allowed.
+static BOOL LCStringContainsURLCredentialDepth(NSString *string,
+                                               NSString *kind,
+                                               NSUInteger depth);
+
+/// Authority text after a "://" (or a leading "//"), up to the
+/// first path/query/fragment/whitespace delimiter.
+static NSString *LCAuthorityAfterDelimiter(NSString *text,
+                                           NSUInteger start) {
+    NSUInteger end = text.length;
+    NSCharacterSet *delimiters = [NSCharacterSet
+        characterSetWithCharactersInString:@"/?# \t\r\n\"'<>\\"];
+    NSRange range = [text rangeOfCharacterFromSet:delimiters
+                                          options:0
+                                            range:NSMakeRange(
+                                                start,
+                                                text.length - start)];
+    if (range.location != NSNotFound) {
+        end = range.location;
+    }
+    return [text substringWithRange:NSMakeRange(start, end - start)];
+}
+
+/// YES when the token immediately before a "://" at `location`
+/// is a plausible scheme (letter, then scheme characters), so
+/// prose or a path segment containing "://" is not mistaken
+/// for an authority. An embedded URL after "/" or "=" passes:
+/// the scan-back stops at that delimiter.
+static BOOL LCHasSchemeBeforeDelimiter(NSString *text,
+                                       NSUInteger location) {
+    if (location == 0) {
+        return NO;
+    }
+    NSUInteger start = location;
+    while (start > 0) {
+        unichar c = [text characterAtIndex:start - 1];
+        BOOL schemeChar = (c >= 'a' && c <= 'z') ||
+                          (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '+' ||
+                          c == '-' || c == '.';
+        if (!schemeChar) {
+            break;
+        }
+        start--;
+    }
+    if (start == location) {
+        return NO;
+    }
+    unichar first = [text characterAtIndex:start];
+    return (first >= 'a' && first <= 'z') ||
+           (first >= 'A' && first <= 'Z');
+}
+
+static BOOL LCStringContainsURLCredentialDepth(NSString *string,
+                                               NSString *kind,
+                                               NSUInteger depth) {
+    if (depth > 4) {
+        return NO;
+    }
     NSString *text = [string
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSRange schemeEnd = [text rangeOfString:@"://"];
-    NSUInteger authorityStart = NSNotFound;
-    if (schemeEnd.location != NSNotFound && schemeEnd.location > 0) {
-        NSString *scheme = [text substringToIndex:schemeEnd.location];
-        NSCharacterSet *schemeChars = [NSCharacterSet
-            characterSetWithCharactersInString:
-                @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                 "0123456789+.-"];
-        if ([scheme rangeOfCharacterFromSet:[schemeChars invertedSet]]
-                .location == NSNotFound) {
-            authorityStart = schemeEnd.location + 3;
-        }
-    } else if ([text hasPrefix:@"//"]) {
-        authorityStart = 2;
+    // Scheme-relative form: //user:pass@host/...
+    if ([text hasPrefix:@"//"] &&
+        [LCAuthorityAfterDelimiter(text, 2) containsString:@"@"]) {
+        return YES;
     }
-    if (authorityStart == NSNotFound ||
-        authorityStart >= text.length) {
+    // Every authority in the string, embedded ones included.
+    NSUInteger searchFrom = 0;
+    while (searchFrom < text.length) {
+        NSRange schemeEnd = [text rangeOfString:@"://"
+                                        options:0
+                                          range:NSMakeRange(
+                                              searchFrom,
+                                              text.length - searchFrom)];
+        if (schemeEnd.location == NSNotFound) {
+            break;
+        }
+        if (LCHasSchemeBeforeDelimiter(text, schemeEnd.location)) {
+            NSString *authority = LCAuthorityAfterDelimiter(
+                text, schemeEnd.location + 3);
+            if ([authority containsString:@"@"]) {
+                return YES; // userinfo, whatever the scheme
+            }
+        }
+        searchFrom = schemeEnd.location + 3;
+    }
+    // A wholly percent-encoded URL (https%3A%2F%2Fuser%40host)
+    // has no literal authority to scan; decode and rescan.
+    // Innocent encodings decode to a credential-free string and
+    // stay allowed: only a decoded authority carrying "@", or
+    // a decoded sensitive parameter, trips the rescan.
+    NSString *decodedText = [text stringByRemovingPercentEncoding];
+    if (decodedText && ![decodedText isEqualToString:text] &&
+        LCStringContainsURLCredentialDepth(decodedText, kind,
+                                           depth + 1)) {
+        return YES;
+    }
+    // Query and fragment parameters, & or ; separated, wherever
+    // they appear (an embedded URL's parameters included). Only
+    // in a URL-shaped string: a display name containing
+    // "?token=" is prose, not a parameter.
+    if (![text containsString:@"://"] && ![text hasPrefix:@"//"]) {
         return NO;
     }
-    NSString *rest = [text substringFromIndex:authorityStart];
-    NSUInteger authorityEnd = rest.length;
-    for (NSString *separator in @[ @"/", @"?", @"#" ]) {
-        NSRange range = [rest rangeOfString:separator];
-        if (range.location != NSNotFound &&
-            range.location < authorityEnd) {
-            authorityEnd = range.location;
-        }
-    }
-    NSString *authority = [rest substringToIndex:authorityEnd];
-    if ([authority containsString:@"@"]) {
-        return YES; // userinfo, whatever the scheme
-    }
-    // Query and fragment parameters, & or ; separated. Names are
-    // percent-decoded repeatedly so api%6bey / api%256bey cannot
-    // smuggle a sensitive name past the check.
-    NSString *tail = [rest substringFromIndex:authorityEnd];
-    NSUInteger paramsStart = tail.length;
+    // Names are percent-decoded repeatedly so api%6bey /
+    // api%256bey cannot smuggle a sensitive name past the
+    // check; values are decoded and rescanned as strings of
+    // their own, so an encoded embedded URL is inspected too.
+    NSUInteger paramsStart = text.length;
     for (NSString *separator in @[ @"?", @"#" ]) {
-        NSRange range = [tail rangeOfString:separator];
+        NSRange range = [text rangeOfString:separator];
         if (range.location != NSNotFound &&
             range.location < paramsStart) {
             paramsStart = range.location;
         }
     }
-    if (paramsStart >= tail.length) {
+    if (paramsStart >= text.length) {
         return NO;
     }
-    tail = [tail substringFromIndex:paramsStart];
+    NSString *tail = [text substringFromIndex:paramsStart];
     NSCharacterSet *paramSeparators =
         [NSCharacterSet characterSetWithCharactersInString:@"?#&;"];
     for (NSString *pair in
          [tail componentsSeparatedByCharactersInSet:paramSeparators]) {
-        NSString *name = [pair componentsSeparatedByString:@"="]
-            .firstObject;
+        NSRange equals = [pair rangeOfString:@"="];
+        NSString *name = equals.location == NSNotFound
+                             ? pair
+                             : [pair substringToIndex:equals.location];
+        NSString *value = equals.location == NSNotFound
+                              ? nil
+                              : [pair substringFromIndex:
+                                          equals.location + 1];
         for (NSUInteger i = 0; i < 3; i++) {
             NSString *decoded =
                 [name stringByRemovingPercentEncoding];
@@ -212,28 +313,38 @@ static BOOL LCStringContainsURLCredential(NSString *string,
             }
             name = decoded;
         }
-        if (!name.length) {
-            continue;
+        if (name.length) {
+            if (LCIsSensitiveKey(name, kind)) {
+                return YES;
+            }
+            // Parameter-only names: exact "key"/"code" as
+            // dictionary fields are innocent (disabledSources
+            // carries {key:..}), but as URL parameters they are
+            // credentials (presigned URLs, OAuth codes).
+            // "signature" covers X-Amz-Signature and
+            // X-Goog-Signature after normalization.
+            NSString *normalized = LCNormalizedKey(name);
+            if ([normalized isEqualToString:@"key"] ||
+                [normalized isEqualToString:@"code"] ||
+                [normalized isEqualToString:@"sig"] ||
+                [normalized isEqualToString:@"pwd"] ||
+                [normalized rangeOfString:@"signature"].location !=
+                    NSNotFound) {
+                return YES;
+            }
         }
-        if (LCIsSensitiveKey(name, kind)) {
-            return YES;
-        }
-        // Parameter-only names: exact "key"/"code" as dictionary
-        // fields are innocent (disabledSources carries {key:..}),
-        // but as URL parameters they are credentials (presigned
-        // URLs, OAuth codes). "signature" covers X-Amz-Signature
-        // and X-Goog-Signature after normalization.
-        NSString *normalized = LCNormalizedKey(name);
-        if ([normalized isEqualToString:@"key"] ||
-            [normalized isEqualToString:@"code"] ||
-            [normalized isEqualToString:@"sig"] ||
-            [normalized isEqualToString:@"pwd"] ||
-            [normalized rangeOfString:@"signature"].location !=
-                NSNotFound) {
+        if (value.length &&
+            LCStringContainsURLCredentialDepth(value, kind,
+                                               depth + 1)) {
             return YES;
         }
     }
     return NO;
+}
+
+static BOOL LCStringContainsURLCredential(NSString *string,
+                                          NSString *kind) {
+    return LCStringContainsURLCredentialDepth(string, kind, 0);
 }
 
 /// Recursive JSON-value sanitizer. Sets *ok to NO (and returns nil)
@@ -363,6 +474,22 @@ static BOOL LCIsStringArray(id _Nullable value) {
     return YES;
 }
 
+/// One GitHub owner/repo path component: GitHub's name charset
+/// only, so "../", slashes and spaces (path traversal when a
+/// consumer interpolates it into an api.github.com path) fail.
+static BOOL LCIsGitHubNameComponent(id _Nullable value,
+                                    NSUInteger maxLength) {
+    NSString *part = value;
+    return LCIsNonEmptyString(part) && part.length <= maxLength &&
+           ![part isEqualToString:@"."] &&
+           ![part isEqualToString:@".."] &&
+           [part rangeOfCharacterFromSet:
+               [[NSCharacterSet characterSetWithCharactersInString:
+                   @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                    "abcdefghijklmnopqrstuvwxyz0123456789._-"]
+                   invertedSet]].location == NSNotFound;
+}
+
 /// Basic per-kind value schema. Unknown extra fields are kept for
 /// forward compatibility, but a value whose known fields have the
 /// wrong types is dropped whole rather than half-applied.
@@ -375,23 +502,8 @@ static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
         return LCIsNonEmptyString(dict[@"url"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindRepo]) {
-        // Owner/repo are interpolated into api.github.com paths
-        // by consumers; anything outside GitHub's name charset
-        // (../, slashes, spaces) is path traversal, not a repo.
-        for (NSString *field in @[ @"owner", @"repo" ]) {
-            NSString *part = dict[field];
-            if (!LCIsNonEmptyString(part) || part.length > 100 ||
-                [part isEqualToString:@"."] ||
-                [part isEqualToString:@".."] ||
-                [part rangeOfCharacterFromSet:
-                    [[NSCharacterSet characterSetWithCharactersInString:
-                        @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                         "abcdefghijklmnopqrstuvwxyz0123456789._-"]
-                        invertedSet]].location != NSNotFound) {
-                return NO;
-            }
-        }
-        return YES;
+        return LCIsGitHubNameComponent(dict[@"owner"], 100) &&
+               LCIsGitHubNameComponent(dict[@"repo"], 100);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindTweakSource]) {
         NSString *sourceKind = dict[@"kind"];
@@ -402,10 +514,25 @@ static BOOL LCValueMatchesKindSchema(id _Nullable value, NSString *kind) {
         // {kind:"github"} (or {kind:.., x:1}) must not wipe the
         // stored source; a real source carries its identity:
         // repo for github, url for direct/deb (the fields
-        // LCUpdaterTweakSource.dictionaryValue writes).
-        return [sourceKind isEqualToString:@"github"]
-                   ? LCIsNonEmptyString(dict[@"repo"])
-                   : LCIsNonEmptyString(dict[@"url"]);
+        // LCUpdaterTweakSource.dictionaryValue writes). The
+        // github repo is a single "owner/repo" string that
+        // consumers interpolate into api.github.com paths, so
+        // it gets the same charset validation as the repo
+        // kind (owner at GitHub's 39-char cap, repo at 100):
+        // "../../gists", a URL form, or extra path segments
+        // are traversal, not a repo.
+        if ([sourceKind isEqualToString:@"github"]) {
+            NSString *repo = dict[@"repo"];
+            if (!LCIsNonEmptyString(repo)) {
+                return NO;
+            }
+            NSArray<NSString *> *parts =
+                [repo componentsSeparatedByString:@"/"];
+            return parts.count == 2 &&
+                   LCIsGitHubNameComponent(parts[0], 39) &&
+                   LCIsGitHubNameComponent(parts[1], 100);
+        }
+        return LCIsNonEmptyString(dict[@"url"]);
     }
     if ([kind isEqualToString:LCUpdaterSyncKindDisabledSources]) {
         return LCIsNonEmptyString(dict[@"key"]);
@@ -652,6 +779,8 @@ static NSString *_Nullable LCDroppedEntryKey(id _Nullable rawEntry) {
 @property (nonatomic, readwrite) NSArray<NSString *> *droppedRemoteDescriptors;
 @property (nonatomic, readwrite) NSArray<NSString *> *droppedLocalKeys;
 @property (nonatomic, readwrite) NSUInteger droppedLocalUnreadableCount;
+@property (nonatomic, readwrite)
+    NSDictionary<NSString *, NSString *> *droppedLocalValueCanonicalJSONs;
 @property (nonatomic, readwrite) NSUInteger prunedTombstoneCount;
 @end
 
@@ -721,6 +850,106 @@ long long LCUpdaterSyncCollectStamp(
     return LCUpdaterSyncCappedCollectStamp(stamp, now);
 }
 
+long long LCUpdaterSyncPurgeStamp(long long purgeAt, long long now) {
+    return LCUpdaterSyncCappedCollectStamp(purgeAt, now);
+}
+
+/// First-occurrence dedupe, preserving order.
+static NSArray<NSString *> *LCDedupedIDs(NSArray<NSString *> *ids) {
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *entryID in ids) {
+        if (![seen containsObject:entryID]) {
+            [seen addObject:entryID];
+            [result addObject:entryID];
+        }
+    }
+    return result;
+}
+
+BOOL LCUpdaterSyncOrderRecollectConverges(
+    NSDictionary<NSString *, id> *_Nullable mergedValue,
+    NSDictionary<NSString *, id> *_Nullable recollectedValue) {
+    if (![mergedValue isKindOfClass:[NSDictionary class]] ||
+        ![recollectedValue isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    for (NSString *field in @[ @"json", @"repos" ]) {
+        id mergedList = mergedValue[field];
+        id recollectedList = recollectedValue[field];
+        if ((mergedList && !LCIsStringArray(mergedList)) ||
+            (recollectedList && !LCIsStringArray(recollectedList))) {
+            return NO;
+        }
+        NSArray<NSString *> *mergedIDs =
+            LCDedupedIDs(mergedList ?: @[]);
+        NSArray<NSString *> *recollectedIDs =
+            LCDedupedIDs(recollectedList ?: @[]);
+        NSSet<NSString *> *mergedSet =
+            [NSSet setWithArray:mergedIDs];
+        NSSet<NSString *> *recollectedSet =
+            [NSSet setWithArray:recollectedIDs];
+        NSMutableArray<NSString *> *mergedCommon =
+            [NSMutableArray array];
+        for (NSString *entryID in mergedIDs) {
+            if ([recollectedSet containsObject:entryID]) {
+                [mergedCommon addObject:entryID];
+            }
+        }
+        NSMutableArray<NSString *> *recollectedCommon =
+            [NSMutableArray array];
+        for (NSString *entryID in recollectedIDs) {
+            if ([mergedSet containsObject:entryID]) {
+                [recollectedCommon addObject:entryID];
+            }
+        }
+        if (![mergedCommon isEqualToArray:recollectedCommon]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+BOOL LCUpdaterSyncSafeBoolValue(id _Nullable value, BOOL fallback) {
+    if ([value isKindOfClass:[NSNumber class]] ||
+        [value isKindOfClass:[NSString class]]) {
+        return [value boolValue];
+    }
+    return fallback;
+}
+
+BOOL LCUpdaterSyncHTTPSURLReplacesHTTP(NSString *_Nullable existing,
+                                       NSString *_Nullable candidate) {
+    NSString *existingLower = [existing lowercaseString];
+    NSString *candidateLower = [candidate lowercaseString];
+    if (![existingLower hasPrefix:@"http://"] ||
+        ![candidateLower hasPrefix:@"https://"]) {
+        return NO;
+    }
+    // Proxy-prefixed candidate (https://proxy/https://...):
+    // a second authority in the path means the https spelling
+    // is transport for an embedded source, not a direct
+    // upgrade of the http spelling.
+    NSString *candidateRest =
+        [candidateLower substringFromIndex:@"https://".length];
+    return ![candidateRest containsString:@"://"];
+}
+
+BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
+                                         BOOL hasSnapshot,
+                                         BOOL deferring,
+                                         long long entryStamp,
+                                         long long snapshotStamp) {
+    return differs && deferring &&
+           (!hasSnapshot || entryStamp <= snapshotStamp);
+}
+
+NSInteger LCUpdaterSyncHTTPStatusForDelegate(NSInteger status,
+                                             BOOL hasError,
+                                             BOOL tooLarge) {
+    return (hasError || tooLarge) ? 0 : status;
+}
+
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now) {
@@ -742,6 +971,8 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSMutableArray<NSString *> *droppedRemoteDescriptors =
         [NSMutableArray array];
     NSMutableArray<NSString *> *droppedLocalKeys = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSString *>
+        *droppedLocalValueCanonicalJSONs = [NSMutableDictionary dictionary];
     NSUInteger droppedLocalUnreadable = 0;
     NSUInteger clampedCount = 0;
 
@@ -771,9 +1002,39 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
                     NSString *droppedKey = LCDroppedEntryKey(rawEntry);
                     if (!droppedKey) {
                         droppedLocalUnreadable++;
-                    } else if (![droppedLocalKeys
-                                   containsObject:droppedKey]) {
-                        [droppedLocalKeys addObject:droppedKey];
+                    } else {
+                        if (![droppedLocalKeys
+                                containsObject:droppedKey]) {
+                            [droppedLocalKeys addObject:droppedKey];
+                        }
+                        // Capture the original dropped value
+                        // for the quarantine hash (see the
+                        // property doc): a later recollect may
+                        // already hold an edit made during the
+                        // round-trip. First drop per key wins.
+                        NSDictionary *rawDictionary =
+                            [rawEntry isKindOfClass:
+                                          [NSDictionary class]]
+                                ? (NSDictionary *)rawEntry
+                                : nil;
+                        id rawValue = rawDictionary[@"value"];
+                        if (rawValue &&
+                            !droppedLocalValueCanonicalJSONs
+                                 [droppedKey] &&
+                            [NSJSONSerialization
+                                isValidJSONObject:@{@"v" : rawValue}]) {
+                            NSData *canonical = LCCanonicalJSON(
+                                @{@"v" : rawValue});
+                            if (canonical.length > 0 &&
+                                canonical.length <= 1000000) {
+                                droppedLocalValueCanonicalJSONs
+                                    [droppedKey] =
+                                    [[NSString alloc]
+                                        initWithData:canonical
+                                            encoding:
+                                                NSUTF8StringEncoding];
+                            }
+                        }
                     }
                 }
                 continue;
@@ -849,6 +1110,8 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     result.droppedRemoteDescriptors = [droppedRemoteDescriptors copy];
     result.droppedLocalKeys = [droppedLocalKeys copy];
     result.droppedLocalUnreadableCount = droppedLocalUnreadable;
+    result.droppedLocalValueCanonicalJSONs =
+        [droppedLocalValueCanonicalJSONs copy];
     result.prunedTombstoneCount = pruned;
     return result;
 }

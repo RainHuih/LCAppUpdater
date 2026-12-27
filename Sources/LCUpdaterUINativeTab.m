@@ -788,6 +788,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 @implementation LCUpdaterPageContainerViewController {
     NSArray<UIViewController *> *_pages;
     NSUInteger _selectedIndex;
+    NSMapTable<UIViewController *, NSArray<NSLayoutConstraint *> *>
+        *_pageConstraints;
+    NSMapTable<UIViewController *, NSValue *> *_pageInstalledSizes;
+    BOOL _lastInstallWasReturn;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -852,14 +856,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             [old removeFromParentViewController];
         }
         [self installSelectedPage];
-        [self.view layoutIfNeeded];
+        // Returning page at the same container size is already
+        // laid out; forcing layoutIfNeeded here put the whole
+        // incoming page's layout pass inside the switch frame
+        // (tab-switch hitch). First installs and size changes
+        // still lay out synchronously so nothing flashes at a
+        // stale frame; the preset frame below covers the rest.
+        if (!_lastInstallWasReturn) {
+            [self.view layoutIfNeeded];
+        }
     }];
 }
 - (void)installSelectedPage {
     UIViewController *page = self.selectedViewController;
     if (!page) { return; }
+    _lastInstallWasReturn = NO;
     if (page.parentViewController == self &&
         page.view.superview == self.view) {
+        _lastInstallWasReturn = YES;
         return;
     }
     if (page.parentViewController &&
@@ -883,13 +897,34 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
             [UIColor systemGroupedBackgroundColor];
     }
     page.view.opaque = YES;
+    // Preset the final frame before entering the hierarchy so
+    // the first composited frame is full-size even when the
+    // forced layout pass is skipped for a returning page.
+    page.view.frame = self.view.bounds;
     [self.view addSubview:page.view];
-    [NSLayoutConstraint activateConstraints:@[
-        [page.view.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [page.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [page.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [page.view.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-    ]];
+    if (!_pageConstraints) {
+        _pageConstraints = [NSMapTable weakToStrongObjectsMapTable];
+        _pageInstalledSizes = [NSMapTable weakToStrongObjectsMapTable];
+    }
+    NSArray<NSLayoutConstraint *> *constraints =
+        [_pageConstraints objectForKey:page];
+    if (!constraints) {
+        constraints = @[
+            [page.view.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+            [page.view.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [page.view.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [page.view.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        ];
+        [_pageConstraints setObject:constraints forKey:page];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
+    CGSize size = self.view.bounds.size;
+    NSValue *installedSize = [_pageInstalledSizes objectForKey:page];
+    _lastInstallWasReturn = installedSize &&
+        CGSizeEqualToSize(installedSize.CGSizeValue, size) &&
+        size.width > 0 && size.height > 0;
+    [_pageInstalledSizes setObject:[NSValue valueWithCGSize:size]
+                            forKey:page];
     [page didMoveToParentViewController:self];
 }
 @end
@@ -953,13 +988,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// syncPageSwitcher calls do not reset scroll state;
 /// only a real page switch does.
 @property (nonatomic, assign) NSInteger tabCapsuleSyncedIndex;
-/// Last contentOffset.y seen per forwarding scroll view
-/// (weak keys: the pages own their table/collection), so
-/// each delegate callback yields a signed delta without
-/// any observer binding to discover or keep alive.
-@property (nonatomic, strong, nullable)
-    NSMapTable<UIScrollView *, NSNumber *>
-        *tabCapsuleScrollBaselines;
+/// Last forwarding scroll view + its contentOffset.y, in
+/// plain ivars: the per-scroll callback used to walk the
+/// view hierarchy (isDescendantOfView:) and allocate an
+/// NSNumber into an NSMapTable on every frame. One active
+/// scroller at a time is the real shape (table/collection
+/// twins alternate only on layout switch, which resets);
+/// a different scroll view re-baselines with delta 0 and
+/// re-checks descent once.
+@property (nonatomic, weak, nullable) UIScrollView *tabCapsuleLastScrollView;
+@property (nonatomic, assign) CGFloat tabCapsuleLastOffsetY;
+@property (nonatomic, assign) BOOL tabCapsuleLastScrollViewIsDescendant;
 /// FrameTiming diagnostic: display link live only while
 /// a root page is user-scrolling (started from the scroll
 /// forwarding below, invalidated when the scroll view
@@ -1225,7 +1264,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
 /// page the user just arrived at.
 - (void)resetTabCapsuleScrollState {
     _tabCapsuleScrollAccumulation = 0;
-    [_tabCapsuleScrollBaselines removeAllObjects];
+    _tabCapsuleLastScrollView = nil;
+    _tabCapsuleLastScrollViewIsDescendant = NO;
     if (_tabCapsuleScrollHidden) {
         _tabCapsuleScrollHidden = NO;
         LCUpdaterSetTabCapsuleScrollHidden(NO);
@@ -1390,22 +1430,23 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     _frameTimingLastTimestamp = link.timestamp;
 }
 - (void)tabCapsuleScrollViewDidScroll:(UIScrollView *)scrollView {
-    if (!_tabCapsuleView ||
-        ![scrollView isDescendantOfView:self.view]) {
+    if (!_tabCapsuleView) {
         return;
     }
-    if (!_tabCapsuleScrollBaselines) {
-        _tabCapsuleScrollBaselines =
-            [NSMapTable weakToStrongObjectsMapTable];
+    BOOL sameScroller = scrollView == _tabCapsuleLastScrollView;
+    if (!sameScroller) {
+        _tabCapsuleLastScrollView = scrollView;
+        _tabCapsuleLastScrollViewIsDescendant =
+            [scrollView isDescendantOfView:self.view];
+        _tabCapsuleLastOffsetY = scrollView.contentOffset.y;
     }
-    NSNumber *baseline =
-        [_tabCapsuleScrollBaselines objectForKey:scrollView];
-    CGFloat delta = baseline
-        ? scrollView.contentOffset.y - baseline.doubleValue
+    if (!_tabCapsuleLastScrollViewIsDescendant) {
+        return;
+    }
+    CGFloat delta = sameScroller
+        ? scrollView.contentOffset.y - _tabCapsuleLastOffsetY
         : 0;
-    [_tabCapsuleScrollBaselines
-        setObject:@(scrollView.contentOffset.y)
-           forKey:scrollView];
+    _tabCapsuleLastOffsetY = scrollView.contentOffset.y;
     // FrameTiming starts on real user scroll even when
     // the capsule is forced hidden (detail/batch): the
     // lag being measured is the list's, not the capsule's.
@@ -1943,6 +1984,18 @@ static void *LCUpdaterPluginTabsKVOContext =
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         instance = [[LCUpdaterUI alloc] init];
+        // Hide Tweaks cold flash: arm the flag + setter swizzle
+        // at singleton creation — the earliest point that can
+        // read the entry preference safely — instead of waiting
+        // for the first overlay sync tick, by which time the
+        // host may already have installed (and painted) its
+        // Tweaks tab. syncNativeTab remains the reconciler for
+        // mode changes and selection-guard installation.
+        if (LCUpdaterSourcesOverlayHideTweaksEnabled()) {
+            atomic_store_explicit(&LCUpdaterHideTweaksActiveFlag,
+                                  YES, memory_order_relaxed);
+            LCUpdaterInstallNativeTabSwizzle();
+        }
         // 1.5.1: refresh the entry badge when a plugin update
         // check finishes (the singleton never deallocates, so no
         // removal is needed).
@@ -2006,10 +2059,63 @@ static void *LCUpdaterPluginTabsKVOContext =
     // badge. publishSnapshot is the sole broadcaster and
     // already skips superseded publishes; this identity
     // check is the belt to that braces.
-    if ([note.object isKindOfClass:[LCUpdaterSnapshot class]] &&
-        note.object == [LCUpdaterService sharedService].latestSnapshot) {
-        [self updateBadgeWithSnapshot:note.object];
+    if (![note.object isKindOfClass:[LCUpdaterSnapshot class]] ||
+        note.object != [LCUpdaterService sharedService].latestSnapshot) {
+        return;
     }
+    LCUpdaterSnapshot *snapshot = note.object;
+    // Progressive publishes mostly add apps without changing
+    // the update count; the badge/overlay sync is pure churn
+    // then (tweak/plugin badge changes have their own
+    // notifications).
+    if (snapshot.updateCount == _badgeCount) {
+        return;
+    }
+    // A publish landing mid-scroll must not run badge label +
+    // page-switcher + overlay-visibility work inside the
+    // scroll frame; stash and retry once scrolling settles.
+    UIScrollView *scrolling =
+        _nativeTabContainer.frameTimingScrollView;
+    if (scrolling && (scrolling.isDragging ||
+                      scrolling.isDecelerating ||
+                      scrolling.isTracking)) {
+        [self scheduleDeferredBadgeUpdate];
+        return;
+    }
+    [self updateBadgeWithSnapshot:snapshot];
+}
+- (void)scheduleDeferredBadgeUpdate {
+    static BOOL scheduled;
+    if (scheduled) {
+        return;
+    }
+    scheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        scheduled = NO;
+        LCUpdaterUI *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        // Re-read the published snapshot: only the latest
+        // count ever paints, however many publishes queued.
+        LCUpdaterSnapshot *latest =
+            [LCUpdaterService sharedService].latestSnapshot;
+        if (!latest || latest.updateCount == strongSelf->_badgeCount) {
+            return;
+        }
+        UIScrollView *scrolling =
+            strongSelf->_nativeTabContainer.frameTimingScrollView;
+        if (scrolling && (scrolling.isDragging ||
+                          scrolling.isDecelerating ||
+                          scrolling.isTracking)) {
+            [strongSelf scheduleDeferredBadgeUpdate];
+            return;
+        }
+        [strongSelf updateBadgeWithSnapshot:latest];
+    });
 }
 
 /// Alias recorded/cleared on the download-manager queue:

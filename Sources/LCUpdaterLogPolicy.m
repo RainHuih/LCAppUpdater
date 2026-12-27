@@ -11,39 +11,83 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
         redacted = [redacted stringByReplacingOccurrencesOfString:token
                                                        withString:@"***"];
     }
-    // B-17: compile the five redaction patterns once, not per
-    // log line. A pattern that fails to compile is skipped
-    // (nil entry filtered out), matching the old per-call
-    // behavior where messaging a nil regex was a no-op.
+    // Compile the redaction patterns once, not per log line.
+    // A pattern that fails to compile is skipped (nil entry
+    // filtered out), matching the old per-call behavior where
+    // messaging a nil regex was a no-op. Order matters:
+    // header/JSON forms first (they own the rest of the
+    // value), URL userinfo before e-mail (pass@host would
+    // otherwise match as an address), generic assignments
+    // after the shapes they would partially eat.
+    static NSArray<NSArray<NSString *> *> *rules;
     static NSArray<NSRegularExpression *> *regexes;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        rules = @[
+            // Authorization / Cookie headers, any scheme or
+            // value shape, to end of line.
+            @[@"(?i)\\b((?:proxy-)?authorization\\s*[:=]\\s*)[^\\r\\n]+",
+              @"$1***"],
+            @[@"(?i)\\b((?:set-)?cookie\\s*[:=]\\s*)[^\\r\\n]+",
+              @"$1***"],
+            // JSON fields: "token": "value" (either quote
+            // style), including compound names.
+            @[@"(?i)([\"'][^\"'\\r\\n]*(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|session[_-]?id|udid)[^\"'\\r\\n]*[\"']\\s*:\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*\\2",
+              @"$1$2***$2"],
+            // URL userinfo: scheme://user:pass@host.
+            @[@"\\b([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s@]+@",
+              @"$1***@"],
+            @[@"(//)[^/\\s@]+@", @"$1***@"],
+            // Bare credential shapes.
+            @[@"Bearer\\s+\\S+", @"***"],
+            @[@"sk-[A-Za-z0-9_-]{8,}", @"***"],
+            @[@"gh[pousr]_[A-Za-z0-9]{8,}", @"***"],
+            @[@"github_pat_[A-Za-z0-9_]{8,}", @"***"],
+            @[@"(?i)Basic\\s+[A-Za-z0-9+/=]{8,}", @"***"],
+            // Assignments, quoted value first (spaces inside),
+            // then bare value with ':' or '='. A comma inside
+            // the value is part of it (token=abc,def), while
+            // ", " still ends it for prose.
+            @[@"(?i)\\b(token|password|passwd|secret|api[_-]?key|session[_-]?id|udid|code)(\\s*[:=]\\s*)([\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
+              @"$1$2$3***$3"],
+            @[@"(?i)\\b(token|password|passwd|secret|api[_-]?key|session[_-]?id|udid|code)(\\s*[:=]\\s*)[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
+              @"$1$2***"],
+            // E-mail addresses.
+            @[@"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",
+              @"***"],
+            // Device identifiers: UUID, grouped UDID, and the
+            // bare undashed forms (24/25-hex modern, 40-hex
+            // legacy; a SHA-1 in a log line goes too —
+            // conservative, payload hashes are 64-hex).
+            @[@"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+              @"***"],
+            @[@"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}", @"***"],
+            @[@"\\b[0-9A-Fa-f]{24,25}\\b", @"***"],
+            @[@"\\b[0-9A-Fa-f]{40}\\b", @"***"],
+        ];
         NSMutableArray<NSRegularExpression *> *compiled =
             [NSMutableArray array];
-        for (NSString *pattern in @[@"Bearer\\s+\\S+",
-                                    @"sk-[A-Za-z0-9_-]{8,}",
-                                    @"gh[pousr]_[A-Za-z0-9]{8,}",
-                                    @"github_pat_[A-Za-z0-9_]{8,}",
-                                    @"(?i)Basic\\s+[A-Za-z0-9+/=]{8,}",
-                                    @"(?i)(token|password|secret|api[_-]?key)=[^&\\s]+",
-                                    @"(?i)(udid|code)=[^&\\s]+",
-                                    @"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
-                                    @"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}"]) {
+        for (NSArray<NSString *> *rule in rules) {
             NSRegularExpression *re =
-                [NSRegularExpression regularExpressionWithPattern:pattern
+                [NSRegularExpression regularExpressionWithPattern:rule[0]
                                                           options:0
                                                             error:nil];
-            if (re) {
-                [compiled addObject:re];
-            }
+            // Keep indexes aligned with rules even when a
+            // pattern fails: NSNull placeholder, skipped below.
+            [compiled addObject:re ?: (id)[NSNull null]];
         }
         regexes = [compiled copy];
     });
-    for (NSRegularExpression *re in regexes) {
-        redacted = [re stringByReplacingMatchesInString:redacted
-                                                options:0
-                                                  range:NSMakeRange(0, redacted.length)
-                                           withTemplate:@"***"];
+    for (NSUInteger i = 0; i < regexes.count; i++) {
+        id entry = regexes[i];
+        if (![entry isKindOfClass:[NSRegularExpression class]]) {
+            continue;
+        }
+        redacted = [(NSRegularExpression *)entry
+            stringByReplacingMatchesInString:redacted
+                                     options:0
+                                       range:NSMakeRange(0, redacted.length)
+                                withTemplate:rules[i][1]];
     }
     if (homePath.length) {
         redacted = [redacted stringByReplacingOccurrencesOfString:homePath
@@ -55,18 +99,49 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
 NSData *LCUpdaterLogDataAfterTrimming(NSData *existing,
                                       NSUInteger incomingBytes,
                                       NSUInteger maxBytes) {
+    if (!existing.length) {
+        return [NSData data];
+    }
     if (existing.length + incomingBytes <= maxBytes) {
-        return existing ?: [NSData data];
+        return existing;
+    }
+    // The incoming line alone fills (or overfills) the cap:
+    // nothing of the old log can stay. The caller truncates
+    // the line itself to the cap.
+    if (incomingBytes >= maxBytes) {
+        return [NSData data];
     }
     // Drop the oldest half (cut at a line boundary) instead of
-    // deleting the whole log.
-    NSString *text = [[NSString alloc] initWithData:existing
-                                           encoding:NSUTF8StringEncoding] ?: @"";
-    NSUInteger half = text.length / 2;
-    NSRange newline = [text rangeOfString:@"\n"
-                                  options:0
-                                    range:NSMakeRange(half, text.length - half)];
-    NSString *kept = newline.location != NSNotFound
-        ? [text substringFromIndex:newline.location + 1] : @"";
-    return [kept dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+    // deleting the whole log — but never keep so much that
+    // kept + incoming still exceeds the cap, and work on
+    // bytes, not decoded text: a non-UTF-8 existing file
+    // (corruption, another writer) must not be wiped whole
+    // by the next line.
+    NSUInteger budget = maxBytes - incomingBytes;
+    NSUInteger keepFrom = existing.length / 2;
+    BOOL budgetCut = existing.length - keepFrom > budget;
+    if (budgetCut) {
+        keepFrom = existing.length - budget;
+    }
+    const unsigned char *bytes = existing.bytes;
+    // A budget cut landing exactly on a line boundary keeps
+    // from there instead of scanning past the first kept
+    // line. (The plain oldest-half cut keeps its historical
+    // scan-to-next-line behavior.)
+    if (budgetCut &&
+        (keepFrom == 0 || bytes[keepFrom - 1] == '\n')) {
+        return [existing subdataWithRange:
+            NSMakeRange(keepFrom, existing.length - keepFrom)];
+    }
+    NSUInteger start = keepFrom;
+    while (start < existing.length && bytes[start] != '\n') {
+        start++;
+    }
+    if (start >= existing.length) {
+        // No line boundary in the kept region: drop it all
+        // rather than keep a partial line.
+        return [NSData data];
+    }
+    return [existing subdataWithRange:
+        NSMakeRange(start + 1, existing.length - start - 1)];
 }

@@ -133,21 +133,30 @@ NSDictionary *LCUpdaterPendingDownloadOutcomeRecord(
     }
     // Direct fields get the same type discipline as facts:
     // a non-string or non-finite value persisted verbatim
-    // would break plist storage or every later reader.
-    record[@"appName"] = [appName isKindOfClass:[NSString class]]
-        ? appName : @"";
-    record[@"version"] =
-        [displayVersion isKindOfClass:[NSString class]]
-            ? displayVersion : @"";
-    record[@"bundleIdentifier"] =
-        [bundleIdentifier isKindOfClass:[NSString class]]
-            ? bundleIdentifier : @"";
+    // would break plist storage or every later reader, and
+    // the same 2048 length cap (truncated, never splitting
+    // a surrogate pair) bounds the persisted record.
+    NSString *(^capped)(NSString *) = ^NSString *(NSString *value) {
+        if (![value isKindOfClass:[NSString class]]) {
+            return @"";
+        }
+        if (value.length <= 2048) {
+            return value;
+        }
+        NSUInteger cut = 2048;
+        unichar last = [value characterAtIndex:cut - 1];
+        if (last >= 0xD800 && last <= 0xDBFF) {
+            cut--;
+        }
+        return [value substringToIndex:cut];
+    };
+    record[@"appName"] = capped(appName);
+    record[@"version"] = capped(displayVersion);
+    record[@"bundleIdentifier"] = capped(bundleIdentifier);
     record[@"success"] = @(success);
-    record[@"message"] = [message isKindOfClass:[NSString class]]
-        ? message : @"";
+    record[@"message"] = capped(message);
     record[@"createdAt"] = @(isfinite(createdAt) ? createdAt : 0);
-    record[@"token"] = [token isKindOfClass:[NSString class]]
-        ? token : @"";
+    record[@"token"] = capped(token);
     return [record copy];
 }
 

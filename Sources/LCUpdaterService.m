@@ -433,8 +433,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// render path and every scroll frame sampled the large
 /// texture down to the 44-48pt slot. ImageIO thumbnail at
 /// 144px (48pt @3x, same cap as the remote icon loader),
-/// decoded immediately here on the scan path. Falls back
-/// to the plain load if thumbnailing fails.
+/// decoded immediately here on the scan path. No plain-
+/// load fallback if thumbnailing fails: that full-size
+/// decode is what the cap exists to avoid.
 /// One URL path component, percent-encoded.
 /// URLPathAllowed alone leaves "/" intact, so a crafted
 /// owner "x/y" would splice an extra segment into a
@@ -471,75 +472,96 @@ static NSString *LCUpdaterTruncatedString(NSString *value,
 static UIImage *LCDownsampledIconAtPath(NSString *path) {
     CGImageSourceRef source = CGImageSourceCreateWithURL(
         (__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
-    if (source) {
-        // A crafted bundle icon with huge dimensions must
-        // not force a full-size decode on the scan path
-        // (same caps as the remote icon loader). No plain-
-        // load fallback for oversized sources: that decode
-        // is exactly what the cap exists to avoid; the
-        // caller moves on to the next candidate.
-        NSDictionary *properties = (__bridge_transfer NSDictionary *)
-            CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
-        double width = [properties[(__bridge NSString *)
-            kCGImagePropertyPixelWidth] doubleValue];
-        double height = [properties[(__bridge NSString *)
-            kCGImagePropertyPixelHeight] doubleValue];
-        if (width > 4096 || height > 4096 ||
-            width * height > 16 * 1024 * 1024) {
-            CFRelease(source);
-            return nil;
-        }
-        NSDictionary *options = @{
-            (__bridge NSString *)
-                kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-            (__bridge NSString *)
-                kCGImageSourceCreateThumbnailWithTransform: @YES,
-            (__bridge NSString *)
-                kCGImageSourceThumbnailMaxPixelSize: @144,
-            (__bridge NSString *)
-                kCGImageSourceShouldCacheImmediately: @YES,
-        };
-        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
-            source, 0, (__bridge CFDictionaryRef)options);
-        CFRelease(source);
-        if (thumb) {
-            UIImage *image = [UIImage imageWithCGImage:thumb];
-            CGImageRelease(thumb);
-            return image;
-        }
+    if (!source) {
+        // No plain-load fallback: imageWithContentsOfFile
+        // decodes at full size, which is exactly what the
+        // downsample cap exists to avoid for a crafted
+        // bundle icon (and a file ImageIO cannot open is
+        // not a usable icon anyway). The caller moves on
+        // to the next candidate.
+        return nil;
     }
-    return [UIImage imageWithContentsOfFile:path];
+    // A crafted bundle icon with huge dimensions must
+    // not force a full-size decode on the scan path
+    // (same caps as the remote icon loader).
+    NSDictionary *properties = (__bridge_transfer NSDictionary *)
+        CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+    double width = [properties[(__bridge NSString *)
+        kCGImagePropertyPixelWidth] doubleValue];
+    double height = [properties[(__bridge NSString *)
+        kCGImagePropertyPixelHeight] doubleValue];
+    if (width > 4096 || height > 4096 ||
+        width * height > 16 * 1024 * 1024) {
+        CFRelease(source);
+        return nil;
+    }
+    NSDictionary *options = @{
+        (__bridge NSString *)
+            kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)
+            kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)
+            kCGImageSourceThumbnailMaxPixelSize: @144,
+        (__bridge NSString *)
+            kCGImageSourceShouldCacheImmediately: @YES,
+    };
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+        source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!thumb) {
+        // Thumbnail failure is not a licence to decode the
+        // file at full size; the caller tries the next
+        // candidate instead.
+        return nil;
+    }
+    UIImage *image = [UIImage imageWithCGImage:thumb];
+    CGImageRelease(thumb);
+    return image;
 }
 
 static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    // Deduped, order-preserving: a plist repeating one name
+    // must not burn the whole candidate budget on it.
+    void (^addCandidate)(NSString *) = ^(NSString *name) {
+        if (name.length && ![seen containsObject:name]) {
+            [seen addObject:name];
+            [candidates addObject:name];
+        }
+    };
     NSDictionary *icons = LCSafeDictionary(info[@"CFBundleIcons"]);
     NSDictionary *primary = LCSafeDictionary(icons[@"CFBundlePrimaryIcon"]);
-    NSArray *files = LCSafeArray(primary[@"CFBundleIconFiles"]);
-    for (id file in files) {
-        NSString *name = LCSafeString(file);
-        if (name.length) {
-            [candidates addObject:name];
-        }
+    for (id file in LCSafeArray(primary[@"CFBundleIconFiles"]) ?: @[]) {
+        addCandidate(LCSafeString(file));
     }
-    NSArray *legacy = LCSafeArray(info[@"CFBundleIconFiles"]);
-    for (id file in legacy) {
-        NSString *name = LCSafeString(file);
-        if (name.length) {
-            [candidates addObject:name];
-        }
+    for (id file in LCSafeArray(info[@"CFBundleIconFiles"]) ?: @[]) {
+        addCandidate(LCSafeString(file));
     }
-    NSString *iconFile = LCSafeString(info[@"CFBundleIconFile"]);
-    if (iconFile.length) {
-        [candidates addObject:iconFile];
-    }
-    [candidates addObjectsFromArray:@[@"AppIcon60x60", @"AppIcon", @"Icon"]];
+    addCandidate(LCSafeString(info[@"CFBundleIconFile"]));
     // A crafted Info.plist listing 100k icon names would
     // otherwise cost 5 fileExists probes each on every
     // installed-app scan. Real bundles declare a handful.
-    if (candidates.count > 32) {
+    // Cap the DECLARED names first, reserving room for the
+    // conventional defaults below: truncating the combined
+    // list let 32 junk declared names squeeze AppIcon out
+    // entirely, leaving a bundle with a perfectly good
+    // default icon showing the placeholder.
+    NSArray<NSString *> *defaults =
+        @[@"AppIcon60x60", @"AppIcon", @"Icon"];
+    NSUInteger declaredCap = 32 - defaults.count;
+    if (candidates.count > declaredCap) {
         [candidates removeObjectsInRange:
-            NSMakeRange(32, candidates.count - 32)];
+            NSMakeRange(declaredCap,
+                        candidates.count - declaredCap)];
+    }
+    for (NSString *name in defaults) {
+        // Not addCandidate: `seen` still holds declared
+        // names the cap just truncated away, and a default
+        // among them must come back in its reserved slot.
+        if (![candidates containsObject:name]) {
+            [candidates addObject:name];
+        }
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray<NSString *> *suffixes = @[@"@2x.png", @"@3x.png", @".png", @"@2x~iphone.png", @""];
@@ -673,78 +695,302 @@ static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
     return list;
 }
 
-/// Roots that hold per-app data containers (UUID-named folders).
-- (NSArray<NSString *> *)dataContainerRoots {
-    NSMutableArray<NSString *> *roots = [NSMutableArray array];
-    NSString *home = LCUpdaterHomePath();
-    [roots addObject:[home stringByAppendingPathComponent:@"Documents/Data/Application"]];
-    NSString *group = LCUpdaterAppGroupPath();
-    if (group.length) {
-        [roots addObject:[[group stringByAppendingPathComponent:@"LiveContainer"] stringByAppendingPathComponent:@"Data/Application"]];
+/// YES when `path` resolves to a direct child of one of
+/// `roots` (symlinks resolved on both sides). Last gate before
+/// any recursive delete in uninstall. Defined below.
+static BOOL LCPathIsDirectChildOfRoots(NSString *path,
+                                       NSArray<NSString *> *roots);
+
+/// The Applications root for one side (shared = App Group,
+/// private = home), or nil when the App Group is unavailable.
+- (NSString *)applicationsRootForShared:(BOOL)shared {
+    if (!shared) {
+        return [LCUpdaterHomePath()
+            stringByAppendingPathComponent:@"Documents/Applications"];
     }
-    return roots;
+    NSString *group = LCUpdaterAppGroupPath();
+    if (!group.length) {
+        return nil;
+    }
+    return [[group stringByAppendingPathComponent:@"LiveContainer"]
+        stringByAppendingPathComponent:@"Applications"];
+}
+
+/// The data-container root matching applicationsRootForShared:.
+- (NSString *)dataContainerRootForShared:(BOOL)shared {
+    if (!shared) {
+        return [LCUpdaterHomePath()
+            stringByAppendingPathComponent:
+                @"Documents/Data/Application"];
+    }
+    NSString *group = LCUpdaterAppGroupPath();
+    if (!group.length) {
+        return nil;
+    }
+    return [[group stringByAppendingPathComponent:@"LiveContainer"]
+        stringByAppendingPathComponent:@"Data/Application"];
+}
+
+/// Which side an app lives on, from its bundle location
+/// when that is decisive (a stale isShared flag must not
+/// send the container search into the other root, where a
+/// same-UUID folder belongs to a different namespace),
+/// else the scanned flag.
+- (BOOL)appIsShared:(LCInstalledApp *)app {
+    NSString *sharedRoot = [self applicationsRootForShared:YES];
+    NSString *homeRoot = [self applicationsRootForShared:NO];
+    BOOL inShared = sharedRoot.length &&
+        LCPathIsDirectChildOfRoots(app.bundlePath, @[sharedRoot]);
+    BOOL inHome = homeRoot.length &&
+        LCPathIsDirectChildOfRoots(app.bundlePath, @[homeRoot]);
+    if (inShared != inHome) {
+        return inShared;
+    }
+    return app.isShared;
+}
+
+/// YES when another installed bundle in the same
+/// Applications root records `dataUUID` as its LCDataUUID
+/// (a copied/cloned .app folder): the container is shared
+/// with that copy and deleting it here would wipe the
+/// other copy's data too.
+- (BOOL)dataUUID:(NSString *)dataUUID
+    referencedByOtherBundleInRoot:(NSString *)applicationsRoot
+              excludingBundlePath:(NSString *)bundlePath {
+    if (!dataUUID.length || !applicationsRoot.length) {
+        return NO;
+    }
+    NSString *selfCanonical = bundlePath.length
+        ? bundlePath.stringByStandardizingPath
+              .stringByResolvingSymlinksInPath
+        : nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *entries =
+        [fm contentsOfDirectoryAtPath:applicationsRoot error:nil];
+    if (![entries isKindOfClass:[NSArray class]]) {
+        return NO;
+    }
+    for (NSString *entry in entries) {
+        if (![entry isKindOfClass:[NSString class]] ||
+            [entry hasPrefix:@"."] ||
+            [entry containsString:@"/"] ||
+            ![entry.pathExtension.lowercaseString
+                isEqualToString:@"app"]) {
+            continue;
+        }
+        NSString *folder =
+            [applicationsRoot stringByAppendingPathComponent:entry];
+        NSString *canonical = folder.stringByStandardizingPath
+                                  .stringByResolvingSymlinksInPath;
+        if (selfCanonical.length &&
+            [canonical isEqualToString:selfCanonical]) {
+            continue;
+        }
+        NSDictionary *lc = [NSDictionary
+            dictionaryWithContentsOfFile:
+                [folder stringByAppendingPathComponent:
+                            @"LCAppInfo.plist"]];
+        NSString *otherUUID = [LCSafeString(
+            LCSafeDictionary(lc)[@"LCDataUUID"])
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet
+                    whitespaceAndNewlineCharacterSet]];
+        if (otherUUID.length &&
+            [otherUUID caseInsensitiveCompare:dataUUID] ==
+                NSOrderedSame) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 - (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app {
+    return [self dataContainerPathsForApp:app resolution:NULL];
+}
+
+- (NSArray<NSString *> *)dataContainerPathsForApp:(LCInstalledApp *)app
+    resolution:(LCUpdaterDataContainerResolution *)resolution {
+    if (resolution) {
+        *resolution = LCUpdaterDataContainerResolutionNone;
+    }
     if (!app.bundleIdentifier.length) {
         return @[];
     }
-    NSMutableArray<NSString *> *found = [NSMutableArray array];
-    NSMutableArray<NSString *> *bundleMatches = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    // One root only: the app's own side. Searching both
+    // roots deleted a same-UUID container from the other
+    // namespace (shared vs private) along with this app's.
+    BOOL shared = [self appIsShared:app];
+    NSString *root = [self dataContainerRootForShared:shared];
+    NSString *applicationsRoot =
+        [self applicationsRootForShared:shared];
+    if (!root.length || !applicationsRoot.length) {
+        // Shared app but no App Group path: its data may
+        // exist where we cannot look — retained, not "none".
+        if (resolution) {
+            *resolution =
+                LCUpdaterDataContainerResolutionAmbiguousRetained;
+        }
+        return @[];
+    }
     // The app's own data UUID, from LCAppInfo.plist in the .app folder.
     NSDictionary *lc = [NSDictionary dictionaryWithContentsOfFile:[app.bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"]];
     NSString *dataUUID = [LCSafeString(LCSafeDictionary(lc)[@"LCDataUUID"])
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSFileManager *fm = [NSFileManager defaultManager];
-    for (NSString *root in [self dataContainerRoots]) {
-        NSArray *entries = [fm contentsOfDirectoryAtPath:root error:nil];
-        if (![entries isKindOfClass:[NSArray class]]) {
+    NSArray *entries = [fm contentsOfDirectoryAtPath:root error:nil];
+    if (![entries isKindOfClass:[NSArray class]]) {
+        return @[];
+    }
+    NSMutableArray<NSString *> *folders = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSString *entry in entries) {
+        if (![entry isKindOfClass:[NSString class]] ||
+            [entry hasPrefix:@"."] ||
+            [entry containsString:@"/"]) {
             continue;
         }
-        for (NSString *entry in entries) {
-            if (![entry isKindOfClass:[NSString class]] || [entry hasPrefix:@"."] || [entry containsString:@"/"]) {
-                continue;
-            }
-            NSString *folder = [root stringByAppendingPathComponent:entry];
-            NSString *canonical = folder.stringByStandardizingPath.stringByResolvingSymlinksInPath;
-            if ([seen containsObject:canonical]) {
-                continue;
-            }
-            if (dataUUID.length) {
-                // Known UUID: match ONLY that container.
-                // Falling through to bundle-ID matching
-                // deleted every same-bundle clone's data
-                // (global review 2026-12-26). Case-insensitive:
-                // a UUID folder spelled in the other case is
-                // the same container, and a case-sensitive
-                // miss silently kept the data while the
-                // completion claimed it was deleted.
-                if ([entry caseInsensitiveCompare:dataUUID] ==
-                        NSOrderedSame) {
-                    [seen addObject:canonical];
-                    [found addObject:folder];
-                }
-            } else {
-                NSDictionary *container = [NSDictionary dictionaryWithContentsOfFile:[folder stringByAppendingPathComponent:@"LCContainerInfo.plist"]];
-                if ([LCSafeString(LCSafeDictionary(container)[@"appIdentifier"]) isEqualToString:app.bundleIdentifier]) {
-                    [seen addObject:canonical];
-                    [bundleMatches addObject:folder];
-                }
+        NSString *folder =
+            [root stringByAppendingPathComponent:entry];
+        NSString *canonical = folder.stringByStandardizingPath
+                                  .stringByResolvingSymlinksInPath;
+        if ([seen containsObject:canonical]) {
+            continue;
+        }
+        [seen addObject:canonical];
+        [folders addObject:folder];
+    }
+    // Containers in this root whose LCContainerInfo.plist
+    // claims this bundle ID.
+    NSArray<NSString *> *(^bundleMatches)(void) = ^{
+        NSMutableArray<NSString *> *matches =
+            [NSMutableArray array];
+        for (NSString *folder in folders) {
+            NSDictionary *container = [NSDictionary
+                dictionaryWithContentsOfFile:
+                    [folder stringByAppendingPathComponent:
+                                @"LCContainerInfo.plist"]];
+            if ([LCSafeString(LCSafeDictionary(container)
+                                  [@"appIdentifier"])
+                    isEqualToString:app.bundleIdentifier]) {
+                [matches addObject:folder];
             }
         }
-    }
+        return matches;
+    };
+    void (^markAmbiguous)(void) = ^{
+        if (resolution) {
+            *resolution =
+                LCUpdaterDataContainerResolutionAmbiguousRetained;
+        }
+    };
     if (dataUUID.length) {
-        return found;
+        // Known UUID: match ONLY that container. Falling
+        // through to bundle-ID matching deleted every
+        // same-bundle clone's data (global review
+        // 2026-12-26). Case-insensitive: a UUID folder
+        // spelled in the other case is the same container,
+        // and a case-sensitive miss silently kept the data
+        // while the completion claimed it was deleted.
+        NSMutableArray<NSString *> *uuidMatches =
+            [NSMutableArray array];
+        for (NSString *folder in folders) {
+            if ([folder.lastPathComponent
+                    caseInsensitiveCompare:dataUUID] ==
+                NSOrderedSame) {
+                [uuidMatches addObject:folder];
+            }
+        }
+        if (uuidMatches.count > 1) {
+            // Two folders differing only by UUID case:
+            // which one LC actually uses is unknowable.
+            markAmbiguous();
+            return @[];
+        }
+        if (uuidMatches.count == 1) {
+            NSString *folder = uuidMatches.firstObject;
+            // The folder name alone is not ownership: a
+            // container whose LCContainerInfo.plist names a
+            // different bundle belongs to that app, whatever
+            // this bundle's LCDataUUID claims. (A missing
+            // appIdentifier does not veto: LCDataUUID in
+            // this bundle, in its own root, unreferenced by
+            // any other bundle is ownership enough, and
+            // older containers may lack the plist.)
+            NSDictionary *container = [NSDictionary
+                dictionaryWithContentsOfFile:
+                    [folder stringByAppendingPathComponent:
+                                @"LCContainerInfo.plist"]];
+            NSString *appIdentifier = [LCSafeString(
+                LCSafeDictionary(container)[@"appIdentifier"])
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]];
+            if (appIdentifier.length &&
+                ![appIdentifier
+                    isEqualToString:app.bundleIdentifier]) {
+                markAmbiguous();
+                return @[];
+            }
+            if ([self dataUUID:dataUUID
+                    referencedByOtherBundleInRoot:
+                        applicationsRoot
+                              excludingBundlePath:
+                                  app.bundlePath]) {
+                markAmbiguous();
+                return @[];
+            }
+            if (resolution) {
+                *resolution =
+                    LCUpdaterDataContainerResolutionFound;
+            }
+            return @[folder];
+        }
+        // UUID folder absent. A same-bundle container under
+        // another UUID may be this app's regenerated data
+        // or another clone's — either way it stays, and
+        // the caller must not claim the data was deleted.
+        // The one provable exception: the only match is
+        // referenced by another bundle, so it is that
+        // copy's data and this app truly has none here.
+        NSArray<NSString *> *matches = bundleMatches();
+        if (matches.count == 1 &&
+            [self dataUUID:matches.firstObject.lastPathComponent
+                referencedByOtherBundleInRoot:applicationsRoot
+                          excludingBundlePath:app.bundlePath]) {
+            return @[];
+        }
+        if (matches.count) {
+            markAmbiguous();
+        }
+        return @[];
     }
     // No UUID to disambiguate clones: bundle-ID matching
     // is only safe when exactly one container claims the
-    // bundle. With several, deleting all of them destroys
-    // other clones' data; deleting none keeps this app's
-    // data, which the user can still remove by hand —
-    // the safe side for a destructive operation.
-    return bundleMatches.count == 1 ? bundleMatches : @[];
+    // bundle AND no other installed bundle references that
+    // container's UUID (then it is that copy's data, not
+    // this one's). With several, deleting all of them
+    // destroys other clones' data; deleting none keeps
+    // this app's data, which the user can still remove by
+    // hand — the safe side for a destructive operation,
+    // reported as retained instead of deleted.
+    NSArray<NSString *> *matches = bundleMatches();
+    if (matches.count != 1) {
+        if (matches.count > 1) {
+            markAmbiguous();
+        }
+        return @[];
+    }
+    if ([self dataUUID:matches.firstObject.lastPathComponent
+            referencedByOtherBundleInRoot:applicationsRoot
+                      excludingBundlePath:app.bundlePath]) {
+        markAmbiguous();
+        return @[];
+    }
+    if (resolution) {
+        *resolution = LCUpdaterDataContainerResolutionFound;
+    }
+    return matches;
 }
 
 /// YES when `path` resolves to a direct child of one of
@@ -777,8 +1023,18 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
         // Capture data containers BEFORE deleting the bundle:
         // dataContainerPathsForApp: reads LCDataUUID from the
         // bundle's LCAppInfo.plist, which is gone afterwards.
+        // The resolution distinguishes "no data" from
+        // "candidate data retained as ambiguous/shared":
+        // both return no paths, but only the first may be
+        // reported as data deleted.
+        LCUpdaterDataContainerResolution dataResolution =
+            LCUpdaterDataContainerResolutionNone;
         NSArray<NSString *> *dataPaths = deleteData
-            ? [self dataContainerPathsForApp:app] : @[];
+            ? [self dataContainerPathsForApp:app
+                                  resolution:&dataResolution]
+            : @[];
+        NSString *dataRoot = [self dataContainerRootForShared:
+            [self appIsShared:app]];
         NSMutableArray<NSString *> *appRoots = [NSMutableArray array];
         [appRoots addObject:[LCUpdaterHomePath()
             stringByAppendingPathComponent:@"Documents/Applications"]];
@@ -805,8 +1061,12 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
         NSMutableArray<NSString *> *failed = [NSMutableArray array];
         if (deleteData) {
             for (NSString *path in dataPaths) {
-                if (!LCPathIsDirectChildOfRoots(path,
-                                                [self dataContainerRoots])) {
+                // Own root only, matching the resolution
+                // above: a path in the other namespace is
+                // never this app's to delete.
+                if (!dataRoot.length ||
+                    !LCPathIsDirectChildOfRoots(path,
+                                                @[dataRoot])) {
                     [failed addObject:path.lastPathComponent];
                     continue;
                 }
@@ -824,6 +1084,15 @@ static BOOL LCPathIsDirectChildOfRoots(NSString *path,
         NSString *message;
         if (failed.count) {
             message = LCLocalizedFormat(@"App uninstalled, but these data folders could not be deleted: %@. Keychain leftovers cannot be removed from the plugin.", [failed componentsJoinedByString:LCLocalized(@", ")]);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, message); });
+            return;
+        }
+        if (deleteData &&
+            dataResolution ==
+                LCUpdaterDataContainerResolutionAmbiguousRetained) {
+            // Privacy data is still on disk: say so instead
+            // of the old false "App and data uninstalled".
+            message = LCLocalized(@"App uninstalled, but app data was kept because it could not be verified as belonging to this copy alone. Keychain leftovers cannot be removed from the plugin; LiveContainer's app list refreshes on next open.");
             dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, message); });
             return;
         }
@@ -3345,9 +3614,11 @@ static NSString * const kSourceHealthDefaultsKey =
         if (!success && status.errorMessage.length) {
             // Cap the persisted text: a server-supplied error
             // body must not bloat defaults via the health store.
-            entry[@"lastError"] = status.errorMessage.length > 500
-                ? [status.errorMessage substringToIndex:500]
-                : status.errorMessage;
+            // Composed-sequence-safe truncation: a plain
+            // substringToIndex:500 can split a surrogate
+            // pair and persist a lone half.
+            entry[@"lastError"] =
+                LCUpdaterTruncatedString(status.errorMessage, 500);
             entry[@"lastErrorLanguage"] =
                 LCUpdaterUsesEnglish() ? @"en" : @"zh";
         }
@@ -3773,9 +4044,15 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
     for (NSString *bindingKey in bindingKeys) {
         LCInstalledApp *probe = [[LCInstalledApp alloc] init];
         probe.bundleIdentifier = bindingKey;
+        // Pass the already-sanitized snapshot binding in:
+        // the two-argument variant re-reads/re-sanitizes
+        // the whole store for every binding key.
         LCSourceApp *bound =
             [self boundSourceAppForInstalledApp:probe
-                                      inLibrary:library];
+                                      inLibrary:library
+                                    withBinding:
+                                        LCSafeDictionary(
+                                            bindings[bindingKey])];
         if (bound) {
             [resolved addObject:
                 @[bindingKey, bound.bundleIdentifier ?: @""]];
@@ -6539,6 +6816,20 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         }
     }
 
+    // Bindings + ignored stores, sanitized ONCE for the
+    // whole fill: appBindingForBundleIdentifier: and
+    // ignoredEntryForBundleIdentifier: each re-sanitize
+    // (and possibly rewrite) the entire store per call,
+    // so per-app calls made every fill — including every
+    // 0.7 s progressive partial publish — O(installed x
+    // store). One snapshot is also self-consistent: a
+    // binding/ignore change mid-fill bumps the state
+    // generation and discards this build anyway, instead
+    // of applying to only the apps after the change.
+    NSDictionary<NSString *, NSDictionary *> *bindings =
+        [self appBindingsSnapshot];
+    NSDictionary<NSString *, NSDictionary *> *ignoredApps =
+        [self ignoredApps];
     // Library-order index map, built lazily once: building
     // it inside the installed loop made alias evidence
     // O(installed x library) when many apps carry aliases.
@@ -6555,8 +6846,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         // Bundle-ID matches (merged across sources) apply only
         // when no binding/alias attribution resolves.
         BOOL boundDerived = NO;
-        NSDictionary *binding =
-            [self appBindingForBundleIdentifier:app.bundleIdentifier];
+        NSString *bundleKey = LCTrimmedBundleIdentifier(
+            LCSafeString(app.bundleIdentifier)).lowercaseString;
+        NSDictionary *binding = bundleKey.length
+            ? LCSafeDictionary(bindings[bundleKey]) : nil;
         BOOL manualBinding = binding &&
             !LCUpdaterBindingIsAuto(binding);
         // Alias evidence: most-recent GitHub alias, plus the
@@ -6680,9 +6973,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
             LCUpdaterAttributionPrefersAlias(
                 binding, aliasSourceKey, aliasRecordedAt);
         if (binding && !preferAlias) {
+            // Pass the snapshot binding in: the two-argument
+            // variant re-reads/re-sanitizes the store.
             LCSourceApp *bound =
                 [self boundSourceAppForInstalledApp:app
-                                          inLibrary:library];
+                                          inLibrary:library
+                                        withBinding:binding];
             if (bound) {
                 [matches addObject:bound];
                 boundDerived = YES;
@@ -6841,9 +7137,10 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
         match.targetResolution = resolution;
         match.hasUpdate = resolution.hasUpdate;
         // Per-app ignore: any version, however new, stays ignored
-        // until the user restores the app.
-        match.ignored = [self ignoredEntryForBundleIdentifier:
-            app.bundleIdentifier] != nil;
+        // until the user restores the app. Snapshot lookup,
+        // not ignoredEntryForBundleIdentifier: per match.
+        match.ignored = bundleKey.length &&
+            ignoredApps[bundleKey] != nil;
         if (resolution.hasUpdate) {
             [updates addObject:match];
         } else {
@@ -7681,6 +7978,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 [library addObjectsFromArray:s.apps ?: @[]];
             } else {
                 s.enabled = NO;
+                // Match disabledStatusForJSONURL: a disabled
+                // source carries no apps. Leaving the base
+                // snapshot's apps/appCount on the status
+                // kept its count (and listings) visible in
+                // Sources even though the library excluded
+                // them.
+                s.apps = @[];
+                s.appCount = 0;
                 s.errorMessage = nil;
                 s.error = nil;
                 s.errorMessageKey = nil;
@@ -7695,6 +8000,8 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 [library addObjectsFromArray:s.apps ?: @[]];
             } else {
                 s.enabled = NO;
+                s.apps = @[];
+                s.appCount = 0;
                 s.errorMessage = nil;
                 s.error = nil;
                 s.errorMessageKey = nil;
@@ -8061,6 +8368,14 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                 (unsigned long)LCUpdaterRepoImportWindowReleases];
             NSHTTPURLResponse *response = nil;
             NSError *fetchError = nil;
+            // Stamped at fetch start, not queue entry: a
+            // success recorded while this check waited for
+            // a slot says nothing about a limit hit after
+            // it, but a slow check landing after a newer
+            // GitHub success must not pause every core
+            // check for 15 minutes (same guard as
+            // loadGitHubRepo / repo-asset detection).
+            NSDate *fetchStart = [NSDate date];
             NSData *data = [self fetchURL:[NSURL URLWithString:path]
                                   headers:[self gitHubAPIHeaders]
                                  response:&response
@@ -8074,11 +8389,12 @@ static NSString *LCUpdaterSourceKeyForBinding(NSDictionary *binding) {
                     LCUpdaterApplyGitHubReleasesToCandidate(
                         candidate, releases);
                 }
-            } else if (response.statusCode == 429 ||
-                       (response.statusCode == 403 &&
-                        [LCUpdaterSelfUpdate
-                            responseIndicatesGitHubRateLimit:response
-                                                        data:data])) {
+            } else if ((response.statusCode == 429 ||
+                        (response.statusCode == 403 &&
+                         [LCUpdaterSelfUpdate
+                             responseIndicatesGitHubRateLimit:response
+                                                         data:data])) &&
+                       ![self gitHubSuccessRecordedSince:fetchStart]) {
                 [LCUpdaterSelfUpdate noteGitHubRateLimited];
             }
             [self releaseFetchSlot];
