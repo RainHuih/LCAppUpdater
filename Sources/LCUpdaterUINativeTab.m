@@ -5208,23 +5208,34 @@ static void *LCUpdaterPluginTabsKVOContext =
     }
     UITabBar *tabBar = host.tabBar;
     UIWindow *window = tabBar.window;
-    // A presented sheet only hides the badge when it
-    // actually covers the tab bar; SwiftUI hosts can keep
-    // a presented controller up that never reaches it.
-    UIViewController *presented =
-        window.rootViewController.presentedViewController;
-    BOOL sheetCoversTabBar = presented &&
-        CGRectIntersectsRect(
-            [tabBar convertRect:tabBar.bounds toView:window],
-            presented.view.frame);
+    // Any presented controller hides the badge, full
+    // stop: the label lives on the window above the
+    // sheet, so a sheet button landing on the tab slot's
+    // coordinates (restart dialog's Later button,
+    // 2026-12-27) wore the badge. Walk the whole
+    // presented chain from both roots; a menu/popover
+    // counts too — badge returns on the next tick.
+    BOOL sheetPresented = NO;
+    for (UIViewController *root in
+             @[window.rootViewController ?: [NSNull null],
+               host ?: [NSNull null]]) {
+        if (![root isKindOfClass:[UIViewController class]]) {
+            continue;
+        }
+        UIViewController *vc = (UIViewController *)root;
+        while (vc.presentedViewController) {
+            sheetPresented = YES;
+            vc = vc.presentedViewController;
+        }
+    }
     if (!host || !window || tabBar.hidden ||
-        tabBar.alpha < 0.01 || sheetCoversTabBar) {
+        tabBar.alpha < 0.01 || sheetPresented) {
         badgeLog([NSString stringWithFormat:
             @"hidden reason=%@ count=%lu path=overlay",
             !host ? @"no-host" : !window ? @"no-window"
             : tabBar.hidden ? @"tabbar-hidden"
             : tabBar.alpha < 0.01 ? @"tabbar-alpha"
-            : @"sheet-covers",
+            : @"sheet-presented",
             (unsigned long)_lastBadgeTotal]);
         _hostTabBadge.hidden = YES;
         return;
@@ -5367,7 +5378,34 @@ static void *LCUpdaterPluginTabsKVOContext =
                 (unsigned long)index, method]);
         }
     }
-    if (CGRectIsEmpty(itemFrame) ||
+    // The button must live inside a UITabBar (ancestor
+    // chain), and the derived frame must sit inside this
+    // tab bar's own frame: anything else is a mis-attach
+    // onto sheet/host chrome, hide instead.
+    BOOL buttonInTabBar = YES;
+    if (button) {
+        buttonInTabBar = NO;
+        for (UIView *ancestor = button; ancestor;
+             ancestor = ancestor.superview) {
+            if ([ancestor isKindOfClass:[UITabBar class]]) {
+                buttonInTabBar = ancestor == tabBar;
+                break;
+            }
+        }
+    }
+    CGRect tabBarFrame =
+        [tabBar convertRect:tabBar.bounds toView:window];
+    BOOL frameInTabBar = !CGRectIsEmpty(itemFrame) &&
+        CGRectGetMinY(itemFrame) >=
+            CGRectGetMinY(tabBarFrame) - 1 &&
+        CGRectGetMaxY(itemFrame) <=
+            CGRectGetMaxY(tabBarFrame) + 1 &&
+        CGRectGetMidX(itemFrame) >=
+            CGRectGetMinX(tabBarFrame) &&
+        CGRectGetMidX(itemFrame) <=
+            CGRectGetMaxX(tabBarFrame);
+    if (!buttonInTabBar || !frameInTabBar ||
+        CGRectIsEmpty(itemFrame) ||
         !CGRectIntersectsRect(itemFrame, window.bounds)) {
         badgeLog(@"hidden reason=frame-offscreen");
         _hostTabBadge.hidden = YES;
