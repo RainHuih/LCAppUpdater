@@ -1641,6 +1641,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         forCellReuseIdentifier:@"tweak"];
     [table registerClass:[LCUpdaterTweakCell class]
         forCellReuseIdentifier:@"recommended"];
+    [table registerClass:[LCUpdaterTweakCell class]
+        forCellReuseIdentifier:@"folder"];
     [table registerClass:[LCUpdaterEmptyCell class]
         forCellReuseIdentifier:@"empty"];
     [container addSubview:table];
@@ -1930,9 +1932,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     // Vertical padding both sides + 4pt text-stack spacing
     // (spacing scale), rounded up to whole points.
     _cachedRowHeight = ceil(kCellPaddingY * 2 + title + 4 + detail);
-    // Folder rows are stock subtitle cells with 4pt vertical
-    // layout margins (LCUpdaterStyleSettingsCell).
-    _cachedFolderRowHeight = ceil(4 + title + detail + 4);
+    _cachedFolderRowHeight = _cachedRowHeight;
     _cachedRowHeightCategory = category;
     _cachedRowHeightBold = bold;
     return _cachedRowHeight;
@@ -2897,29 +2897,30 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                                        tableView:tableView];
     }
     if ([self isFolderSection:indexPath.section]) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"folder"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"folder"];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            // Settings-style tile (global audit 2026-12-26);
-            // folder glyph, never a tweak app tile. Style +
-            // tile are constant for folder rows: apply once at
-            // creation, not on every dequeue (the style helper
-            // also hides the tile the next call re-shows).
-            LCUpdaterStyleSettingsCell(cell);
-            LCUpdaterSetCellIconTile(cell, @"folder.fill",
-                                     [UIColor systemBlueColor]);
-        }
+        // Same cell class as tweak rows: identical height,
+        // tile, fonts and insets (Hui 2026-12-27: folder
+        // row was shorter with mismatched card padding).
+        LCUpdaterTweakCell *cell = [tableView dequeueReusableCellWithIdentifier:@"folder" forIndexPath:indexPath];
         LCUpdaterTweakItem *folder = _visibleFolders[indexPath.row];
         cell.alpha = 1.0;
-        LCUpdaterSetLabelText(cell.textLabel, folder.displayName);
-        LCUpdaterSetLabelColor(cell.textLabel, [UIColor labelColor]);
-        LCUpdaterSetLabelText(cell.detailTextLabel,
+        [cell applyIconTileSymbol:@"folder.fill"
+                            color:[UIColor systemBlueColor]
+                           dimmed:NO];
+        LCUpdaterSetLabelText(cell.titleLabel, folder.displayName);
+        LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
+        LCUpdaterSetLabelText(cell.detailLabel,
             LCLocalizedFormat(@"Tweaks: %lu", (unsigned long)[_folderCounts[folder.relativePath] unsignedIntegerValue]));
-        LCUpdaterSetLabelColor(cell.detailTextLabel,
+        LCUpdaterSetLabelColor(cell.detailLabel,
                                [UIColor secondaryLabelColor]);
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.enableSwitch.hidden = YES;
+        cell.actionButton.hidden = YES;
+        cell.actionButton.enabled = NO;
+        cell.actionHandler = nil;
+        cell.switchHandler = nil;
         cell.accessibilityLabel = folder.displayName;
-        cell.accessibilityValue = cell.detailTextLabel.text;
+        cell.accessibilityValue = cell.detailLabel.text;
         return cell;
     }
     if (_visibleTweaks.count == 0) {
