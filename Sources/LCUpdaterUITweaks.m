@@ -2084,8 +2084,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
                             image:[UIImage systemImageNamed:@"link"]
                        identifier:nil
                           handler:^(__unused __kindof UIAction *action) { [weakSelf importFromURLTapped]; }],
-        [UIAction actionWithTitle:LCLocalized(@"Import from GitHub Repo")
-                            image:[UIImage systemImageNamed:@"arrow.down.app"]
+        [UIAction actionWithTitle:LCLocalized(@"Search / Import from GitHub")
+                            image:[UIImage systemImageNamed:@"magnifyingglass"]
                        identifier:nil
                           handler:^(__unused __kindof UIAction *action) { [weakSelf importFromGitHubTapped]; }],
         (_selectAction = [UIAction actionWithTitle:LCLocalized(@"Select to Enable/Disable…")
@@ -3078,8 +3078,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 /// folder page would land in that folder), after the installed
 /// tweaks and folders so the user's own list stays primary,
 /// and hidden while searching so results stay installed-only.
-/// Rows are the curated repos, then Search GitHub, then the
-/// existing Import-from-GitHub entry.
+/// Rows are the curated repos, then the merged Search /
+/// Import from GitHub entry.
 - (BOOL)showsRecommendedSection {
     NSString *query = [_searchQuery stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -3113,8 +3113,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if ([self isRecommendedSection:section]) {
-        // Curated repos + Search GitHub + Import from GitHub.
-        return (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count + 2;
+        // Curated repos + merged Search / Import from GitHub.
+        return (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count + 1;
     }
     if ([self isFolderSection:section]) {
         return (NSInteger)_visibleFolders.count;
@@ -3256,8 +3256,8 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     return [parts componentsJoinedByString:@" · "];
 }
 /// One recommended-section row: a curated repo (Install /
-/// Installed pill), then Search GitHub, then the existing
-/// Import-from-GitHub entry. Same cell class and tile style
+/// Installed pill), then the merged Search / Import from
+/// GitHub entry. Same cell class and tile style
 /// as tweak rows; every visual state is set explicitly so a
 /// reused cell cannot leak the previous row's.
 - (UITableViewCell *)recommendedCellForIndexPath:(NSIndexPath *)indexPath
@@ -3314,21 +3314,14 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
         }
         return cell;
     }
-    BOOL searchRow = row == (NSInteger)entries.count;
-    [cell applyIconTileSymbol:searchRow ? @"magnifyingglass"
-                                        : @"arrow.down.app"
-                        color:searchRow ? [UIColor systemGrayColor]
-                                        : [UIColor systemBlueColor]
+    [cell applyIconTileSymbol:@"magnifyingglass"
+                        color:[UIColor systemBlueColor]
                        dimmed:NO];
     LCUpdaterSetLabelText(cell.titleLabel,
-        LCLocalized(searchRow ? @"Search GitHub"
-                              : @"Import from GitHub Repo"));
+        LCLocalized(@"Search / Import from GitHub"));
     LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
-    // The search row's detail is the exact prefilled query;
-    // the import row reuses the existing prompt's wording.
-    LCUpdaterSetLabelText(cell.detailLabel, searchRow
-        ? @"LiveContainer tweak"
-        : LCLocalized(@"Enter owner/repo or a GitHub link. Apps and tweaks are detected automatically."));
+    LCUpdaterSetLabelText(cell.detailLabel,
+        LCLocalized(@"Search by keyword, or import owner/repo directly"));
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.accessibilityLabel = cell.titleLabel.text;
@@ -3474,7 +3467,7 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if ([self isRecommendedSection:indexPath.section]) {
         // Curated rows act only through their Install pill;
-        // the two entry rows act on tap, like the + menu.
+        // the merged entry row acts on tap, like the + menu.
         NSInteger entries = (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count;
         if (indexPath.row < entries) {
             NSDictionary<NSString *, NSString *> *entry =
@@ -3527,8 +3520,6 @@ typedef NS_ENUM(NSInteger, LCRecommendedSection) {
             [self.navigationController pushViewController:page
                                                  animated:YES];
         } else if (indexPath.row == entries) {
-            [self searchGitHubForRecommendedTweaks];
-        } else if (indexPath.row == entries + 1) {
             [self importFromGitHubTapped];
         }
         return;
@@ -5359,47 +5350,6 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
-/// Search GitHub row: prompt for a keyword (or exact
-/// owner/repo; empty browses), then the tweak-specific
-/// search service (topic/LiveContainer-qualified queries,
-/// fork/archived/stale filtered, tweak-asset ranked).
-/// Curated recommended repos are filtered out (already
-/// listed above). Picking one goes through the same
-/// conflict card and unified GitHub import as a
-/// recommended Install.
-- (void)searchGitHubForRecommendedTweaks {
-    if (_searchingGitHubTweaks) {
-        return;
-    }
-    UIAlertController *prompt = [UIAlertController
-        alertControllerWithTitle:LCLocalized(@"Search GitHub")
-                         message:LCLocalized(
-            @"Keyword, owner/repo, or leave empty to browse")
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [prompt addTextFieldWithConfigurationHandler:
-        ^(UITextField *textField) {
-        textField.placeholder = @"LiveContainer tweak";
-        textField.autocapitalizationType =
-            UITextAutocapitalizationTypeNone;
-        textField.autocorrectionType = UITextAutocorrectionTypeNo;
-        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
-    [prompt addAction:[UIAlertAction
-        actionWithTitle:LCLocalized(@"Cancel")
-                  style:UIAlertActionStyleCancel
-                handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [prompt addAction:[UIAlertAction
-        actionWithTitle:LCLocalized(@"Search GitHub")
-                  style:UIAlertActionStyleDefault
-                handler:^(__unused UIAlertAction *action) {
-        NSString *input = [prompt.textFields.firstObject.text
-            stringByTrimmingCharactersInSet:
-                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        [weakSelf runGitHubTweakSearchWithInput:input];
-    }]];
-    LCUpdaterPresentFromHost(self, prompt);
-}
 - (void)runGitHubTweakSearchWithInput:(NSString *)input {
     if (_searchingGitHubTweaks) {
         return;
@@ -5524,12 +5474,23 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         }
     });
 }
+/// Merged Search / Import from GitHub entry (Hui
+/// 2026-12-28: the two rows duplicated each other). One
+/// prompt, two modes: owner/repo or a GitHub link imports
+/// directly (apps and tweaks detected automatically);
+/// anything else is a search keyword, empty browses. Both
+/// modes end in the unified GitHub import, which asks the
+/// install folder before downloading.
 - (void)importFromGitHubTapped {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Import from GitHub Repo")
-                                                                   message:LCLocalized(@"Enter owner/repo or a GitHub link. Apps and tweaks are detected automatically.")
-                                                            preferredStyle:UIAlertControllerStyleAlert];
+    if (_searchingGitHubTweaks) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:LCLocalized(@"Search / Import from GitHub")
+        message:LCLocalized(@"Keyword to search, or owner/repo / GitHub link to import directly. Leave empty to browse.")
+        preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = @"owner/repo";
+        textField.placeholder = @"LiveContainer tweak / owner/repo";
         textField.keyboardType = UIKeyboardTypeDefault;
         textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
         textField.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -5540,11 +5501,11 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Next") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
         NSString *text = [alert.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         NSString *owner = nil, *repo = nil;
-        if (![LCGitHubRepo parseInput:text owner:&owner repo:&repo]) {
-            [weakSelf showNoticeMessage:LCLocalized(@"Invalid repository name. Enter owner/repo or a GitHub repository URL.")];
+        if ([LCGitHubRepo parseInput:text owner:&owner repo:&repo]) {
+            [weakSelf importFromGitHubRepo:[NSString stringWithFormat:@"%@/%@", owner, repo]];
             return;
         }
-        [weakSelf importFromGitHubRepo:[NSString stringWithFormat:@"%@/%@", owner, repo]];
+        [weakSelf runGitHubTweakSearchWithInput:text];
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
