@@ -2635,10 +2635,10 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     [[self sharedStateLock] lock];
     NSString *dismissKey = LCUpdaterOrphanTransferDismissKey(
         orphanKey, relativePath);
-    NSMutableArray *dismissed = [[[[NSUserDefaults
+    NSMutableArray *dismissed = [[([[NSUserDefaults
         standardUserDefaults]
         stringArrayForKey:@"LCUpdaterOrphanTransferDismissed"]
-        ?: @[] mutableCopy];
+        ?: @[]) mutableCopy];
     if (![dismissed containsObject:dismissKey]) {
         [dismissed addObject:dismissKey];
         // Cap: oldest pairs fall off, worst case the
