@@ -74,7 +74,15 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 @property (nonatomic, copy, readonly) NSArray<LCUpdaterTweakItem *> *conflictDisabledItems;
 @property (nonatomic, readonly) BOOL hasExistingCopies;
 @property (nonatomic, readonly) BOOL hasConflictPair;
-/// Unique display names of existingItems, for the card message.
+/// Root names that appeared more than once inside the .deb
+/// (same-basename twins the extractor renamed "-2", ...).
+/// The plan keeps and installs only one copy of each; the
+/// duplicate card prompts for them via hasExistingCopies /
+/// existingDisplayNames.
+@property (nonatomic, copy, readonly) NSArray<NSString *> *duplicateMemberNames;
+/// Unique display names of existingItems (plus any
+/// duplicateMemberNames not already listed), for the card
+/// message.
 @property (nonatomic, copy, readonly) NSArray<NSString *> *existingDisplayNames;
 - (void)discard;
 @end

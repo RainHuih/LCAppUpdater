@@ -2,6 +2,7 @@
 // See header.
 
 #import "LCUpdaterTweakConflictPolicy.h"
+#import <ctype.h>
 
 @implementation LCUpdaterTweakConflictDescriptor
 + (instancetype)descriptorWithRelativePath:(NSString *)relativePath
@@ -30,6 +31,43 @@ static NSString *LCUpdaterTrimmed(NSString *value) {
         [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
 }
 
+/// Name key: APFS is normalization-insensitive, so NFC/NFD
+/// spellings are one file; lowercase alone treated twins as
+/// distinct and the duplicate precheck missed them. Compose
+/// canonically, then fold case (same rule as the dedupe /
+/// claim / backup keys elsewhere).
+static NSString *LCUpdaterNameKey(NSString *value) {
+    return [[LCUpdaterTrimmed(value)
+        precomposedStringWithCanonicalMapping] lowercaseString] ?: @"";
+}
+
+/// Uppercase percent-escape hex digits so "%2f" and "%2F"
+/// spellings of one URL path compare equal. Only the two hex
+/// digits after '%' change; nothing is decoded.
+static NSString *LCUpdaterNormalizedPercentEscapes(NSString *value) {
+    if (![value containsString:@"%"]) {
+        return value;
+    }
+    NSMutableString *out =
+        [NSMutableString stringWithCapacity:value.length];
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    for (NSUInteger i = 0; i < value.length; i++) {
+        unichar c = [value characterAtIndex:i];
+        if (c == '%' && i + 2 < value.length &&
+            [hex characterIsMember:[value characterAtIndex:i + 1]] &&
+            [hex characterIsMember:[value characterAtIndex:i + 2]]) {
+            [out appendFormat:@"%%%C%C",
+                (unichar)toupper([value characterAtIndex:i + 1]),
+                (unichar)toupper([value characterAtIndex:i + 2])];
+            i += 2;
+        } else {
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return out;
+}
+
 NSString *LCUpdaterTweakConflictSourceIdentity(NSString *kind,
                                                NSString *repo,
                                                NSString *urlString) {
@@ -54,7 +92,7 @@ NSString *LCUpdaterTweakConflictSourceIdentity(NSString *kind,
         if ([value.lowercaseString hasSuffix:@".git"]) {
             value = [value substringToIndex:value.length - 4];
         }
-        value = value.lowercaseString;
+        value = LCUpdaterNameKey(value);
         return value.length
             ? [NSString stringWithFormat:@"github|%@", value] : nil;
     }
@@ -62,7 +100,7 @@ NSString *LCUpdaterTweakConflictSourceIdentity(NSString *kind,
     if (!value.length) {
         // Non-GitHub kinds key on the URL; a repo-only binding of
         // another kind still identifies one source.
-        value = LCUpdaterTrimmed(repo).lowercaseString;
+        value = LCUpdaterNameKey(repo);
         return value.length
             ? [NSString stringWithFormat:@"%@|%@", normalizedKind, value]
             : nil;
@@ -71,7 +109,39 @@ NSString *LCUpdaterTweakConflictSourceIdentity(NSString *kind,
         [NSURLComponents componentsWithString:value];
     if (components.scheme.length && components.host.length) {
         components.scheme = components.scheme.lowercaseString;
-        components.host = components.host.lowercaseString;
+        components.host = LCUpdaterNameKey(components.host);
+        // A fragment never reaches the server, and an explicit
+        // default port names the same endpoint as no port:
+        // "https://example.com:443/Foo.dylib#x" and
+        // "https://example.com/Foo.dylib" are one source, and
+        // keeping either spelling distinct let a renamed copy
+        // bound to the equivalent address evade same-source.
+        components.fragment = nil;
+        if (!components.query.length) {
+            components.query = nil;
+        }
+        NSInteger defaultPort = 0;
+        if ([components.scheme isEqualToString:@"http"] ||
+            [components.scheme isEqualToString:@"ws"]) {
+            defaultPort = 80;
+        } else if ([components.scheme isEqualToString:@"https"] ||
+                   [components.scheme isEqualToString:@"wss"]) {
+            defaultPort = 443;
+        } else if ([components.scheme isEqualToString:@"ftp"]) {
+            defaultPort = 21;
+        }
+        if (defaultPort &&
+            components.port.integerValue == defaultPort) {
+            components.port = nil;
+        }
+        components.percentEncodedPath =
+            LCUpdaterNormalizedPercentEscapes(
+                components.percentEncodedPath ?: @"");
+        if (components.percentEncodedQuery.length) {
+            components.percentEncodedQuery =
+                LCUpdaterNormalizedPercentEscapes(
+                    components.percentEncodedQuery);
+        }
         NSString *normalized = components.string;
         if (normalized.length) {
             value = normalized;
@@ -89,18 +159,19 @@ NSString *LCUpdaterTweakConflictNormalizedName(NSString *displayName) {
         name = LCUpdaterTrimmed(
             [name substringToIndex:name.length - @".disabled".length]);
     }
-    return name.lowercaseString;
+    return LCUpdaterNameKey(name);
 }
 
 /// Folder scope of a relative path: @"" for global (root), else
-/// the directory part, lowercased.
+/// the directory part as a name key (canonical composition +
+/// case fold, so NFC/NFD folder twins share one scope).
 static NSString *LCUpdaterTweakConflictScope(NSString *relativePath) {
     NSString *path = LCUpdaterTrimmed(relativePath);
     NSRange slash = [path rangeOfString:@"/" options:NSBackwardsSearch];
     if (slash.location == NSNotFound || slash.location == 0) {
         return @"";
     }
-    return [path substringToIndex:slash.location].lowercaseString;
+    return LCUpdaterNameKey([path substringToIndex:slash.location]);
 }
 
 BOOL LCUpdaterTweakConflictScopesOverlap(NSString *relativePathA,
@@ -132,8 +203,8 @@ static void LCUpdaterAddConflicts(
     // Self: the exact same file. A disabled twin beside an
     // enabled copy (Foo.dylib.disabled vs Foo.dylib) is a
     // different file and must still warn.
-    if ([candidate.relativePath.lowercaseString
-            isEqualToString:existing.relativePath.lowercaseString]) {
+    if ([LCUpdaterNameKey(candidate.relativePath)
+            isEqualToString:LCUpdaterNameKey(existing.relativePath)]) {
         return;
     }
     if (!LCUpdaterTweakConflictScopesOverlap(candidate.relativePath,
@@ -155,8 +226,8 @@ static void LCUpdaterAddConflicts(
         conflict.existingIsEnabled = existing.isEnabled;
         [conflicts addObject:conflict];
     }
-    NSString *candidateAsset = LCUpdaterTrimmed(candidate.sourceAssetName).lowercaseString;
-    NSString *existingAsset = LCUpdaterTrimmed(existing.sourceAssetName).lowercaseString;
+    NSString *candidateAsset = LCUpdaterNameKey(candidate.sourceAssetName);
+    NSString *existingAsset = LCUpdaterNameKey(existing.sourceAssetName);
     BOOL assetMatch = !candidateAsset.length || !existingAsset.length ||
         [candidateAsset isEqualToString:existingAsset];
     BOOL debSiblings = candidate.sourceIsDebPackage &&

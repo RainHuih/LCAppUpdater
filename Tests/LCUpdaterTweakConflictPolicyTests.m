@@ -56,8 +56,60 @@ int main(void) {
         CHECK(LCUpdaterTweakConflictSourceIdentity(nil, @"a/b", nil) == nil,
               "empty kind is unbound");
 
+        // Unicode canonical equivalence: NFC/NFD spellings are
+        // one file on APFS, so name, scope and asset keys must
+        // compose before comparing (lowercase alone missed
+        // the twin and the duplicate went unreported).
+        CHECK([LCUpdaterTweakConflictNormalizedName(@"Caf\u00e9.dylib")
+                  isEqualToString:
+                      LCUpdaterTweakConflictNormalizedName(
+                          @"Cafe\u0301.dylib.disabled")],
+              "NFC/NFD names normalize equal");
+        CHECK(LCUpdaterTweakConflictScopesOverlap(
+                  @"Caf\u00e9/Foo.dylib", @"Cafe\u0301/Bar.dylib"),
+              "NFC/NFD folder scopes overlap");
+        NSArray<LCUpdaterTweakConflict *> *conflicts =
+            LCUpdaterTweakConflictsForCandidates(
+            @[D(@"App/Cafe\u0301.dylib.disabled",
+                @"Cafe\u0301.dylib", NO, nil)],
+            @[D(@"Caf\u00e9.dylib", @"Caf\u00e9.dylib", YES, nil)]);
+        CHECK(conflicts.count == 1 &&
+              conflicts[0].kind == LCUpdaterTweakConflictDuplicateName,
+              "NFC global vs NFD folder duplicate warns");
+
+        // Default port / fragment / percent-escape spellings
+        // of one URL are one source; a non-default port is not.
+        NSString *plain = LCUpdaterTweakConflictSourceIdentity(
+            @"direct", nil, @"https://example.com/Foo.dylib");
+        CHECK([plain isEqualToString:
+                   LCUpdaterTweakConflictSourceIdentity(
+                       @"direct", nil,
+                       @"https://example.com:443/Foo.dylib#frag")],
+              ":443 and fragment normalize away");
+        CHECK([LCUpdaterTweakConflictSourceIdentity(
+                   @"deb", nil, @"http://example.com:80/a%2fb.deb")
+                  isEqualToString:
+                      LCUpdaterTweakConflictSourceIdentity(
+                          @"deb", nil,
+                          @"http://example.com/a%2Fb.deb")],
+              ":80 and percent hex normalize away");
+        CHECK(![plain isEqualToString:
+                    LCUpdaterTweakConflictSourceIdentity(
+                        @"direct", nil,
+                        @"https://example.com:8443/Foo.dylib")],
+              "non-default port stays distinct");
+        conflicts = LCUpdaterTweakConflictsForCandidates(
+            @[D(@"Renamed.dylib.disabled", @"Renamed.dylib", NO,
+                LCUpdaterTweakConflictSourceIdentity(
+                    @"direct", nil,
+                    @"https://example.com:443/Foo.dylib#x"))],
+            @[D(@"Original.dylib", @"Original.dylib", YES, plain)]);
+        CHECK(conflicts.count == 1 &&
+              conflicts[0].kind == LCUpdaterTweakConflictSameSource,
+              "equivalent URL spelling warns same-source");
+
         // (a) Duplicate name in overlapping scope.
-        NSArray<LCUpdaterTweakConflict *> *conflicts = LCUpdaterTweakConflictsForCandidates(
+        conflicts = LCUpdaterTweakConflictsForCandidates(
             @[D(@"YouTube/Foo.dylib.disabled", @"Foo.dylib", NO, nil)],
             @[D(@"Foo.dylib", @"foo.dylib", YES, nil),
               D(@"YouTube/Foo.dylib.disabled", @"Foo.dylib", NO, nil)]);

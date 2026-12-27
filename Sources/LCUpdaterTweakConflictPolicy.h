@@ -61,14 +61,17 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakConflictKind) {
 /// Normalized update-source base identity (kind + repo/URL).
 /// Same-source also compares sourceAssetName (see descriptor). GitHub repos compare
 /// case-insensitively with any github.com prefix / ".git" suffix
-/// stripped; URLs compare with scheme and host lowercased.
+/// stripped; URLs compare with scheme and host lowercased, the
+/// fragment and an explicit default port (:443 https, :80 http)
+/// dropped, and percent-escape hex uppercased.
 /// Returns nil when kind or its repo/URL is empty.
 NSString * _Nullable LCUpdaterTweakConflictSourceIdentity(
     NSString * _Nullable kind, NSString * _Nullable repo,
     NSString * _Nullable urlString);
 
 /// Display name normalized for duplicate detection: trimmed,
-/// ".disabled" suffix stripped, lowercased.
+/// ".disabled" suffix stripped, canonically composed (NFC/NFD
+/// twins are one name) and lowercased.
 NSString *LCUpdaterTweakConflictNormalizedName(NSString * _Nullable displayName);
 
 /// Whether two tweak relative paths can be injected into the

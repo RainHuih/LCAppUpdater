@@ -291,6 +291,28 @@ int main(void) {
                          [LCReadText(mergedLatest) isEqualToString:@"incoming"],
                          @"backup migration preserves conflicting destination backups with numeric suffixes");
 
+    // Mid-merge failure rolls the whole merge back: the long
+    // name's collision candidate ("-migrated") overflows
+    // NAME_MAX, so merging fails after sibling entries may
+    // already have moved. Nothing may stay split between the
+    // old and new keys.
+    NSString *longName = [[@"" stringByPaddingToLength:245
+                                            withString:@"L"
+                                       startingAtIndex:0]
+        stringByAppendingString:@".dylib"];
+    NSString *splitOld = [backupsRoot stringByAppendingPathComponent:@"SplitOld/Foo.dylib"];
+    NSString *splitNew = [backupsRoot stringByAppendingPathComponent:@"SplitNew/Foo.dylib"];
+    LCWriteText([splitOld stringByAppendingPathComponent:@"20261208-130500.dylib"], @"moved-first");
+    LCWriteText([splitOld stringByAppendingPathComponent:longName], @"incoming-long");
+    LCWriteText([splitNew stringByAppendingPathComponent:longName], @"existing-long");
+    BOOL splitMerged = LCUpdaterMoveTweakBackups(backupsRoot, @"SplitOld", @"SplitNew", YES);
+    failures += LCExpect(!splitMerged &&
+                         [LCReadText([splitOld stringByAppendingPathComponent:@"20261208-130500.dylib"]) isEqualToString:@"moved-first"] &&
+                         [LCReadText([splitOld stringByAppendingPathComponent:longName]) isEqualToString:@"incoming-long"] &&
+                         [LCReadText([splitNew stringByAppendingPathComponent:longName]) isEqualToString:@"existing-long"] &&
+                         ![fm fileExistsAtPath:[splitNew stringByAppendingPathComponent:@"20261208-130500.dylib"]],
+                         @"failed backup merge rolls back, nothing split");
+
     NSString *deleteApp = [backupsRoot stringByAppendingPathComponent:@"DeleteApp"];
     LCWriteText([deleteApp stringByAppendingPathComponent:@"Foo.dylib/backup.dylib"], @"foo");
     LCWriteText([deleteApp stringByAppendingPathComponent:@"Keep.dylib/backup.dylib"], @"keep");
@@ -517,6 +539,21 @@ int main(void) {
                          [LCReadText([fooBackupDir stringByAppendingPathComponent:fileName5])
                              isEqualToString:@"backup-v5-bytes"],
                          @"disabled backup key shares the enabled directory and keeps three newest backups");
+
+    // A 251-byte leaf name is a legal backup key (the staging
+    // suffix overflow is handled by truncating the staging
+    // copy in LCUpdaterTweaks, pinned by source contract).
+    NSString *longLeaf = [[@"" stringByPaddingToLength:245
+                                            withString:@"L"
+                                       startingAtIndex:0]
+        stringByAppendingString:@".dylib"];
+    NSString *createdLong = nil;
+    BOOL createdLongBackup = LCUpdaterTweakCreateBackup(
+        opsRoot, longLeaf, backupSource1, backupDate1, 3,
+        &createdLong);
+    failures += LCExpect(createdLongBackup && createdLong.length &&
+                         LCUpdaterTweakLatestBackupPath(opsRoot, longLeaf).length,
+                         @"near-NAME_MAX leaf name backs up under its full key");
 
     NSString *latestFoo = LCUpdaterTweakLatestBackupPath(opsRoot, @"App/Foo.dylib");
     NSString *latestFooDisabled = LCUpdaterTweakLatestBackupPath(opsRoot, @"App/Foo.dylib.disabled");

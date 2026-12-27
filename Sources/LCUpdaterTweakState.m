@@ -627,7 +627,8 @@ static BOOL LCTweakMoveEntryToUniqueCollision(int sourceDirectoryFd,
                                               NSString *sourceName,
                                               int destinationDirectoryFd,
                                               NSString *destinationName,
-                                              const char *canonicalRoot) {
+                                              const char *canonicalRoot,
+                                              NSString **outCandidateName) {
     for (NSUInteger attempt = 0; attempt < 1024; attempt++) {
         if (!LCTweakFDIsWithinRoot(sourceDirectoryFd, canonicalRoot) ||
             !LCTweakFDIsWithinRoot(destinationDirectoryFd, canonicalRoot)) {
@@ -640,6 +641,9 @@ static BOOL LCTweakMoveEntryToUniqueCollision(int sourceDirectoryFd,
         if (renameatx_np(sourceDirectoryFd, sourceName.fileSystemRepresentation,
                          destinationDirectoryFd, candidate.fileSystemRepresentation,
                          RENAME_EXCL) == 0) {
+            if (outCandidateName) {
+                *outCandidateName = candidate;
+            }
             return YES;
         }
         if (errno != EEXIST) {
@@ -724,10 +728,21 @@ static BOOL LCTweakTreeHasNoSymlinks(int directoryFd,
     return YES;
 }
 
+/// Merge journal entries (dictionaries): a moved entry is
+/// @{@"src": components, @"dst": components} relative to the
+/// merge roots; a source directory removed after its contents
+/// merged is @{@"mkdir": components}. On any mid-merge
+/// failure the caller replays the journal in reverse, so a
+/// failed migration leaves every backup where it started
+/// instead of split between the old and new keys (rollback
+/// then picked whichever half held the newest name).
 static BOOL LCTweakMergeDirectoryContents(int sourceDirectoryFd,
                                           int destinationDirectoryFd,
                                           const char *canonicalRoot,
-                                          NSUInteger depth) {
+                                          NSUInteger depth,
+                                          NSArray<NSString *> *sourcePath,
+                                          NSArray<NSString *> *destinationPath,
+                                          NSMutableArray<NSDictionary *> *journal) {
     if (depth > 128 ||
         !LCTweakFDIsWithinRoot(sourceDirectoryFd, canonicalRoot) ||
         !LCTweakFDIsWithinRoot(destinationDirectoryFd, canonicalRoot)) {
@@ -763,6 +778,10 @@ static BOOL LCTweakMergeDirectoryContents(int sourceDirectoryFd,
         if (!destinationExists) {
             if (renameatx_np(sourceDirectoryFd, entryName,
                              destinationDirectoryFd, entryName, RENAME_EXCL) == 0) {
+                [journal addObject:@{
+                    @"src": [sourcePath arrayByAddingObject:name],
+                    @"dst": [destinationPath arrayByAddingObject:name],
+                }];
                 continue;
             }
             if (errno != EEXIST) {
@@ -805,7 +824,10 @@ static BOOL LCTweakMergeDirectoryContents(int sourceDirectoryFd,
                 currentSource.st_ino == sourceStat.st_ino;
             BOOL merged = sameSourceDirectory &&
                 LCTweakMergeDirectoryContents(sourceChildFd, destinationChildFd,
-                                              canonicalRoot, depth + 1);
+                                              canonicalRoot, depth + 1,
+                                              [sourcePath arrayByAddingObject:name],
+                                              [destinationPath arrayByAddingObject:name],
+                                              journal);
             close(sourceChildFd);
             close(destinationChildFd);
             if (!merged) {
@@ -821,6 +843,9 @@ static BOOL LCTweakMergeDirectoryContents(int sourceDirectoryFd,
                 unlinkat(sourceDirectoryFd, entryName, AT_REMOVEDIR) != 0) {
                 return NO;
             }
+            [journal addObject:@{
+                @"mkdir": [sourcePath arrayByAddingObject:name],
+            }];
             continue;
         }
         struct stat recheckedSource;
@@ -831,13 +856,116 @@ static BOOL LCTweakMergeDirectoryContents(int sourceDirectoryFd,
             recheckedSource.st_ino != sourceStat.st_ino) {
             return NO;
         }
+        NSString *candidateName = nil;
         if (!LCTweakMoveEntryToUniqueCollision(sourceDirectoryFd, name,
                                                destinationDirectoryFd, name,
-                                               canonicalRoot)) {
+                                               canonicalRoot,
+                                               &candidateName)) {
             return NO;
         }
+        [journal addObject:@{
+            @"src": [sourcePath arrayByAddingObject:name],
+            @"dst": [destinationPath
+                arrayByAddingObject:candidateName ?: name],
+        }];
     }
     return YES;
+}
+
+/// Opens the subdirectory named by `components` below `rootFd`
+/// without following symlinks. Empty components dup the root.
+/// Returns an owned descriptor or -1.
+static int LCTweakOpenSubdirectory(int rootFd,
+                                   NSArray<NSString *> *components,
+                                   const char *canonicalRoot) {
+    int fd = dup(rootFd);
+    if (fd < 0) {
+        return -1;
+    }
+    for (NSString *component in components) {
+        if (!LCTweakComponentIsSafeName(component) ||
+            !LCTweakFDIsWithinRoot(fd, canonicalRoot)) {
+            close(fd);
+            return -1;
+        }
+        int nextFd = openat(fd, component.fileSystemRepresentation,
+                            O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
+                                O_CLOEXEC);
+        close(fd);
+        if (nextFd < 0) {
+            return -1;
+        }
+        fd = nextFd;
+    }
+    if (!LCTweakFDIsWithinRoot(fd, canonicalRoot)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/// Replays a merge journal in reverse: removed source
+/// directories are recreated, moved entries rename back
+/// (RENAME_EXCL, never overwriting). Best-effort per entry —
+/// one failure does not strand the rest — and reports
+/// whether everything returned.
+static BOOL LCTweakRollbackMergeJournal(
+        NSArray<NSDictionary *> *journal,
+        int sourceRootFd,
+        int destinationRootFd,
+        const char *canonicalRoot) {
+    BOOL ok = YES;
+    for (NSDictionary *entry in journal.reverseObjectEnumerator) {
+        NSArray<NSString *> *mkdirPath = entry[@"mkdir"];
+        if (mkdirPath.count) {
+            int parentFd = LCTweakOpenSubdirectory(
+                sourceRootFd,
+                [mkdirPath subarrayWithRange:
+                    NSMakeRange(0, mkdirPath.count - 1)],
+                canonicalRoot);
+            if (parentFd < 0) {
+                ok = NO;
+                continue;
+            }
+            const char *leaf =
+                mkdirPath.lastObject.fileSystemRepresentation;
+            if (mkdirat(parentFd, leaf, 0755) != 0 &&
+                errno != EEXIST) {
+                ok = NO;
+            }
+            close(parentFd);
+            continue;
+        }
+        NSArray<NSString *> *src = entry[@"src"];
+        NSArray<NSString *> *dst = entry[@"dst"];
+        if (!src.count || !dst.count) {
+            ok = NO;
+            continue;
+        }
+        int sourceParentFd = LCTweakOpenSubdirectory(
+            sourceRootFd,
+            [src subarrayWithRange:NSMakeRange(0, src.count - 1)],
+            canonicalRoot);
+        int destinationParentFd = LCTweakOpenSubdirectory(
+            destinationRootFd,
+            [dst subarrayWithRange:NSMakeRange(0, dst.count - 1)],
+            canonicalRoot);
+        if (sourceParentFd < 0 || destinationParentFd < 0 ||
+            renameatx_np(destinationParentFd,
+                         dst.lastObject.fileSystemRepresentation,
+                         sourceParentFd,
+                         src.lastObject.fileSystemRepresentation,
+                         RENAME_EXCL) != 0) {
+            ok = NO;
+        }
+        if (sourceParentFd >= 0) {
+            close(sourceParentFd);
+        }
+        if (destinationParentFd >= 0) {
+            close(destinationParentFd);
+        }
+    }
+    return ok;
 }
 
 static BOOL LCTweakRemoveDirectoryContents(int directoryFd,
@@ -1055,8 +1183,18 @@ BOOL LCUpdaterMoveTweakBackups(NSString *backupsRoot,
             recheckOld.st_ino == oldStat.st_ino &&
             LCTweakTreeHasNoSymlinks(oldDirFd, canonicalRoot, 0) &&
             LCTweakTreeHasNoSymlinks(newDirFd, canonicalRoot, 0);
+        NSMutableArray<NSDictionary *> *mergeJournal =
+            [NSMutableArray array];
         BOOL merged = safeTrees &&
-            LCTweakMergeDirectoryContents(oldDirFd, newDirFd, canonicalRoot, 0);
+            LCTweakMergeDirectoryContents(oldDirFd, newDirFd, canonicalRoot, 0,
+                                          @[], @[], mergeJournal);
+        if (!merged && mergeJournal.count) {
+            // Mid-merge failure: put every already-moved backup
+            // back under the old key instead of leaving the set
+            // split (the newest name might sit in either half).
+            (void)LCTweakRollbackMergeJournal(mergeJournal, oldDirFd,
+                                              newDirFd, canonicalRoot);
+        }
         close(oldDirFd);
         close(newDirFd);
         if (merged) {
@@ -1083,7 +1221,7 @@ BOOL LCUpdaterMoveTweakBackups(NSString *backupsRoot,
         goto cleanup;
     }
     result = LCTweakMoveEntryToUniqueCollision(oldParentFd, oldLeaf, newParentFd, newLeaf,
-                                               canonicalRoot);
+                                               canonicalRoot, NULL);
 
 cleanup:
     close(newParentFd);

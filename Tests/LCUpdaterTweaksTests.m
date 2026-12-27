@@ -243,6 +243,67 @@ int main(void) {
                   @"discardCachedUpdateResultsForRelativePath:item.relativePath"),
               "failed check preserves cached update result");
 
+        // --- Batch 5: tweak state ---------------------------
+        // E-M1: replace/deb record carries bound flags onto the
+        // fresh updated source before saving it.
+        NSString *replace = Slice(tweaks,
+            @"- (void)recordReplaceAtRelativePath:",
+            @"- (void)recordPluginSelfUpdateToVersion:");
+        CHECK(Ordered(replace, @"updated.followed = bound.followed;",
+                      @"[self saveSource:updated"),
+              "E-M1 replace record keeps followed/ignored");
+        // E-m5: install record re-reads the bound source under
+        // the lock and records onto it (flags/HEAD current),
+        // never saving the pre-download snapshot whole.
+        NSString *record = Slice(tweaks,
+            @"- (void)recordInstalledSource:",
+            @"/// Registry bookkeeping after a replace");
+        CHECK(Contains(record, @"[[self sharedStateLock] lock];") &&
+              Contains(record, @"[current hasSameIdentityAsSource:source]") &&
+              Contains(record, @"record = current;") &&
+              Contains(record, @"source.followed = current.followed;"),
+              "E-m5 install record preserves current flags");
+        // E-M2: deb twins deduped at prepare, surfaced on the
+        // plan for the duplicate card, refused at install.
+        CHECK(Contains(tweaks, @"LCTweakDebMembersDeduped(extracted,") &&
+              Contains(tweaks, @"plan.duplicateMemberNames =") &&
+              Contains(tweaks,
+                       @"self.duplicateMemberNames.count > 0") &&
+              Count(tweaks, @"duplicateMembers.count") >= 2,
+              "E-M2 deb twins deduped, prompted, install-guarded");
+        CHECK(Contains(tweaks, @"LCTweakDebMemberRootKey") &&
+              Contains(tweaks, @"digits.integerValue < 2"),
+              "E-M2 root key strips extractor -2 suffix only");
+        // E-m3: backup migration failure cancels rename/toggle
+        // (file move rolled back, error surfaced), backups move
+        // before the registry migration.
+        CHECK(Count(tweaks,
+                    @"backups could not be moved, so the change "
+                    @"was cancelled") == 2 &&
+              Count(tweaks, @"Backup migration failed for") == 2,
+              "E-m3 backup migration failure surfaces twice");
+        NSString *rename = Slice(tweaks,
+            @"- (nullable LCUpdaterTweakItem *)renameItem:",
+            @"// Signing (same LCUtils selectors");
+        CHECK(Ordered(rename, @"LCUpdaterMoveTweakBackups",
+                      @"migrateRegistryFromPrefix"),
+              "E-m3 rename moves backups before registry");
+        // E-m4: sidecar capped reads, entries pruned to files
+        // present and count-capped.
+        CHECK(Count(tweaks, @"kLCTweakMaxBackupMetadataBytes") >= 3 &&
+              !Contains(tweaks,
+                        @"dataWithContentsOfFile:sidecar") &&
+              Contains(tweaks, @"while (all.count > 32)"),
+              "E-m4 metadata sidecar capped and pruned");
+        // E-m6: staging leaf truncated to fit NAME_MAX with
+        // the .lcXXXXXX suffix; rename temp likewise.
+        CHECK(Contains(tweaks,
+                       @"LCTweakLeafTruncatedToBytes("
+                       @"relativePath.lastPathComponent,") &&
+              Contains(tweaks, @"255 - 9") &&
+              Contains(tweaks, @"255 - 44"),
+              "E-m6 staging/rename names fit NAME_MAX");
+
         if (failures) {
             fprintf(stderr, "%d Tweaks test(s) failed\n", failures);
             return 1;
