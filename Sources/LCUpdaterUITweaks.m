@@ -483,7 +483,7 @@ static NSSet<NSString *> *LCUpdaterInstalledRecommendedRepos(
                 source.repo.length;
             BOOL bound = githubBound &&
                 [source.repo caseInsensitiveCompare:repo] == NSOrderedSame;
-            if (!bound && !githubBound) {
+            if (!bound && !source) { // any bound source blocks name guess
                 NSString *cleanedName = nil;
                 LCUpdaterTweakDisplayParts(item.displayName,
                                            &cleanedName, nil);

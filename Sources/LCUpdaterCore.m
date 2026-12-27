@@ -627,6 +627,14 @@ static void LCAppUpdaterApplyHideHostTabs(void) {
     BOOL hide = LCUpdaterHideHostTabsEnabled();
     NSUserDefaults *defaults =
         [NSUserDefaults standardUserDefaults];
+    // Never touch the host key unless our switch was ever
+    // on: OFF-by-default must not un-hide tabs the user
+    // hid in host settings (review 2026-12-27).
+    BOOL everOn = [defaults boolForKey:
+        @"LCAppUpdaterHideHostTabsEverOn"];
+    if (!hide && !everOn) {
+        return;
+    }
     NSArray *existing =
         [defaults arrayForKey:LCUpdaterHostHiddenTabsKey];
     NSArray<NSString *> *merged =
@@ -641,9 +649,20 @@ static void LCAppUpdaterApplyHideHostTabs(void) {
 }
 
 void LCUpdaterSetHideHostTabsEnabled(BOOL enabled) {
-    [[NSUserDefaults standardUserDefaults]
-        setBool:enabled forKey:LCUpdaterHideHostTabsKey];
+    NSUserDefaults *defaults =
+        [NSUserDefaults standardUserDefaults];
+    [defaults setBool:enabled forKey:LCUpdaterHideHostTabsKey];
+    if (enabled) {
+        [defaults setBool:YES
+                   forKey:@"LCAppUpdaterHideHostTabsEverOn"];
+    }
     LCAppUpdaterApplyHideHostTabs();
+    if (!enabled) {
+        // One-shot restore done; stop touching host key.
+        [defaults removeObjectForKey:
+            @"LCAppUpdaterHideHostTabsEverOn"];
+        [defaults synchronize];
+    }
 }
 
 static void LCAppUpdaterRegisterHostTab(void) {

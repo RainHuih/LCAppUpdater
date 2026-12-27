@@ -2846,7 +2846,17 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         ? [root stringByAppendingPathComponent:folder] : root;
     BOOL isDir = NO;
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (!fullPath || !root.length ||
+    // Symlink target folder escapes the Tweaks root
+    // (scan rejects these; move must too).
+    BOOL targetSafe = !folder.length ||
+        LCTweakPathHasNoSymlinkComponents(root, folder);
+    // A non-self LCAppUpdater.dylib must not move into
+    // UIAddOns and impersonate the plugin.
+    BOOL fakeSelf = [folder isEqualToString:@"UIAddOns"] &&
+        [item.fileName.lowercaseString
+            isEqualToString:@"lcappupdater.dylib"] &&
+        !item.isSelfPlugin;
+    if (!fullPath || !root.length || !targetSafe || fakeSelf ||
         ![fm fileExistsAtPath:targetDir isDirectory:&isDir] || !isDir) {
         [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
         if (error) {
@@ -2854,8 +2864,16 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
         }
         return nil;
     }
+    NSError *listError = nil;
     NSArray<NSString *> *existing =
-        [fm contentsOfDirectoryAtPath:targetDir error:nil] ?: @[];
+        [fm contentsOfDirectoryAtPath:targetDir error:&listError];
+    if (!existing) {
+        [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
+        if (error) {
+            *error = listError ?: LCTweakError(LCLocalized(@"Tweaks folder not found."));
+        }
+        return nil;
+    }
     if (LCUpdaterTweakMoveNameConflicts(item.fileName, existing)) {
         [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
         if (error) {
@@ -2877,7 +2895,12 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
                                    item.relativePath, newRelativePath, NO)) {
         LCUpdaterLog(@"Backup migration failed for %@ -> %@",
                      item.relativePath, newRelativePath);
-        [fm moveItemAtPath:newPath toPath:fullPath error:nil];
+        NSError *rollbackError = nil;
+        if (![fm moveItemAtPath:newPath toPath:fullPath
+                           error:&rollbackError]) {
+            LCUpdaterLog(@"Move rollback failed %@ -> %@: %@",
+                         newPath, fullPath, rollbackError);
+        }
         [self releaseOperationKeys:@[item.relativePath, newRelativePath]];
         if (error) {
             *error = LCTweakError(LCLocalized(

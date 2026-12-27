@@ -1,7 +1,8 @@
 #import "LCUpdaterTweakMovePolicy.h"
 
 static NSString *LCUpdaterTweakMoveNameKey(NSString *name) {
-    NSString *key = name.lowercaseString ?: @"";
+    NSString *key = (name.precomposedStringWithCanonicalMapping
+        ?: @"").lowercaseString; // NFC: NFD twin must conflict
     if ([key hasSuffix:@".disabled"]) {
         key = [key substringToIndex:key.length - @".disabled".length];
     }

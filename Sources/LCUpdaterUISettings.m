@@ -2152,7 +2152,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // Language / Entry Mode (old LC) or Hide host
         // tabs (new LC): the two never show together.
         section = (row == 0) ? 11
-            : LCUpdaterHostTabAPIPresent() ? 15 : 13;
+            : LCUpdaterHostTabRegistered() ? 15 : 13;
         return [NSIndexPath indexPathForRow:0 inSection:section];
     }
     if (_settingsPage == 3) {
@@ -2246,7 +2246,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (_settingsPage == 4 && _rateLimitText.length)
         return _rateLimitText;
-    if (_settingsPage == 2 && LCUpdaterHostTabAPIPresent())
+    if (_settingsPage == 2 && LCUpdaterHostTabRegistered())
         return LCLocalized(@"Takes effect after restarting LiveContainer.");
     return nil;
 }
