@@ -119,6 +119,12 @@ static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     if (self.headContentLength) {
         dict[@"headContentLength"] = self.headContentLength;
     }
+    if (self.followed) {
+        dict[@"followed"] = @YES;
+    }
+    if (self.ignored) {
+        dict[@"ignored"] = @YES;
+    }
     return dict;
 }
 
@@ -141,6 +147,12 @@ static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     source.headETag = LCTweakStateSafeString(d[@"headETag"]);
     source.headLastModified = LCTweakStateSafeString(d[@"headLastModified"]);
     source.headContentLength = LCTweakStateSafeNumber(d[@"headContentLength"]);
+    id followed = d[@"followed"];
+    source.followed = [followed isKindOfClass:[NSNumber class]] &&
+        [(NSNumber *)followed boolValue];
+    id ignored = d[@"ignored"];
+    source.ignored = [ignored isKindOfClass:[NSNumber class]] &&
+        [(NSNumber *)ignored boolValue];
     return source;
 }
 
@@ -190,6 +202,11 @@ BOOL LCUpdaterPrepareTweakSourceForSave(LCUpdaterTweakSource *source,
     if (!existing) {
         return YES;
     }
+    // Follow/Ignore are per-tweak user intent, not
+    // source identity: editing/re-pointing the source
+    // must not silently drop them.
+    source.followed = existing.followed;
+    source.ignored = existing.ignored;
     if (![source hasSameIdentityAsSource:existing]) {
         [source resetInstalledState];
         return NO;

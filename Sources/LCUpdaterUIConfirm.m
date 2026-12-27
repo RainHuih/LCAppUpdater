@@ -584,21 +584,29 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         return;
     }
     NSAttributedString *notesText = _notesView.attributedText;
+    // Hash the strings, not just their lengths: a
+    // same-length different subtitle/version reused the
+    // cached height and clipped or padded the sheet.
+    // Safe-area bottom joins the key for the same reason
+    // as the card alert (only known once presented).
     NSString *fittingKey = [NSString stringWithFormat:
-        @"%.1f|%@|%lu:%lu|%lu|%lu|%lu|%lu|%lu|%lu|%lu|%lu",
+        @"%.1f|%@|safe%.1f|%lu:%lu|%lu|%lu|%lu|%lu|%lu|%lu|%lu|%lu|%d|%d",
         width,
         self.traitCollection
             .preferredContentSizeCategory ?: @"",
+        self.view.safeAreaInsets.bottom,
         (unsigned long)notesText.string.hash,
         (unsigned long)notesText.length,
-        (unsigned long)self.appName.length,
-        (unsigned long)self.subtitle.length,
-        (unsigned long)self.metaLine.length,
-        (unsigned long)self.ipaInfoLine.length,
-        (unsigned long)self.footnote.length,
-        (unsigned long)self.backupStatus.length,
-        (unsigned long)self.fromVersion.length,
-        (unsigned long)self.toVersion.length];
+        (unsigned long)self.appName.hash,
+        (unsigned long)self.subtitle.hash,
+        (unsigned long)self.metaLine.hash,
+        (unsigned long)self.ipaInfoLine.hash,
+        (unsigned long)self.footnote.hash,
+        (unsigned long)self.backupStatus.hash,
+        (unsigned long)self.fromVersion.hash,
+        (unsigned long)self.toVersion.hash,
+        self.confirmBlocked ? 1 : 0,
+        self.iconImage || self.iconURL ? 1 : 0];
     CGFloat total;
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
@@ -637,8 +645,10 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
             CGSizeMake(width, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        // +12 for the grabber/safe-area the unpresented view doesn't have.
-        total = ceil(fitting.height) + 12;
+        // +12 grabber, + safe-area bottom the unpresented
+        // view doesn't have (buttons anchor to it).
+        total = ceil(fitting.height) + 12 +
+            self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
         _fittingCacheNotesHeight = notesHeight;

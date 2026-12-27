@@ -1007,6 +1007,25 @@ static NSUInteger LCUpdaterBrowseKeysHash(
     _collectionRefresh = [[UIRefreshControl alloc] init];
     [_collectionRefresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     _collectionView.refreshControl = _collectionRefresh;
+    // Three-way keyboard dismissal, same as Tweaks:
+    // drag-scroll (OnDrag), blank-area tap, and Cancel.
+    // Was None, so only the search key resigned and the
+    // keyboard trapped the list.
+    _tableView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    _collectionView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    for (UIScrollView *scrollView in
+         @[_tableView, _collectionView]) {
+        UITapGestureRecognizer *blankTap =
+            [[UITapGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(handleBlankTap:)];
+        blankTap.cancelsTouchesInView = NO;
+        blankTap.delegate = self;
+        [scrollView addGestureRecognizer:blankTap];
+    }
+
     [self.view addSubview:_collectionView];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -3106,8 +3125,19 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
          _browseState.state == LCUpdaterBrowsePresentationStateEmptyAllSources)) {
         _browseState.state = LCUpdaterBrowsePresentationStateLoading;
     }
+    // Partial failure in the All view (some sources
+    // failed, cache serving the rest) also gets the bar
+    // + Retry: before, only a selected failed source
+    // showed it, so All-view users had no retry entry
+    // short of pull-to-refreshing everything.
+    NSString *partialWarning = !selected
+        ? LCUpdaterSourceWarningText(_snapshot, _displayMap)
+        : nil;
     if (_browseState.showsTopErrorBar && selected.errorMessage.length) {
         _errorLabel.text = selected.errorMessage;
+        _errorContainer.hidden = NO;
+    } else if (partialWarning.length) {
+        _errorLabel.text = partialWarning;
         _errorContainer.hidden = NO;
     } else {
         _errorLabel.text = nil;
@@ -3429,9 +3459,51 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
 }
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
     if (searchBar == _embeddedSearchBar) {
+        [searchBar setShowsCancelButton:NO animated:YES];
         LCUpdaterRecordSearchQuery(searchBar.text);
     }
 }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer; (void)otherGestureRecognizer;
+    return YES; // blank tap only resigns, never consumes
+}
+- (void)handleBlankTap:(UITapGestureRecognizer *)tap {
+    if (!_searchBar.isFirstResponder) {
+        return;
+    }
+    UIView *view = tap.view;
+    CGPoint point = [tap locationInView:view];
+    BOOL onRow = NO;
+    if ([view isKindOfClass:[UITableView class]]) {
+        onRow = [(UITableView *)view
+            indexPathForRowAtPoint:point] != nil;
+    } else if ([view isKindOfClass:[UICollectionView class]]) {
+        onRow = [(UICollectionView *)view
+            indexPathForItemAtPoint:point] != nil;
+    }
+    if (!onRow) {
+        [_searchBar resignFirstResponder];
+    }
+}
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
+    if (searchBar == _embeddedSearchBar) {
+        [searchBar setShowsCancelButton:YES animated:YES];
+    }
+}
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    _searchGeneration++;
+    searchBar.text = nil;
+    if (searchBar == _embeddedSearchBar) {
+        [self applyFilter];
+        [searchBar resignFirstResponder];
+    } else if (_search) {
+        _search.active = NO;
+        [self applyFilter];
+    }
+}
+
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     LCUpdaterRecordSearchQuery(searchBar.text);
     if (_search) {
@@ -3579,12 +3651,94 @@ measuredSourceHeadsForCurrentSurfacesWithViewport:(CGFloat)viewport {
     });
 }
 
+/// All-view partial failure: retry only the failed
+/// sources, one at a time (each completion publishes a
+/// fresh snapshot; re-read the failed set from it so a
+/// source that recovered drops out). Bounded by the
+/// failed count captured at entry.
+- (void)retryFailedSources {
+    NSMutableArray<LCSourceStatus *> *failed =
+        [NSMutableArray array];
+    for (LCSourceStatus *status in _sources) {
+        if (status.errorMessage.length) {
+            [failed addObject:status];
+        }
+    }
+    if (!failed.count) {
+        return;
+    }
+    _retrying = YES;
+    NSUInteger generation = ++_retryGeneration;
+    [self applyFilter];
+    [self armRetryWatchdogGeneration:generation
+                           startedAt:[NSDate date]
+                               delay:120];
+    __weak typeof(self) weakSelf = self;
+    __block void (^step)(NSUInteger) = nil;
+    void (^finish)(BOOL) = ^(BOOL ok) {
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_retryGeneration != generation) {
+            return;
+        }
+        controller->_retrying = NO;
+        controller->_retrySourceKey = nil;
+        controller->_retryGeneration++;
+        [controller applyFilter];
+        LCUpdaterNotifyHaptic(ok);
+        LCUpdaterShowToastOnController(controller,
+            ok ? LCLocalized(@"Refreshed")
+               : LCUpdaterSourceWarningText(
+                     controller->_snapshot,
+                     controller->_displayMap) ?:
+                     LCLocalized(@"Refresh failed"),
+            ok ? LCUpdaterToastStyleSuccess
+               : LCUpdaterToastStyleWarning);
+    };
+    step = ^(NSUInteger index) {
+        LCUpdaterBrowseViewController *controller = weakSelf;
+        if (!controller ||
+            controller->_retryGeneration != generation ||
+            !controller->_retrying) {
+            return;
+        }
+        if (index >= failed.count) {
+            BOOL anyFailed = NO;
+            for (LCSourceStatus *status in controller->_sources) {
+                if (status.errorMessage.length) {
+                    anyFailed = YES;
+                    break;
+                }
+            }
+            finish(!anyFailed);
+            return;
+        }
+        LCSourceStatus *status = failed[index];
+        controller->_retrySourceKey =
+            [LCUpdaterSourceKeyForStatus(status) copy];
+        [[LCUpdaterService sharedService]
+            refreshSingleSourceWithStatus:status
+            completion:^(LCUpdaterSnapshot *snapshot) {
+            LCUpdaterBrowseViewController *inner = weakSelf;
+            if (!inner ||
+                inner->_retryGeneration != generation) {
+                return;
+            }
+            [[LCUpdaterUI sharedUI]
+                updateBadgeWithSnapshot:snapshot];
+            [inner applySnapshot:snapshot];
+            step(index + 1);
+        }];
+    };
+    step(0);
+}
 - (void)retrySelectedSource {
     if (_retrying || !_snapshot) {
         return;
     }
     LCSourceStatus *selected = [self selectedSourceStatus];
     if (!selected) {
+        [self retryFailedSources];
         return;
     }
     _retrying = YES;

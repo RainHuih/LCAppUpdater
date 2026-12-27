@@ -128,7 +128,8 @@ static UISwitch *LCUpdaterReuseSwitch(UITableViewCell *cell, BOOL on,
 
 @interface LCUpdaterSourceDetailViewController : UITableViewController
     <UISearchResultsUpdating, UISearchBarDelegate,
-     UISearchControllerDelegate, UITableViewDataSourcePrefetching>
+     UISearchControllerDelegate, UITableViewDataSourcePrefetching,
+     UIGestureRecognizerDelegate>
 - (instancetype)initWithStatus:(LCSourceStatus *)status repo:(LCGitHubRepo * _Nullable)repo;
 @end
 
@@ -1571,6 +1572,18 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     self.navigationItem.searchController = _search;
     self.navigationItem.hidesSearchBarWhenScrolling = NO;
     self.definesPresentationContext = YES;
+    // Three-way keyboard dismissal, same as Tweaks:
+    // drag-scroll, blank-area tap, Cancel (system button
+    // + delegate below clears the query).
+    self.tableView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    UITapGestureRecognizer *blankTap =
+        [[UITapGestureRecognizer alloc]
+            initWithTarget:self
+                    action:@selector(handleBlankTap:)];
+    blankTap.cancelsTouchesInView = NO;
+    blankTap.delegate = self;
+    [self.tableView addGestureRecognizer:blankTap];
     [self applySnapshot:[LCUpdaterService sharedService].latestSnapshot];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(snapshotArrived:) name:LCUpdaterSnapshotDidRefreshNotification object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(matchIndexDidBecomeReady:) name:LCUpdaterMatchIndexDidBecomeReadyNotification object:nil];
@@ -2302,9 +2315,32 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                               withRowAnimation:UITableViewRowAnimationNone];
     }
 }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer; (void)otherGestureRecognizer;
+    return YES;
+}
+- (void)handleBlankTap:(UITapGestureRecognizer *)tap {
+    if (!_search.searchBar.isFirstResponder) {
+        return;
+    }
+    CGPoint point = [tap locationInView:self.tableView];
+    if (![self.tableView indexPathForRowAtPoint:point]) {
+        [_search.searchBar resignFirstResponder];
+    }
+}
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    _searchGeneration++;
+    searchBar.text = nil;
+    _search.active = NO;
+    [self rebuildDisplayedApps];
+    [self reloadAfterRebuild];
+}
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     LCUpdaterRecordSearchQuery(searchBar.text);
     LCUpdaterApplySearchSuggestions(_search);
+    [searchBar resignFirstResponder];
 }
 - (void)didDismissSearchController:(UISearchController *)searchController {
     LCUpdaterRecordSearchQuery(searchController.searchBar.text);

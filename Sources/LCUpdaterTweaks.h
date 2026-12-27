@@ -246,6 +246,12 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// The file name is a yyyyMMdd-HHmmss timestamp, so the newest file is
 /// the newest backup.
 - (nullable NSDate *)latestBackupDateForRelativePath:(NSString *)relativePath;
+/// Sidecar metadata for the newest backup (version /
+/// source / date recorded when the backup was made),
+/// nil for backups predating metadata. Keys: version,
+/// source, date (NSDate).
+- (nullable NSDictionary<NSString *, id> *)
+    latestBackupMetadataForRelativePath:(NSString *)relativePath;
 /// Copies the dylib at `destination` aside as a backup (keyed by its path
 /// relative to the Tweaks root, ".disabled" stripped), then prunes older
 /// backups to the last 3. Returns YES when a backup of the current bytes

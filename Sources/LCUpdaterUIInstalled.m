@@ -469,6 +469,25 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     [_collectionRefresh addTarget:self action:@selector(manualRefresh) forControlEvents:UIControlEventValueChanged];
     _collectionView.refreshControl = _collectionRefresh;
     [self.view addSubview:_collectionView];
+    // Three-way keyboard dismissal, same as Tweaks:
+    // drag-scroll (OnDrag), blank-area tap, and Cancel.
+    // Was None, so only the search key resigned and the
+    // keyboard trapped the list.
+    _tableView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    _collectionView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeOnDrag;
+    for (UIScrollView *scrollView in
+         @[_tableView, _collectionView]) {
+        UITapGestureRecognizer *blankTap =
+            [[UITapGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(handleBlankTap:)];
+        blankTap.cancelsTouchesInView = NO;
+        blankTap.delegate = self;
+        [scrollView addGestureRecognizer:blankTap];
+    }
+
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -2094,9 +2113,51 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)searchBarTextDidEndEditing:(UISearchBar *)searchBar {
     if (searchBar == _embeddedSearchBar) {
+        [searchBar setShowsCancelButton:NO animated:YES];
         LCUpdaterRecordSearchQuery(searchBar.text);
     }
 }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    (void)gestureRecognizer; (void)otherGestureRecognizer;
+    return YES; // blank tap only resigns, never consumes
+}
+- (void)handleBlankTap:(UITapGestureRecognizer *)tap {
+    if (!_searchBar.isFirstResponder) {
+        return;
+    }
+    UIView *view = tap.view;
+    CGPoint point = [tap locationInView:view];
+    BOOL onRow = NO;
+    if ([view isKindOfClass:[UITableView class]]) {
+        onRow = [(UITableView *)view
+            indexPathForRowAtPoint:point] != nil;
+    } else if ([view isKindOfClass:[UICollectionView class]]) {
+        onRow = [(UICollectionView *)view
+            indexPathForItemAtPoint:point] != nil;
+    }
+    if (!onRow) {
+        [_searchBar resignFirstResponder];
+    }
+}
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)searchBar {
+    if (searchBar == _embeddedSearchBar) {
+        [searchBar setShowsCancelButton:YES animated:YES];
+    }
+}
+- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
+    _searchGeneration++;
+    searchBar.text = nil;
+    if (searchBar == _embeddedSearchBar) {
+        [self rebuildItemsForSearchAndReload];
+        [searchBar resignFirstResponder];
+    } else if (_search) {
+        _search.active = NO;
+        [self rebuildItemsForSearchAndReload];
+    }
+}
+
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
     LCUpdaterRecordSearchQuery(searchBar.text);
     if (_search) {

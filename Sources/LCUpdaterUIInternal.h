@@ -719,7 +719,7 @@ void LCUpdaterOpenSourceDetail(id<LCUpdaterPageContainer> _Nullable tabs, LCSour
 
 LCGitHubRepo * _Nullable LCUpdaterRepoForStatus(LCSourceStatus * _Nullable status);
 
-@interface LCUpdaterBrowseViewController : UIViewController <UISearchResultsUpdating, UISearchBarDelegate, UISearchControllerDelegate,
+@interface LCUpdaterBrowseViewController : UIViewController <UISearchResultsUpdating, UISearchBarDelegate, UISearchControllerDelegate, UIGestureRecognizerDelegate,
     UITableViewDataSource, UITableViewDelegate,
     UITableViewDataSourcePrefetching,
     UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
@@ -735,7 +735,7 @@ BOOL LCUpdaterHostTitleIsAppList(NSString * _Nullable title);
 BOOL LCUpdaterHostTitleIsSources(NSString * _Nullable title);
 BOOL LCUpdaterHostTitleIsTweaks(NSString * _Nullable title);
 BOOL LCUpdaterHostTitleMatches(NSString * _Nullable title, NSString * _Nullable key, NSString * _Nullable fallback);
-@interface LCUpdaterInstalledViewController : UIViewController <UISearchResultsUpdating, UISearchBarDelegate, UISearchControllerDelegate,
+@interface LCUpdaterInstalledViewController : UIViewController <UISearchResultsUpdating, UISearchBarDelegate, UISearchControllerDelegate, UIGestureRecognizerDelegate,
     UITableViewDataSource, UITableViewDelegate,
     UITableViewDataSourcePrefetching,
     UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,

@@ -4287,14 +4287,31 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             dispatch_get_global_queue(
                 QOS_CLASS_USER_INITIATED, 0), ^{
             [[LCUpdaterService sharedService] setGitHubAccount:nil];
-            [[LCUpdaterService sharedService]
-                setGitHubToken:nil allowPlaintext:NO];
+            NSInteger clearResult =
+                [[LCUpdaterService sharedService]
+                    setGitHubToken:nil allowPlaintext:NO];
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCUpdaterTokenViewController *page = weakSelf;
                 if (!page) { return; }
                 [page invalidateEntrySummariesCache];
-                page->_githubVerifyMessage = nil;
                 page->_rateLimitText = nil;
+                if (clearResult ==
+                    LCUpdaterTokenWriteClearFailed) {
+                    // The Keychain copy survived the clear
+                    // (tombstone prevents resurrection and the
+                    // delete retries on read): say so instead
+                    // of reporting a clean clear.
+                    page->_githubVerifyMessage = LCLocalized(
+                        @"The saved token could not be removed "
+                        @"from the Keychain. It will not be used, "
+                        @"and removal will be retried.");
+                    [page.tableView reloadData];
+                    LCUpdaterShowToastOnController(
+                        page, page->_githubVerifyMessage,
+                        LCUpdaterToastStyleWarning);
+                    return;
+                }
+                page->_githubVerifyMessage = nil;
                 [page.tableView reloadData];
                 LCUpdaterShowToastOnController(page,
                     LCLocalized(@"Credentials cleared"),

@@ -148,7 +148,8 @@ BOOL LCUpdaterTranslationAPIKeyHasStored(void);
 /// capture, and a defaults change mid-read retries (then
 /// reports incomplete). Shape:
 /// @{enabled, provider, baseURL?, incomplete,
-///   providers: {provider: {apiKey?, model?, hasStored}}}
+///   providers: {provider: {apiKey?, model?, hasStored,
+///                           storedKeyHash?}}}
 /// apiKey follows the same origin gate as
 /// LCUpdaterTranslationAPIKeyRead for that provider;
 /// hasStored is per-provider storage only (legacy
@@ -156,7 +157,11 @@ BOOL LCUpdaterTranslationAPIKeyHasStored(void);
 /// not count for any provider, or the snapshot would be
 /// permanently incomplete); incomplete mirrors the sync
 /// collect rule (a stored but unreadable key, or a selected
-/// provider this build does not know). Model/baseURL are the raw stored
+/// provider this build does not know). storedKeyHash hashes
+/// the authoritative stored key regardless of its origin
+/// binding (hash only, never the key), so sync can tell a
+/// key rotation made while the layer was unreadable from a
+/// mere origin recovery of the same key. Model/baseURL are the raw stored
 /// strings, exactly as sync collect read them.
 NSDictionary *LCUpdaterTranslationSyncSnapshot(void);
 

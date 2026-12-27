@@ -167,6 +167,34 @@ void LCUpdaterRegisterTabCapsuleView(UIView *view) {
 /// switch (value kept, toast must not move). Clear:
 /// dealloc / dismiss / remove / modal, publisher-checked
 /// so a sibling container's publish survives.
+/// Publisher really on screen: no hidden/faded ancestor,
+/// no presented controller anywhere up the chain (a host
+/// sheet over the container leaves the container's own
+/// presentedViewController nil, so the old check
+/// republished under the sheet), foreground scene.
+static BOOL LCUpdaterCapsulePublisherVisible(
+        UIViewController *publisher) {
+    if (!publisher.isViewLoaded || !publisher.view.window ||
+        publisher.view.window.windowScene.activationState ==
+            UISceneActivationStateBackground) {
+        return NO;
+    }
+    for (UIView *view = publisher.view; view;
+         view = view.superview) {
+        if (view.hidden || view.alpha <= 0.01) {
+            return NO;
+        }
+    }
+    for (UIViewController *vc = publisher; vc;
+         vc = vc.parentViewController) {
+        if (vc.isBeingDismissed ||
+            (vc.presentedViewController &&
+             !vc.presentedViewController.isBeingDismissed)) {
+            return NO;
+        }
+    }
+    return YES;
+}
 static void LCUpdaterPublishCapsuleTopWindowY(
     id publisher, CGFloat topWindowY, CGFloat overlap,
     CGRect containerFrameInWindow, CGRect capsuleFrame,
@@ -471,9 +499,13 @@ static NSString *LCUpdaterTabCapsuleSymbolName(NSUInteger index,
 static UIImage *LCUpdaterTabCapsuleIconImage(
     NSUInteger index, BOOL selected, UIImage *fallback,
     UITraitCollection *traits) {
+    CGFloat iconSize = [[UIFontMetrics
+        metricsForTextStyle:UIFontTextStyleBody]
+        scaledValueForValue:19
+        compatibleWithTraitCollection:traits];
     UIImageSymbolConfiguration *config =
         [UIImageSymbolConfiguration
-            configurationWithPointSize:19
+            configurationWithPointSize:MIN(iconSize, 26)
                                 weight:UIImageSymbolWeightSemibold];
     // Filled variants in both states, like the host tab
     // bar's solid glyphs; the thin outline icons read as a
@@ -518,9 +550,11 @@ static UIImage *LCUpdaterTabCapsuleSelectedImage(
     if (!icon || title.length == 0) {
         return icon;
     }
-    UIFont *font =
-        [UIFont systemFontOfSize:13
-                          weight:UIFontWeightSemibold];
+    UIFont *font = [[UIFontMetrics
+        metricsForTextStyle:UIFontTextStyleFootnote]
+        scaledFontForFont:[UIFont systemFontOfSize:13
+            weight:UIFontWeightSemibold]
+        compatibleWithTraitCollection:traits];
     NSDictionary *attrs = @{
         NSFontAttributeName : font,
         NSForegroundColorAttributeName :
@@ -1139,7 +1173,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // (modal bar, stale geometry) overwrote the on-screen
     // container's published value that toast/batch use.
     if (self.view.window && !self.view.hidden &&
-        self.view.alpha > 0.01 && !modalOver) {
+        self.view.alpha > 0.01 && !modalOver &&
+        LCUpdaterCapsulePublisherVisible(self)) {
         LCUpdaterPublishedHostBarOverlap = overlap;
     }
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
@@ -1185,7 +1220,8 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // re-anchor modal toasts to the covered capsule.
     if (_tabCapsuleView && _tabCapsuleBottomConstraint &&
         self.view.window && !self.view.hidden &&
-        self.view.alpha > 0.01 && !modalOver) {
+        self.view.alpha > 0.01 && !modalOver &&
+        LCUpdaterCapsulePublisherVisible(self)) {
         CGFloat topInContainer =
             CGRectGetHeight(self.view.bounds) +
             _tabCapsuleBottomConstraint.constant -

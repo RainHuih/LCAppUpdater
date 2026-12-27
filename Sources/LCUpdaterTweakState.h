@@ -20,6 +20,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) NSString *headETag;
 @property (nonatomic, copy, nullable) NSString *headLastModified;
 @property (nonatomic, strong, nullable) NSNumber *headContentLength;
+/// Manage-page Follow/Ignore (parity with app Manage):
+/// ignored updates leave the badge/notification set;
+/// followed updates stay in it even when ignored or
+/// the tweak is disabled (follow wins, like apps).
+@property (nonatomic, assign) BOOL followed;
+@property (nonatomic, assign) BOOL ignored;
 + (instancetype)sourceWithKind:(NSString *)kind;
 - (NSDictionary *)dictionaryValue;
 + (nullable instancetype)fromDictionary:(id)dict;

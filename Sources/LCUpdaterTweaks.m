@@ -3295,9 +3295,14 @@ static NSNumber *LCTweakContentLength(NSString *value) {
         // .disabled form, or the unresolved top-level plugin name):
         // the plugin update is announced separately, never also as
         // a tweak update. Disabled tweaks are excluded too.
+        LCUpdaterTweakSource *boundSource =
+            [self sourceForRelativePath:key];
+        BOOL followed = boundSource.followed;
         if (!info.available || LCUpdaterBadgeKeyIsSelfPlugin(key, own) ||
-            [self pathIsDisabled:key enabledPaths:enabled
-                        disabledPaths:disabled]) {
+            (boundSource.ignored && !followed) ||
+            (!followed &&
+             [self pathIsDisabled:key enabledPaths:enabled
+                         disabledPaths:disabled])) {
             continue;
         }
         NSString *version = info.version ?:
@@ -3316,11 +3321,15 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     for (NSString *identifier in _restoredTweakUpdateIdentifiers ?: @[]) {
         NSString *rest = [identifier substringFromIndex:@"tweak:".length];
         NSString *path = [rest componentsSeparatedByString:@"|"].firstObject ?: @"";
+        LCUpdaterTweakSource *restoredSource =
+            [self sourceForRelativePath:path];
         if (LCUpdaterBadgeKeyIsSelfPlugin(path, own) ||
-            [self pathIsDisabled:path enabledPaths:enabled
-                        disabledPaths:disabled] ||
-            ![enabled containsObject:LCTweakNameKey(path)] ||
-            ![self sourceForRelativePath:path]) {
+            (restoredSource.ignored && !restoredSource.followed) ||
+            (!restoredSource.followed &&
+             ([self pathIsDisabled:path enabledPaths:enabled
+                         disabledPaths:disabled] ||
+              ![enabled containsObject:LCTweakNameKey(path)])) ||
+            !restoredSource) {
             // Disabled, deleted, or source removed since the
             // persisted check: not a live update anymore.
             continue;
@@ -4207,6 +4216,96 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     return [self dateFromBackupFileName:path.lastPathComponent];
 }
 
+/// Backup sidecar: <backupDir>/metadata.json mapping
+/// backup file name -> {version, source, date}. Written
+/// best-effort after a backup publishes (and on the
+/// dedupe hit, where the bytes already exist); a failed
+/// sidecar never fails the backup. Old backups without
+/// an entry read as nil metadata, date-only in the UI.
+- (void)recordBackupMetadataForRelativePath:(NSString *)relativePath
+                                   fileName:(NSString *)fileName {
+    if (!relativePath.length || !fileName.length) {
+        return;
+    }
+    NSString *path = LCUpdaterTweakLatestBackupPath(
+        [self tweakBackupsRootPath], relativePath);
+    NSString *dir = path.stringByDeletingLastPathComponent;
+    if (!dir.length) {
+        return;
+    }
+    LCUpdaterTweakSource *source =
+        [self sourceForRelativePath:relativePath];
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    if (source.installedVersion.length) {
+        entry[@"version"] = source.installedVersion;
+    }
+    NSString *origin = [source.kind isEqualToString:@"github"]
+        ? source.repo : source.urlString;
+    if (origin.length) {
+        entry[@"source"] = origin;
+    }
+    entry[@"date"] = @([[NSDate date]
+        timeIntervalSinceReferenceDate]);
+    NSString *sidecar =
+        [dir stringByAppendingPathComponent:@"metadata.json"];
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    NSData *existing = [NSData dataWithContentsOfFile:sidecar];
+    if (existing.length) {
+        id json = [NSJSONSerialization JSONObjectWithData:existing
+                                                  options:0
+                                                    error:nil];
+        if ([json isKindOfClass:[NSDictionary class]]) {
+            [all addEntriesFromDictionary:json];
+        }
+    }
+    all[fileName] = entry;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:all
+                                                   options:0
+                                                     error:nil];
+    if (data.length) {
+        [data writeToFile:sidecar atomically:YES];
+    }
+}
+- (nullable NSDictionary<NSString *, id> *)
+    latestBackupMetadataForRelativePath:(NSString *)relativePath {
+    NSString *path = LCUpdaterTweakLatestBackupPath(
+        [self tweakBackupsRootPath], relativePath);
+    if (!path.length) {
+        return nil;
+    }
+    NSString *sidecar = [path.stringByDeletingLastPathComponent
+        stringByAppendingPathComponent:@"metadata.json"];
+    NSData *data = [NSData dataWithContentsOfFile:sidecar];
+    if (!data.length) {
+        return nil;
+    }
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:0
+                                                error:nil];
+    if (![json isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    id entry = ((NSDictionary *)json)[path.lastPathComponent];
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return nil;
+    }
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"version", @"source"]) {
+        id value = ((NSDictionary *)entry)[key];
+        if ([value isKindOfClass:[NSString class]] &&
+            [(NSString *)value length]) {
+            out[key] = value;
+        }
+    }
+    id date = ((NSDictionary *)entry)[@"date"];
+    if ([date isKindOfClass:[NSNumber class]]) {
+        out[@"date"] = [NSDate
+            dateWithTimeIntervalSinceReferenceDate:
+                [(NSNumber *)date doubleValue]];
+    }
+    return out.count ? out : nil;
+}
+
 - (NSString *)relativePathForDestination:(NSString *)destination {
     NSString *root = [self tweaksRootPath];
     if (!root.length || !destination.length) {
@@ -4294,6 +4393,10 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
         NSData *current = LCTweakReadFileCapped(destination,
                 (int64_t)latestBackup.length, NO, NO);
         if (current.length && [current isEqualToData:latestBackup]) {
+            NSString *latestPath = LCUpdaterTweakLatestBackupPath(
+                backupsRoot, relativePath);
+            [self recordBackupMetadataForRelativePath:relativePath
+                fileName:latestPath.lastPathComponent];
             return YES;
         }
     }
@@ -4417,6 +4520,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     // backup that had just been created.
     (void)LCUpdaterTweakPruneBackupsExemptingFile(
         backupsRoot, relativePath, 3, publishedName);
+    [self recordBackupMetadataForRelativePath:relativePath
+                                     fileName:publishedName];
     return YES;
 }
 

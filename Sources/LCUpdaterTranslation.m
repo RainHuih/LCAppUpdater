@@ -1707,6 +1707,9 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
                 LCUpdaterTranslationOriginForBaseURL(
                     LCBaseURLForProvider(candidate, storedBase));
             entry[@"provider"] = candidate;
+            if (storeMarker) {
+                entry[@"storeMarker"] = storeMarker;
+            }
             entry[@"store"] =
                 LCUpdaterTranslationAuthoritativeKeyStore(
                     storeMarker, fallback != nil) ?: @"";
@@ -1759,6 +1762,45 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
             if (apiKey.length) {
                 providerEntry[@"apiKey"] = apiKey;
             }
+            // Hash of the authoritative stored key, origin
+            // gate aside: while a key is unreadable (bound to
+            // another origin) sync's incomplete baseline can
+            // only see hasStored, so a rotation entered in
+            // that state read as "untouched" and the cloud
+            // copy's old key overwrote the new one on apply.
+            // The hash distinguishes rotation (hash changes)
+            // from origin recovery of the same key (hash
+            // unchanged) without exposing the key.
+            NSString *storedKey = nil;
+            if ([entry[@"store"] isEqualToString:@"fallback"]) {
+                storedKey = entry[@"fallback"];
+            } else {
+                NSMutableDictionary *query =
+                    LCKeychainQueryForAccount(
+                        LCKeychainAccountForProvider(candidate));
+                query[(__bridge id)kSecReturnData] = @YES;
+                query[(__bridge id)kSecMatchLimit] =
+                    (__bridge id)kSecMatchLimitOne;
+                CFTypeRef result = NULL;
+                OSStatus status = SecItemCopyMatching(
+                    (__bridge CFDictionaryRef)query, &result);
+                if (status == errSecSuccess && result) {
+                    NSData *data = CFBridgingRelease(result);
+                    storedKey = [data isKindOfClass:[NSData class]]
+                        ? LCTrimmed([[NSString alloc]
+                              initWithData:data
+                                  encoding:NSUTF8StringEncoding])
+                        : nil;
+                } else if (result) {
+                    CFRelease(result);
+                }
+            }
+            if (storedKey.length) {
+                providerEntry[@"storedKeyHash"] =
+                    LCUpdaterTranslationCacheKey(
+                        storedKey, candidate, @"sync-stored-key",
+                        @"", @"");
+            }
             if (entry[@"model"]) {
                 providerEntry[@"model"] = entry[@"model"];
             }
@@ -1789,10 +1831,15 @@ NSDictionary *LCUpdaterTranslationSyncSnapshot(void) {
                 NSString *model = [defaults stringForKey:
                     [kModelKeyPrefix
                         stringByAppendingString:candidate]];
+                NSString *storeMarker = LCTrimmed([defaults
+                    stringForKey:
+                        LCKeyStoreKeyForProvider(candidate)]);
                 if (![entry[@"boundOrigin"] ?: @""
                         isEqualToString:boundOrigin ?: @""] ||
                     ![entry[@"fallback"] ?: @""
                         isEqualToString:fallback ?: @""] ||
+                    ![entry[@"storeMarker"] ?: @""
+                        isEqualToString:storeMarker ?: @""] ||
                     ![entry[@"model"] ?: @""
                         isEqualToString:model ?: @""]) {
                     consistent = NO;
