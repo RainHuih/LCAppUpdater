@@ -134,12 +134,12 @@ NSString *_Nullable LCUpdaterRangeUsableETag(
 /// version the probe measured. Chunks are spliced into one
 /// file, so without a validator a resource replaced mid-download
 /// (same total, different bytes) would assemble a corrupt mix
-/// of two versions. The probe must have captured a strong ETag
-/// or a Last-Modified, and the chunk response must repeat it
-/// exactly; a weak probe ETag is ignored (Last-Modified is
-/// consulted instead), and no validator on either side is
-/// never a match. Callers gate the whole range path on this:
-/// no usable probe validator means single-connection, a
+/// of two versions. Only a strong ETag proves it: the probe
+/// must have captured one and the chunk response must repeat
+/// it exactly. Last-Modified never authorizes splicing (one-
+/// second granularity, often unmoved on replacement), and a
+/// weak ETag is no ETag. Callers gate the whole range path
+/// on this: no strong probe ETag means single-connection, a
 /// mismatching chunk means fall back.
 BOOL LCUpdaterRangeValidatorsMatch(NSString *_Nullable probeETag,
                                    NSString *_Nullable probeLastModified,

@@ -18,6 +18,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <fcntl.h>
 #import <mach-o/loader.h>
 #import <stdio.h>
 #import <string.h>
@@ -89,22 +90,14 @@ willPerformHTTPRedirection:(__unused NSHTTPURLResponse *)response
         newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
     // Source-controlled asset URLs must not bounce the
-    // device at the LAN or downgrade cross-host (same
-    // policy as app downloads; global review 2026-12-26).
+    // device at the LAN, downgrade https -> http (the
+    // shared policy refuses every downgrade, same-host
+    // included), or land on a public name resolving into
+    // the LAN (DNS rebinding).
     if (!LCUpdaterHTTPRedirectAllowed(
             response.URL ?: task.originalRequest.URL,
-            request.URL)) {
-        completionHandler(nil);
-        return;
-    }
-    // The shared redirect policy tolerates a same-host
-    // https -> http hop for app downloads (upgraded back by
-    // the archive policy). Tweak/self-update assets get no
-    // such upgrade, and a cleartext hop can swap the dylib
-    // in transit, so refuse every downgrade here.
-    NSURL *fromURL = response.URL ?: task.originalRequest.URL;
-    if ([fromURL.scheme.lowercaseString isEqualToString:@"https"] &&
-        [request.URL.scheme.lowercaseString isEqualToString:@"http"]) {
+            request.URL) ||
+        !LCUpdaterURLHostResolvesOnlyPublic(request.URL)) {
         completionHandler(nil);
         return;
     }
@@ -366,6 +359,29 @@ typedef void (^LCUpdaterParseMachOCallback)(const char *, struct mach_header_64 
 typedef NSString * (*LCUpdaterParseMachOImp)(const char *, bool, LCUpdaterParseMachOCallback);
 typedef void (*LCUpdaterPatchAddRPathImp)(const char *, struct mach_header_64 *);
 
+/// Durability barrier (F_FULLFSYNC where offered) for the
+/// staged replacement and its directory: rename without it
+/// can resurrect the old dylib — or a zero-length new one —
+/// after power loss, with signing already reported done.
+static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
+                                        BOOL isDirectory) {
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC |
+                      (isDirectory ? O_DIRECTORY : 0));
+    if (fd < 0) {
+        return NO;
+    }
+    BOOL ok = NO;
+#if defined(F_FULLFSYNC)
+    ok = fcntl(fd, F_FULLFSYNC) == 0;
+#endif
+    if (!ok) {
+        ok = fsync(fd) == 0;
+    }
+    close(fd);
+    return ok;
+}
+
 static void LCUpdaterTryPatchRPath(NSString *path) {
     LCUpdaterParseMachOImp parse = (LCUpdaterParseMachOImp)dlsym(RTLD_DEFAULT, "LCParseMachO");
     LCUpdaterPatchAddRPathImp patch = (LCUpdaterPatchAddRPathImp)dlsym(RTLD_DEFAULT, "LCPatchAddRPath");
@@ -579,7 +595,7 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
     // _stateLock): two installs racing one file interleave
     // backup/rename/rollback and can restore stale bytes over
     // the newer install or sign a half-replaced file.
-    NSMutableSet<NSString *> *_installDestinations;
+    NSMutableDictionary<NSString *, NSString *> *_installDestinations;
 }
 
 + (instancetype)sharedUpdater {
@@ -749,7 +765,7 @@ static void LCUpdaterSweepStaleRollbacksForDestination(
         _releasePageCache = [NSMutableDictionary dictionary];
         _releasePageWaiters = [NSMutableDictionary dictionary];
         _stateLock = [[NSLock alloc] init];
-        _installDestinations = [NSMutableSet set];
+        _installDestinations = [NSMutableDictionary dictionary];
         [self restorePersistedCheckResult];
         // Crash residue: a replace/sign killed mid-flight
         // leaves a .<UUID>.rollback beside the tweak. Sweep
@@ -1818,27 +1834,65 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 }
 
 /// Claim `destination` for an install, resolving symlinks
-/// exactly once and returning the resolved key the claim is
-/// stored under (nil when already claimed). The caller must
-/// release that exact key: re-resolving at release time
-/// leaked the claim forever when the symlink was repointed
-/// mid-install (release resolved to the new target, the
-/// stored key was never removed, and the destination stayed
-/// "busy" for the life of the process).
-- (NSString *)beginInstallClaimForDestination:(NSString *)destination {
+/// exactly once and returning the resolved path (nil when
+/// already claimed). Ownership is a per-claim token stored
+/// under both the resolved path and the destination's
+/// dev+inode identity: a hardlink alias of the same file
+/// collides on the inode key even though its path differs,
+/// and release removes only entries still carrying this
+/// claim's token — a stale/double release can never drop
+/// a later install's claim on the same destination.
+/// Re-resolving at release time is likewise avoided: the
+/// stored keys are released verbatim, so a symlink
+/// repointed mid-install cannot leak the claim.
+- (NSString *)beginInstallClaimForDestination:(NSString *)destination
+                                        token:(NSString **)outToken {
+    if (outToken) { *outToken = nil; }
     if (!destination.length) { return nil; }
     NSString *key = destination.stringByStandardizingPath
         .stringByResolvingSymlinksInPath;
+    NSMutableArray<NSString *> *keys =
+        [NSMutableArray arrayWithObject:key];
+    struct stat info;
+    if (stat(key.fileSystemRepresentation, &info) == 0 &&
+        S_ISREG(info.st_mode)) {
+        [keys addObject:[NSString stringWithFormat:
+            @"inode:%llu:%llu",
+            (unsigned long long)info.st_dev,
+            (unsigned long long)info.st_ino]];
+    }
+    NSString *token = NSUUID.UUID.UUIDString;
     [_stateLock lock];
-    BOOL busy = [_installDestinations containsObject:key];
-    if (!busy) { [_installDestinations addObject:key]; }
+    BOOL busy = NO;
+    for (NSString *claimKey in keys) {
+        if (_installDestinations[claimKey]) {
+            busy = YES;
+            break;
+        }
+    }
+    if (!busy) {
+        for (NSString *claimKey in keys) {
+            _installDestinations[claimKey] = token;
+        }
+    }
     [_stateLock unlock];
-    return busy ? nil : key;
+    if (busy) { return nil; }
+    if (outToken) { *outToken = token; }
+    return key;
 }
-- (void)endInstallClaim:(NSString *)claimKey {
-    if (!claimKey.length) { return; }
+- (void)endInstallClaim:(NSString *)claimKey
+                  token:(NSString *)token {
+    if (!claimKey.length || !token.length) { return; }
     [_stateLock lock];
-    [_installDestinations removeObject:claimKey];
+    // Only this claim's own entries: path key plus any
+    // inode key carrying the same token.
+    for (NSString *key in
+         _installDestinations.allKeys) {
+        if ([_installDestinations[key]
+                isEqualToString:token]) {
+            [_installDestinations removeObjectForKey:key];
+        }
+    }
     [_stateLock unlock];
 }
 
@@ -1848,15 +1902,17 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
            progress:(void (^)(int64_t, int64_t))progress
          completion:(void (^)(BOOL, NSString *, BOOL))completion {
     __block NSString *installClaim = nil;
+    __block NSString *installClaimToken = nil;
     __block BOOL installReleased = NO;
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
         // done can fire from the download queue and the main
-        // queue; releasing twice could drop a later install's
-        // claim on the same destination.
+        // queue; the token-checked release cannot drop a
+        // later install's claim even if this fires twice.
         @synchronized (self) {
             if (installClaim && !installReleased) {
                 installReleased = YES;
-                [self endInstallClaim:installClaim];
+                [self endInstallClaim:installClaim
+                               token:installClaimToken];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1878,7 +1934,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         done(NO, LCLocalized(@"LCAppUpdater.dylib was not found in Documents/Tweaks. Import it once from the Tweaks page first."), NO);
         return;
     }
-    installClaim = [self beginInstallClaimForDestination:destination];
+    installClaim = [self
+        beginInstallClaimForDestination:destination
+                                 token:&installClaimToken];
     if (!installClaim) {
         done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
         return;
@@ -2140,7 +2198,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         }
         NSString *installedVersion = info.version;
         NSString *successMessage = LCLocalizedFormat(@"Updated to %@ and signed successfully. Restart LiveContainer to apply.", installedVersion.length ? installedVersion : LCLocalized(@"new version"));
-        [strongSelf replaceAndSignFile:fileURL.path destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:^(BOOL ok, NSString *message, BOOL restart) {
+        [strongSelf replaceAndSignFile:fileURL.path expectedSHA256:info.assetSHA256 destination:destination signer:utils signSelector:signSel successMessage:successMessage needsRestart:YES completion:^(BOOL ok, NSString *message, BOOL restart) {
             cleanup();
             if (ok) {
                 [strongSelf->_stateLock lock];
@@ -2173,12 +2231,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
             needsRestart:(BOOL)needsRestart
               completion:(void (^)(BOOL, NSString *, BOOL))completion {
     __block NSString *installClaim = nil;
+    __block NSString *installClaimToken = nil;
     __block BOOL installReleased = YES; // until claim acquired
     void (^done)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *message, BOOL restart) {
         @synchronized (self) {
             if (!installReleased) {
                 installReleased = YES;
-                [self endInstallClaim:installClaim];
+                [self endInstallClaim:installClaim
+                               token:installClaimToken];
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2192,8 +2252,9 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         return;
     }
     if (destination.length) {
-        installClaim =
-            [self beginInstallClaimForDestination:destination];
+        installClaim = [self
+            beginInstallClaimForDestination:destination
+                                     token:&installClaimToken];
         if (!installClaim) {
             done(NO, LCLocalized(@"Another operation is in progress. Please try again later."), NO);
             return;
@@ -2231,13 +2292,14 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 }
 
 - (void)replaceAndSignFile:(NSString *)filePath
+           expectedSHA256:(NSString *)expectedSHA256
                destination:(NSString *)destination
                     signer:(Class)utils
               signSelector:(SEL)signSel
             successMessage:(NSString *)successMessage
               needsRestart:(BOOL)needsRestart
                 completion:(void (^)(BOOL, NSString *, BOOL))completion {
-    [self replaceAndSignData:nil filePath:filePath destination:destination
+    [self replaceAndSignData:nil filePath:filePath expectedSHA256:expectedSHA256 destination:destination
                       signer:utils signSelector:signSel
               successMessage:successMessage needsRestart:needsRestart
                   completion:completion];
@@ -2250,7 +2312,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         successMessage:(NSString *)successMessage
           needsRestart:(BOOL)needsRestart
             completion:(void (^)(BOOL, NSString *, BOOL))completion {
-    [self replaceAndSignData:binary filePath:nil destination:destination
+    [self replaceAndSignData:binary filePath:nil expectedSHA256:nil destination:destination
                       signer:utils signSelector:signSel
               successMessage:successMessage needsRestart:needsRestart
                   completion:completion];
@@ -2258,6 +2320,7 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
 
 - (void)replaceAndSignData:(NSData *)binary
                   filePath:(NSString *)filePath
+           expectedSHA256:(NSString *)expectedSHA256
                destination:(NSString *)destination
                 signer:(Class)utils
           signSelector:(SEL)signSel
@@ -2293,6 +2356,19 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
         // the destination claim excludes a same-file race).
         LCUpdaterSweepStaleRollbacksForDestination(destination);
     }
+    // Destination identity captured once: the rename below
+    // must replace THIS file. A destination swapped for a
+    // symlink or a different inode between claim and rename
+    // (another writer, a hardlink alias install) aborts the
+    // replace instead of forking onto an unclaimed target.
+    struct stat destinationIdentity;
+    memset(&destinationIdentity, 0,
+           sizeof(destinationIdentity));
+    BOOL destinationIdentified =
+        destination.length &&
+        lstat(destination.fileSystemRepresentation,
+              &destinationIdentity) == 0 &&
+        S_ISREG(destinationIdentity.st_mode);
     // The tweak's backups stay protected from storage cleanup for
     // the whole replace/sign duration, not just backup creation.
     [[LCUpdaterTweakManager sharedManager]
@@ -2358,15 +2434,62 @@ static NSArray<NSDictionary *> *LCUpdaterDylibAssetsInReleaseJSON(NSDictionary *
     if (lstat(destination.fileSystemRepresentation, &info) == 0) {
         chmod(temporary.fileSystemRepresentation, info.st_mode & 0777);
     }
+    // TOCTOU: the payload was verified at its download path,
+    // but the copy into `temporary` is what gets renamed.
+    // Re-verify the staged bytes themselves — expected
+    // SHA-256 for a downloaded file, exact bytes for an
+    // in-memory payload — and require a single-link regular
+    // file, so a swap or planted hardlink between verify
+    // and copy cannot substitute the installed code.
+    struct stat temporaryInfo;
+    BOOL stagedVerified =
+        lstat(temporary.fileSystemRepresentation,
+              &temporaryInfo) == 0 &&
+        S_ISREG(temporaryInfo.st_mode) &&
+        temporaryInfo.st_nlink == 1;
+    if (stagedVerified && expectedSHA256.length) {
+        NSString *stagedSHA =
+            LCSHA256HexOfFileAtPath(temporary);
+        stagedVerified = stagedSHA.length &&
+            [stagedSHA caseInsensitiveCompare:
+                expectedSHA256] == NSOrderedSame;
+    } else if (stagedVerified && binary) {
+        NSData *stagedData = [NSData
+            dataWithContentsOfFile:temporary
+                           options:NSDataReadingMappedIfSafe
+                             error:nil];
+        stagedVerified = [stagedData isEqualToData:binary];
+    }
+    if (!stagedVerified) {
+        [fm removeItemAtPath:temporary error:nil];
+        [fm removeItemAtPath:backup error:nil];
+        completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
+        return;
+    }
     // Same rpath patch the import path applies, before validation + rename.
     LCUpdaterTryPatchRPath(temporary);
-    if (!LCUpdaterDataIsMachODylib([NSData dataWithContentsOfFile:temporary options:NSDataReadingMappedIfSafe error:nil]) ||
+    // Destination must still be the claimed inode, and the
+    // staged file durable, immediately before the rename
+    // that publishes it.
+    struct stat destinationNow;
+    memset(&destinationNow, 0, sizeof(destinationNow));
+    BOOL destinationUnchanged = destinationIdentified &&
+        lstat(destination.fileSystemRepresentation,
+              &destinationNow) == 0 &&
+        S_ISREG(destinationNow.st_mode) &&
+        destinationNow.st_dev == destinationIdentity.st_dev &&
+        destinationNow.st_ino == destinationIdentity.st_ino;
+    if (!destinationUnchanged ||
+        !LCUpdaterDataIsMachODylib([NSData dataWithContentsOfFile:temporary options:NSDataReadingMappedIfSafe error:nil]) ||
+        !LCUpdaterSelfUpdateSyncPath(temporary, NO) ||
         rename(temporary.fileSystemRepresentation, destination.fileSystemRepresentation) != 0) {
         [fm removeItemAtPath:temporary error:nil];
         [fm removeItemAtPath:backup error:nil];
         completion(NO, LCLocalized(@"Failed to replace the tweak. The old plugin was not overwritten."), NO);
         return;
     }
+    LCUpdaterSelfUpdateSyncPath(
+        destination.stringByDeletingLastPathComponent, YES);
 
     // Signing timeouts. The soft bound decides the outcome
     // (failure + restore) but must not act on it while the

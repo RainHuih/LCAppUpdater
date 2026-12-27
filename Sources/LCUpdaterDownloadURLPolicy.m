@@ -3,7 +3,9 @@
 
 #import "LCUpdaterDownloadURLPolicy.h"
 #import <arpa/inet.h>
+#import <netdb.h>
 #import <string.h>
+#import <sys/socket.h>
 
 @interface LCUpdaterDownloadURLPolicyResult ()
 @property (nonatomic, assign, readwrite) BOOL allowed;
@@ -615,8 +617,8 @@ BOOL LCUpdaterHTTPRedirectAllowed(NSURL *fromURL,
         return NO;
     }
     if ([fromScheme isEqualToString:@"https"] &&
-        [toScheme isEqualToString:@"http"] && !sameHost) {
-        return NO;
+        [toScheme isEqualToString:@"http"]) {
+        return NO; // downgrade refused, same-host included
     }
     return YES;
 }
@@ -635,4 +637,70 @@ BOOL LCUpdaterIconURLAllowed(NSURL *url) {
         return NO;
     }
     return LCUpdaterIconHostAllowed(absolute.host);
+}
+
+BOOL LCUpdaterURLHostResolvesOnlyPublic(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        return NO;
+    }
+    NSString *host = LCUpdaterRedirectNormalizedHost(url);
+    if (host.length == 0) {
+        return NO;
+    }
+    // IP literals were judged by the host policy already;
+    // non-public names are a configured LAN choice. Only a
+    // public NAME can rebind, so only it is resolved.
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, host.UTF8String, &v4) == 1 ||
+        inet_pton(AF_INET6, host.UTF8String, &v6) == 1 ||
+        !LCUpdaterIconHostAllowed(host)) {
+        return YES;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *answers = NULL;
+    if (getaddrinfo(host.UTF8String, NULL, &hints,
+                    &answers) != 0 ||
+        !answers) {
+        if (answers) { freeaddrinfo(answers); }
+        return NO; // unresolvable public name: fail closed
+    }
+    BOOL onlyPublic = YES;
+    BOOL sawAnswer = NO;
+    for (struct addrinfo *answer = answers; answer;
+         answer = answer->ai_next) {
+        if (answer->ai_family == AF_INET &&
+            answer->ai_addrlen >= sizeof(struct sockaddr_in)) {
+            sawAnswer = YES;
+            const uint8_t *bytes = (const uint8_t *)&(
+                ((struct sockaddr_in *)answer->ai_addr)
+                    ->sin_addr.s_addr);
+            if (!LCUpdaterIconIPv4BytesAllowed(bytes)) {
+                onlyPublic = NO;
+                break;
+            }
+        } else if (answer->ai_family == AF_INET6 &&
+                   answer->ai_addrlen >=
+                       sizeof(struct sockaddr_in6)) {
+            sawAnswer = YES;
+            // Judge the resolved IPv6 by the literal rules
+            // (mapped/NAT64/ULA/link-local/... all covered).
+            char text[INET6_ADDRSTRLEN];
+            const struct in6_addr *addr =
+                &((struct sockaddr_in6 *)answer->ai_addr)
+                     ->sin6_addr;
+            if (!inet_ntop(AF_INET6, addr, text,
+                           sizeof(text)) ||
+                !LCUpdaterIconHostAllowed(
+                    [NSString stringWithUTF8String:text])) {
+                onlyPublic = NO;
+                break;
+            }
+        }
+    }
+    freeaddrinfo(answers);
+    return sawAnswer && onlyPublic;
 }

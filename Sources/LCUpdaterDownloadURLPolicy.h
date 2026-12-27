@@ -87,8 +87,9 @@ FOUNDATION_EXPORT NSURL * _Nullable LCUpdaterSourceRedirectBaseURL(
 /// source cannot point the icon loader
 /// at the device filesystem or the LAN. A public hostname
 /// that resolves to a private address (DNS rebinding) is
-/// not detectable at this layer; redirects are re-checked
-/// against this same policy by the loader.
+/// judged by LCUpdaterURLHostResolvesOnlyPublic below,
+/// which the loaders call before following a redirect to
+/// a public-named host.
 FOUNDATION_EXPORT BOOL LCUpdaterIconURLAllowed(
     NSURL * _Nullable url);
 
@@ -107,14 +108,31 @@ FOUNDATION_EXPORT BOOL LCUpdaterIconURLAllowed(
 ///   service can redirect within itself, but a port change
 ///   on a non-public host is refused (another local
 ///   service is a different target);
-/// - an https -> http downgrade is refused cross-host;
-///   same-host keeps the existing semantics (the host was
-///   already trusted with the request, and download
-///   redirects are upgraded back to https by the archive
-///   policy, loopback same-origin excepted).
+/// - an https -> http downgrade is refused outright,
+///   same-host included: the cleartext hop can be
+///   intercepted and its body swapped, and "upgrade it
+///   back" guesses a URL the server never offered.
 FOUNDATION_EXPORT BOOL LCUpdaterHTTPRedirectAllowed(
     NSURL * _Nullable fromURL,
     NSURL * _Nullable redirectURL);
+
+/// DNS-rebinding guard for a URL whose host is a public
+/// NAME (LCUpdaterIconHostAllowed): resolves the name and
+/// returns YES only when every A/AAAA answer is a public
+/// address under the same rules as IP literals. A name
+/// that fails to resolve, or resolves to any private /
+/// loopback / link-local / reserved address, returns NO
+/// (fail closed). Non-public names and IP literals return
+/// YES without resolving: a configured LAN host is the
+/// user's own choice, and a literal was already judged
+/// by the host policy. Blocking (getaddrinfo): call off
+/// the main queue. Residual: NSURLSession re-resolves at
+/// connect time, so a TTL-0 rebinding between this check
+/// and the connect cannot be pinned away with the public
+/// session API; this closes the steady-state and
+/// redirect-hop cases.
+FOUNDATION_EXPORT BOOL LCUpdaterURLHostResolvesOnlyPublic(
+    NSURL * _Nullable url);
 
 /// YES when a GitHub release asset URL from an API payload may be
 /// fetched: https on github.com / api.github.com /

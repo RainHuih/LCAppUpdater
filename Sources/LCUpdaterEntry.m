@@ -8,6 +8,9 @@
 #import "LCUpdaterUI.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <fcntl.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 static NSString * const LCUpdaterShowFloatingButtonDefaultsKey = @"LCAppUpdaterShowFloatingButton";
 
@@ -99,6 +102,85 @@ BOOL LCUpdaterSourcesOverlayHideTweaksEnabled(void) {
         LCUpdaterEntryModeSourcesOverlayHideTweaks;
 }
 
+/// YES when every component of `path` below `home` is a real
+/// directory (never a symlink): legacy cleanup must not be
+/// redirected through a planted link into deleting an
+/// unrelated tree that happens to carry the legacy names.
+static BOOL LCUpdaterLegacyPathComponentsAreRealDirs(
+    NSString *home, NSString *path) {
+    NSString *prefix = [home stringByAppendingString:@"/"];
+    if (![path hasPrefix:prefix]) {
+        return NO;
+    }
+    NSString *current = home;
+    for (NSString *component in
+         [[path substringFromIndex:prefix.length]
+             componentsSeparatedByString:@"/"]) {
+        if (!component.length ||
+            [component isEqualToString:@"."] ||
+            [component isEqualToString:@".."]) {
+            return NO;
+        }
+        current = [current
+            stringByAppendingPathComponent:component];
+        struct stat info;
+        if (lstat(current.fileSystemRepresentation, &info) != 0 ||
+            !S_ISDIR(info.st_mode)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// YES only when the bundle at `bundlePath` proves it is the
+/// legacy entry app: a real directory whose Info.plist
+/// (regular file, read no-follow, size-capped) declares
+/// exactly the legacy bundle identifier. The folder name
+/// alone proved nothing — a user app that happens to be
+/// named LCAppUpdater.app was deleted on sight.
+static BOOL LCUpdaterLegacyEntryBundleVerified(
+    NSString *home, NSString *bundlePath) {
+    if (!LCUpdaterLegacyPathComponentsAreRealDirs(home,
+                                                  bundlePath)) {
+        return NO;
+    }
+    NSString *plistPath = [bundlePath
+        stringByAppendingPathComponent:@"Info.plist"];
+    int fd = open(plistPath.fileSystemRepresentation,
+                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return NO;
+    }
+    struct stat info;
+    NSData *data = nil;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) &&
+        info.st_size > 0 && info.st_size <= 1024 * 1024) {
+        NSMutableData *buffer =
+            [NSMutableData dataWithLength:(NSUInteger)info.st_size];
+        ssize_t count = read(fd, buffer.mutableBytes,
+                             buffer.length);
+        if (count == (ssize_t)buffer.length) {
+            data = buffer;
+        }
+    }
+    close(fd);
+    id plist = data.length
+        ? [NSPropertyListSerialization
+              propertyListWithData:data
+                           options:NSPropertyListImmutable
+                            format:nil error:nil]
+        : nil;
+    if (![plist isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSString *bundleID =
+        LCSafeString(((NSDictionary *)plist)
+                         [@"CFBundleIdentifier"]);
+    return [bundleID caseInsensitiveCompare:
+                LCUpdaterLegacyEntryBundleIdentifier] ==
+        NSOrderedSame;
+}
+
 void LCUpdaterRemoveLegacyEntryApp(void) {
     NSString *home = LCUpdaterHomePath();
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -106,12 +188,46 @@ void LCUpdaterRemoveLegacyEntryApp(void) {
         stringByAppendingPathComponent:LCUpdaterLegacyEntryFolderName];
     NSString *dataPath = [[home stringByAppendingPathComponent:@"Documents/Data/Application"]
         stringByAppendingPathComponent:LCUpdaterLegacyEntryDataUUID];
-    for (NSString *path in @[bundlePath, dataPath]) {
+    // Identity first: nothing is deleted on a name match
+    // alone. The data folder carries no identity of its
+    // own, so it is removed only alongside a verified
+    // bundle; an orphaned data folder whose bundle is
+    // already gone (or unverifiable) is kept rather than
+    // guessed at.
+    if (!LCUpdaterLegacyEntryBundleVerified(home, bundlePath)) {
+        struct stat info;
+        if (lstat(bundlePath.fileSystemRepresentation,
+                  &info) == 0) {
+            LCUpdaterLog(
+                @"legacy entry cleanup skipped: %@ does not "
+                @"prove bundle id %@",
+                LCUpdaterLegacyEntryFolderName,
+                LCUpdaterLegacyEntryBundleIdentifier);
+        }
+        return;
+    }
+    // Re-verify immediately before each removal and require
+    // real-directory components, so a swap between the
+    // identity check and the delete cannot redirect it.
+    if (LCUpdaterLegacyEntryBundleVerified(home, bundlePath)) {
         NSError *error = nil;
-        if ([fm fileExistsAtPath:path] &&
-            ![fm removeItemAtPath:path error:&error]) {
+        if (![fm removeItemAtPath:bundlePath error:&error]) {
             LCUpdaterLog(@"legacy entry removal failed for %@: %@",
-                         path.lastPathComponent, error.localizedDescription);
+                         bundlePath.lastPathComponent,
+                         error.localizedDescription);
+            return;
+        }
+    }
+    struct stat dataInfo;
+    if (lstat(dataPath.fileSystemRepresentation,
+              &dataInfo) == 0 &&
+        LCUpdaterLegacyPathComponentsAreRealDirs(home,
+                                                 dataPath)) {
+        NSError *error = nil;
+        if (![fm removeItemAtPath:dataPath error:&error]) {
+            LCUpdaterLog(@"legacy entry removal failed for %@: %@",
+                         dataPath.lastPathComponent,
+                         error.localizedDescription);
         }
     }
 }

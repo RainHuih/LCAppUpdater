@@ -22,6 +22,115 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+
+/// Pure engine decisions, Foundation-only and host-tested via
+/// Tests/LCUpdaterSyncTests.m (the engine itself needs UIKit).
+/// What a pending translation purge must do with the merged
+/// entries about to be pushed.
+typedef NS_ENUM(NSInteger, LCUpdaterGistSyncPurgeAction) {
+    /// No purge pending, or the layer is included again.
+    LCUpdaterGistSyncPurgeNone = 0,
+    /// Replace any pre-toggle live translation entry with the
+    /// purge tombstone and push normally (no existing Gist to
+    /// erase history from: the copy is being created).
+    LCUpdaterGistSyncPurgeTombstoneOnly,
+    /// Tombstone as above, but write to a NEW private Gist and
+    /// delete the old one plus duplicates: PATCHing the old
+    /// Gist would keep the pre-purge envelope, API keys
+    /// included, in its revision history.
+    LCUpdaterGistSyncPurgeRotateToNewGist,
+    /// A live translation entry stamped after the toggle means
+    /// the keys were re-added after the purge was requested;
+    /// the purge is superseded and must not delete them.
+    LCUpdaterGistSyncPurgeSuperseded,
+};
+static inline LCUpdaterGistSyncPurgeAction
+LCUpdaterGistSyncPurgeActionFor(BOOL purgePending,
+                                BOOL translationIncluded,
+                                BOOL hasLiveTranslationEntry,
+                                long long liveEntryStamp,
+                                long long purgeAt,
+                                BOOL hasExistingGist,
+                                BOOL currentGistAlreadyPurgedCopy) {
+    if (!purgePending || translationIncluded) {
+        return LCUpdaterGistSyncPurgeNone;
+    }
+    if (hasLiveTranslationEntry && liveEntryStamp > purgeAt) {
+        return LCUpdaterGistSyncPurgeSuperseded;
+    }
+    if (hasExistingGist && !currentGistAlreadyPurgedCopy) {
+        return LCUpdaterGistSyncPurgeRotateToNewGist;
+    }
+    return LCUpdaterGistSyncPurgeTombstoneOnly;
+}
+
+/// Whether this device has synced before, from any surviving
+/// evidence. An empty meta store alone must not read as
+/// "never synced": meta can be legitimately empty (empty
+/// configuration) or lost, and either way treating the device
+/// as a first join defers genuine local edits to epoch 1 and
+/// skips the account-change confirmation on create.
+static inline BOOL LCUpdaterGistSyncHasSyncedBefore(
+    BOOL hasGistId, NSUInteger metaCount, BOOL hasLastSyncDate,
+    BOOL metaEstablished) {
+    return hasGistId || metaCount > 0 || hasLastSyncDate ||
+           metaEstablished;
+}
+/// Defer unseen local entries to epoch 1 only on a true first
+/// join (no meta and no evidence of a previous sync).
+static inline BOOL LCUpdaterGistSyncDeferUnseenForJoin(
+    NSUInteger metaCount, BOOL hasSyncedBefore) {
+    return metaCount == 0 && !hasSyncedBefore;
+}
+
+/// Duplicate-copy discovery is throttled: listing every Gist
+/// on every sync round is wasteful, but never listing while a
+/// stored id exists means duplicates (including public
+/// copies) created elsewhere are never discovered at all.
+static inline BOOL LCUpdaterGistSyncDuplicateCheckDue(
+    double lastCheckAt, double now, double interval) {
+    return lastCheckAt <= 0 || now < lastCheckAt ||
+           now - lastCheckAt >= interval;
+}
+
+/// Whether disable-with-delete may delete the listed sync
+/// copies. When the stored copy is not among them and cannot
+/// be proven gone from this account, the token may belong to
+/// a different account and the listed copies are another
+/// lineage: deleting them would remove the wrong account's
+/// copy while the real one survives. The same applies with
+/// no stored id on a device that synced before.
+static inline BOOL LCUpdaterGistSyncMayDeleteListedCopies(
+    BOOL hasStoredGistId, BOOL storedGistListed,
+    BOOL storedGistProvenGone, BOOL hasSyncedBefore) {
+    if (storedGistListed) {
+        return YES;
+    }
+    if (hasStoredGistId) {
+        return storedGistProvenGone;
+    }
+    return !hasSyncedBefore;
+}
+
+/// Apply preservation: a local item survives apply unless a
+/// merged entry actually produced a replacement for it
+/// (covered) or a tombstone deletes it. A live entry whose
+/// value apply cannot use (narrowed/malformed) must not
+/// delete the local item by merely naming its key.
+static inline BOOL LCUpdaterGistSyncApplyPreservesLocal(
+    BOOL coveredByAppliedEntry, BOOL tombstoned) {
+    return !coveredByAppliedEntry && !tombstoned;
+}
+
+/// An operation captured before the user turned sync off must
+/// not push after the toggle: disable bumps the generation
+/// synchronously, and in-flight rounds check it before every
+/// push instead of landing after the switch went off.
+static inline BOOL LCUpdaterGistSyncOperationSuperseded(
+    NSUInteger capturedGeneration, NSUInteger currentGeneration) {
+    return capturedGeneration != currentGeneration;
+}
+
 @interface LCUpdaterGistSync : NSObject
 
 + (instancetype)sharedSync;
@@ -33,10 +142,19 @@ NS_ASSUME_NONNULL_BEGIN
 /// Sync translation settings including per-provider API keys.
 /// Default YES. Persisted. Turning it off stops this device
 /// sending/applying the layer AND purges it from the cloud
-/// copy: the next sync round pushes a translation tombstone
-/// stamped at the toggle time (capped like every collect
-/// stamp), so the API keys already in the cloud copy are
-/// removed, not merely stopped. Local keys are kept on this
+/// copy: the next sync round writes the merged non-translation
+/// data (plus a translation tombstone stamped at the toggle
+/// time, capped like every collect stamp) to a NEW private
+/// Gist, verifies it, and only then deletes the old Gist and
+/// every duplicate. PATCHing the old Gist would leave the
+/// previous envelope — API keys included — in its revision
+/// history, still decryptable with the sync password, so a
+/// tombstone PATCH alone never purges anything. If the new
+/// copy cannot be created or verified, the old copy and the
+/// pending purge stay in place for the next round; if the old
+/// copy cannot be deleted, a warning says it may still
+/// contain the removed keys until it is deleted. Local keys
+/// are kept on this
 /// device; another device still including translation keeps
 /// its local keys too and defers to the tombstone until its
 /// translation settings are edited, which re-uploads them.

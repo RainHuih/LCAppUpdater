@@ -5,6 +5,9 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterLogPolicy.h"
+#import <fcntl.h>
+#import <sys/stat.h>
+#import <unistd.h>
 
 static const NSUInteger LCUpdaterLogMaxBytes = 256 * 1024;
 
@@ -85,6 +88,56 @@ static void LCUpdaterLogCloseHandle(void) {
     LCUpdaterLogHandleSize = 0;
 }
 
+/// Open the log file no-follow: a planted symlink at the
+/// log path must never redirect appends (or the export
+/// read) onto another file. A symlink leaf is unlinked
+/// and recreated as a real 0600 file; anything else
+/// non-regular fails closed (nil handle, line dropped).
+static NSFileHandle *LCUpdaterLogOpenHandle(NSString *path,
+                                            BOOL append) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int fd = open(path.fileSystemRepresentation,
+                      (append ? O_WRONLY | O_APPEND : O_RDONLY) |
+                          O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+                      0600);
+        if (fd >= 0) {
+            struct stat info;
+            if (fstat(fd, &info) == 0 &&
+                S_ISREG(info.st_mode)) {
+                return [[NSFileHandle alloc]
+                    initWithFileDescriptor:fd
+                           closeOnDealloc:YES];
+            }
+            close(fd);
+            return nil;
+        }
+        struct stat info;
+        if (attempt == 0 &&
+            lstat(path.fileSystemRepresentation, &info) == 0 &&
+            S_ISLNK(info.st_mode)) {
+            unlink(path.fileSystemRepresentation);
+            continue;
+        }
+        return nil;
+    }
+    return nil;
+}
+
+static NSData *LCUpdaterLogReadData(NSString *path) {
+    NSFileHandle *handle = LCUpdaterLogOpenHandle(path, NO);
+    if (!handle) {
+        return nil;
+    }
+    NSData *data = nil;
+    @try {
+        data = [handle readDataToEndOfFile];
+    } @catch (__unused NSException *exception) {
+        data = nil;
+    }
+    [handle closeFile];
+    return data;
+}
+
 void LCUpdaterLog(NSString *format, ...) {
     if (!format.length) {
         return;
@@ -114,14 +167,8 @@ void LCUpdaterLog(NSString *format, ...) {
         // Only a line that would cross the cap pays the
         // read+trim+rewrite.
         if (!LCUpdaterLogHandle) {
-            if (![[NSFileManager defaultManager]
-                    fileExistsAtPath:url.path]) {
-                [[NSFileManager defaultManager]
-                    createFileAtPath:url.path
-                            contents:nil attributes:nil];
-            }
             LCUpdaterLogHandle =
-                [NSFileHandle fileHandleForWritingAtPath:url.path];
+                LCUpdaterLogOpenHandle(url.path, YES);
             LCUpdaterLogHandleSize = 0;
             if (LCUpdaterLogHandle) {
                 @try {
@@ -145,12 +192,24 @@ void LCUpdaterLog(NSString *format, ...) {
         }
         LCUpdaterLogCloseHandle();
         NSData *existing = LCUpdaterLogDataAfterTrimming(
-            [NSData dataWithContentsOfURL:url],
+            LCUpdaterLogReadData(url.path),
             lineData.length,
             LCUpdaterLogMaxBytes);
         NSMutableData *combined = [NSMutableData dataWithData:existing ?: [NSData data]];
         [combined appendData:lineData];
-        [combined writeToURL:url atomically:YES];
+        // Rewrite through the no-follow fd (truncate +
+        // write), never an atomic path write that a
+        // swapped symlink could redirect.
+        NSFileHandle *rewrite =
+            LCUpdaterLogOpenHandle(url.path, YES);
+        if (rewrite) {
+            @try {
+                [rewrite truncateFileAtOffset:0];
+                [rewrite writeData:combined];
+            } @catch (__unused NSException *exception) {
+            }
+            [rewrite closeFile];
+        }
     });
 }
 
@@ -159,8 +218,8 @@ NSString *LCUpdaterLogContents(void) {
     // export includes every line logged before the call.
     __block NSString *contents = @"";
     dispatch_sync(LCUpdaterLogQueue(), ^{
-        NSData *data = [NSData dataWithContentsOfURL:
-            LCUpdaterLogFileURL()];
+        NSData *data =
+            LCUpdaterLogReadData(LCUpdaterLogFileURL().path);
         if (!data.length) {
             return;
         }
@@ -194,8 +253,8 @@ void LCUpdaterLogContentsAsync(
         return;
     }
     dispatch_async(LCUpdaterLogQueue(), ^{
-        NSData *data = [NSData dataWithContentsOfURL:
-            LCUpdaterLogFileURL()];
+        NSData *data =
+            LCUpdaterLogReadData(LCUpdaterLogFileURL().path);
         NSString *contents = @"";
         if (data.length) {
             contents = [[NSString alloc] initWithData:data

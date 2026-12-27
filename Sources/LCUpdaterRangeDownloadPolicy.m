@@ -249,12 +249,17 @@ BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
         return [LCUpdaterRangeUsableETag(chunkETag)
             isEqualToString:usableProbeETag];
     }
-    NSString *probeLM =
-        LCUpdaterRangeTrimmedValidator(probeLastModified);
-    if (probeLM.length) {
-        return [LCUpdaterRangeTrimmedValidator(chunkLastModified)
-            isEqualToString:probeLM];
-    }
+    // Last-Modified alone never proves one version: it has
+    // one-second granularity and many origins/CDNs do not
+    // move it on replacement, so a same-size swap inside
+    // the same second (or under a pinned mtime) spliced
+    // two versions chunk by chunk. Ranges are only a
+    // speed-up; without a strong ETag the caller must go
+    // single-connection. (probeLastModified /
+    // chunkLastModified stay in the signature for the
+    // stored record, but no longer authorize splicing.)
+    (void)probeLastModified;
+    (void)chunkLastModified;
     return NO;
 }
 
