@@ -204,14 +204,14 @@ static int LCPass(NSString *name) {
     return 0;
 }
 
-// LCExpect and the signed-executable helpers below are only
-// used by the __arm64__ host checks in main; on x86_64 hosts
-// (Intel CI runners) they would be unused-function errors
-// under -Werror.
-#if defined(__arm64__)
 static int LCExpect(BOOL condition, NSString *name) {
     return condition ? LCPass(name) : LCFail(name);
 }
+
+// The signed-executable helpers below are only used by the
+// __arm64__ host checks in main; on x86_64 hosts (Intel CI
+// runners) they would be unused-function errors under -Werror.
+#if defined(__arm64__)
 
 
 static NSString *LCActiveSignedDylibFixturePath(void) {
@@ -454,6 +454,65 @@ int main(void) {
         failures += LCFail(@"fat 65 archs rejected");
     } else {
         failures += LCPass(@"fat 65 archs rejected");
+    }
+    {
+        // rpath patch regression (device 2026-12-27):
+        // LiveContainer LCPatchAddRPath writes LC_RPATH
+        // cmdsize 44/28 (4-aligned); validator must accept
+        // that shape, and our own patch writes 48/32.
+        NSMutableData *hostPatched = LCThinMachO(kCPUTypeARM64, kMHDylib);
+        LCWriteU32(hostPatched, 16, 3);
+        LCWriteU32(hostPatched, 20, 72 + 44 + 28);
+        LCWriteU32(hostPatched, 32 + 72, 0x8000001c);
+        LCWriteU32(hostPatched, 32 + 72 + 4, 44);
+        LCWriteU32(hostPatched, 32 + 72 + 8, 12);
+        memcpy((unsigned char *)hostPatched.mutableBytes + 32 + 72 + 12,
+               "@executable_path/../../Tweaks", 30);
+        LCWriteU32(hostPatched, 32 + 72 + 44, 0x8000001c);
+        LCWriteU32(hostPatched, 32 + 72 + 44 + 4, 28);
+        LCWriteU32(hostPatched, 32 + 72 + 44 + 8, 12);
+        memcpy((unsigned char *)hostPatched.mutableBytes + 32 + 72 + 44 + 12,
+               "@loader_path", 13);
+        failures += LCExpect(LCUpdaterDataIsMachODylib(hostPatched),
+                             @"host 44/28 LC_RPATH chain accepted");
+        // Truncated: segment file range past EOF rejected
+        // even with a well-formed command chain.
+        NSMutableData *truncated = LCThinMachO(kCPUTypeARM64, kMHDylib);
+        LCWriteU32(truncated, 32 + 48, 4096); // filesize lo
+        failures += LCExpect(!LCUpdaterDataIsMachODylib(truncated),
+                             @"segment past EOF (truncated) rejected");
+        // Own patch: file round-trip, idempotent, validator
+        // passes afterwards.
+        NSString *patchPath = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"lc-rpath-%@.dylib",
+                                           NSUUID.UUID.UUIDString]];
+        NSMutableData *thin = LCThinMachO(kCPUTypeARM64, kMHDylib);
+        BOOL wrote = [thin writeToFile:patchPath atomically:NO];
+        BOOL patched = wrote && LCUpdaterPatchRPathsAtPath(patchPath);
+        NSData *after = [NSData dataWithContentsOfFile:patchPath];
+        uint32_t ncmdsAfter = 0, sizeofcmdsAfter = 0;
+        if (after.length >= 32) {
+            memcpy(&ncmdsAfter, (const unsigned char *)after.bytes + 16, 4);
+            memcpy(&sizeofcmdsAfter, (const unsigned char *)after.bytes + 20, 4);
+        }
+        failures += LCExpect(patched && ncmdsAfter == 3 &&
+                                 sizeofcmdsAfter == 72 + 48 + 32 &&
+                                 LCUpdaterDataIsMachODylib(after),
+                             @"own rpath patch 48/32 passes validator");
+        BOOL repatched = LCUpdaterPatchRPathsAtPath(patchPath);
+        NSData *afterTwice = [NSData dataWithContentsOfFile:patchPath];
+        failures += LCExpect(repatched && [afterTwice isEqualToData:after],
+                             @"rpath patch idempotent");
+        // No zero header pad: refuse, file untouched.
+        NSMutableData *noPad = LCThinMachO(kCPUTypeARM64, kMHDylib);
+        ((unsigned char *)noPad.mutableBytes)[32 + 72] = 0xff;
+        [noPad writeToFile:patchPath atomically:NO];
+        failures += LCExpect(!LCUpdaterPatchRPathsAtPath(patchPath) &&
+                                 [[NSData dataWithContentsOfFile:patchPath]
+                                     isEqualToData:noPad],
+                             @"rpath patch without header pad refused");
+        [[NSFileManager defaultManager] removeItemAtPath:patchPath error:nil];
     }
     {
         // Header alone (no load commands) is not a dylib.

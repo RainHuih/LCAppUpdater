@@ -68,8 +68,8 @@ static BOOL LCReadU64(const unsigned char *bytes, NSUInteger length, NSUInteger 
 static const uint32_t kLCSegment64 = 0x19;
 
 /// Well-formed load-command chain: ncmds/sizeofcmds in
-/// bounds, every cmdsize >= 8 and 8-aligned (64-bit
-/// commands), the chain ending exactly at
+/// bounds, every cmdsize >= 8 and 4-aligned, the chain
+/// ending exactly at
 /// header+sizeofcmds. A 32-byte header alone (ncmds=0 or
 /// a chain running off the slice) is not a dylib dyld
 /// could load, whatever its magic/cpu/filetype say.
@@ -98,12 +98,37 @@ static BOOL LCLoadCommandsAreWellFormed(const unsigned char *bytes,
         uint32_t cmdsize = 0;
         if (!LCReadU32(bytes, length, cmdOffset, swap, &cmd) ||
             !LCReadU32(bytes, length, cmdOffset + 4, swap, &cmdsize) ||
-            cmdsize < 8 || (cmdsize & 7u) != 0 ||
+            cmdsize < 8 || (cmdsize & 3u) != 0 ||
             cmdsize > commandsEnd - cmdOffset) {
             return NO;
         }
         if (cmd == kLCSegment64) {
             if (cmdsize < 72) { // sizeof(segment_command_64)
+                return NO;
+            }
+            // Segment file range must lie inside the slice:
+            // a truncated download keeps a valid header and
+            // load-command chain while __LINKEDIT runs past
+            // EOF (dyld: "extends beyond end of file").
+            // 4-alignment (not 8) because LiveContainer's
+            // LCPatchAddRPath writes LC_RPATH cmdsize 44/28;
+            // dyld loads those, so rejecting them broke
+            // self-update rpath-verify on device 2026-12-27
+            // (ncmds 29 sizeofcmds 4616 macho 0).
+            uint32_t fileoffLo = 0, fileoffHi = 0;
+            uint32_t filesizeLo = 0, filesizeHi = 0;
+            if (!LCReadU32(bytes, length, cmdOffset + 40, swap, &fileoffLo) ||
+                !LCReadU32(bytes, length, cmdOffset + 44, swap, &fileoffHi) ||
+                !LCReadU32(bytes, length, cmdOffset + 48, swap, &filesizeLo) ||
+                !LCReadU32(bytes, length, cmdOffset + 52, swap, &filesizeHi)) {
+                return NO;
+            }
+            uint64_t fileoff = swap ? (((uint64_t)fileoffLo << 32) | fileoffHi)
+                                    : (((uint64_t)fileoffHi << 32) | fileoffLo);
+            uint64_t filesize = swap ? (((uint64_t)filesizeLo << 32) | filesizeHi)
+                                     : (((uint64_t)filesizeHi << 32) | filesizeLo);
+            if (filesize > 0 &&
+                (fileoff > length || filesize > (uint64_t)length - fileoff)) {
                 return NO;
             }
             sawSegment = YES;
@@ -316,7 +341,7 @@ static BOOL LCUpdaterSnapshotParsesArm64SliceSignature(const unsigned char *byte
             !LCReadU32(bytes, available, cmdOffset + 4, swap, &cmdsize)) {
             return NO;
         }
-        if (cmdsize < 8 || (cmdsize & 7u) != 0 || cmdsize > commandsEnd - cmdOffset) {
+        if (cmdsize < 8 || (cmdsize & 3u) != 0 || cmdsize > commandsEnd - cmdOffset) {
             return NO;
         }
         if (cmd == kLCCodeSignature) {
@@ -393,6 +418,192 @@ NSUInteger LCUpdaterFindArm64CodeSignatures(NSData *data,
         outSignatures[foundCount++] = signature;
     }
     return foundCount;
+}
+
+
+static const uint32_t kLCRPath = 0x8000001c; // LC_REQ_DYLD | LC_RPATH
+
+/// Insert one 8-aligned LC_RPATH into a thin slice in
+/// `bytes` (mutable, slice at `sliceOffset`, `sliceLength`
+/// bytes) unless already present. Returns 1 patched,
+/// 0 already present, -1 cannot patch (no zero header pad
+/// / malformed chain). LiveContainer's LCPatchAddRPath
+/// writes cmdsize 44/28 (12 + rnd32(len+1,8)); ours is
+/// 48/32 so the chain stays 8-aligned, and existing
+/// rpaths are not duplicated on every update.
+static int LCInsertRPath(unsigned char *bytes, NSUInteger sliceOffset,
+                         NSUInteger sliceLength, const char *rpath) {
+    unsigned char *slice = bytes + sliceOffset;
+    uint32_t magic = 0;
+    memcpy(&magic, slice, 4);
+    if (magic != kMHMagic64 || sliceLength < kMachHeader64Size) {
+        return -1;
+    }
+    uint32_t ncmds = 0, sizeofcmds = 0;
+    memcpy(&ncmds, slice + 16, 4);
+    memcpy(&sizeofcmds, slice + 20, 4);
+    if (ncmds == 0 || ncmds > kMaxLoadCommands ||
+        sizeofcmds < 8 || sizeofcmds > kMaxLoadCommandBytes ||
+        (uint64_t)sizeofcmds > (uint64_t)sliceLength - kMachHeader64Size) {
+        return -1;
+    }
+    uint32_t commandsEnd = kMachHeader64Size + sizeofcmds;
+    uint32_t cmdOffset = kMachHeader64Size;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (cmdOffset > commandsEnd || commandsEnd - cmdOffset < 8) {
+            return -1;
+        }
+        uint32_t cmd = 0, cmdsize = 0;
+        memcpy(&cmd, slice + cmdOffset, 4);
+        memcpy(&cmdsize, slice + cmdOffset + 4, 4);
+        if (cmdsize < 8 || (cmdsize & 3u) != 0 ||
+            cmdsize > commandsEnd - cmdOffset) {
+            return -1;
+        }
+        if (cmd == kLCRPath && cmdsize >= 12) {
+            uint32_t pathOffset = 0;
+            memcpy(&pathOffset, slice + cmdOffset + 8, 4);
+            if (pathOffset >= 12 && pathOffset < cmdsize) {
+                const char *existing = (const char *)slice + cmdOffset + pathOffset;
+                NSUInteger maxLen = cmdsize - pathOffset;
+                if (strnlen(existing, maxLen) == strlen(rpath) &&
+                    strncmp(existing, rpath, maxLen) == 0) {
+                    return 0;
+                }
+            }
+        }
+        cmdOffset += cmdsize;
+    }
+    if (cmdOffset != commandsEnd) {
+        return -1;
+    }
+    uint32_t cmdsize = (uint32_t)((12 + strlen(rpath) + 1 + 7) & ~7u);
+    if ((uint64_t)commandsEnd + cmdsize > sliceLength) {
+        return -1;
+    }
+    // Header pad must be zero; nonzero bytes are section
+    // data the new command would overwrite.
+    for (uint32_t i = 0; i < cmdsize; i++) {
+        if (slice[commandsEnd + i] != 0) {
+            return -1;
+        }
+    }
+    unsigned char *command = slice + commandsEnd;
+    uint32_t pathOffset = 12;
+    memcpy(command, &kLCRPath, 4);
+    memcpy(command + 4, &cmdsize, 4);
+    memcpy(command + 8, &pathOffset, 4);
+    memcpy(command + 12, rpath, strlen(rpath) + 1);
+    ncmds += 1;
+    sizeofcmds += cmdsize;
+    memcpy(slice + 16, &ncmds, 4);
+    memcpy(slice + 20, &sizeofcmds, 4);
+    return 1;
+}
+
+BOOL LCUpdaterPatchRPathsAtPath(NSString *path) {
+    int fd = open(path.fileSystemRepresentation,
+                  O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return NO;
+    }
+    struct stat info;
+    if (fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) ||
+        info.st_size < (off_t)kMachHeader64Size ||
+        info.st_size > (off_t)kMaxDylibBytes) {
+        close(fd);
+        return NO;
+    }
+    NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)info.st_size];
+    unsigned char *bytes = data.mutableBytes;
+    NSUInteger done = 0;
+    while (done < data.length) {
+        ssize_t count = pread(fd, bytes + done, data.length - done, (off_t)done);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            close(fd);
+            return NO;
+        }
+        done += (NSUInteger)count;
+    }
+    // Collect arm64 slice ranges (thin = whole file).
+    uint64_t sliceOffsets[kMaxFatArchs];
+    uint64_t sliceSizes[kMaxFatArchs];
+    NSUInteger sliceCount = 0;
+    uint32_t magic = 0;
+    memcpy(&magic, bytes, 4);
+    if (magic == kMHMagic64) {
+        sliceOffsets[0] = 0;
+        sliceSizes[0] = data.length;
+        sliceCount = 1;
+    } else if (magic == kFatMagic || magic == kFatCigam ||
+               magic == kFatMagic64 || magic == kFatCigam64) {
+        LCFatArch archs[kMaxFatArchs];
+        uint32_t count = LCParseFatArchs(bytes, data.length, magic, archs);
+        for (uint32_t i = 0; i < count; i++) {
+            if (archs[i].cputype == kCPUTypeARM64) {
+                sliceOffsets[sliceCount] = archs[i].offset;
+                sliceSizes[sliceCount] = archs[i].size;
+                sliceCount++;
+            }
+        }
+        if (sliceCount == 0) {
+            close(fd);
+            return NO;
+        }
+    } else {
+        close(fd);
+        return NO;
+    }
+    static const char *kRPaths[] = {
+        "@executable_path/../../Tweaks",
+        "@loader_path",
+    };
+    BOOL changed = NO;
+    for (NSUInteger i = 0; i < sliceCount; i++) {
+        for (NSUInteger j = 0; j < sizeof(kRPaths) / sizeof(kRPaths[0]); j++) {
+            int result = LCInsertRPath(bytes, (NSUInteger)sliceOffsets[i],
+                                       (NSUInteger)sliceSizes[i], kRPaths[j]);
+            if (result < 0) {
+                close(fd);
+                return NO;
+            }
+            changed = changed || result == 1;
+        }
+    }
+    if (!changed) {
+        close(fd);
+        return YES;
+    }
+    // Same inode, header region only: pwrite the whole
+    // buffer would also work but needlessly rewrites MBs.
+    // Slices sit at page offsets; write each slice header
+    // span (commands end + inserted bytes <= pad we
+    // verified, bounded by kMaxLoadCommandBytes).
+    for (NSUInteger i = 0; i < sliceCount; i++) {
+        uint32_t sizeofcmds = 0;
+        memcpy(&sizeofcmds, bytes + sliceOffsets[i] + 20, 4);
+        NSUInteger span = kMachHeader64Size + sizeofcmds;
+        NSUInteger written = 0;
+        while (written < span) {
+            ssize_t count = pwrite(fd, bytes + sliceOffsets[i] + written,
+                                   span - written,
+                                   (off_t)(sliceOffsets[i] + written));
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                close(fd);
+                return NO;
+            }
+            written += (NSUInteger)count;
+        }
+    }
+    BOOL ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
 }
 
 // === LCUpdater portable core begin ===
@@ -785,7 +996,7 @@ static BOOL LCUpdaterSliceSegmentsAreInBounds(const unsigned char *prefix,
         uint32_t cmdsize = 0;
         if (!LCReadU32(prefix, prefixLength, cmdOffset, swap, &cmd) ||
             !LCReadU32(prefix, prefixLength, cmdOffset + 4, swap, &cmdsize) ||
-            cmdsize < 8 || (cmdsize & 7u) != 0 ||
+            cmdsize < 8 || (cmdsize & 3u) != 0 || // host LC_RPATH 44/28, see LCLoadCommandsAreWellFormed
             cmdsize > commandsEnd - cmdOffset) {
             return NO;
         }

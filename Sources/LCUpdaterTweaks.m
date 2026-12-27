@@ -841,42 +841,17 @@ static BOOL LCTweakMachODataIsComplete(NSData *data) {
 }
 
 // ---------------------------------------------------------------------------
-// rpath patch (best-effort)
-// ---------------------------------------------------------------------------
-// Signatures verified against LiveContainer's LCMachOUtils.h:
-//   NSString *LCParseMachO(const char *path, bool readOnly,
-//                          LCParseMachOCallback callback);
-//   void LCPatchAddRPath(const char *path, struct mach_header_64 *header);
-// Both are resolved from the host binary at runtime. If LiveContainer ever
-// stops exporting them, patching is skipped silently — the file still
-// imports and signs; only CydiaSubstrate-linked tweaks might then fail to
-// load, exactly as with a manual import through LC's Tweaks page.
-
-typedef void (^LCTweakParseMachOCallback)(const char *path, struct mach_header_64 *header, int fd, void *filePtr);
-typedef NSString * (*LCTweakParseMachOImp)(const char *, bool, LCTweakParseMachOCallback);
-typedef void (*LCTweakPatchAddRPathImp)(const char *, struct mach_header_64 *);
+// rpath patch (best-effort): own 8-aligned insertion in
+// LCUpdaterMachO.m; see LCUpdaterPatchRPathsAtPath.
 
 static void LCTweakTryPatchRPath(NSString *path) {
-    LCTweakParseMachOImp parse = (LCTweakParseMachOImp)dlsym(RTLD_DEFAULT, "LCParseMachO");
-    LCTweakPatchAddRPathImp patch = (LCTweakPatchAddRPathImp)dlsym(RTLD_DEFAULT, "LCPatchAddRPath");
-    if (!parse || !patch) {
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{
-            LCUpdaterLog(@"Tweak rpath patch unavailable (LCParseMachO/LCPatchAddRPath missing)");
-        });
-        return;
-    }
-    @try {
-        parse(path.fileSystemRepresentation, false, ^(const char *p, struct mach_header_64 *header, __unused int fd, __unused void *filePtr) {
-            if (p && header) {
-                patch(p, header);
-            }
-        });
-    } @catch (NSException *exception) {
-        // Patching is best-effort; never fail an import over it.
-        LCUpdaterLog(@"Tweak rpath patch failed for %@: %@",
-                     path.lastPathComponent,
-                     exception.reason ?: exception.name);
+    // Own 8-aligned insertion (LCUpdaterMachO.m): the host
+    // LCPatchAddRPath writes 44/28-byte LC_RPATH commands
+    // that our validator rejected, failing self-update
+    // rpath-verify on device 2026-12-27.
+    if (!LCUpdaterPatchRPathsAtPath(path)) {
+        LCUpdaterLog(@"Tweak rpath patch skipped for %@: no header pad or not Mach-O",
+                     path.lastPathComponent);
     }
 }
 

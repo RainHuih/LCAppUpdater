@@ -9,6 +9,18 @@ NS_ASSUME_NONNULL_BEGIN
 /// in-bounds arm64 MH_DYLIB slice. HTML/JSON and other Mach-O types return NO.
 BOOL LCUpdaterDataIsMachODylib(NSData *data);
 
+/// Insert @executable_path/../../Tweaks and @loader_path
+/// LC_RPATH commands (8-aligned cmdsize, deduplicated,
+/// zero header pad required) into every arm64 slice of
+/// the dylib at `path`, in place on the same inode.
+/// Replaces LiveContainer's LCPatchAddRPath, whose
+/// 44/28-byte commands are only 4-aligned. YES when the
+/// rpaths are present afterwards (patched or already
+/// there); NO when the file is not a patchable Mach-O
+/// or has no header pad — the file is then untouched
+/// apart from any slice already patched in a fat file.
+BOOL LCUpdaterPatchRPathsAtPath(NSString *path);
+
 typedef struct {
     uint64_t sliceOffset;
     uint32_t signatureOffset;

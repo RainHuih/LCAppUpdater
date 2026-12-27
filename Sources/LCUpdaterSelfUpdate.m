@@ -8,6 +8,7 @@
 #import "LCUpdaterDownloadURLPolicy.h"
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterLog.h"
+#import "LCUpdaterMachO.h"
 #import "LCUpdaterFileHashPolicy.h"
 #import "LCUpdaterUIAddOnsPolicy.h"
 #import "LCUpdaterModel.h"
@@ -371,13 +372,9 @@ static BOOL LCUpdaterResponseIndicatesRateLimit(NSHTTPURLResponse *http, id json
 }
 
 // Best-effort rpath patch for a staged replacement, mirroring the import
-// path in LCUpdaterTweaks.m (same LCParseMachO/LCPatchAddRPath symbols,
-// same NULL guards). Applied to the staged file BEFORE the Mach-O
-// re-validation and the atomic rename, so a broken patch is caught and
-// the old file is never touched.
-typedef void (^LCUpdaterParseMachOCallback)(const char *, struct mach_header_64 *, int, void *);
-typedef NSString * (*LCUpdaterParseMachOImp)(const char *, bool, LCUpdaterParseMachOCallback);
-typedef void (*LCUpdaterPatchAddRPathImp)(const char *, struct mach_header_64 *);
+// path in LCUpdaterTweaks.m. Applied BEFORE Mach-O re-validation and
+// the atomic rename, so a broken patch is caught and the old file is
+// never touched.
 
 /// Durability barrier (F_FULLFSYNC where offered) for the
 /// staged replacement and its directory: rename without it
@@ -414,22 +411,13 @@ static BOOL LCUpdaterSelfUpdateSyncPath(NSString *path,
 }
 
 static void LCUpdaterTryPatchRPath(NSString *path) {
-    LCUpdaterParseMachOImp parse = (LCUpdaterParseMachOImp)dlsym(RTLD_DEFAULT, "LCParseMachO");
-    LCUpdaterPatchAddRPathImp patch = (LCUpdaterPatchAddRPathImp)dlsym(RTLD_DEFAULT, "LCPatchAddRPath");
-    if (!parse || !patch) {
-        return;
-    }
-    @try {
-        parse(path.fileSystemRepresentation, false, ^(const char *p, struct mach_header_64 *header, __unused int fd, __unused void *filePtr) {
-            if (p && header) {
-                patch(p, header);
-            }
-        });
-    } @catch (NSException *exception) {
-        // Patching is best-effort; never fail an update over it,
-        // but do not swallow it silently either.
-        LCUpdaterLog(@"rpath patch raised %@: %@",
-                     exception.name, exception.reason);
+    // Own 8-aligned insertion (LCUpdaterMachO.m): the host
+    // LCPatchAddRPath writes 44/28-byte LC_RPATH commands
+    // that our validator rejected, failing self-update
+    // rpath-verify on device 2026-12-27.
+    if (!LCUpdaterPatchRPathsAtPath(path)) {
+        LCUpdaterLog(@"rpath patch skipped for %@: no header pad or not Mach-O",
+                     path.lastPathComponent);
     }
 }
 
