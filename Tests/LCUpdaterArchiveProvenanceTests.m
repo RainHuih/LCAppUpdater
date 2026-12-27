@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterArchivePolicy.h"
 #import "LCUpdaterArchiveProvenance.h"
 #import "LCUpdaterArchiveStore.h"
@@ -814,6 +815,7 @@ int main(void) {
                         ![store verifyExplicitArchiveAtPath:linkFinal.path
                                                expectedSize:nil expectedSHA256:nil error:nil],
                         @"explicit file verification rejects traversal and symlink paths");
+    [[NSFileManager defaultManager] removeItemAtPath:outsidePath error:nil];
 
     // Altered signed query changes origin identity even with the same tuple/download.
     LCUpdaterArchiveIdentity *identityQueryB =
@@ -1400,6 +1402,41 @@ int main(void) {
                     @"https://user:pass-a@example.com/apps.json?token=<redacted>"],
                 @"App"),
             @"fresh binding marker cannot alias credential source");
+        // Migration contract: legacy spellings == persisted entry,
+        // persisted is idempotent, fresh is deterministic, and the
+        // plural fresh sanitizer hashes markers like the singular.
+        failures += LCCheck(
+            [LCUpdaterNormalizedSourceKey(markerURL)
+                isEqualToString:
+                    LCUpdaterNormalizedPersistedSourceKey(markerURL)] &&
+            [LCUpdaterCanonicalArchiveURLStringFromString(markerURL)
+                isEqualToString:markerURL] &&
+            [LCUpdaterNormalizedPersistedSourceKey(
+                LCUpdaterNormalizedPersistedSourceKey(markerURL))
+                isEqualToString:markerURL] &&
+            [LCUpdaterNormalizedFreshSourceKey(markerURL)
+                isEqualToString:
+                    LCUpdaterNormalizedFreshSourceKey(markerURL)] &&
+            [LCUpdaterSanitizedAppBinding(@{
+                @"kind": @"json", @"url": markerURL,
+                @"appName": @"App"})[@"url"]
+                isEqualToString:markerURL],
+            @"legacy=persisted, persisted idempotent, fresh deterministic");
+        NSDictionary *freshBindings = LCUpdaterSanitizedFreshAppBindings(@{
+            @"Com.Example.App": @{@"kind": @"json", @"url": markerURL,
+                                  @"appName": @"App"},
+            @"bad": @"not-a-dict"});
+        failures += LCCheck(
+            freshBindings.count == 1 &&
+            ![freshBindings[@"com.example.app"][@"url"]
+                isEqualToString:markerURL] &&
+            [LCUpdaterSanitizedAppBindings(@{
+                @"com.example.app": @{@"kind": @"json",
+                                      @"url": markerURL,
+                                      @"appName": @"App"}})
+                [@"com.example.app"][@"url"]
+                isEqualToString:markerURL],
+            @"plural fresh sanitizer hashes marker, persisted keeps it");
         // gh source key charset + https-only derivation.
         failures += LCCheck(
             LCUpdaterGitHubSourceKey(@"owner/repo?token=x") == nil &&
@@ -1515,6 +1552,5 @@ int main(void) {
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:archiveDir error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:outsidePath error:nil];
     return failures == 0 ? 0 : 1;
 }

@@ -652,8 +652,22 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     // Snapshot applies deferred while covered / in a
-    // transition flush now that the page has settled.
-    [self flushPendingSnapshotApply];
+    // transition flush now that the page has settled --
+    // on the next runloop turn, not synchronously inside
+    // the appearance frame (rebuild + reload there landed
+    // in the pop transition's last frames). The flush's
+    // own gates re-check visibility/scroll on arrival.
+    if (_pendingSnapshotApply && !_snapshotApplyScheduled) {
+        _snapshotApplyScheduled = YES;
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterInstalledViewController *controller =
+                weakSelf;
+            if (!controller) { return; }
+            controller->_snapshotApplyScheduled = NO;
+            [controller flushPendingSnapshotApply];
+        });
+    }
 }
 /// Fixed itemSize (Browse parity): every grid item is
 /// the same size, so the per-item delegate made flow
@@ -1148,7 +1162,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)rebuildItems {
     // Synchronous path supersedes any async search rebuild.
-    _rebuildItemsToken++;
+    // Atomic: the background queue reads the token.
+    __atomic_add_fetch(&_rebuildItemsToken, 1,
+                       __ATOMIC_RELAXED);
     _precomputedHashItems = nil;
     [self installRebuild:[self computeRebuildWithSnapshot:_snapshot
         query:_searchBar.text filter:_filter
@@ -1166,7 +1182,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [self reloadContent];
         return;
     }
-    NSUInteger token = ++_rebuildItemsToken;
+    NSUInteger token = __atomic_add_fetch(
+        &_rebuildItemsToken, 1, __ATOMIC_RELAXED);
     LCUpdaterSnapshot *snapshot = _snapshot;
     NSString *query = [_searchBar.text copy];
     LCUpdaterInstalledFilter filter = _filter;
@@ -1176,7 +1193,9 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     dispatch_async(dispatch_get_global_queue(
                        QOS_CLASS_USER_INITIATED, 0), ^{
         LCUpdaterInstalledViewController *queued = weakSelf;
-        if (!queued || queued->_rebuildItemsToken != token) {
+        if (!queued ||
+            __atomic_load_n(&queued->_rebuildItemsToken,
+                            __ATOMIC_RELAXED) != token) {
             return;
         }
         NSDictionary *computed =
@@ -2186,6 +2205,8 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
     }];
 }
 #pragma mark - Item presentation
@@ -2489,7 +2510,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     // churn on the scroll path.
     NSValue *key = [NSValue valueWithNonretainedObject:item];
     NSDictionary *cached = _rowModelCache[key];
-    if (cached &&
+    // The model retains its item (below), so the pointer
+    // key cannot be recycled by a different item while
+    // cached; identity check is the belt to that brace.
+    if (cached && cached[@"item"] == item &&
         [cached[@"ignored"] boolValue] == match.ignored &&
         [cached[@"hasUpdate"] boolValue] == match.hasUpdate &&
         [cached[@"version"] isEqualToString:
@@ -2547,6 +2571,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [accessibleParts addObject:identity.accessibleLabel];
     }
     NSDictionary *model = @{
+        @"item": item,
         @"ignored": @(match.ignored),
         @"hasUpdate": @(match.hasUpdate),
         @"version": installed.version ?: @"",
@@ -2652,7 +2677,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     }
     NSValue *key = [NSValue valueWithNonretainedObject:item];
     NSDictionary *cached = _gridModelCache[key];
-    if (cached &&
+    if (cached && cached[@"item"] == item &&
         [cached[@"ignored"] boolValue] == match.ignored &&
         [cached[@"hasUpdate"] boolValue] == match.hasUpdate &&
         [cached[@"version"] isEqualToString:
@@ -2689,6 +2714,7 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
                                                       installed)
             : (installed.version ?: @"?");
     NSDictionary *model = @{
+        @"item": item,
         @"ignored": @(match.ignored),
         @"hasUpdate": @(match.hasUpdate),
         @"version": installed.version ?: @"",
@@ -2986,6 +3012,12 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     BOOL _pendingHeaderRebuild;
     BOOL _pendingDownloadsRefresh;
     BOOL _coalescedReloadScheduled;
+    /// Blocked-flush 0.4s polls already spent (capped in
+    /// flushCoalescedReload; viewDidAppear / a successful
+    /// flush resets). Uncapped, a covered/modal page
+    /// polled forever.
+    NSUInteger _coalescedFlushPollCount;
+    BOOL _downloadsRetryScheduled;
     BOOL _transitionFlushHooked;
     BOOL _viewAppeared;
     BOOL _hasPainted;
@@ -3141,6 +3173,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     // syncDescriptionTranslation); viewWillAppear / header
     // rebuilds during the push must not start it (#38).
     [self syncDescriptionTranslation];
+    _coalescedFlushPollCount = 0;
     if (_pendingReloadData || _pendingHeaderRebuild ||
         _pendingDownloadsRefresh || _pendingSnapshot) {
         [self scheduleCoalescedReloadData:NO header:NO];
@@ -3194,7 +3227,15 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         return;
     }
     if (![self coalescedReloadCanRun]) {
-        if (_viewAppeared && self.view.window) {
+        // Cap the 0.4s poll (~10s): a page held covered /
+        // modal / dragging past that stops polling; the
+        // pending flags stay set and viewDidAppear (or any
+        // later schedule, whose flush re-checks the gate)
+        // re-arms it. Transition completion below is the
+        // other wakeup and is not capped.
+        if (_viewAppeared && self.view.window &&
+            _coalescedFlushPollCount < 25) {
+            _coalescedFlushPollCount++;
             __weak typeof(self) weakRetry = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.4 * NSEC_PER_SEC)),
@@ -3236,6 +3277,7 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         }
         return;
     }
+    _coalescedFlushPollCount = 0;
     BOOL reloadData = _pendingReloadData;
     BOOL header = _pendingHeaderRebuild;
     BOOL downloads = _pendingDownloadsRefresh;
@@ -3374,22 +3416,50 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [self stageSnapshotForCoalescedApply:note.object];
 }
 
+- (void)scheduleDownloadsRetryAfter:(NSTimeInterval)delay {
+    if (_downloadsRetryScheduled) {
+        return;
+    }
+    _downloadsRetryScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterInstalledManageViewController *controller =
+            weakSelf;
+        if (!controller) { return; }
+        controller->_downloadsRetryScheduled = NO;
+        [controller downloadsChanged:nil];
+    });
+}
 - (void)downloadsChanged:(__unused NSNotification *)note {
     // Progress ticks post several times a second while a download
-    // runs; the rollback archive cannot change until it finishes,
-    // and that transition posts again. Skip while downloading,
-    // off-window, or within the throttle window, and reload only
-    // when the rollback archive actually changed (same guard as
-    // the Storage page).
-    if (!self.isViewLoaded || !self.view.window ||
-        (_lastDownloadsReload &&
-         [[NSDate date] timeIntervalSinceDate:_lastDownloadsReload] <
-             3.0)) {
+    // runs; the rollback archive cannot change until it finishes.
+    // Throttled / still-downloading ticks are not dropped:
+    // a trailing retry re-checks after the throttle window
+    // (the finish transition's own post can land inside the
+    // window or while another download still runs, and the
+    // old early return then stranded a stale rollback row
+    // until the next unrelated change). Off-window parks
+    // the refresh as pending for viewDidAppear's flush.
+    if (!self.isViewLoaded) {
+        return;
+    }
+    if (!self.view.window) {
+        _pendingDownloadsRefresh = YES;
+        return;
+    }
+    NSTimeInterval sinceReload = _lastDownloadsReload
+        ? [[NSDate date] timeIntervalSinceDate:_lastDownloadsReload]
+        : 3.0;
+    if (sinceReload < 3.0) {
+        [self scheduleDownloadsRetryAfter:3.0 - sinceReload + 0.05];
         return;
     }
     for (LCUpdaterAppDownload *download in
          [[LCUpdaterAppDownloadManager sharedManager] allDownloadsCached]) {
         if (download.state == LCUpdaterAppDownloadStateDownloading) {
+            [self scheduleDownloadsRetryAfter:3.0];
             return;
         }
     }
@@ -3479,12 +3549,22 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
                  [controller->_rollbackArchive.version
                      isEqualToString:rollback.version]);
             BOOL sizeWasLoaded = controller->_archivedIPAsLoaded;
+            // A changed size index alone (archive added /
+            // pruned, rollback untouched) must repaint the
+            // header size line; the old gate swapped the
+            // index in silently and left the old size up.
+            BOOL sizeChanged =
+                (controller->_archivedSizeIndex == nil) !=
+                    (sizeIndex == nil) ||
+                (sizeIndex &&
+                 ![controller->_archivedSizeIndex
+                     isEqual:sizeIndex]);
             controller->_rollbackArchive = rollback;
             controller->_archivedIPAsCache = archives;
             controller->_archivedSizeIndex = sizeIndex;
             controller->_archivedIPAsLoaded = YES;
             [controller logManageTiming:@"archive-lookup"];
-            if (!sameRollback || !sizeWasLoaded) {
+            if (!sameRollback || !sizeWasLoaded || sizeChanged) {
                 [controller rebuildSections];
                 [controller scheduleCoalescedReloadData:YES
                                                  header:YES];
@@ -4446,6 +4526,13 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 /// candidate → confirm; several → pick; none → manual entry of a GitHub
 /// repo or JSON source URL.
 - (void)showBindPickerForApp:(LCInstalledApp *)app indexPath:(NSIndexPath *)indexPath {
+    [self showBindPickerForApp:app indexPath:indexPath
+                       attempt:0 coveredRetries:0];
+}
+- (void)showBindPickerForApp:(LCInstalledApp *)app
+                   indexPath:(NSIndexPath *)indexPath
+                     attempt:(NSUInteger)attempt
+              coveredRetries:(NSUInteger)coveredRetries {
     (void)indexPath;
     // Library scan (~8,000 apps, normalized-name per app)
     // + display-map build off-main; picker presents on main.
@@ -4508,10 +4595,34 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         if (!controller || !controller.view.window) {
             return;
         }
-        if (controller->_snapshot != snapshot) {
+        if (!LCUpdaterHostIsVisibleTop(controller) ||
+            controller.presentedViewController ||
+            LCUpdaterHostTransitionCoordinator(controller)) {
+            // Covered by a push/modal/transition: window
+            // alone let the picker push/present over the
+            // covering page. Wait bounded (~9s) for the
+            // page to surface, then drop the stale intent.
+            if (coveredRetries < 20) {
+                // Poll visibility only; rescan once the
+                // page surfaces, not per poll.
+                [controller retryBindPickerForApp:app
+                                          attempt:attempt
+                                   coveredRetries:
+                                       coveredRetries + 1];
+            }
+            return;
+        }
+        if (controller->_snapshot != snapshot && attempt < 2) {
             // Library moved under the scan: rescan fresh
-            // rather than offer stale candidates.
-            [controller showBindPickerForApp:app indexPath:nil];
+            // rather than offer stale candidates -- but
+            // bounded: progressive publishes replace the
+            // snapshot every ~150ms, faster than an
+            // 8000-app scan, so an unbounded rescan never
+            // presented at all. After 2 rescans the scanned
+            // candidates (name/bundle matches) present as-is.
+            [controller showBindPickerForApp:app indexPath:nil
+                                     attempt:attempt + 1
+                              coveredRetries:0];
             return;
         }
         if (candidates.count == 0 && !hasBinding) {
@@ -4536,6 +4647,34 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     });
 }
 
+- (void)retryBindPickerForApp:(LCInstalledApp *)app
+                      attempt:(NSUInteger)attempt
+               coveredRetries:(NSUInteger)coveredRetries {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterInstalledManageViewController *controller =
+            weakSelf;
+        if (!controller || !controller.view.window) {
+            return;
+        }
+        if (!LCUpdaterHostIsVisibleTop(controller) ||
+            controller.presentedViewController ||
+            LCUpdaterHostTransitionCoordinator(controller)) {
+            if (coveredRetries < 20) {
+                [controller retryBindPickerForApp:app
+                                          attempt:attempt
+                                   coveredRetries:
+                                       coveredRetries + 1];
+            }
+            return;
+        }
+        [controller showBindPickerForApp:app indexPath:nil
+                                 attempt:attempt
+                          coveredRetries:0];
+    });
+}
 - (void)confirmBindApp:(LCInstalledApp *)app toSourceApp:(LCSourceApp *)sourceApp {
     NSDictionary<NSString *, LCUpdaterSourceDisplayIdentity *> *displayMap =
         _displayMap ?: LCUpdaterSourceDisplayMap(_snapshot);
@@ -4575,6 +4714,8 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     }
     binding[@"appName"] = sourceApp.name ?: @"";
     [[LCUpdaterService sharedService] saveAppBinding:binding forBundleIdentifier:app.bundleIdentifier];
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(@"Source bound"), LCUpdaterToastStyleSuccess);
     [self refreshAfterSourceChange];
 }
 
@@ -4813,11 +4954,15 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
         @"appName": app.displayName ?: @"",
     };
     [service saveAppBinding:binding forBundleIdentifier:app.bundleIdentifier];
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(@"Source bound"), LCUpdaterToastStyleSuccess);
     [self refreshAfterSourceChange];
 }
 
 - (void)unbindApp:(LCInstalledApp *)app {
     [[LCUpdaterService sharedService] removeAppBindingForBundleIdentifier:app.bundleIdentifier];
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Unbound"),
+                                   LCUpdaterToastStyleSuccess);
     [self refreshAfterSourceChange];
 }
 
@@ -4884,6 +5029,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 @implementation LCUpdaterIgnoredAppsViewController {
     NSArray<NSString *> *_bundleIdentifiers;
     NSDictionary<NSString *, NSDictionary *> *_entries;
+    NSString *_entriesLanguage;
+    BOOL _entriesLoaded;
+    BOOL _pendingEntriesReload;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -4906,8 +5054,42 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [super viewWillAppear:animated];
     [self reloadEntries];
 }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_pendingEntriesReload) {
+        _pendingEntriesReload = NO;
+        [self reloadEntries];
+    }
+}
 - (void)reloadEntries {
-    _entries = [[LCUpdaterService sharedService] ignoredApps];
+    NSDictionary<NSString *, NSDictionary *> *entries =
+        [[LCUpdaterService sharedService] ignoredApps];
+    NSString *language = [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+    // Gate: snapshot notifications + every appearance
+    // used to reloadData unconditionally (covered, mid-
+    // scroll, unchanged). Unchanged entries+language
+    // dedupe; a real change while covered/transitioning/
+    // dragging parks until viewDidAppear.
+    if (_entriesLoaded && [entries isEqual:_entries] &&
+        [language isEqualToString:_entriesLanguage]) {
+        return;
+    }
+    if (_entriesLoaded && self.isViewLoaded &&
+        self.view.window &&
+        (!LCUpdaterHostIsVisibleTop(self) ||
+         LCUpdaterHostTransitionCoordinator(self) ||
+         self.tableView.isDragging ||
+         self.tableView.isDecelerating ||
+         self.tableView.isTracking)) {
+        _pendingEntriesReload = YES;
+        return;
+    }
+    _entries = entries;
+    _entriesLanguage = language;
+    _entriesLoaded = YES;
     _bundleIdentifiers = [_entries.allKeys sortedArrayUsingComparator:
         ^NSComparisonResult(NSString *a, NSString *b) {
             NSString *nameA = _entries[a][@"appName"] ?: a;
@@ -5000,6 +5182,9 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
 @implementation LCUpdaterFollowedAppsViewController {
     NSArray<NSString *> *_bundleIdentifiers;
     NSDictionary<NSString *, NSDictionary *> *_entries;
+    NSString *_entriesLanguage;
+    BOOL _entriesLoaded;
+    BOOL _pendingEntriesReload;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -5022,8 +5207,41 @@ static BOOL LCManageHasDescription(LCAppUpdateMatch *match) {
     [super viewWillAppear:animated];
     [self reloadEntries];
 }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_pendingEntriesReload) {
+        _pendingEntriesReload = NO;
+        [self reloadEntries];
+    }
+}
 - (void)reloadEntries {
-    _entries = [[LCUpdaterService sharedService] followedApps];
+    NSDictionary<NSString *, NSDictionary *> *entries =
+        [[LCUpdaterService sharedService] followedApps];
+    NSString *language = [NSString stringWithFormat:@"%@|%@",
+        [[NSUserDefaults standardUserDefaults]
+            stringForKey:LCUpdaterLanguageDefaultsKey] ?: @"",
+        LCUpdaterUILocale().localeIdentifier ?: @""];
+    // Same gate as Ignored: dedupe unchanged, park a
+    // real change while covered/transitioning/dragging
+    // until viewDidAppear instead of unconditional
+    // reloadData on every snapshot notification.
+    if (_entriesLoaded && [entries isEqual:_entries] &&
+        [language isEqualToString:_entriesLanguage]) {
+        return;
+    }
+    if (_entriesLoaded && self.isViewLoaded &&
+        self.view.window &&
+        (!LCUpdaterHostIsVisibleTop(self) ||
+         LCUpdaterHostTransitionCoordinator(self) ||
+         self.tableView.isDragging ||
+         self.tableView.isDecelerating ||
+         self.tableView.isTracking)) {
+        _pendingEntriesReload = YES;
+        return;
+    }
+    _entries = entries;
+    _entriesLanguage = language;
+    _entriesLoaded = YES;
     _bundleIdentifiers = [_entries.allKeys sortedArrayUsingComparator:
         ^NSComparisonResult(NSString *a, NSString *b) {
             NSString *nameA = _entries[a][@"appName"] ?: a;

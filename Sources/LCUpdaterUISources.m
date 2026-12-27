@@ -86,14 +86,22 @@ static void LCUpdaterConfirmSourceDeletion(UIViewController *host,
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Delete") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
+        BOOL removed = NO;
         if (status.isGitHub) {
             LCGitHubRepo *target = repo ?: LCUpdaterRepoForStatus(status);
             if (target) {
                 [[LCUpdaterService sharedService] removeGitHubRepo:target];
+                removed = YES;
             }
         } else if (status.url) {
             [[LCUpdaterService sharedService] removeJSONSourceURL:status.url];
+            removed = YES;
         }
+        LCUpdaterShowToastOnController(host,
+            removed ? LCLocalized(@"Source deleted")
+                    : LCLocalized(@"This GitHub repository is no longer in the source list. Go back and refresh."),
+            removed ? LCUpdaterToastStyleSuccess
+                    : LCUpdaterToastStyleWarning);
         if (completion) {
             completion();
         }
@@ -138,6 +146,8 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 
 @interface LCUpdaterSourcesViewController : UITableViewController
 - (void)removeSourceFromDisplay:(LCSourceStatus *)status;
+- (void)removeSourcesFromDisplay:
+        (NSArray<LCSourceStatus *> *)statuses;
 @end
 
 @implementation LCUpdaterSourcesViewController {
@@ -165,6 +175,10 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     BOOL _pendingSourcesChanged;
     NSMutableArray<LCSourceStatus *> *_pendingRemovedStatuses;
     BOOL _notificationWorkScheduled;
+    /// GitHub-token presence captured once per reload
+    /// (numberOfSections): row count and cells must agree
+    /// even if the token is set/cleared mid-reload.
+    BOOL _statusTokenConfigured;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -315,9 +329,10 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     NSArray<LCSourceStatus *> *removed =
         [_pendingRemovedStatuses copy];
     [_pendingRemovedStatuses removeAllObjects];
-    for (LCSourceStatus *status in removed) {
-        [self removeSourceFromDisplay:status];
-    }
+    // One batched rebuild for the whole pending set:
+    // per-status removal rebuilt library/matches/display
+    // map + reloadData once per deleted source.
+    [self removeSourcesFromDisplay:removed];
     if (_pendingSourcesChanged) {
         _pendingSourcesChanged = NO;
         [self applySourcesChangedDisplay];
@@ -404,18 +419,25 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     });
 }
 - (void)removeSourceFromDisplay:(LCSourceStatus *)status {
-    if (!_snapshot || !status) {
+    if (status) {
+        [self removeSourcesFromDisplay:@[status]];
+    }
+}
+- (void)removeSourcesFromDisplay:
+        (NSArray<LCSourceStatus *> *)statuses {
+    if (!_snapshot || !statuses.count) {
         return;
     }
     if (![self notificationWorkCanRun]) {
         if (!_pendingRemovedStatuses) {
             _pendingRemovedStatuses = [NSMutableArray array];
         }
-        [_pendingRemovedStatuses addObject:status];
+        [_pendingRemovedStatuses addObjectsFromArray:statuses];
         [self scheduleNotificationWorkFlush];
         return;
     }
-    BOOL (^matches)(LCSourceStatus *) = ^BOOL(LCSourceStatus *item) {
+    BOOL (^matchesOne)(LCSourceStatus *, LCSourceStatus *) =
+        ^BOOL(LCSourceStatus *item, LCSourceStatus *status) {
         if (item.isGitHub || status.isGitHub) {
             return item.isGitHub == status.isGitHub &&
                 [item.gitHubFullName caseInsensitiveCompare:status.gitHubFullName] == NSOrderedSame;
@@ -425,6 +447,12 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         return itemKey.length && statusKey.length
             ? [itemKey isEqualToString:statusKey]
             : [item.url.absoluteString isEqualToString:status.url.absoluteString];
+    };
+    BOOL (^matches)(LCSourceStatus *) = ^BOOL(LCSourceStatus *item) {
+        for (LCSourceStatus *status in statuses) {
+            if (matchesOne(item, status)) { return YES; }
+        }
+        return NO;
     };
     NSMutableArray<LCSourceStatus *> *json = [_snapshot.jsonStatuses mutableCopy] ?: [NSMutableArray array];
     NSMutableArray<LCSourceStatus *> *github = [_snapshot.gitHubStatuses mutableCopy] ?: [NSMutableArray array];
@@ -458,19 +486,27 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         ^BOOL(LCAppUpdateMatch *match) {
         LCSourceApp *app = match.sourceApp;
         if (!app) { return NO; }
-        if (status.isGitHub) {
-            return app.gitHubFullName.length &&
-                [app.gitHubFullName caseInsensitiveCompare:
-                    status.gitHubFullName] == NSOrderedSame;
+        for (LCSourceStatus *status in statuses) {
+            if (status.isGitHub) {
+                if (app.gitHubFullName.length &&
+                    [app.gitHubFullName caseInsensitiveCompare:
+                        status.gitHubFullName] ==
+                        NSOrderedSame) {
+                    return YES;
+                }
+                continue;
+            }
+            NSString *appKey =
+                LCUpdaterCanonicalJSONSourceKey(app.sourceURL.absoluteString);
+            NSString *statusKey =
+                LCUpdaterCanonicalJSONSourceKey(status.url.absoluteString);
+            BOOL hit = appKey.length && statusKey.length
+                ? [appKey isEqualToString:statusKey]
+                : [app.sourceURL.absoluteString
+                      isEqualToString:status.url.absoluteString];
+            if (hit) { return YES; }
         }
-        NSString *appKey =
-            LCUpdaterCanonicalJSONSourceKey(app.sourceURL.absoluteString);
-        NSString *statusKey =
-            LCUpdaterCanonicalJSONSourceKey(status.url.absoluteString);
-        return appKey.length && statusKey.length
-            ? [appKey isEqualToString:statusKey]
-            : [app.sourceURL.absoluteString
-                  isEqualToString:status.url.absoluteString];
+        return NO;
     };
     NSMutableArray<LCAppUpdateMatch *> *updates = [NSMutableArray array];
     for (LCAppUpdateMatch *match in _snapshot.updates ?: @[]) {
@@ -841,9 +877,21 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
     BOOL wasProvisional = _provisionalSnapshot;
     NSString *signature = LCUpdaterSnapshotDisplaySignatureCached(snapshot);
     [self endRefreshingUnlessManualRefreshInFlight];
+    // Token presence feeds the Status row count: refresh
+    // the captured value before dedupe/counts decisions
+    // so a token set/cleared since the last reload is
+    // not deduped or reloadRows-ed away.
+    BOOL tokenConfigured =
+        [[LCUpdaterService sharedService] gitHubToken].length > 0;
+    BOOL tokenChanged = _snapshot &&
+        tokenConfigured != _statusTokenConfigured;
+    _statusTokenConfigured = tokenConfigured;
     if (_snapshot && LCUpdaterSnapshotApplyShouldDedupe(
             wasProvisional, provisional, signature,
             _lastDisplaySignature)) {
+        if (tokenChanged) {
+            [self.tableView reloadData];
+        }
         return;
     }
     _provisionalSnapshot = provisional;
@@ -916,17 +964,25 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
     }];
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     // 0 Status, 1 Batch Import / Export, 2 JSON sources,
     // 3 GitHub repositories (Hui 2026-12-25: batch actions
     // above the source lists, not below them).
+    // Capture token presence here, once per reload: the
+    // Status row count and its cells read this, not the
+    // live token, so a token change mid-reload cannot
+    // desync count vs rows (duplicate/clamped last row).
+    _statusTokenConfigured =
+        [[LCUpdaterService sharedService] gitHubToken].length > 0;
     return 4;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        return [[LCUpdaterService sharedService] gitHubToken].length ? 5 : 6;
+        return _statusTokenConfigured ? 5 : 6;
     }
     if (section == 1) {
         return 3; // Copy, Import, Fallback Source switch
@@ -961,7 +1017,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
         LCUpdaterStyleSettingsCell(cell);
-        NSString *token = [[LCUpdaterService sharedService] gitHubToken];
+        BOOL tokenConfigured = _statusTokenConfigured;
         NSArray<NSArray<NSString *> *> *rows = @[
             @[LCLocalized(@"JSON sources"),
               [NSString stringWithFormat:@"%lu", (unsigned long)_snapshot.jsonStatuses.count]],
@@ -975,7 +1031,7 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
               _snapshot.refreshedAt ? LCShortRelativeAgo(_snapshot.refreshedAt)
                                     : LCLocalized(@"Not refreshed yet")],
         ];
-        if (!token.length) {
+        if (!tokenConfigured) {
             rows = [rows arrayByAddingObject:
                 @[LCLocalized(@"GitHub Token"),
                   LCLocalized(@"Not configured (60 requests/hour)")]];
@@ -1171,9 +1227,26 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
         if (!controller) { completionHandler(NO); return; }
         LCUpdaterLightHaptic();
         [[LCUpdaterService sharedService] refreshSingleSourceWithStatus:status completion:^(LCUpdaterSnapshot *snapshot) {
-            LCUpdaterNotifyHaptic(YES);
             [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
             [controller applySnapshot:snapshot];
+            LCSourceStatus *now = nil;
+            for (LCSourceStatus *st in
+                 [snapshot.jsonStatuses arrayByAddingObjectsFromArray:
+                     snapshot.gitHubStatuses ?: @[]]) {
+                if ((status.url && [st.url isEqual:status.url]) ||
+                    (status.gitHubFullName.length &&
+                     [st.gitHubFullName caseInsensitiveCompare:
+                         status.gitHubFullName] == NSOrderedSame)) {
+                    now = st; break;
+                }
+            }
+            BOOL ok = now && !now.errorMessage.length;
+            LCUpdaterNotifyHaptic(ok);
+            LCUpdaterShowToastOnController(controller,
+                ok ? LCLocalized(@"Refreshed")
+                   : (now.errorMessage ?: LCLocalized(@"Refreshed")),
+                ok ? LCUpdaterToastStyleSuccess
+                   : LCUpdaterToastStyleWarning);
         }];
         completionHandler(YES);
     }];
@@ -1241,6 +1314,9 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
                 handler:^(__unused UIAction *action) {
                     [UIPasteboard generalPasteboard].string = value;
                     LCUpdaterLightHaptic();
+                    LCUpdaterShowToastGlobal(
+                        LCLocalized(@"Copied"),
+                        LCUpdaterToastStyleSuccess);
                 }];
             UIAction *share = [UIAction actionWithTitle:LCLocalized(@"Share")
                 image:[UIImage systemImageNamed:@"square.and.arrow.up"]
@@ -1261,6 +1337,8 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 }
 - (void)fallbackSourceToggled:(UISwitch *)toggle {
     LCUpdaterSetFallbackSourceEnabled(toggle.on);
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -1428,6 +1506,13 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     /// (the cached list already shows exactly this).
     NSString *_renderedDetailSignature;
     NSString *_pendingDetailSignature;
+    /// Language/state the visible cells were last painted
+    /// under (nil until first paint): the async landing
+    /// skip compares against these, not the last rebuild
+    /// inputs -- a superseded rebuild must not launder a
+    /// language/state change into a skip.
+    NSString *_renderedLanguage;
+    NSInteger _renderedStateGeneration;
     // Bind fallback scan in flight (no snapshot yet).
     BOOL _bindScanInFlight;
     NSUInteger _bindScanGeneration;
@@ -1986,7 +2071,19 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     _cellVMBuiltCount = 0;
 }
 - (void)rebuildDisplayedApps {
-    NSUInteger generation = ++_rebuildGeneration;
+    // Atomic: the background queue reads this to abort
+    // superseded rounds while main bumps it.
+    NSUInteger generation = __atomic_add_fetch(
+        &_rebuildGeneration, 1, __ATOMIC_RELAXED);
+    // Inputs the currently rendered list was built under,
+    // captured before overwriting: the async landing skip
+    // below must not skip when only language/state moved
+    // (identity hash + count are blind to both, and the
+    // visible cells still show the old language/state).
+    NSString *previousLanguage = _renderedLanguage;
+    NSInteger previousStateGeneration =
+        _renderedStateGeneration;
+    BOOL hadPreviousInputs = previousLanguage != nil;
     LCSourceStatus *status = _status;
     NSString *query = _search.searchBar.text;
     LCUpdaterBrowseSort sort = _sort;
@@ -2009,6 +2106,9 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                                           query:query sort:sort];
         [self installDisplayedApps:apps
                               hash:LCUpdaterDisplayedAppsHash(apps)];
+        _renderedLanguage = _lastRebuildLanguage;
+        _renderedStateGeneration =
+            (NSInteger)_lastRebuildStateGeneration;
         return;
     }
     _rebuildPending = YES;
@@ -2023,7 +2123,9 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     __weak typeof(self) weakSelf = self;
     dispatch_async(rebuildQueue, ^{
         LCUpdaterSourceDetailViewController *queued = weakSelf;
-        if (!queued || queued->_rebuildGeneration != generation) {
+        if (!queued ||
+            __atomic_load_n(&queued->_rebuildGeneration,
+                            __ATOMIC_RELAXED) != generation) {
             return; // superseded before it even started
         }
         NSArray<LCSourceApp *> *apps =
@@ -2041,7 +2143,12 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
             // rendered: the cached paint was exact, skip
             // the landing reload entirely.
             if (hash == oldHash && apps.count == oldCount &&
-                oldCount > 0 &&
+                oldCount > 0 && hadPreviousInputs &&
+                [previousLanguage isEqualToString:
+                    controller->_lastRebuildLanguage] &&
+                previousStateGeneration ==
+                    (NSInteger)controller
+                        ->_lastRebuildStateGeneration &&
                 (!controller->_pendingDetailSignature ||
                  [controller->_pendingDetailSignature
                      isEqualToString:
@@ -2054,6 +2161,11 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
                 controller->_pendingDetailSignature ?:
                     [controller detailSectionSignature];
             controller->_pendingDetailSignature = nil;
+            controller->_renderedLanguage =
+                controller->_lastRebuildLanguage;
+            controller->_renderedStateGeneration =
+                (NSInteger)controller
+                    ->_lastRebuildStateGeneration;
             // Covered/scrolling landing reloads mid-scroll
             // or inside the covering transition; defer the
             // reload until settled (rows untappable via
@@ -2300,6 +2412,8 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         }
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Refreshed"), LCUpdaterToastStyleSuccess);
     }];
 }
 // Per-source retry: reloads only this source and merges it into the snapshot,
@@ -2316,15 +2430,29 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
         if (controller->_manualRefreshGeneration == generation) {
             controller->_manualRefreshInFlight = NO;
         }
-        LCUpdaterNotifyHaptic(YES);
         [[LCUpdaterUI sharedUI] updateBadgeWithSnapshot:snapshot];
         [controller applySnapshot:snapshot];
+        LCSourceStatus *now = nil;
+        for (LCSourceStatus *st in
+             [snapshot.jsonStatuses arrayByAddingObjectsFromArray:
+                 snapshot.gitHubStatuses ?: @[]]) {
+            if ([controller statusMatches:st]) { now = st; break; }
+        }
+        BOOL ok = now && !now.errorMessage.length;
+        LCUpdaterNotifyHaptic(ok);
+        LCUpdaterShowToastOnController(controller,
+            ok ? LCLocalized(@"Refreshed")
+               : (now.errorMessage ?: LCLocalized(@"Refreshed")),
+            ok ? LCUpdaterToastStyleSuccess
+               : LCUpdaterToastStyleWarning);
     }];
 }
 - (void)sourceEnabledToggled:(UISwitch *)toggle {
     [[LCUpdaterService sharedService] setSourceEnabled:toggle.on
                                              forStatus:_status];
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
     [self.tableView reloadData];
     // Refresh rebuilds the snapshot without (or with) this source:
     // browse, matching and badge all follow from that.

@@ -422,11 +422,38 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
     // checked before), into a transition, or while the
     // app is inactive. Retry, then the timeout alert.
     if (LCUpdaterPresentationBusy(host, presenter)) {
+        // User left the page (tab/segment switch, push):
+        // drop after a short transition grace instead of
+        // popping the card over whatever they moved to.
+        // Weak host: the 10s retry must not retain the host
+        // page by itself (the card stays retained — it has
+        // no other owner until it lands).
+        BOOL hostGone = !host.isViewLoaded || !host.view.window ||
+            (host.navigationController &&
+             host.navigationController.topViewController != host &&
+             ![host isKindOfClass:[UINavigationController class]] &&
+             ![host isKindOfClass:[UITabBarController class]]);
+        if (hostGone && attempt >= 5) {
+            if (LCUpdaterActiveUnlockCard == card) {
+                LCUpdaterActiveUnlockCard = nil;
+            }
+            LCUpdaterLog(@"Unlock card dropped (host left)");
+            return;
+        }
         if (attempt < 50) {
+            __weak UIViewController *weakHost = host;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.2 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                LCUpdaterPresentUnlockCardAttempt(host, card, attempt + 1);
+                UIViewController *retryHost = weakHost;
+                if (!retryHost) {
+                    if (LCUpdaterActiveUnlockCard == card) {
+                        LCUpdaterActiveUnlockCard = nil;
+                    }
+                    return;
+                }
+                LCUpdaterPresentUnlockCardAttempt(retryHost, card,
+                                                  attempt + 1);
             });
         } else {
             LCUpdaterPresentUnlockCardTimeout(host, card);

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterArchivePolicy.h"
 #import <errno.h>
 #import <sys/stat.h>
@@ -2296,6 +2297,104 @@ int main(void) {
             !LCUpdaterFileLooksLikeIPAArchive(diskCDPath) &&
             !LCUpdaterFileLooksLikeIPAArchive(overlapPath),
             @"ZIP encrypted/disk/overlap rejected");
+        // Entry-target safety: traversal, symlink type,
+        // duplicate names, and a second Payload/*.app root
+        // are refused even beside a valid app entry.
+        NSData *(^makeZipEntries)(NSArray<NSString *> *,
+                                  uint32_t) =
+            ^NSData *(NSArray<NSString *> *names,
+                      uint32_t externalAttrs) {
+            NSMutableData *zip = [NSMutableData data];
+            NSMutableArray<NSNumber *> *offsets =
+                [NSMutableArray array];
+            void (^a16)(uint16_t) = ^(uint16_t v) {
+                uint8_t b[2] = {(uint8_t)v, (uint8_t)(v >> 8)};
+                [zip appendBytes:b length:2];
+            };
+            void (^a32)(uint32_t) = ^(uint32_t v) {
+                uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8),
+                                (uint8_t)(v >> 16),
+                                (uint8_t)(v >> 24)};
+                [zip appendBytes:b length:4];
+            };
+            for (NSString *name in names) {
+                [offsets addObject:@(zip.length)];
+                NSData *nameData = [name
+                    dataUsingEncoding:NSUTF8StringEncoding];
+                a32(0x04034b50); a16(20); a16(0); a16(0);
+                a16(0); a16(0); a32(0); a32(1); a32(1);
+                a16((uint16_t)nameData.length); a16(0);
+                [zip appendData:nameData];
+                [zip appendBytes:"x" length:1];
+            }
+            NSUInteger cdOffset = zip.length;
+            for (NSUInteger i = 0; i < names.count; i++) {
+                NSData *nameData = [names[i]
+                    dataUsingEncoding:NSUTF8StringEncoding];
+                a32(0x02014b50);
+                a16((uint16_t)((3 << 8) | 20)); // Unix creator
+                a16(20); a16(0); a16(0); a16(0); a16(0);
+                a32(0); a32(1); a32(1);
+                a16((uint16_t)nameData.length); a16(0); a16(0);
+                a16(0); a16(0);
+                a32(i == names.count - 1 ? externalAttrs : 0);
+                a32((uint32_t)offsets[i].unsignedIntegerValue);
+                [zip appendData:nameData];
+            }
+            NSUInteger cdSize = zip.length - cdOffset;
+            a32(0x06054b50); a16(0); a16(0);
+            a16((uint16_t)names.count);
+            a16((uint16_t)names.count);
+            a32((uint32_t)cdSize); a32((uint32_t)cdOffset);
+            a16(0);
+            return zip;
+        };
+        NSString *appEntry = @"Payload/Test.app/Info.plist";
+        struct { NSString *file; NSData *zip; BOOL ok; }
+            zipCases[] = {
+            {@"zip-ok.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/Test"], 0),
+             YES},
+            {@"zip-traversal.ipa",
+             makeZipEntries(@[appEntry, @"../evil"], 0), NO},
+            {@"zip-absolute.ipa",
+             makeZipEntries(@[appEntry, @"/evil"], 0), NO},
+            {@"zip-backslash.ipa",
+             makeZipEntries(@[appEntry, @"Payload\\evil"], 0),
+             NO},
+            {@"zip-duplicate.ipa",
+             makeZipEntries(@[appEntry,
+                              @"payload/test.app/info.plist"], 0),
+             NO},
+            {@"zip-multiapp.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Other.app/Info.plist"], 0),
+             NO},
+            // Symlink Unix type (0120777 << 16) on last entry.
+            {@"zip-symlink.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/link"],
+                            (uint32_t)(0120777 << 16)),
+             NO},
+            // Regular Unix type (0100644 << 16) stays valid.
+            {@"zip-regular.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/Test"],
+                            (uint32_t)(0100644 << 16)),
+             YES},
+        };
+        for (NSUInteger i = 0;
+             i < sizeof(zipCases) / sizeof(zipCases[0]); i++) {
+            NSString *path = [tempRoot
+                stringByAppendingPathComponent:zipCases[i].file];
+            [zipCases[i].zip writeToFile:path atomically:YES];
+            failures += LCExpect(
+                LCUpdaterFileLooksLikeIPAArchive(path) ==
+                    zipCases[i].ok,
+                [NSString stringWithFormat:
+                    @"ZIP entry safety %@", zipCases[i].file]);
+        }
     }
 
     // Quarantine orphan sweep + marker suffix handling.

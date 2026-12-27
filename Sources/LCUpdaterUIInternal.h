@@ -670,6 +670,12 @@ NSString *LCUpdaterTruncatedNameList(NSArray<NSString *> *names);
 void LCUpdaterPresentDownloadProgressAttempt(UIViewController *host, LCUpdaterDownloadProgressViewController *card, NSUInteger attempt);
 NSAttributedString *LCVersionTransitionText(NSString * _Nullable from, NSString * _Nullable to, BOOL emphasizeNew);
 void LCActivateFixedSize(UIView *view, CGFloat width, CGFloat height);
+/// Posted (main queue, object = render key) when a
+/// background Markdown parse lands. Cell placeholders
+/// are also swapped in place + visible rows reloaded
+/// by the renderer itself; observe only for custom
+/// surfaces.
+extern NSString * const LCMarkdownDidRenderNotification;
 NSAttributedString * _Nullable LCNotesAttributedString(NSString * _Nullable notes);
 void LCStyleCurrentBadge(UILabel *badge);
 void LCStylePillButton(UIButton *button, NSString * _Nullable title, LCPillStyle style);
@@ -786,6 +792,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterToastStyle) {
     LCUpdaterToastStyleWarning = 0,
     LCUpdaterToastStyleSuccess,
     LCUpdaterToastStyleInfo,
+    /// Progress ("Checking…"): purged/preempted by any
+    /// result toast. Info is a result and is never purged.
+    LCUpdaterToastStyleProgress,
 };
 void LCUpdaterShowToast(UIView * _Nonnull hostView, NSString * _Nonnull text);
 void LCUpdaterShowToastStyled(UIView * _Nonnull hostView,
@@ -797,6 +806,10 @@ void LCUpdaterShowToastStyled(UIView * _Nonnull hostView,
 void LCUpdaterShowToastOnController(
     UIViewController * _Nonnull controller,
     NSString * _Nonnull text, LCUpdaterToastStyle style);
+/// Toast with no host controller (menus, completions):
+/// attaches to the foreground key window.
+void LCUpdaterShowToastGlobal(NSString * _Nonnull text,
+                              LCUpdaterToastStyle style);
 /// Merged failed/cached-source warning text, nil when none.
 NSString * _Nullable LCUpdaterSourceWarningText(
     LCUpdaterSnapshot * _Nullable snapshot,

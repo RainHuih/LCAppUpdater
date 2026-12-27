@@ -1276,10 +1276,16 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
 /// is missing (tap explains what to configure first).
 - (void)configureEnableButton:(UIButton *)button {
     BOOL valid = [self enableValid];
+    // Weak password: gray (not ready-to-create) but still
+    // tappable via enableValid below — joining an existing
+    // cloud copy created under a weak password must not be
+    // locked out; the engine rejects weak only on create.
+    BOOL strongEnough =
+        LCUpdaterSyncAssessPassword(_password).acceptable;
     NSString *title = _busy ? LCLocalized(@"Enabling…")
                             : LCLocalized(@"Enable Cloud Sync");
     LCSyncConfigureActionButton(
-        button, title, valid || _busy, _busy,
+        button, title, (valid && strongEnough) || _busy, _busy,
         valid || (!LCSyncHasToken() && !_busy));
 }
 
@@ -1393,7 +1399,8 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
-        if (!hasToken) {
+        NSInteger tokenRow = hasError ? 3 : 2;
+        if (!hasToken && indexPath.row == tokenRow) {
             UITableViewCell *cell = [self dequeueCell:@"synctoken"
                                                 style:UITableViewCellStyleSubtitle];
             LCSyncSetIcon(cell, @"key.fill", [UIColor systemOrangeColor]);
@@ -1404,6 +1411,18 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
+        // Stale row: error/token state flipped between the
+        // row-count query and this configure. Never fall
+        // through to the Disable row in section 0; render a
+        // neutral status row until the reload lands.
+        UITableViewCell *cell = [self dequeueCell:@"syncstatus"
+                                            style:UITableViewCellStyleValue1];
+        LCSyncSetIcon(cell, @"icloud.fill", [UIColor systemBlueColor]);
+        cell.textLabel.text = LCLocalized(@"Status");
+        cell.detailTextLabel.text = LCLocalized(@"On");
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
     }
     if (indexPath.section == 1) {
         UITableViewCell *cell = [self dequeueCell:@"syncnow"
@@ -1495,7 +1514,15 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                         LCUpdaterLightHaptic();
                         [weakSelf.tableView reloadData];
                     }]];
-        LCUpdaterPresentFromHost(self, alert);
+        // Switch already flipped visually; if the confirm
+        // never lands (presenter busy / host gone), reload
+        // so it rolls back to the stored value.
+        LCUpdaterPresentFromHostWithResolution(self, alert,
+            ^(BOOL presented) {
+            if (!presented) {
+                [weakSelf.tableView reloadData];
+            }
+        });
         return;
     }
     // Turning translation sync (back) on puts API keys into the
@@ -1522,12 +1549,19 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                     LCUpdaterLightHaptic();
                     [weakSelf.tableView reloadData];
                 }]];
-    LCUpdaterPresentFromHost(self, alert);
+    LCUpdaterPresentFromHostWithResolution(self, alert,
+        ^(BOOL presented) {
+        if (!presented) {
+            [weakSelf.tableView reloadData];
+        }
+    });
 }
 
 - (void)includeUIPrefsToggled:(UISwitch *)toggle {
     [LCUpdaterGistSync sharedSync].includeUIPrefs = toggle.on;
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
 }
 
 #pragma mark Selection

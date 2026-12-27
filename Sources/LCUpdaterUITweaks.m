@@ -480,6 +480,9 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 handler:^(__unused UIAction *action) {
                     [UIPasteboard generalPasteboard].string = value;
                     LCUpdaterLightHaptic();
+                    LCUpdaterShowToastGlobal(
+                        LCLocalized(@"Copied"),
+                        LCUpdaterToastStyleSuccess);
                 }];
             return [UIMenu menuWithTitle:@"" children:@[copy]];
         }];
@@ -500,6 +503,230 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 @property (nonatomic, strong) LCUpdaterTweakUpdateInfo *info;
 @end
 @implementation LCUpdaterTweakRowModel
+@end
+
+/// Recommended tweak detail: repo info + README, fetched
+/// from the public GitHub API. Install reuses the caller's
+/// conflict-card + import flow via onInstall.
+@interface LCUpdaterRecommendedDetailViewController : UIViewController
+- (instancetype)initWithRepo:(NSString *)repo
+                 description:(NSString *)description
+                   installed:(BOOL)installed
+                   onInstall:(void (^)(void))onInstall;
+@end
+
+@implementation LCUpdaterRecommendedDetailViewController {
+    NSString *_repo;
+    NSString *_fallbackDescription;
+    BOOL _installed;
+    void (^_onInstall)(void);
+    UILabel *_infoLabel;
+    UILabel *_readmeLabel;
+    UIButton *_retryButton;
+    UIActivityIndicatorView *_spinner;
+    NSUInteger _loadGeneration;
+}
+- (instancetype)initWithRepo:(NSString *)repo
+                 description:(NSString *)description
+                   installed:(BOOL)installed
+                   onInstall:(void (^)(void))onInstall {
+    self = [super init];
+    if (self) {
+        _repo = [repo copy];
+        _fallbackDescription = [description copy];
+        _installed = installed;
+        _onInstall = [onInstall copy];
+        self.title = [repo lastPathComponent];
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor =
+        [UIColor systemGroupedBackgroundColor];
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:scroll];
+    UIStackView *stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 16;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:stack];
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-32],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
+    ]];
+    UILabel *name = [[UILabel alloc] init];
+    name.text = [_repo lastPathComponent];
+    name.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle1];
+    name.numberOfLines = 0;
+    [stack addArrangedSubview:name];
+    UILabel *repoLabel = [[UILabel alloc] init];
+    repoLabel.text = _repo;
+    repoLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    repoLabel.textColor = [UIColor secondaryLabelColor];
+    repoLabel.numberOfLines = 0;
+    [stack addArrangedSubview:repoLabel];
+    _infoLabel = [[UILabel alloc] init];
+    _infoLabel.numberOfLines = 0;
+    _infoLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    _infoLabel.text = _fallbackDescription;
+    [stack addArrangedSubview:_infoLabel];
+    UIButton *install = [UIButton buttonWithType:UIButtonTypeSystem];
+    [install setTitle:LCLocalized(_installed ? @"Installed" : @"Install")
+             forState:UIControlStateNormal];
+    install.enabled = !_installed;
+    install.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    [install addTarget:self action:@selector(installTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:install];
+    _spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    [stack addArrangedSubview:_spinner];
+    UILabel *readmeTitle = [[UILabel alloc] init];
+    readmeTitle.text = @"README";
+    readmeTitle.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    [stack addArrangedSubview:readmeTitle];
+    _readmeLabel = [[UILabel alloc] init];
+    _readmeLabel.numberOfLines = 0;
+    _readmeLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    [stack addArrangedSubview:_readmeLabel];
+    _retryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_retryButton setTitle:LCLocalized(@"Retry")
+                  forState:UIControlStateNormal];
+    _retryButton.hidden = YES;
+    [_retryButton addTarget:self action:@selector(load)
+           forControlEvents:UIControlEventTouchUpInside];
+    [stack addArrangedSubview:_retryButton];
+    [self load];
+}
+- (void)installTapped {
+    if (_onInstall) { _onInstall(); }
+}
+- (void)load {
+    NSUInteger generation = ++_loadGeneration;
+    _retryButton.hidden = YES;
+    [_spinner startAnimating];
+    NSString *repo = _repo;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *repoJSON = [self fetchJSON:
+            [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@", repo]];
+        NSArray *releases = [self fetchJSON:
+            [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@/releases?per_page=5",
+                repo]];
+        NSString *readme = [self fetchText:
+            [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@/readme", repo]
+            accept:@"application/vnd.github.raw+json"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCUpdaterRecommendedDetailViewController *page = weakSelf;
+            if (!page || generation != page->_loadGeneration) {
+                return;
+            }
+            [page->_spinner stopAnimating];
+            if (!repoJSON && !readme) {
+                page->_readmeLabel.text = LCLocalized(
+                    @"Could not load details. Check your connection and try again.");
+                page->_retryButton.hidden = NO;
+                return;
+            }
+            NSMutableArray<NSString *> *lines = [NSMutableArray array];
+            NSString *desc = [repoJSON[@"description"]
+                isKindOfClass:[NSString class]]
+                ? repoJSON[@"description"] : nil;
+            [lines addObject:desc.length ? desc
+                                         : page->_fallbackDescription];
+            NSNumber *stars = repoJSON[@"stargazers_count"];
+            if ([stars isKindOfClass:[NSNumber class]]) {
+                [lines addObject:LCLocalizedFormat(
+                    @"Stars: %@", stars)];
+            }
+            if ([releases isKindOfClass:[NSArray class]]) {
+                for (NSDictionary *release in releases) {
+                    if (![release isKindOfClass:[NSDictionary class]]) {
+                        continue;
+                    }
+                    NSString *tag = release[@"tag_name"];
+                    NSString *date = release[@"published_at"];
+                    if ([tag isKindOfClass:[NSString class]]) {
+                        [lines addObject:[NSString stringWithFormat:
+                            @"%@ · %@", tag,
+                            [date isKindOfClass:[NSString class]]
+                                ? [date substringToIndex:
+                                      MIN((NSUInteger)10, date.length)]
+                                : @""]];
+                    }
+                }
+            }
+            page->_infoLabel.text =
+                [lines componentsJoinedByString:@"\n"];
+            if (readme.length) {
+                NSString *capped = readme.length > 60000
+                    ? [readme substringToIndex:60000] : readme;
+                page->_readmeLabel.attributedText =
+                    LCMarkdownAttributedString(
+                        capped, 15, [UIColor labelColor], NO);
+            } else {
+                page->_readmeLabel.text =
+                    LCLocalized(@"No README available.");
+            }
+        });
+    });
+}
+- (id)fetchJSON:(NSString *)urlString {
+    NSData *data = [self fetchData:urlString
+                            accept:@"application/vnd.github+json"];
+    if (!data.length) { return nil; }
+    return [NSJSONSerialization JSONObjectWithData:data
+                                           options:0 error:nil];
+}
+- (NSString *)fetchText:(NSString *)urlString
+                 accept:(NSString *)accept {
+    NSData *data = [self fetchData:urlString accept:accept];
+    if (!data.length) { return nil; }
+    return [[NSString alloc] initWithData:data
+                                 encoding:NSUTF8StringEncoding];
+}
+- (NSData *)fetchData:(NSString *)urlString
+               accept:(NSString *)accept {
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) { return nil; }
+    NSMutableURLRequest *request =
+        [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 20;
+    [request setValue:accept forHTTPHeaderField:@"Accept"];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *result = nil;
+    NSURLSessionDataTask *task =
+        [[NSURLSession sharedSession]
+            dataTaskWithRequest:request
+              completionHandler:^(NSData *data,
+                                  NSURLResponse *response,
+                                  NSError *error) {
+        NSHTTPURLResponse *http =
+            (NSHTTPURLResponse *)response;
+        if (!error && http.statusCode < 400) {
+            result = data;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(
+        DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)));
+    return result;
+}
 @end
 
 @interface LCUpdaterTweaksViewController ()
@@ -529,6 +756,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     BOOL _didShowNextLaunchNote; // 1.5.16: folder-tweak note, tracked separately from the restart prompt
     UIBarButtonItem *_checkAllItem;
     UIBarButtonItem *_menuItem;
+    UIButton *_searchPlusButton;
+    NSMutableSet<NSString *> *_toggleInFlightPaths;
+    BOOL _batchInFlight;
+    NSMutableSet<NSString *> *_batchSelectedPaths;
     UIMenu *_plusMenu;
     UIView *_batchBar;
     UIButton *_batchEnableButton;
@@ -669,6 +900,15 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     self.view = container;
     self.tableView = table;
 }
+/// Plus entry points (toolbar item + native-root search-row
+/// button) share one enabled state: batch selection, check-all
+/// and backup all close the menu. The search-row button used
+/// to stay live through all three.
+- (void)updatePlusEnabled {
+    BOOL enabled = !self.isEditing && !_checkingAll && !_backingUp;
+    _menuItem.enabled = enabled;
+    _searchPlusButton.enabled = enabled;
+}
 - (UIMenu *)plusMenu {
     // Lazy: native container reads this before our view loads
     // (initial page is not Tweaks), so building only in
@@ -768,8 +1008,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         _searchBar.searchBarStyle = UISearchBarStyleMinimal;
         _searchBar.translatesAutoresizingMaskIntoConstraints = NO;
         UIButton *plus = LCUpdaterMakeGroupedPlusButton(LCLocalized(@"Add"));
+        _searchPlusButton = plus;
         plus.menu = _plusMenu;
         plus.showsMenuAsPrimaryAction = YES;
+        [self updatePlusEnabled];
         UIStackView *searchRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[_searchBar,
                 LCUpdaterGroupedIconCapsule(@[plus])]];
@@ -831,7 +1073,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         [_topCollapser registerScrollView:self.tableView];
     }
     _refresh = [[UIRefreshControl alloc] init];
-    [_refresh addTarget:self action:@selector(reload) forControlEvents:UIControlEventValueChanged];
+    [_refresh addTarget:self action:@selector(manualReload) forControlEvents:UIControlEventValueChanged];
     self.tableView.refreshControl = _refresh;
     // Search keyboard must not cover the last rows / batch
     // bar: grow the bottom inset by the keyboard overlap.
@@ -980,12 +1222,13 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // selection: the toolbar belongs to this page's navigation
     // controller and must not linger over the next page.
     if (self.isEditing) {
+        [_batchSelectedPaths removeAllObjects];
         [self setEditing:NO animated:NO];
         _refresh.enabled = YES;
         if (!_checkingAll) {
             _checkAllItem.enabled = YES;
         }
-        _menuItem.enabled = !_backingUp;
+        [self updatePlusEnabled];
     }
     [self removeBatchBar];
 }
@@ -1135,6 +1378,17 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (void)reload {
     [self reloadAsyncWithCompletion:nil];
 }
+- (void)manualReload {
+    __weak typeof(self) weakSelf = self;
+    [self reloadAsyncWithCompletion:^{
+        LCUpdaterTweaksViewController *controller = weakSelf;
+        if (controller) {
+            LCUpdaterShowToastOnController(controller,
+                LCLocalized(@"Refreshed"),
+                LCUpdaterToastStyleSuccess);
+        }
+    }];
+}
 /// Disk scan half of a reload, ivar-free so it can run
 /// off-main: tweaks/folders/counts/recommended/same-name/
 /// update-results for one folder (nil = root).
@@ -1270,15 +1524,22 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // Reload before ending the spinner: endRefreshing
     // first started the bounce-back that reloadData then
     // fought (same root cause as Browse/Installed).
-    [self.tableView reloadData];
+    if (_batchSelectedPaths.count) {
+        NSMutableSet<NSString *> *existing = [NSMutableSet set];
+        for (LCUpdaterTweakItem *item in _tweaks) {
+            if (item.relativePath.length) {
+                [existing addObject:item.relativePath];
+            }
+        }
+        [_batchSelectedPaths intersectSet:existing];
+    }
+    // A reload while selecting (async check/import
+    // finishing, viewWillAppear) drops the table's
+    // selection; restore it from the batch set instead of
+    // silently losing the user's picks.
+    [self reloadDataPreservingBatchSelection];
     [_refresh endRefreshing];
     [self refreshSelectActionAvailability];
-    // A reload while selecting (async check/import finishing,
-    // viewWillAppear) drops the table's selection; the batch bar
-    // must not keep showing the pre-reload count / enabled state.
-    if (self.isEditing) {
-        [self updateBatchControls];
-    }
 }
 + (NSArray<NSString *> *)pathsOfTweaks:(NSArray<LCUpdaterTweakItem *> *)tweaks
                                folders:(NSArray<LCUpdaterTweakItem *> *)folders {
@@ -1499,7 +1760,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     NSUInteger generation = ++_searchGeneration;
     if (!searchText.length) {
         [self applySearchFilter];
-        [self.tableView reloadData];
+        [self reloadDataPreservingBatchSelection];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -1513,7 +1774,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             return;
         }
         [controller applySearchFilter];
-        [controller.tableView reloadData];
+        [controller reloadDataPreservingBatchSelection];
     });
 }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
@@ -1521,7 +1782,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     _searchGeneration++;
     _searchQuery = searchBar.text;
     [self applySearchFilter];
-    [self.tableView reloadData];
+    [self reloadDataPreservingBatchSelection];
     [searchBar resignFirstResponder];
 }
 /// Select is meaningless with nothing selectable (empty folder, or
@@ -1529,7 +1790,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 /// of entering an empty selection mode.
 - (BOOL)hasSelectableTweaks {
     for (LCUpdaterTweakItem *item in _tweaks) {
-        if (!item.isTweakLoader) {
+        if (!item.isTweakLoader && !item.isSelfPlugin) {
             return YES;
         }
     }
@@ -1750,7 +2011,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         LCUpdaterSetLabelColor(cell.titleLabel, [UIColor labelColor]);
         LCUpdaterSetLabelText(cell.detailLabel,
                               LCLocalized(entry[@"description"]));
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.accessibilityLabel = repo;
         cell.accessibilityValue = cell.detailLabel.text;
@@ -1886,7 +2147,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     cell.enableSwitch.accessibilityLabel = item.fileName;
     // Batch selection owns the row: the switch / update button must
     // not fire underneath a selection tap.
-    cell.enableSwitch.enabled = !tableView.isEditing;
+    // Self plugin cannot be toggled (setItem always errors):
+    // show its state, never offer the tap.
+    cell.enableSwitch.enabled =
+        !tableView.isEditing && !item.isSelfPlugin &&
+        ![_toggleInFlightPaths containsObject:
+              item.relativePath ?: @""];
     LCUpdaterTweakUpdateInfo *info = model ? model.info
         : (item.isSelfPlugin
             ? [[LCUpdaterTweakManager sharedManager] selfPluginUpdateInfo]
@@ -1909,13 +2175,22 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // built-in TweakLoader cannot be enabled/disabled.
     if (tableView.isEditing &&
         (indexPath.section != 0 || indexPath.row >= (NSInteger)_visibleTweaks.count ||
-         _visibleTweaks[(NSUInteger)indexPath.row].isTweakLoader)) {
+         _visibleTweaks[(NSUInteger)indexPath.row].isTweakLoader ||
+         _visibleTweaks[(NSUInteger)indexPath.row].isSelfPlugin)) {
         return nil;
     }
     return indexPath;
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (tableView.isEditing) {
+        if (indexPath.section == 0 &&
+            indexPath.row < (NSInteger)_visibleTweaks.count) {
+            if (!_batchSelectedPaths) {
+                _batchSelectedPaths = [NSMutableSet set];
+            }
+            [_batchSelectedPaths addObject:
+                _visibleTweaks[(NSUInteger)indexPath.row].relativePath ?: @""];
+        }
         [self updateBatchControls];
         return;
     }
@@ -1924,7 +2199,25 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         // Curated rows act only through their Install pill;
         // the two entry rows act on tap, like the + menu.
         NSInteger entries = (NSInteger)(_recommendedEntries ?: LCUpdaterRecommendedTweaks()).count;
-        if (indexPath.row == entries) {
+        if (indexPath.row < entries) {
+            NSDictionary<NSString *, NSString *> *entry =
+                (_recommendedEntries ?: LCUpdaterRecommendedTweaks())[(NSUInteger)indexPath.row];
+            NSString *repo = entry[@"repo"];
+            NSString *name = [repo lastPathComponent];
+            BOOL installed = [_installedRecommendedRepos
+                containsObject:repo.lowercaseString];
+            __weak typeof(self) weakSelf = self;
+            LCUpdaterRecommendedDetailViewController *page =
+                [[LCUpdaterRecommendedDetailViewController alloc]
+                    initWithRepo:repo
+                     description:LCLocalized(entry[@"description"])
+                       installed:installed
+                       onInstall:^{
+                [weakSelf confirmInstallRecommendedRepo:repo name:name];
+            }];
+            [self.navigationController pushViewController:page
+                                                 animated:YES];
+        } else if (indexPath.row == entries) {
             [self searchGitHubForRecommendedTweaks];
         } else if (indexPath.row == entries + 1) {
             [self importFromGitHubTapped];
@@ -1954,37 +2247,61 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // (which cannot be enabled/disabled) must not offer a dead one.
     return indexPath.section == 0 &&
         indexPath.row < (NSInteger)_visibleTweaks.count &&
-        !_visibleTweaks[(NSUInteger)indexPath.row].isTweakLoader;
+        !_visibleTweaks[(NSUInteger)indexPath.row].isTweakLoader &&
+        !_visibleTweaks[(NSUInteger)indexPath.row].isSelfPlugin;
 }
 - (UITableViewCellEditingStyle)tableView:(UITableView *)tableView editingStyleForRowAtIndexPath:(NSIndexPath *)indexPath {
     return UITableViewCellEditingStyleNone;
 }
 - (void)tableView:(UITableView *)tableView didDeselectRowAtIndexPath:(NSIndexPath *)indexPath {
-    (void)tableView; (void)indexPath;
+    (void)tableView;
     if (self.isEditing) {
+        if (indexPath.section == 0 &&
+            indexPath.row < (NSInteger)_visibleTweaks.count) {
+            [_batchSelectedPaths removeObject:
+                _visibleTweaks[(NSUInteger)indexPath.row].relativePath ?: @""];
+        }
         [self updateBatchControls];
     }
+}
+/// reloadData drops table selection; the batch set (by
+/// relativePath, so search-filtered rows keep theirs too)
+/// is the source of truth and visible rows re-select.
+- (void)reloadDataPreservingBatchSelection {
+    [self.tableView reloadData];
+    if (!self.isEditing) {
+        return;
+    }
+    for (NSUInteger row = 0; row < _visibleTweaks.count; row++) {
+        if ([_batchSelectedPaths containsObject:
+                 _visibleTweaks[row].relativePath ?: @""]) {
+            [self.tableView
+                selectRowAtIndexPath:
+                    [NSIndexPath indexPathForRow:(NSInteger)row
+                                       inSection:0]
+                            animated:NO
+                      scrollPosition:UITableViewScrollPositionNone];
+        }
+    }
+    [self updateBatchControls];
 }
 /// Enable/Disable only make sense with a selection that would
 /// actually change state; both start disabled and track selection.
 - (void)updateBatchControls {
     BOOL canEnable = NO;
     BOOL canDisable = NO;
-    for (NSIndexPath *ip in self.tableView.indexPathsForSelectedRows ?: @[]) {
-        if (ip.section != 0 || ip.row >= (NSInteger)_visibleTweaks.count) continue;
-        LCUpdaterTweakItem *item = _visibleTweaks[(NSUInteger)ip.row];
-        if (item.isTweakLoader) continue;
+    NSUInteger selected = 0;
+    for (LCUpdaterTweakItem *item in _tweaks) {
+        if (![_batchSelectedPaths containsObject:
+                  item.relativePath ?: @""] ||
+            item.isTweakLoader || item.isSelfPlugin) {
+            continue;
+        }
+        selected++;
         if (item.isEnabled) { canDisable = YES; } else { canEnable = YES; }
     }
-    _batchEnableButton.enabled = canEnable;
-    _batchDisableButton.enabled = canDisable;
-    NSUInteger selected = 0;
-    for (NSIndexPath *ip in self.tableView.indexPathsForSelectedRows ?: @[]) {
-        if (ip.section == 0 && ip.row < (NSInteger)_visibleTweaks.count &&
-            !_visibleTweaks[(NSUInteger)ip.row].isTweakLoader) {
-            selected++;
-        }
-    }
+    _batchEnableButton.enabled = canEnable && !_batchInFlight;
+    _batchDisableButton.enabled = canDisable && !_batchInFlight;
     _batchCountLabel.text = selected
         ? LCLocalizedFormat(@"%lu selected", (unsigned long)selected)
         : LCLocalized(@"Select tweaks");
@@ -2292,9 +2609,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
 }
 - (void)beginBatchSelect {
-    if (self.isEditing || _backingUp || ![self hasSelectableTweaks]) {
+    if (self.isEditing || _backingUp || _checkingAll ||
+        ![self hasSelectableTweaks]) {
         return;
     }
+    _batchSelectedPaths = [NSMutableSet set];
     self.tableView.allowsMultipleSelectionDuringEditing = YES;
     [self setEditing:YES animated:YES];
     // Pull-to-refresh mid-selection reloads and drops the
@@ -2307,28 +2626,43 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     // / import / backup acting on rows mid-selection (or a switch
     // toggle under the selection) is how state got out of sync.
     _checkAllItem.enabled = NO;
-    _menuItem.enabled = NO;
+    [self updatePlusEnabled];
     [self updateBatchControls];
     [self.tableView reloadData];
 }
 - (void)endBatchSelect {
+    [_batchSelectedPaths removeAllObjects];
     [self setEditing:NO animated:YES];
     _refresh.enabled = YES;
     [self removeBatchBar];
     if (!_checkingAll) {
         _checkAllItem.enabled = YES;
     }
-    _menuItem.enabled = !_backingUp;
+    [self updatePlusEnabled];
     [self.tableView reloadData];
 }
 - (void)batchSetEnabled:(BOOL)enabled {
+    if (_batchInFlight) {
+        return;
+    }
     NSMutableArray<LCUpdaterTweakItem *> *targets = [NSMutableArray array];
-    for (NSIndexPath *ip in self.tableView.indexPathsForSelectedRows ?: @[]) {
-        if (ip.section != 0 || ip.row >= (NSInteger)_visibleTweaks.count) continue;
-        LCUpdaterTweakItem *item = _visibleTweaks[(NSUInteger)ip.row];
-        if (item.isTweakLoader || item.isEnabled == enabled) continue;
+    for (LCUpdaterTweakItem *item in _tweaks) {
+        if (![_batchSelectedPaths containsObject:
+                  item.relativePath ?: @""]) {
+            continue;
+        }
+        if (item.isTweakLoader || item.isSelfPlugin ||
+            item.isEnabled == enabled) continue;
         [targets addObject:item];
     }
+    if (targets.count == 0) {
+        return;
+    }
+    // Held across conflict scan + renames: a second tap
+    // used to re-run the same targets and report spurious
+    // failures for files the first run already renamed.
+    _batchInFlight = YES;
+    [self updateBatchControls];
     // Enabling: only prechecked (non-guard-busy) targets may
     // perform. A target excluded as guard-busy must not enable
     // unchecked if its guard releases while the conflict card
@@ -2349,6 +2683,12 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
     __weak typeof(self) weakSelf = self;
     void (^perform)(void) = ^{
+        // Re-assert after a possible conflict-card timeout.
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (host) {
+            host->_batchInFlight = YES;
+            [host updateBatchControls];
+        }
         // File renames off-main; UI publish on main.
         dispatch_async(
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2375,6 +2715,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) return;
+                controller->_batchInFlight = NO;
                 [controller endBatchSelect];
                 if (changedItems.count) LCUpdaterNotifyHaptic(YES);
                 // Same restart / next-launch prompt as a single
@@ -2419,7 +2760,26 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 if (!controller) return;
                 if (conflicts.count) {
                     LCUpdaterConfirmEnableDespiteConflicts(
-                        controller, conflicts, perform, nil);
+                        controller, conflicts, perform, ^{
+                        LCUpdaterTweaksViewController *page = weakSelf;
+                        if (page) {
+                            page->_batchInFlight = NO;
+                            [page updateBatchControls];
+                        }
+                    });
+                    // Card dropped after its queue window
+                    // (~30s) never calls back: don't strand
+                    // the batch buttons disabled.
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)(35 * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        LCUpdaterTweaksViewController *page = weakSelf;
+                        if (page && page->_batchInFlight) {
+                            page->_batchInFlight = NO;
+                            [page updateBatchControls];
+                        }
+                    });
                     return;
                 }
                 perform();
@@ -2432,11 +2792,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
 - (void)batchEnable { [self batchSetEnabled:YES]; }
 - (void)batchDisable { [self batchSetEnabled:NO]; }
 - (void)backupAllTweaks {
-    if (_backingUp) {
+    if (_backingUp || _checkingAll || self.isEditing) {
         return;
     }
     _backingUp = YES;
-    _menuItem.enabled = NO;
+    [self updatePlusEnabled];
     __weak typeof(self) weakSelf = self;
     // Off the main queue: scanning every folder plus copying (and
     // dedupe-reading) every dylib froze the UI for large tweaks.
@@ -2481,7 +2841,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 return;
             }
             controller->_backingUp = NO;
-            controller->_menuItem.enabled = !controller.isEditing;
+            [controller updatePlusEnabled];
             NSString *message = failed
                 ? LCLocalizedFormat(@"Backed up %lu · failed %lu",
                                     (unsigned long)count, (unsigned long)failed)
@@ -2601,8 +2961,20 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     });
 }
 - (void)toggleItem:(LCUpdaterTweakItem *)item enabled:(BOOL)enabled {
+    if (!_toggleInFlightPaths) {
+        _toggleInFlightPaths = [NSMutableSet set];
+    }
+    if ([_toggleInFlightPaths containsObject:
+             item.relativePath ?: @""]) {
+        // Rapid re-toggle while the conflict scan / rename
+        // runs: revert the switch, no spurious failure.
+        [self.tableView reloadData];
+        return;
+    }
+    [_toggleInFlightPaths addObject:item.relativePath ?: @""];
     if (LCUpdaterOperationGuardBusy(
             LCUpdaterFileGuardKey(item.relativePath))) {
+        [_toggleInFlightPaths removeObject:item.relativePath ?: @""];
         [self showNoticeMessage:LCLocalized(@"Another operation is in progress. Please try again later.")];
         // Revert the switch now from the published rows;
         // the async reload then refreshes from disk.
@@ -2612,6 +2984,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
     }
     __weak typeof(self) weakSelf = self;
     void (^perform)(void) = ^{
+        LCUpdaterTweaksViewController *host = weakSelf;
+        if (host) {
+            if (!host->_toggleInFlightPaths) {
+                host->_toggleInFlightPaths = [NSMutableSet set];
+            }
+            [host->_toggleInFlightPaths
+                addObject:item.relativePath ?: @""];
+        }
         dispatch_async(
             dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSError *error = nil;
@@ -2620,6 +3000,8 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCUpdaterTweaksViewController *controller = weakSelf;
                 if (!controller) return;
+                [controller->_toggleInFlightPaths
+                    removeObject:item.relativePath ?: @""];
                 if (!ok) {
                     [controller showError:error];
                     [controller reloadAsyncWithCompletion:nil];
@@ -2654,7 +3036,25 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
                 if (conflicts.count) {
                     LCUpdaterConfirmEnableDespiteConflicts(
                         controller, conflicts, perform, ^{
-                        [weakSelf.tableView reloadData];
+                        LCUpdaterTweaksViewController *page = weakSelf;
+                        if (page) {
+                            [page->_toggleInFlightPaths
+                                removeObject:item.relativePath ?: @""];
+                            [page.tableView reloadData];
+                        }
+                    });
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW,
+                                      (int64_t)(35 * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        LCUpdaterTweaksViewController *page = weakSelf;
+                        if (page &&
+                            [page->_toggleInFlightPaths containsObject:
+                                 item.relativePath ?: @""]) {
+                            [page->_toggleInFlightPaths
+                                removeObject:item.relativePath ?: @""];
+                            [page.tableView reloadData];
+                        }
                     });
                     return;
                 }
@@ -2760,8 +3160,11 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         return;
     }
     _checkingAll = YES;
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(@"Checking for Updates…"),
+        LCUpdaterToastStyleProgress);
     _checkAllItem.enabled = NO;
-    _menuItem.enabled = NO;
+    [self updatePlusEnabled];
     // Folder scans off-main: check-all from the root used
     // to scan every folder synchronously on the tap.
     NSArray<LCUpdaterTweakItem *> *rootTweaks = _tweaks;
@@ -2806,14 +3209,24 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }
         controller->_checkingAll = NO;
         controller->_checkAllItem.enabled = !controller.isEditing;
-        controller->_menuItem.enabled = !controller.isEditing && !controller->_backingUp;
+        [controller updatePlusEnabled];
         NSUInteger available = 0;
         for (LCUpdaterTweakUpdateInfo *info in results.allValues) {
             if (info.available) {
                 available++;
             }
         }
-        LCUpdaterNotifyHaptic(available > 0 && errors.count == 0);
+        LCUpdaterNotifyHaptic(errors.count == 0);
+        if (errors.count == 0) {
+            LCUpdaterShowToastOnController(controller,
+                available > 0
+                    ? LCLocalizedFormat(
+                          @"%lu tweak updates available",
+                          (unsigned long)available)
+                    : LCLocalized(@"All tweaks up to date"),
+                available > 0 ? LCUpdaterToastStyleSuccess
+                              : LCUpdaterToastStyleInfo);
+        }
         // Failures were silently dropped before: a dead source looked
         // exactly like "up to date". Record them before the async
         // reload (its scan prunes only stale errors), so the
@@ -3037,8 +3450,14 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
             break;
         }
     }
+    // Once per multi-file import batch, not once per page
+    // session: a later toggle/import after the prompt was
+    // dismissed must prompt again. The global prompt
+    // dedupe still prevents stacking while one is up.
+    BOOL importBatchActive =
+        _localImportInFlight || _pendingLocalImports.count > 0;
     if (needsRestart) {
-        if (_didShowRestartPrompt) {
+        if (_didShowRestartPrompt && importBatchActive) {
             return;
         }
         if (LCUpdaterShowRestartPrompt(self, LCUpdaterJoinSentences(line, LCLocalized(@"Restart LiveContainer to take effect.")))) {
@@ -3046,7 +3465,7 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         }
         return;
     }
-    if (_didShowNextLaunchNote) {
+    if (_didShowNextLaunchNote && importBatchActive) {
         return;
     }
     LCUpdaterShowToastOnController(self,
@@ -3075,6 +3494,10 @@ static UIContextMenuConfiguration *LCUpdaterTweakSourceCopyMenu(LCUpdaterTweakSo
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf importLocalFile:next];
         });
+    } else {
+        // Batch drained: next pick/toggle prompts again.
+        _didShowRestartPrompt = NO;
+        _didShowNextLaunchNote = NO;
     }
 }
 /// Whole-file import read off-main with a hard cap
@@ -3205,21 +3628,20 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                         completion:^(NSArray<LCUpdaterTweakItem *> *items,
                                      NSError *error) {
                     LCUpdaterTweaksViewController *page = weakSelf;
-                    finish();
                     if (!page) {
+                        finish();
                         return;
                     }
                     [page reload];
                     if (items.count == 0) {
                         [page showError:error];
-                        return;
-                    }
-                    if (error) {
+                    } else if (error) {
                         [page showError:error];
                     } else {
                         LCUpdaterNotifyHaptic(YES);
                         [page showImportFinishedForItems:items];
                     }
+                    finish();
                 }];
             };
             if (!plan.hasExistingCopies) {
@@ -3238,22 +3660,23 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
     }
     [[LCUpdaterTweakManager sharedManager] importLocalFileAtURL:url intoFolder:importFolder completion:^(NSArray<LCUpdaterTweakItem *> *items, __unused NSString *kind, NSError *error) {
         LCUpdaterTweaksViewController *controller = weakSelf;
-        finish();
         if (!controller) {
+            finish();
             return;
         }
         [controller reload];
         if (items.count == 0) {
             [controller showError:error];
-            return;
-        }
-        if (error) {
+        } else if (error) {
             // Imported, but signing failed: surface the warning.
             [controller showError:error];
         } else {
             LCUpdaterNotifyHaptic(YES);
             [controller showImportFinishedForItems:items];
         }
+        // Drain the next pick only after this result is
+        // queued, so cards stay in pick order.
+        finish();
     }];
     };
     // Duplicate .dylib: offer enable/check/replace instead of
@@ -3322,7 +3745,6 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                   sha256:nil
               completion:^(LCUpdaterTweakItem *item, NSError *error) {
         LCUpdaterTweaksViewController *controller = weakSelf;
-        [controller finishLocalImportWithGuardHolder:guardHolder];
         if (!controller) {
             LCUpdaterEndWaitingOperation(guardHolder);
             return;
@@ -3330,10 +3752,11 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
         [controller reload];
         if (!item) {
             [controller showError:error];
-            return;
+        } else {
+            LCUpdaterNotifyHaptic(YES);
+            [controller showImportFinishedForItems:@[item]];
         }
-        LCUpdaterNotifyHaptic(YES);
-        [controller showImportFinishedForItems:@[item]];
+        [controller finishLocalImportWithGuardHolder:guardHolder];
     }];
     });
 }
@@ -5599,6 +6022,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     }
     _checking = YES;
     [self.tableView reloadData];
+    LCUpdaterShowToastOnController(self,
+        LCLocalized(@"Checking for Updates…"),
+        LCUpdaterToastStyleProgress);
     LCUpdaterTweakItem *item = _item;
     void (^onChange)(void) = _onChange;
     __weak typeof(self) weakSelf = self;
@@ -5633,6 +6059,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                 return;
             }
             LCUpdaterNotifyHaptic(info.available);
+            LCUpdaterShowToastOnController(page,
+                info.available
+                    ? LCLocalizedFormat(@"%@ Update Available",
+                          info.version ?: @"")
+                    : LCLocalized(@"Up to Date"),
+                info.available ? LCUpdaterToastStyleSuccess
+                               : LCUpdaterToastStyleInfo);
             [page notifyChange];
         }];
     }];
@@ -5867,6 +6300,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
 
 - (void)renameCurrentItem {
     LCUpdaterTweakItem *item = _item;
+    void (^onChange)(void) = _onChange;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Rename")
                                                                    message:item.isFolder ? LCLocalized(@"After renaming a folder, apps using it need to pick the folder again.") : nil
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -5881,32 +6315,49 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         NSString *guardKey = item.isFolder
             ? LCUpdaterFolderGuardKey(item.relativePath)
             : LCUpdaterFileGuardKey(item.relativePath);
-        if (LCUpdaterOperationGuardBusy(guardKey)) {
+        // Occupy the guard (not just check it) and rename
+        // off-main: an install starting in between, or a
+        // big folder rename on main, both raced/froze.
+        NSObject *guardHolder = [[NSObject alloc] init];
+        if (!LCUpdaterBeginWaitingOperation(guardKey, guardHolder)) {
             [weakSelf showAlertWithTitle:LCLocalized(@"Operation Failed")
                                  message:LCLocalized(@"Another operation is in progress. Please try again later.")];
             return;
         }
-        NSError *error = nil;
-        LCUpdaterTweakItem *renamed = [[LCUpdaterTweakManager sharedManager] renameItem:item
-                                                                               toName:alert.textFields.firstObject.text
-                                                                                error:&error];
-        LCUpdaterTweakManageViewController *controller = weakSelf;
-        if (!controller) {
-            return;
-        }
-        if (!renamed) {
-            [controller showError:error];
-            return;
-        }
-        LCUpdaterNotifyHaptic(YES);
-        [controller notifyChange];
-        [controller.navigationController popViewControllerAnimated:YES];
+        NSString *newName = alert.textFields.firstObject.text;
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            LCUpdaterTweakItem *renamed =
+                [[LCUpdaterTweakManager sharedManager]
+                    renameItem:item toName:newName error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterEndWaitingOperation(guardHolder);
+                LCUpdaterTweakManageViewController *controller =
+                    weakSelf;
+                if (!controller) {
+                    if (renamed && onChange) {
+                        onChange();
+                    }
+                    return;
+                }
+                if (!renamed) {
+                    [controller showError:error];
+                    return;
+                }
+                LCUpdaterNotifyHaptic(YES);
+                [controller notifyChange];
+                [controller.navigationController
+                    popViewControllerAnimated:YES];
+            });
+        });
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
 
 - (void)deleteCurrentItem {
     LCUpdaterTweakItem *item = _item;
+    void (^onChange)(void) = _onChange;
     NSString *message = item.isFolder
         ? LCLocalized(@"This will delete the whole folder and the tweaks inside it.")
         : LCLocalized(@"This will delete the tweak from the Tweaks folder.");
@@ -5919,23 +6370,37 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         NSString *guardKey = item.isFolder
             ? LCUpdaterFolderGuardKey(item.relativePath)
             : LCUpdaterFileGuardKey(item.relativePath);
-        if (LCUpdaterOperationGuardBusy(guardKey)) {
+        NSObject *guardHolder = [[NSObject alloc] init];
+        if (!LCUpdaterBeginWaitingOperation(guardKey, guardHolder)) {
             [weakSelf showAlertWithTitle:LCLocalized(@"Operation Failed")
                                  message:LCLocalized(@"Another operation is in progress. Please try again later.")];
             return;
         }
-        NSError *error = nil;
-        if (![[LCUpdaterTweakManager sharedManager] deleteItem:item error:&error]) {
-            [weakSelf showError:error];
-            return;
-        }
-        LCUpdaterTweakManageViewController *controller = weakSelf;
-        if (!controller) {
-            return;
-        }
-        LCUpdaterNotifyHaptic(YES);
-        [controller notifyChange];
-        [controller.navigationController popViewControllerAnimated:YES];
+        dispatch_async(
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSError *error = nil;
+            BOOL deleted = [[LCUpdaterTweakManager sharedManager]
+                deleteItem:item error:&error];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCUpdaterEndWaitingOperation(guardHolder);
+                LCUpdaterTweakManageViewController *controller =
+                    weakSelf;
+                if (!controller) {
+                    if (deleted && onChange) {
+                        onChange();
+                    }
+                    return;
+                }
+                if (!deleted) {
+                    [controller showError:error];
+                    return;
+                }
+                LCUpdaterNotifyHaptic(YES);
+                [controller notifyChange];
+                [controller.navigationController
+                    popViewControllerAnimated:YES];
+            });
+        });
     }]];
     LCUpdaterPresentFromHost(self, alert);
 }
@@ -6102,6 +6567,11 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         cell.contentView.backgroundColor = [UIColor clearColor];
         UISegmentedControl *control = [[UISegmentedControl alloc] initWithItems:@[LCLocalized(@"GitHub"), LCLocalized(@"Direct URL"), @".deb"]];
         control.selectedSegmentIndex = _kindIndex;
+        // Locked while asset resolution / save runs: edits
+        // mid-flight were silently overwritten by the
+        // callback saving the pre-edit source.
+        control.enabled =
+            !_previewing && !_savingSource && !_matchingSHA;
         [control addTarget:self action:@selector(kindChanged:) forControlEvents:UIControlEventValueChanged];
         control.translatesAutoresizingMaskIntoConstraints = NO;
         [cell.contentView addSubview:control];
@@ -6117,6 +6587,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"field"];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         UITextField *field = [[UITextField alloc] init];
+        field.enabled =
+            !_previewing && !_savingSource && !_matchingSHA;
         field.clearButtonMode = UITextFieldViewModeWhileEditing;
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -6177,8 +6649,33 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     return cell;
 }
 - (void)kindChanged:(UISegmentedControl *)control {
+    if (_previewing || _savingSource || _matchingSHA) {
+        control.selectedSegmentIndex = _kindIndex;
+        return;
+    }
     _kindIndex = control.selectedSegmentIndex;
     [self.tableView reloadData];
+}
+/// The fields still describe the source asset resolution
+/// started from (defense if a lock path is bypassed).
+- (BOOL)fieldsStillMatchResolvingSource:(LCUpdaterTweakSource *)source {
+    if (_kindIndex != 0) {
+        return NO;
+    }
+    NSString *owner = nil;
+    NSString *repo = nil;
+    NSString *input = [_repoField.text
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (![LCGitHubRepo parseInput:input owner:&owner repo:&repo]) {
+        return NO;
+    }
+    NSString *asset = [_assetField.text
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return [[NSString stringWithFormat:@"%@/%@", owner, repo]
+               isEqualToString:source.repo ?: @""] &&
+           asset.length == 0;
 }
 - (void)showErrorMessage:(NSString *)message {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Save Failed")
@@ -6188,7 +6685,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterPresentResult(self, alert);
 }
 - (void)saveTapped {
-    if (_savingSource || _matchingSHA) {
+    if (_savingSource || _matchingSHA || _previewing) {
         return;
     }
     LCUpdaterTweakSource *source = [[LCUpdaterTweakSource alloc] init];
@@ -6377,6 +6874,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     // Same reasoning as -cancel: keep the callbacks alive across the
     // dismissal, they are the only signal that the save finished.
     [self dismissEditorWithCompletion:^{
+        LCUpdaterShowToastGlobal(LCLocalized(@"Saved"),
+                                 LCUpdaterToastStyleSuccess);
         if (self.onSaved) {
             self.onSaved();
         }
@@ -6407,11 +6906,20 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         strongSelf->_previewing = NO;
         strongSelf.navigationItem.rightBarButtonItem.enabled = YES;
         [strongSelf.tableView reloadData];
+        if (![strongSelf fieldsStillMatchResolvingSource:source]) {
+            [strongSelf showErrorMessage:LCLocalized(
+                @"The source changed while loading. "
+                 @"Save again to use the new values.")];
+            return;
+        }
         if (error || !names) {
-            // Listing failed — save as-is. The check resolves by tweak
-            // file name, a single asset, or reports ambiguity; the save
-            // itself must not be blocked by the listing.
-            [strongSelf finishSavingSource:source];
+            // Listing failed: do not silently save without
+            // an asset. Stay in the editor so the user can
+            // type an asset name or retry.
+            [strongSelf showErrorMessage:
+                LCUpdaterLocalizedErrorMessage(error) ?:
+                LCLocalized(@"Could not list release assets. "
+                             @"Enter an asset name or try again.")];
             return;
         }
         NSString *matchingName = nil;
@@ -6442,6 +6950,12 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         LCUpdaterPushChoiceWhenFree(strongSelf, LCLocalized(@"Choose Asset"), names, ^(NSInteger index) {
             LCUpdaterTweakSourceViewController *controller = weakSelf;
             if (!controller || controller->_cancelled) return;
+            if (![controller fieldsStillMatchResolvingSource:source]) {
+                [controller showErrorMessage:LCLocalized(
+                    @"The source changed while loading. "
+                     @"Save again to use the new values.")];
+                return;
+            }
             source.assetName = names[(NSUInteger)index];
             controller->_assetField.text = source.assetName;
             [controller finishSavingSource:source];

@@ -1,6 +1,7 @@
 // LCAppUpdater — macOS tests for the auto-check interval policy.
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterAutoCheckPolicy.h"
 
 static int LCFail(NSString *name) {

@@ -244,6 +244,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
     NSInteger _shownPercent;
     NSString *_shownTitle;
     BOOL _shownEnglish;
+    UIStackView *_buttonsStack;
     CGFloat _statusMeasuredHeight;
     CGFloat _statusMeasuredWidth;
 }
@@ -256,14 +257,14 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
         _shownPercent = -2;
         _titleLabel = [[UILabel alloc] init];
         _titleLabel.font = LCScaledFont(16, UIFontWeightSemibold);
-        _titleLabel.numberOfLines = 2;
+        _titleLabel.numberOfLines = 0;
         _titleLabel.textColor = [UIColor labelColor];
         _titleLabel.adjustsFontForContentSizeCategory = YES;
         _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _statusLabel = [[UILabel alloc] init];
         _statusLabel.font = LCScaledFont(13, UIFontWeightRegular);
         _statusLabel.textColor = [UIColor secondaryLabelColor];
-        _statusLabel.numberOfLines = 2;
+        _statusLabel.numberOfLines = 0;
         _statusLabel.adjustsFontForContentSizeCategory = YES;
         _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
         _progressView = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
@@ -279,6 +280,17 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
         [_secondaryButton addTarget:self action:@selector(handleSecondary) forControlEvents:UIControlEventTouchUpInside];
         [_primaryButton.heightAnchor constraintGreaterThanOrEqualToConstant:32].active = YES;
         [_secondaryButton.heightAnchor constraintGreaterThanOrEqualToConstant:32].active = YES;
+        // Long localized titles / AX fonts: wrap instead of
+        // truncating (stack goes vertical at AX sizes below).
+        for (UIButton *button in @[_primaryButton, _secondaryButton]) {
+            button.titleLabel.numberOfLines = 0;
+            button.titleLabel.lineBreakMode =
+                NSLineBreakByWordWrapping;
+            button.titleLabel.adjustsFontForContentSizeCategory = YES;
+            [button setContentCompressionResistancePriority:
+                        UILayoutPriorityDefaultLow
+                forAxis:UILayoutConstraintAxisHorizontal];
+        }
         _progressHeight = [_progressView.heightAnchor constraintEqualToConstant:6];
         _progressView.progressTintColor = [UIColor systemBlueColor];
         _progressView.trackTintColor = [[UIColor systemBlueColor] colorWithAlphaComponent:0.15];
@@ -286,7 +298,9 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
         _progressView.clipsToBounds = YES;
         _progressHeight.active = YES;
         UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[_primaryButton, _secondaryButton]];
+        _buttonsStack = buttons;
         buttons.axis = UILayoutConstraintAxisHorizontal;
+        buttons.alignment = UIStackViewAlignmentLeading;
         buttons.spacing = 16;
         buttons.translatesAutoresizingMaskIntoConstraints = NO;
         [self.contentView addSubview:_titleLabel];
@@ -304,6 +318,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
             [_progressView.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [_progressView.topAnchor constraintEqualToAnchor:_statusLabel.bottomAnchor constant:8],
             [buttons.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:kCellMargin],
+            [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:self.contentView.trailingAnchor constant:-kCellMargin],
             [buttons.topAnchor constraintEqualToAnchor:_progressView.bottomAnchor constant:8],
             [buttons.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-kCellPaddingY]
         ]];
@@ -433,6 +448,17 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
 }
 
 - (BOOL)configureWithDownload:(LCUpdaterAppDownload *)download {
+    BOOL accessibilitySize =
+        UIContentSizeCategoryIsAccessibilityCategory(
+            self.traitCollection.preferredContentSizeCategory);
+    UILayoutConstraintAxis axis = accessibilitySize
+        ? UILayoutConstraintAxisVertical
+        : UILayoutConstraintAxisHorizontal;
+    BOOL axisChanged = _buttonsStack.axis != axis;
+    if (axisChanged) {
+        _buttonsStack.axis = axis;
+        _buttonsStack.spacing = accessibilitySize ? 4 : 16;
+    }
     BOOL sameDownload = _representedDownload == download;
     BOOL oldProgressHidden = self.progressView.hidden;
     CGFloat oldProgressHeight = self.progressHeight.constant;
@@ -574,7 +600,7 @@ static void LCSetButtonTitleIfChanged(UIButton *button,
     _shownState = download.state;
     _shownTitle = [title copy];
     _shownEnglish = english;
-    return titleChanged || statusHeightChanged ||
+    return titleChanged || statusHeightChanged || axisChanged ||
         oldProgressHidden != self.progressView.hidden ||
         fabs(oldProgressHeight - self.progressHeight.constant) > 0.5;
 }
@@ -1070,6 +1096,7 @@ static NSString *LCDownloadsDisplaySignature(
     NSArray<LCUpdaterArchivedIPA *> *_archives;
     int64_t _archivesTotalBytes;
     NSMutableSet<NSString *> *_deletingPaths;
+    BOOL _clearingAll;
     /// Structural change arrived while reload was blocked
     /// (modal presented / delete in flight): reload trailing
     /// once unblocked instead of dropping it.
@@ -1198,11 +1225,17 @@ static NSString *LCDownloadsDisplaySignature(
             return;
         }
         LCUpdaterAppDownloadManager *manager = [LCUpdaterAppDownloadManager sharedManager];
-        if (download.state == LCUpdaterAppDownloadStateDownloading) {
+        BOOL pausing =
+            download.state == LCUpdaterAppDownloadStateDownloading;
+        if (pausing) {
             [manager pauseDownload:download];
         } else {
             [manager resumeDownload:download];
         }
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(pausing ? @"Download paused"
+                                : @"Download resumed"),
+            LCUpdaterToastStyleInfo);
         [controller reloadFromManager];
     };
     cell.secondaryHandler = ^{
@@ -1211,6 +1244,9 @@ static NSString *LCDownloadsDisplaySignature(
             return;
         }
         [[LCUpdaterAppDownloadManager sharedManager] cancelDownload:download];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Download cancelled"),
+            LCUpdaterToastStyleInfo);
         [controller reloadFromManager];
     };
 }
@@ -1859,6 +1895,12 @@ static NSString *LCDownloadsDisplaySignature(
             cell.actionButton.layer.cornerRadius = 12;
             cell.actionButton.titleLabel.font =
                 LCScaledFont(12, UIFontWeightSemibold);
+            // Pill size is fixed (56x24): long localized /
+            // AX titles shrink to fit instead of truncating;
+            // the full action stays in the accessibility label.
+            cell.actionButton.titleLabel.adjustsFontSizeToFitWidth = YES;
+            cell.actionButton.titleLabel.minimumScaleFactor = 0.7;
+            cell.actionButton.titleLabel.numberOfLines = 1;
         }
         __weak typeof(self) weakSelf = self;
         cell.actionHandler = ^{
@@ -1877,7 +1919,11 @@ static NSString *LCDownloadsDisplaySignature(
     LCUpdaterStyleSettingsCell(cell);
     LCUpdaterSetCellIconTile(cell, @"trash", [UIColor systemRedColor]);
     cell.textLabel.text = LCLocalized(@"Clear All Downloads");
-    cell.textLabel.textColor = [UIColor systemRedColor];
+    cell.textLabel.textColor = _clearingAll
+        ? [UIColor tertiaryLabelColor] : [UIColor systemRedColor];
+    cell.selectionStyle = _clearingAll
+        ? UITableViewCellSelectionStyleNone
+        : UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.accessoryView = nil;
     return cell;
@@ -1984,6 +2030,9 @@ static NSString *LCDownloadsDisplaySignature(
         [controller reloadFromManager];
         if (error) {
             [controller presentArchiveDeleteError:error forArchived:archived];
+        } else {
+            LCUpdaterShowToastOnController(controller,
+                LCLocalized(@"Deleted"), LCUpdaterToastStyleSuccess);
         }
     }];
 }
@@ -2004,6 +2053,8 @@ static NSString *LCDownloadsDisplaySignature(
 }
 - (void)multiThreadDownloadToggled:(UISwitch *)toggle {
     LCUpdaterSetMultiThreadDownloadEnabled(toggle.on);
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
 }
 - (void)pickArchiveKeepCount {
     NSUInteger current = LCUpdaterAppArchiveKeepCount();
@@ -2090,6 +2141,9 @@ static NSString *LCDownloadsDisplaySignature(
     });
 }
 - (void)confirmClearAll {
+    if (_clearingAll || self.presentedViewController) {
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:LCLocalized(@"Clear All Downloads?")
                                                                    message:LCLocalized(@"Deletes all deletable downloaded IPAs. Install- and backup-protected files are kept, with an explanation.")
@@ -2097,15 +2151,23 @@ static NSString *LCDownloadsDisplaySignature(
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Cancel") style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:LCLocalized(@"Clear") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *action) {
         LCUpdaterDownloadsViewController *controller = weakSelf;
-        if (!controller) {
+        if (!controller || controller->_clearingAll) {
             return;
         }
+        controller->_clearingAll = YES;
+        [controller.tableView reloadData];
         [[LCUpdaterAppDownloadManager sharedManager] clearAllArchivesWithCompletion:^(NSUInteger deletedCount, NSArray<NSString *> *skippedMessages) {
             LCUpdaterDownloadsViewController *strongController = weakSelf;
             if (!strongController) {
                 return;
             }
+            strongController->_clearingAll = NO;
             [strongController reloadFromManager];
+            if (skippedMessages.count == 0) {
+                LCUpdaterShowToastOnController(strongController,
+                    LCLocalized(@"Cleared"),
+                    LCUpdaterToastStyleSuccess);
+            }
             if (skippedMessages.count > 0) {
                 NSString *details = LCUpdaterTruncatedNameList(skippedMessages);
                 NSString *message = deletedCount > 0

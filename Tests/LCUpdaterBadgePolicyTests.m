@@ -4,6 +4,7 @@
 // delete/rename/restore (CR-1) and nested same-name tweaks (QA-3).
 
 #import <Foundation/Foundation.h>
+#include <stdio.h>
 #import "LCUpdaterBadgePolicy.h"
 
 static int LCFail(NSString *name) {

@@ -1126,7 +1126,22 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // would relayout the incoming page under the transition.
     CGFloat overlap =
         LCUpdaterTabBarOverlapInView(self.view, _pluginTabs.view);
-    LCUpdaterPublishedHostBarOverlap = overlap;
+    UIViewController *selectedPage =
+        _pluginTabs.selectedViewController;
+    BOOL modalOver = (self.presentedViewController &&
+        !self.presentedViewController.isBeingDismissed) ||
+        (selectedPage.presentedViewController &&
+         !selectedPage.presentedViewController
+              .isBeingDismissed);
+    // Publish only from the visible container: a hidden /
+    // off-window / modal-covered sibling still lays out
+    // (rebuild, rotation under a sheet) and its overlap
+    // (modal bar, stale geometry) overwrote the on-screen
+    // container's published value that toast/batch use.
+    if (self.view.window && !self.view.hidden &&
+        self.view.alpha > 0.01 && !modalOver) {
+        LCUpdaterPublishedHostBarOverlap = overlap;
+    }
     CGFloat safeBottom = self.view.safeAreaInsets.bottom;
     CGFloat extra = (CGFloat)LCUpdaterTabCapsuleContentExtraInset(
         overlap, safeBottom);
@@ -1168,13 +1183,6 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     // the anchor on disappear; a layout pass under the
     // sheet (rotation / resize) must not republish and
     // re-anchor modal toasts to the covered capsule.
-    UIViewController *selectedPage =
-        _pluginTabs.selectedViewController;
-    BOOL modalOver = (self.presentedViewController &&
-        !self.presentedViewController.isBeingDismissed) ||
-        (selectedPage.presentedViewController &&
-         !selectedPage.presentedViewController
-              .isBeingDismissed);
     if (_tabCapsuleView && _tabCapsuleBottomConstraint &&
         self.view.window && !self.view.hidden &&
         self.view.alpha > 0.01 && !modalOver) {
@@ -1218,8 +1226,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         // Pill geometry depends on the laid-out switcher
         // width (narrow-screen clamp). Only on size change:
         // layout passes during a page switch must not snap
-        // the pill mid-slide.
+        // the pill mid-slide. Segment widths re-apply from
+        // the same actual width so pill/segment/badge
+        // stay in one caliber after rotation/clamp.
+        [self applyTabCapsuleSegmentWidths];
         [self layoutTabCapsulePillAnimated:NO];
+        [self layoutTabCapsuleBadgesAnimated:NO];
     }
 }
 - (void)traitCollectionDidChange:
@@ -1652,6 +1664,41 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
         x += width;
     }
 }
+/// Segment widths from the switcher's ACTUAL laid-out
+/// width (pill/badge geometry uses the same), falling
+/// back to the nominal capsule width before first
+/// layout. Applying nominal widths while the capsule
+/// is clamped narrow (leading/trailing >= 16) made the
+/// control compress segments proportionally while the
+/// pill framed nominal-width slots — pill and segment
+/// drifted apart. Guarded writes: safe from layout.
+- (void)applyTabCapsuleSegmentWidths {
+    if (!_pageSwitcher) {
+        return;
+    }
+    NSUInteger count =
+        (NSUInteger)MAX(_pageSwitcher.numberOfSegments, 0);
+    if (count == 0) {
+        return;
+    }
+    CGFloat switcherWidth =
+        CGRectGetWidth(_pageSwitcher.bounds);
+    if (switcherWidth < 1) {
+        switcherWidth =
+            (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
+    }
+    NSInteger selected = _pageSwitcher.selectedSegmentIndex;
+    _pageSwitcher.apportionsSegmentWidthsByContent = NO;
+    for (NSUInteger i = 0; i < count; i++) {
+        CGFloat width = LCUpdaterTabCapsuleSegmentWidth(
+            i, selected, count, switcherWidth);
+        if (fabs([_pageSwitcher widthForSegmentAtIndex:(NSInteger)i] -
+                 width) > 0.5) {
+            [_pageSwitcher setWidth:width
+                forSegmentAtIndex:(NSInteger)i];
+        }
+    }
+}
 - (void)applyTabCapsuleSegmentContent {
     if (!_pageSwitcher) {
         return;
@@ -1681,18 +1728,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterReplacedHostTabKind) {
     BOOL selectionChanged = _tabCapsulePillIndex >= 0 &&
         _tabCapsulePillIndex != selected;
     void (^apply)(void) = ^{
-    NSUInteger count =
-        (NSUInteger)MAX(self->_pageSwitcher.numberOfSegments, 0);
-    CGFloat switcherWidth =
-        (CGFloat)LCUpdaterTabCapsuleWidth(count) - 6;
-    self->_pageSwitcher.apportionsSegmentWidthsByContent = NO;
+    [self applyTabCapsuleSegmentWidths];
     for (NSInteger i = 0;
          i < (NSInteger)self->_pageSwitcher.numberOfSegments; i++) {
         NSUInteger index = (NSUInteger)i;
-        [self->_pageSwitcher
-            setWidth:LCUpdaterTabCapsuleSegmentWidth(
-                         index, selected, count, switcherWidth)
-            forSegmentAtIndex:i];
         NSString *title = index < self->_tabCapsuleTitles.count
             ? self->_tabCapsuleTitles[index] : @"";
         UIImage *fallback = index < self->_tabCapsuleImages.count
@@ -1895,6 +1934,8 @@ static void *LCUpdaterPluginTabsKVOContext =
 @property (nonatomic, assign) NSTimeInterval lastNativeTabEarlyExitLog;
 @property (nonatomic, assign) NSTimeInterval lastNativeTabViewScanTime;
 @property (nonatomic, assign) NSTimeInterval lastNativeTabRerankTime;
+@property (nonatomic, assign) NSTimeInterval lastHideTweaksLog;
+@property (nonatomic, assign) BOOL lastDiscoveryWasNil;
 @property (nonatomic, assign) NSTimeInterval lastNativeDiscoveryTime;
 @property (nonatomic, weak, nullable) UITabBarController *lastDiscoveredHost;
 @property (nonatomic, strong, nullable) NSHashTable<UITabBarController *> *nativeViewScanCandidates;
@@ -2301,7 +2342,14 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         strongSelf->_badgePollInFlight = NO;
         [strongSelf updateBadgeWithSnapshot:snapshot];
-        if ([strongSelf badgePollTargetLandedInSnapshot:snapshot] ||
+        BOOL landed =
+            [strongSelf badgePollTargetLandedInSnapshot:snapshot];
+        if (landed) {
+            LCUpdaterShowToastGlobal(
+                LCLocalized(@"Install complete"),
+                LCUpdaterToastStyleSuccess);
+        }
+        if (landed ||
             snapshot.updateCount != strongSelf->_preHandoffBadgeCount) {
             [strongSelf finishBadgePoll];
             // Full forced pass once the install landed (tweak + plugin).
@@ -2993,16 +3041,19 @@ static void *LCUpdaterPluginTabsKVOContext =
         [self logNativeTabEarlyExit:@"no-active-scene"];
         return nil;
     }
-    // Steady state: vc==0 SwiftUI host already recorded and
-    // still structurally the root bar — no rescan. A SwiftUI
-    // rebuild that replaces the host takes the old bar out of
-    // the window, which fails the structural check and falls
-    // through to full discovery.
-    BOOL recordedVc0Host = _hostTabBarController &&
-        _hostTabBarController.viewControllers.count == 0 &&
-        MAX(_hostTabBarController.tabBar.items.count,
-            [self nativeTabsOfHost:_hostTabBarController].count) >= 2;
-    if (_hostTabBarController && recordedVc0Host &&
+    // Steady state: recorded host (vc==0 SwiftUI or a
+    // real UIKit tab list) still structurally the root
+    // bar — no rescan. Restricting this to vc==0 sent
+    // every other host shape through full controller
+    // recursion + diag building every 0.45s forever. A
+    // rebuild that replaces the host takes the old bar
+    // out of the window, which fails the structural
+    // check and falls through to full discovery.
+    BOOL recordedHost = _hostTabBarController &&
+        MAX(_hostTabBarController.viewControllers.count,
+            MAX(_hostTabBarController.tabBar.items.count,
+                [self nativeTabsOfHost:_hostTabBarController].count)) >= 2;
+    if (_hostTabBarController && recordedHost &&
         [self isStructurallyValidNativeHost:_hostTabBarController]) {
         // A title-unknown recorded host may be a secondary bar
         // adopted first by the setter; re-rank at most every 5s
@@ -3033,6 +3084,14 @@ static void *LCUpdaterPluginTabsKVOContext =
         [self isStructurallyValidNativeHost:
             _lastDiscoveredHost]) {
         return _lastDiscoveredHost;
+    }
+    // Nil results cache briefly too: a host-less window
+    // (secondary LC, pre-attach) otherwise re-ran the
+    // full recursion on every 0.15s tick. 0.45s keeps
+    // first-attach latency at most 3 ticks.
+    if (_lastDiscoveryWasNil &&
+        discoveryNow - _lastNativeDiscoveryTime < 0.45) {
+        return nil;
     }
     NSMutableArray<UIWindow *> *windows = [NSMutableArray array];
     for (UIWindow *window in scene.windows) {
@@ -3102,7 +3161,12 @@ static void *LCUpdaterPluginTabsKVOContext =
     // (IsHostUI gate) and sheets fail the structural check.
     UITabBarController *best = nil;
     NSInteger bestScore = -1;
-    NSMutableArray<NSString *> *diag = [NSMutableArray array];
+    // Build diag strings only when the 10s log throttle
+    // would let them out; assembling titles/signature
+    // every discovery pass was pure per-tick churn.
+    BOOL wantDiag = now - _lastNativeTabDiagLog >= 10.0;
+    NSMutableArray<NSString *> *diag = wantDiag
+        ? [NSMutableArray array] : nil;
     NSUInteger index = 0;
     for (UITabBarController *tabs in candidates) {
         NSUInteger vcCount = tabs.viewControllers.count;
@@ -3148,40 +3212,49 @@ static void *LCUpdaterPluginTabsKVOContext =
             bestScore = score;
             best = tabs;
         }
-        NSMutableArray<NSString *> *titles = [NSMutableArray array];
-        for (UITabBarItem *item in tabs.tabBar.items) {
-            if (titles.count >= 6) {
-                break;
-            }
-            [titles addObject:[self nativeTabDiagTitle:item.title]];
-        }
-        if (titles.count == 0) {
-            for (NSString *title in
-                 [self nativeTabTitlesOfHost:tabs]) {
+        if (wantDiag) {
+            NSMutableArray<NSString *> *titles =
+                [NSMutableArray array];
+            for (UITabBarItem *item in tabs.tabBar.items) {
                 if (titles.count >= 6) {
                     break;
                 }
-                [titles addObject:[self nativeTabDiagTitle:title]];
+                [titles addObject:
+                    [self nativeTabDiagTitle:item.title]];
             }
+            if (titles.count == 0) {
+                for (NSString *title in
+                     [self nativeTabTitlesOfHost:tabs]) {
+                    if (titles.count >= 6) {
+                        break;
+                    }
+                    [titles addObject:
+                        [self nativeTabDiagTitle:title]];
+                }
+            }
+            [diag addObject:[NSString stringWithFormat:
+                @"#%lu class=%@ vc=%lu items=%lu known=%lu structural=%d "
+                @"excluded=%d depth=%lu score=%ld titles=[%@]",
+                (unsigned long)index,
+                NSStringFromClass([tabs class]),
+                (unsigned long)vcCount,
+                (unsigned long)itemCount, (unsigned long)known,
+                structural, excluded, (unsigned long)depth,
+                (long)score,
+                [titles componentsJoinedByString:@","]]];
         }
-        [diag addObject:[NSString stringWithFormat:
-            @"#%lu class=%@ vc=%lu items=%lu known=%lu structural=%d "
-            @"excluded=%d depth=%lu score=%ld titles=[%@]",
-            (unsigned long)index, NSStringFromClass([tabs class]),
-            (unsigned long)vcCount,
-            (unsigned long)itemCount, (unsigned long)known,
-            structural, excluded, (unsigned long)depth,
-            (long)score, [titles componentsJoinedByString:@","]]];
         index++;
     }
     if (bestScore < 0) {
         best = nil;
     }
     _lastDiscoveredHost = best;
+    _lastDiscoveryWasNil = best == nil;
     _lastNativeDiscoveryTime = now;
     // Throttled diagnostics: log when the picture changes, at
     // most every 10s, so an exported log shows why no tab (or
     // which bar) was chosen without flooding on the 0.15s tick.
+    if (wantDiag) {
     NSString *signature = [NSString stringWithFormat:
         @"candidates=%lu chosen=%@ | %@",
         (unsigned long)candidates.count,
@@ -3189,11 +3262,13 @@ static void *LCUpdaterPluginTabsKVOContext =
                 (unsigned long)[candidates indexOfObject:best]]
              : @"none",
         [diag componentsJoinedByString:@"; "]];
-    if (now - _lastNativeTabDiagLog >= 10.0 &&
-        ![signature isEqualToString:_lastNativeTabDiagSignature]) {
-        _lastNativeTabDiagLog = now;
+    // Stamp even when unchanged, or wantDiag stays true
+    // and diag rebuilds on every pass after the first 10s.
+    _lastNativeTabDiagLog = now;
+    if (![signature isEqualToString:_lastNativeTabDiagSignature]) {
         _lastNativeTabDiagSignature = signature;
         LCUpdaterLog(@"Native tab host diag: %@", signature);
+    }
     }
     return best;
 }
@@ -3598,12 +3673,23 @@ static void *LCUpdaterPluginTabsKVOContext =
     container.tabCapsuleBadgeLabels = badgeLabels;
     container.tabCapsulePillView = pill;
     container.tabCapsuleView = capsule;
-    LCUpdaterRegisterTabCapsuleView(capsule);
-    LCUpdaterRegisterTabCapsuleScrollHandler(container);
-    LCUpdaterSetTabCapsuleHiddenForBatchBar(
-        container.tabCapsuleHiddenForBatchBar);
-    LCUpdaterSetTabCapsuleScrollHidden(
-        container.tabCapsuleScrollHidden);
+    // Register / publish globals only when already in a
+    // window. Embedding happens pre-attach (retained
+    // Sources page, dock closed, language rebuild): an
+    // off-window embed used to steal the capsule
+    // registry + scroll handler from the visible
+    // sibling and overwrite the global batch/scroll
+    // hidden flags with this container's stale values.
+    // viewWillAppear re-registers all four on entry,
+    // and didMoveToWindow re-registers the capsule.
+    if (container.isViewLoaded && container.view.window) {
+        LCUpdaterRegisterTabCapsuleView(capsule);
+        LCUpdaterRegisterTabCapsuleScrollHandler(container);
+        LCUpdaterSetTabCapsuleHiddenForBatchBar(
+            container.tabCapsuleHiddenForBatchBar);
+        LCUpdaterSetTabCapsuleScrollHidden(
+            container.tabCapsuleScrollHidden);
+    }
     // Detail push/pop drives capsule visibility; no other
     // code owns these navigation delegates.
     for (UIViewController *page in tabs.viewControllers) {
@@ -4022,10 +4108,15 @@ static void *LCUpdaterPluginTabsKVOContext =
 }
 
 /// Still the live Sources page: container parented to it,
-/// and it remains in the host subtree (controller ancestry
-/// or view ancestry under the host view) or in a normal
-/// window. A SwiftUI rebuild that discards the page breaks
-/// one of these and the next poll re-discovers.
+/// and it remains attached to the host — controller
+/// ancestry, view ancestry under the host view, or (the
+/// vc==0 SwiftUI shape, page hosted beside the bar) the
+/// same normal window as the host with its view under
+/// that window's root view. Merely being in some normal
+/// window, or the host alone being in a window while the
+/// candidate is detached/off-window, is NOT valid: that
+/// kept a discarded page "valid" forever and the overlay
+/// never re-mounted on the rebuilt page.
 - (BOOL)sourcesOverlayCandidateStillValid:
     (UIViewController *)candidate
     host:(UITabBarController *)host {
@@ -4051,17 +4142,31 @@ static void *LCUpdaterPluginTabsKVOContext =
             }
         }
     }
+    // Retained off-window page (another tab selected)
+    // reaches here only via the ancestry checks above;
+    // detached + off-window is discarded, however live
+    // the host is. In-window sibling hosting (vc==0)
+    // must share the host's own normal window and sit
+    // under its root view — a page in another window or
+    // floating directly on the window (sheet/orphan)
+    // is not the host's Sources page.
     UIWindow *window = candidate.view.window;
-    if (window && !window.hidden &&
-        window.windowLevel == UIWindowLevelNormal) {
-        return YES;
+    if (!window || window.hidden ||
+        window.windowLevel != UIWindowLevelNormal ||
+        !host.isViewLoaded || host.view.window != window) {
+        return NO;
     }
-    // Retained off-window page (another tab selected) is
-    // valid only while the host itself is in a window; a
-    // rebuilt-away host takes its whole subtree off-window.
-    return host.isViewLoaded && host.view.window &&
-        !host.view.window.hidden &&
-        host.view.window.windowLevel == UIWindowLevelNormal;
+    UIViewController *root = window.rootViewController;
+    if (!root.isViewLoaded) {
+        return NO;
+    }
+    for (UIView *view = candidate.view; view;
+         view = view.superview) {
+        if (view == root.view) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 /// First navigation controller at or below the candidate
@@ -4539,6 +4644,21 @@ static void *LCUpdaterPluginTabsKVOContext =
 /// sync tick, so a host rebuild that re-adds Tweaks is
 /// re-hidden and a failed restore is retried. Selection
 /// sitting on Tweaks moves to Sources before removal.
+///
+/// Reconcile runs every tick; when the host re-adds
+/// Tweaks (or a restore cannot land) the same outcome
+/// repeats every 0.15s and the log flooded. At most
+/// one reconcile line per 10s; the work itself is
+/// unchanged.
+- (void)logHideTweaksReconcile:(NSString *)message {
+    NSTimeInterval now =
+        [NSDate timeIntervalSinceReferenceDate];
+    if (now - _lastHideTweaksLog < 10.0) {
+        return;
+    }
+    _lastHideTweaksLog = now;
+    LCUpdaterLog(@"%@", message);
+}
 - (void)reconcileOverlayTweaksTabForHost:
     (UITabBarController *)host {
     if (!host) {
@@ -4599,8 +4719,8 @@ static void *LCUpdaterPluginTabsKVOContext =
                                        forHost:host];
                 }
             }
-            LCUpdaterLog(
-                @"Sources overlay: Tweaks tab hidden");
+            [self logHideTweaksReconcile:
+                @"Sources overlay: Tweaks tab hidden"];
             return;
         }
         if (tweaksIndex != NSNotFound) {
@@ -4616,8 +4736,8 @@ static void *LCUpdaterPluginTabsKVOContext =
             // host now speaks [UITab]. Build the tab around
             // the cached controller instead of leaving
             // Tweaks missing until the host rebuilds.
-            LCUpdaterLog(
-                @"Sources overlay: Tweaks restore representation mismatch (controller cached, tabs host)");
+            [self logHideTweaksReconcile:
+                @"Sources overlay: Tweaks restore representation mismatch (controller cached, tabs host)"];
             cached.uiTab =
                 [self nativeTabForController:cached.controller];
         }
@@ -4639,8 +4759,8 @@ static void *LCUpdaterPluginTabsKVOContext =
                          animated:NO];
             [self pruneReplacedHostTabsPresentInNativeTabs:
                       [self nativeTabsOfHost:host]];
-            LCUpdaterLog(
-                @"Sources overlay: Tweaks tab restored");
+            [self logHideTweaksReconcile:
+                @"Sources overlay: Tweaks tab restored"];
         }
         return;
     }
@@ -4690,7 +4810,7 @@ static void *LCUpdaterPluginTabsKVOContext =
                 host.selectedIndex = sourcesIndex;
             }
         }
-        LCUpdaterLog(@"Sources overlay: Tweaks tab hidden");
+        [self logHideTweaksReconcile:@"Sources overlay: Tweaks tab hidden"];
         return;
     }
     if (tweaksIndex != NSNotFound) {
@@ -4705,13 +4825,13 @@ static void *LCUpdaterPluginTabsKVOContext =
         // Representation flip the other way: hidden as a
         // UITab, host now speaks viewControllers. Insert
         // the tab's own controller.
-        LCUpdaterLog(
-            @"Sources overlay: Tweaks restore representation mismatch (tab cached, controllers host)");
+        [self logHideTweaksReconcile:
+            @"Sources overlay: Tweaks restore representation mismatch (tab cached, controllers host)"];
         cached.controller =
             [self controllerOfNativeTab:cached.uiTab];
         if (!cached.controller) {
-            LCUpdaterLog(
-                @"Sources overlay: cached Tweaks tab has no controller yet; restore deferred");
+            [self logHideTweaksReconcile:
+                @"Sources overlay: cached Tweaks tab has no controller yet; restore deferred"];
         }
     }
     if (cached.controller &&
@@ -4736,7 +4856,7 @@ static void *LCUpdaterPluginTabsKVOContext =
         }
         [self pruneReplacedHostTabsPresentInControllers:
                   host.viewControllers];
-        LCUpdaterLog(@"Sources overlay: Tweaks tab restored");
+        [self logHideTweaksReconcile:@"Sources overlay: Tweaks tab restored"];
     }
 }
 
@@ -5257,9 +5377,22 @@ static void *LCUpdaterPluginTabsKVOContext =
             _embeddedHostSelectedController;
     BOOL titleChanged = title && _embeddedHostSelectedTitle &&
         ![title isEqualToString:_embeddedHostSelectedTitle];
-    if (titleChanged || (controllerChanged && itemChanged)) {
+    // Title is the same-tab proof: a SwiftUI rebuild of
+    // the SAME tab swaps item + controller together, and
+    // closing on that pair alone bypassed the title
+    // guard this check exists for. Item+controller only
+    // closes when the title cannot vouch for the tab
+    // (either side unreadable).
+    BOOL titleVouchesSameTab = title &&
+        _embeddedHostSelectedTitle && !titleChanged;
+    if (titleChanged ||
+        (!titleVouchesSameTab && controllerChanged &&
+         itemChanged)) {
         [self closeEmbeddedNativeTab];
         return;
+    }
+    if (title && !titleChanged) {
+        _embeddedHostSelectedTitle = title;
     }
     if (itemChanged) {
         _embeddedHostSelectedItem = host.tabBar.selectedItem;

@@ -13,6 +13,9 @@
 /// read on utility queues.
 @interface LCStorageScanToken : NSObject
 @property (atomic, assign) BOOL cancelled;
+/// Set when the 100k entry cap stopped a walk with entries
+/// left: totals are a floor, not the real size.
+@property (atomic, assign) BOOL truncated;
 @end
 
 @implementation LCStorageScanToken
@@ -119,6 +122,9 @@ LCUpdaterStorageScanRootsProtected(
                     @(depth + 1)
                 ]];
             }
+        }
+        if (visited >= 100000 && stack.count) {
+            token.truncated = YES;
         }
     }
     return items;
@@ -236,6 +242,9 @@ static void LCUpdaterStorageDeleteItems(
     /// a newer reload supersedes it, so its flush drops it
     /// instead of applying stale rows over the newer scan.
     NSUInteger _pendingGeneration;
+    BOOL _scanTruncated;
+    BOOL _pendingScanTruncated;
+    BOOL _pendingFlushScheduled;
     /// Categories ticked for the bottom Clean Selected bar.
     /// Only categories with eligible items can enter the set;
     /// Downloaded/Duplicate IPAs are mutually exclusive (the
@@ -325,6 +334,10 @@ static void LCUpdaterStorageDeleteItems(
     // frame, not after it.
     [self.tableView reloadData];
     [self.view layoutIfNeeded];
+    // Seed the active-download flag now: it defaulted NO
+    // until the first structural post, so a download
+    // already running at open did not block reloads.
+    [self refreshActiveDownloadFlag];
     [[NSNotificationCenter defaultCenter]
         addObserver:self
            selector:@selector(downloadsDidChange:)
@@ -398,6 +411,15 @@ static void LCUpdaterStorageDeleteItems(
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self refreshActiveDownloadFlag];
+    // A snapshot deferred for scrolling must land on
+    // re-entry even inside the 3s throttle below, or the
+    // page (and cached total) stays on the old snapshot.
+    if (_pendingScrollReload &&
+        !self.tableView.isDragging &&
+        !self.tableView.isDecelerating) {
+        [self flushPendingScrollReload];
+    }
     BOOL wasDirty = _storageDirty;
     _storageDirty = NO;
     // Throttle appearance rescans: push/pop and modal
@@ -450,6 +472,7 @@ static void LCUpdaterStorageDeleteItems(
         if (!controller) return;
         controller->_trailingReloadScheduled = NO;
         if (!controller->_storageDirty) return;
+        [controller refreshActiveDownloadFlag];
         if ([controller storageReloadBlocked]) {
             [controller scheduleTrailingStorageReload];
             return;
@@ -778,7 +801,14 @@ static void LCUpdaterStorageDeleteItems(
                         controller->_pendingSummaries = summaries;
                         controller->_pendingRoots = roots;
                         controller->_pendingGeneration = generation;
+                        controller->_pendingScanTruncated =
+                            token.truncated;
                         controller->_pendingScrollReload = YES;
+                        // Scroll-end callbacks can be missed
+                        // (leave mid-deceleration, interrupted
+                        // drag): poll until settled so the
+                        // pending snapshot cannot hang forever.
+                        [controller schedulePendingScrollFlush];
                     } else {
                         controller->_pendingScrollReload = NO;
                         controller->_pendingItems = nil;
@@ -787,6 +817,7 @@ static void LCUpdaterStorageDeleteItems(
                         controller->_items = items;
                         controller->_summaries = summaries;
                         controller->_roots = roots;
+                        controller->_scanTruncated = token.truncated;
                         controller->_loaded = YES;
                         [controller recomputeCachedTotals];
                         [controller cacheStorageTotal];
@@ -890,6 +921,33 @@ static void LCUpdaterStorageDeleteItems(
     _pendingItems = nil;
     _pendingSummaries = nil;
     _pendingRoots = nil;
+    _pendingScanTruncated = NO;
+}
+
+- (void)schedulePendingScrollFlush {
+    if (_pendingFlushScheduled) {
+        return;
+    }
+    _pendingFlushScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCUpdaterStorageViewController *controller = weakSelf;
+        if (!controller) {
+            return;
+        }
+        controller->_pendingFlushScheduled = NO;
+        if (!controller->_pendingScrollReload) {
+            return;
+        }
+        if (controller.tableView.isDragging ||
+            controller.tableView.isDecelerating) {
+            [controller schedulePendingScrollFlush];
+            return;
+        }
+        [controller flushPendingScrollReload];
+    });
 }
 
 - (void)flushPendingScrollReload {
@@ -908,11 +966,13 @@ static void LCUpdaterStorageDeleteItems(
         *summaries = _pendingSummaries;
     NSDictionary<NSNumber *, NSArray<NSString *> *> *roots =
         _pendingRoots;
+    BOOL truncated = _pendingScanTruncated;
     [self clearPendingScrollReload];
     if (summaries) {
         _items = items;
         _summaries = summaries;
         _roots = roots;
+        _scanTruncated = truncated;
         _loaded = YES;
         [self recomputeCachedTotals];
         [self cacheStorageTotal];
@@ -1147,20 +1207,25 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     LCStorageSetText(title, LCLocalized(@"Total"));
     int64_t total = [self grandTotalBytes];
     LCStorageSetText(size, _loaded
-        ? LCFormatSize(@(total)) : @"…");
-    LCStorageSetText(subtitle,
-        LCLocalized(@"By group · select categories to clean"));
+        ? (_scanTruncated
+               ? [NSString stringWithFormat:@"≥ %@",
+                     LCFormatSize(@(total)) ?: @"0"]
+               : LCFormatSize(@(total)))
+        : @"…");
+    LCStorageSetText(subtitle, _scanTruncated
+        ? LCLocalized(@"Minimum total · scan limit reached")
+        : LCLocalized(@"By group · select categories to clean"));
     // Segment bar + legend rebuild only when their inputs
     // move; tearing down/re-adding segment views and
     // constraints on every header configure churned layout
     // while scrolling back to the top.
     NSString *signature = [NSString stringWithFormat:
-        @"%d|%lld|%lld|%lld|%lld|%d|%@",
+        @"%d|%lld|%lld|%lld|%lld|%d|%d|%@",
         _loaded, (long long)total,
         (long long)[self totalBytesForGroup:0],
         (long long)[self totalBytesForGroup:1],
         (long long)[self totalBytesForGroup:2],
-        LCUpdaterUsesEnglish(),
+        _scanTruncated, LCUpdaterUsesEnglish(),
         self.traitCollection.preferredContentSizeCategory];
     if ([objc_getAssociatedObject(
              cell, &kLCStorageHeaderSignatureKey)
@@ -2196,6 +2261,16 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
             }
             controller->_textView.text = text.length
                 ? text : LCLocalized(@"The log is empty.");
+            // Newest lines are at the end: land there, not
+            // at the top of a long log.
+            [controller->_textView layoutIfNeeded];
+            NSUInteger length =
+                controller->_textView.text.length;
+            if (length) {
+                [controller->_textView
+                    scrollRangeToVisible:
+                        NSMakeRange(length - 1, 1)];
+            }
         });
     });
 }
@@ -2270,6 +2345,8 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
             LCUpdaterLogClear();
             dispatch_async(dispatch_get_main_queue(), ^{
                 [weakSelf reloadLog];
+                LCUpdaterShowToastGlobal(LCLocalized(@"Cleared"),
+                    LCUpdaterToastStyleSuccess);
             });
         });
     }]];

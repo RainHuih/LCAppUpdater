@@ -120,12 +120,27 @@ static void LCUpdaterPushChoiceAttempt(UIViewController *host, NSString *title,
         // user cancelled a waiting card) retry briefly; the
         // WhenFree variant waits ~30s for waiting-card completions
         // whose next step is this choice.
+        // Long WhenFree wait (~30s) only while the host is
+        // still the visible stack top under a covering card;
+        // once the user navigates away, drop instead of
+        // suddenly pushing the choice when they return.
+        // Short grace covers pop/push transitions. Weak host:
+        // the retry must not retain the page by itself.
+        BOOL hostLeft = !hostInWindow || !hostIsStackTop;
         if (![visible isKindOfClass:[LCUpdaterChoiceViewController class]] &&
-            attempt < maxAttempts) {
+            attempt < maxAttempts &&
+            !(hostLeft && attempt >= 3)) {
+            __weak UIViewController *weakHost = host;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.3 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                LCUpdaterPushChoiceAttempt(host, title, options,
+                UIViewController *retryHost = weakHost;
+                if (!retryHost) {
+                    LCUpdaterLog(@"Choice not presented (host gone): %@",
+                                 title);
+                    return;
+                }
+                LCUpdaterPushChoiceAttempt(retryHost, title, options,
                                            selectedIndex, onSelect,
                                            attempt + 1, maxAttempts);
             });
@@ -636,6 +651,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)translationEnabledToggled:(UISwitch *)toggle {
     LCUpdaterSetTranslationEnabled(toggle.on);
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
     [self.tableView reloadData];
 }
 
@@ -1129,6 +1146,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     if (indexPath.section == 1) {
         LCUpdaterTranslationClearCache();
         LCUpdaterLightHaptic();
+        LCUpdaterShowToastOnController(self, LCLocalized(@"Cleared"),
+                                       LCUpdaterToastStyleSuccess);
         return;
     }
     if (indexPath.row == 0) {
@@ -1182,6 +1201,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // ON-but-unauthorized, permission revoked in Settings).
     BOOL _notifyAuthorizationKnown;
     BOOL _notifyAuthorized;
+    BOOL _notifyPermissionInFlight;
     // Set when a change notification lands while off-window
     // (or before first appear): viewWillAppear only pays
     // the header rebuild + full reload when something
@@ -1737,8 +1757,37 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // Rotation/resize: the header card is constraint-based
+    // inside its host, so width changes relayout it in
+    // place. Rebuilding the whole card here ran every
+    // layout frame of the rotation. Only the host frame
+    // width is stale; fix that without a rebuild.
     UIView *header = self.tableView.tableHeaderView;
-    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+    CGFloat width = self.tableView.bounds.size.width;
+    if (header && width > 0.5 &&
+        fabs(header.frame.size.width - width) > 0.5) {
+        CGRect frame = header.frame;
+        frame.size.width = width;
+        header.frame = frame;
+        [header layoutIfNeeded];
+    }
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    // Dynamic Type / bold change: header fonts scale via
+    // adjustsFont, but the fixed host height does not —
+    // rebuild once so the card height matches the text.
+    BOOL categoryChanged =
+        ![previous.preferredContentSizeCategory
+            isEqualToString:
+                self.traitCollection.preferredContentSizeCategory];
+    BOOL boldChanged = NO;
+    if (@available(iOS 13.0, *)) {
+        boldChanged = previous.legibilityWeight !=
+            self.traitCollection.legibilityWeight;
+    }
+    if ((categoryChanged || boldChanged) && self.isViewLoaded &&
+        _settingsPage == 0 && self.tableView.tableHeaderView) {
         [self refreshHeaderCard];
     }
 }
@@ -2541,10 +2590,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             ? LCLocalized(@"Notifications Are Off") : nil;
         // ON-but-unauthorized shows OFF: turning it on re-requests
         // permission instead of silently staying enabled-but-dead.
-        LCSettingsSwitchInCell(cell, nil, self,
+        UISwitch *notifySwitch = LCSettingsSwitchInCell(cell, nil, self,
             @selector(notifyUpdatesToggled:),
             notifyEnabled && !notifyUnauthorized,
             LCLocalized(@"Update Alerts"));
+        // Reconfigure must not re-enable the switch while a
+        // permission request is in flight (the helper resets
+        // enabled=YES for reuse).
+        notifySwitch.enabled = !_notifyPermissionInFlight;
         return cell;
     }
     if (indexPath.section == 12) {
@@ -3051,13 +3104,20 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     LCUpdaterPresentPluginUpdate(self);
 }
 - (void)notifyUpdatesToggled:(UISwitch *)toggle {
+    if (_notifyPermissionInFlight) {
+        [self.tableView reloadData];
+        return;
+    }
     LCUpdaterLightHaptic();
     if (!toggle.on) {
         LCUpdaterSetNotifyUpdatesEnabled(NO);
+        LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                       LCUpdaterToastStyleSuccess);
         return;
     }
     // Permission is requested only here, when the user turns the
     // toggle on — never from a background check or config restore.
+    _notifyPermissionInFlight = YES;
     toggle.enabled = NO;
     __weak typeof(self) weakSelf = self;
     LCUpdaterRequestUpdateNotificationPermission(^(BOOL granted) {
@@ -3067,6 +3127,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             if (!controller) {
                 return;
             }
+            controller->_notifyPermissionInFlight = NO;
             controller->_notifyAuthorizationKnown = YES;
             controller->_notifyAuthorized = NO;
             [controller.tableView reloadData];
@@ -3095,6 +3156,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             if (!controller) {
                 return;
             }
+            controller->_notifyPermissionInFlight = NO;
             controller->_notifyAuthorizationKnown = YES;
             controller->_notifyAuthorized = presentable;
             [controller.tableView reloadData];
@@ -3110,15 +3172,21 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
 - (void)fallbackSourceToggled:(UISwitch *)toggle {
     LCUpdaterSetFallbackSourceEnabled(toggle.on);
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
 }
 - (void)multiThreadDownloadToggled:(UISwitch *)toggle {
     LCUpdaterSetMultiThreadDownloadEnabled(toggle.on);
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
 }
 - (void)betaChannelToggled:(UISwitch *)toggle {
     [[NSUserDefaults standardUserDefaults] setBool:toggle.on
                                             forKey:LCUpdaterBetaChannelDefaultsKey];
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
     // Re-check immediately so the offered build matches the channel.
     // Mid-check toggles queue one follow-up check instead of letting
     // the in-flight (old-channel) result present.
@@ -3132,6 +3200,8 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     [[NSUserDefaults standardUserDefaults] setBool:toggle.on
                                             forKey:LCUpdaterDevChannelDefaultsKey];
     LCUpdaterLightHaptic();
+    LCUpdaterShowToastOnController(self, LCLocalized(@"Saved"),
+                                   LCUpdaterToastStyleSuccess);
     if (!_checkingUpdate) {
         [self checkPluginUpdate];
     }
@@ -3155,7 +3225,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         if (controller && controller->_checkingUpdate) {
             LCUpdaterShowToastOnController(controller,
                 LCLocalized(@"Checking for Updates…"),
-                LCUpdaterToastStyleInfo);
+                LCUpdaterToastStyleProgress);
         }
     });
     [[LCUpdaterSelfUpdate sharedUpdater] checkForUpdateForced:YES completion:^(LCUpdaterSelfUpdateInfo *info, NSError *error) {
@@ -3592,6 +3662,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     __block BOOL nativeTabRestored = NO;
     NSString *restoredEntryMode = nil;
     __block BOOL archiveKeepChanged = NO;
+    __block NSNumber *restoredArchiveKeep = nil;
+    __block BOOL archiveKeepRemoved = NO;
+    __block NSUInteger preRestoreKeep = 0;
+    __block NSUInteger effectiveKeep = 0;
     // Follows + baselines restore as one reconciled pair, not
     // two independent keys (see LCUpdaterApplyRestoredFollowState).
     // The absent-key sentinel is a distinct reset state, not
@@ -3680,6 +3754,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 restored++;
                 continue;
             }
+            if ([key isEqualToString:
+                     LCUpdaterAppArchiveKeepCountDefaultsKey]) {
+                archiveKeepRemoved = YES;
+            }
             [plan addObject:@{@"key": key, @"remove": @YES}];
             restored++;
             noteRestoredKey(key);
@@ -3750,12 +3828,18 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         // dictionary (or be overwritten by it mid-flight).
         [plan addObject:@{@"key": key, @"value": value}];
         restored++;
+        if ([key isEqualToString:
+                 LCUpdaterAppArchiveKeepCountDefaultsKey] &&
+            [value isKindOfClass:[NSNumber class]]) {
+            restoredArchiveKeep = value;
+        }
         if ([key isEqualToString:LCUpdaterEntryModeDefaultsKey]) {
             restoredEntryMode = value;
         }
         noteRestoredKey(key);
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+    void (^applyRestore)(void) = ^{
     _restoringConfig = NO;
     if (restored == 0) {
         [self showConfigBackupAlertWithTitle:LCLocalized(@"Restore Failed") message:LCLocalized(@"Not a valid LCAppUpdater backup file") success:NO];
@@ -3882,7 +3966,10 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         [[LCUpdaterTweakManager sharedManager]
             pruneStaleUpdateResults];
     }
-    if (archiveKeepChanged) {
+    // Prune only on an actual lowering (confirmed above):
+    // restoring the same/higher keep must not delete IPAs
+    // as a side effect of an unrelated config restore.
+    if (archiveKeepChanged && effectiveKeep < preRestoreKeep) {
         [[LCUpdaterAppDownloadManager sharedManager] pruneArchivesNow];
     }
     [[NSNotificationCenter defaultCenter] postNotificationName:LCUpdaterSourcesDidChangeNotification object:nil];
@@ -3907,10 +3994,69 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     }];
     [self.tableView reloadData];
     NSString *message = LCLocalizedFormat(@"Items restored: %lu.", (unsigned long)restored);
+    if (archiveKeepChanged && effectiveKeep < preRestoreKeep) {
+        message = LCUpdaterJoinSentences(message, LCLocalized(
+            @"Archived IPAs above the new limit were deleted."));
+    }
     if (needsRelaunchNote) {
         message = LCUpdaterJoinSentences(message, LCLocalized(@"Language applies the next time the plugin is opened."));
     }
     [self showConfigBackupAlertWithTitle:LCLocalized(@"Config Restored") message:message success:YES];
+    };
+    preRestoreKeep = LCUpdaterAppArchiveKeepCount();
+    effectiveKeep = archiveKeepRemoved
+        ? LCUpdaterNormalizeAppArchiveKeepCount(nil)
+        : (restoredArchiveKeep
+               ? restoredArchiveKeep.unsignedIntegerValue
+               : preRestoreKeep);
+    if (restored > 0 && archiveKeepChanged &&
+        effectiveKeep < preRestoreKeep) {
+        // Lowering keep deletes archived IPAs (keep=0: all
+        // of them). Confirm before applying anything;
+        // Cancel aborts the whole restore.
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:LCLocalized(@"Keep Fewer IPAs?")
+                             message:LCLocalizedFormat(
+                @"Restoring this backup sets Keep IPAs to %lu "
+                 @"(now %lu). Archived IPAs above the new limit "
+                 @"will be deleted now. Cancel stops the restore.",
+                (unsigned long)effectiveKeep,
+                (unsigned long)preRestoreKeep)
+                      preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakPage = self;
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Cancel")
+                      style:UIAlertActionStyleCancel
+                    handler:^(__unused UIAlertAction *action) {
+                        LCUpdaterTokenViewController *page = weakPage;
+                        if (page) {
+                            page->_restoringConfig = NO;
+                        }
+                    }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:LCLocalized(@"Delete")
+                      style:UIAlertActionStyleDestructive
+                    handler:^(__unused UIAlertAction *action) {
+                        applyRestore();
+                    }]];
+        LCUpdaterPresentFromHostWithResolution(self, alert,
+            ^(BOOL presented) {
+            if (!presented) {
+                LCUpdaterTokenViewController *page = weakPage;
+                if (page) {
+                    page->_restoringConfig = NO;
+                    [page showConfigBackupAlertWithTitle:
+                              LCLocalized(@"Restore Failed")
+                        message:LCLocalized(
+                            @"Another operation is in progress. "
+                             @"Please try again later.")
+                        success:NO];
+                }
+            }
+        });
+        return;
+    }
+    applyRestore();
     });
     });
 }
@@ -4006,12 +4152,18 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         dispatch_async(
             dispatch_get_global_queue(
                 QOS_CLASS_USER_INITIATED, 0), ^{
-            [[LCUpdaterService sharedService]
-                setGitHubAccount:account];
+            // Token first: the account is only written once
+            // the token outcome is known, so a declined /
+            // dropped plaintext consent cannot leave a
+            // half-saved account+old-token pair behind.
             NSInteger result = token.length
                 ? [[LCUpdaterService sharedService]
                       setGitHubToken:token allowPlaintext:NO]
                 : LCUpdaterTokenWriteKeychain;
+            if (result != LCUpdaterTokenWriteNeedsPlaintextConsent) {
+                [[LCUpdaterService sharedService]
+                    setGitHubAccount:account];
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
         LCUpdaterTokenViewController *controller = weakSelf;
         if (!controller) { return; }
@@ -4023,7 +4175,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 // no window), leaving the user believing the
                 // token was saved when nothing was stored.
                 controller->_githubVerifyMessage =
-                    LCLocalized(@"Keychain unavailable — token not saved yet.");
+                    LCLocalized(@"Keychain unavailable — account and token not saved yet.");
                 NSDate *askedAt = [NSDate date];
                 UIAlertController *consent = [UIAlertController
                     alertControllerWithTitle:LCLocalized(@"Keychain Unavailable")
@@ -4034,7 +4186,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                     style:UIAlertActionStyleCancel
                     handler:^(__unused UIAlertAction *a) {
                         controller->_githubVerifyMessage =
-                            LCLocalized(@"Token was not saved (Keychain unavailable).");
+                            LCLocalized(@"Account and token were not saved (Keychain unavailable).");
                         [controller.tableView reloadData];
                     }]];
                 [consent addAction:[UIAlertAction
@@ -4046,7 +4198,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                         // a token saved in the meantime.
                         if (-[askedAt timeIntervalSinceNow] > 60) {
                             controller->_githubVerifyMessage =
-                                LCLocalized(@"Token was not saved (Keychain unavailable).");
+                                LCLocalized(@"Account and token were not saved (Keychain unavailable).");
                             [controller.tableView reloadData];
                             return;
                         }
@@ -4057,6 +4209,11 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                 [[LCUpdaterService sharedService]
                                     setGitHubToken:token
                                     allowPlaintext:YES];
+                            if (written ==
+                                LCUpdaterTokenWritePlaintextConsented) {
+                                [[LCUpdaterService sharedService]
+                                    setGitHubAccount:account];
+                            }
                             dispatch_async(
                                 dispatch_get_main_queue(), ^{
                                 [controller
@@ -4065,14 +4222,14 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                                     written ==
                                         LCUpdaterTokenWritePlaintextConsented
                                     ? nil
-                                    : LCLocalized(@"Token was not saved (Keychain unavailable).");
+                                    : LCLocalized(@"Account and token were not saved (Keychain unavailable).");
                                 [controller.tableView reloadData];
                             });
                         });
                     }]];
                 LCUpdaterPresentResultWithHandlers(controller, consent, nil, ^{
                     controller->_githubVerifyMessage =
-                        LCLocalized(@"Token was not saved (Keychain unavailable).");
+                        LCLocalized(@"Account and token were not saved (Keychain unavailable).");
                     [controller.tableView reloadData];
                 });
                 controller->_rateLimitText = nil;
@@ -4087,6 +4244,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         controller->_rateLimitText = nil;
         [controller invalidateEntrySummariesCache];
         [controller.tableView reloadData];
+        LCUpdaterShowToastOnController(controller,
+            LCLocalized(@"Credentials saved"),
+            LCUpdaterToastStyleSuccess);
             });
         });
     }]];
@@ -4115,6 +4275,9 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
                 page->_githubVerifyMessage = nil;
                 page->_rateLimitText = nil;
                 [page.tableView reloadData];
+                LCUpdaterShowToastOnController(page,
+                    LCLocalized(@"Credentials cleared"),
+                    LCUpdaterToastStyleSuccess);
             });
         });
     }]];

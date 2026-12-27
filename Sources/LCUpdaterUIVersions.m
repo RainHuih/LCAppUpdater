@@ -372,6 +372,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     BOOL _archivedIPAsLoaded;
     BOOL _archivedScanInFlight;
     NSUInteger _archivedScanGeneration;
+    /// Generation that owns _archivedScanInFlight: a stale
+    /// completion clears it only if it still owns it, and
+    /// a generation-mismatched completion must clear it
+    /// (else inFlight sticks YES and no scan ever reruns).
+    NSUInteger _archivedScanInFlightGeneration;
     /// First appearance already painted from viewDidLoad;
     /// viewWillAppear must not schedule a full header+table
     /// rebuild for it (that flush landed right after the push
@@ -1898,9 +1903,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                 ? bundle : nil;
         BOOL followed = followBundle.length &&
             LCUpdaterFollowedKeyForBundle(followBundle, snapshot) != nil;
-        NSDictionary *ignoredEntry = installed.bundleIdentifier.length
+        // One bundle for query + both actions: the query
+        // read _bundleIdentifier while Ignore wrote the
+        // installed bundle and Stop Ignoring restored
+        // _bundleIdentifier, so a page whose two differ
+        // showed/executed mismatched ignore state.
+        NSString *ignoreBundle = installed.bundleIdentifier;
+        NSDictionary *ignoredEntry = ignoreBundle.length
             ? [[LCUpdaterService sharedService]
-                  ignoredEntryForBundleIdentifier:bundleIdentifier]
+                  ignoredEntryForBundleIdentifier:ignoreBundle]
             : nil;
         LCUpdaterLog(@"DetailTiming nav-menu-scan: %.1fms",
             ([NSDate timeIntervalSinceReferenceDate] - navStart) * 1000.0);
@@ -1955,7 +1966,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                         weakSelf;
                                     if (c && c->_navButtonsToken == token &&
                                         !c->_match.ignored &&
-                                        LCUpdaterIgnoreApp(c->_installed.displayName, c->_installed.bundleIdentifier)) {
+                                        LCUpdaterIgnoreApp(c->_installed.displayName, ignoreBundle)) {
                                         c->_match.ignored = YES;
                                         [c refreshDetailNavigationButtons];
                                         [c scheduleCoalescedReloadData:YES
@@ -1975,7 +1986,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
                                         !c->_match.ignored) {
                                         return;
                                     }
-                                    LCUpdaterRestoreIgnoredBundle(c->_bundleIdentifier);
+                                    LCUpdaterRestoreIgnoredBundle(ignoreBundle);
                                     c->_match.ignored = NO;
                                     [c refreshDetailNavigationButtons];
                                     [c scheduleCoalescedReloadData:YES
@@ -2453,16 +2464,22 @@ typedef struct {
     }
     _archivedScanInFlight = YES;
     NSUInteger generation = _archivedScanGeneration;
+    _archivedScanInFlightGeneration = generation;
     __weak typeof(self) weakSelf = self;
     [[LCUpdaterAppDownloadManager sharedManager]
         refreshArchivedIPAsCacheWithCompletion:^(
             NSArray<LCUpdaterArchivedIPA *> *archives) {
         LCUpdaterVersionsViewController *controller = weakSelf;
-        if (!controller ||
-            controller->_archivedScanGeneration != generation) {
+        if (!controller) {
             return;
         }
-        controller->_archivedScanInFlight = NO;
+        if (controller->_archivedScanInFlightGeneration ==
+                generation) {
+            controller->_archivedScanInFlight = NO;
+        }
+        if (controller->_archivedScanGeneration != generation) {
+            return;
+        }
         NSString *sig = [LCUpdaterVersionsViewController
             archivedSignatureForArchives:archives];
         if ([sig isEqualToString:
@@ -2512,6 +2529,7 @@ typedef struct {
         if (!_archivedScanInFlight) {
             _archivedScanInFlight = YES;
             NSUInteger generation = _archivedScanGeneration;
+            _archivedScanInFlightGeneration = generation;
             __weak typeof(self) weakSelf = self;
             dispatch_async(dispatch_get_global_queue(
                                QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2529,7 +2547,10 @@ typedef struct {
                     if (!controller) {
                         return;
                     }
-                    controller->_archivedScanInFlight = NO;
+                    if (controller->_archivedScanInFlightGeneration ==
+                            generation) {
+                        controller->_archivedScanInFlight = NO;
+                    }
                     if (controller->_archivedScanGeneration !=
                         generation) {
                         // Invalidated mid-scan: rescan lazily on
@@ -3305,11 +3326,28 @@ typedef struct {
             0x9e3779b97f4a7c15ULL;
         hash *= 1099511628211ULL;
     }
-    NSUInteger translatedChars = 0;
-    for (NSString *notes in _translatedNotes.allValues) {
-        translatedChars += notes.length;
+    // Per-row translated length (total alone misses a
+    // same-length swap between rows) + which rows hide
+    // their translation: both change notes height.
+    for (NSNumber *key in _translatedNotes) {
+        hash ^= (uint64_t)(key.unsignedIntegerValue + 1) *
+            0x9e3779b97f4a7c15ULL;
+        hash *= 1099511628211ULL;
+        hash ^= (uint64_t)_translatedNotes[key].length;
+        hash *= 1099511628211ULL;
     }
-    hash ^= (uint64_t)translatedChars;
+    for (NSNumber *row in _translationHidden) {
+        hash ^= (uint64_t)(row.unsignedIntegerValue + 1) *
+            0xc2b2ae3d27d4eb4fULL;
+        hash *= 1099511628211ULL;
+    }
+    // Archived-size fallback: size text appearing/changing
+    // in the meta line can wrap it to another height.
+    hash ^= (uint64_t)[_archivedSignature hash];
+    hash *= 1099511628211ULL;
+    hash ^= (uint64_t)(uintptr_t)_archivedSizeIndex;
+    hash *= 1099511628211ULL;
+    hash ^= _archivedIPAsLoaded ? 1 : 0;
     hash *= 1099511628211ULL;
     hash ^= _showAllVersions ? 1 : 0;
     hash *= 1099511628211ULL;
