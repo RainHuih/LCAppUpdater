@@ -27,6 +27,8 @@ enum {
 /// and the fragment is ignored. Path case is kept. Userinfo and the query can
 /// select different bytes, so they still distinguish identities, but only as
 /// SHA-256 markers; credential text itself is never returned or persisted.
+/// Path-carried credentials (/unlock/<secret>/…, token=<secret> segments)
+/// are likewise replaced by a __lc_path_sha256= marker segment.
 FOUNDATION_EXPORT NSString * _Nullable LCUpdaterCanonicalArchiveURLString(NSURL * _Nullable url);
 /// Fresh/untrusted URL text: a literal `__lc_*_sha256=<64hex>`
 /// marker spelling is hashed like any other query/userinfo,

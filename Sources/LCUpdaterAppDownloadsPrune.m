@@ -120,6 +120,10 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
     BOOL prunedAny = NO;
     __block BOOL handoffsChanged = NO;
     NSMutableSet<NSString *> *deletedPaths = [NSMutableSet set];
+    // Index removals batch into one rewrite at round end:
+    // one remove+rewrite per deleted archive was O(N^2).
+    NSMutableSet<NSString *> *deletedIndexNames =
+        [NSMutableSet set];
     // Deleting a finished install's file must not destroy a
     // handoff record whose alias recording is still owed.
     void (^dropHandoffUnlessAliasPending)(NSString *) =
@@ -172,6 +176,31 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                                   finishedPaths:finishedPaths
                                      nextExpiry:NULL
                                expiredExemption:NULL];
+        // Index markers by bundle (primary + alternate) once:
+        // scanning every installed marker per archive was
+        // O(archives x markers) on every reconcile tick.
+        NSMutableDictionary<NSString *,
+            NSMutableArray<LCUpdaterInstalledAppMarker *> *>
+            *markersByBundle = [NSMutableDictionary dictionary];
+        for (LCUpdaterInstalledAppMarker *marker in markers) {
+            for (NSString *bundle in @[
+                     marker.bundleIdentifier ?: @"",
+                     marker.alternateBundleIdentifier ?: @""]) {
+                if (!bundle.length) continue;
+                NSString *key = [bundle
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet
+                            whitespaceAndNewlineCharacterSet]]
+                    .lowercaseString;
+                if (!markersByBundle[key]) {
+                    markersByBundle[key] = [NSMutableArray array];
+                }
+                if (![markersByBundle[key]
+                        containsObject:marker]) {
+                    [markersByBundle[key] addObject:marker];
+                }
+            }
+        }
         for (LCUpdaterArchivedIPA *item in all) {
             NSString *pathKey = LCUpdaterArchivePathKey(item.filePath);
             NSString *declaredVersion = nil;
@@ -182,7 +211,23 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             BOOL matchesInstalled = NO;
             BOOL installedAfterPending = NO;
             NSNumber *pendingCreated = pendingDates[pathKey];
-            for (LCUpdaterInstalledAppMarker *marker in markers) {
+            NSMutableArray<LCUpdaterInstalledAppMarker *>
+                *candidateMarkers = [NSMutableArray array];
+            for (NSString *bundle in @[
+                     item.bundleIdentifier ?: @"",
+                     item.actualBundleIdentifier ?: @""]) {
+                for (LCUpdaterInstalledAppMarker *marker in
+                     markersByBundle[[bundle
+                         stringByTrimmingCharactersInSet:
+                             [NSCharacterSet
+                                 whitespaceAndNewlineCharacterSet]]
+                         .lowercaseString] ?: @[]) {
+                    if (![candidateMarkers containsObject:marker]) {
+                        [candidateMarkers addObject:marker];
+                    }
+                }
+            }
+            for (LCUpdaterInstalledAppMarker *marker in candidateMarkers) {
                 // doUseLCBundleId: the marker's alternate ID is
                 // the archive's original bundle; matching only
                 // the rewritten ID never staled the pending
@@ -287,7 +332,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                     pathKey, archiveDir, item.fileInode,
                     item.size, item.fileMtimeSec,
                     item.fileMtimeNsec, &rawError)) {
-                [self removeArchiveIndexForFileName:item.fileName];
+                [deletedIndexNames addObject:item.fileName];
                 dropHandoffUnlessAliasPending(pathKey);
                 [self.pruneRetryAttempts removeObjectForKey:pathKey];
                 [self.pruneRetryNextDates removeObjectForKey:pathKey];
@@ -300,7 +345,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             } else if (LCUpdaterClassifyArchiveDeleteError(
                            rawError) ==
                        LCUpdaterArchiveDeleteFailureNotFound) {
-                [self removeArchiveIndexForFileName:item.fileName];
+                [deletedIndexNames addObject:item.fileName];
                 dropHandoffUnlessAliasPending(pathKey);
                 [deletedPaths addObject:pathKey];
             } else if (LCUpdaterPruneDeleteWasSwap(rawError)) {
@@ -353,14 +398,14 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 entry.path, archiveDir, entry.fileInode,
                 entry.size, entry.fileMtimeSec,
                 entry.fileMtimeNsec, &rawError)) {
-            [self removeArchiveIndexForFileName:entry.path.lastPathComponent];
+            [deletedIndexNames addObject:entry.path.lastPathComponent];
             dropHandoffUnlessAliasPending(entry.path);
             [self.pruneRetryAttempts removeObjectForKey:entry.path];
             [self.pruneRetryNextDates removeObjectForKey:entry.path];
             prunedAny = YES;
             LCUpdaterLog(@"Archive pruned: %@", entry.path.lastPathComponent);
         } else if (LCUpdaterClassifyArchiveDeleteError(rawError) == LCUpdaterArchiveDeleteFailureNotFound) {
-            [self removeArchiveIndexForFileName:entry.path.lastPathComponent];
+            [deletedIndexNames addObject:entry.path.lastPathComponent];
             dropHandoffUnlessAliasPending(entry.path);
         } else if (LCUpdaterPruneDeleteWasSwap(rawError)) {
             LCUpdaterLog(
@@ -398,6 +443,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             [self.pruneRetryNextDates removeObjectForKey:path];
         }
     }
+    [self removeArchiveIndexForFileNames:deletedIndexNames];
     if (handoffsChanged) {
         [self persistHandoffsOnQueue];
     }
@@ -534,7 +580,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         } else if (LCUpdaterPathIsContainedInDirectory(key, archiveDir, YES)) {
             NSError *rawError = nil;
             if (LCUpdaterRemoveContainedRegularFile(key, archiveDir, &rawError)) {
-                [self removeArchiveIndexForFileName:key.lastPathComponent];
+                [deletedIndexNames addObject:key.lastPathComponent];
                 if (![self aliasRecordPendingForHandoff:handoff
                                                  atDate:[NSDate date]]) {
                     [self.handoffs removeObjectForKey:key];
@@ -546,7 +592,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 result = LCUpdaterArchiveRemovalError(rawError);
                 LCUpdaterArchiveDeleteFailure failure = LCUpdaterClassifyArchiveDeleteError(rawError);
                 if (failure == LCUpdaterArchiveDeleteFailureNotFound) {
-                    [self removeArchiveIndexForFileName:key.lastPathComponent];
+                    [deletedIndexNames addObject:key.lastPathComponent];
                     if (![self aliasRecordPendingForHandoff:handoff
                                                      atDate:[NSDate date]]) {
                         [self.handoffs removeObjectForKey:key];
@@ -566,7 +612,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 result = LCUpdaterArchiveDeleteError(LCUpdaterAppDownloadsDeleteErrorNotFound,
                                                      LCLocalized(@"This IPA file no longer exists. The list has been refreshed."), nil);
             }
-            [self removeArchiveIndexForFileName:key.lastPathComponent];
+            [deletedIndexNames addObject:key.lastPathComponent];
             if (handoff) {
                 if (![self aliasRecordPendingForHandoff:handoff
                                                  atDate:[NSDate date]]) {
@@ -778,7 +824,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                     &rawError) ||
                 LCUpdaterClassifyArchiveDeleteError(rawError) == LCUpdaterArchiveDeleteFailureNotFound) {
                 deleted++;
-                [self removeArchiveIndexForFileName:item.fileName];
+                [deletedIndexNames addObject:item.fileName];
                 if (handoff &&
                     ![self aliasRecordPendingForHandoff:handoff
                                                  atDate:now]) {
@@ -928,6 +974,12 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                            completion:completion];
 }
 
+- (void)cancelDuplicateStorageClean {
+    dispatch_async(self.queue, ^{
+        self.duplicateCleanGeneration++;
+    });
+}
+
 - (void)cleanStorageArchivesAtPaths:(NSArray<NSString *> *)paths
                      duplicatesOnly:(BOOL)duplicatesOnly
                          completion:(nullable void (^)(NSUInteger, int64_t, NSUInteger, NSUInteger))completion {
@@ -942,6 +994,10 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                                          completion:completion];
             return;
         }
+        // A new duplicate clean supersedes any in-flight one:
+        // its hash loop sees the generation move and aborts.
+        NSUInteger cleanGeneration =
+            ++self.duplicateCleanGeneration;
         BOOL pending = [self reconcileInstallHandoffsOnQueueForce:YES];
         [self syncReconcileTimerForPending:pending];
         // Duplicate clean: snapshot eligibility on the queue,
@@ -983,16 +1039,27 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 snapshots[item.path] = item;
             }
         }
-        for (LCUpdaterStorageItem *item in freshItems) {
-            if (snapshots[item.path] || !item.sha256.length) {
-                continue;
-            }
+        {
+            // Keeper candidates by (size, recorded SHA) once,
+            // not eligible x items nested scans.
+            NSMutableSet<NSString *> *wantedKeys = [NSMutableSet set];
             for (NSString *key in eligible) {
                 LCUpdaterStorageItem *candidate = snapshots[key];
-                if (candidate && item.size == candidate.size &&
-                    [item.sha256 isEqualToString:candidate.sha256]) {
+                if (candidate.sha256.length) {
+                    [wantedKeys addObject:[NSString stringWithFormat:
+                        @"%lld|%@", candidate.size,
+                        candidate.sha256.lowercaseString]];
+                }
+            }
+            for (LCUpdaterStorageItem *item in freshItems) {
+                if (snapshots[item.path] || !item.sha256.length) {
+                    continue;
+                }
+                NSString *wanted = [NSString stringWithFormat:
+                    @"%lld|%@", item.size,
+                    item.sha256.lowercaseString];
+                if ([wantedKeys containsObject:wanted]) {
                     snapshots[item.path] = item;
-                    break;
                 }
             }
         }
@@ -1056,6 +1123,17 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             NSMutableDictionary<NSString *, LCUpdaterStorageItem *>
                 *keepers = [NSMutableDictionary dictionary];
             for (NSString *key in eligible) {
+                if (self.duplicateCleanGeneration !=
+                    cleanGeneration) {
+                    // Cancelled/superseded between files:
+                    // delete nothing, still complete.
+                    if (completion) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            completion(0, 0, paths.count, 0);
+                        });
+                    }
+                    return;
+                }
                 LCUpdaterStorageItem *item = snapshots[key];
                 NSString *recorded = item.sha256;
                 if (!recorded.length ||
@@ -1175,6 +1253,8 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
     NSUInteger failed = 0;
     int64_t freed = 0;
     BOOL handoffsChanged = NO;
+    NSMutableSet<NSString *> *deletedIndexNames =
+        [NSMutableSet set];
     NSMutableSet<NSString *> *requested = [NSMutableSet set];
     for (NSString *path in paths ?: @[]) {
         if (![path isKindOfClass:[NSString class]] || !path.length) {
@@ -1206,7 +1286,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 item.mtimeSec, item.mtimeNsec, &rawError)) {
             deleted++;
             freed += item.size > 0 ? item.size : 0;
-            [self removeArchiveIndexForFileName:key.lastPathComponent];
+            [deletedIndexNames addObject:key.lastPathComponent];
             if (self.handoffs[key]) {
                 if (![self aliasRecordPendingForHandoff:
                           self.handoffs[key] atDate:[NSDate date]]) {
@@ -1216,7 +1296,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
             }
         } else if (LCUpdaterClassifyArchiveDeleteError(rawError) ==
                    LCUpdaterArchiveDeleteFailureNotFound) {
-            [self removeArchiveIndexForFileName:key.lastPathComponent];
+            [deletedIndexNames addObject:key.lastPathComponent];
         } else if (LCUpdaterClassifyArchiveDeleteError(rawError) ==
                    LCUpdaterArchiveDeleteFailurePermissionDenied) {
             // Changed since the snapshot (or identity
@@ -1230,6 +1310,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                              ?: @"unknown error");
         }
     }
+    [self removeArchiveIndexForFileNames:deletedIndexNames];
     if (handoffsChanged) {
         [self persistHandoffsOnQueue];
     }

@@ -118,6 +118,8 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @property (nonatomic, copy, readonly, nullable) NSString *stagedPath;
 @property (nonatomic, assign, readonly) BOOL verifying;
 @property (nonatomic, assign, readonly) BOOL pausing;
+@property (nonatomic, assign, readonly) BOOL pauseRequested;
+@property (nonatomic, assign, readonly) BOOL cancelRequested;
 @end
 
 @interface LCUpdaterAppDownloadManager () <NSURLSessionDownloadDelegate, NSURLSessionDataDelegate>
@@ -200,6 +202,9 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 /// task when the state flips to finished let suspension kill
 /// that chain before it ran.
 @property (nonatomic, assign) NSUInteger pendingCompletionDeliveries;
+/// Duplicate-clean generation (queue-written, hash-loop-read):
+/// bump cancels/supersedes the in-flight duplicate clean.
+@property (nonatomic, assign) NSUInteger duplicateCleanGeneration;
 - (nullable LCUpdaterArchiveIdentity *)identityForRequest:(LCUpdaterAppDownloadRequest *)request;
 - (nullable LCUpdaterArchiveIdentity *)identityForDownload:(LCUpdaterAppDownload *)download;
 - (nullable NSString *)provenanceKeyForIdentity:(nullable LCUpdaterArchiveIdentity *)identity;
@@ -217,6 +222,7 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 - (NSDictionary<NSString *, NSDictionary *> *)archiveIndexByFileName;
 - (BOOL)commitDestinationProtectedAtPath:(NSString *)destinationPath;
 - (void)removeArchiveIndexForFileName:(NSString *)fileName;
+- (void)removeArchiveIndexForFileNames:(NSSet<NSString *> *)fileNames;
 - (BOOL)writeBackupDesignations:
             (NSArray<LCUpdaterBackupDesignation *> *)designations
                     forFileName:(NSString *)fileName;

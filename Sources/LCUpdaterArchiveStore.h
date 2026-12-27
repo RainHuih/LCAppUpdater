@@ -95,6 +95,9 @@ typedef NS_ENUM(NSInteger, LCUpdaterArchiveStoreLookupStatus) {
 - (void)sanitizePersistedIndexEntries;
 - (nullable NSDictionary *)indexEntryForFileName:(NSString *)fileName;
 - (void)removeIndexEntryForFileName:(NSString *)fileName;
+/// Batch removal in one index rewrite (prune/clean delete
+/// many archives per round; one rewrite each was O(N^2)).
+- (void)removeIndexEntriesForFileNames:(NSSet<NSString *> *)fileNames;
 /// Merge `fields` into the existing index entry for `fileName` and
 /// drop `removingKeys`, preserving every provenance field. Returns
 /// NO when no entry exists — metadata is never synthesized for an

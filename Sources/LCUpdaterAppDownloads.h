@@ -230,6 +230,30 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 - (void)pauseDownload:(LCUpdaterAppDownload *)download;
 - (void)resumeDownload:(LCUpdaterAppDownload *)download;
 - (void)cancelDownload:(LCUpdaterAppDownload *)download;
+/// Outcome of a pause/resume/cancel request, for honest UI
+/// feedback: during verification pause parks the staged
+/// file and cancel drops it (both Applied), while a state
+/// mismatch (already paused/finished/superseded) applies
+/// nothing. Toasting "paused" / "cancelled"
+/// unconditionally misreported both. IgnoredVerifying is
+/// retained for API compatibility; no path returns it now.
+typedef NS_ENUM(NSInteger, LCUpdaterDownloadControlOutcome) {
+    LCUpdaterDownloadControlApplied = 0,
+    LCUpdaterDownloadControlIgnoredVerifying,
+    LCUpdaterDownloadControlIgnoredState,
+};
+/// Completion (main queue, exactly once). Pause reports
+/// Applied only once the download actually reaches Paused
+/// (the resume-data callback), not when the tap lands.
+- (void)pauseDownload:(LCUpdaterAppDownload *)download
+           completion:(nullable void (^)(
+               LCUpdaterDownloadControlOutcome))completion;
+- (void)resumeDownload:(LCUpdaterAppDownload *)download
+            completion:(nullable void (^)(
+                LCUpdaterDownloadControlOutcome))completion;
+- (void)cancelDownload:(LCUpdaterAppDownload *)download
+            completion:(nullable void (^)(
+                LCUpdaterDownloadControlOutcome))completion;
 
 /// Designate the archived copy of the currently installed version
 /// as the pre-update backup before an update/rollback install
@@ -436,6 +460,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
                                                                  int64_t freedBytes,
                                                                  NSUInteger keptProtectedCount,
                                                                  NSUInteger failedCount))completion;
+/// Cancel an in-flight duplicate clean's off-queue hashing:
+/// the generation bump makes the hash loop abort between
+/// files and its completion fire with nothing deleted.
+/// Starting a new duplicate clean supersedes (cancels) the
+/// previous one the same way.
+- (void)cancelDuplicateStorageClean;
 /// Other-caches clean on the manager queue: resume-data
 /// protection is rechecked and the deletion performed in the same
 /// queue turn, so a download paused after the snapshot cannot

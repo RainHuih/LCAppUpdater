@@ -296,11 +296,27 @@ static NSData * _Nullable LCDebGunzip(NSData *data, NSError **error) {
         }
         return nil;
     }
-    // Cap the preallocation: member cap is 256 MB, 3x would try
-    // to reserve 768 MB up front. Grow by chunks instead.
-    NSMutableData *out = [NSMutableData
-        dataWithCapacity:MIN(data.length * 3, (NSUInteger)1024 * 1024)];
-    uint8_t buffer[32768];
+    // Preallocate from the gzip ISIZE trailer when plausible:
+    // appendBytes growth otherwise realloc-doubles toward
+    // 2x the decompressed tar at peak (input + ~2x output).
+    // ISIZE is only a hint (mod 2^32, last member only) —
+    // the cap check below still bounds every append.
+    NSUInteger capacity =
+        MIN(data.length * 3, (NSUInteger)1024 * 1024);
+    if (data.length >= 18) {
+        const uint8_t *tail =
+            (const uint8_t *)data.bytes + data.length - 4;
+        uint32_t isize = (uint32_t)tail[0] |
+            ((uint32_t)tail[1] << 8) |
+            ((uint32_t)tail[2] << 16) |
+            ((uint32_t)tail[3] << 24);
+        if (isize > capacity &&
+            isize <= kLCDebMaxGunzipBytes) {
+            capacity = isize;
+        }
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:capacity];
+    uint8_t buffer[262144];
     int result;
     // Multi-member gzip: concatenated members are one logical
     // stream (split tar payloads, pigz-style writers). Stopping

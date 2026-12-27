@@ -94,10 +94,13 @@ FOUNDATION_EXPORT NSUInteger LCUpdaterCleanupQuarantineOrphans(
 /// YES when `path` is a regular file holding a structurally
 /// complete ZIP (end-of-central-directory and central
 /// directory bounds exact, every central entry parses, zip64
-/// included) with a `Payload/<App>.app/` entry: an IPA, not a
-/// truncated body or PK-prefixed garbage. Content identity
-/// (Info.plist, hashes) is checked elsewhere; this only
-/// proves the archive is whole enough to install from, so a
+/// included) with a `Payload/<App>.app/` bundle carrying a
+/// non-empty direct-child `Info.plist` and a plausible main
+/// executable (extensionless or exec-bit direct child,
+/// non-empty; stored ones CRC-checked): an IPA, not a
+/// truncated body, PK-prefixed garbage, or an empty .app
+/// shell. Bundle/version identity is checked at commit;
+/// this proves the archive is whole enough to install from, so a
 /// truncated download can never be archived into (and poison)
 /// a provenance slot. Every entry is also judged as an
 /// extraction target: absolute / ".." / "." / backslash /

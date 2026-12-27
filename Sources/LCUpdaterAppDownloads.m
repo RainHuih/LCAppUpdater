@@ -556,6 +556,55 @@ static NSString *LCUpdaterDeclaredBundleFromIndexEntry(
 
 static NSError *LCUpdaterDownloadCancelledError(void); // defined with the delegate, used by cancelDownload:
 
+/// Actual-vs-declared identity gate for committing/reusing
+/// an archive: the package's own bundle and version must be
+/// readable and non-empty, and must match the declared
+/// bundle/version/build whenever the source declared them.
+/// An empty/mismatched actual identity committed here
+/// poisons the provenance slot — lookup would reuse the
+/// wrong (or unreadable) app forever. Declared-empty (a
+/// synthetic-bundle encrypted source, an untagged version)
+/// only requires the actual fields to exist.
+static BOOL LCUpdaterActualIdentityMatchesDeclared(
+    NSString *actualBundle, NSString *actualVersion,
+    NSString *actualBuild, NSString *declaredBundle,
+    NSString *declaredVersion, NSString *declaredBuild) {
+    NSCharacterSet *ws =
+        [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *bundle =
+        [actualBundle stringByTrimmingCharactersInSet:ws];
+    NSString *version =
+        [actualVersion stringByTrimmingCharactersInSet:ws];
+    NSString *build =
+        [actualBuild stringByTrimmingCharactersInSet:ws];
+    if (!bundle.length || !version.length) {
+        return NO;
+    }
+    NSString *wantBundle =
+        [declaredBundle stringByTrimmingCharactersInSet:ws];
+    if (wantBundle.length &&
+        [bundle caseInsensitiveCompare:wantBundle] !=
+            NSOrderedSame) {
+        return NO;
+    }
+    NSString *wantVersion =
+        [declaredVersion stringByTrimmingCharactersInSet:ws];
+    if (wantVersion.length &&
+        ![wantVersion isEqualToString:@"unknown"] &&
+        [version caseInsensitiveCompare:wantVersion] !=
+            NSOrderedSame) {
+        return NO;
+    }
+    NSString *wantBuild =
+        [declaredBuild stringByTrimmingCharactersInSet:ws];
+    if (wantBuild.length &&
+        [build caseInsensitiveCompare:wantBuild] !=
+            NSOrderedSame) {
+        return NO;
+    }
+    return YES;
+}
+
 /// One in-flight (or planned) range chunk / the range probe.
 /// Queue-only state; the data-task delegate hops to _queue before
 /// touching it.
@@ -596,6 +645,14 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 /// must complete as cancelled instead of resurrecting the
 /// download as Paused with its waiters never called.
 @property (nonatomic, assign) BOOL cancelRequested;
+/// Pause requested (set synchronously by pauseDownload:,
+/// before its queue block runs, so a verification pass
+/// already queued ahead of it still sees the request):
+/// stage/verify must park the finished .part as Paused
+/// instead of committing — or dropping it, which lost a
+/// fully-downloaded file when the pause callback landed
+/// Paused first and verification deleted the staging file.
+@property (nonatomic, assign) BOOL pauseRequested;
 @property (nonatomic, assign) NSTimeInterval lastSpeedSampleTime;
 @property (nonatomic, assign) int64_t lastSpeedSampleBytes;
 /// Multi-thread range state (LCUpdaterRangeDownloadPolicy).
@@ -762,13 +819,34 @@ static const char LCUpdaterAppDownloadsQueueSpecificKey;
         };
         NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
         // 1.5.17: 60s — the plugin's 30s default is too short for IPAs,
-        // which routinely take minutes on a slow link.
+        // which routinely take minutes on a slow link. The
+        // resource timeout bounds a whole transfer (default
+        // 7 days): 12 h still covers a throttled 8 GB IPA
+        // while eventually reaping a wedged task.
         config.timeoutIntervalForRequest = 60;
+        config.timeoutIntervalForResource = 12 * 60 * 60;
+        // Downloads are one-shot byte fetches: no cache may
+        // serve a stale IPA, and no cookie jar may collect
+        // or replay credentials across sources. Ephemeral
+        // already isolates storage; say so explicitly.
+        config.requestCachePolicy =
+            NSURLRequestReloadIgnoringLocalCacheData;
+        config.URLCache = nil;
+        config.HTTPCookieStorage = nil;
+        config.HTTPShouldSetCookies = NO;
+        config.HTTPCookieAcceptPolicy =
+            NSHTTPCookieAcceptPolicyNever;
         config.HTTPAdditionalHeaders = @{@"User-Agent": [NSString stringWithFormat:@"LCAppUpdater/%@ (LiveContainer; iOS)", LCUpdaterVersion]};
         _session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
-        [self restorePausedDownloads];
-        [self reconnectInFlightTasks];
+        // Restore on the manager queue, not synchronously in
+        // init (which runs on the caller's — usually main —
+        // thread and scanned/hardened the whole resume
+        // directory there). Enqueued first, so any download
+        // request dispatched after init still serializes
+        // behind the restored paused entries.
         dispatch_async(_queue, ^{
+            [self restorePausedDownloads];
+            [self reconnectInFlightTasks];
             [self->_archiveStore sanitizePersistedIndexEntries];
             [self restoreInFlightExemptionsOnQueue];
             [self restoreInstallHandoffsOnQueue];
@@ -2208,6 +2286,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 - (void)removeArchiveIndexForFileName:(NSString *)fileName {
     [self.archiveStore removeIndexEntryForFileName:fileName];
+}
+
+- (void)removeArchiveIndexForFileNames:(NSSet<NSString *> *)fileNames {
+    [self.archiveStore removeIndexEntriesForFileNames:fileNames];
 }
 
 /// Queue-only: learn a legacy archive's actual internal
@@ -5345,6 +5427,17 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // cannot delete a newer download's record.
     [self clearResumeDataForDownload:download];
     download.resumeFileName = nil;
+    download.pauseRequested = NO;
+    download.cancelRequested = NO;
+    download.pausing = NO;
+    if (error && download.stagedPath.length) {
+        // Terminal failure/cancel owns the staging file too
+        // (parked-pause cancel lands here with a .part).
+        LCUpdaterRemoveContainedRegularFile(
+            download.stagedPath, [self archiveDirectory], nil);
+        download.stagedPath = nil;
+        download.verifying = NO;
+    }
     if (download.task) {
         [_byTask removeObjectForKey:download.task];
         download.task = nil;
@@ -5692,15 +5785,20 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                              expectedSHA256:request.expectedSHA256];
     NSURL *archived = lookup.status == LCUpdaterArchiveStoreLookupReusable ? lookup.fileURL : nil;
     if (archived &&
-        (!lookup.record.actualBundleIdentifier.length ||
-         !lookup.record.actualVersion.length) &&
-        !LCUpdaterFileLooksLikeIPAArchive(archived.path)) {
-        // Slot poisoned before structural staging checks
-        // (truncated/PK-garbage body whose recorded hash
-        // matches itself): re-download over it instead of
-        // skipping forever. Complete actual identity means a
-        // readable IPA at commit; lookup's hash check already
-        // proves those bytes unchanged.
+        (!LCUpdaterActualIdentityMatchesDeclared(
+             lookup.record.actualBundleIdentifier,
+             lookup.record.actualVersion,
+             lookup.record.actualBuild,
+             identity.bundleIdentifier,
+             identity.declaredVersion,
+             identity.declaredBuild) ||
+         !LCUpdaterFileLooksLikeIPAArchive(archived.path))) {
+        // Slot poisoned before structural/identity staging
+        // checks (truncated/PK-garbage body, empty .app
+        // shell, or a different app/version whose recorded
+        // hash matches itself): re-download over it instead
+        // of skipping forever. Lookup's hash check proves
+        // the bytes unchanged, not that they are this app.
         LCUpdaterLog(@"Download archived copy is not a complete IPA, re-downloading: %@ %@",
                      request.appName, request.version);
         archived = nil;
@@ -5844,10 +5942,14 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // resolve only to public addresses. The source's own
     // host stays exempt (a configured LAN source may serve
     // its own downloads), as do IP literals (judged by the
-    // archive policy). Resume data carries its original
-    // request and is exempt here; its redirects are not.
-    if (!resumeData.length && download.multiTotalBytes == 0) {
-        NSURL *effective =
+    // archive policy). Resume paths are NOT exempt: a name
+    // that resolved public at first download can rebind
+    // into the LAN by resume time, and the resume blob /
+    // chunk requests fetch it again. A failed check parks
+    // a resume as Paused (blob/partial kept) instead of
+    // completing Failed, which would delete both.
+    {
+        NSURL *effective = download.multiResolvedURL ?:
             [self effectiveDownloadURLForDownload:download];
         NSString *downloadHost =
             effective.host.lowercaseString ?: @"";
@@ -5864,10 +5966,25 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (downloadHost.length &&
             ![downloadHost isEqualToString:sourceHost] &&
             !LCUpdaterURLHostResolvesOnlyPublic(effective)) {
-            [self completeDownload:download
-                   archivedFileURL:nil
-                             error:LCUpdaterDownloadErrorWithKey(
-                                 @"Download unavailable", nil)];
+            if (resumeData.length ||
+                download.multiTotalBytes > 0) {
+                download.state = LCUpdaterAppDownloadStatePaused;
+                download.speedBytesPerSecond = 0;
+                NSString *messageKey = @"Download unavailable";
+                download.error = LCUpdaterDownloadErrorWithKey(
+                    messageKey, nil);
+                download.errorMessageKey = messageKey;
+                download.errorMessageArguments = nil;
+                download.errorMessage = LCLocalized(messageKey);
+                LCUpdaterLog(@"Download resume DNS check failed, parked paused: %@ %@",
+                             download.appName, download.version);
+                [self postChangeNotification];
+            } else {
+                [self completeDownload:download
+                       archivedFileURL:nil
+                                 error:LCUpdaterDownloadErrorWithKey(
+                                     @"Download unavailable", nil)];
+            }
             return;
         }
     }
@@ -5879,7 +5996,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         return;
     }
     BOOL redactedURL = [download.remoteURL.absoluteString containsString:@"__lc_query_sha256="] ||
-        [download.remoteURL.absoluteString containsString:@"__lc_userinfo_sha256="];
+        [download.remoteURL.absoluteString containsString:@"__lc_userinfo_sha256="] ||
+        [download.remoteURL.absoluteString containsString:@"__lc_path_sha256="];
     if (!resumeData.length && redactedURL) {
         // Restored paused downloads carry only the credential-free
         // canonical URL. Resume data can still resume the original
@@ -6436,7 +6554,11 @@ didReceiveResponse:(NSURLResponse *)response
     NSHTTPURLResponse *http =
         [response isKindOfClass:[NSHTTPURLResponse class]]
             ? (NSHTTPURLResponse *)response : nil;
-    dispatch_sync(_queue, ^{
+    // Async hop: the session delegate queue must not wait
+    // behind SHA/prune on the manager queue. Serial _queue
+    // preserves response -> data -> complete ordering, and
+    // the completion handler may be called from here.
+    dispatch_async(_queue, ^{
         LCUpdaterRangeTaskContext *context = _byDataTask[dataTask];
         if (!context) {
             completionHandler(NSURLSessionResponseCancel);
@@ -6498,7 +6620,7 @@ didReceiveResponse:(NSURLResponse *)response
     if (pendingWrites > 32LL * 1024 * 1024) {
         dispatch_sync(_writeQueue, ^{});
     }
-    dispatch_sync(_queue, ^{
+    dispatch_async(_queue, ^{
         LCUpdaterRangeTaskContext *context = _byDataTask[dataTask];
         LCUpdaterAppDownload *download = context.download;
         if (!context || context.isProbe || !context.responseValid ||
@@ -6636,9 +6758,17 @@ didReceiveResponse:(NSURLResponse *)response
         [download.multiChunkAttempts
             removeObjectForKey:@(context.chunkIndex)];
         [self updateMultiReceivedBytes:download];
-        @try { [download.multiHandle synchronizeFile]; }
-        @catch (__unused NSException *e) {}
-        [self storeMultiResumeStateForDownload:download];
+        // Journal every 4th chunk (storeMultiResumeState
+        // fsyncs the partial + defaults): per-chunk fsync of
+        // an 8 MB chunk stalled the manager queue, and a
+        // crash losing <=3 journaled chunks only re-fetches
+        // them (ETag still proves one resource version).
+        // Pause and finish always journal.
+        if (download.multiCompletedChunks.count % 4 == 0 ||
+            download.multiCompletedChunks.count >=
+                download.multiChunks.count) {
+            [self storeMultiResumeStateForDownload:download];
+        }
         if (download.multiCompletedChunks.count >=
             download.multiChunks.count) {
             [self finishMultiDownload:download];
@@ -6721,17 +6851,50 @@ didReceiveResponse:(NSURLResponse *)response
 }
 
 - (void)pauseDownload:(LCUpdaterAppDownload *)download {
+    [self pauseDownload:download completion:nil];
+}
+- (void)pauseDownload:(LCUpdaterAppDownload *)download
+           completion:(nullable void (^)(LCUpdaterDownloadControlOutcome))completion {
+    __block BOOL finished = NO;
+    void (^finish)(LCUpdaterDownloadControlOutcome) =
+        ^(LCUpdaterDownloadControlOutcome outcome) {
+        if (finished) { return; }
+        finished = YES;
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(outcome);
+            });
+        }
+    };
     if (!download) {
+        finish(LCUpdaterDownloadControlIgnoredState);
         return;
     }
+    // Recorded synchronously, before the queue block: a
+    // verification pass already queued ahead of this pause
+    // must still see it and park the .part instead of
+    // committing (or being deleted under a Paused state).
+    if (download.state == LCUpdaterAppDownloadStateDownloading) {
+        download.pauseRequested = YES;
+    }
     dispatch_async(_queue, ^{
-        if (download.verifying) {
-            // The file is already down and being verified (S7) — a pause
-            // now would only race the success completion a second away.
-            LCUpdaterLog(@"Download pause ignored during verification: %@ %@", download.appName, download.version);
+        if (download.verifying || download.stagedPath.length) {
+            if (download.cancelRequested) {
+                download.pauseRequested = NO;
+                finish(LCUpdaterDownloadControlIgnoredState);
+                return;
+            }
+            // Fully downloaded, verification pending/running:
+            // verifyStagedDownload: parks the .part as Paused
+            // (resume re-verifies it) instead of committing.
+            download.pauseRequested = YES;
+            LCUpdaterLog(@"Download pause parks staged file: %@ %@", download.appName, download.version);
+            finish(LCUpdaterDownloadControlApplied);
             return;
         }
         if (download.state != LCUpdaterAppDownloadStateDownloading) {
+            download.pauseRequested = NO;
+            finish(LCUpdaterDownloadControlIgnoredState);
             return;
         }
         if (download.pausing) {
@@ -6740,12 +6903,15 @@ didReceiveResponse:(NSURLResponse *)response
             // cancelByProducingResumeData: on the same task
             // delivers nil data that would clear the blob the
             // first pause just stored.
+            finish(LCUpdaterDownloadControlIgnoredState);
             return;
         }
         if (download.cancelRequested) {
             // Cancel already owns this transition; pausing now
             // would resurrect it as Paused after the cancel
             // completion and strand its waiters.
+            download.pauseRequested = NO;
+            finish(LCUpdaterDownloadControlIgnoredState);
             return;
         }
         if (download.probeTask || download.multiTotalBytes > 0) {
@@ -6753,6 +6919,7 @@ didReceiveResponse:(NSURLResponse *)response
             // Chunk pause: partial file + completed indices persist.
             BOOL hadChunks = download.multiTotalBytes > 0;
             [self stopMultiTasksForDownload:download];
+            download.pauseRequested = NO;
             download.state = LCUpdaterAppDownloadStatePaused;
             download.speedBytesPerSecond = 0;
             download.lastSpeedSampleTime = 0;
@@ -6762,9 +6929,12 @@ didReceiveResponse:(NSURLResponse *)response
             }
             LCUpdaterLog(@"Download paused: %@ %@", download.appName, download.version);
             [self postChangeNotification];
+            finish(LCUpdaterDownloadControlApplied);
             return;
         }
         if (!download.task) {
+            download.pauseRequested = NO;
+            finish(LCUpdaterDownloadControlIgnoredState);
             return;
         }
         NSURLSessionDownloadTask *task = download.task;
@@ -6787,6 +6957,7 @@ didReceiveResponse:(NSURLResponse *)response
                     if (!download.task) {
                         download.pausing = NO;
                     }
+                    finish(LCUpdaterDownloadControlIgnoredState);
                     return;
                 }
                 download.task = nil;
@@ -6794,6 +6965,7 @@ didReceiveResponse:(NSURLResponse *)response
                 if (download.state == LCUpdaterAppDownloadStateFinished) {
                     // Already completed (the finish window): nothing to pause.
                     [self postChangeNotification];
+                    finish(LCUpdaterDownloadControlIgnoredState);
                     return;
                 }
                 if (download.verifiedArchivePath.length) {
@@ -6804,11 +6976,12 @@ didReceiveResponse:(NSURLResponse *)response
                     [self clearResumeDataForDownload:download];
                     download.resumeFileName = nil;
                     [self completeDownload:download archivedFileURL:[NSURL fileURLWithPath:download.verifiedArchivePath] error:nil];
+                    finish(LCUpdaterDownloadControlIgnoredState);
                     return;
                 }
                 if (download.cancelRequested &&
-                    download.state ==
-                        LCUpdaterAppDownloadStateDownloading) {
+                    download.state !=
+                        LCUpdaterAppDownloadStateFinished) {
                     // Cancel arrived while the pause was in
                     // flight: it was recorded, not acted on
                     // (the task was already cancelling), so
@@ -6819,13 +6992,28 @@ didReceiveResponse:(NSURLResponse *)response
                     [self completeDownload:download
                          archivedFileURL:nil
                                    error:LCUpdaterDownloadCancelledError()];
+                    finish(LCUpdaterDownloadControlIgnoredState);
+                    return;
+                }
+                if (download.stagedPath.length ||
+                    download.verifying) {
+                    // The file finished downloading while the
+                    // pause was in flight: verification owns
+                    // the .part and parks it as Paused. Setting
+                    // Paused here first made verification delete
+                    // the fully-downloaded staging file.
+                    download.pauseRequested = YES;
+                    finish(LCUpdaterDownloadControlApplied);
                     return;
                 }
                 if (download.state != LCUpdaterAppDownloadStateDownloading) {
                     // Already failed/cancelled by another path; do not overwrite.
+                    download.pauseRequested = NO;
                     [self postChangeNotification];
+                    finish(LCUpdaterDownloadControlIgnoredState);
                     return;
                 }
+                download.pauseRequested = NO;
                 download.state = LCUpdaterAppDownloadStatePaused; download.speedBytesPerSecond = 0; download.lastSpeedSampleTime = 0;
                 if (resumeData.length && credentialBearing) {
                     // Never persist a blob archiving a credential:
@@ -6850,17 +7038,35 @@ didReceiveResponse:(NSURLResponse *)response
                     LCUpdaterLog(@"Download pause has no resume data (server does not support ranges): %@ %@", download.appName, download.version);
                 }
                 [self postChangeNotification];
+                finish(LCUpdaterDownloadControlApplied);
             });
         }];
     });
 }
 
 - (void)resumeDownload:(LCUpdaterAppDownload *)download {
+    [self resumeDownload:download completion:nil];
+}
+- (void)resumeDownload:(LCUpdaterAppDownload *)download
+            completion:(nullable void (^)(LCUpdaterDownloadControlOutcome))completion {
+    __block BOOL finished = NO;
+    void (^finish)(LCUpdaterDownloadControlOutcome) =
+        ^(LCUpdaterDownloadControlOutcome outcome) {
+        if (finished) { return; }
+        finished = YES;
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(outcome);
+            });
+        }
+    };
     if (!download) {
+        finish(LCUpdaterDownloadControlIgnoredState);
         return;
     }
     dispatch_async(_queue, ^{
         if (download.state != LCUpdaterAppDownloadStatePaused && download.state != LCUpdaterAppDownloadStateFailed) {
+            finish(LCUpdaterDownloadControlIgnoredState);
             return;
         }
         {
@@ -6879,8 +7085,39 @@ didReceiveResponse:(NSURLResponse *)response
                 [self clearResumeDataForDownload:download];
                 download.resumeFileName = nil;
                 [self postChangeNotification];
+                finish(LCUpdaterDownloadControlIgnoredState);
                 return;
             }
+        }
+        // Parked staged file (pause during verification):
+        // resume re-verifies the .part, no network at all.
+        if (download.state == LCUpdaterAppDownloadStatePaused &&
+            download.stagedPath.length) {
+            if (LCUpdaterPathIsContainedInDirectory(
+                    download.stagedPath,
+                    [self archiveDirectory], YES)) {
+                download.state =
+                    LCUpdaterAppDownloadStateDownloading;
+                download.pauseRequested = NO;
+                download.cancelRequested = NO;
+                download.pausing = NO;
+                download.error = nil;
+                download.errorMessage = nil;
+                download.finishError = nil;
+                download.verifying = YES;
+                __weak typeof(self) weakSelf = self;
+                dispatch_async(self->_queue, ^{
+                    LCUpdaterAppDownloadManager *strongSelf =
+                        weakSelf;
+                    if (strongSelf) {
+                        [strongSelf verifyStagedDownload:download];
+                    }
+                });
+                [self postChangeNotification];
+                finish(LCUpdaterDownloadControlApplied);
+                return;
+            }
+            download.stagedPath = nil; // gone: restart below
         }
         // A failed download restarts from scratch (retry); a paused one
         // resumes when resume data survived, else also restarts.
@@ -6897,6 +7134,7 @@ didReceiveResponse:(NSURLResponse *)response
         download.errorMessageArguments = nil;
         download.finishError = nil;
         download.cancelRequested = NO;
+        download.pauseRequested = NO;
         download.pausing = NO;
         // Re-register: failed downloads left _byURL in completeDownload:,
         // and a resumed download must be findable again (a second
@@ -6925,23 +7163,56 @@ didReceiveResponse:(NSURLResponse *)response
         LCUpdaterLog(@"Download %@ : %@ %@", restart ? @"restarted" : @"resumed", download.appName, download.version);
         [self startTaskForDownload:download resumeData:resumeData];
         [self postChangeNotification];
+        finish(LCUpdaterDownloadControlApplied);
     });
 }
 
 - (void)cancelDownload:(LCUpdaterAppDownload *)download {
+    [self cancelDownload:download completion:nil];
+}
+- (void)cancelDownload:(LCUpdaterAppDownload *)download
+            completion:(nullable void (^)(LCUpdaterDownloadControlOutcome))completion {
+    __block BOOL finished = NO;
+    void (^finish)(LCUpdaterDownloadControlOutcome) =
+        ^(LCUpdaterDownloadControlOutcome outcome) {
+        if (finished) { return; }
+        finished = YES;
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(outcome);
+            });
+        }
+    };
     if (!download) {
+        finish(LCUpdaterDownloadControlIgnoredState);
         return;
     }
+    // Synchronous, like pause: a queued verification pass
+    // must see the cancel and drop the .part instead of
+    // archiving a download the user just cancelled.
+    if (download.state != LCUpdaterAppDownloadStateFinished &&
+        download.state != LCUpdaterAppDownloadStateCancelled) {
+        download.cancelRequested = YES;
+        download.pauseRequested = NO;
+    }
     dispatch_async(_queue, ^{
-        if (download.verifying) {
-            // Same as pause (S7): the file is seconds from being
-            // archived; cancelling now would race the success
-            // completion. The finished archive can be deleted from
-            // the Downloads page.
-            LCUpdaterLog(@"Download cancel ignored during verification: %@ %@", download.appName, download.version);
-            return;
+        if (download.verifying || download.stagedPath.length) {
+            if (download.state ==
+                    LCUpdaterAppDownloadStatePaused &&
+                !download.verifying) {
+                // Parked staged file: fall through, the
+                // no-task path completes as cancelled and
+                // completeDownload: deletes the .part.
+            } else {
+                download.cancelRequested = YES;
+                download.pauseRequested = NO;
+                LCUpdaterLog(@"Download cancel intercepts verification: %@ %@", download.appName, download.version);
+                finish(LCUpdaterDownloadControlApplied);
+                return;
+            }
         }
         if (download.state == LCUpdaterAppDownloadStateFinished || download.state == LCUpdaterAppDownloadStateCancelled) {
+            finish(LCUpdaterDownloadControlIgnoredState);
             return;
         }
         if (download.state == LCUpdaterAppDownloadStatePaused ||
@@ -6963,6 +7234,7 @@ didReceiveResponse:(NSURLResponse *)response
                 [self clearResumeDataForDownload:download];
                 download.resumeFileName = nil;
                 [self postChangeNotification];
+                finish(LCUpdaterDownloadControlApplied);
                 return;
             }
         }
@@ -6976,6 +7248,7 @@ didReceiveResponse:(NSURLResponse *)response
             [self discardMultiDownload:download];
             [self completeDownload:download archivedFileURL:nil
                              error:LCUpdaterDownloadCancelledError()];
+            finish(LCUpdaterDownloadControlApplied);
             return;
         }
         [self clearResumeDataForDownload:download];
@@ -6989,6 +7262,10 @@ didReceiveResponse:(NSURLResponse *)response
             // Paused download with no live task: complete it directly.
             [self completeDownload:download archivedFileURL:nil error:LCUpdaterDownloadCancelledError()];
         }
+        // Accepted: cancelRequested is recorded and the task
+        // (if any) is cancelling; didComplete / the pause
+        // callback completes it as cancelled.
+        finish(LCUpdaterDownloadControlApplied);
     });
 }
 
@@ -7420,10 +7697,15 @@ didReceiveResponse:(NSURLResponse *)response
         NSDictionary *multi = LCSafeDictionary(d[@"multi"]);
         NSDictionary *sanitizedMulti = nil;
         if (multi) {
-            int64_t total = [LCSafeNumber(multi[@"total"]) longLongValue];
-            int64_t chunkBytes = [LCSafeNumber(multi[@"chunkBytes"]) longLongValue];
-            NSArray *completedRaw = [multi[@"completed"] isKindOfClass:[NSArray class]]
-                ? multi[@"completed"] : nil;
+            // Strict integers only: 2.5 / "2.5" / -0.5 must
+            // not truncate into a completed chunk index (the
+            // preallocated zeros would count as downloaded).
+            int64_t total = 0;
+            int64_t chunkBytes = 0;
+            BOOL totalOK = LCUpdaterRangeStrictInteger(
+                multi[@"total"], &total);
+            BOOL chunkBytesOK = LCUpdaterRangeStrictInteger(
+                multi[@"chunkBytes"], &chunkBytes);
             NSArray<LCUpdaterRangeChunk *> *plan =
                 LCUpdaterRangeDownloadPlan(total);
             NSString *partialPath = [self resumeFilePathForFileName:fileName];
@@ -7438,10 +7720,13 @@ didReceiveResponse:(NSURLResponse *)response
                 lstat(partialPath.fileSystemRepresentation,
                       &partialStat) == 0 &&
                 S_ISREG(partialStat.st_mode);
-            NSMutableSet<NSNumber *> *completed = [NSMutableSet set];
-            BOOL multiValid = plan.count > 0 &&
+            NSSet<NSNumber *> *completed =
+                LCUpdaterRangeCompletedChunkIndices(
+                    multi[@"completed"], plan.count);
+            BOOL multiValid = totalOK && chunkBytesOK &&
+                plan.count > 0 &&
                 chunkBytes == LCUpdaterRangeDownloadChunkBytes &&
-                completedRaw != nil && partialIsRegular &&
+                completed != nil && partialIsRegular &&
                 // Completed chunks are only resumable under
                 // a strong ETag: a record without one (or
                 // Last-Modified only) cannot prove the
@@ -7449,18 +7734,6 @@ didReceiveResponse:(NSURLResponse *)response
                 LCUpdaterRangeUsableETag(
                     LCSafeString(multi[@"etag"])).length > 0 &&
                 [(NSNumber *)attrs[NSFileSize] longLongValue] == total;
-            if (multiValid) {
-                for (id entry in completedRaw) {
-                    NSNumber *index = LCSafeNumber(entry);
-                    if (!index || index.longLongValue < 0 ||
-                        index.unsignedIntegerValue >= plan.count ||
-                        [completed containsObject:index]) {
-                        multiValid = NO;
-                        break;
-                    }
-                    [completed addObject:index];
-                }
-            }
             if (!multiValid) {
                 [fm removeItemAtPath:partialPath error:nil];
                 changed = YES;
@@ -7469,7 +7742,8 @@ didReceiveResponse:(NSURLResponse *)response
             download.multiTotalBytes = total;
             download.multiPartialPath = partialPath;
             download.multiChunks = plan;
-            download.multiCompletedChunks = completed;
+            download.multiCompletedChunks =
+                [completed mutableCopy];
             download.multiActiveChunks = [NSMutableDictionary dictionary];
             download.multiChunkAttempts = [NSMutableDictionary dictionary];
             download.multiETag = LCSafeString(multi[@"etag"]);
@@ -7530,6 +7804,9 @@ didReceiveResponse:(NSURLResponse *)response
     }
     [self sweepOrphanResumeFilesInDirectory:resumeDir
                           keepingFileNames:claimedFileNames];
+    // Restore runs async on the manager queue now: publish
+    // the rebuilt paused list when it lands.
+    [self postChangeNotification];
 }
 
 #pragma mark - Session delegate
@@ -7654,6 +7931,13 @@ didFinishDownloadingToURL:(NSURL *)location {
 /// multi path completes itself. Must be called on _queue.
 - (BOOL)stageFinishedFileAtPath:(NSString *)path
                        download:(LCUpdaterAppDownload *)download {
+    if (download.cancelRequested) {
+        // Cancel landed before staging: never stage (and
+        // therefore never archive) a cancelled download.
+        // Pause is different: stage, then verify parks it.
+        download.finishError = LCUpdaterDownloadCancelledError();
+        return NO;
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
     int64_t size = [(NSNumber *)attrs[NSFileSize] longLongValue];
@@ -7745,9 +8029,33 @@ didFinishDownloadingToURL:(NSURL *)location {
         return; // already handled (pause/cancel path owns the state)
     }
     NSString *archiveDir = [self archiveDirectory];
+    if (download.cancelRequested) {
+        // Cancel during stage/verify: drop the .part and
+        // complete cancelled — never archive it.
+        LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);
+        download.stagedPath = nil;
+        download.verifying = NO;
+        [self completeDownload:download archivedFileURL:nil
+                         error:LCUpdaterDownloadCancelledError()];
+        return;
+    }
+    if (download.pauseRequested || download.pausing) {
+        // Pause during stage/verify: park the finished .part
+        // as Paused; resume re-verifies it. Deleting it here
+        // (the old state!=Downloading drop) lost a fully
+        // downloaded file.
+        download.state = LCUpdaterAppDownloadStatePaused;
+        download.speedBytesPerSecond = 0;
+        download.lastSpeedSampleTime = 0;
+        download.verifying = NO;
+        download.pausing = NO;
+        LCUpdaterLog(@"Staged download parked paused: %@ %@",
+                     download.appName, download.version);
+        [self postChangeNotification];
+        return;
+    }
     if (download.state != LCUpdaterAppDownloadStateDownloading) {
-        // Paused/cancelled while verification was queued: drop the
-        // staging file; the pause/cancel path owns the state now.
+        // Superseded/failed while verification was queued.
         LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);
         download.stagedPath = nil;
         download.verifying = NO;
@@ -7780,6 +8088,39 @@ didFinishDownloadingToURL:(NSURL *)location {
     identity.actualBundleIdentifier = stagedInfo.bundleIdentifier;
     identity.actualVersion = stagedInfo.version;
     identity.actualBuild = stagedInfo.buildVersion;
+    // Identity gate: actual bundle/version must exist and
+    // match the declaration. Committing an empty/mismatched
+    // package poisons the slot (lookup reuses it forever).
+    if (!LCUpdaterActualIdentityMatchesDeclared(
+            stagedInfo.bundleIdentifier, stagedInfo.version,
+            stagedInfo.buildVersion, identity.bundleIdentifier,
+            identity.declaredVersion, identity.declaredBuild)) {
+        LCUpdaterLog(@"Download identity mismatch (declared %@ %@, actual %@ %@), not saved: %@",
+                     identity.bundleIdentifier ?: @"-",
+                     identity.declaredVersion ?: @"-",
+                     stagedInfo.bundleIdentifier ?: @"-",
+                     stagedInfo.version ?: @"-",
+                     download.appName ?: @"");
+        LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);
+        download.stagedPath = nil;
+        download.verifying = NO;
+        download.finishError =
+            LCUpdaterDownloadErrorWithKey(
+                @"The download is not a valid IPA file (it may be a login or error page). Not saved.",
+                nil);
+        [self completeDownload:download archivedFileURL:nil
+                         error:download.finishError];
+        return;
+    }
+    // Pause/cancel may have landed during the structural +
+    // identity reads above (flags are set synchronously):
+    // re-judge before the commit rename.
+    if (download.cancelRequested || download.pauseRequested ||
+        download.pausing) {
+        download.verifying = YES; // re-enter the gate above
+        [self verifyStagedDownload:download];
+        return;
+    }
     NSURL *committedURL = nil;
     NSError *commitError = nil;
     BOOL committed = identity.isValid &&
@@ -7818,6 +8159,19 @@ didFinishDownloadingToURL:(NSURL *)location {
             LCUpdaterDownloadErrorWithKey(failureKey, nil);
         [self completeDownload:download archivedFileURL:nil
                          error:download.finishError];
+        return;
+    }
+    if (download.cancelRequested) {
+        // Cancel landed during the commit SHA/rename (the
+        // flag is set synchronously, commit runs on this
+        // queue): roll the just-published archive back
+        // instead of completing a cancelled download as a
+        // success. Pause this late cannot unpublish; it
+        // completes as finished below.
+        LCUpdaterRemoveContainedRegularFile(dest, archiveDir, nil);
+        [self removeArchiveIndexForFileName:dest.lastPathComponent];
+        [self completeDownload:download archivedFileURL:nil
+                         error:LCUpdaterDownloadCancelledError()];
         return;
     }
     download.verifiedArchivePath = dest;

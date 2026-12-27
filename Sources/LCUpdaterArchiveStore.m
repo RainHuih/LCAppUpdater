@@ -335,12 +335,31 @@ LCUpdaterArchiveStoreCappedIndexEntries(
         drop++;
     }
     if (drop) {
+        // Never silent: a dropped entry orphans its archive
+        // file (listing stays directory-authoritative, but
+        // provenance reuse for it is gone).
+        NSLog(@"LCAppUpdater archive index cap: dropped %lu "
+              @"oldest entries (%lu kept)",
+              (unsigned long)drop,
+              (unsigned long)(kept.count - drop));
         [kept removeObjectsInRange:NSMakeRange(0, drop)];
     }
     return kept;
 }
 
 @interface LCUpdaterArchiveStore ()
+/// Sanitized-index cache: indexEntries used to re-sanitize
+/// (and callers re-scan) the whole index on every lookup,
+/// and prune/clean removed entries one rewrite at a time —
+/// O(N^2) sanitizing + serializing. The cache keys on the
+/// stored object (pointer, then equality so an external
+/// defaults write still invalidates) and is refreshed by
+/// every write through this store.
+@property (nonatomic, strong, nullable)
+    NSArray<NSDictionary *> *cachedIndexEntries;
+@property (nonatomic, strong, nullable) id cachedStoredIndex;
+@property (nonatomic, strong, nullable)
+    NSDictionary<NSString *, NSDictionary *> *cachedIndexByFile;
 - (void)putIndexEntry:(NSDictionary *)entry freshURLs:(BOOL)freshURLs;
 - (LCUpdaterArchiveLookupResult *)
     lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
@@ -378,7 +397,16 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     NSArray *stored = LCUpdaterStorageArray(self.storage,
                                             self.indexDefaultsKey);
     if (!stored) {
+        self.cachedIndexEntries = nil;
+        self.cachedStoredIndex = nil;
+        self.cachedIndexByFile = nil;
         return @[];
+    }
+    if (self.cachedIndexEntries &&
+        (self.cachedStoredIndex == stored ||
+         [self.cachedStoredIndex isEqual:stored])) {
+        self.cachedStoredIndex = stored;
+        return self.cachedIndexEntries;
     }
     // Bound the scan: newest entries sit at the end, so a
     // crafted oversized store only ever sanitizes the tail
@@ -393,7 +421,10 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
             [out addObject:LCUpdaterArchiveStoreSanitizedIndexEntry((NSDictionary *)item, NO)];
         }
     }
-    return out;
+    self.cachedIndexEntries = [out copy];
+    self.cachedStoredIndex = stored;
+    self.cachedIndexByFile = nil;
+    return self.cachedIndexEntries;
 }
 
 - (nullable NSDictionary *)indexEntryForFileName:(NSString *)fileName {
@@ -401,12 +432,21 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
         fileName.length == 0) {
         return nil;
     }
-    for (NSDictionary *entry in [self indexEntries]) {
-        if (LCUpdaterIndexFileNameMatches(entry[@"file"], fileName)) {
-            return entry;
+    NSArray<NSDictionary *> *entries = [self indexEntries];
+    if (!self.cachedIndexByFile) {
+        NSMutableDictionary<NSString *, NSDictionary *> *byFile =
+            [NSMutableDictionary dictionaryWithCapacity:entries.count];
+        for (NSDictionary *entry in entries) {
+            id file = entry[@"file"];
+            if ([file isKindOfClass:[NSString class]] &&
+                [(NSString *)file length]) {
+                // Newest (last) wins, matching put's replace.
+                byFile[((NSString *)file).lowercaseString] = entry;
+            }
         }
+        self.cachedIndexByFile = [byFile copy];
     }
-    return nil;
+    return self.cachedIndexByFile[fileName.lowercaseString];
 }
 
 - (void)setIndexEntries:(NSArray<NSDictionary *> *)entries {
@@ -424,9 +464,12 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     for (NSDictionary *entry in entries) {
         [sanitized addObject:LCUpdaterArchiveStoreSanitizedIndexEntry(entry, NO)];
     }
-    [self.storage
-        setObject:LCUpdaterArchiveStoreCappedIndexEntries(sanitized)
-           forKey:self.indexDefaultsKey];
+    NSArray<NSDictionary *> *capped =
+        LCUpdaterArchiveStoreCappedIndexEntries(sanitized);
+    [self.storage setObject:capped forKey:self.indexDefaultsKey];
+    self.cachedIndexEntries = capped;
+    self.cachedStoredIndex = capped;
+    self.cachedIndexByFile = nil;
 }
 
 - (void)sanitizePersistedIndexEntries {
@@ -440,6 +483,9 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
             [self indexEntries]);
     if (![sanitized isEqualToArray:(NSArray *)stored]) {
         [self.storage setObject:sanitized forKey:self.indexDefaultsKey];
+        self.cachedIndexEntries = sanitized;
+        self.cachedStoredIndex = sanitized;
+        self.cachedIndexByFile = nil;
     }
 }
 
@@ -452,6 +498,36 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     BOOL changed = NO;
     for (NSDictionary *entry in [self indexEntries]) {
         if (LCUpdaterIndexFileNameMatches(entry[@"file"], fileName)) {
+            changed = YES;
+        } else {
+            [kept addObject:entry];
+        }
+    }
+    if (changed) {
+        [self setIndexEntries:kept];
+    }
+}
+
+- (void)removeIndexEntriesForFileNames:(NSSet<NSString *> *)fileNames {
+    if (!fileNames.count) {
+        return;
+    }
+    NSMutableSet<NSString *> *lower = [NSMutableSet set];
+    for (id name in fileNames) {
+        if ([name isKindOfClass:[NSString class]] &&
+            [(NSString *)name length]) {
+            [lower addObject:((NSString *)name).lowercaseString];
+        }
+    }
+    if (!lower.count) {
+        return;
+    }
+    NSMutableArray *kept = [NSMutableArray array];
+    BOOL changed = NO;
+    for (NSDictionary *entry in [self indexEntries]) {
+        id file = entry[@"file"];
+        if ([file isKindOfClass:[NSString class]] &&
+            [lower containsObject:((NSString *)file).lowercaseString]) {
             changed = YES;
         } else {
             [kept addObject:entry];
@@ -1119,6 +1195,40 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
     record.actualVersion = identity.actualVersion;
     record.actualBuild = identity.actualBuild;
     [self putIndexEntry:[record dictionaryValue] freshURLs:NO];
+    // Rename-then-index is not atomic (defaults has no
+    // transaction with the filesystem): prove the record
+    // landed for these exact bytes, or roll the published
+    // file back instead of leaving an unindexed slot the
+    // next lookup treats as a provenance miss and the next
+    // download overwrites blind.
+    NSDictionary *landed = [self indexEntryForFileName:slot];
+    NSString *landedSHA =
+        LCUpdaterNormalizedDeclaredSHA256(landed[@"actualSHA256"]);
+    if (!landedSHA.length ||
+        [landedSHA caseInsensitiveCompare:actualSHA] !=
+            NSOrderedSame) {
+        int rollbackFd = open(
+            self.archiveDirectory.fileSystemRepresentation,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (rollbackFd >= 0) {
+            struct stat current;
+            memset(&current, 0, sizeof(current));
+            if (fstatat(rollbackFd, slot.fileSystemRepresentation,
+                        &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+                current.st_dev == info.st_dev &&
+                current.st_ino == info.st_ino) {
+                unlinkat(rollbackFd,
+                         slot.fileSystemRepresentation, 0);
+                LCUpdaterArchiveStoreSyncFD(rollbackFd);
+            }
+            close(rollbackFd);
+        }
+        if (error) {
+            *error = LCUpdaterArchiveStoreError(
+                @"archive index write did not land; commit rolled back");
+        }
+        return NO;
+    }
     if (outFinalURL) {
         *outFinalURL = [NSURL fileURLWithPath:destination];
     }

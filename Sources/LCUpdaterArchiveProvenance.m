@@ -3,6 +3,7 @@
 
 #import "LCUpdaterArchiveProvenance.h"
 #import "LCUpdaterArchivePolicy.h"
+#import "LCUpdaterDownloadURLPolicy.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <errno.h>
@@ -129,6 +130,87 @@ static NSString *LCUpdaterCanonicalizePath(NSString *path) {
     return joined.length ? joined : (absolute ? @"/" : @"");
 }
 
+/// Hash credential values carried in the PATH itself:
+/// /unlock/<secret>/app.ipa, /token=<secret>/…, and
+/// ;token=<secret> matrix params. Query/userinfo hashing
+/// alone persisted the path verbatim into the resume map,
+/// the archive index and the asset key. The segment after
+/// a credential keyword (and any credential key=value
+/// value) becomes a __lc_path_sha256= marker: identity
+/// still distinguishes secrets, plaintext never persists.
+/// A persisted marker is kept only on the persisted path;
+/// fresh input spelling the marker is hashed like any
+/// other value (same anti-forgery rule as query/userinfo).
+static NSString *LCUpdaterRedactCanonicalPath(
+    NSString *path, BOOL preservePersistedMarker) {
+    if (!path.length) {
+        return path ?: @"";
+    }
+    NSString *markerPrefix = @"__lc_path_sha256=";
+    NSString *(^redactValue)(NSString *) =
+        ^NSString *(NSString *value) {
+            if (preservePersistedMarker &&
+                [value hasPrefix:markerPrefix]) {
+                NSString *candidate = [value
+                    substringFromIndex:markerPrefix.length];
+                NSCharacterSet *hex = [NSCharacterSet
+                    characterSetWithCharactersInString:
+                        @"0123456789abcdef"];
+                if (candidate.length == 64 &&
+                    [candidate rangeOfCharacterFromSet:
+                        [hex invertedSet]].location ==
+                        NSNotFound) {
+                    return value;
+                }
+            }
+            NSString *digest = LCUpdaterArchiveHexDigest(
+                value.length ? value : @"\0empty-path-value");
+            return digest.length
+                ? [markerPrefix stringByAppendingString:digest]
+                : markerPrefix;
+        };
+    NSArray<NSString *> *segments =
+        [path componentsSeparatedByString:@"/"];
+    NSMutableArray<NSString *> *out =
+        [NSMutableArray arrayWithCapacity:segments.count];
+    BOOL previousWasKeyword = NO;
+    for (NSString *segment in segments) {
+        NSString *result = segment;
+        if (previousWasKeyword && segment.length) {
+            result = redactValue(segment);
+        } else if (segment.length) {
+            // key=value segment / ;key=value matrix params:
+            // redact only the credential values, keep the
+            // rest of the segment's identity.
+            NSArray<NSString *> *parts =
+                [segment componentsSeparatedByString:@";"];
+            NSMutableArray<NSString *> *cleanParts =
+                [NSMutableArray arrayWithCapacity:parts.count];
+            for (NSString *part in parts) {
+                NSRange eq = [part rangeOfString:@"="];
+                if (eq.location != NSNotFound &&
+                    eq.location + 1 < part.length &&
+                    LCUpdaterPathSegmentIsCredentialKeyword(
+                        [part substringToIndex:eq.location])) {
+                    [cleanParts addObject:[NSString
+                        stringWithFormat:@"%@=%@",
+                            [part substringToIndex:eq.location],
+                            redactValue([part
+                                substringFromIndex:
+                                    eq.location + 1])]];
+                } else {
+                    [cleanParts addObject:part];
+                }
+            }
+            result = [cleanParts componentsJoinedByString:@";"];
+        }
+        [out addObject:result];
+        previousWasKeyword =
+            LCUpdaterPathSegmentIsCredentialKeyword(segment);
+    }
+    return [out componentsJoinedByString:@"/"];
+}
+
 /// Canonicalization split (marker forgery): a NEW url (the
 /// NSURL entry point — fresh source/download URLs) always
 /// hashes its whole query/userinfo, including a literal
@@ -251,7 +333,8 @@ static NSString *LCUpdaterCanonicalArchiveURLStringInternal(
         }
     }
 
-    NSString *normalizedPath = LCUpdaterCanonicalizePath(path);
+    NSString *normalizedPath = LCUpdaterRedactCanonicalPath(
+        LCUpdaterCanonicalizePath(path), preservePersistedMarker);
     NSMutableString *out = [NSMutableString stringWithFormat:@"%@://", scheme];
     if (userinfo.length) {
         // Preserve identity distinction without persisting

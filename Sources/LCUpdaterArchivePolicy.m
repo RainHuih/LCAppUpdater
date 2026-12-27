@@ -927,6 +927,46 @@ static NSData *LCUpdaterZipLowercasedBytes(const uint8_t *bytes,
     return out;
 }
 
+/// CRC-32 (ZIP polynomial) over a stored entry's bytes, read
+/// in chunks from the already-open fd. Only the identity-
+/// bearing entries (Info.plist / main executable) are
+/// CRC-checked, and only when stored: deflated entries are
+/// proven by the plist parse at verify time, and inflating
+/// every entry here would make the structural scan O(file).
+static BOOL LCUpdaterZipStoredEntryCRCMatches(
+    int fd, uint64_t dataStart, uint64_t length,
+    uint32_t expectedCRC) {
+    static uint32_t table[256];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1) ? (0xEDB88320U ^ (c >> 1))
+                            : (c >> 1);
+            }
+            table[i] = c;
+        }
+    });
+    uint32_t crc = 0xFFFFFFFFU;
+    uint64_t remaining = length;
+    uint64_t cursor = dataStart;
+    uint8_t buffer[65536];
+    while (remaining > 0) {
+        size_t chunk = remaining > sizeof(buffer)
+            ? sizeof(buffer) : (size_t)remaining;
+        if (!LCUpdaterReadFullyAt(fd, cursor, buffer, chunk)) {
+            return NO;
+        }
+        for (size_t i = 0; i < chunk; i++) {
+            crc = table[(crc ^ buffer[i]) & 0xFF] ^ (crc >> 8);
+        }
+        cursor += chunk;
+        remaining -= chunk;
+    }
+    return (crc ^ 0xFFFFFFFFU) == expectedCRC;
+}
+
 BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
     if (![path isKindOfClass:[NSString class]] || !path.length) {
         return NO;
@@ -1023,12 +1063,18 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
     // the central directory short; PK-prefixed garbage has no
     // consistent directory at all. The entry cap bounds the
     // scan (real IPAs carry far fewer entries).
-    if (entries == 0 || entries > 1000000 ||
+    // 262144 entries is far above any real IPA; a million-
+    // entry directory made this scan (ranges + name set)
+    // allocate tens of MB and walk for seconds per check,
+    // and it runs at stage, verify and reuse.
+    if (entries == 0 || entries > 262144 ||
         cdOffset > cdEnd || cdSize != cdEnd - cdOffset) {
         close(fd);
         return NO;
     }
     BOOL foundPayloadApp = NO;
+    BOOL foundInfoPlist = NO;
+    BOOL foundExecutable = NO;
     NSData *payloadAppRoot = nil;
     NSMutableSet<NSData *> *seenEntryNames =
         [NSMutableSet set];
@@ -1072,6 +1118,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             return NO;
         }
         uint64_t compressedSize = LCUpdaterZipLE32(header + 20);
+        uint64_t uncompressedSize = LCUpdaterZipLE32(header + 24);
         uint64_t localOffset = LCUpdaterZipLE32(header + 42);
         if (compressedSize == 0xFFFFFFFF ||
             LCUpdaterZipLE32(header + 24) == 0xFFFFFFFF ||
@@ -1098,10 +1145,9 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                     uint64_t fieldEnd = cursor + fieldSize;
                     BOOL ok = YES;
                     uint64_t *slots[3] = {NULL, NULL, NULL};
-                    uint64_t uncompressed = 0;
                     if (LCUpdaterZipLE32(header + 24) ==
                         0xFFFFFFFF) {
-                        slots[0] = &uncompressed;
+                        slots[0] = &uncompressedSize;
                     }
                     if (compressedSize == 0xFFFFFFFF) {
                         slots[1] = &compressedSize;
@@ -1155,12 +1201,13 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         // Payload/*.app root are all refused here, before
         // the archive can be staged or reused.
         totalNameBytes += nameLength;
-        if (totalNameBytes > 64 * 1024 * 1024 ||
+        if (totalNameBytes > 32 * 1024 * 1024 ||
             !LCUpdaterZipEntryNameIsSafe(name, nameLength)) {
             free(ranges);
             close(fd);
             return NO;
         }
+        uint32_t entryUnixMode = 0;
         {
             // Unix mode rides in the high half of the
             // external attributes when the creator host is
@@ -1173,6 +1220,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             uint32_t externalAttrs =
                 LCUpdaterZipLE32(header + 38);
             uint32_t unixMode = externalAttrs >> 16;
+            entryUnixMode = unixMode;
             uint32_t fileType = unixMode & 0170000;
             if ((madeBy >> 8) == 3 || unixMode != 0) {
                 if (fileType != 0 && fileType != 0100000 &&
@@ -1228,6 +1276,57 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                 }
                 payloadAppRoot = rootKey;
                 foundPayloadApp = YES;
+                // Direct children of the .app only: the
+                // bundle's Info.plist and its main executable
+                // live there. A Payload/*.app shell with
+                // neither (or empty ones) is not installable
+                // and must not commit/poison the slot; the
+                // executable name itself is proven against
+                // CFBundleExecutable by the identity read,
+                // here any plausible direct-child binary
+                // (extensionless, or carrying an exec bit)
+                // counts.
+                const uint8_t *rest = slash ? slash + 1 : NULL;
+                NSUInteger restLength = slash
+                    ? nameLength - 8 - componentLength - 1 : 0;
+                if (rest && restLength > 0 &&
+                    !memchr(rest, '/', restLength) &&
+                    uncompressedSize > 0) {
+                    NSData *restKey = LCUpdaterZipLowercasedBytes(
+                        rest, restLength);
+                    NSString *restName = [[NSString alloc]
+                        initWithData:restKey
+                            encoding:NSUTF8StringEncoding];
+                    BOOL isInfoPlist =
+                        [restName isEqualToString:@"info.plist"];
+                    BOOL isExecutable = !isInfoPlist &&
+                        ![restName isEqualToString:@"pkginfo"] &&
+                        ![restName isEqualToString:
+                            @"embedded.mobileprovision"] &&
+                        ![restName isEqualToString:@".ds_store"] &&
+                        (!memchr(rest, '.', restLength) ||
+                         (entryUnixMode & 0111) != 0);
+                    if (isInfoPlist || isExecutable) {
+                        // Stored identity entries: prove the
+                        // bytes match the CD CRC, so a bit-
+                        // flipped plist/executable cannot pass
+                        // on directory structure alone.
+                        if (LCUpdaterZipLE16(header + 10) == 0 &&
+                            !LCUpdaterZipStoredEntryCRCMatches(
+                                fd, rangeEnd - compressedSize,
+                                compressedSize,
+                                LCUpdaterZipLE32(header + 16))) {
+                            free(ranges);
+                            close(fd);
+                            return NO;
+                        }
+                        if (isInfoPlist) {
+                            foundInfoPlist = YES;
+                        } else {
+                            foundExecutable = YES;
+                        }
+                    }
+                }
             }
         }
         if (parsed < entries) {
@@ -1242,7 +1341,8 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             return NO;
         }
     }
-    looks = parsed == entries && foundPayloadApp;
+    looks = parsed == entries && foundPayloadApp &&
+        foundInfoPlist && foundExecutable;
     if (looks) {
         qsort(ranges, (size_t)parsed, sizeof(LCUpdaterZipRange),
               LCUpdaterZipRangeCompare);
@@ -1303,6 +1403,8 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
         [NSMutableArray array];
     NSMutableDictionary<NSString *, LCUpdaterArchivePlanEntry *>
         *entryByKey = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *indexByKey =
+        [NSMutableDictionary dictionary];
     for (LCUpdaterArchivePlanEntry *entry in newestFirst ?: @[]) {
         if (![entry isKindOfClass:
                 [LCUpdaterArchivePlanEntry class]] ||
@@ -1325,12 +1427,13 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
                 merged.fileMtimeNsec = existing.fileMtimeNsec;
                 entryByKey[key] = merged;
                 [entries replaceObjectAtIndex:
-                    [entries indexOfObjectIdenticalTo:existing]
+                    indexByKey[key].unsignedIntegerValue
                                    withObject:merged];
             }
             continue;
         }
         entryByKey[key] = entry;
+        indexByKey[key] = @(entries.count);
         [entries addObject:entry];
     }
 
@@ -1387,9 +1490,31 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
         total = (total > INT64_MAX - size) ? INT64_MAX : total + size;
     }
 
+    // Retention semantics vs the download ceiling: a single
+    // IPA may legally be up to 8 GB while the aggregate cap
+    // is 2 GB. With keepCount > 0 the newest archive of
+    // each app is the retained copy the keep count promises,
+    // so the cap prunes older copies around it instead of
+    // deleting the just-kept >2 GB archive on the next round
+    // (total may then exceed the cap by those newest copies).
+    // keepCount == 0 retains none and gets no exemption.
+    NSMutableSet<NSString *> *newestPerGroup = [NSMutableSet set];
+    if (keepCount > 0) {
+        NSMutableSet<NSString *> *seenGroups = [NSMutableSet set];
+        for (LCUpdaterArchivePlanEntry *entry in remaining) {
+            NSString *group = entry.groupKey.length
+                ? entry.groupKey.lowercaseString
+                : pathKey(entry.path);
+            if (![seenGroups containsObject:group]) {
+                [seenGroups addObject:group];
+                [newestPerGroup addObject:pathKey(entry.path)];
+            }
+        }
+    }
     for (NSInteger i = (NSInteger)remaining.count - 1; i >= 0 && total > maxBytes; i--) {
         LCUpdaterArchivePlanEntry *entry = remaining[(NSUInteger)i];
-        if (isLocked(entry) ||
+        if ([newestPerGroup containsObject:pathKey(entry.path)] ||
+            isLocked(entry) ||
             [selectedPaths containsObject:pathKey(entry.path)]) {
             continue;
         }
