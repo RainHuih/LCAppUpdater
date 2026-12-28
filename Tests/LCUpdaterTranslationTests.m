@@ -1244,9 +1244,7 @@ int main(void) {
                  @"k=eHhGQUtFS0VZLTEyMzQrYWJjeXk=",
                  @"k=46414b454b45592d313233342b616263",
                  @"k=FAKEKEY-1234+\\u0061bc",
-                 @"k=\\u0046\\u0041\\u004b\\u0045\\u004b\\u0045"
-                 @"\\u0059\\u002d\\u0031\\u0032\\u0033\\u0034"
-                 @"\\u002b\\u0061\\u0062\\u0063"]) {
+                 @"k=\\u0046\\u0041\\u004b\\u0045\\u004b\\u0045\\u0059\\u002d\\u0031\\u0032\\u0033\\u0034\\u002b\\u0061\\u0062\\u0063"]) {
             NSString *scrubbed =
                 LCUpdaterTranslationScrubbedProviderErrorText(
                     [@"bad " stringByAppendingString:echo],

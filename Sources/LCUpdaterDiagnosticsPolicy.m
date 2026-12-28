@@ -748,8 +748,7 @@ static NSString *LCDiagnosticsRedactEncodedTokensInText(
     // wrapping breaks the single-token spelling), then
     // single tokens.
     for (NSString *pattern in @[
-             @"(?m)^[A-Za-z0-9+/=_-]{16,}"
-             @"(?:\\r?\\n[A-Za-z0-9+/=_-]{4,})+",
+             @"(?m)^[A-Za-z0-9+/=_-]{16,}(?:\\r?\\n[A-Za-z0-9+/=_-]{4,})+",
              @"[A-Za-z0-9][A-Za-z0-9+/=_-]{15,}"]) {
         NSRegularExpression *regex =
             LCDiagnosticsRegex(pattern, 0);

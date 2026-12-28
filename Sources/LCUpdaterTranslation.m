@@ -4897,9 +4897,7 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         // digits elsewhere in the text cannot shrink the
         // budget to nothing.
         for (NSString *pattern in @[
-                 @"(?:maximum|max value|at most|"
-                 @"less than or equal to|<=|upper bound|"
-                 @"limit)[^0-9.;]{0,24}([0-9]{2,6})(?![0-9])",
+                 @"(?:maximum|max value|at most|less than or equal to|<=|upper bound|limit)[^0-9.;]{0,24}([0-9]{2,6})(?![0-9])",
                  @"([0-9]{2,6}) or less"]) {
             NSRegularExpression *regex = [NSRegularExpression
                 regularExpressionWithPattern:pattern

@@ -1961,7 +1961,7 @@ static void TestSyncHardening20261227(void) {
             @"author" : @"kept",
             @"path" : @"kept",
             @"https://user:pass@example.com/x" : @"strip",
-            @"sk-1234567890abcdef" : @"strip",
+            @"sk-1234567890abcdefghij" : @"strip",
             @"api%4bey" : @"strip",
         },
     };
@@ -2188,7 +2188,8 @@ static void TestBatch1a20261228(void) {
     LCUpdaterSyncMergeResult *clampedTombstone =
         LCUpdaterSyncMergeEntries(nil, @[ futureTombstone ], now);
     NSDictionary *meta = @{
-        @"repo\nz/r9" : @{@"t" : @(kSyncTestNow), @"del" : @YES},
+        @"repo\nz/r9" :
+            @{@"t" : @(kSyncTestNow), @"del" : @YES, @"d" : @"device-b"},
     };
     LCUpdaterSyncMergeResult *frozen =
         LCUpdaterSyncResultByFreezingClampedStamps(clampedTombstone, meta);
