@@ -101,7 +101,7 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 18;
+    stack.spacing = 16;
 
     [self.view addSubview:_skipButton];
     [self.view addSubview:stack];
@@ -127,13 +127,13 @@ NSString * const kOnboardingSeenKey = @"LCAppUpdaterOnboardingSeen";
         [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:32],
         [stack.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-32],
         [stack.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [_dots.bottomAnchor constraintEqualToAnchor:_nextButton.topAnchor constant:-20],
+        [_dots.bottomAnchor constraintEqualToAnchor:_nextButton.topAnchor constant:-16],
         [_dots.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [_nextButton.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [_nextButton.widthAnchor constraintLessThanOrEqualToConstant:340],
         [_nextButton.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
         [_nextButton.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
-        [_nextButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-24],
+        [_nextButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
         [_nextButton.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
     ]];
 
@@ -212,6 +212,8 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
 
 @implementation LCUpdaterConfirmInstallViewController {
     BOOL _resolved;
+    UIStackView *_stack;
+    UIStackView *_buttons;
     UITextView *_notesView;
     NSLayoutConstraint *_notesHeight;
     /// Fitting cache: viewDidLayoutSubviews runs per
@@ -512,6 +514,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         [_notesView setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                     forAxis:UILayoutConstraintAxisVertical];
     }
+    _stack = stack;
     [self.view addSubview:stack];
 
     UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -537,9 +540,10 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     [confirm addTarget:self action:@selector(confirmTapped) forControlEvents:UIControlEventTouchUpInside];
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:@[cancel, confirm]];
     buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.spacing = 10;
+    buttons.spacing = 8;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    _buttons = buttons;
     for (UIButton *button in @[cancel, confirm]) {
         button.titleLabel.numberOfLines = 1;
         button.titleLabel.lineBreakMode = NSLineBreakByClipping;
@@ -555,7 +559,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     buttonsPreferredWidth.active = YES;
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
@@ -564,7 +568,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
         [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
-        [stack.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-14]
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-16]
     ]];
     if (notes) {
         _notesHeight = [notes.heightAnchor constraintEqualToConstant:LCScaledValue(64)];
@@ -641,14 +645,31 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
                 [self.view layoutIfNeeded];
             }
         }
-        CGSize fitting = [self.view systemLayoutSizeFittingSize:
-            CGSizeMake(width, UILayoutFittingCompressedSize.height)
+        // Measure the stack + buttons directly: fitting the
+        // whole view double-counted the safe-area insets
+        // (already inside the view fitting, then added
+        // again), so the detent came out far taller than
+        // the content and the pinned stack stretched its
+        // rows into huge gaps (Hui 2026-12-28 screenshot).
+        CGSize fitting = [_stack systemLayoutSizeFittingSize:
+            CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        // +12 grabber, + safe-area bottom the unpresented
-        // view doesn't have (buttons anchor to it).
-        total = ceil(fitting.height) + 12 +
-            self.view.safeAreaInsets.bottom;
+        CGFloat buttonsHeight = LCScaledValue(48);
+        if (_buttons) {
+            CGSize buttonsFitting = [_buttons
+                systemLayoutSizeFittingSize:
+                    CGSizeMake(MIN(340, width - 32),
+                               UILayoutFittingCompressedSize.height)
+                withHorizontalFittingPriority:UILayoutPriorityRequired
+                verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+            buttonsHeight = MAX(buttonsHeight,
+                                ceil(buttonsFitting.height));
+        }
+        // 16 top + stack + 16 gap + buttons + 16 bottom +
+        // safe-area bottom (buttons anchor to it).
+        total = 16 + ceil(fitting.height) + 16 + buttonsHeight +
+            16 + self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
         _fittingCacheNotesHeight = notesHeight;

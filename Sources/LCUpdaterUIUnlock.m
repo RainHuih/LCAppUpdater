@@ -201,7 +201,7 @@
     UIStackView *buttons = [[UIStackView alloc]
         initWithArrangedSubviews:@[cancel, _unlockButton]];
     buttons.axis = UILayoutConstraintAxisHorizontal;
-    buttons.spacing = 10;
+    buttons.spacing = 8;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
     for (UIButton *button in @[cancel, _unlockButton]) {
@@ -223,12 +223,12 @@
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-14],
-        [_stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:20],
-        [_stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-20],
-        [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:20],
+        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-16],
+        [_stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
+        [_stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
+        [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
         [_stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-        [_stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-40],
+        [_stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
         [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
@@ -275,17 +275,21 @@
         (unsigned long)self.cardMessage.length,
         self.showsFields ? 1 : 0,
         self.payURL ? 1 : 0];
+    fittingKey = [fittingKey stringByAppendingFormat:@"|safe%.1f",
+        self.view.safeAreaInsets.bottom];
     CGFloat total;
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
     } else {
         CGSize fitting = [_stack systemLayoutSizeFittingSize:
-            CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
+            CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        // 20 top + stack + 14 gap + 48 buttons + 16 bottom + 12 grabber.
-        total = ceil(fitting.height) + 20 + 14 +
-            LCScaledValue(48) + 16 + 12;
+        // 16 top + stack + 16 gap + 48 buttons + 16 bottom +
+        // safe-area bottom (no grabber allowance).
+        total = ceil(fitting.height) + 16 + 16 +
+            LCScaledValue(48) + 16 +
+            self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
     }

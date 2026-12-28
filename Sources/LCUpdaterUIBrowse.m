@@ -5005,9 +5005,13 @@ void LCUpdaterPresentAddSource(UIViewController *host) {
     nav.view.opaque = YES;
     if (@available(iOS 15.0, *)) {
         UISheetPresentationController *sheet = nav.sheetPresentationController;
-        sheet.detents = @[UISheetPresentationControllerDetent.largeDetent,
-                          UISheetPresentationControllerDetent.mediumDetent];
+        // Medium first: large-first left a big empty area
+        // under the form (Hui 2026-12-28); large stays
+        // reachable by dragging for the recommended list.
+        sheet.detents = @[UISheetPresentationControllerDetent.mediumDetent,
+                          UISheetPresentationControllerDetent.largeDetent];
         sheet.prefersGrabberVisible = YES;
+        sheet.preferredCornerRadius = 28;
     }
     LCUpdaterPresentFromHost(host, nav);
     });

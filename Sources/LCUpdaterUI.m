@@ -429,7 +429,7 @@ static NSString *LCUpdaterFittingCacheKey(
     UIStackView *buttons = [[UIStackView alloc] initWithArrangedSubviews:_buttons];
     _buttonsStack = buttons;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
-    buttons.spacing = 10;
+    buttons.spacing = 8;
     if (_buttons.count <= 2) {
         buttons.axis = UILayoutConstraintAxisHorizontal;
         buttons.distribution = UIStackViewDistributionFillEqually;
@@ -453,10 +453,10 @@ static NSString *LCUpdaterFittingCacheKey(
         constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor
                        constant:-16];
     [NSLayoutConstraint activateConstraints:@[
-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-14],
+        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-16],
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
         [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
@@ -565,7 +565,7 @@ static NSString *LCUpdaterFittingCacheKey(
         verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
     CGFloat buttonHeight = LCScaledValue(48);
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
-        : _buttons.count * buttonHeight + (_buttons.count - 1) * 10;
+        : _buttons.count * buttonHeight + (_buttons.count - 1) * 8;
     // Measure the action row at its capped width: a long title
     // that wraps at 340 (wide sheet) grows past the fixed-height
     // formula, and the detent must grow with it.
@@ -582,8 +582,12 @@ static NSString *LCUpdaterFittingCacheKey(
     // whose bottom inset only exists once presented; the
     // pre-presentation measure (safe 0) otherwise cached a
     // total one home-indicator short and squeezed the card.
-    CGFloat total = 20 + ceil(fitting.height) + 14 + buttonsHeight +
-        16 + 12 + self.view.safeAreaInsets.bottom;
+    // 16 top + content + 16 gap + buttons + 16 bottom +
+    // safe-area bottom; no extra grabber allowance (the
+    // 20/14/12 padding stack left visible blank, Hui
+    // 2026-12-28).
+    CGFloat total = 16 + ceil(fitting.height) + 16 + buttonsHeight +
+        16 + self.view.safeAreaInsets.bottom;
     _fittingCacheKey = fittingKey;
     _fittingCacheTotal = total;
     if (fabs(self.preferredContentSize.height - total) > 1) {
@@ -6579,10 +6583,10 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     cancelPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-24],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
         [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
         [cancel.widthAnchor constraintLessThanOrEqualToConstant:340],
         [cancel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
@@ -6611,7 +6615,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
             CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
             withHorizontalFittingPriority:UILayoutPriorityRequired
             verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        total = 24 + ceil(fitting.height) + 24 +
+        total = 16 + ceil(fitting.height) + 16 +
             self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
@@ -7217,7 +7221,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         initWithArrangedSubviews:@[header, buttons]];
     _stack = stack;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 14;
+    stack.spacing = 12;
     // Center alignment only centers the button row: the header
     // is pinned to the full stack width below, so ring/text
     // layout is unchanged. Button row capped at 340 centered
@@ -7234,9 +7238,9 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         constraintEqualToAnchor:stack.widthAnchor];
     buttonsPreferredWidth.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
-        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [stack.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
         [header.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
@@ -7362,10 +7366,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             total = _fittingCacheTotal;
         } else {
             CGSize fitting = [_stack systemLayoutSizeFittingSize:
-                CGSizeMake(width - 40, UILayoutFittingCompressedSize.height)
+                CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
                 withHorizontalFittingPriority:UILayoutPriorityRequired
                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-            total = MIN(20 + ceil(fitting.height) + 16 +
+            total = MIN(16 + ceil(fitting.height) + 16 +
                             self.view.safeAreaInsets.bottom,
                         LCScaledValue(260) +
                             self.view.safeAreaInsets.bottom);

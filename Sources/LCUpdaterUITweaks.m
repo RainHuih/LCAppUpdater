@@ -8775,11 +8775,52 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         [UIColor labelColor];
     UISheetPresentationController *sheet =
         self.navigationController.sheetPresentationController;
-    // Large first: medium clipped the asset/preview
-    // rows and the Save row sat under the fold.
-    sheet.detents = @[UISheetPresentationControllerDetent.largeDetent,
-                      UISheetPresentationControllerDetent.mediumDetent];
+    // Content-fit card detent like every other dialog:
+    // large/medium left a huge empty area under this
+    // short form (Hui 2026-12-28). Height is maintained
+    // in viewDidLayoutSubviews from the table content.
     sheet.prefersGrabberVisible = YES;
+    sheet.preferredCornerRadius = 28;
+    if (@available(iOS 16.0, *)) {
+        __weak UINavigationController *weakNav =
+            self.navigationController;
+        sheet.detents = @[
+            [UISheetPresentationControllerDetent
+                customDetentWithIdentifier:@"LCUpdaterSourceFit"
+                resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
+                    CGFloat height =
+                        weakNav.preferredContentSize.height;
+                    return height > 0
+                        ? MIN(height, context.maximumDetentValue)
+                        : context.maximumDetentValue * 0.5;
+                }]];
+    } else {
+        sheet.detents = @[
+            UISheetPresentationControllerDetent.mediumDetent,
+            UISheetPresentationControllerDetent.largeDetent];
+    }
+    LCUpdaterApplySolidSheetBackground(self.navigationController);
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // Fit the sheet to nav bar + table content + bottom
+    // padding; re-resolve when the kind switch or the
+    // preview section changes the row count.
+    CGFloat navHeight = CGRectGetHeight(
+        self.navigationController.navigationBar.frame);
+    CGFloat content = self.tableView.contentSize.height;
+    if (content <= 0) {
+        return;
+    }
+    CGFloat total = navHeight + content + 16;
+    UINavigationController *nav = self.navigationController;
+    if (fabs(nav.preferredContentSize.height - total) > 1) {
+        nav.preferredContentSize =
+            CGSizeMake(CGRectGetWidth(self.view.bounds), total);
+        if (@available(iOS 16.0, *)) {
+            [nav.sheetPresentationController invalidateDetents];
+        }
+    }
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
