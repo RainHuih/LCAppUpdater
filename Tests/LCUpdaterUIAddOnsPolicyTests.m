@@ -298,6 +298,16 @@ int main(void) {
                                              error:nil]
                   isEqualToString:@"bytes"],
               "atomic copy happy path");
+        // Long leaf: temp name must stay within NAME_MAX.
+        NSString *longLeaf = [[@"" stringByPaddingToLength:240
+                                                withString:@"A"
+                                           startingAtIndex:0]
+            stringByAppendingString:@".dylib"];
+        NSString *longDest = [linkRoot
+            stringByAppendingPathComponent:longLeaf];
+        CHECK(LCUpdaterAtomicCopyFile(copySource, longDest) &&
+              [fm fileExistsAtPath:longDest],
+              "atomic copy long leaf");
         [fm removeItemAtPath:linkRoot error:nil];
 
     }

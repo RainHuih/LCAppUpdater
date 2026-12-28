@@ -587,26 +587,41 @@ LCUpdaterRecommendedRepoStates(
             }
             LCUpdaterTweakSource *source =
                 [manager sourceForRelativePath:item.relativePath];
-            // Length check first: messaging nil for
-            // caseInsensitiveCompare: returns NSOrderedSame.
-            BOOL githubBound =
-                [source.kind isEqualToString:@"github"] &&
-                source.repo.length;
-            if (githubBound &&
-                [source.repo caseInsensitiveCompare:repo] ==
-                    NSOrderedSame) {
+            NSString *cleanedName = nil;
+            LCUpdaterTweakDisplayParts(item.displayName,
+                                       &cleanedName, nil);
+            BOOL nameMatches = cleanedName.length &&
+                [cleanedName caseInsensitiveCompare:repoName] ==
+                    NSOrderedSame;
+            // m5: compare through the binding-identity
+            // normalization (GitHub URL / .git / trailing
+            // slash spellings of the same repo are bound),
+            // and require the asset or file name to
+            // correspond — another tweak from the same repo
+            // is not this recommendation installed.
+            NSString *identity =
+                LCUpdaterTweakConflictSourceIdentity(
+                    source.kind, source.repo, source.urlString);
+            NSString *wantedIdentity =
+                LCUpdaterTweakConflictSourceIdentity(
+                    @"github", repo, nil);
+            BOOL repoMatches = identity.length &&
+                [identity isEqualToString:wantedIdentity];
+            NSString *assetBase = source.assetName
+                .stringByDeletingPathExtension;
+            BOOL assetMatches = !source.assetName.length ||
+                [assetBase caseInsensitiveCompare:repoName] ==
+                    NSOrderedSame ||
+                nameMatches;
+            if (repoMatches && assetMatches) {
                 [bound addObject:repo.lowercaseString];
                 break;
             }
-            if (!source) {
-                NSString *cleanedName = nil;
-                LCUpdaterTweakDisplayParts(item.displayName,
-                                           &cleanedName, nil);
-                if (cleanedName.length &&
-                    [cleanedName caseInsensitiveCompare:repoName] ==
-                        NSOrderedSame) {
-                    [claimed addObject:repo.lowercaseString];
-                }
+            // Same-named copy bound elsewhere (direct/.deb/
+            // another repo) or unbound: claimed, pill stays
+            // tappable as the bind/replace entry.
+            if (nameMatches) {
+                [claimed addObject:repo.lowercaseString];
             }
         }
     }
@@ -6145,9 +6160,14 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             // agree: a repo can hold several tweaks, and a
             // sibling bound without an asset name must not
             // block importing a different one.
+            // Length checks: nil caseInsensitiveCompare:
+            // returns NSOrderedSame, so a repo/asset-less
+            // binding wildcard-matched every import (M1).
             match = [source.kind isEqualToString:@"github"] &&
+                source.repo.length &&
                 [source.repo caseInsensitiveCompare:repo] == NSOrderedSame &&
-                ([source.assetName caseInsensitiveCompare:assetName] == NSOrderedSame ||
+                ((source.assetName.length &&
+                  [source.assetName caseInsensitiveCompare:assetName] == NSOrderedSame) ||
                  [item.displayName caseInsensitiveCompare:assetName] == NSOrderedSame);
         }
         if (!match) {
@@ -6183,7 +6203,14 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
             if (item.isFolder || item.isFramework ||
                 item.isTweakLoader ||
                 [item.displayName caseInsensitiveCompare:
-                    matched.displayName] != NSOrderedSame) {
+                    matched.displayName] != NSOrderedSame ||
+                // m10: the twin must share the matched
+                // copy's scope (global/ vs root stray), or
+                // the pair splices two different copies.
+                LCUpdaterRelativePathIsInGlobalFolder(
+                    item.relativePath) !=
+                    LCUpdaterRelativePathIsInGlobalFolder(
+                        matched.relativePath)) {
                 continue;
             }
             if (item.isEnabled) {
@@ -6192,6 +6219,16 @@ static void LCUpdaterReadImportFile(NSURL *url, BOOL isDeb,
                 disabled = disabled ?: item;
             }
         }
+    }
+    // m10: same scope-pairing rule as the manager — a
+    // root-stray enabled copy and a global disabled
+    // namesake are not one conflict pair.
+    if (enabled && disabled &&
+        LCUpdaterRelativePathIsInGlobalFolder(
+            enabled.relativePath) !=
+            LCUpdaterRelativePathIsInGlobalFolder(
+                disabled.relativePath)) {
+        disabled = nil;
     }
     if (enabledOut) { *enabledOut = enabled; }
     if (disabledOut) { *disabledOut = disabled; }

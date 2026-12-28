@@ -144,7 +144,7 @@ int main(void) {
     failures += LCExpect(![fpA.identityFingerprint
                              isEqualToString:fpB.identityFingerprint],
                          @"identity fingerprint has no boundary collision");
-    for (id badLength in @[@"inf", @"nan", @(-5)]) {
+    for (id badLength in @[@"inf", @"nan", @(-5), @(1e308)]) {
         LCUpdaterTweakSource *bad = [LCUpdaterTweakSource fromDictionary:@{
             @"kind": @"direct",
             @"url": @"https://example.com/Foo.dylib",

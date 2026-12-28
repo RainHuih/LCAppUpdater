@@ -1,6 +1,7 @@
 // LCAppUpdater — host app-list parsing policy. See header.
 
 #import "LCUpdaterHostAppsPolicy.h"
+#import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -64,8 +65,16 @@ static BOOL LCUpdaterHostHiddenField(id element, BOOL *found) {
         @try {
             if ([element isKindOfClass:[NSDictionary class]]) {
                 id value = [(NSDictionary *)element objectForKey:alias];
-                if ([value isKindOfClass:[NSNumber class]] ||
-                    [value isKindOfClass:[NSString class]]) {
+                if ([value isKindOfClass:[NSNumber class]]) {
+                    // m14: NaN/inf is not a hidden flag;
+                    // boolValue read NaN as hidden.
+                    if (!isfinite([(NSNumber *)value doubleValue])) {
+                        continue;
+                    }
+                    *found = YES;
+                    return [value boolValue];
+                }
+                if ([value isKindOfClass:[NSString class]]) {
                     *found = YES;
                     return [value boolValue];
                 }
@@ -109,14 +118,30 @@ static BOOL LCUpdaterHostHiddenField(id element, BOOL *found) {
                 case 'Q':
                     *found = YES;
                     return ((long long (*)(id, SEL))objc_msgSend)(element, sel) != 0;
-                case 'f':
+                case 'f': {
+                    float value =
+                        ((float (*)(id, SEL))objc_msgSend)(element, sel);
+                    if (!isfinite(value)) {
+                        break;
+                    }
                     *found = YES;
-                    return ((float (*)(id, SEL))objc_msgSend)(element, sel) != 0;
-                case 'd':
+                    return value != 0;
+                }
+                case 'd': {
+                    double value =
+                        ((double (*)(id, SEL))objc_msgSend)(element, sel);
+                    if (!isfinite(value)) {
+                        break;
+                    }
                     *found = YES;
-                    return ((double (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                    return value != 0;
+                }
                 case '@': {
                     id value = ((id (*)(id, SEL))objc_msgSend)(element, sel);
+                    if ([value isKindOfClass:[NSNumber class]] &&
+                        !isfinite([(NSNumber *)value doubleValue])) {
+                        break;
+                    }
                     if ([value isKindOfClass:[NSNumber class]] ||
                         [value isKindOfClass:[NSString class]]) {
                         *found = YES;

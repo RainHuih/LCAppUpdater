@@ -1,6 +1,7 @@
 // LCAppUpdater — macOS tests for host app-list parsing policy.
 
 #import <Foundation/Foundation.h>
+#include <math.h>
 #include <stdio.h>
 #import "LCUpdaterHostAppsPolicy.h"
 
@@ -198,6 +199,16 @@ int main(void) {
             [(LCUpdaterHostAppRecord *)intRecords.firstObject
                 hasHiddenValue],
             "int hidden getter parsed");
+        // NaN hidden is not a flag: defaults, not hidden.
+        NSArray *nanRecords = LCUpdaterHostAppRecordsFromValue(
+            @[@{@"bundleIdentifier": @"com.example.nan",
+                @"isHidden": @(NAN)}], NO, nil);
+        failures += LCExpect(
+            nanRecords.count == 1 &&
+            ![(LCUpdaterHostAppRecord *)nanRecords.firstObject hidden] &&
+            ![(LCUpdaterHostAppRecord *)nanRecords.firstObject
+                hasHiddenValue],
+            "NaN hidden defaults");
         // Truncation past 2000 is counted in stats.
         NSMutableArray *many = [NSMutableArray array];
         for (NSUInteger i = 0; i < 2001; i++) {

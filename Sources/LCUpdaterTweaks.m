@@ -25,6 +25,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <float.h>
+#import <math.h>
 #import <string.h>
 #import <mach-o/loader.h>
 #import <objc/message.h>
@@ -47,6 +48,18 @@ typedef id (*LCTweakSignFilesImp)(id, SEL, NSArray *, void (^)(BOOL, NSError *))
 static NSString *LCTweakNameKey(NSString *name) {
     return [[name precomposedStringWithCanonicalMapping]
         lowercaseString] ?: @"";
+}
+
+/// Cache freshness with a sane age: a timestamp in the
+/// future (clock moved backwards after it was stamped)
+/// has a negative age, which a plain `age < ttl` read as
+/// fresh for as long as the clock stayed behind.
+static BOOL LCTweakDateIsFresh(NSDate *date, NSTimeInterval ttl) {
+    if (!date) {
+        return NO;
+    }
+    NSTimeInterval age = -[date timeIntervalSinceNow];
+    return age >= 0 && age < ttl;
 }
 
 /// Both spellings of a tweak path: enabled and disabled.
@@ -2143,7 +2156,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         NSArray *cached = _scanCache[directory];
         if (cached && dirMtime &&
             [cached[0] isEqualToDate:dirMtime] &&
-            -[cached[1] timeIntervalSinceNow] < 1.0) {
+            LCTweakDateIsFresh(cached[1], 1.0)) {
             return cached[2];
         }
     }
@@ -2292,9 +2305,14 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     NSDate *globalMtime = [fm attributesOfItemAtPath:globalDirPath
                                                error:nil]
         [NSFileModificationDate];
+    // A retry time implausibly far ahead (clock moved
+    // backwards after it was stamped) counts as due, or
+    // migration waits out the clock skew (m13).
     BOOL retryDue = _globalMigrationRetryAfter &&
-        [[NSDate date] compare:_globalMigrationRetryAfter] !=
-            NSOrderedAscending;
+        ([[NSDate date] compare:_globalMigrationRetryAfter] !=
+             NSOrderedAscending ||
+         [_globalMigrationRetryAfter timeIntervalSinceNow] >
+             360.0);
     if (_globalMigrationChecked && !retryDue && rootMtime &&
         [rootMtime isEqualToDate:_globalMigrationRootMtime] &&
         ((globalMtime == nil &&
@@ -2347,6 +2365,33 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
             NSString *baseKey = LCTweakNameKey(item.displayName);
             BOOL twinMoved =
                 [movedBaseKeys containsObject:baseKey];
+            if (!twinMoved && !item.isEnabled) {
+                // m1: the enabled half already migrated in an
+                // earlier round (or the disabled twin landed
+                // in root afterwards). A root disabled copy
+                // beside a global enabled namesake is that
+                // tweak's twin, not a conflict — it does not
+                // load, and leaving it stranded it in root
+                // retrying forever. Only when global holds
+                // no disabled copy of the same name.
+                BOOL globalEnabled = NO;
+                BOOL globalDisabled = NO;
+                for (NSString *globalName in globalNames) {
+                    if (![LCTweakNameKey(
+                            LCUpdaterTweakPathByStrippingDisabled(
+                                globalName))
+                            isEqualToString:baseKey]) {
+                        continue;
+                    }
+                    if ([globalName.lowercaseString
+                            hasSuffix:@".disabled"]) {
+                        globalDisabled = YES;
+                    } else {
+                        globalEnabled = YES;
+                    }
+                }
+                twinMoved = globalEnabled && !globalDisabled;
+            }
             if (!twinMoved &&
                 LCUpdaterTweakMoveNameConflicts(name,
                                                 globalNames)) {
@@ -2859,8 +2904,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
         _orphanCheckInFlight = [NSMutableDictionary dictionary];
     }
     NSDate *checkedAt = _orphanCheckedAt[checkedKey];
-    if (checkedAt &&
-        -[checkedAt timeIntervalSinceNow] < 1.0) {
+    if (LCTweakDateIsFresh(checkedAt, 1.0)) {
         [[self sharedStateLock] unlock];
         return nil;
     }
@@ -2972,6 +3016,24 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
             fileStat.st_size >= 0 &&
             fileStat.st_size <= kLCTweakMaxExtractedBytes) {
             fileSHA = LCSHA256HexOfFileAtPath(targetPath);
+            // m2: the hash is only evidence about the file
+            // that was hashed. If the target was swapped
+            // while hashing, downgrade to a plain orphan
+            // prompt instead of claiming a hash match for
+            // different bytes.
+            struct stat afterStat;
+            if (fileSHA.length &&
+                (lstat(targetPath.fileSystemRepresentation,
+                       &afterStat) != 0 ||
+                 afterStat.st_dev != fileStat.st_dev ||
+                 afterStat.st_ino != fileStat.st_ino ||
+                 afterStat.st_size != fileStat.st_size ||
+                 afterStat.st_mtimespec.tv_sec !=
+                     fileStat.st_mtimespec.tv_sec ||
+                 afterStat.st_mtimespec.tv_nsec !=
+                     fileStat.st_mtimespec.tv_nsec)) {
+                fileSHA = nil;
+            }
         }
         NSUInteger queued = 0;
         [[manager sharedStateLock] lock];
@@ -3815,6 +3877,25 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
     [self removeSourceErrorsWithPrefix:item.relativePath];
     [self removeOriginalHashesWithPrefix:item.relativePath];
     [self removeDebMembersWithPrefix:item.relativePath];
+    if (isPlainDylib && !twinExists) {
+        // m3: no twin file survives, so state recorded
+        // under the other spelling is a ghost: a same-name
+        // file landing later would silently inherit its
+        // binding/hash/member name. Clear both spellings.
+        NSString *twinRelativePath = item.isEnabled
+            ? [item.relativePath
+                  stringByAppendingString:@".disabled"]
+            : LCUpdaterTweakPathByStrippingDisabled(
+                  item.relativePath);
+        if (twinRelativePath.length &&
+            ![LCTweakNameKey(twinRelativePath)
+                isEqualToString:LCTweakNameKey(item.relativePath)]) {
+            [self removeRegistryKeysWithPrefix:twinRelativePath];
+            [self removeSourceErrorsWithPrefix:twinRelativePath];
+            [self removeOriginalHashesWithPrefix:twinRelativePath];
+            [self removeDebMembersWithPrefix:twinRelativePath];
+        }
+    }
     if (!twinExists) {
         // A surviving disabled twin is still the self copy;
         // clearing the marker would un-mark it.
@@ -4183,6 +4264,53 @@ static BOOL LCTweakMultiLCGuardAllows(NSError **error) {
         // e.g. Global/ vs global/): a move onto itself
         // would only conflict with its own name.
         return item;
+    }
+    if (folder.length &&
+        ![folder.lowercaseString
+            isEqualToString:@"uiaddons"] &&
+        !LCUpdaterIsGlobalTweakFolderName(folder) &&
+        (item.isSelfPlugin ||
+         [self isSelfPluginRelativePath:item.relativePath])) {
+        // m4: the moved-self marker is a single slot. Moving
+        // a second self copy into an ordinary folder used
+        // to overwrite it, un-marking the first copy (badge
+        // / self-update accounting drifted, delete warnings
+        // gone). Refuse while the marked copy still exists;
+        // moving that copy back or deleting it frees the
+        // slot. A stale marker (file gone) is overwritten.
+        NSString *marked = [self movedSelfRelativePath];
+        NSString *rootPath = [self tweaksRootPath];
+        if (marked.length && rootPath.length &&
+            ![LCTweakNameKey(
+                LCUpdaterTweakPathByStrippingDisabled(marked))
+                isEqualToString:LCTweakNameKey(
+                    LCUpdaterTweakPathByStrippingDisabled(
+                        item.relativePath))]) {
+            struct stat markedStat;
+            NSString *markedPath = [rootPath
+                stringByAppendingPathComponent:marked];
+            BOOL markedExists =
+                lstat(markedPath.fileSystemRepresentation,
+                      &markedStat) == 0 ||
+                lstat([markedPath
+                          stringByAppendingString:@".disabled"]
+                          .fileSystemRepresentation,
+                      &markedStat) == 0 ||
+                ([marked.lowercaseString
+                     hasSuffix:@".disabled"] &&
+                 lstat([rootPath stringByAppendingPathComponent:
+                            LCUpdaterTweakPathByStrippingDisabled(
+                                marked)]
+                           .fileSystemRepresentation,
+                       &markedStat) == 0);
+            if (markedExists) {
+                if (error) {
+                    *error = LCTweakError(LCLocalized(
+                        @"Another copy of LCAppUpdater is already in a folder. Move it back or delete it first."));
+                }
+                return nil;
+            }
+        }
     }
     if (![self claimOperationKeys:@[item.relativePath, newRelativePath]]) {
         if (error) {
@@ -5202,9 +5330,8 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     // count with the new generation served it as fresh.
     [[self sharedStateLock] lock];
     NSUInteger generation = _badgeCacheGeneration;
-    BOOL fresh = _badgeCachedAt &&
-        _badgeCachedGeneration == generation &&
-        -[_badgeCachedAt timeIntervalSinceNow] < 3.0;
+    BOOL fresh = _badgeCachedGeneration == generation &&
+        LCTweakDateIsFresh(_badgeCachedAt, 3.0);
     NSUInteger cached = _badgeCachedCount;
     [[self sharedStateLock] unlock];
     if (fresh) {
@@ -5287,8 +5414,11 @@ static NSNumber *LCTweakContentLength(NSString *value) {
     // until a real check this launch replaces them; a tweak
     // disabled (or the plugin itself) since then drops out.
     for (NSString *identifier in _restoredTweakUpdateIdentifiers ?: @[]) {
-        NSString *rest = [identifier substringFromIndex:@"tweak:".length];
-        NSString *path = [rest componentsSeparatedByString:@"|"].firstObject ?: @"";
+        // m8: the identifier percent-escapes '|' in the
+        // path; splitting on '|' without unescaping
+        // truncated paths that contain one.
+        NSString *path =
+            LCUpdaterTweakUpdateIdentifierPath(identifier) ?: @"";
         // Identifiers strip ".disabled": the binding may
         // live under the disabled spelling.
         LCUpdaterTweakSource *restoredSource =
@@ -5739,6 +5869,48 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
 }
 
 - (BOOL)rollbackJournal:(NSDictionary *)journal {
+    // B1: stamp the attempt BEFORE touching any destination.
+    // A failed attempt is gated on the identity record it
+    // writes afterwards; if that write itself fails (disk
+    // full, permission flap), the next recovery cannot tell
+    // "first attempt" from "retry with no record" and used
+    // to roll back blind over a legitimate reinstall. The
+    // marker makes the distinction durable: marker present
+    // but no identity record = never auto-roll-back. If the
+    // marker cannot even be created, do not start.
+    NSString *journalDir = journal[@"dir"];
+    if (journalDir.length && !journal[@"failedIdentities"]) {
+        NSString *marker = [journalDir
+            stringByAppendingPathComponent:@"rollback-attempted"];
+        struct stat dirStat;
+        int markerFd = -1;
+        if (lstat(journalDir.fileSystemRepresentation, &dirStat) == 0 &&
+            S_ISDIR(dirStat.st_mode) && !S_ISLNK(dirStat.st_mode)) {
+            markerFd = open(marker.fileSystemRepresentation,
+                            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
+                                O_CLOEXEC,
+                            0644);
+        }
+        int markerError = errno;
+        if (markerFd < 0) {
+            if ([self journalLogOnceForDir:journalDir
+                                    suffix:@"#attempted"]) {
+                LCUpdaterLog(@"Install journal %@ rollback %@; "
+                             @"not rolling back blind",
+                             journalDir.lastPathComponent,
+                             markerError == EEXIST
+                                 ? @"was already attempted without "
+                                   @"an identity record"
+                                 : @"attempt marker could not be "
+                                   @"written");
+            }
+            [self scheduleJournalRecoveryRetryForDir:journalDir];
+            return NO;
+        }
+        fsync(markerFd);
+        close(markerFd);
+        LCTweakFsyncPath(journalDir);
+    }
     NSDictionary<NSString *, id> *snapshots = journal[@"snapshots"];
     NSDictionary<NSString *, NSString *> *relativePaths =
         journal[@"relativePaths"];
@@ -5779,14 +5951,63 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
         // to overwrite). Anything else changed hands since
         // — a legitimate reinstall/update in the meantime —
         // and is superseded: left untouched, entry resolved.
-        NSDictionary *failedEntry =
-            [failedIdentities[relativePath]
-                isKindOfClass:[NSDictionary class]]
-                ? failedIdentities[relativePath] : nil;
-        if (failedEntry) {
+        if (failedIdentities) {
+            // m11: deep-validate the record entry. A parseable
+            // but malformed entry (identity missing / wrong
+            // type) used to read as "changed" and supersede,
+            // discarding the journal without restoring; a
+            // corrupt record must block, like an unreadable
+            // one. The writer records every snapshot entry,
+            // so a missing entry is malformed too.
+            id rawEntry = failedIdentities[relativePath];
+            NSDictionary *failedEntry =
+                [rawEntry isKindOfClass:[NSDictionary class]]
+                    ? rawEntry : nil;
+            id recordedIdentity = failedEntry[@"identity"];
+            BOOL identityValid =
+                [recordedIdentity isKindOfClass:[NSNull class]];
+            if ([recordedIdentity isKindOfClass:[NSDictionary class]]) {
+                identityValid = YES;
+                for (NSString *field in @[@"type", @"dev", @"ino",
+                                          @"size", @"mtimeSec",
+                                          @"mtimeNsec"]) {
+                    if (![recordedIdentity[field]
+                            isKindOfClass:[NSString class]]) {
+                        identityValid = NO;
+                        break;
+                    }
+                }
+                id sha = recordedIdentity[@"sha256"];
+                if (sha && ![sha isKindOfClass:[NSString class]]) {
+                    identityValid = NO;
+                }
+            }
+            if (!failedEntry || !identityValid ||
+                ![failedEntry[@"failed"]
+                    isKindOfClass:[NSNumber class]]) {
+                LCUpdaterLog(@"Install journal rollback-failure "
+                             @"record malformed for %@; not "
+                             @"rolling back blind", relativePath);
+                restored = NO;
+                [failedPaths addObject:relativePath];
+                continue;
+            }
             NSDictionary *currentIdentity =
                 LCTweakJournalDestinationIdentity(destination);
-            id recordedIdentity = failedEntry[@"identity"];
+            if (currentIdentity == nil &&
+                [recordedIdentity isKindOfClass:[NSDictionary class]]) {
+                // M4: the destination existed when the failed
+                // attempt left it and is gone now — the user
+                // deleted it. Writing the snapshot back would
+                // undo that intervention; the entry is
+                // resolved, not restorable.
+                LCUpdaterLog(@"Install journal rollback "
+                             @"resolved for %@ (destination "
+                             @"deleted since the failed "
+                             @"attempt); not restoring it",
+                             relativePath);
+                continue;
+            }
             BOOL unchanged =
                 (currentIdentity == nil &&
                  [recordedIdentity isKindOfClass:[NSNull class]]) ||
@@ -5800,8 +6021,7 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
                     [snapshotSHA isEqualToString:
                         currentIdentity[@"sha256"]];
             }
-            if (!unchanged && !alreadyRestored &&
-                currentIdentity != nil) {
+            if (!unchanged && !alreadyRestored) {
                 LCUpdaterLog(@"Install journal rollback "
                              @"superseded for %@ (destination "
                              @"changed since the failed "
@@ -5890,15 +6110,26 @@ static NSDictionary *LCTweakJournalDestinationIdentity(
         // next launch's retry recognizes the restored state
         // — and a legitimate reinstall after it — instead
         // of rolling back over it.
-        [self writeRollbackFailedIdentitiesForJournal:journal
-                                failedRelativePaths:failedPaths];
+        if (![self writeRollbackFailedIdentitiesForJournal:journal
+                                     failedRelativePaths:failedPaths]) {
+            // The attempted marker (stamped before this
+            // rollback) keeps recovery from blind-retrying
+            // without the identity record.
+            LCUpdaterLog(@"Install journal identity record "
+                         @"write failed; automatic rollback "
+                         @"is blocked until it can be written");
+        }
         [self scheduleJournalRecoveryRetryForDir:journal[@"dir"]];
         return NO;
     }
     // On failure the journal stays on disk for a later
     // retry, with the identity record above gating it.
-    [self writeRollbackFailedIdentitiesForJournal:journal
-                            failedRelativePaths:failedPaths];
+    if (![self writeRollbackFailedIdentitiesForJournal:journal
+                                 failedRelativePaths:failedPaths]) {
+        LCUpdaterLog(@"Install journal identity record "
+                     @"write failed; automatic rollback "
+                     @"is blocked until it can be written");
+    }
     [self scheduleJournalRecoveryRetryForDir:journal[@"dir"]];
     return NO;
 }
@@ -6138,7 +6369,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
             }
             if (retryAfter &&
                 [[NSDate date] compare:retryAfter] ==
-                    NSOrderedAscending) {
+                    NSOrderedAscending &&
+                [retryAfter timeIntervalSinceNow] <= 960.0) {
                 retryLater = YES;
                 continue;
             }
@@ -6622,6 +6854,16 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                 ? ((NSDictionary *)all[key])[@"date"] : nil;
             double value = [date isKindOfClass:[NSNumber class]]
                 ? [(NSNumber *)date doubleValue] : 0;
+            // m6: a crafted sidecar date (inf/NaN/absurd)
+            // is never "oldest" by comparison — NaN loses
+            // every < — so the cap cleanup stalled. Invalid
+            // dates prune first.
+            if (!isfinite(value) || value < -978307200.0 ||
+                value > [NSDate date]
+                            .timeIntervalSinceReferenceDate +
+                            86400.0) {
+                value = -DBL_MAX;
+            }
             if (value < oldestDate) {
                 oldestDate = value;
                 oldestKey = key;
@@ -6673,9 +6915,16 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
     }
     id date = ((NSDictionary *)entry)[@"date"];
     if ([date isKindOfClass:[NSNumber class]]) {
-        out[@"date"] = [NSDate
-            dateWithTimeIntervalSinceReferenceDate:
-                [(NSNumber *)date doubleValue]];
+        double value = [(NSNumber *)date doubleValue];
+        // m6: only a finite, plausible backup date reaches
+        // the UI; inf/NaN/absurd values read as no date.
+        if (isfinite(value) && value >= -978307200.0 &&
+            value <= [NSDate date]
+                         .timeIntervalSinceReferenceDate +
+                         86400.0) {
+            out[@"date"] = [NSDate
+                dateWithTimeIntervalSinceReferenceDate:value];
+        }
     }
     return out.count ? out : nil;
 }
@@ -8530,29 +8779,16 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     }
     NSString *directory = relativeFolderPath.length ? [root stringByAppendingPathComponent:relativeFolderPath] : root;
     // A symlinked folder component would redirect the import
-    // outside the Tweaks root.
-    if (relativeFolderPath.length) {
-        NSString *cumulative = root;
-        for (NSString *component in
-             [relativeFolderPath componentsSeparatedByString:@"/"]) {
-            cumulative = [cumulative
-                stringByAppendingPathComponent:component];
-            struct stat componentStat;
-            if (lstat(cumulative.fileSystemRepresentation,
-                      &componentStat) == 0 &&
-                (S_ISLNK(componentStat.st_mode) ||
-                 !S_ISDIR(componentStat.st_mode))) {
-                done(nil, LCTweakError(LCLocalized(@"Tweaks folder not found.")));
-                return;
-            }
-        }
-    }
-    NSError *dirError = nil;
-    if (![[NSFileManager defaultManager] createDirectoryAtPath:directory
-                                   withIntermediateDirectories:YES
-                                                    attributes:nil
-                                                         error:&dirError]) {
-        done(nil, dirError ?: LCTweakError(LCLocalized(@"Unknown Error")));
+    // outside the Tweaks root. Create/check component by
+    // component (single mkdir, re-judged after) instead of
+    // createDirectory intermediates through an unchecked
+    // chain (m14).
+    if (!LCTweakEnsureParentDirectory(root,
+                                      relativeFolderPath ?: @"") ||
+        (relativeFolderPath.length &&
+         !LCTweakPathHasNoSymlinkComponents(
+             root, relativeFolderPath))) {
+        done(nil, LCTweakError(LCLocalized(@"Tweaks folder not found.")));
         return;
     }
     NSString *destination = [directory stringByAppendingPathComponent:fileName];
@@ -8701,6 +8937,21 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 disabled = item;
             }
         }
+    }
+    // m10: the root scan merges global/ copies with root
+    // strays, and each slot independently preferred the
+    // global copy — an enabled root stray paired with a
+    // disabled global namesake read as one conflict pair,
+    // and replace transferred the global copy's binding
+    // onto the stray. A pair must share a scope; on
+    // mismatch keep the enabled target, drop the disabled
+    // half (it is named by its own scan, not this pair).
+    if (enabled && disabled &&
+        LCUpdaterRelativePathIsInGlobalFolder(
+            enabled.relativePath) !=
+            LCUpdaterRelativePathIsInGlobalFolder(
+                disabled.relativePath)) {
+        disabled = nil;
     }
     if (enabledOut) { *enabledOut = enabled; }
     if (disabledOut) { *disabledOut = disabled; }
@@ -8888,20 +9139,26 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         return NO;
     }
     if (!source) {
-        return assetName.length &&
-            [bound.assetName caseInsensitiveCompare:assetName] ==
-                NSOrderedSame;
+        // Length checks first: messaging nil for
+        // caseInsensitiveCompare: returns NSOrderedSame, so
+        // a binding with no asset name wildcard-matched
+        // every import (M1).
+        return assetName.length && bound.assetName.length &&
+            [LCTweakNameKey(bound.assetName)
+                isEqualToString:LCTweakNameKey(assetName)];
     }
     if (![bound.kind isEqualToString:source.kind]) {
         return NO;
     }
     if ([source.kind isEqualToString:@"github"]) {
-        return [bound.repo caseInsensitiveCompare:source.repo] ==
-                   NSOrderedSame &&
-               [bound.assetName caseInsensitiveCompare:
-                   source.assetName.length ? source.assetName
-                                           : assetName] ==
-                   NSOrderedSame;
+        NSString *wantedAsset = source.assetName.length
+            ? source.assetName : assetName;
+        return bound.repo.length && source.repo.length &&
+            wantedAsset.length && bound.assetName.length &&
+            [LCTweakNameKey(bound.repo)
+                isEqualToString:LCTweakNameKey(source.repo)] &&
+            [LCTweakNameKey(bound.assetName)
+                isEqualToString:LCTweakNameKey(wantedAsset)];
     }
     return source.urlString.length &&
         [bound.urlString isEqualToString:source.urlString];
@@ -8941,8 +9198,6 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     BOOL newHost = [self usesGlobalTweakFolder];
     NSString *memberKey = LCTweakNameKey(memberName);
     NSString *destinationKey = LCTweakNameKey(destinationPath);
-    NSString *destinationParent = LCTweakNameKey(
-        [destinationPath stringByDeletingLastPathComponent]);
     for (LCUpdaterTweakItem *item in allItems) {
         if (item.isFolder || item.isFramework ||
             item.isTweakLoader || item.isSelfPlugin ||
@@ -8977,15 +9232,18 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
                 boundMatch = [LCTweakNameKey(knownMember)
                     isEqualToString:memberKey];
             } else {
-                // Unknown member: same-folder copies are
-                // presumed .deb siblings (legacy suppression,
-                // as in the conflict policy); a bound copy in
-                // another overlapping folder is the same
-                // package installed twice.
-                boundMatch = ![LCTweakNameKey(
-                    [item.relativePath
-                        stringByDeletingLastPathComponent])
-                    isEqualToString:destinationParent];
+                // Unknown member (M5): a same-folder bound
+                // copy may be a legitimate sibling or a
+                // renamed copy of this very member — with no
+                // recorded member name they are
+                // indistinguishable, and silently presuming
+                // sibling double-loaded the renamed copy.
+                // Count it as a duplicate; the .deb prepare
+                // path excludes copies whose display name is
+                // another extracted member (known siblings),
+                // so a real multi-member install is not
+                // gated on deleting its own siblings.
+                boundMatch = YES;
             }
         }
         if (innerNameMatch || boundMatch) {
@@ -9129,19 +9387,39 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         for (LCUpdaterTweakItem *item in bound) {
             [boundNames addObject:LCTweakNameKey(item.displayName)];
         }
-        if (boundNames.count > 1) {
+        // M2: several bound copies are the normal end state
+        // of a multi-member .deb install, not ambiguity —
+        // when every bound display name matches a distinct
+        // extracted member, each member replaces its own
+        // copy by name below and there is no single bound
+        // target. A bound name matching no member (renamed
+        // copy among siblings) stays ambiguous.
+        BOOL boundAreMembers = boundNames.count > 1;
+        if (boundAreMembers) {
+            NSMutableSet<NSString *> *memberKeys =
+                [NSMutableSet set];
+            for (NSString *path in extracted) {
+                [memberKeys addObject:
+                    LCTweakNameKey(path.lastPathComponent)];
+            }
+            boundAreMembers =
+                [boundNames isSubsetOfSet:memberKeys];
+        }
+        if (boundNames.count > 1 && !boundAreMembers) {
             [[NSFileManager defaultManager] removeItemAtPath:tempDir
                                                        error:nil];
             done(nil, LCTweakError(LCLocalized(
                 @"This .deb contains multiple tweaks, and the imported copy could not be matched to one of them. Rename it back to the .deb's file name, then try again.")));
             return;
         }
-        for (LCUpdaterTweakItem *item in bound) {
-            if (item.isEnabled) {
-                boundItem = item;
-                break;
+        if (!boundAreMembers) {
+            for (LCUpdaterTweakItem *item in bound) {
+                if (item.isEnabled) {
+                    boundItem = item;
+                    break;
+                }
+                boundItem = boundItem ?: item;
             }
-            boundItem = boundItem ?: item;
         }
     }
     NSMutableArray<NSString *> *extractedNames = [NSMutableArray array];
@@ -9263,6 +9541,22 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
         if (target) {
             [excludedPaths addObject:
                 LCTweakNameKey(target.relativePath)];
+        }
+        // Known siblings of this package: folder copies
+        // whose display name is another extracted member
+        // are replaced as that member's own target, not
+        // duplicates of this one (M5: unknown-member bound
+        // copies otherwise count as duplicates).
+        for (NSString *memberName in extractedNames) {
+            if ([LCTweakNameKey(memberName)
+                    isEqualToString:LCTweakNameKey(name)]) {
+                continue;
+            }
+            for (LCUpdaterTweakItem *sibling in
+                 tweaksByName[LCTweakNameKey(memberName)] ?: @[]) {
+                [excludedPaths addObject:
+                    LCTweakNameKey(sibling.relativePath)];
+            }
         }
         for (LCUpdaterTweakItem *conflict in conflictList) {
             [excludedPaths addObject:
@@ -9553,6 +9847,76 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
             [self releaseOperationKeys:claimPaths];
             fail(LCTweakError(LCLocalized(
                 @"The tweak file to replace was not found.")));
+            return;
+        }
+    }
+    // M3: the duplicate gate was a prepare-time snapshot.
+    // A same-name enabled copy that appeared in an
+    // overlapping scope while the confirm card sat open
+    // (host page, another flow) was neither deleted nor
+    // named, and installing double-loaded it. Re-scan
+    // inside the claim; any duplicate the card did not
+    // name refuses the install for re-confirmation.
+    {
+        NSArray<LCUpdaterTweakItem *> *allItems =
+            [self scanAllTweakItems];
+        NSMutableSet<NSString *> *siblingPaths =
+            [NSMutableSet set];
+        for (LCUpdaterTweakItem *sibling in
+             plan.targetsByIndex.allValues) {
+            [siblingPaths addObject:
+                LCTweakNameKey(sibling.relativePath)];
+        }
+        BOOL staleDuplicates = NO;
+        for (NSUInteger index = 0;
+             index < plan.extractedPaths.count && !staleDuplicates;
+             index++) {
+            LCUpdaterTweakItem *target =
+                plan.targetsByIndex[@(index)];
+            if (target && !target.isEnabled) {
+                continue; // disabled destination: no double load
+            }
+            NSString *memberName =
+                plan.extractedPaths[index].lastPathComponent;
+            NSString *destinationPath = target
+                ? target.relativePath
+                : (plan.folder.length
+                       ? [plan.folder
+                             stringByAppendingFormat:@"/%@",
+                                                     memberName]
+                       : memberName);
+            NSMutableSet<NSString *> *excluded =
+                [siblingPaths mutableCopy];
+            for (LCUpdaterTweakItem *conflict in
+                 plan.conflictsByIndex[@(index)] ?: @[]) {
+                [excluded addObject:
+                    LCTweakNameKey(conflict.relativePath)];
+            }
+            NSMutableSet<NSString *> *knownDuplicates =
+                [NSMutableSet set];
+            for (LCUpdaterTweakItem *duplicate in
+                 plan.duplicatesByIndex[@(index)] ?: @[]) {
+                [knownDuplicates addObject:
+                    LCTweakNameKey(duplicate.relativePath)];
+            }
+            for (LCUpdaterTweakItem *fresh in
+                 [self enabledDuplicateItemsForMemberName:memberName
+                                          destinationPath:destinationPath
+                                                   source:plan.source
+                                                assetName:plan.assetName
+                                               amongItems:allItems
+                                            excludedPaths:excluded]) {
+                if (![knownDuplicates containsObject:
+                        LCTweakNameKey(fresh.relativePath)]) {
+                    staleDuplicates = YES;
+                    break;
+                }
+            }
+        }
+        if (staleDuplicates) {
+            [self releaseOperationKeys:claimPaths];
+            fail(LCTweakError(LCLocalized(
+                @"A file with the same name already exists.")));
             return;
         }
     }
@@ -10158,28 +10522,15 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
     }
     operationClaimed = YES;
     NSString *directory = relativeFolderPath.length ? [root stringByAppendingPathComponent:relativeFolderPath] : root;
-    if (relativeFolderPath.length) {
-        NSString *cumulative = root;
-        for (NSString *component in
-             [relativeFolderPath componentsSeparatedByString:@"/"]) {
-            cumulative = [cumulative
-                stringByAppendingPathComponent:component];
-            struct stat componentStat;
-            if (lstat(cumulative.fileSystemRepresentation,
-                      &componentStat) == 0 &&
-                (S_ISLNK(componentStat.st_mode) ||
-                 !S_ISDIR(componentStat.st_mode))) {
-                done(nil, LCTweakError(LCLocalized(@"Tweaks folder not found.")));
-                return;
-            }
-        }
-    }
-    NSError *dirError = nil;
-    if (![fm createDirectoryAtPath:directory
-       withIntermediateDirectories:YES
-                        attributes:nil
-                             error:&dirError]) {
-        done(nil, dirError ?: LCTweakError(LCLocalized(@"Unknown Error")));
+    // Component-by-component create/check, as the dylib
+    // import (m14): no intermediate-directory creation
+    // through an unchecked (possibly symlinked) chain.
+    if (!LCTweakEnsureParentDirectory(root,
+                                      relativeFolderPath ?: @"") ||
+        (relativeFolderPath.length &&
+         !LCTweakPathHasNoSymlinkComponents(
+             root, relativeFolderPath))) {
+        done(nil, LCTweakError(LCLocalized(@"Tweaks folder not found.")));
         return;
     }
     NSString *destination = [directory stringByAppendingPathComponent:bundleName];
@@ -10191,6 +10542,25 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
               &destinationStat) == 0) {
         done(nil, LCTweakError(LCLocalized(@"A file with the same name already exists.")));
         return;
+    }
+    // m9: an enabled same-name framework in an overlapping
+    // scope (global/ vs per-app) double-loads exactly like
+    // a dylib duplicate; the folder-local exists check
+    // above cannot see it.
+    for (LCUpdaterTweakItem *existing in
+         [self scanAllTweakItems]) {
+        if (existing.isFramework && existing.isEnabled &&
+            [LCTweakNameKey(existing.displayName)
+                isEqualToString:LCTweakNameKey(bundleName)] &&
+            ![LCTweakNameKey(existing.relativePath)
+                isEqualToString:LCTweakNameKey(claimedPath)] &&
+            LCUpdaterTweakConflictScopesOverlapForHost(
+                claimedPath, existing.relativePath,
+                [self usesGlobalTweakFolder])) {
+            done(nil, LCTweakError(LCLocalized(
+                @"A file with the same name already exists.")));
+            return;
+        }
     }
     if (LCTweakBundleHasEscapingSymlink(fileURL.path)) {
         done(nil, LCTweakError(LCLocalized(@"The executable in this .framework points outside the bundle. Import cancelled.")));
@@ -10235,7 +10605,12 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
     // target to stay inside the source framework before reading it.
     NSString *canonicalSource = [executablePath stringByResolvingSymlinksInPath];
     NSString *canonicalFramework = [fileURL.path stringByResolvingSymlinksInPath];
-    if (![canonicalSource hasPrefix:[canonicalFramework stringByAppendingString:@"/"]]) {
+    // Name-key prefix: the canonical spelling's case may
+    // differ from the bundle path's on a case-insensitive
+    // volume; exact hasPrefix: refused legal bundles (m9).
+    if (![LCTweakNameKey(canonicalSource)
+            hasPrefix:[LCTweakNameKey(canonicalFramework)
+                          stringByAppendingString:@"/"]]) {
         done(nil, LCTweakError(LCLocalized(@"The executable in this .framework points outside the bundle. Import cancelled.")));
         return;
     }
@@ -10281,7 +10656,9 @@ static BOOL LCTweakBundleWithinCaps(NSString *bundlePath) {
     // file outside the copied bundle.
     NSString *canonicalDestination = [destinationExecutable stringByResolvingSymlinksInPath];
     NSString *canonicalBundle = [destination stringByResolvingSymlinksInPath];
-    if (![canonicalDestination hasPrefix:[canonicalBundle stringByAppendingString:@"/"]]) {
+    if (![LCTweakNameKey(canonicalDestination)
+            hasPrefix:[LCTweakNameKey(canonicalBundle)
+                          stringByAppendingString:@"/"]]) {
         [[NSFileManager defaultManager] removeItemAtPath:destination error:nil];
         done(nil, LCTweakError(LCLocalized(@"The executable in this .framework points outside the bundle. Import cancelled.")));
         return;

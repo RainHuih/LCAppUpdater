@@ -413,22 +413,18 @@ static void LCUpdaterAddConflicts(
     // .deb siblings share one binding. Known member names
     // decide exactly: same member = one tweak twice (warn
     // even when renamed on disk), different members =
-    // legitimate siblings. Unknown members keep the legacy
-    // suppression only inside one folder, where a package
-    // install actually lands its siblings; the same package
-    // bound in two overlapping folders (global + per-app)
-    // double-injects every member and warns.
+    // legitimate siblings. Unknown members (manually bound
+    // .deb source, member never recorded) cannot be told
+    // apart from a renamed copy of the same member, in
+    // one folder or across folders: warn and let the user
+    // confirm, instead of silently double-injecting (M5).
     BOOL debSiblings = NO;
     if (candidate.sourceIsDebPackage &&
-        existing.sourceIsDebPackage && !sameName) {
-        if (preparedCandidate.memberKey.length &&
-            preparedExisting.memberKey.length) {
-            debSiblings = ![preparedCandidate.memberKey
-                isEqualToString:preparedExisting.memberKey];
-        } else {
-            debSiblings = [preparedCandidate.folderKey
-                isEqualToString:preparedExisting.folderKey];
-        }
+        existing.sourceIsDebPackage && !sameName &&
+        preparedCandidate.memberKey.length &&
+        preparedExisting.memberKey.length) {
+        debSiblings = ![preparedCandidate.memberKey
+            isEqualToString:preparedExisting.memberKey];
     }
     if (candidate.sourceIdentity.length &&
         [candidate.sourceIdentity isEqualToString:existing.sourceIdentity] &&

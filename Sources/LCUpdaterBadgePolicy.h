@@ -146,4 +146,13 @@ NSString *LCUpdaterTweakUpdateIdentifier(NSString *relativePath,
                                          NSString *_Nullable version,
                                          NSString *_Nullable sha256);
 
+/// The relative path inside a tweak update identifier,
+/// percent-unescaped (the constructor escapes '%', '|'
+/// and newlines when any component carries one), or nil
+/// when the identifier is not a tweak identifier. A
+/// restored identifier whose path contains '|' used to
+/// truncate at the first '|' on read-back.
+NSString *_Nullable LCUpdaterTweakUpdateIdentifierPath(
+    NSString *_Nullable identifier);
+
 NS_ASSUME_NONNULL_END

@@ -610,3 +610,26 @@ NSString *LCUpdaterTweakUpdateIdentifier(NSString *relativePath,
     return [NSString stringWithFormat:@"tweak:%@",
         [parts componentsJoinedByString:@"|"]];
 }
+
+NSString *LCUpdaterTweakUpdateIdentifierPath(NSString *identifier) {
+    if (![identifier isKindOfClass:[NSString class]] ||
+        ![identifier hasPrefix:@"tweak:"]) {
+        return nil;
+    }
+    NSString *rest = [identifier substringFromIndex:@"tweak:".length];
+    NSString *path =
+        [rest componentsSeparatedByString:@"|"].firstObject ?: @"";
+    // Unescape in an order that cannot manufacture new
+    // escapes: %7C/%0A/%0D first (a literal "%7C" in the
+    // path was stored as "%257C", which contains no
+    // "%7C"), %25 last.
+    path = [path stringByReplacingOccurrencesOfString:@"%7C"
+                                           withString:@"|"];
+    path = [path stringByReplacingOccurrencesOfString:@"%0A"
+                                           withString:@"\n"];
+    path = [path stringByReplacingOccurrencesOfString:@"%0D"
+                                           withString:@"\r"];
+    path = [path stringByReplacingOccurrencesOfString:@"%25"
+                                           withString:@"%"];
+    return path;
+}

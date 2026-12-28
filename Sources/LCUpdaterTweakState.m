@@ -47,7 +47,12 @@ static NSNumber *LCTweakStateSafeNumber(id value) {
         }
     }
     if (!number || !isfinite(number.doubleValue) ||
-        number.doubleValue < 0) {
+        number.doubleValue < 0 ||
+        // m7: a huge finite value (1e308) passed and then
+        // overflowed longLongValue at compare/display. No
+        // content length approaches 2^62; reject beyond it
+        // instead of clamping to a fabricated length.
+        number.doubleValue > (double)(1LL << 62)) {
         return nil;
     }
     return number;

@@ -523,8 +523,29 @@ BOOL LCUpdaterAtomicCopyFile(NSString *source,
         close(dirFd);
         return NO;
     }
+    // m12: leaf + UUID + ".tmp" can exceed NAME_MAX for a
+    // long leaf, failing every copy. Truncate the leaf
+    // prefix (UTF-8 bytes, on a character boundary) so
+    // the temp name always fits; the UUID keeps it unique.
+    NSString *tempLeaf = leaf;
+    while ([[NSString stringWithFormat:@".%@.%@.tmp", tempLeaf,
+                                       NSUUID.UUID.UUIDString]
+               lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >
+               255 &&
+           tempLeaf.length > 1) {
+        // Cut on a composed-character boundary: a raw
+        // UTF-16 cut can split a surrogate pair and make
+        // the temp name unencodable.
+        NSUInteger cut = [tempLeaf
+            rangeOfComposedCharacterSequenceAtIndex:
+                tempLeaf.length - 1].location;
+        if (cut == 0) {
+            break;
+        }
+        tempLeaf = [tempLeaf substringToIndex:cut];
+    }
     NSString *temp = [NSString stringWithFormat:@".%@.%@.tmp",
-        leaf, NSUUID.UUID.UUIDString];
+        tempLeaf, NSUUID.UUID.UUIDString];
     int tempFd = openat(dirFd, temp.fileSystemRepresentation,
                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
                             O_CLOEXEC,
@@ -535,6 +556,7 @@ BOOL LCUpdaterAtomicCopyFile(NSString *source,
         return NO;
     }
     BOOL ok = YES;
+    unsigned long long copiedBytes = 0;
     unsigned char buffer[65536];
     for (;;) {
         ssize_t readCount = read(sourceFd, buffer, sizeof(buffer));
@@ -548,6 +570,7 @@ BOOL LCUpdaterAtomicCopyFile(NSString *source,
         if (readCount == 0) {
             break;
         }
+        copiedBytes += (unsigned long long)readCount;
         size_t offset = 0;
         while (offset < (size_t)readCount) {
             ssize_t writeCount = write(
@@ -569,6 +592,18 @@ BOOL LCUpdaterAtomicCopyFile(NSString *source,
         if (!ok) {
             break;
         }
+    }
+    if (ok && copiedBytes !=
+                  (unsigned long long)sourceInfo.st_size) {
+        // m12: source shrank/grew mid-copy (or the copy
+        // was truncated): never publish a byte count the
+        // source stat did not promise.
+        ok = NO;
+    }
+    if (ok) {
+        struct stat tempInfo;
+        ok = fstat(tempFd, &tempInfo) == 0 &&
+            tempInfo.st_size == sourceInfo.st_size;
     }
     if (ok) {
         // Preserve the source mode (executable bit on a

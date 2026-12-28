@@ -502,6 +502,25 @@ int main(void) {
                 isEqualToString:
                     LCUpdaterTweakUpdateIdentifier(@"A.dylib", @"1%7C2", @"aa")],
             @"escaped pipe distinct from literal percent spelling");
+        // Restored identifier path round-trips '|' and '%'.
+        failures += LCExpect(
+            [LCUpdaterTweakUpdateIdentifierPath(
+                LCUpdaterTweakUpdateIdentifier(
+                    @"Dir|A/Foo.dylib", @"1.0", @"aa"))
+                isEqualToString:@"Dir|A/Foo.dylib"],
+            @"identifier path round-trips pipe");
+        failures += LCExpect(
+            [LCUpdaterTweakUpdateIdentifierPath(
+                LCUpdaterTweakUpdateIdentifier(
+                    @"Dir%7C/Foo.dylib", @"1.0", @"aa"))
+                isEqualToString:@"Dir%7C/Foo.dylib"],
+            @"identifier path round-trips literal percent spelling");
+        failures += LCExpect(
+            LCUpdaterTweakUpdateIdentifierPath(@"app:x|1") == nil &&
+            [LCUpdaterTweakUpdateIdentifierPath(
+                @"tweak:Foo.dylib|1.0|aa")
+                isEqualToString:@"Foo.dylib"],
+            @"identifier path parses plain and rejects foreign");
 
         // #32 badge poll target: actual internal version/build
         // win over the declared tag (polling for the tag never

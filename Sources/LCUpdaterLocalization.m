@@ -111,6 +111,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             @"Keep": @"保留",
             @"Keep Fewer IPAs?": @"减少保留的 IPA？",
             @"LCAppUpdater cannot delete itself.": @"LCAppUpdater 不能删除自身。",
+            @"Another copy of LCAppUpdater is already in a folder. Move it back or delete it first.": @"已有一份 LCAppUpdater 副本位于文件夹中。请先将其移回或删除。",
             @"LCAppUpdater cannot disable itself.": @"LCAppUpdater 不能禁用自身。",
             @"LCAppUpdater cannot rename itself.": @"LCAppUpdater 不能重命名自身。",
             @"That name is reserved by LiveContainer.": @"该名称为 LiveContainer 保留名称。",

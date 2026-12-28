@@ -201,14 +201,20 @@ int main(void) {
         a1.sourceAssetName = nil;
         CHECK(LCUpdaterTweakConflictsForCandidates(@[a1], @[a2]).count == 1,
               "both nil assets match");
-        // .deb siblings: different names sharing package binding ok,
-        // same name still duplicate.
+        // .deb siblings with known distinct members sharing
+        // a package binding are ok; unknown members warn
+        // (M5: indistinguishable from a renamed copy), and
+        // the same name still duplicates.
         LCUpdaterTweakConflictDescriptor *d1 = D(@"Sib1.dylib.disabled", @"Sib1.dylib", NO, gh1);
         d1.sourceAssetName = @"pkg.deb"; d1.sourceIsDebPackage = YES;
         LCUpdaterTweakConflictDescriptor *d2 = D(@"Sib2.dylib", @"Sib2.dylib", YES, gh1);
         d2.sourceAssetName = @"pkg.deb"; d2.sourceIsDebPackage = YES;
+        CHECK(LCUpdaterTweakConflictsForCandidates(@[d1], @[d2]).count == 1,
+              "unknown-member deb siblings warn");
+        d1.sourceMemberName = @"Sib1.dylib";
+        d2.sourceMemberName = @"Sib2.dylib";
         CHECK(LCUpdaterTweakConflictsForCandidates(@[d1], @[d2]).count == 0,
-              "deb siblings ok");
+              "known-member deb siblings ok");
         d2.displayName = @"Sib1.dylib";
         CHECK(LCUpdaterTweakConflictsForCandidates(@[d1], @[d2]).count >= 1,
               "deb same name warns");
