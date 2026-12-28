@@ -58,7 +58,8 @@
         _sourceLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         _sourceLabel.adjustsFontForContentSizeCategory = YES;
         _sourceLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        _actionButton = LCMakeSizedPill(LCLocalized(@"Update"), LCPillStylePrimary, 64, 28, 14);
+        _actionButton = LCMakePillButton(LCLocalized(@"Update"),
+                                        LCPillStylePrimary);
         [_actionButton addTarget:self action:@selector(handleAction) forControlEvents:UIControlEventTouchUpInside];
         // VoiceOver: the button is a separate element from the row itself.
         // Row tap opens version history; button tap installs/updates.
@@ -82,20 +83,25 @@
         _betaBadgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
         _betaBadgeLabel.clipsToBounds = YES;
         _betaBadgeLabel.hidden = YES;
+        _betaBadgeLabel.adjustsFontForContentSizeCategory = YES;
         _betaBadgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
         [_betaBadgeLabel setContentHuggingPriority:UILayoutPriorityRequired
                                            forAxis:UILayoutConstraintAxisHorizontal];
         [_betaBadgeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
                                                          forAxis:UILayoutConstraintAxisHorizontal];
         [_betaBadgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
-        [_betaBadgeLabel.heightAnchor constraintEqualToConstant:16].active = YES;
+        // Floor, not fixed: the font scales with Dynamic
+        // Type, so a fixed 16 height clipped the glyphs at
+        // AX sizes (route-D m7). Intrinsic height wins
+        // past the floor; width already grows the same way.
+        [_betaBadgeLabel.heightAnchor constraintGreaterThanOrEqualToConstant:16].active = YES;
         [_titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                                      forAxis:UILayoutConstraintAxisHorizontal];
         UIStackView *titleRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[_titleLabel, _betaBadgeLabel]];
         titleRow.axis = UILayoutConstraintAxisHorizontal;
         titleRow.alignment = UIStackViewAlignmentCenter;
-        titleRow.spacing = 6.0;
+        titleRow.spacing = 8.0;
         UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[titleRow, _versionLabel, _subtitleLabel, _sourceLabel, _metaLabel]];
         text.axis = UILayoutConstraintAxisVertical;
         text.alignment = UIStackViewAlignmentLeading;
@@ -139,6 +145,11 @@
     // behind the same-value gate.
     _actionPillStyleApplied = NO;
     _installedListStyleApplied = NO;
+    // Beta badge: re-derive font + pill radius at the new
+    // category (its height floor lets it grow past 16).
+    _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
+    _betaBadgeLabel.layer.cornerRadius =
+        MAX(8, _betaBadgeLabel.font.lineHeight / 2);
     // Meta fonts are category-scaled; a trait change
     // must not serve the old category's string.
     _metaSignatureValid = NO;
@@ -213,7 +224,7 @@
     _actionPillStyle = style;
     _actionPillTitle = [title copy];
     LCStylePillButton(self.actionButton, title, style);
-    self.actionButton.layer.cornerRadius = 14; // 64x28 row pill
+    self.actionButton.layer.cornerRadius = kActionPillRadius; // 68x30 row pill
 }
 NSAttributedString *LCUpdaterAppCellMetaAttributed(
     NSString *from, NSString *to, BOOL emphasizeNew,
@@ -663,7 +674,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
             initWithArrangedSubviews:@[header, _addAllButton]];
         headerRow.axis = UILayoutConstraintAxisHorizontal;
         headerRow.alignment = UIStackViewAlignmentCenter;
-        headerRow.spacing = 10;
+        headerRow.spacing = 8;
 
         // Partial-failure report (Add / Add All): which
         // entries failed and why, instead of silently
@@ -710,7 +721,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
                 initWithArrangedSubviews:@[labels, addButton]];
             row.axis = UILayoutConstraintAxisHorizontal;
             row.alignment = UIStackViewAlignmentCenter;
-            row.spacing = 10;
+            row.spacing = 8;
             row.layoutMargins = UIEdgeInsetsMake(6, 12, 6, 12);
             row.layoutMarginsRelativeArrangement = YES;
             row.backgroundColor = [UIColor tertiarySystemFillColor];
@@ -726,7 +737,7 @@ static UIColor *LCSourceLetterTileColor(NSString *name) {
 
         UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
         stack.axis = UILayoutConstraintAxisVertical;
-        stack.spacing = 6;
+        stack.spacing = 8;
         stack.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:stack];
         [NSLayoutConstraint activateConstraints:@[

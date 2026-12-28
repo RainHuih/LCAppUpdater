@@ -1459,6 +1459,10 @@ static NSNumber *LCSyncCount(NSDictionary *counts,
                     UIActivityIndicatorViewStyleMedium];
             [spinner startAnimating];
             cell.accessoryView = spinner;
+        } else {
+            // Reused cell: the busy spinner must not
+            // outlive the sync (sibling of route-D m15).
+            cell.accessoryView = nil;
         }
         return cell;
     }

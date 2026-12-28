@@ -318,6 +318,7 @@ static void LCUpdaterStorageDeleteItems(
     // while scrolling and ghosted overlapping cards
     // (Hui video 2026-12-25).
     self.tableView.estimatedRowHeight = 62;
+    LCApplyCardSectionInset(self.tableView);
     // Room for the pinned Clean Selected bar (44 button +
     // 10+10 padding + 16 clearance above the bar).
     self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 80, 0);
@@ -1232,6 +1233,11 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     LCStorageSetText(subtitle, _scanTruncated
         ? LCLocalized(@"Minimum total · scan limit reached")
         : LCLocalized(@"By group · select categories to clean"));
+    // Aggregate VoiceOver label: the custom labels are
+    // not read as one cell otherwise (route-D m13).
+    cell.accessibilityLabel = title.text;
+    cell.accessibilityValue = [NSString stringWithFormat:
+        @"%@, %@", size.text ?: @"", subtitle.text ?: @""];
     // Segment bar + legend rebuild only when their inputs
     // move; tearing down/re-adding segment views and
     // constraints on every header configure churned layout
@@ -1372,8 +1378,11 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.separatorInset = UIEdgeInsetsMake(0, 57, 0, 0);
     cell.accessibilityTraits = UIAccessibilityTraitButton;
-    cell.accessibilityValue = collapsed ? LCLocalized(@"Collapsed")
-                                        : LCLocalized(@"Expanded");
+    cell.accessibilityLabel = title.text;
+    cell.accessibilityValue = [NSString stringWithFormat:
+        @"%@, %@", size.text ?: @"",
+        collapsed ? LCLocalized(@"Collapsed")
+                  : LCLocalized(@"Expanded")];
     return cell;
 }
 
@@ -1491,6 +1500,9 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
         ? (UIAccessibilityTraitButton |
            (selected ? UIAccessibilityTraitSelected : 0))
         : UIAccessibilityTraitStaticText;
+    cell.accessibilityLabel = title.text;
+    cell.accessibilityValue = [NSString stringWithFormat:
+        @"%@, %@", subtitle.text ?: @"", size.text ?: @""];
     return cell;
 }
 
@@ -2114,7 +2126,7 @@ UIView *LCUpdaterMakeSelfUpdateBanner(UIViewController *host, CGFloat width) {
         [title.trailingAnchor constraintEqualToAnchor:update.leadingAnchor constant:-kTextButtonGap],
         [version.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
         [version.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
-        [version.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:5],
+        [version.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:4],
         [version.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-kCellPaddingY],
         [update.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-kCellMargin],
         [update.centerYAnchor constraintEqualToAnchor:card.centerYAnchor],
@@ -2243,6 +2255,11 @@ NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void) {
         LCUpdaterGitHubTokenAllStoredCopies() ?: @[]];
     [candidates addObjectsFromArray:
         LCUpdaterTranslationAllStoredAPIKeys() ?: @[]];
+    // Device + pending UDID, Keychain + legacy defaults
+    // (batch1 m3 residual): the defaults-key sweep below
+    // never saw the Keychain pending copy.
+    [candidates addObjectsFromArray:
+        LCUpdaterDeviceUDIDAllStoredCopies() ?: @[]];
     if ([service gitHubToken].length) {
         [candidates addObject:[service gitHubToken]];
     }

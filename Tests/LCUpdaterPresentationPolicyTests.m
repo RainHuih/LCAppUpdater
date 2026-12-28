@@ -361,33 +361,6 @@ int main(void) {
                         ![forwardGrid[ordinaryGridB] containsString:@"channel=beta"],
                         @"grid fallback ordinals are globally unique and stable across independent source groups");
 
-    failures += LCCheck(LCUpdaterToolbarFit(320, 180, 180, 64, 8, YES) ==
-                            LCUpdaterToolbarArrangementStacked &&
-                        LCUpdaterToolbarFit(400, 160, 160, 56, 8, YES) ==
-                            LCUpdaterToolbarArrangementSingleRow &&
-                        LCUpdaterToolbarFit(300, 140, 140, 100, 8, YES) ==
-                            LCUpdaterToolbarArrangementSplitCount &&
-                        LCUpdaterToolbarFit(300, 140, 140, 0, 8, YES) ==
-                            LCUpdaterToolbarArrangementSingleRow &&
-                        LCUpdaterToolbarFit(250, 140, 140, 100, 8, NO) ==
-                            LCUpdaterToolbarArrangementStacked &&
-                        LCUpdaterToolbarFit(288, 140, 140, 100, 8, NO) ==
-                            LCUpdaterToolbarArrangementSingleRow,
-                        @"toolbar fit chooses single, split-count or stacked from measured widths without shrink");
-    failures += LCCheck(LCUpdaterToolbarFit(296, 100, 100, 80, 8, YES) ==
-                            LCUpdaterToolbarArrangementSingleRow &&
-                        LCUpdaterToolbarFit(208, 100, 100, 80, 8, YES) ==
-                            LCUpdaterToolbarArrangementSplitCount &&
-                        LCUpdaterToolbarFit(207, 100, 100, 80, 8, NO) ==
-                            LCUpdaterToolbarArrangementStacked,
-                        @"toolbar fit honors exact gap boundaries");
-    failures += LCCheck(LCUpdaterPillScrollOffset(14, 90, 393, 900, 14) == 0 &&
-                        LCUpdaterPillScrollOffset(500, 90, 393, 900, 14) == 348.5 &&
-                        LCUpdaterPillScrollOffset(800, 90, 393, 900, 14) == 507 &&
-                        LCUpdaterPillScrollOffset(400, 380, 393, 900, 14) == 386 &&
-                        LCUpdaterPillScrollOffset(100, 90, 393, 300, 14) == 0,
-                        @"pill scroll offset centers, aligns long pills, clamps range");
-
     NSString *ordinary = @"A👩🏽‍💻🇺🇸e\u0301B";
     BOOL truncated = YES;
     NSString *ordinaryOut = LCUpdaterBoundedTextPrefix(ordinary, 64, 10, @"…", &truncated);

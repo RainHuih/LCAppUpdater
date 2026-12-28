@@ -22,14 +22,19 @@ CGRect LCUpdaterExpandedHitFrame(CGRect frame) {
     return CGRectInset(frame, 0, -extraY);
 }
 
-NSInteger LCUpdaterExpandedHitTargetIndex(NSArray<NSValue *> *frames,
-                                          CGPoint point) {
-    for (NSUInteger i = 0; i < frames.count; i++) {
-        if (CGRectContainsPoint(LCUpdaterExpandedHitFrame(LCUpdaterHitFrameFromValue(frames[i])), point)) {
-            return (NSInteger)i;
+NSArray<NSNumber *> *LCUpdaterExpandedHitCandidateIndexes(
+        NSArray<NSValue *> *frames, CGPoint point) {
+    NSMutableArray<NSNumber *> *candidates = [NSMutableArray array];
+    // Back-to-front collection order, so walk in reverse:
+    // the topmost button is the first candidate.
+    for (NSInteger i = (NSInteger)frames.count - 1; i >= 0; i--) {
+        if (CGRectContainsPoint(
+                LCUpdaterHitFrameFromValue(frames[(NSUInteger)i]),
+                point)) {
+            [candidates addObject:@(i)];
         }
     }
-    return NSNotFound;
+    return candidates;
 }
 
 BOOL LCUpdaterHitShouldReroute(LCUpdaterHitKind kind) {

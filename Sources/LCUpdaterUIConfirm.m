@@ -226,6 +226,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     CGFloat _fittingCacheTotal;
     CGFloat _fittingCacheNotesHeight;
     BOOL _fittingCacheNotesScroll;
+    BOOL _remeasuringFitting;
 }
 - (void)autoTranslateNotesIfNeeded {
     NSString *raw = self.notesRawText;
@@ -463,7 +464,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         UIStackView *backupRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[backupIcon, backup]];
         backupRow.axis = UILayoutConstraintAxisHorizontal;
-        backupRow.spacing = 6;
+        backupRow.spacing = 8;
         backupRow.alignment = UIStackViewAlignmentTop;
         backupRow.translatesAutoresizingMaskIntoConstraints = NO;
         backupRow.isAccessibilityElement = YES;
@@ -583,6 +584,9 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    if (_remeasuringFitting) {
+        return; // forced tall-frame remeasure (M1 helper)
+    }
     CGFloat width = CGRectGetWidth(self.view.bounds);
     if (width <= 0) {
         return;
@@ -651,14 +655,20 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         // again), so the detent came out far taller than
         // the content and the pinned stack stretched its
         // rows into huge gaps (Hui 2026-12-28 screenshot).
-        CGFloat stackHeight = LCUpdaterStackFrameHeight(
-            _stack, width - 32);
         CGFloat buttonsHeight = LCScaledValue(48);
         if (_buttons &&
             CGRectGetHeight(_buttons.bounds) > 0) {
             buttonsHeight = MAX(buttonsHeight,
                 ceil(CGRectGetHeight(_buttons.bounds)));
         }
+        // Natural height, not a possibly compressed frame
+        // read: caching a squeezed stack locked the detent
+        // short with rows clipped and no scroll (M1).
+        CGFloat stackHeight = LCUpdaterStackNaturalHeight(
+            self, _stack, width - 32,
+            12 + 12 + buttonsHeight + 12 +
+                LCUpdaterCardBottomInset(self.view),
+            &_remeasuringFitting);
         // 16 top + stack + 16 gap + buttons + 16 bottom +
         // safe-area bottom (buttons anchor to it).
         total = 12 + stackHeight + 12 + buttonsHeight +
@@ -876,7 +886,11 @@ static void LCUpdaterPresentConfirmSheetAttempt(
     // viewDidLayoutSubviews) actually moves the sheet.
     CGFloat width = CGRectGetWidth(presenter.view.bounds);
     if (width > 0) {
-        sheet.view.frame = CGRectMake(0, 0, width, LCScaledValue(600));
+        // Tall pre-measure frame: content past the old
+        // scaled-600 frame measured compressed and the
+        // cache locked it in (M1). The natural-height
+        // helper covers later rotation/DT remeasures.
+        sheet.view.frame = CGRectMake(0, 0, width, 2000);
         [sheet.view layoutIfNeeded];
     }
     if (sheet.sheetPresentationController) {

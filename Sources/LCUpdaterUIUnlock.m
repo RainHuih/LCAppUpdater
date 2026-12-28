@@ -40,6 +40,7 @@
     CGFloat _fittingCacheTotal;
     NSLayoutConstraint *_buttonsBottom;
     NSLayoutConstraint *_buttonsKeyboardBottom;
+    UIStackView *_buttonsStack;
 }
 - (UITextField *)makeFieldWithPlaceholder:(NSString *)placeholder
                                      text:(NSString *)text
@@ -157,13 +158,27 @@
         [buy addTarget:self action:@selector(buyTapped)
             forControlEvents:UIControlEventTouchUpInside];
         [buy.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
-        [rows addObject:buy];
+        // Hug-content centered link, not a full-width row:
+        // the stack is Fill-aligned, so the button rides a
+        // plain row view and only its own frame is tappable
+        // (route-D m8, buttons never full-width).
+        UIView *buyRow = [[UIView alloc] init];
+        buyRow.translatesAutoresizingMaskIntoConstraints = NO;
+        [buyRow addSubview:buy];
+        [NSLayoutConstraint activateConstraints:@[
+            [buy.centerXAnchor constraintEqualToAnchor:buyRow.centerXAnchor],
+            [buy.topAnchor constraintEqualToAnchor:buyRow.topAnchor],
+            [buy.bottomAnchor constraintEqualToAnchor:buyRow.bottomAnchor],
+            [buy.leadingAnchor constraintGreaterThanOrEqualToAnchor:buyRow.leadingAnchor],
+            [buy.trailingAnchor constraintLessThanOrEqualToAnchor:buyRow.trailingAnchor],
+        ]];
+        [rows addObject:buyRow];
     }
     _stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     _stack.axis = UILayoutConstraintAxisVertical;
     _stack.alignment = UIStackViewAlignmentFill;
     _stack.spacing = 8;
-    [_stack setCustomSpacing:6 afterView:title];
+    [_stack setCustomSpacing:4 afterView:title];
     [_stack setCustomSpacing:16 afterView:message];
     _stack.translatesAutoresizingMaskIntoConstraints = NO;
     UIScrollView *scroll = [[UIScrollView alloc] init];
@@ -206,6 +221,7 @@
     buttons.spacing = 8;
     buttons.distribution = UIStackViewDistributionFillEqually;
     buttons.translatesAutoresizingMaskIntoConstraints = NO;
+    _buttonsStack = buttons;
     for (UIButton *button in @[cancel, _unlockButton]) {
         button.titleLabel.numberOfLines = 1;
         button.titleLabel.lineBreakMode = NSLineBreakByClipping;
@@ -237,15 +253,24 @@
         [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
     ]];
-    // Buttons ride above the keyboard. iOS 26 floating sheet:
-    // rest at the view bottom (keyboard guide rests 34pt
-    // higher at the safe-area bottom = blank under buttons);
-    // keyboard constraint takes over while it is up.
+    // Buttons ride above the keyboard. Rest anchor +
+    // keyboard anchor toggled by the handler, with the
+    // same top clamp as the card alert (route-D m4
+    // sibling): iOS 26 floating sheet rests at the view
+    // bottom (keyboard guide rests 34pt higher at the
+    // safe-area bottom = blank under buttons); older
+    // sheets rest at the safe-area bottom.
     if (@available(iOS 26.0, *)) {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.bottomAnchor
                            constant:-12];
-        _buttonsBottom.active = YES;
+    } else {
+        _buttonsBottom = [buttons.bottomAnchor
+            constraintEqualToAnchor:safe.bottomAnchor
+                           constant:-12];
+    }
+    _buttonsBottom.active = YES;
+    if (@available(iOS 15.0, *)) {
         _buttonsKeyboardBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:
                 self.view.keyboardLayoutGuide.topAnchor
@@ -255,13 +280,6 @@
                selector:@selector(keyboardFrameChanged:)
                    name:UIKeyboardWillChangeFrameNotification
                  object:nil];
-    } else if (@available(iOS 15.0, *)) {
-        [buttons.bottomAnchor
-            constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor
-                           constant:-12].active = YES;
-    } else {
-        [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor
-                                             constant:-12].active = YES;
     }
     [self fieldChanged];
 }
@@ -276,9 +294,32 @@
         [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect keyboardInView = [self.view convertRect:frame
                                           fromView:nil];
-    CGFloat overlap = MAX(0, CGRectGetMaxY(self.view.bounds) -
-                          keyboardInView.origin.y);
+    // Floating keyboard beside the card must not move
+    // the buttons (card-alert sibling rule).
+    BOOL overlapsHorizontally =
+        CGRectGetMaxX(keyboardInView) > CGRectGetMinX(self.view.bounds) &&
+        CGRectGetMinX(keyboardInView) < CGRectGetMaxX(self.view.bounds);
+    CGFloat overlap = overlapsHorizontally
+        ? MAX(0, CGRectGetMaxY(self.view.bounds) -
+              keyboardInView.origin.y)
+        : 0;
+    // Top clamp (m4 sibling): the scroll view shrinks to
+    // zero before the button row leaves the card top.
+    CGFloat buttonsHeight =
+        CGRectGetHeight(_buttonsStack.bounds);
+    if (buttonsHeight <= 0) {
+        buttonsHeight = LCScaledValue(48);
+    }
+    CGFloat keyboardTopY = overlapsHorizontally
+        ? keyboardInView.origin.y
+        : CGRectGetHeight(self.view.bounds);
+    CGFloat minBottomY = self.view.safeAreaInsets.top +
+        12 + buttonsHeight;
+    CGFloat clampDelta =
+        MAX(0, minBottomY - (keyboardTopY - 12));
     BOOL keyboardUp = overlap > self.view.safeAreaInsets.bottom;
+    _buttonsKeyboardBottom.constant =
+        keyboardUp ? -12 + clampDelta : -12;
     _buttonsKeyboardBottom.active = keyboardUp;
     _buttonsBottom.active = !keyboardUp;
     [UIView animateWithDuration:0.25 animations:^{
@@ -305,11 +346,13 @@
         return;
     }
     NSString *fittingKey = [NSString stringWithFormat:
-        @"%.1f|%@|%lu|%lu|%d|%d",
+        @"%.1f|%@|%lu:%lu|%lu:%lu|%d|%d",
         width,
         self.traitCollection
             .preferredContentSizeCategory ?: @"",
+        (unsigned long)self.appName.hash,
         (unsigned long)self.appName.length,
+        (unsigned long)self.cardMessage.hash,
         (unsigned long)self.cardMessage.length,
         self.showsFields ? 1 : 0,
         self.payURL ? 1 : 0];

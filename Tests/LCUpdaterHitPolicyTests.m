@@ -39,40 +39,67 @@ int main(void) {
                              @"tall frame unchanged");
 
         // Touch in the expansion strip hits; outside misses.
-        NSArray<NSValue *> *frames = @[LCUpdaterHitValueWithFrame(pill)];
+        // Candidates take pre-expanded (+ clipped) frames,
+        // exactly what production collects.
+        NSArray<NSValue *> *frames =
+            @[LCUpdaterHitValueWithFrame(grown)];
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(frames, CGPointMake(50, 0)) == 0,
+            [LCUpdaterExpandedHitCandidateIndexes(
+                frames, CGPointMake(50, 0)) isEqualToArray:@[@0]],
             @"expansion strip above pill hits");
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(frames, CGPointMake(50, 40)) == 0,
+            [LCUpdaterExpandedHitCandidateIndexes(
+                frames, CGPointMake(50, 40)) isEqualToArray:@[@0]],
             @"expansion strip below pill hits");
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(frames, CGPointMake(50, 44)) == NSNotFound,
+            LCUpdaterExpandedHitCandidateIndexes(
+                frames, CGPointMake(50, 44)).count == 0,
             @"beyond expansion misses");
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(frames, CGPointMake(200, 20)) == NSNotFound,
+            LCUpdaterExpandedHitCandidateIndexes(
+                frames, CGPointMake(200, 20)).count == 0,
             @"horizontal outside misses (no width growth)");
+        // A frame clipped by its container stays clipped:
+        // candidates never re-expand past the clip.
+        // grown is (14,-2,80,44); clipped to a 36-tall
+        // container at y=0 it is (14,0,80,36).
+        CGRect clipped = CGRectMake(14, 0, 80, 36);
+        failures += LCExpect(
+            LCUpdaterExpandedHitCandidateIndexes(
+                @[LCUpdaterHitValueWithFrame(clipped)],
+                CGPointMake(50, 40)).count == 0,
+            @"clipped expansion strip does not hit");
 
         // Stacked menu buttons 8pt apart: expansions overlap in the
-        // gap; first in traversal order wins, each visual center
-        // still hits its own button.
+        // gap. Collection order is back-to-front, so the
+        // later (topmost) button is the first candidate in
+        // the overlap — production routing order; each
+        // visual center still hits only its own button.
         CGRect sort = CGRectMake(16, 0, 200, 32);
         CGRect layout = CGRectMake(16, 40, 200, 32);
-        NSArray<NSValue *> *stacked = @[LCUpdaterHitValueWithFrame(sort),
-                                        LCUpdaterHitValueWithFrame(layout)];
+        NSArray<NSValue *> *stacked = @[
+            LCUpdaterHitValueWithFrame(
+                LCUpdaterExpandedHitFrame(sort)),
+            LCUpdaterHitValueWithFrame(
+                LCUpdaterExpandedHitFrame(layout))];
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(stacked, CGPointMake(100, 16)) == 0,
+            [LCUpdaterExpandedHitCandidateIndexes(
+                stacked, CGPointMake(100, 16)) isEqualToArray:@[@0]],
             @"sort center hits sort");
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(stacked, CGPointMake(100, 56)) == 1,
+            [LCUpdaterExpandedHitCandidateIndexes(
+                stacked, CGPointMake(100, 56)) isEqualToArray:@[@1]],
             @"layout center hits layout");
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(stacked, CGPointMake(100, 36)) == 0,
-            @"gap overlap resolves to first button");
+            [LCUpdaterExpandedHitCandidateIndexes(
+                stacked, CGPointMake(100, 36))
+                isEqualToArray:@[@1, @0]],
+            @"gap overlap candidates front-to-back");
 
         // Empty candidate list never hits.
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(@[], CGPointMake(0, 0)) == NSNotFound,
+            LCUpdaterExpandedHitCandidateIndexes(
+                @[], CGPointMake(0, 0)).count == 0,
             @"no candidates no hit");
 
         // Reroute only from plain areas.
@@ -107,17 +134,19 @@ int main(void) {
             CGRectGetMaxY(retryGrown) <= containerBottom,
             @"retry expansion stays in container plain area");
         NSArray<NSValue *> *toolbar = @[
-            LCUpdaterHitValueWithFrame(sortSegment),
-            LCUpdaterHitValueWithFrame(retry)];
+            LCUpdaterHitValueWithFrame(sortGrown),
+            LCUpdaterHitValueWithFrame(retryGrown)];
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(
+            [LCUpdaterExpandedHitCandidateIndexes(
                 toolbar,
-                CGPointMake(300, CGRectGetMinY(retryGrown))) == 1,
+                CGPointMake(300, CGRectGetMinY(retryGrown)))
+                isEqualToArray:@[@1]],
             @"retry top expansion strip hits retry, not sort");
         failures += LCExpect(
-            LCUpdaterExpandedHitTargetIndex(
+            [LCUpdaterExpandedHitCandidateIndexes(
                 toolbar,
-                CGPointMake(300, CGRectGetMaxY(retryGrown) - 0.5)) == 1,
+                CGPointMake(300, CGRectGetMaxY(retryGrown) - 0.5))
+                isEqualToArray:@[@1]],
             @"retry bottom expansion strip hits retry");
 
         if (failures) {

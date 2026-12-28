@@ -3,11 +3,37 @@
 
 #import "LCUpdaterUIInternal.h"
 
+/// Description collapse is by rendered lines, not
+/// characters: >500 characters that fit in 6 lines
+/// showed a Show More that changed nothing, and <=500
+/// characters of short lines displayed in full.
+/// Plain-text measure at the cell font; markdown styling
+/// shifts it by a line at most. Width <= 0 (not laid out
+/// yet) keeps the old character fallback.
+static BOOL LCDescriptionExceedsCollapsedLines(
+    NSString *text, CGFloat width) {
+    if (!text.length) {
+        return NO;
+    }
+    if (width < 1.0) {
+        return text.length > 500;
+    }
+    UIFont *font = LCScaledFont(14, UIFontWeightRegular);
+    CGRect rect = [text boundingRectWithSize:
+        CGSizeMake(width, CGFLOAT_MAX)
+        options:NSStringDrawingUsesLineFragmentOrigin |
+                NSStringDrawingUsesFontLeading
+        attributes:@{NSFontAttributeName: font}
+        context:nil];
+    return ceil(CGRectGetHeight(rect) / font.lineHeight) > 6;
+}
+
 #pragma mark - Version history cell
 
 @interface LCUpdaterVersionCell : UITableViewCell
 @property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, strong) UILabel *badgeLabel;
+@property (nonatomic, strong) UILabel *betaBadgeLabel;
 @property (nonatomic, strong) UILabel *metaLabel;
 @property (nonatomic, strong) UILabel *notesLabel;
 @property (nonatomic, strong) UIButton *actionButton;
@@ -52,6 +78,31 @@
         LCStyleCurrentBadge(_badgeLabel);
         _badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
         LCActivateFixedSize(_badgeLabel, kCurrentBadgeWidth, kCurrentBadgeHeight);
+        // Beta badge mirrors the app-cell badge (UICells):
+        // list rows already flag beta targets, the detail
+        // version row itself carried no marker.
+        _betaBadgeLabel = [[UILabel alloc] init];
+        _betaBadgeLabel.text = @"Beta";
+        _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
+        _betaBadgeLabel.textColor = [UIColor systemOrangeColor];
+        _betaBadgeLabel.backgroundColor =
+            [[UIColor systemOrangeColor] colorWithAlphaComponent:0.14];
+        _betaBadgeLabel.textAlignment = NSTextAlignmentCenter;
+        _betaBadgeLabel.layer.cornerRadius = 8;
+        _betaBadgeLabel.layer.cornerCurve = kCACornerCurveContinuous;
+        _betaBadgeLabel.clipsToBounds = YES;
+        _betaBadgeLabel.hidden = YES;
+        _betaBadgeLabel.adjustsFontForContentSizeCategory = YES;
+        _betaBadgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [_betaBadgeLabel setContentHuggingPriority:UILayoutPriorityRequired
+                                          forAxis:UILayoutConstraintAxisHorizontal];
+        [_betaBadgeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                        forAxis:UILayoutConstraintAxisHorizontal];
+        [_betaBadgeLabel.widthAnchor constraintGreaterThanOrEqualToConstant:40].active = YES;
+        // Floor, not fixed (mirrors UICells, route-D m7):
+        // the font scales with Dynamic Type, so a fixed
+        // 16 height clipped the glyphs at AX sizes.
+        [_betaBadgeLabel.heightAnchor constraintGreaterThanOrEqualToConstant:16].active = YES;
         _metaLabel = [[UILabel alloc] init];
         _metaLabel.font = LCScaledFont(12, UIFontWeightRegular);
         _metaLabel.textColor = [UIColor secondaryLabelColor];
@@ -92,7 +143,7 @@
         notesActions.axis = UILayoutConstraintAxisHorizontal;
         notesActions.spacing = 16;
         notesActions.translatesAutoresizingMaskIntoConstraints = NO;
-        UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[_versionLabel, _badgeLabel]];
+        UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[_versionLabel, _badgeLabel, _betaBadgeLabel]];
         header.axis = UILayoutConstraintAxisHorizontal;
         header.alignment = UIStackViewAlignmentCenter;
         header.spacing = 8;
@@ -123,6 +174,15 @@
         ]];
     }
     return self;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    // Beta badge: re-derive font + pill radius at the new
+    // category (its height floor lets it grow past 16;
+    // mirrors the app-cell badge in UICells).
+    _betaBadgeLabel.font = LCScaledFont(11, UIFontWeightSemibold);
+    _betaBadgeLabel.layer.cornerRadius =
+        MAX(8, _betaBadgeLabel.font.lineHeight / 2);
 }
 - (void)handleAction {
     if (self.actionHandler) {
@@ -197,6 +257,7 @@
 }
 - (void)prepareForReuse {
     [super prepareForReuse];
+    self.betaBadgeLabel.hidden = YES;
     self.actionHandler = nil;
     self.expandHandler = nil;
     self.translateHandler = nil;
@@ -302,6 +363,10 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 }
 @end
 
+@interface LCUpdaterVersionsViewController ()
+    <UITableViewDataSourcePrefetching>
+@end
+
 @implementation LCUpdaterVersionsViewController {
     NSString *_pageTitle;
     LCInstalledApp *_installed;
@@ -359,6 +424,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCUpdaterDescriptionTranslator *_descriptionTranslator;
     BOOL _showAllVersions;
     BOOL _descriptionExpanded;
+    /// Long-description verdict cache (text identity +
+    /// width + category): numberOfRows asks repeatedly
+    /// and measuring up to 20k chars per ask is the cost
+    /// the cache avoids.
+    NSString *_descriptionLongCacheText;
+    CGFloat _descriptionLongCacheWidth;
+    NSString *_descriptionLongCacheCategory;
+    BOOL _descriptionLongCacheValue;
     NSArray<NSNumber *> *_collapsedVersionIndexes;
     NSInteger _selectedSourceIndex;
     /// Archived IPAs scanned once per page load/reload, only when
@@ -470,6 +543,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     /// and content-size category.
     NSMutableDictionary<NSValue *, NSDictionary *>
         *_notesRenderCache;
+    /// Insertion order for _notesRenderCache FIFO
+    /// eviction: the old cap cleared the whole cache at
+    /// 49 entries, so scrolling back re-rendered every
+    /// row's markdown from scratch.
+    NSMutableArray<NSValue *> *_notesRenderCacheOrder;
     /// Translation config snapshot for cell configuration
     /// bursts (one reloadData configures many rows):
     /// enabled/target/has-key re-read at most every 100ms
@@ -646,6 +724,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     LCApplyCardSectionInset(self.tableView);
     [self.tableView registerClass:[LCUpdaterVersionCell class] forCellReuseIdentifier:@"ver"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
+    self.tableView.prefetchDataSource = self;
     _displayMap = self.sourceDisplayMap ?:
         LCUpdaterSourceDisplayMap([LCUpdaterService sharedService].latestSnapshot);
     _sourceApps = self.sourceApps.count > 1 ? self.sourceApps : nil;
@@ -753,6 +832,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
     // attempted flags stay, manual Translate still works.
     [self clearTranslatedNotes];
     [_notesRenderCache removeAllObjects];
+    [_notesRenderCacheOrder removeAllObjects];
     [_metaCache removeAllObjects];
     [_canonicalKeyCache removeAllObjects];
     [_rowHeightCache removeAllObjects];
@@ -3268,7 +3348,23 @@ typedef struct {
     return LCUpdaterVersionsSectionDescription;
 }
 - (BOOL)descriptionIsLong {
-    return _descriptionTranslator.displayDescription.length > 500;
+    NSString *text = _descriptionTranslator.displayDescription;
+    // Card inset 20/side + cell text margin 16/side.
+    CGFloat width = self.tableView.bounds.size.width - 72;
+    NSString *category = UIApplication.sharedApplication
+        .preferredContentSizeCategory ?: @"";
+    if (_descriptionLongCacheText == text &&
+        fabs(_descriptionLongCacheWidth - width) < 0.5 &&
+        [_descriptionLongCacheCategory
+            isEqualToString:category]) {
+        return _descriptionLongCacheValue;
+    }
+    _descriptionLongCacheText = text;
+    _descriptionLongCacheWidth = width;
+    _descriptionLongCacheCategory = category;
+    _descriptionLongCacheValue =
+        LCDescriptionExceedsCollapsedLines(text, width);
+    return _descriptionLongCacheValue;
 }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     (void)tableView;
@@ -3325,19 +3421,51 @@ typedef struct {
         return nil;
     }
     UIView *footer = [[UIView alloc] initWithFrame:
-        CGRectMake(0, 0, tableView.bounds.size.width, LCScaledValue(52))];
+        CGRectMake(0, 0, tableView.bounds.size.width,
+                   MAX(LCScaledValue(52), 44))];
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.frame = footer.bounds;
-    button.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [button setTitle:LCLocalizedFormat(@"Show All %lu Versions",
-                                       (unsigned long)_versions.count)
-            forState:UIControlStateNormal];
-    button.titleLabel.font = LCScaledFont(15, UIFontWeightSemibold);
+    // Content-sized and centered, not full-width: the
+    // frame used to span the whole footer (hit area
+    // included) around centered text. 44pt minimum hit
+    // height inside the 52pt footer; width hugs the
+    // title plus padding, capped to the footer margins.
+    UIButtonConfiguration *config =
+        [UIButtonConfiguration plainButtonConfiguration];
+    config.title = LCLocalizedFormat(@"Show All %lu Versions",
+                                     (unsigned long)_versions.count);
+    config.contentInsets =
+        NSDirectionalEdgeInsetsMake(8, 16, 8, 16);
+    config.titleTextAttributesTransformer =
+        ^NSDictionary<NSAttributedStringKey, id> *
+        (NSDictionary<NSAttributedStringKey, id> *attributes) {
+            NSMutableDictionary<NSAttributedStringKey, id> *updated =
+                [attributes mutableCopy];
+            updated[NSFontAttributeName] =
+                LCScaledFont(15, UIFontWeightSemibold);
+            return updated;
+        };
+    button.configuration = config;
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.titleLabel.lineBreakMode =
+        NSLineBreakByTruncatingTail;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
     [button addTarget:self action:@selector(showAllVersionsTapped)
      forControlEvents:UIControlEventTouchUpInside];
     [footer addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [button.centerXAnchor
+            constraintEqualToAnchor:footer.centerXAnchor],
+        [button.centerYAnchor
+            constraintEqualToAnchor:footer.centerYAnchor],
+        [button.heightAnchor
+            constraintGreaterThanOrEqualToConstant:44],
+        [button.leadingAnchor
+            constraintGreaterThanOrEqualToAnchor:
+                footer.leadingAnchor constant:16],
+        [button.trailingAnchor
+            constraintLessThanOrEqualToAnchor:
+                footer.trailingAnchor constant:-16],
+    ]];
     return footer;
 }
 /// Stamp hash for the measured-height cache: everything
@@ -3513,18 +3641,94 @@ typedef struct {
     }
     if (!_notesRenderCache) {
         _notesRenderCache = [NSMutableDictionary dictionary];
+        _notesRenderCacheOrder = [NSMutableArray array];
     }
     NSValue *key = [NSValue valueWithNonretainedObject:text];
     NSMutableDictionary *entry = (NSMutableDictionary *)_notesRenderCache[key];
     if (entry[@"text"] != text) {
-        if (_notesRenderCache.count > 48) {
-            [_notesRenderCache removeAllObjects];
+        if (!entry) {
+            [_notesRenderCacheOrder addObject:key];
         }
         entry = [NSMutableDictionary dictionary];
         entry[@"text"] = text;
         _notesRenderCache[key] = entry;
+        // FIFO eviction past 96 entries, down to 64: the
+        // whole-cache clear at 49 made scroll-back
+        // re-render every row. Preview renders are bounded
+        // (~420 chars); expanded full-text entries are the
+        // retention cost, hence the cap stays modest.
+        if (_notesRenderCache.count > 96) {
+            while (_notesRenderCache.count > 64 &&
+                   _notesRenderCacheOrder.count) {
+                NSValue *oldest =
+                    _notesRenderCacheOrder.firstObject;
+                [_notesRenderCacheOrder removeObjectAtIndex:0];
+                if (![oldest isEqual:key]) {
+                    [_notesRenderCache
+                        removeObjectForKey:oldest];
+                }
+            }
+        }
     }
     return entry;
+}
+/// Warm notes render + meta model for version rows about
+/// to appear: expanded-history scrolling rendered each
+/// row's markdown synchronously in its display frame.
+/// Same budget discipline as Browse/Installed prefetch
+/// (32 rows / 4ms); never triggers translation.
+- (void)tableView:(UITableView *)tableView
+    prefetchRowsAtIndexPaths:
+        (NSArray<NSIndexPath *> *)indexPaths {
+    (void)tableView;
+    NSTimeInterval deadline =
+        [NSDate timeIntervalSinceReferenceDate] + 0.004;
+    NSUInteger checked = 0;
+    for (NSIndexPath *indexPath in indexPaths) {
+        if (checked >= 32) {
+            break;
+        }
+        if (checked > 0 &&
+            [NSDate timeIntervalSinceReferenceDate] >= deadline) {
+            break;
+        }
+        checked++;
+        if ([self sectionKindAtIndex:indexPath.section] !=
+                LCUpdaterVersionsSectionVersions ||
+            _versions.count == 0) {
+            continue;
+        }
+        NSInteger versionIndex =
+            [self versionIndexForDisplayRow:indexPath.row];
+        if (versionIndex < 0 ||
+            versionIndex >= (NSInteger)_versions.count) {
+            continue;
+        }
+        LCSourceVersion *version =
+            _versions[(NSUInteger)versionIndex];
+        LCUpdaterTargetResolution *rowResolution =
+            [self rowResolutionForVersion:version];
+        BOOL targetNotFirst = _resolution.hasAllowedDownload &&
+            _resolution.targetIdentity.length &&
+            [rowResolution.targetIdentity
+                isEqualToString:_resolution.targetIdentity] &&
+            versionIndex != 0;
+        [self metaModelForVersion:version
+                       resolution:rowResolution
+                   targetNotFirst:targetNotFirst];
+        NSString *translated =
+            [self translatedNotesForKey:@(versionIndex)];
+        BOOL showingTranslation = _translationSnapshotEnabled &&
+            translated.length &&
+            ![_translationHidden containsObject:@(versionIndex)];
+        [self attributedNotesForText:
+                  showingTranslation ? translated
+                                     : version.localizedDescription
+                            expanded:[_expandedRows
+                                         containsObject:
+                                             @(versionIndex)]
+                           truncated:NULL];
+    }
 }
 - (NSAttributedString *)attributedNotesForText:(NSString *)text
                                       expanded:(BOOL)expanded
@@ -3887,6 +4091,7 @@ typedef struct {
         cell.versionLabel.text = nil;
         cell.badgeLabel.text = nil;
         cell.badgeLabel.hidden = YES;
+        cell.betaBadgeLabel.hidden = YES;
         cell.metaLabel.text = nil;
         cell.metaLabel.hidden = YES;
         cell.notesLabel.attributedText = nil;
@@ -3924,6 +4129,9 @@ typedef struct {
         ignoredRow ? LCLocalized(@"Ignored")
         : (current ? LCLocalized(@"Current")
         : (targetNotFirst ? LCLocalized(@"Target") : LCLocalized(@"Latest"))));
+    // Per-version Beta marker, same rule the list rows
+    // summarize as target||latest prerelease.
+    cell.betaBadgeLabel.hidden = !version.prerelease;
     NSDictionary *metaModel = [self metaModelForVersion:version
                                              resolution:rowResolution
                                          targetNotFirst:targetNotFirst];

@@ -22,12 +22,22 @@ CGRect LCUpdaterExpandedHitFrame(CGRect frame);
 NSValue *LCUpdaterHitValueWithFrame(CGRect frame);
 CGRect LCUpdaterHitFrameFromValue(NSValue *value);
 
-/// Index of the expanded button whose grown frame contains the point,
-/// or NSNotFound. Frames are in a common coordinate space, in
-/// traversal (subview) order; the first match wins, matching the
-/// depth-first search this replaced.
-NSInteger LCUpdaterExpandedHitTargetIndex(NSArray<NSValue *> *frames,
-                                          CGPoint point);
+/// Indexes of the expanded buttons whose hit frame contains
+/// the point, front-to-back. Frames are in a common
+/// coordinate space, in traversal (subview, back-to-front)
+/// order, and must already be expanded
+/// (LCUpdaterExpandedHitFrame) and clipped to their
+/// clipping ancestors by the caller — this never
+/// re-expands, so a clipped-away strip cannot hit. The
+/// last collected match is the topmost button, so
+/// candidates come back in reverse order; the caller
+/// walks them applying its own ancestor/occlusion
+/// filters and takes the first that passes. (The old
+/// first-match target index disagreed with the actual
+/// front-to-back routing and was never wired in;
+/// batch5 m5.)
+NSArray<NSNumber *> *LCUpdaterExpandedHitCandidateIndexes(
+    NSArray<NSValue *> *frames, CGPoint point);
 
 /// What the system's hit test landed on, reduced for routing.
 typedef NS_ENUM(NSInteger, LCUpdaterHitKind) {

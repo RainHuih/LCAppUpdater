@@ -258,8 +258,14 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    UIView *header = self.tableView.tableHeaderView;
-    if (header && fabs(header.frame.size.width - self.tableView.bounds.size.width) > 0.5) {
+    // Width + Dynamic Type/bold signature (route-D
+    // m11): width alone kept the banner's old height
+    // after a text-size change. No banner (no update)
+    // stays a no-op instead of rebuilding nil per
+    // layout pass.
+    if (self.tableView.tableHeaderView &&
+        LCTableHeaderNeedsRefresh(
+            self.tableView, self.tableView.bounds.size.width)) {
         [self refreshSelfUpdateBanner];
     }
 }
@@ -1536,6 +1542,7 @@ static NSUInteger LCUpdaterDisplayedAppsHash(
     // App rows are fixed-height (~64, heightForRow below);
     // info/manage/empty rows keep automatic sizing.
     self.tableView.estimatedRowHeight = 64;
+    LCApplyCardSectionInset(self.tableView);
     [self.tableView registerClass:[LCUpdaterAppCell class] forCellReuseIdentifier:@"app"];
     [self.tableView registerClass:[LCUpdaterEmptyCell class] forCellReuseIdentifier:@"empty"];
     self.tableView.prefetchDataSource = self;

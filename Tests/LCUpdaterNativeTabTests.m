@@ -19,6 +19,121 @@ static int failures = 0;
     } \
 } while (0)
 
+
+/// E-M1: source contracts read normalized code, not raw
+/// text. Comments are stripped (a needle quoted in a
+/// comment cannot fake a guard) and whitespace runs
+/// collapse to one space (re-indenting or re-wrapping a
+/// guard does not break its anchor, and a negative anchor
+/// still matches the forbidden shape at any indent).
+/// String-literal contents are preserved verbatim, and
+/// adjacent @"a" @"b" literals merge, so a needle may
+/// quote a log/localization string split across lines.
+static NSString *NormalizedCode(NSString *src) {
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger n = src.length;
+    NSUInteger i = 0;
+    BOOL pendingSpace = NO;
+    BOOL lastWasAtString = NO;
+    while (i < n) {
+        unichar c = [src characterAtIndex:i];
+        unichar next = i + 1 < n ? [src characterAtIndex:i + 1] : 0;
+        if (c == '/' && next == '/') {
+            while (i < n && [src characterAtIndex:i] != '\n') { i++; }
+            pendingSpace = YES;
+            continue;
+        }
+        if (c == '/' && next == '*') {
+            i += 2;
+            while (i + 1 < n &&
+                   !([src characterAtIndex:i] == '*' &&
+                     [src characterAtIndex:i + 1] == '/')) { i++; }
+            i = i + 1 < n ? i + 2 : n;
+            pendingSpace = YES;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == '\f' || c == '\v') {
+            pendingSpace = YES;
+            i++;
+            continue;
+        }
+        BOOL atString = c == '@' && next == '"';
+        if (atString || c == '"') {
+            NSUInteger start = i + (atString ? 2 : 1);
+            NSUInteger j = start;
+            while (j < n) {
+                unichar d = [src characterAtIndex:j];
+                if (d == '\\') { j += 2; continue; }
+                if (d == '"') { break; }
+                j++;
+            }
+            NSString *body = [src substringWithRange:
+                NSMakeRange(start, j - start)];
+            if (atString && lastWasAtString && out.length &&
+                [out characterAtIndex:out.length - 1] == '"') {
+                // Adjacent literal: splice into the previous
+                // one instead of emitting @"a" @"b".
+                [out deleteCharactersInRange:
+                    NSMakeRange(out.length - 1, 1)];
+                [out appendString:body];
+                [out appendString:@"\""];
+            } else {
+                if (pendingSpace && out.length) {
+                    [out appendString:@" "];
+                }
+                [out appendString:atString ? @"@\"" : @"\""];
+                [out appendString:body];
+                [out appendString:@"\""];
+            }
+            pendingSpace = NO;
+            lastWasAtString = atString;
+            i = j + 1;
+            continue;
+        }
+        if (c == '\'') {
+            NSUInteger j = i + 1;
+            while (j < n) {
+                unichar d = [src characterAtIndex:j];
+                if (d == '\\') { j += 2; continue; }
+                if (d == '\'') { break; }
+                j++;
+            }
+            if (pendingSpace && out.length) {
+                [out appendString:@" "];
+            }
+            [out appendString:[src substringWithRange:
+                NSMakeRange(i, j + 1 - i)]];
+            pendingSpace = NO;
+            lastWasAtString = NO;
+            i = j + 1;
+            continue;
+        }
+        if (pendingSpace && out.length) {
+            [out appendString:@" "];
+        }
+        [out appendFormat:@"%C", c];
+        pendingSpace = NO;
+        lastWasAtString = NO;
+        i++;
+    }
+    return out;
+}
+
+/// Needles get the same whitespace treatment as the code
+/// they search (literal contents in needles use single
+/// spaces, as in the sources).
+static NSString *NormalizedNeedle(NSString *needle) {
+    NSArray<NSString *> *parts = [needle
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *part in parts) {
+        if (part.length) { [kept addObject:part]; }
+    }
+    return [kept componentsJoinedByString:@" "];
+}
+
 static NSString *ReadSource(NSString *name) {
     for (NSString *prefix in @[@"Sources/", @"../Sources/",
                                @"../../Sources/"]) {
@@ -27,21 +142,22 @@ static NSString *ReadSource(NSString *name) {
                                                    encoding:NSUTF8StringEncoding
                                                       error:nil];
         if (text.length) {
-            return text;
+            return NormalizedCode(text);
         }
     }
     return @"";
 }
 
 static BOOL Contains(NSString *text, NSString *needle) {
-    return [text rangeOfString:needle].location != NSNotFound;
+    return [text rangeOfString:NormalizedNeedle(needle)]
+               .location != NSNotFound;
 }
 
 /// YES when `first` occurs before `second` in `text`.
 static BOOL Ordered(NSString *text, NSString *first,
                     NSString *second) {
-    NSRange a = [text rangeOfString:first];
-    NSRange b = [text rangeOfString:second];
+    NSRange a = [text rangeOfString:NormalizedNeedle(first)];
+    NSRange b = [text rangeOfString:NormalizedNeedle(second)];
     return a.location != NSNotFound &&
         b.location != NSNotFound && a.location < b.location;
 }
@@ -51,11 +167,12 @@ static BOOL Ordered(NSString *text, NSString *first,
 /// another method's text).
 static NSString *Slice(NSString *text, NSString *start,
                        NSString *end) {
-    NSRange a = [text rangeOfString:start];
+    NSRange a = [text rangeOfString:NormalizedNeedle(start)];
     if (a.location == NSNotFound) { return @""; }
     NSRange rest = NSMakeRange(a.location,
                                text.length - a.location);
-    NSRange b = [text rangeOfString:end options:0 range:rest];
+    NSRange b = [text rangeOfString:NormalizedNeedle(end)
+                                options:0 range:rest];
     if (b.location == NSNotFound) { return @""; }
     return [text substringWithRange:
         NSMakeRange(a.location, b.location - a.location)];
@@ -63,6 +180,21 @@ static NSString *Slice(NSString *text, NSString *start,
 
 int main(void) {
     @autoreleasepool {
+        // E-M1: the anchor reader itself — comments cannot
+        // fake a needle, whitespace shape does not matter,
+        // adjacent literals merge.
+        CHECK(!Contains(NormalizedCode(
+                  @"// cached.host != host\nint x;"),
+                  @"cached.host != host"),
+              "E-M1 comment cannot fake an anchor");
+        CHECK(Contains(NormalizedCode(@"a  ==\n    b {"),
+                       @"a == b {"),
+              "E-M1 whitespace shape is normalized");
+        CHECK(Contains(NormalizedCode(
+                  @"x = @\"foo \" @\"bar\";"),
+                  @"foo bar"),
+              "E-M1 adjacent literals merge");
+
         NSString *src = ReadSource(@"LCUpdaterUINativeTab.m");
         CHECK(src.length > 0, "NativeTab source readable");
 
@@ -91,7 +223,7 @@ int main(void) {
         // by a different tab bar.
         NSString *find = Slice(src,
             @"- (UIViewController *)findSourcesOverlayHostControllerForHost:",
-            @"/// Same page subtree");
+            @"- (BOOL)controller:(UIViewController *)a");
         CHECK(find.length > 0, "candidate discovery located");
         CHECK(!Contains(find, @"for (UIWindow *window in scene.windows)"),
               "discovery fallback does not scan all windows");
@@ -136,7 +268,7 @@ int main(void) {
               "dock prune re-adds child relation");
         NSString *close = Slice(src,
             @"- (void)closeEmbeddedNativeTab {",
-            @"/// Host tab switch while embedded");
+            @"- (void)checkEmbeddedHostTabSwitch {");
         CHECK(Contains(close, @"} else {"),
               "embedded close handles parentless container");
         CHECK(Contains(close,
@@ -149,7 +281,7 @@ int main(void) {
         // a later sweep.
         NSString *clear = Slice(src,
             @"- (void)clearSourcesOverlayBadge {",
-            @"/// Attach (or re-assert)");
+            @"- (void)attachSourcesOverlayToController:");
         CHECK(clear.length > 0, "badge clear located");
         CHECK(Contains(clear, @"sourcesOverlayIndexForHost:host"),
               "badge clear re-locates current item/tab");
@@ -170,13 +302,23 @@ int main(void) {
         // never restore into a different host.
         NSString *cache = Slice(src,
             @"- (void)cacheReplacedHostTabOfKind:",
-            @"/// Controller behind a cached UITab");
+            @"- (UIViewController *)controllerOfNativeTab:(id)tab {");
         CHECK(Contains(cache, @"if (entry.host != host) {"),
               "cache resets sides on host generation change");
         CHECK(Contains(cache, @"entry.uiTab = nil;") &&
               Contains(cache, @"entry.controller = nil;"),
               "generation change drops both cached sides");
-        CHECK(Contains(src, @"cached.host != host"),
+        // Both restore branches (UITab and viewControllers
+        // representations) refuse a previous host generation;
+        // slice the reconcile method so the needle cannot be
+        // satisfied by an unrelated comparison elsewhere.
+        NSString *reconcile = Slice(src,
+            @"- (void)reconcileOverlayTweaksTabForHost:",
+            @"- (void)syncSourcesOverlay {");
+        CHECK(reconcile.length > 0 &&
+              Contains(reconcile, @"cached.host != host") &&
+              Contains(reconcile,
+                  @"Tweaks restore skipped (cached tab from previous host)"),
               "restore refuses previous host generation");
 
         // D-m8: nav locality loss restores a nav bar we hid.
@@ -202,7 +344,7 @@ int main(void) {
         // completion clears it regardless of generation.
         NSString *stop = Slice(src,
             @"- (void)stopBadgePollTimer {",
-            @"/// Ends the poll");
+            @"- (void)finishBadgePoll {");
         CHECK(stop.length > 0, "badge poll stop located");
         CHECK(!Contains(stop, @"_badgePollInFlight = NO;"),
               "stop does not clear in-flight refresh");

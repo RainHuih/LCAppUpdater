@@ -306,6 +306,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     // Two-line candidates run past 44; estimating 44 made
     // the scroll position jump as real heights landed.
     self.tableView.estimatedRowHeight = 48;
+    LCApplyCardSectionInset(self.tableView);
     [self applyCancelButton];
 }
 - (void)setShowsCancelButton:(BOOL)showsCancelButton {
@@ -435,6 +436,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
         UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 56;
+    LCApplyCardSectionInset(self.tableView);
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
@@ -543,6 +545,7 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.rowHeight = UITableViewAutomaticDimension;
     self.tableView.estimatedRowHeight = 44;
+    LCApplyCardSectionInset(self.tableView);
     [self refreshAPIKeyStoredStateAsync];
 }
 
@@ -2497,6 +2500,20 @@ void LCUpdaterPushChoiceWhenFree(UIViewController *host,
             // full Token explanation lives on the "About Tokens" row.
             cell.detailTextLabel.text = _githubVerifyMessage.length ? _githubVerifyMessage : nil;
             cell.selectionStyle = _verifyingGitHub ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+            // Busy spinner like the Sync Now row
+            // (route-D m15); cleared explicitly so a
+            // reused cell cannot keep spinning.
+            if (_verifyingGitHub) {
+                UIActivityIndicatorView *spinner =
+                    [[UIActivityIndicatorView alloc]
+                        initWithActivityIndicatorStyle:
+                            UIActivityIndicatorViewStyleMedium];
+                [spinner startAnimating];
+                cell.accessoryView = spinner;
+            } else {
+                cell.accessoryView = nil;
+            }
+            cell.accessoryType = UITableViewCellAccessoryNone;
             return cell;
         }
         if (indexPath.row == 4) {

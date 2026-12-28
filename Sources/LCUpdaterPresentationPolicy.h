@@ -1,4 +1,4 @@
-// LCAppUpdater — pure presentation identity, text bounds, and toolbar fit.
+// LCAppUpdater — pure presentation identity and text bounds.
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
@@ -71,33 +71,6 @@ FOUNDATION_EXPORT NSString *LCUpdaterBoundedTextPrefix(
     NSUInteger graphemeCeiling,
     NSString * _Nullable ellipsis,
     BOOL * _Nullable outTruncated);
-
-typedef NS_ENUM(NSInteger, LCUpdaterToolbarArrangement) {
-    LCUpdaterToolbarArrangementSingleRow = 0,
-    LCUpdaterToolbarArrangementSplitCount,
-    LCUpdaterToolbarArrangementStacked
-};
-
-/// Measured-width fit. It never returns shrink or truncation.
-FOUNDATION_EXPORT LCUpdaterToolbarArrangement LCUpdaterToolbarFit(
-    CGFloat availableWidth,
-    CGFloat sortWidth,
-    CGFloat layoutWidth,
-    CGFloat countWidth,
-    CGFloat minimumGap,
-    BOOL hasCount);
-
-/// Content offset that reveals a pill without pushing it off-screen:
-/// center it when it fits the viewport, otherwise align its leading
-/// edge at the margin; always clamp to the scrollable range.
-/// (scrollRectToVisible: with a frame wider than the viewport scrolls
-/// the selected long-name pill into the hidden left area.)
-FOUNDATION_EXPORT CGFloat LCUpdaterPillScrollOffset(
-    CGFloat pillX,
-    CGFloat pillWidth,
-    CGFloat viewportWidth,
-    CGFloat contentWidth,
-    CGFloat margin);
 
 /// In-flight operation guard keys, unified per destination (not per
 /// operation type): install / prepare / rollback of one tweak file,

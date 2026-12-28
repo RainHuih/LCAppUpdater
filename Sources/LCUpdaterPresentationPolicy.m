@@ -1,4 +1,4 @@
-// LCAppUpdater — pure presentation identity, text bounds, and toolbar fit.
+// LCAppUpdater — pure presentation identity and text bounds.
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterPresentationPolicy.h"
@@ -644,45 +644,6 @@ NSString *LCUpdaterBoundedTextPrefix(NSString *text,
         [out appendString:ellipsis];
     }
     return out;
-}
-
-LCUpdaterToolbarArrangement LCUpdaterToolbarFit(CGFloat availableWidth,
-                                                CGFloat sortWidth,
-                                                CGFloat layoutWidth,
-                                                CGFloat countWidth,
-                                                CGFloat minimumGap,
-                                                BOOL hasCount) {
-    CGFloat controls = sortWidth + layoutWidth + minimumGap;
-    if (hasCount) {
-        CGFloat single = controls + countWidth + minimumGap;
-        if (single <= availableWidth) {
-            return LCUpdaterToolbarArrangementSingleRow;
-        }
-    } else if (controls <= availableWidth) {
-        return LCUpdaterToolbarArrangementSingleRow;
-    }
-    if (controls <= availableWidth) {
-        return LCUpdaterToolbarArrangementSplitCount;
-    }
-    return LCUpdaterToolbarArrangementStacked;
-}
-
-CGFloat LCUpdaterPillScrollOffset(CGFloat pillX,
-                                  CGFloat pillWidth,
-                                  CGFloat viewportWidth,
-                                  CGFloat contentWidth,
-                                  CGFloat margin) {
-    if (viewportWidth <= 0 || contentWidth <= viewportWidth) {
-        return 0;
-    }
-    CGFloat target;
-    if (pillWidth + margin * 2.0 <= viewportWidth) {
-        target = pillX + pillWidth / 2.0 - viewportWidth / 2.0;
-    } else {
-        target = pillX - margin;
-    }
-    CGFloat maxOffset = contentWidth - viewportWidth;
-    return MIN(MAX(target, 0.0), maxOffset);
 }
 
 #pragma mark - Operation guards / onboarding heuristic
