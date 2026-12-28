@@ -501,6 +501,10 @@ void LCUpdaterApplyGitHubReleasesToCandidate(
                                release[@"draft"] != nil)) {
             continue;
         }
+        // A malformed prerelease value counts as prerelease,
+        // never stable (same rule as draft above).
+        BOOL isPrerelease = LCGHSearchSafeBool(
+            release[@"prerelease"], release[@"prerelease"] != nil);
         BOOL hasIPA = NO;
         for (id assetObj in LCGHSearchSafeArray(release[@"assets"]) ?: @[]) {
             NSDictionary *asset = LCGHSearchSafeDictionary(assetObj);
@@ -514,7 +518,14 @@ void LCUpdaterApplyGitHubReleasesToCandidate(
                 candidate.hasTweakAsset = YES;
             }
         }
-        if (!hasIPA || candidate.hasIPAAsset) {
+        // latestIPATag names what binding would install, and
+        // install selection is stable-only: a prerelease IPA
+        // must not become the displayed "latest" while the
+        // stable release below it is what actually installs.
+        // Tweak assets still count from prereleases (the
+        // tweak import picker lists them). Keep scanning so
+        // a stable IPA under a prerelease is found.
+        if (!hasIPA || isPrerelease || candidate.hasIPAAsset) {
             // Keep scanning past the first IPA release: a tweak
             // asset in an older release still makes this repo
             // importable as a tweak (Issue #30).
@@ -701,24 +712,106 @@ NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
     if (!text.length) {
         return nil;
     }
-    // Strip a github.com URL down to owner/repo.
     NSString *lower = text.lowercaseString;
     BOOL wasURL = NO;
-    for (NSString *prefix in @[@"https://www.github.com/",
-                               @"http://www.github.com/",
-                               @"https://github.com/",
-                               @"http://github.com/",
-                               @"www.github.com/",
-                               @"github.com/"]) {
+    // SSH clone forms: git@github.com:owner/repo.git and
+    // ssh://git@github.com/owner/repo.git (git:// likewise),
+    // including explicit-port spellings
+    // (ssh://git@github.com:22/owner/repo, and the
+    // ssh.github.com:443 firewall bypass host).
+    for (NSString *prefix in @[@"git@github.com:",
+                               @"ssh://git@github.com/",
+                               @"ssh://git@github.com:22/",
+                               @"ssh://git@ssh.github.com/",
+                               @"ssh://git@ssh.github.com:443/",
+                               @"git://github.com/"]) {
         if ([lower hasPrefix:prefix]) {
             text = [text substringFromIndex:prefix.length];
             wasURL = YES;
             break;
         }
     }
+    if (!wasURL) {
+        // Any other explicit SSH port:
+        // ssh://git@github.com:<digits>/owner/repo.
+        for (NSString *hostPrefix in
+             @[@"ssh://git@github.com:",
+               @"ssh://git@ssh.github.com:"]) {
+            if (![lower hasPrefix:hostPrefix]) {
+                continue;
+            }
+            NSUInteger i = hostPrefix.length;
+            while (i < text.length &&
+                   [text characterAtIndex:i] >= '0' &&
+                   [text characterAtIndex:i] <= '9') {
+                i++;
+            }
+            if (i > hostPrefix.length && i < text.length &&
+                [text characterAtIndex:i] == '/') {
+                text = [text substringFromIndex:i + 1];
+                wasURL = YES;
+            }
+            break;
+        }
+    }
+    if (!wasURL) {
+        // Strip a github.com URL down to owner/repo.
+        for (NSString *prefix in @[@"https://www.github.com/",
+                                   @"http://www.github.com/",
+                                   @"https://github.com/",
+                                   @"http://github.com/",
+                                   @"www.github.com/",
+                                   @"github.com/"]) {
+            if ([lower hasPrefix:prefix]) {
+                text = [text substringFromIndex:prefix.length];
+                wasURL = YES;
+                break;
+            }
+        }
+    }
+    // Copied URLs carry query/fragment ("?tab=readme",
+    // "#readme"); neither is part of the repo path. A
+    // bare "owner/repo?tab=readme" paste is the same
+    // repo, so strip either way — what remains still
+    // has to validate as exactly owner/repo below.
+    NSRange query = [text rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"?#"]];
+    if (query.location != NSNotFound) {
+        text = [text substringToIndex:query.location];
+    }
     // A trailing slash is how repo URLs are usually copied.
     while ([text hasSuffix:@"/"]) {
         text = [text substringToIndex:text.length - 1];
+    }
+    NSArray<NSString *> *parts =
+        [text componentsSeparatedByString:@"/"];
+    if (wasURL && parts.count > 2) {
+        // Repo subpage URL (".../tree/main",
+        // ".../releases/tag/v1"): the repo is the first two
+        // components, but only when the third names a known
+        // repo subpage — an unknown third component is not
+        // a repo URL we recognise, and guessing would fetch
+        // the wrong repo.
+        static NSSet<NSString *> *subpages;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            subpages = [NSSet setWithArray:@[
+                @"tree", @"blob", @"raw", @"blame", @"edit",
+                @"releases", @"issues", @"pull", @"pulls",
+                @"actions", @"wiki", @"commits", @"commit",
+                @"branches", @"tags", @"compare", @"discussions",
+                @"security", @"insights", @"pulse", @"graphs",
+                @"network", @"stargazers", @"watchers", @"forks",
+                @"labels", @"milestones", @"projects", @"packages",
+                @"environments", @"deployments", @"settings",
+                @"find", @"search", @"archive", @"new",
+            ]];
+        });
+        if (![subpages containsObject:parts[2].lowercaseString]) {
+            return nil;
+        }
+        parts = [parts subarrayWithRange:NSMakeRange(0, 2)];
+        text = [parts componentsJoinedByString:@"/"];
     }
     // ".git" is the clone-URL suffix only in URL form; a
     // bare "owner/foo.git" may be a repo literally named
@@ -728,9 +821,8 @@ NSString *LCUpdaterGitHubExactRepoFromInput(NSString *input) {
         while ([text hasSuffix:@"/"]) {
             text = [text substringToIndex:text.length - 1];
         }
+        parts = [text componentsSeparatedByString:@"/"];
     }
-    NSArray<NSString *> *parts =
-        [text componentsSeparatedByString:@"/"];
     if (parts.count != 2 ||
         !LCGHSearchValidRepoComponent(parts[0], 39) ||
         !LCGHSearchValidRepoComponent(parts[1], 100)) {

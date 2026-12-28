@@ -1,6 +1,7 @@
 // LCAppUpdater — Foundation-only state for tweak update sources and backups.
 
 #import "LCUpdaterTweakState.h"
+#import <ctype.h>
 #import <dirent.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -12,6 +13,7 @@
 #import <sys/param.h>
 #import <math.h>
 #import <sys/stat.h>
+#import <time.h>
 #import <unistd.h>
 
 static NSString *LCTweakStateSafeString(id value) {
@@ -59,6 +61,19 @@ static NSString *LCTweakStateNameKey(NSString *name) {
         lowercaseString] ?: @"";
 }
 
+/// Durability barrier: F_FULLFSYNC where the platform
+/// offers it (plain fsync on Darwin may not reach the
+/// platter, and fsync on an O_RDONLY directory fd fails
+/// outright), fsync elsewhere.
+static BOOL LCTweakFsyncFd(int fd) {
+#if defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) {
+        return YES;
+    }
+#endif
+    return fsync(fd) == 0;
+}
+
 NSString *LCUpdaterRegistryKeyForPath(NSDictionary *registry,
                                       NSString *relativePath) {
     if (![registry isKindOfClass:[NSDictionary class]] ||
@@ -75,7 +90,21 @@ NSString *LCUpdaterRegistryKeyForPath(NSDictionary *registry,
             [LCTweakStateNameKey((NSString *)key)
                 isEqualToString:wanted]) {
             if (match) {
-                return nil; // ambiguous variants: never guess
+                // Case/NFC double-key (cloud-sync merge, a
+                // rename synced from another device): the
+                // variants name one file on this filesystem.
+                // Identical values are one binding spelled
+                // twice — resolve deterministically instead
+                // of dropping the binding. Divergent values
+                // are a real conflict: never guess.
+                if (![registry[match] isEqual:registry[key]]) {
+                    return nil;
+                }
+                if ([(NSString *)key compare:match] ==
+                        NSOrderedAscending) {
+                    match = (NSString *)key;
+                }
+                continue;
             }
             match = (NSString *)key;
         }
@@ -102,9 +131,14 @@ NSString *LCUpdaterRegistryUniqueBasenameKey(NSDictionary *registry,
     if (!wanted.length) {
         return nil;
     }
+    NSString *selfKey = LCTweakStateNameKey(relativePath);
     NSString *match = nil;
     for (id key in registry) {
         if ([key isKindOfClass:[NSString class]] &&
+            // A case/NFC variant of this very path is this
+            // file's own binding, not a moved orphan.
+            ![LCTweakStateNameKey((NSString *)key)
+                isEqualToString:selfKey] &&
             [LCTweakStateBasenameKey((NSString *)key)
                 isEqualToString:wanted]) {
             if (match) {
@@ -129,8 +163,16 @@ NSArray<NSString *> *LCUpdaterRegistryBasenameKeys(
     }
     NSMutableArray<NSString *> *matches =
         [NSMutableArray array];
+    NSString *selfKey = LCTweakStateNameKey(relativePath);
     for (id key in registry) {
         if ([key isKindOfClass:[NSString class]] &&
+            // Exclude case/NFC variants of this very path:
+            // on a case-insensitive filesystem the "old
+            // location" is this file, so the caller's
+            // old-location-gone check could never pass and
+            // the pair queued as a phantom orphan.
+            ![LCTweakStateNameKey((NSString *)key)
+                isEqualToString:selfKey] &&
             [LCTweakStateBasenameKey((NSString *)key)
                 isEqualToString:wanted]) {
             [matches addObject:(NSString *)key];
@@ -147,8 +189,170 @@ NSString *LCUpdaterOrphanTransferDismissKey(
         LCTweakStateNameKey(relativePath ?: @"")];
 }
 
-static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
-    return value ?: @"";
+/// Identity normalization: the same update target spelled
+/// differently (repo letter case, a pasted github.com URL,
+/// URL host case / default port / fragment / trailing slash
+/// / "%7E" vs "~", asset letter case) is one identity.
+/// Exact comparison read a respelling as a re-point and
+/// cleared installedVersion/SHA/HEAD, producing a phantom
+/// update and a full re-download — while the conflict
+/// policy already normalized the same spellings.
+static NSString *LCTweakStateTrimmed(NSString *value) {
+    return [value stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+}
+
+static NSString *LCTweakStateNormalizedRepo(NSString *repo) {
+    NSString *value = LCTweakStateTrimmed(repo);
+    BOOL wasURL = NO;
+    for (NSString *prefix in @[@"https://www.github.com/",
+                               @"http://www.github.com/",
+                               @"https://github.com/",
+                               @"http://github.com/",
+                               @"www.github.com/",
+                               @"github.com/",
+                               @"git@github.com:"]) {
+        if ([value.lowercaseString hasPrefix:prefix]) {
+            value = [value substringFromIndex:prefix.length];
+            wasURL = YES;
+            break;
+        }
+    }
+    while ([value hasSuffix:@"/"]) {
+        value = [value substringToIndex:value.length - 1];
+    }
+    // ".git" strips only in URL form: a bare "owner/foo.git"
+    // may be a repo literally named foo.git, distinct from
+    // "owner/foo".
+    if (wasURL && [value.lowercaseString hasSuffix:@".git"]) {
+        value = [value substringToIndex:value.length - 4];
+        while ([value hasSuffix:@"/"]) {
+            value = [value substringToIndex:value.length - 1];
+        }
+    }
+    return LCTweakStateNameKey(value);
+}
+
+/// Decodes percent-escapes of unreserved characters
+/// ("%7E" -> "~") and uppercases the hex of the rest.
+/// Reserved bytes stay escaped ("%2F" is not "/").
+static NSString *LCTweakStateNormalizedEscapes(NSString *value) {
+    if (![value containsString:@"%"]) {
+        return value;
+    }
+    NSMutableString *out =
+        [NSMutableString stringWithCapacity:value.length];
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    for (NSUInteger i = 0; i < value.length; i++) {
+        unichar c = [value characterAtIndex:i];
+        if (c == '%' && i + 2 < value.length &&
+            [hex characterIsMember:[value characterAtIndex:i + 1]] &&
+            [hex characterIsMember:[value characterAtIndex:i + 2]]) {
+            unichar hi = [value characterAtIndex:i + 1];
+            unichar lo = [value characterAtIndex:i + 2];
+            unsigned byte = (unsigned)strtoul(
+                [[NSString stringWithFormat:@"%C%C", hi, lo]
+                    UTF8String], NULL, 16);
+            BOOL unreserved =
+                (byte >= 'A' && byte <= 'Z') ||
+                (byte >= 'a' && byte <= 'z') ||
+                (byte >= '0' && byte <= '9') ||
+                byte == '-' || byte == '.' || byte == '_' ||
+                byte == '~';
+            if (unreserved) {
+                [out appendFormat:@"%C", (unichar)byte];
+            } else {
+                [out appendFormat:@"%%%C%C",
+                    (unichar)toupper(hi), (unichar)toupper(lo)];
+            }
+            i += 2;
+        } else {
+            [out appendFormat:@"%C", c];
+        }
+    }
+    return out;
+}
+
+static NSString *LCTweakStateNormalizedURL(NSString *urlString) {
+    NSString *value = LCTweakStateTrimmed(urlString);
+    if (!value.length) {
+        return @"";
+    }
+    NSURLComponents *components =
+        [NSURLComponents componentsWithString:value];
+    if (components.scheme.length && components.host.length) {
+        components.scheme = components.scheme.lowercaseString;
+        components.host = LCTweakStateNameKey(components.host);
+        // Fragment never reaches the server; an explicit
+        // default port names the same endpoint. Query order
+        // stays significant here (unlike the conflict
+        // warning): this identity preserves HEAD baselines,
+        // and a reordered signed query is not proven the
+        // same request.
+        components.fragment = nil;
+        if (!components.query.length) {
+            components.query = nil;
+        }
+        NSInteger defaultPort = 0;
+        if ([components.scheme isEqualToString:@"http"] ||
+            [components.scheme isEqualToString:@"ws"]) {
+            defaultPort = 80;
+        } else if ([components.scheme isEqualToString:@"https"] ||
+                   [components.scheme isEqualToString:@"wss"]) {
+            defaultPort = 443;
+        } else if ([components.scheme isEqualToString:@"ftp"]) {
+            defaultPort = 21;
+        }
+        if (defaultPort &&
+            components.port.integerValue == defaultPort) {
+            components.port = nil;
+        }
+        NSString *path = LCTweakStateNormalizedEscapes(
+            components.percentEncodedPath ?: @"");
+        // Trailing path slashes are spelling, not identity —
+        // but only in the path: stripping the whole string
+        // also ate a query ending in "/" ("?a=b/" vs "?a=b"
+        // are different signed requests).
+        while ([path hasSuffix:@"/"]) {
+            path = [path substringToIndex:path.length - 1];
+        }
+        components.percentEncodedPath = path;
+        if (components.percentEncodedQuery.length) {
+            components.percentEncodedQuery =
+                LCTweakStateNormalizedEscapes(
+                    components.percentEncodedQuery);
+        }
+        NSString *normalized = components.string;
+        if (normalized.length) {
+            return normalized;
+        }
+    }
+    // Unparseable value: strip trailing slashes only from
+    // the part before any query/fragment.
+    NSRange query = [value rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"?#"]];
+    NSString *head = query.location == NSNotFound
+        ? value : [value substringToIndex:query.location];
+    NSString *tail = query.location == NSNotFound
+        ? @"" : [value substringFromIndex:query.location];
+    while ([head hasSuffix:@"/"]) {
+        head = [head substringToIndex:head.length - 1];
+    }
+    return [head stringByAppendingString:tail];
+}
+
+/// The four identity components, normalized. Kind and asset
+/// fold case (asset lookup elsewhere is case-insensitive);
+/// repo and URL normalize as above.
+static NSArray<NSString *> *LCTweakStateIdentityComponents(
+    LCUpdaterTweakSource *source) {
+    return @[
+        LCTweakStateNameKey(LCTweakStateTrimmed(source.kind)),
+        LCTweakStateNormalizedRepo(source.repo),
+        LCTweakStateNormalizedURL(source.urlString),
+        LCTweakStateNameKey(LCTweakStateTrimmed(source.assetName)),
+    ];
 }
 
 @implementation LCUpdaterTweakSource
@@ -232,11 +436,8 @@ static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     // is in-memory only; changing its shape invalidates cached
     // results once, never persisted state.
     NSMutableString *fingerprint = [NSMutableString string];
-    for (NSString *component in @[
-             LCTweakStateNonNilString(self.kind),
-             LCTweakStateNonNilString(self.repo),
-             LCTweakStateNonNilString(self.urlString),
-             LCTweakStateNonNilString(self.assetName)]) {
+    for (NSString *component in
+             LCTweakStateIdentityComponents(self)) {
         [fingerprint appendFormat:@"%lu:%@",
             (unsigned long)component.length, component];
     }
@@ -247,10 +448,8 @@ static NSString *LCTweakStateNonNilString(NSString * _Nullable value) {
     if (!other) {
         return NO;
     }
-    return [LCTweakStateNonNilString(self.kind) isEqualToString:LCTweakStateNonNilString(other.kind)] &&
-           [LCTweakStateNonNilString(self.repo) isEqualToString:LCTweakStateNonNilString(other.repo)] &&
-           [LCTweakStateNonNilString(self.urlString) isEqualToString:LCTweakStateNonNilString(other.urlString)] &&
-           [LCTweakStateNonNilString(self.assetName) isEqualToString:LCTweakStateNonNilString(other.assetName)];
+    return [LCTweakStateIdentityComponents(self)
+        isEqualToArray:LCTweakStateIdentityComponents(other)];
 }
 
 - (void)resetInstalledState {
@@ -1093,6 +1292,77 @@ static BOOL LCTweakRemoveDirectoryContents(int directoryFd,
     return YES;
 }
 
+/// Directory fd a merge-journal rollback should write
+/// into so the backups end up reachable under the old key.
+/// oldDirFd pins the original directory, but if its name
+/// was swapped or removed mid-merge that fd is detached:
+/// rolling back into it stranded the backups in a nameless
+/// directory. When the name still names the original,
+/// dup it; when the name is gone, recreate it; when a
+/// different real directory sits at the name, roll back
+/// into that one (it is where the old key now resolves),
+/// provided its tree has no symlinks. -1 when no safe
+/// reachable target exists (caller leaves the merged set
+/// under the new key instead of stranding it).
+static int LCTweakMergeRollbackTargetFd(int oldParentFd,
+                                        NSString *oldLeaf,
+                                        const struct stat *oldStat,
+                                        int oldDirFd,
+                                        const char *canonicalRoot) {
+    struct stat current;
+    memset(&current, 0, sizeof(current));
+    if (fstatat(oldParentFd, oldLeaf.fileSystemRepresentation,
+                &current, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISDIR(current.st_mode) &&
+            current.st_dev == oldStat->st_dev &&
+            current.st_ino == oldStat->st_ino) {
+            return dup(oldDirFd);
+        }
+        if (!S_ISDIR(current.st_mode)) {
+            return -1;
+        }
+        int swappedFd = openat(oldParentFd,
+            oldLeaf.fileSystemRepresentation,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (swappedFd < 0) {
+            return -1;
+        }
+        struct stat recheck;
+        BOOL safe = LCTweakFDIsWithinRoot(swappedFd,
+                                          canonicalRoot) &&
+            fstatat(oldParentFd,
+                    oldLeaf.fileSystemRepresentation,
+                    &recheck, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISDIR(recheck.st_mode) &&
+            recheck.st_dev == current.st_dev &&
+            recheck.st_ino == current.st_ino &&
+            LCTweakTreeHasNoSymlinks(swappedFd, canonicalRoot, 0);
+        if (!safe) {
+            close(swappedFd);
+            return -1;
+        }
+        return swappedFd;
+    }
+    if (errno != ENOENT) {
+        return -1;
+    }
+    if (mkdirat(oldParentFd, oldLeaf.fileSystemRepresentation,
+                0755) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    int recreatedFd = openat(oldParentFd,
+        oldLeaf.fileSystemRepresentation,
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (recreatedFd < 0 ||
+        !LCTweakFDIsWithinRoot(recreatedFd, canonicalRoot)) {
+        if (recreatedFd >= 0) {
+            close(recreatedFd);
+        }
+        return -1;
+    }
+    return recreatedFd;
+}
+
 BOOL LCUpdaterMoveTweakBackups(NSString *backupsRoot,
                                NSString *oldRelativePath,
                                NSString *newRelativePath,
@@ -1256,11 +1526,21 @@ BOOL LCUpdaterMoveTweakBackups(NSString *backupsRoot,
             // Mid-merge failure: put every already-moved backup
             // back under the old key instead of leaving the set
             // split (the newest name might sit in either half).
-            (void)LCTweakRollbackMergeJournal(mergeJournal, oldDirFd,
-                                              newDirFd, canonicalRoot);
+            // The rollback target is the directory the old key
+            // resolves to now, not just the pinned original:
+            // if the name was swapped/removed mid-merge, the
+            // pinned fd is detached and writing there strands
+            // the backups where no lookup finds them.
+            int rollbackFd = LCTweakMergeRollbackTargetFd(
+                oldParentFd, oldLeaf, &oldStat, oldDirFd,
+                canonicalRoot);
+            if (rollbackFd >= 0) {
+                (void)LCTweakRollbackMergeJournal(
+                    mergeJournal, rollbackFd, newDirFd,
+                    canonicalRoot);
+                close(rollbackFd);
+            }
         }
-        close(oldDirFd);
-        close(newDirFd);
         if (merged) {
             struct stat afterMerge;
             if (LCTweakFDIsWithinRoot(oldParentFd, canonicalRoot) &&
@@ -1271,8 +1551,31 @@ BOOL LCUpdaterMoveTweakBackups(NSString *backupsRoot,
                 afterMerge.st_ino == oldStat.st_ino &&
                 unlinkat(oldParentFd, oldLeaf.fileSystemRepresentation, AT_REMOVEDIR) == 0) {
                 result = YES;
+            } else if (mergeJournal.count) {
+                // Merge landed but the old directory could not
+                // be removed (a file raced into it, or it was
+                // swapped): reporting failure while the backups
+                // sit under the new key splits file (rolled
+                // back by the caller) from backups. Replay the
+                // journal back under the old key, into the
+                // directory that key resolves to now (the
+                // pinned original may be detached after a
+                // swap), so failure leaves the set reachable
+                // where it started. Best-effort: a raced-in
+                // name that collides stays under the new key.
+                int rollbackFd = LCTweakMergeRollbackTargetFd(
+                    oldParentFd, oldLeaf, &oldStat, oldDirFd,
+                    canonicalRoot);
+                if (rollbackFd >= 0) {
+                    (void)LCTweakRollbackMergeJournal(
+                        mergeJournal, rollbackFd, newDirFd,
+                        canonicalRoot);
+                    close(rollbackFd);
+                }
             }
         }
+        close(oldDirFd);
+        close(newDirFd);
         goto cleanup;
     }
 
@@ -1602,6 +1905,8 @@ static BOOL LCTweakNameIsBackupCandidate(NSString *name) {
     // "...evil.dylib") is not a backup: counting it let a
     // planted future-dated file shadow every real backup
     // as "latest" for rollback.
+    int year = [[name substringWithRange:NSMakeRange(0, 4)]
+        intValue];
     int month = [[name substringWithRange:NSMakeRange(4, 2)]
         intValue];
     int day = [[name substringWithRange:NSMakeRange(6, 2)]
@@ -1612,8 +1917,20 @@ static BOOL LCTweakNameIsBackupCandidate(NSString *name) {
         intValue];
     int second = [[name substringWithRange:NSMakeRange(13, 2)]
         intValue];
-    if (month < 1 || month > 12 || day < 1 || day > 31 ||
+    if (month < 1 || month > 12 || day < 1 ||
         hour > 23 || minute > 59 || second > 60) {
+        return NO;
+    }
+    // Real calendar date: Feb 31 / Apr 31 sort as plausible
+    // stamps but no writer produces them.
+    static const int daysInMonth[12] = {
+        31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int maxDay = daysInMonth[month - 1];
+    if (month == 2 &&
+        ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0)) {
+        maxDay = 29;
+    }
+    if (day > maxDay) {
         return NO;
     }
     const char *entryName = name.fileSystemRepresentation;
@@ -1675,6 +1992,8 @@ static NSArray<NSString *> *LCTweakBackupCandidateNames(
     return candidates;
 }
 
+static BOOL LCTweakBackupNameIsFutureDated(NSString *name);
+
 static BOOL LCTweakPruneBackupDirectoryExempting(
                                         int directoryFd,
                                         const char *canonicalRoot,
@@ -1697,12 +2016,29 @@ static BOOL LCTweakPruneBackupDirectoryExempting(
     // keepCount but is never the one removed: with
     // future-dated backups sorting newer than it, plain
     // keep-newest deleted the backup that was just created.
-    // Remove the oldest non-exempt names instead.
+    // Future-dated names are removed first, then the oldest
+    // real ones: a planted 2099 stamp used to occupy a
+    // keepCount slot forever while real backups rotated
+    // out under it (latest-selection already ignores it).
+    // When every candidate is future-dated (skewed clock),
+    // this still removes the oldest and keeps the newest.
+    NSMutableArray<NSString *> *removalOrder =
+        [NSMutableArray array];
+    for (NSString *name in sorted) {
+        if (LCTweakBackupNameIsFutureDated(name)) {
+            [removalOrder addObject:name];
+        }
+    }
+    for (NSString *name in sorted) {
+        if (!LCTweakBackupNameIsFutureDated(name)) {
+            [removalOrder addObject:name];
+        }
+    }
     NSUInteger removeCount = sorted.count - keepCount;
     NSUInteger removed = 0;
-    for (NSUInteger i = 0; i < sorted.count && removed < removeCount;
-         i++) {
-        NSString *name = sorted[i];
+    for (NSUInteger i = 0; i < removalOrder.count &&
+         removed < removeCount; i++) {
+        NSString *name = removalOrder[i];
         if (exemptName.length &&
             [name isEqualToString:exemptName]) {
             continue;
@@ -1737,6 +2073,33 @@ static BOOL LCTweakPruneBackupDirectory(int directoryFd,
                                                 keepCount, nil);
 }
 
+/// YES when a candidate stamp is future-dated beyond 48h
+/// (timezone travel / clock-skew grace; stamps are local
+/// time). Future candidates stay prunable candidates —
+/// a skewed-clock backup is still a real backup — but
+/// they must not shadow real backups as "latest".
+static BOOL LCTweakBackupNameIsFutureDated(NSString *name) {
+    struct tm stampTime;
+    memset(&stampTime, 0, sizeof(stampTime));
+    stampTime.tm_year =
+        [[name substringWithRange:NSMakeRange(0, 4)] intValue] - 1900;
+    stampTime.tm_mon =
+        [[name substringWithRange:NSMakeRange(4, 2)] intValue] - 1;
+    stampTime.tm_mday =
+        [[name substringWithRange:NSMakeRange(6, 2)] intValue];
+    stampTime.tm_hour =
+        [[name substringWithRange:NSMakeRange(9, 2)] intValue];
+    stampTime.tm_min =
+        [[name substringWithRange:NSMakeRange(11, 2)] intValue];
+    int second =
+        [[name substringWithRange:NSMakeRange(13, 2)] intValue];
+    stampTime.tm_sec = second > 59 ? 59 : second;
+    stampTime.tm_isdst = -1;
+    time_t stampEpoch = mktime(&stampTime);
+    return stampEpoch != (time_t)-1 &&
+        stampEpoch > time(NULL) + 48 * 60 * 60;
+}
+
 static NSString *LCTweakNewestBackupName(int directoryFd,
                                          struct stat *outExpectedStat) {
     BOOL scanOK = NO;
@@ -1744,12 +2107,35 @@ static NSString *LCTweakNewestBackupName(int directoryFd,
     if (!scanOK || !all || all.count == 0) {
         return nil;
     }
+    // Newest non-future candidate wins: one planted 2099
+    // stamp otherwise becomes "latest" forever and rollback
+    // restores it over every real backup. When every
+    // candidate is future-dated (device clock was skewed
+    // when they were written), the newest still wins rather
+    // than reporting no backup at all.
+    NSString *newestUsable = nil;
+    for (NSString *name in all.reverseObjectEnumerator) {
+        if (!LCTweakBackupNameIsFutureDated(name)) {
+            newestUsable = name;
+            break;
+        }
+    }
     // Fail closed (SEC-6): if the newest candidate is a
     // symlink/FIFO/other non-regular entry, report no
     // usable backup instead of silently falling back to
     // an older one — a planted entry must not redirect
-    // or mask rollback state.
-    NSString *candidate = all.lastObject;
+    // or mask rollback state. A future-dated symlink is
+    // still the newest entry: skipping it for the newest
+    // usable real backup bypassed the fail-closed rule.
+    struct stat newestStat;
+    memset(&newestStat, 0, sizeof(newestStat));
+    if (fstatat(directoryFd,
+                all.lastObject.fileSystemRepresentation,
+                &newestStat, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(newestStat.st_mode)) {
+        return nil;
+    }
+    NSString *candidate = newestUsable ?: all.lastObject;
     struct stat entryStat;
     memset(&entryStat, 0, sizeof(entryStat));
     if (fstatat(directoryFd,
@@ -1788,6 +2174,36 @@ LCTweakBackupInUseCounts(void) {
     return counts;
 }
 
+/// First-seen on-disk spelling per normalized in-use key, so
+/// LCUpdaterTweakBackupInUseDirectories keeps returning real
+/// paths while matching itself is spelling-insensitive.
+static NSMutableDictionary<NSString *, NSString *> *
+LCTweakBackupInUseSpellings(void) {
+    static NSMutableDictionary<NSString *, NSString *> *spellings;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        spellings = [NSMutableDictionary dictionary];
+    });
+    return spellings;
+}
+
+/// In-use comparison key: standardized, "/private/var" and
+/// "/private/tmp" folded, canonically composed, lowercased.
+/// Marks are built from the backup key's spelling while
+/// storage cleanup enumerates the directory's on-disk
+/// spelling; after a case-only rename those differed and
+/// cleanup no longer recognised the directory as in use.
+static NSString *LCTweakBackupInUseKey(NSString *path) {
+    NSString *standard = path.stringByStandardizingPath;
+    if ([standard hasPrefix:@"/private/var/"]) {
+        standard = [standard substringFromIndex:@"/private".length];
+    } else if ([standard hasPrefix:@"/private/tmp/"]) {
+        standard = [standard substringFromIndex:@"/private".length];
+    }
+    return [[standard precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+
 static NSString *LCTweakBackupDirectoryForUse(NSString *backupsRoot,
                                               NSString *relativePath) {
     NSString *key = LCUpdaterTweakBackupKey(relativePath, NO);
@@ -1805,10 +2221,16 @@ void LCUpdaterTweakBackupMarkInUse(NSString *backupsRoot,
     if (!directory.length) {
         return;
     }
+    NSString *key = LCTweakBackupInUseKey(directory);
     NSMutableDictionary<NSString *, NSNumber *> *counts =
         LCTweakBackupInUseCounts();
+    NSMutableDictionary<NSString *, NSString *> *spellings =
+        LCTweakBackupInUseSpellings();
     @synchronized (counts) {
-        counts[directory] = @(counts[directory].integerValue + 1);
+        counts[key] = @(counts[key].integerValue + 1);
+        if (!spellings[key]) {
+            spellings[key] = directory;
+        }
     }
 }
 
@@ -1819,23 +2241,28 @@ BOOL LCUpdaterTweakBackupUnmarkInUse(NSString *backupsRoot,
     if (!directory.length) {
         return NO;
     }
+    NSString *key = LCTweakBackupInUseKey(directory);
     NSMutableDictionary<NSString *, NSNumber *> *counts =
         LCTweakBackupInUseCounts();
+    NSMutableDictionary<NSString *, NSString *> *spellings =
+        LCTweakBackupInUseSpellings();
     @synchronized (counts) {
-        NSInteger current = counts[directory].integerValue;
+        NSInteger current = counts[key].integerValue;
         if (current <= 0) {
             // B10: underflow diagnostic — an unmark without a
             // matching mark means a begin/end pair is unbalanced
             // somewhere; log it instead of silently absorbing.
             NSLog(@"LCAppUpdater: backup in-use underflow for %@ "
                   @"(unmark without mark)", relativePath ?: @"?");
-            [counts removeObjectForKey:directory];
+            [counts removeObjectForKey:key];
+            [spellings removeObjectForKey:key];
             return NO;
         }
         if (current == 1) {
-            [counts removeObjectForKey:directory];
+            [counts removeObjectForKey:key];
+            [spellings removeObjectForKey:key];
         } else {
-            counts[directory] = @(current - 1);
+            counts[key] = @(current - 1);
         }
         return YES;
     }
@@ -1844,22 +2271,60 @@ BOOL LCUpdaterTweakBackupUnmarkInUse(NSString *backupsRoot,
 NSSet<NSString *> *LCUpdaterTweakBackupInUseDirectories(void) {
     NSMutableDictionary<NSString *, NSNumber *> *counts =
         LCTweakBackupInUseCounts();
+    NSMutableDictionary<NSString *, NSString *> *spellings =
+        LCTweakBackupInUseSpellings();
+    NSMutableSet<NSString *> *directories = [NSMutableSet set];
     @synchronized (counts) {
-        return [NSSet setWithArray:counts.allKeys];
+        for (NSString *key in counts) {
+            [directories addObject:spellings[key] ?: key];
+        }
     }
+    // The storage scan compares these against paths it
+    // enumerates from disk, spelling-sensitively. The
+    // first-seen spelling can differ from the on-disk one
+    // ("/private/var" vs "/var", case-only rename since the
+    // mark), and then an in-use backup directory read as
+    // cleanable. Add the resolved on-disk spelling and the
+    // /private-flipped variant of each; the scan matches
+    // whichever spelling it enumerates.
+    NSMutableSet<NSString *> *variants =
+        [NSMutableSet setWithSet:directories];
+    for (NSString *directory in directories) {
+        char resolved[PATH_MAX];
+        if (realpath(directory.fileSystemRepresentation,
+                     resolved)) {
+            [variants addObject:
+                [NSString stringWithUTF8String:resolved]];
+        }
+        for (NSString *base in [variants copy]) {
+            if ([base hasPrefix:@"/private/var/"] ||
+                [base hasPrefix:@"/private/tmp/"]) {
+                [variants addObject:
+                    [base substringFromIndex:@"/private".length]];
+            } else if ([base hasPrefix:@"/var/"] ||
+                       [base hasPrefix:@"/tmp/"]) {
+                [variants addObject:
+                    [@"/private" stringByAppendingString:base]];
+            }
+        }
+    }
+    return [variants copy];
 }
 
 BOOL LCUpdaterTweakBackupPathIsInUse(NSString *path) {
     if (!path.length) {
         return NO;
     }
-    NSString *standard = path.stringByStandardizingPath;
-    for (NSString *directory in
-         LCUpdaterTweakBackupInUseDirectories()) {
-        if ([standard isEqualToString:directory] ||
-            [standard hasPrefix:
-                [directory stringByAppendingString:@"/"]]) {
-            return YES;
+    NSString *key = LCTweakBackupInUseKey(path);
+    NSMutableDictionary<NSString *, NSNumber *> *counts =
+        LCTweakBackupInUseCounts();
+    @synchronized (counts) {
+        for (NSString *directoryKey in counts) {
+            if ([key isEqualToString:directoryKey] ||
+                [key hasPrefix:
+                    [directoryKey stringByAppendingString:@"/"]]) {
+                return YES;
+            }
         }
     }
     return NO;
@@ -1999,6 +2464,14 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
             break;
         }
     }
+    if (copied && !LCTweakFsyncFd(targetFd)) {
+        // Durability before success (and before pruning the
+        // older backups): close alone left the newest backup
+        // possibly truncated after power loss, with the
+        // older ones already pruned. AtomicCopyFile already
+        // fsyncs; this path did not.
+        copied = NO;
+    }
     if (close(targetFd) != 0) {
         // A delayed write error surfacing at close must not
         // leave a truncated backup reported as created.
@@ -2036,10 +2509,17 @@ BOOL LCUpdaterTweakCreateBackup(NSString *backupsRoot,
     if (keepCount == 0) {
         keepCount = 1;
     }
-    // Pruning is best-effort: the new backup was created safely even if an
-    // older entry cannot be removed.
-    (void)LCTweakPruneBackupDirectoryExempting(dirFd, canonicalRoot,
-                                              keepCount, candidateName);
+    // The directory entry must be durable before older
+    // backups are pruned, or power loss can drop the new
+    // entry after the old ones are gone. If the directory
+    // fsync fails, keep the older backups (skip pruning);
+    // the new backup itself is already fsynced.
+    if (LCTweakFsyncFd(dirFd)) {
+        // Pruning is best-effort: the new backup was created
+        // safely even if an older entry cannot be removed.
+        (void)LCTweakPruneBackupDirectoryExempting(dirFd, canonicalRoot,
+                                                  keepCount, candidateName);
+    }
     if (outFileName) {
         *outFileName = [candidateName copy];
     }

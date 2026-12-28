@@ -176,6 +176,130 @@ int main(void) {
               "tombstone gone after clear");
         [[NSFileManager defaultManager]
             removeItemAtPath:tmpRoot error:nil];
+        // M2: only the legacy root copy migrates; a global/
+        // or per-app copy must not be copied into UIAddOns
+        // (host would load the plugin twice).
+        CHECK(LCUpdaterUIAddOnsMigrationDecision(
+                  [root stringByAppendingPathComponent:
+                      @"global/LCAppUpdater.dylib"],
+                  root, NO, NO, NO, NO, NO, NO) ==
+              LCUpdaterUIAddOnsMigrationSkipNotLegacyRoot,
+              "global self does not migrate");
+        CHECK(LCUpdaterUIAddOnsMigrationDecision(
+                  [root stringByAppendingPathComponent:
+                      @"SomeApp/LCAppUpdater.dylib"],
+                  root, NO, NO, NO, NO, NO, NO) ==
+              LCUpdaterUIAddOnsMigrationSkipNotLegacyRoot,
+              "per-app self does not migrate");
+        // M3: lowercase uiaddons is the same directory;
+        // sibling contract refuses fake roots.
+        CHECK(LCUpdaterPathIsInUIAddOns(
+                  [root stringByAppendingPathComponent:
+                      @"uiaddons/LCAppUpdater.dylib"], root),
+              "lowercase uiaddons recognised");
+        CHECK([LCUpdaterUIAddOnsSiblingPath(
+                   [root stringByAppendingPathComponent:
+                       @"uiaddons/LCAppUpdater.dylib"], root)
+                  isEqualToString:legacy],
+              "sibling lowercase UIAddOns to root");
+        CHECK(LCUpdaterUIAddOnsSiblingPath(
+                  [root stringByAppendingPathComponent:
+                      @"global/LCAppUpdater.dylib"], root) == nil,
+              "global destination has no sibling");
+        CHECK(LCUpdaterUIAddOnsSiblingPath(
+                  [root stringByAppendingPathComponent:
+                      @"global/LCAppUpdater.dylib"],
+                  [root stringByAppendingPathComponent:
+                      @"global"]) == nil,
+              "fake root from global parent refused");
+        CHECK(LCUpdaterUIAddOnsSiblingPath(
+                  [root stringByAppendingPathComponent:
+                      @"SomeApp/LCAppUpdater.dylib"],
+                  [root stringByAppendingPathComponent:
+                      @"SomeApp"]) == nil,
+              "fake root from folder parent refused");
+        // Fake root derived from the UIAddOns parent is
+        // unambiguous (parent of uiaddons/ is the Tweaks
+        // root): sibling recovers the legacy root copy
+        // instead of silently skipping the sync.
+        CHECK([LCUpdaterUIAddOnsSiblingPath(
+                  [root stringByAppendingPathComponent:
+                      @"uiaddons/LCAppUpdater.dylib"],
+                  [root stringByAppendingPathComponent:
+                      @"uiaddons"]) isEqualToString:legacy],
+              "fake root from uiaddons parent recovers legacy");
+        CHECK([LCUpdaterUIAddOnsSiblingPath(
+                  [root stringByAppendingPathComponent:
+                      @"UIAddOns/LCAppUpdater.dylib"],
+                  [root stringByAppendingPathComponent:
+                      @"UIAddOns"]) isEqualToString:legacy],
+              "fake root from UIAddOns parent recovers legacy");
+        // Global copy beside root: migration must not
+        // create a third (double-loading) copy.
+        CHECK(LCUpdaterUIAddOnsMigrationDecisionWithGlobalCopy(
+                  legacy, root, NO, NO, NO, NO, NO, NO, YES) ==
+              LCUpdaterUIAddOnsMigrationSkipGlobalCopyExists,
+              "global copy blocks root migration");
+        CHECK(LCUpdaterUIAddOnsMigrationDecisionWithGlobalCopy(
+                  legacy, root, NO, YES, NO, NO, NO, NO, YES) ==
+              LCUpdaterUIAddOnsMigrationCopy,
+              "global copy with existing target still updates");
+        CHECK(LCUpdaterUIAddOnsMigrationDecisionWithGlobalCopy(
+                  legacy, root, NO, NO, NO, NO, NO, NO, NO) ==
+              LCUpdaterUIAddOnsMigrationCopy,
+              "no global copy migrates");
+        // m9: symlinked UIAddOns directory is never written
+        // through (tombstone or atomic copy).
+        NSString *linkRoot = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"lclink-%@",
+                    NSUUID.UUID.UUIDString]];
+        NSString *linkTweaks = [linkRoot
+            stringByAppendingPathComponent:@"Tweaks"];
+        NSString *outside = [linkRoot
+            stringByAppendingPathComponent:@"Outside"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:linkTweaks
+      withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createDirectoryAtPath:outside
+      withIntermediateDirectories:YES attributes:nil error:nil];
+        [fm createSymbolicLinkAtPath:
+                [linkTweaks stringByAppendingPathComponent:
+                    @"UIAddOns"]
+                 withDestinationPath:outside error:nil];
+        CHECK(!LCUpdaterUIAddOnsWriteTombstone(linkTweaks),
+              "tombstone refuses symlinked UIAddOns dir");
+        CHECK(![fm fileExistsAtPath:
+                   [outside stringByAppendingPathComponent:
+                       @".lcappupdater-removed"]],
+              "no tombstone written outside root");
+        CHECK(!LCUpdaterUIAddOnsTombstoneExists(linkTweaks),
+              "tombstone exists refuses symlinked dir");
+        NSString *copySource = [linkRoot
+            stringByAppendingPathComponent:@"Source.dylib"];
+        [@"bytes" writeToFile:copySource atomically:YES
+                     encoding:NSUTF8StringEncoding error:nil];
+        CHECK(!LCUpdaterAtomicCopyFile(copySource,
+                  [[linkTweaks stringByAppendingPathComponent:
+                      @"UIAddOns"]
+                      stringByAppendingPathComponent:
+                          @"LCAppUpdater.dylib"]),
+              "atomic copy refuses symlinked destination dir");
+        CHECK(![fm fileExistsAtPath:
+                   [outside stringByAppendingPathComponent:
+                       @"LCAppUpdater.dylib"]],
+              "no copy written outside root");
+        // Atomic copy happy path still lands byte-identical.
+        NSString *copyDest = [linkRoot
+            stringByAppendingPathComponent:@"Dest.dylib"];
+        CHECK(LCUpdaterAtomicCopyFile(copySource, copyDest) &&
+              [[NSString stringWithContentsOfFile:copyDest
+                                          encoding:NSUTF8StringEncoding
+                                             error:nil]
+                  isEqualToString:@"bytes"],
+              "atomic copy happy path");
+        [fm removeItemAtPath:linkRoot error:nil];
+
     }
     return failures ? 1 : 0;
 }

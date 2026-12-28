@@ -20,6 +20,14 @@ static int LCExpect(BOOL condition, const char *name) {
 @property (nonatomic, copy) NSString *containerFolderName;
 @property (nonatomic, assign) BOOL isHidden;
 @end
+
+/// Host model exposing hidden as a plain int.
+@interface LCIntHiddenHostApp : NSObject
+@property (nonatomic, copy) NSString *bundleIdentifier;
+@property (nonatomic, assign) int hidden;
+@end
+@implementation LCIntHiddenHostApp
+@end
 @implementation LCFakeHostApp
 @end
 
@@ -128,11 +136,84 @@ int main(void) {
             "match by standardized path");
         LCUpdaterHostAppRecord *byFolder =
             [[LCUpdaterHostAppRecord alloc] init];
-        byFolder.containerFolder = @"B";
+        byFolder.containerFolder = @"B.app";
+        // Exact container name alone is clone-ambiguous
+        // (private/shared clones share it): without a
+        // corroborating bundle identifier it must not
+        // claim the first clone.
+        failures += LCExpect(
+            !LCUpdaterHostRecordMatchesInstalled(
+                byFolder, nil, @"B.app", nil),
+            "exact container name alone does not match");
+        byFolder.bundleIdentifier = @"com.example.b";
         failures += LCExpect(
             LCUpdaterHostRecordMatchesInstalled(
+                byFolder, @"com.example.b", @"B.app", nil),
+            "exact container name with bundle id matches");
+        byFolder.bundleIdentifier = nil;
+        // Bare container name alone is clone-ambiguous: it
+        // needs a corroborating bundle identifier.
+        byFolder.containerFolder = @"B";
+        failures += LCExpect(
+            !LCUpdaterHostRecordMatchesInstalled(
                 byFolder, nil, @"B.app", nil),
-            "match by container folder bare name");
+            "bare container name alone does not match");
+        byFolder.bundleIdentifier = @"com.example.b";
+        failures += LCExpect(
+            LCUpdaterHostRecordMatchesInstalled(
+                byFolder, @"com.example.b", @"B.app", nil),
+            "bare container name with bundle id matches");
+        failures += LCExpect(
+            !LCUpdaterHostRecordMatchesInstalled(
+                byFolder, @"com.example.other", @"B.app", nil),
+            "differing bundle id never matches");
+        // Known-but-different bundle paths are different
+        // clones; container name must not override.
+        LCUpdaterHostAppRecord *clone =
+            [[LCUpdaterHostAppRecord alloc] init];
+        clone.bundleIdentifier = @"com.example.b";
+        clone.containerFolder = @"B.app";
+        clone.bundlePath = @"/tmp/Shared/B.app";
+        failures += LCExpect(
+            !LCUpdaterHostRecordMatchesInstalled(
+                clone, @"com.example.b", @"B.app",
+                @"/tmp/Private/B.app"),
+            "different bundle path is a different clone");
+        clone.bundlePath = @"/private/var/Applications/B.app";
+        failures += LCExpect(
+            LCUpdaterHostRecordMatchesInstalled(
+                clone, @"com.example.b", @"B.app",
+                @"/var/Applications/B.app"),
+            "private-var path spelling matches");
+        // int-typed hidden getter is read, not defaulted.
+        LCIntHiddenHostApp *intHidden =
+            [[LCIntHiddenHostApp alloc] init];
+        intHidden.bundleIdentifier = @"com.example.int";
+        intHidden.hidden = 1;
+        NSArray *intRecords = LCUpdaterHostAppRecordsFromValue(
+            @[intHidden], NO, nil);
+        failures += LCExpect(
+            intRecords.count == 1 &&
+            [(LCUpdaterHostAppRecord *)intRecords.firstObject hidden] &&
+            [(LCUpdaterHostAppRecord *)intRecords.firstObject
+                hasHiddenValue],
+            "int hidden getter parsed");
+        // Truncation past 2000 is counted in stats.
+        NSMutableArray *many = [NSMutableArray array];
+        for (NSUInteger i = 0; i < 2001; i++) {
+            [many addObject:@{@"bundleIdentifier":
+                [NSString stringWithFormat:@"com.example.%lu",
+                    (unsigned long)i]}];
+        }
+        NSMutableDictionary *manyStats =
+            [NSMutableDictionary dictionary];
+        NSArray *manyRecords = LCUpdaterHostAppRecordsFromValue(
+            many, NO, manyStats);
+        failures += LCExpect(
+            manyRecords.count == 2000 &&
+            [manyStats[@"truncated"] integerValue] == 1 &&
+            [manyStats[@"count"] integerValue] == 2001,
+            "truncation counted in stats");
         LCUpdaterHostAppRecord *byBundleOnly =
             [[LCUpdaterHostAppRecord alloc] init];
         byBundleOnly.bundleIdentifier = @"com.example.b";

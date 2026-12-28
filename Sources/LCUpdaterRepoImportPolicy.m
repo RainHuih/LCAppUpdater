@@ -77,11 +77,19 @@ NSArray<NSString *> *LCUpdaterTweakAssetNamesInReleases(NSArray *releases) {
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     LCRepoImportVisitAssetNames(releases,
         ^(NSString *name, NSString *lowercaseName) {
+            // Dedupe on canonical composition + case: NFC
+            // and NFD spellings of one asset name are one
+            // file on APFS, and listing both put twin rows
+            // in the picker whose binding then matched only
+            // one spelling exactly.
+            NSString *key = [[name
+                precomposedStringWithCanonicalMapping]
+                lowercaseString] ?: lowercaseName;
             if (!LCRepoImportIsTweakName(lowercaseName) ||
-                [seen containsObject:lowercaseName]) {
+                [seen containsObject:key]) {
                 return;
             }
-            [seen addObject:lowercaseName];
+            [seen addObject:key];
             [names addObject:name];
         });
     return names;
@@ -153,8 +161,16 @@ NSInteger LCUpdaterDebBoundTargetIndex(
     NSUInteger unmatchedCount = 0;
     for (NSUInteger i = 0; i < extractedNames.count; i++) {
         NSString *name = LCRepoImportSafeString(extractedNames[i]);
-        if ([name caseInsensitiveCompare:boundDisplayName] ==
-                NSOrderedSame) {
+        // Compose canonically before comparing: an NFD
+        // extracted name and its NFC bound spelling are one
+        // file, and missing the match fell through to the
+        // ambiguous (-2) refusal.
+        if (name.length &&
+            [[name precomposedStringWithCanonicalMapping]
+                caseInsensitiveCompare:
+                    [boundDisplayName
+                        precomposedStringWithCanonicalMapping]
+                        ?: boundDisplayName] == NSOrderedSame) {
             return (NSInteger)i;
         }
         // Internal NSNumber array; still whitelist the class.

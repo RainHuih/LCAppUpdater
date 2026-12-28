@@ -2,10 +2,13 @@
 // (Foundation only).
 //
 // Before a tweak is enabled, warn when it would collide with an
-// already-enabled tweak in an overlapping scope: a global tweak
-// (Tweaks root) is injected everywhere, so it overlaps every
-// scope; a folder tweak overlaps its own folder plus the global
-// scope. Two collisions are detected:
+// already-enabled tweak in an overlapping scope. The scope
+// model follows the host shape: on new LC a direct global/
+// tweak is injected everywhere, a direct UIAddOns/ tweak loads
+// in the host only, and a Tweaks-root stray loads nowhere; on
+// old LC the root is the everywhere scope and global//UIAddOns
+// are ordinary folders. A folder tweak overlaps its own folder
+// plus the everywhere scope. Two collisions are detected:
 //   (a) same display name (case-insensitive, ".disabled"
 //       stripped) — the same tweak would be injected twice;
 //   (b) same update-source identity (kind + repo/URL) bound to
@@ -40,6 +43,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakConflictKind) {
 @property (nonatomic, copy, nullable) NSString *sourceAssetName;
 /// Source is a .deb package: its sibling dylibs share one binding.
 @property (nonatomic, assign) BOOL sourceIsDebPackage;
+/// Member file name inside the .deb this tweak came from, when
+/// known. Two deb-bound tweaks naming the same member are one
+/// tweak twice, however they were renamed on disk; different
+/// members are legitimate siblings. Nil = unknown (the stored
+/// binding does not record it yet), which keeps the legacy
+/// same-folder sibling suppression.
+@property (nonatomic, copy, nullable) NSString *sourceMemberName;
 + (instancetype)descriptorWithRelativePath:(NSString *)relativePath
                                displayName:(NSString *)displayName
                                  isEnabled:(BOOL)isEnabled
@@ -59,11 +69,15 @@ typedef NS_ENUM(NSInteger, LCUpdaterTweakConflictKind) {
 @end
 
 /// Normalized update-source base identity (kind + repo/URL).
-/// Same-source also compares sourceAssetName (see descriptor). GitHub repos compare
-/// case-insensitively with any github.com prefix / ".git" suffix
-/// stripped; URLs compare with scheme and host lowercased, the
-/// fragment and an explicit default port (:443 https, :80 http)
-/// dropped, and percent-escape hex uppercased.
+/// Same-source also compares sourceAssetName (see descriptor):
+/// both unspecified match, exactly one unspecified does not
+/// (an unspecified asset is not proof of the same asset).
+/// GitHub repos compare case-insensitively with any github.com
+/// prefix / ".git" suffix stripped; URLs compare with scheme
+/// and host lowercased, the fragment and an explicit default
+/// port (:443 https, :80 http) dropped, percent-escapes of
+/// unreserved characters decoded ("%7E" = "~"), other escape
+/// hex uppercased, and query items sorted.
 /// Returns nil when kind or its repo/URL is empty.
 NSString * _Nullable LCUpdaterTweakConflictSourceIdentity(
     NSString * _Nullable kind, NSString * _Nullable repo,
@@ -75,8 +89,22 @@ NSString * _Nullable LCUpdaterTweakConflictSourceIdentity(
 NSString *LCUpdaterTweakConflictNormalizedName(NSString * _Nullable displayName);
 
 /// Whether two tweak relative paths can be injected into the
-/// same process: either is global (no folder), or both live in
-/// the same folder (case-insensitive).
+/// same process on a host with the given shape. New host
+/// (LiveContainer 3.8.17+): directly in global/ injects
+/// everywhere, directly in UIAddOns/ is host-only, and a
+/// Tweaks-root stray is not loaded at all (it overlaps
+/// nothing — warning on it was a false positive for every
+/// same-named copy). Old host: the Tweaks root injects
+/// everywhere and global//UIAddOns are ordinary folders.
+/// Nested paths below global/ or UIAddOns/ are ordinary
+/// folder scope either way: the host loads those folders
+/// non-recursively. Malformed paths (empty leaf, trailing
+/// slash) overlap nothing.
+BOOL LCUpdaterTweakConflictScopesOverlapForHost(
+    NSString *relativePathA, NSString *relativePathB,
+    BOOL newHost);
+/// Same, probing the running host (LCUITweakHelper tab API,
+/// the same signal the tweak manager uses for global/).
 BOOL LCUpdaterTweakConflictScopesOverlap(NSString *relativePathA,
                                          NSString *relativePathB);
 
@@ -89,5 +117,13 @@ BOOL LCUpdaterTweakConflictScopesOverlap(NSString *relativePathA,
 NSArray<LCUpdaterTweakConflict *> *LCUpdaterTweakConflictsForCandidates(
     NSArray<LCUpdaterTweakConflictDescriptor *> *candidates,
     NSArray<LCUpdaterTweakConflictDescriptor *> *all);
+/// Same with an explicit host shape (see
+/// LCUpdaterTweakConflictScopesOverlapForHost); the plain
+/// entry probes the running host.
+NSArray<LCUpdaterTweakConflict *> *
+LCUpdaterTweakConflictsForCandidatesForHost(
+    NSArray<LCUpdaterTweakConflictDescriptor *> *candidates,
+    NSArray<LCUpdaterTweakConflictDescriptor *> *all,
+    BOOL newHost);
 
 NS_ASSUME_NONNULL_END

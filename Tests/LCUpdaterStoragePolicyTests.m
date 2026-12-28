@@ -100,6 +100,23 @@ int main(void) {
                   .isProtected,
               "storage exemption protection bits");
 
+        // Path identity folds case and NFC/NFD: the same
+        // file listed under two spellings, one protected,
+        // is never eligible under the other spelling.
+        {
+            NSArray *spellingVariants = @[
+                Item(@"/archives/Caf\u00e9.ipa", 100, 900000,
+                     @"com.example.app", @"1.0",
+                     LCUpdaterStorageProtectionNone),
+                Item(@"/archives/cafe\u0301.ipa", 100, 900000,
+                     @"com.example.app", @"1.0",
+                     LCUpdaterStorageProtectionPreUpdateBackup),
+            ];
+            CHECK(LCUpdaterStorageEligibleItems(
+                      spellingVariants).count == 0,
+                  "storage path identity folds case and NFC/NFD");
+        }
+
         // --- Category summary: protected excluded from eligible.
         NSArray<LCUpdaterStorageItem *> *archives = @[
             Item(@"/a/one.ipa", 100, 10, @"com.a", @"1.0",

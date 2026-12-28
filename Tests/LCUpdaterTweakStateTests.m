@@ -231,6 +231,36 @@ int main(void) {
                          !LCUpdaterTweakAutoMatchShouldRecordRemoteSHA(@"old-sha", @""),
                          @"auto-match preserves a known installed payload when remote differs");
 
+    // Equivalent spellings are one identity (repo case,
+    // pasted URL, host case/default port/fragment/trailing
+    // slash, %7E, asset case): no phantom re-point.
+    failures += LCExpect(
+        [LCMakeSource(@"github", @"Owner/Repo", nil, @"Foo.dylib")
+            hasSameIdentityAsSource:
+                LCMakeSource(@"GitHub",
+                    @"https://github.com/owner/repo.git/",
+                    nil, @"foo.DYLIB")] &&
+        [LCMakeSource(@"direct", nil,
+            @"HTTPS://Example.COM:443/%7Euser/Foo.dylib#frag", nil)
+            hasSameIdentityAsSource:
+                LCMakeSource(@"direct", nil,
+                    @"https://example.com/~user/Foo.dylib/", nil)] &&
+        ![LCMakeSource(@"github", @"owner/foo.git", nil, nil)
+            hasSameIdentityAsSource:
+                LCMakeSource(@"github", @"owner/foo", nil, nil)] &&
+        ![LCMakeSource(@"direct", nil,
+            @"https://example.com:8443/Foo.dylib", nil)
+            hasSameIdentityAsSource:
+                LCMakeSource(@"direct", nil,
+                    @"https://example.com/Foo.dylib", nil)],
+        @"identity folds equivalent spellings only");
+    LCUpdaterTweakSource *respelled =
+        LCMakeSource(@"github", @"OWNER/REPO", nil, nil);
+    failures += LCExpect(
+        LCUpdaterPrepareTweakSourceForSave(respelled, existing) &&
+        [respelled.installedVersion isEqualToString:@"2.0.0"],
+        @"respelled repo preserves installed state");
+
     failures += LCExpect([LCUpdaterTweakBackupKey(@"Foo.dylib.disabled", NO) isEqualToString:@"Foo.dylib"] &&
                          [LCUpdaterTweakBackupKey(@"App/Foo.dylib.disabled", NO) isEqualToString:@"App/Foo.dylib"] &&
                          [LCUpdaterTweakBackupKey(@"Foo.DYLIB.disabled", NO) isEqualToString:@"Foo.DYLIB"],
@@ -897,6 +927,19 @@ int main(void) {
         !LCUpdaterTweakBackupUnmarkInUse(tempRoot, @"NeverMarked.dylib"),
         @"B10 backup in-use underflow is reported");
 
+    // In-use matching folds case: a case-only rename does
+    // not drop storage-cleanup protection.
+    LCUpdaterTweakBackupMarkInUse(tempRoot, @"CaseMark.dylib");
+    failures += LCExpect(
+        LCUpdaterTweakBackupPathIsInUse(
+            [tempRoot stringByAppendingPathComponent:
+                @"casemark.DYLIB/20260101-010000.dylib"]) &&
+        LCUpdaterTweakBackupUnmarkInUse(tempRoot, @"CASEMARK.dylib") &&
+        !LCUpdaterTweakBackupPathIsInUse(
+            [tempRoot stringByAppendingPathComponent:
+                @"CaseMark.dylib"]),
+        @"backup in-use matching folds case");
+
     // NFC/NFD twins are one file on APFS: registry lookup
     // and backup keys must fold normalization, not just case.
     failures += LCExpect(
@@ -910,6 +953,24 @@ int main(void) {
             isEqualToString:
                 LCUpdaterTweakBackupKey(@"Caf\u00e9.dylib", NO)],
         @"registry and backup keys fold Unicode normalization");
+    // Case double-key: identical values resolve, divergent
+    // values refuse, own variants are not orphan candidates.
+    failures += LCExpect(
+        [LCUpdaterRegistryKeyForPath(
+            @{@"Foo.dylib": @1, @"foo.dylib": @1}, @"FOO.dylib")
+            isEqualToString:@"Foo.dylib"] &&
+        LCUpdaterRegistryKeyForPath(
+            @{@"Foo.dylib": @1, @"foo.dylib": @2},
+            @"FOO.dylib") == nil &&
+        LCUpdaterRegistryBasenameKeys(
+            @{@"Foo.dylib": @1, @"foo.dylib": @2},
+            @"FOO.dylib").count == 0 &&
+        [LCUpdaterRegistryBasenameKeys(
+            @{@"Foo.dylib": @1, @"foo.dylib": @2,
+              @"App/Foo.dylib": @3},
+            @"FOO.dylib")
+            isEqualToArray:@[@"App/Foo.dylib"]],
+        @"registry double-key resolves identical, excludes own variants");
 
     // Future-dated backups (clock skew) sort newer than a
     // just-created one: keep-3 prune must not delete the
@@ -952,6 +1013,27 @@ int main(void) {
         failures += LCExpect(pruned &&
             [names containsObject:exemptName] && names.count == 2,
             @"exempting prune keeps the just-published backup");
+    }
+
+    // Future-dated and invalid-calendar stamps never shadow
+    // a real backup as latest.
+    {
+        NSString *stampRoot =
+            [tempRoot stringByAppendingPathComponent:@"StampRoot"];
+        NSString *stampDir = [stampRoot
+            stringByAppendingPathComponent:@"Foo.dylib"];
+        LCWriteText([stampDir stringByAppendingPathComponent:
+            @"20260101-010000.dylib"], @"real");
+        LCWriteText([stampDir stringByAppendingPathComponent:
+            @"20991231-235959.dylib"], @"future");
+        LCWriteText([stampDir stringByAppendingPathComponent:
+            @"20260231-010000.dylib"], @"invalid-date");
+        NSString *latestStamp =
+            LCUpdaterTweakLatestBackupPath(stampRoot, @"Foo.dylib");
+        failures += LCExpect(
+            [latestStamp.lastPathComponent
+                isEqualToString:@"20260101-010000.dylib"],
+            @"future/invalid stamps do not shadow latest backup");
     }
 
     // Oversize backup handling (sparse files, no real IO):
@@ -999,6 +1081,71 @@ int main(void) {
         failures += LCExpect(sparse && bigData == nil &&
             [bigReadName isEqualToString:@"20260101-010000.dylib"],
             @"oversize latest backup reads as damaged, not whole");
+    }
+
+    // URL identity: a trailing slash inside the query is
+    // data, not path spelling — ?a=b/ and ?a=b differ,
+    // while a trailing path slash still folds.
+    {
+        LCUpdaterTweakSource *q1 = LCMakeSource(
+            @"direct", nil, @"https://example.com/Foo.dylib?a=b/", nil);
+        LCUpdaterTweakSource *q2 = LCMakeSource(
+            @"direct", nil, @"https://example.com/Foo.dylib?a=b", nil);
+        LCUpdaterTweakSource *p1 = LCMakeSource(
+            @"direct", nil, @"https://example.com/Foo.dylib/", nil);
+        LCUpdaterTweakSource *p2 = LCMakeSource(
+            @"direct", nil, @"https://example.com/Foo.dylib", nil);
+        failures += LCExpect(
+            ![q1.identityFingerprint
+                isEqualToString:q2.identityFingerprint] &&
+            [p1.identityFingerprint
+                isEqualToString:p2.identityFingerprint],
+            @"query trailing slash is identity, path slash folds");
+    }
+
+    // Prune: future-dated backups are deleted before real
+    // ones and do not consume keepCount slots.
+    {
+        NSString *pruneRoot =
+            [tempRoot stringByAppendingPathComponent:@"PruneRoot"];
+        NSString *pruneDir = [pruneRoot
+            stringByAppendingPathComponent:@"Foo.dylib"];
+        LCWriteText([pruneDir stringByAppendingPathComponent:
+            @"20260101-010000.dylib"], @"old-real");
+        LCWriteText([pruneDir stringByAppendingPathComponent:
+            @"20260201-010000.dylib"], @"new-real");
+        LCWriteText([pruneDir stringByAppendingPathComponent:
+            @"20990101-010000.dylib"], @"future");
+        BOOL pruned = LCUpdaterTweakPruneBackups(
+            pruneRoot, @"Foo.dylib", 2);
+        NSSet<NSString *> *names = LCFileNamesInDirectory(pruneDir);
+        failures += LCExpect(pruned && names.count == 2 &&
+            [names containsObject:@"20260101-010000.dylib"] &&
+            [names containsObject:@"20260201-010000.dylib"],
+            @"prune deletes future-dated before real backups");
+    }
+
+    // Latest backup: a future-dated symlink must fail
+    // closed (no latest), not skip to the older real
+    // backup past the symlink check.
+    {
+        NSString *linkRoot =
+            [tempRoot stringByAppendingPathComponent:@"LinkRoot"];
+        NSString *linkDir = [linkRoot
+            stringByAppendingPathComponent:@"Foo.dylib"];
+        LCWriteText([linkDir stringByAppendingPathComponent:
+            @"20260101-010000.dylib"], @"real");
+        [fm createSymbolicLinkAtPath:
+                [linkDir stringByAppendingPathComponent:
+                    @"20990101-010000.dylib"]
+                 withDestinationPath:
+                     [linkDir stringByAppendingPathComponent:
+                         @"20260101-010000.dylib"]
+                               error:nil];
+        failures += LCExpect(
+            LCUpdaterTweakLatestBackupPath(linkRoot, @"Foo.dylib")
+                == nil,
+            @"future-dated symlink latest fails closed");
     }
 
     [fm removeItemAtPath:tempRoot error:nil];

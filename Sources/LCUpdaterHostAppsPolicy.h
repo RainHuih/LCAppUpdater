@@ -29,19 +29,28 @@ NS_ASSUME_NONNULL_BEGIN
 /// Parse a host apps/hiddenApps value into records. Non-array
 /// values, non-dict/non-object elements, and elements with no
 /// recognisable identity field are skipped; never throws.
-/// `stats`, when given, receives: elementClass (first element),
-/// parsed/skipped counts, and per-field hit counts keyed
-/// hit.bundleIdentifier / hit.displayName / hit.containerFolder /
-/// hit.bundlePath / hit.version / hit.hidden.
+/// At most 2000 elements are parsed; `stats` then carries a
+/// `truncated` count so the cap is visible, not silent.
+/// `stats`, when given, also receives: elementClass (first
+/// element), parsed/skipped counts, and per-field hit counts
+/// keyed hit.bundleIdentifier / hit.displayName /
+/// hit.containerFolder / hit.bundlePath / hit.version /
+/// hit.hidden.
 NSArray<LCUpdaterHostAppRecord *> *
 LCUpdaterHostAppRecordsFromValue(id _Nullable value,
                                 BOOL defaultHidden,
                                 NSMutableDictionary *_Nullable stats);
 
 /// Strict identity match against a scanned app: equal bundle
-/// path, or container folder matching the .app folder name.
-/// Bundle-id-only matching is deliberately NOT strict (clones
-/// share a bundle id); callers may apply it when unique.
+/// path ("/private/var" and "/var" spellings folded), or
+/// container folder matching the .app folder name with the
+/// bundle identifiers also agreeing. The container name
+/// alone — exact ("Foo.app") or bare ("Foo") — is
+/// clone-ambiguous: private/shared clones share it, and
+/// first-scan-wins claimed the wrong clone's hidden state.
+/// Differing bundle identifiers never match. Bundle-id-only
+/// matching is deliberately NOT strict (clones share a
+/// bundle id); callers may apply it when unique.
 BOOL LCUpdaterHostRecordMatchesInstalled(
     LCUpdaterHostAppRecord *record,
     NSString *_Nullable bundleIdentifier,

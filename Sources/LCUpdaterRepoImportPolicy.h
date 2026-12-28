@@ -46,8 +46,9 @@ LCUpdaterRepoAssetOptions LCUpdaterRepoAssetsInReleases(
 
 /// Unique `.dylib` / `.deb` asset names across the Releases,
 /// in Release order, for the tweak asset picker. Drafts are
-/// skipped; duplicates collapse case-insensitively, keeping
-/// the first spelling seen.
+/// skipped; duplicates collapse case- and normalization-
+/// insensitively (NFC/NFD twins are one asset), keeping the
+/// first spelling seen.
 NSArray<NSString *> *LCUpdaterTweakAssetNamesInReleases(
     NSArray *_Nullable releases);
 

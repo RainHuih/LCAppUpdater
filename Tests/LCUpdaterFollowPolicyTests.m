@@ -879,6 +879,24 @@ int main(void) {
                                       @"2.0", @"beta1") ==
                   NSOrderedSame,
               "comparator equates the same respellings");
+        // Cross-class build tie: numeric "0" vs a known
+        // non-numeric build are different builds, never the
+        // same version; unknown build still ties with "0",
+        // and a positive numeric build outranks non-numeric.
+        CHECK(LCUpdaterVersionCompare(@"2.0", @"0",
+                                      @"2.0", @"beta1") ==
+                  NSOrderedAscending &&
+              LCUpdaterVersionCompare(@"2.0", @"beta1",
+                                      @"2.0", @"0") ==
+                  NSOrderedDescending &&
+              !LCUpdaterVersionMatchesInstalled(@"2.0", @"beta1",
+                                               @"2.0", @"0") &&
+              LCUpdaterVersionMatchesInstalled(@"2.0", nil,
+                                              @"2.0", @"0") &&
+              LCUpdaterVersionCompare(@"2.0", @"1",
+                                      @"2.0", @"beta1") ==
+                  NSOrderedDescending,
+              "build 0 vs non-numeric build is not same version");
         // Overflow / suffix semantics (beta.22 review): >LLONG_MAX
         // components order distinctly; +build metadata is ignored;
         // hotfix is post-release, beta stays prerelease.

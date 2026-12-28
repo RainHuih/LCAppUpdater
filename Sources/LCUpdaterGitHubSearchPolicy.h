@@ -113,8 +113,11 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterMergeGitHubCandidates(
     NSArray<LCUpdaterGitHubCandidate *> *candidates);
 
 /// Scans a raw `releases` array (newest first, as the API returns)
-/// for .ipa/.tipa assets on non-draft releases and records the
-/// outcome on the candidate, marking releasesChecked. A nil or
+/// for .ipa/.tipa assets on non-draft, non-prerelease releases
+/// (install selection is stable-only, so latestIPATag names
+/// what would actually install; tweak assets still count from
+/// prereleases) and records the outcome on the candidate,
+/// marking releasesChecked. A nil or
 /// malformed payload (no recognizable release objects) is a
 /// failed fetch, not a check: releasesChecked stays NO. An
 /// empty array is a genuine no-releases answer and marks it.
@@ -140,8 +143,11 @@ NSArray<LCUpdaterGitHubCandidate *> *LCUpdaterRankGitHubCandidates(
     NSInteger minimumScore,
     NSUInteger limit);
 
-/// Tweak search input that is exactly owner/repo or a
-/// github.com repo URL: normalized "owner/repo", else nil.
+/// Tweak search input that is exactly owner/repo, a
+/// github.com repo URL (including a known repo subpage such
+/// as /tree/main or /releases, with query/fragment dropped),
+/// or an SSH clone address (git@github.com:owner/repo.git):
+/// normalized "owner/repo", else nil.
 NSString *_Nullable LCUpdaterGitHubExactRepoFromInput(
     NSString *_Nullable input);
 

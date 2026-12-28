@@ -20,6 +20,121 @@ static int failures = 0;
     } \
 } while (0)
 
+
+/// E-M1: source contracts read normalized code, not raw
+/// text. Comments are stripped (a needle quoted in a
+/// comment cannot fake a guard) and whitespace runs
+/// collapse to one space (re-indenting or re-wrapping a
+/// guard does not break its anchor, and a negative anchor
+/// still matches the forbidden shape at any indent).
+/// String-literal contents are preserved verbatim, and
+/// adjacent @"a" @"b" literals merge, so a needle may
+/// quote a log/localization string split across lines.
+static NSString *NormalizedCode(NSString *src) {
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger n = src.length;
+    NSUInteger i = 0;
+    BOOL pendingSpace = NO;
+    BOOL lastWasAtString = NO;
+    while (i < n) {
+        unichar c = [src characterAtIndex:i];
+        unichar next = i + 1 < n ? [src characterAtIndex:i + 1] : 0;
+        if (c == '/' && next == '/') {
+            while (i < n && [src characterAtIndex:i] != '\n') { i++; }
+            pendingSpace = YES;
+            continue;
+        }
+        if (c == '/' && next == '*') {
+            i += 2;
+            while (i + 1 < n &&
+                   !([src characterAtIndex:i] == '*' &&
+                     [src characterAtIndex:i + 1] == '/')) { i++; }
+            i = i + 1 < n ? i + 2 : n;
+            pendingSpace = YES;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == '\f' || c == '\v') {
+            pendingSpace = YES;
+            i++;
+            continue;
+        }
+        BOOL atString = c == '@' && next == '"';
+        if (atString || c == '"') {
+            NSUInteger start = i + (atString ? 2 : 1);
+            NSUInteger j = start;
+            while (j < n) {
+                unichar d = [src characterAtIndex:j];
+                if (d == '\\') { j += 2; continue; }
+                if (d == '"') { break; }
+                j++;
+            }
+            NSString *body = [src substringWithRange:
+                NSMakeRange(start, j - start)];
+            if (atString && lastWasAtString && out.length &&
+                [out characterAtIndex:out.length - 1] == '"') {
+                // Adjacent literal: splice into the previous
+                // one instead of emitting @"a" @"b".
+                [out deleteCharactersInRange:
+                    NSMakeRange(out.length - 1, 1)];
+                [out appendString:body];
+                [out appendString:@"\""];
+            } else {
+                if (pendingSpace && out.length) {
+                    [out appendString:@" "];
+                }
+                [out appendString:atString ? @"@\"" : @"\""];
+                [out appendString:body];
+                [out appendString:@"\""];
+            }
+            pendingSpace = NO;
+            lastWasAtString = atString;
+            i = j + 1;
+            continue;
+        }
+        if (c == '\'') {
+            NSUInteger j = i + 1;
+            while (j < n) {
+                unichar d = [src characterAtIndex:j];
+                if (d == '\\') { j += 2; continue; }
+                if (d == '\'') { break; }
+                j++;
+            }
+            if (pendingSpace && out.length) {
+                [out appendString:@" "];
+            }
+            [out appendString:[src substringWithRange:
+                NSMakeRange(i, j + 1 - i)]];
+            pendingSpace = NO;
+            lastWasAtString = NO;
+            i = j + 1;
+            continue;
+        }
+        if (pendingSpace && out.length) {
+            [out appendString:@" "];
+        }
+        [out appendFormat:@"%C", c];
+        pendingSpace = NO;
+        lastWasAtString = NO;
+        i++;
+    }
+    return out;
+}
+
+/// Needles get the same whitespace treatment as the code
+/// they search (literal contents in needles use single
+/// spaces, as in the sources).
+static NSString *NormalizedNeedle(NSString *needle) {
+    NSArray<NSString *> *parts = [needle
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *part in parts) {
+        if (part.length) { [kept addObject:part]; }
+    }
+    return [kept componentsJoinedByString:@" "];
+}
+
 static NSString *ReadSource(NSString *name) {
     for (NSString *prefix in @[@"Sources/", @"../Sources/",
                                @"../../Sources/"]) {
@@ -28,38 +143,22 @@ static NSString *ReadSource(NSString *name) {
                                                    encoding:NSUTF8StringEncoding
                                                       error:nil];
         if (text.length) {
-            return text;
+            return NormalizedCode(text);
         }
     }
     return @"";
 }
 
 static BOOL Contains(NSString *text, NSString *needle) {
-    return [text rangeOfString:needle].location != NSNotFound;
-}
-
-static NSUInteger Count(NSString *text, NSString *needle) {
-    NSUInteger count = 0;
-    NSRange range = NSMakeRange(0, text.length);
-    while (range.length) {
-        NSRange found = [text rangeOfString:needle options:0
-                                      range:range];
-        if (found.location == NSNotFound) {
-            break;
-        }
-        count++;
-        range = NSMakeRange(found.location + found.length,
-                            text.length - found.location -
-                                found.length);
-    }
-    return count;
+    return [text rangeOfString:NormalizedNeedle(needle)]
+               .location != NSNotFound;
 }
 
 /// YES when `first` occurs before `second` in `text`.
 static BOOL Ordered(NSString *text, NSString *first,
                     NSString *second) {
-    NSRange a = [text rangeOfString:first];
-    NSRange b = [text rangeOfString:second];
+    NSRange a = [text rangeOfString:NormalizedNeedle(first)];
+    NSRange b = [text rangeOfString:NormalizedNeedle(second)];
     return a.location != NSNotFound && b.location != NSNotFound &&
         a.location < b.location;
 }
@@ -67,10 +166,11 @@ static BOOL Ordered(NSString *text, NSString *first,
 /// Substring from `start` to the next `end` (method-body slice).
 static NSString *Slice(NSString *text, NSString *start,
                        NSString *end) {
-    NSRange a = [text rangeOfString:start];
+    NSRange a = [text rangeOfString:NormalizedNeedle(start)];
     if (a.location == NSNotFound) { return @""; }
     NSRange rest = NSMakeRange(a.location, text.length - a.location);
-    NSRange b = [text rangeOfString:end options:0 range:rest];
+    NSRange b = [text rangeOfString:NormalizedNeedle(end)
+                                options:0 range:rest];
     if (b.location == NSNotFound) { return @""; }
     return [text substringWithRange:
         NSMakeRange(a.location, b.location - a.location)];
@@ -78,6 +178,21 @@ static NSString *Slice(NSString *text, NSString *start,
 
 int main(void) {
     @autoreleasepool {
+        // E-M1: the anchor reader itself — comments cannot
+        // fake a needle, whitespace shape does not matter,
+        // adjacent literals merge.
+        CHECK(!Contains(NormalizedCode(
+                  @"// cached.host != host\nint x;"),
+                  @"cached.host != host"),
+              "E-M1 comment cannot fake an anchor");
+        CHECK(Contains(NormalizedCode(@"a  ==\n    b {"),
+                       @"a == b {"),
+              "E-M1 whitespace shape is normalized");
+        CHECK(Contains(NormalizedCode(
+                  @"x = @\"foo \" @\"bar\";"),
+                  @"foo bar"),
+              "E-M1 adjacent literals merge");
+
         NSString *tweaks = ReadSource(@"LCUpdaterTweaks.m");
         NSString *localization =
             ReadSource(@"LCUpdaterLocalization.m");
@@ -135,9 +250,11 @@ int main(void) {
         // registry write; LAN http is logged as local-network
         // cleartext (editor confirmation is the consent step).
         NSString *save = Slice(tweaks,
-            @"- (void)saveSource:(LCUpdaterTweakSource *)source\n"
-            @"    forRelativePath:(NSString *)relativePath\n"
-            @"    fillMissingSHA:(BOOL)fillMissingSHA {",
+            @"- (BOOL)saveSource:(LCUpdaterTweakSource *)source "
+            @"forRelativePath:(NSString *)relativePath "
+            @"fillMissingSHA:(BOOL)fillMissingSHA "
+            @"requireExistingFile:(BOOL)requireExistingFile "
+            @"allowSecondaryInstance:(BOOL)allowSecondaryInstance {",
             @"- (void)removeSourceForRelativePath");
         CHECK(Ordered(save, @"LCTweakSourceIsPublicHTTP(source)",
                       @"registry[relativePath] ="),
@@ -176,7 +293,7 @@ int main(void) {
         NSString *install = Slice(tweaks,
             @"            operationClaimed:(BOOL)operationClaimed\n"
             @"                  completion:(void (^)(BOOL, NSString *, BOOL))completion {",
-            @"// Installer for the dylibs extracted from one .deb.");
+            @"- (void)installExtractedDylibs:(NSArray<NSString *> *)paths");
         CHECK(Ordered(install,
                       @"LCTweakSourceIsPublicHTTP(source)",
                       @"installExtractedDylibs:@[match]"),
@@ -188,15 +305,39 @@ int main(void) {
         NSString *import = Slice(tweaks,
             @"           targetItem:(nullable LCUpdaterTweakItem *)targetItem\n"
             @"      replaceExisting:(BOOL)replaceExisting",
-            @"/// YES when any symlink inside a bundle");
+            @"static BOOL LCTweakBundleHasEscapingSymlink(NSString *bundlePath) {");
         CHECK(Ordered(import, @"LCTweakURLIsPublicHTTP(url)",
                       @"downloadDataFromURL"),
               "importFromURL refuses public http before download");
         CHECK(Contains(import, @"LCTweakLogLocalHTTP"),
               "importFromURL logs local-network http");
-        CHECK(Count(tweaks, @"LCTweakSourceIsPublicHTTP(") >= 7,
-              "replace/prepareDeb/installDebPlan/save/prepare/"
-              "install all guard the source");
+        // Every entry that can persist/install from a bound
+        // source guards it in its own body (save/prepare/
+        // install above; replace/prepareDeb/preflight here).
+        // Per-method slices, not a call count: a comment or a
+        // new unrelated caller cannot stand in for a removed
+        // guard, and adding a caller does not break the test.
+        NSString *replaceGuard = Slice(tweaks,
+            @"- (void)replaceDylibData:(NSData *)data "
+            @"targetItem:(LCUpdaterTweakItem *)targetItem",
+            @"- (void)replaceDylibData:(NSData *)data "
+            @"fileName:(NSString *)fileName");
+        CHECK(Contains(replaceGuard,
+                  @"LCTweakSourceIsPublicHTTP(source)"),
+              "replace refuses public http source");
+        NSString *prepareDeb = Slice(tweaks,
+            @"- (void)prepareDebData:(NSData *)data",
+            @"- (void)installDebPlan:(LCUpdaterDebImportPlan *)plan");
+        CHECK(Contains(prepareDeb,
+                  @"LCTweakSourceIsPublicHTTP(source)"),
+              "prepareDeb refuses public http source");
+        NSString *preflight = Slice(tweaks,
+            @"- (void)installDebPlanPreflight:(LCUpdaterDebImportPlan *)plan",
+            @"- (void)installDebPlan:(LCUpdaterDebImportPlan *)plan "
+            @"index:(NSUInteger)index");
+        CHECK(Contains(preflight,
+                  @"LCTweakSourceIsPublicHTTP(plan.source)"),
+              "installDebPlan preflight refuses public http source");
 
         // --- Single-tweak .deb update: matched dylib only -----
         CHECK(Contains(tweaks,
@@ -204,7 +345,13 @@ int main(void) {
               Contains(tweaks,
                   @"extracted.count == 1 ? extracted.firstObject"),
               "matched dylib = name match or sole member");
-        CHECK(Count(tweaks, @"extractedDylibPaths = @[match];") == 3 &&
+        CHECK(Contains(check,
+                  @"result.extractedDylibPaths = @[match];") &&
+              Contains(prepare,
+                  @"info.extractedDylibPaths = @[match];") &&
+              Contains(Slice(prepare, @"BOOL githubDebAsset",
+                             @"matchesCurrentSourceForRelativePath"),
+                  @"info.extractedDylibPaths = @[match];") &&
               !Contains(tweaks, @"extractedDylibPaths = extracted;"),
               "check/prepare keep only the matched dylib");
         CHECK(Contains(install,
@@ -257,7 +404,7 @@ int main(void) {
         // never saving the pre-download snapshot whole.
         NSString *record = Slice(tweaks,
             @"- (void)recordInstalledSource:",
-            @"/// Registry bookkeeping after a replace");
+            @"- (void)recordReplaceAtRelativePath:(NSString *)relativePath");
         CHECK(Contains(record, @"[[self sharedStateLock] lock];") &&
               Contains(record, @"[current hasSameIdentityAsSource:source]") &&
               Contains(record, @"record = current;") &&
@@ -269,7 +416,8 @@ int main(void) {
               Contains(tweaks, @"plan.duplicateMemberNames =") &&
               Contains(tweaks,
                        @"self.duplicateMemberNames.count > 0") &&
-              Count(tweaks, @"duplicateMembers.count") >= 2,
+              Contains(installer, @"if (duplicateMembers.count) {") &&
+              Contains(preflight, @"if (duplicateMembers.count) {"),
               "E-M2 deb twins deduped, prompted, install-guarded");
         CHECK(Contains(tweaks, @"LCTweakDebMemberRootKey") &&
               Contains(tweaks, @"digits.integerValue < 2"),
@@ -278,11 +426,14 @@ int main(void) {
         // move-to-folder (file move rolled back, error surfaced
         // once per entry point), backups move before the
         // registry migration.
-        CHECK(Count(tweaks,
-                    @"backups could not be moved, so the change "
-                    @"was cancelled") == 3 &&
-              Count(tweaks, @"Backup migration failed for") == 3,
-              "E-m3 backup migration failure surfaces in toggle/rename/move");
+        NSString *toggle = Slice(tweaks,
+            @"- (BOOL)setItem:(LCUpdaterTweakItem *)item",
+            @"- (nullable LCUpdaterTweakItem *)renameItem:");
+        CHECK(Contains(toggle,
+                  @"backups could not be moved, so the change "
+                  @"was cancelled") &&
+              Contains(toggle, @"Backup migration failed for"),
+              "E-m3 backup migration failure surfaces in toggle");
         NSString *rename = Slice(tweaks,
             @"- (nullable LCUpdaterTweakItem *)renameItem:",
             @"- (nullable LCUpdaterTweakItem *)moveItem:");
@@ -302,13 +453,31 @@ int main(void) {
             @"(NSString *)folder\n"
             @"                       allowDisabledTwin:"
             @"(BOOL)allowDisabledTwin",
-            @"// Signing (same LCUtils selectors");
+            @"- (void)signFileURLs:(NSArray<NSURL *> *)urls");
         CHECK(Ordered(move, @"LCUpdaterMoveTweakBackups",
                       @"migrateRegistryFromPrefix"),
               "E-m3 move moves backups before registry");
+        CHECK(Contains(rename,
+                  @"backups could not be moved, so the change "
+                  @"was cancelled") &&
+              Contains(rename, @"Backup migration failed for") &&
+              Contains(move,
+                  @"backups could not be moved, so the change "
+                  @"was cancelled") &&
+              Contains(move, @"Backup migration failed for"),
+              "E-m3 backup migration failure surfaces in rename/move");
         // E-m4: sidecar capped reads, entries pruned to files
         // present and count-capped.
-        CHECK(Count(tweaks, @"kLCTweakMaxBackupMetadataBytes") >= 3 &&
+        CHECK(Contains(tweaks,
+                  @"kLCTweakMaxBackupMetadataBytes = 256 * 1024") &&
+              Contains(Slice(tweaks,
+                  @"- (void)recordBackupMetadataForRelativePath:",
+                  @"latestBackupMetadataForRelativePath:"),
+                  @"kLCTweakMaxBackupMetadataBytes") &&
+              Contains(Slice(tweaks,
+                  @"latestBackupMetadataForRelativePath:",
+                  @"- (NSString *)relativePathForDestination:"),
+                  @"kLCTweakMaxBackupMetadataBytes") &&
               !Contains(tweaks,
                         @"dataWithContentsOfFile:sidecar") &&
               Contains(tweaks, @"while (all.count > 32)"),
@@ -321,6 +490,117 @@ int main(void) {
               Contains(tweaks, @"255 - 9") &&
               Contains(tweaks, @"255 - 44"),
               "E-m6 staging/rename names fit NAME_MAX");
+
+        // --- Route-D batch 5c UI contracts -------------------
+        // Synthetic examples only; these pin layout/accessibility
+        // invariants in UIKit files that cannot link here.
+        NSString *uiTweaks = ReadSource(@"LCUpdaterUITweaks.m");
+        NSString *uiSettings = ReadSource(@"LCUpdaterUISettings.m");
+        NSString *uiSources = ReadSource(@"LCUpdaterUISources.m");
+        NSString *uiStorage = ReadSource(@"LCUpdaterUIStorage.m");
+        NSString *uiSync = ReadSource(@"LCUpdaterUISync.m");
+        CHECK(uiTweaks.length > 0 && uiSettings.length > 0 &&
+              uiSources.length > 0 && uiStorage.length > 0 &&
+              uiSync.length > 0,
+              "D5c UI sources readable");
+        // M3: source editor content scrolls; focused field
+        // is chased into the visible scroll area.
+        CHECK(Contains(uiTweaks, @"_scrollView = [[UIScrollView alloc] init];") &&
+              Contains(uiTweaks, @"scrollRectToVisible:") &&
+              Contains(uiTweaks, @"UIControlEventEditingDidBegin"),
+              "D-M3 editor scrolls with keyboard");
+        // M4: both tweak header cards at the 20pt section inset.
+        NSString *recommendedCard = Slice(uiTweaks,
+            @"@implementation LCUpdaterRecommendedDetailViewController",
+            @"@implementation LCUpdaterTweaksViewController");
+        NSString *manageCard = Slice(uiTweaks,
+            @"static UIView *LCMakeTweakSummaryHeader(",
+            @"@implementation LCUpdaterTweakManageViewController");
+        CHECK(Contains(recommendedCard,
+                  @"constraintEqualToAnchor:wrap.leadingAnchor constant:20]") &&
+              Contains(recommendedCard,
+                  @"constraintEqualToAnchor:wrap.trailingAnchor constant:-20]") &&
+              Contains(manageCard,
+                  @"constraintEqualToAnchor:wrap.leadingAnchor constant:20]") &&
+              Contains(manageCard,
+                  @"constraintEqualToAnchor:wrap.trailingAnchor constant:-20]"),
+              "D-M4 header cards align at 20pt");
+        // M10: first-scan spinner placeholder, removed on publish.
+        CHECK(Contains(uiTweaks, @"updateFirstLoadPlaceholder") &&
+              Contains(uiTweaks, @"self.tableView.backgroundView = placeholder;"),
+              "D-M10 first-scan placeholder");
+        // M11: pickers scan folders off-main (batch 2-fix2).
+        NSString *scan = Slice(uiTweaks,
+            @"static void LCUpdaterScanFoldersWithCounts(",
+            @"static void LCUpdaterPresentTweakMovePicker(");
+        CHECK(Contains(scan, @"dispatch_get_global_queue") &&
+              Contains(scan, @"scanFolderItems:"),
+              "D-M11 picker scan off-main");
+        // m10: five subpages take the 20pt section inset
+        // (Choice/AboutTokens/Translation in Settings,
+        // SourceDetail in Sources, Storage).
+        CHECK(Contains(Slice(uiSettings,
+                  @"@implementation LCUpdaterChoiceViewController",
+                  @"@implementation LCUpdaterAboutTokensViewController"),
+                  @"LCApplyCardSectionInset(self.tableView);") &&
+              Contains(Slice(uiSettings,
+                  @"@implementation LCUpdaterAboutTokensViewController",
+                  @"@implementation LCUpdaterTranslationSettingsViewController"),
+                  @"LCApplyCardSectionInset(self.tableView);") &&
+              Contains(Slice(uiSettings,
+                  @"@implementation LCUpdaterTranslationSettingsViewController",
+                  @"@implementation LCUpdaterTokenViewController"),
+                  @"LCApplyCardSectionInset(self.tableView);") &&
+              Contains(Slice(uiSettings,
+                  @"@implementation LCUpdaterTokenViewController",
+                  @"@end"),
+                  @"LCApplyCardSectionInset(self.tableView);") &&
+              Contains(Slice(uiSources,
+                  @"@implementation LCUpdaterSourcesViewController",
+                  @"@implementation LCUpdaterSourceDetailViewController"),
+                  @"LCApplyCardSectionInset(self.tableView);") &&
+              Contains(Slice(uiSources,
+                  @"@implementation LCUpdaterSourceDetailViewController",
+                  @"@end"),
+                  @"LCApplyCardSectionInset(self.tableView);") &&
+              Contains(uiStorage, @"LCApplyCardSectionInset(self.tableView);"),
+              "D-m10 subpages use 20pt section inset");
+        // m11: Manage + Sources banner refresh on DT signature.
+        CHECK(Contains(uiTweaks, @"LCTableHeaderNeedsRefresh(") &&
+              Contains(uiSources, @"LCTableHeaderNeedsRefresh("),
+              "D-m11 header refresh on Dynamic Type");
+        // m12/m14: hidden Install frees the text trailing;
+        // Copy row carries no disclosure chevron.
+        CHECK(Contains(uiTweaks, @"_showsInstallAction\n        ? [text.trailingAnchor") &&
+              !Contains(uiTweaks, @"cell.detailTextLabel.text = _repo;\n        cell.accessoryType =\n            UITableViewCellAccessoryDisclosureIndicator;"),
+              "D-m12/m14 trailing gap and copy arrow");
+        // m13: plus label, pill object names, editor field
+        // labels, Storage aggregate labels.
+        CHECK(Contains(uiTweaks, @"_menuItem.accessibilityLabel") &&
+              Contains(uiTweaks, @"cell.actionButton.accessibilityLabel") &&
+              Contains(uiTweaks, @"_repoField.accessibilityLabel") &&
+              Contains(uiTweaks, @"_urlField.accessibilityLabel") &&
+              Contains(Slice(uiStorage, @"grandTotalBytes",
+                             @"cell.accessibilityValue"),
+                  @"cell.accessibilityLabel = title.text;") &&
+              Contains(Slice(uiStorage, @"_collapsedGroups",
+                             @"Collapsed"),
+                  @"cell.accessibilityLabel = title.text;") &&
+              Contains(Slice(uiStorage, @"summary.protectedBytes",
+                             @"return cell;"),
+                  @"cell.accessibilityLabel = title.text;"),
+              "D-m13 VoiceOver labels");
+        // m15: Verify busy spinner; Sync sibling clears on reuse.
+        CHECK(Contains(uiSettings, @"_verifyingGitHub) {\n                UIActivityIndicatorView *spinner") &&
+              Contains(uiSync, @"cell.accessoryView = nil;"),
+              "D-m15 verify spinner");
+        // Batch1 m3 residual: diagnostics exact list includes
+        // every stored UDID copy (device + pending).
+        NSString *exact = Slice(uiStorage,
+            @"NSArray<NSString *> *LCUpdaterDiagnosticsExactSecrets(void)",
+            @"@implementation LCUpdaterLogViewController {");
+        CHECK(Contains(exact, @"LCUpdaterDeviceUDIDAllStoredCopies()"),
+              "B1-m3 diagnostics exact UDID copies");
 
         if (failures) {
             fprintf(stderr, "%d Tweaks test(s) failed\n", failures);

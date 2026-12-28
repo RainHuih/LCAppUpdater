@@ -33,9 +33,24 @@ typedef NS_ENUM(NSInteger, LCUpdaterUIAddOnsMigrationAction) {
     /// UIAddOns target is a symlink: never follow or
     /// replace through a link planted at our load path.
     LCUpdaterUIAddOnsMigrationSkipTargetSymlink,
+    /// Self loads from a non-root folder under the Tweaks
+    /// root (global/, a per-app folder, nested UIAddOns).
+    /// Only the legacy root copy migrates: copying a global/
+    /// copy into UIAddOns would leave both in place and the
+    /// host would load the plugin twice.
+    LCUpdaterUIAddOnsMigrationSkipNotLegacyRoot,
+    /// A global/ copy already exists beside the root copy:
+    /// migrating the root copy into UIAddOns would create a
+    /// third copy and the host would load global + UIAddOns
+    /// twice. The existing copies need resolving first.
+    LCUpdaterUIAddOnsMigrationSkipGlobalCopyExists,
 };
 
-/// YES when path sits directly in <root>/UIAddOns.
+/// YES when path sits directly in <root>/UIAddOns. The
+/// folder spelling compares case-insensitively (APFS
+/// resolves "uiaddons" to the same directory, and a
+/// case-sensitive check read a lowercase-spelled copy as
+/// "not UIAddOns" and mirrored self-update beside it).
 FOUNDATION_EXPORT BOOL LCUpdaterPathIsInUIAddOns(
     NSString * _Nullable path, NSString * _Nullable tweaksRoot);
 
@@ -45,7 +60,13 @@ LCUpdaterUIAddOnsTargetPath(NSString * _Nullable tweaksRoot);
 
 /// The other copy location for self-update sync: root copy
 /// <-> UIAddOns copy. Nil when destination is neither
-/// (renamed variant, subfolder, outside the root).
+/// (renamed variant, global/, ordinary subfolder, outside
+/// the root), and nil when tweaksRoot does not name a Tweaks
+/// root (last component "Tweaks", any case): a caller that
+/// derives the root from the destination's parent otherwise
+/// invents a nested fake sibling ("global/UIAddOns/...",
+/// "App/UIAddOns/...") and reports a sync that never reached
+/// the real UIAddOns copy.
 FOUNDATION_EXPORT NSString * _Nullable
 LCUpdaterUIAddOnsSiblingPath(NSString * _Nullable destination,
                             NSString * _Nullable tweaksRoot);
@@ -60,6 +81,23 @@ LCUpdaterUIAddOnsMigrationDecision(
     BOOL tombstoneExists,
     BOOL targetIsSymlink,
     BOOL targetNewer);
+
+/// Same, also told whether a global/ copy exists: with one
+/// present, root migration would create a third copy
+/// (global injects into the host, UIAddOns loads there
+/// too), so it skips instead. Callers that can stat
+/// <root>/global/LCAppUpdater.dylib should use this entry.
+FOUNDATION_EXPORT LCUpdaterUIAddOnsMigrationAction
+LCUpdaterUIAddOnsMigrationDecisionWithGlobalCopy(
+    NSString * _Nullable selfPath,
+    NSString * _Nullable tweaksRoot,
+    BOOL disabledCopyExists,
+    BOOL targetExists,
+    BOOL targetIdentical,
+    BOOL tombstoneExists,
+    BOOL targetIsSymlink,
+    BOOL targetNewer,
+    BOOL globalCopyExists);
 
 /// Tombstone marker: <root>/UIAddOns/.lcappupdater-removed.
 /// Written when the user deletes/disables the UIAddOns
@@ -106,7 +144,11 @@ FOUNDATION_EXPORT NSInteger LCUpdaterMultiLCStatus(void);
 /// an existing destination must be a regular file
 /// (symlink/other refused, re-checked before rename
 /// so a raced-in link is never replaced through).
-/// NO on any failure (temp cleaned up).
+/// The destination directory itself must be a real
+/// directory, opened O_NOFOLLOW and pinned by fd: a
+/// symlinked UIAddOns directory never receives the copy
+/// outside the Tweaks root. NO on any failure (temp
+/// cleaned up).
 FOUNDATION_EXPORT BOOL LCUpdaterAtomicCopyFile(
     NSString *source, NSString *destination);
 

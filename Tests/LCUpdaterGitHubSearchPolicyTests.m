@@ -126,6 +126,42 @@ int main(void) {
             parsed.releasesChecked && parsed.hasIPAAsset &&
             [parsed.latestIPATag isEqualToString:@"v2"],
             @"release scan finds latest non-draft IPA");
+        // Prerelease IPA is not the installable latest: the
+        // stable release below it names latestIPATag.
+        LCUpdaterGitHubCandidate *preRepo =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"gina", @"MyApp", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(preRepo, @[
+            @{@"tag_name": @"v3-beta", @"draft": @NO,
+              @"prerelease": @YES,
+              @"published_at": @"2025-12-25T00:00:00Z",
+              @"assets": @[@{@"name": @"MyApp.ipa"},
+                           @{@"name": @"MyApp.dylib"}]},
+            @{@"tag_name": @"v2", @"draft": @NO,
+              @"prerelease": @NO,
+              @"published_at": @"2025-12-20T00:00:00Z",
+              @"assets": @[@{@"name": @"MyApp.ipa"}]},
+        ]);
+        failures += LCExpect(
+            preRepo.hasIPAAsset &&
+            [preRepo.latestIPATag isEqualToString:@"v2"] &&
+            preRepo.hasTweakAsset,
+            @"prerelease IPA skipped for latest tag");
+        LCUpdaterGitHubCandidate *preOnly =
+            LCUpdaterGitHubCandidateFromSearchItem(
+                LCItem(@"hank", @"MyApp", @"app", 5,
+                       @"2025-12-01T00:00:00Z", NO, NO),
+                LCUpdaterGitHubMatchViaAppName);
+        LCUpdaterApplyGitHubReleasesToCandidate(preOnly, @[
+            @{@"tag_name": @"v1-beta", @"prerelease": @YES,
+              @"assets": @[@{@"name": @"MyApp.ipa"}]},
+        ]);
+        failures += LCExpect(
+            preOnly.releasesChecked && !preOnly.hasIPAAsset &&
+            preOnly.latestIPATag == nil,
+            @"prerelease-only IPA is not installable latest");
         LCUpdaterGitHubCandidate *noIPA = LCUpdaterGitHubCandidateFromSearchItem(
             LCItem(@"carol", @"MyApp", @"My App source", 5,
                    @"2024-01-01T00:00:00Z", NO, NO),
@@ -413,8 +449,36 @@ int main(void) {
                 isEqualToString:@"alice/MyTweak"] &&
             [LCUpdaterGitHubExactRepoFromInput(@"alice/foo.git")
                 isEqualToString:@"alice/foo.git"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"https://github.com/alice/MyTweak/tree/main")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"https://github.com/alice/MyTweak/releases/tag/v1")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"https://github.com/alice/MyTweak?tab=readme#top")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"git@github.com:alice/MyTweak.git")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"ssh://git@github.com/alice/MyTweak.git")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"ssh://git@github.com:22/alice/MyTweak.git")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"ssh://git@ssh.github.com:443/alice/MyTweak")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"alice/MyTweak?tab=readme")
+                isEqualToString:@"alice/MyTweak"] &&
+            [LCUpdaterGitHubExactRepoFromInput(
+                @"alice/MyTweak#readme")
+                isEqualToString:@"alice/MyTweak"] &&
             LCUpdaterGitHubExactRepoFromInput(
-                @"https://github.com/alice/MyTweak/tree/main") == nil,
+                @"https://github.com/alice/MyTweak/unknownpage/x")
+                == nil,
             @"exact repo URL forms, bare .git kept");
         // Keyword qualifier smuggling: fork:/user:/stars:
         // tokens (incl. behind '+'/'-' operators) must not

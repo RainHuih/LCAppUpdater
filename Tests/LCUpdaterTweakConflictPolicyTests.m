@@ -196,8 +196,11 @@ int main(void) {
         CHECK(conflicts.count == 1 && conflicts[0].existingIsEnabled,
               "same asset warns, existing enabled flag");
         a2.sourceAssetName = nil;
+        CHECK(LCUpdaterTweakConflictsForCandidates(@[a1], @[a2]).count == 0,
+              "one nil asset is not same-asset proof");
+        a1.sourceAssetName = nil;
         CHECK(LCUpdaterTweakConflictsForCandidates(@[a1], @[a2]).count == 1,
-              "nil asset wildcards");
+              "both nil assets match");
         // .deb siblings: different names sharing package binding ok,
         // same name still duplicate.
         LCUpdaterTweakConflictDescriptor *d1 = D(@"Sib1.dylib.disabled", @"Sib1.dylib", NO, gh1);
@@ -215,6 +218,135 @@ int main(void) {
               D(@"YouTube/Foo.dylib.disabled", @"Foo.dylib", NO, nil)], @[]);
         CHECK(conflicts.count == 1 && !conflicts[0].existingIsEnabled,
               "batch internal not enabled");
+
+
+        // M1 (new host): global/ overlaps every scope,
+        // UIAddOns/ is host-only, nested paths are ordinary
+        // folder scope, root strays load nowhere.
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"global/Foo.dylib", @"App/Foo.dylib", YES),
+              "new host global overlaps per-app folder");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"Global/Foo.dylib", @"UIAddOns/Foo.dylib", YES),
+              "new host global overlaps UIAddOns any case");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"UIAddOns/Foo.dylib", @"uiaddons/Bar.dylib", YES),
+              "new host UIAddOns overlaps UIAddOns any case");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"UIAddOns/Foo.dylib", @"App/Foo.dylib", YES),
+              "new host UIAddOns does not overlap per-app folder");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"global/Sub/Foo.dylib", @"App/Foo.dylib", YES),
+              "new host nested global is folder scope");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"global/Sub/Foo.dylib", @"global/Sub/Bar.dylib", YES),
+              "new host nested global same folder overlaps");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"Foo.dylib", @"global/Foo.dylib", YES),
+              "new host root stray overlaps nothing");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"Foo.dylib", @"App/Foo.dylib", YES),
+              "new host root stray vs folder no overlap");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"Foo.dylib", @"Bar.dylib", YES),
+              "new host root strays do not overlap each other");
+        conflicts = LCUpdaterTweakConflictsForCandidatesForHost(
+            @[D(@"App/Foo.dylib.disabled", @"Foo.dylib", NO, gh1)],
+            @[D(@"global/Foo.dylib", @"Foo.dylib", YES, gh1)], YES);
+        CHECK(conflicts.count == 2,
+              "new host global copy warns name+source for folder candidate");
+        conflicts = LCUpdaterTweakConflictsForCandidatesForHost(
+            @[D(@"App/Foo.dylib.disabled", @"Foo.dylib", NO, nil)],
+            @[D(@"UIAddOns/Foo.dylib", @"Foo.dylib", YES, nil)], YES);
+        CHECK(conflicts.count == 0,
+              "new host UIAddOns copy does not warn for folder candidate");
+        conflicts = LCUpdaterTweakConflictsForCandidatesForHost(
+            @[D(@"App/Foo.dylib.disabled", @"Foo.dylib", NO, nil)],
+            @[D(@"Foo.dylib", @"Foo.dylib", YES, nil)], YES);
+        CHECK(conflicts.count == 0,
+              "new host root stray does not warn");
+
+        // Old host: root is everywhere; global/ and
+        // UIAddOns/ are ordinary folders.
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"Foo.dylib", @"App/Foo.dylib", NO),
+              "old host root overlaps folder");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"Foo.dylib", @"global/Foo.dylib", NO),
+              "old host root overlaps global folder");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"global/Foo.dylib", @"App/Foo.dylib", NO),
+              "old host global is plain folder");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"UIAddOns/Foo.dylib", @"App/Foo.dylib", NO),
+              "old host UIAddOns is plain folder");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"global/Foo.dylib", @"global/Bar.dylib", NO),
+              "old host same global folder overlaps");
+
+        // Malformed paths: empty leaf loads nowhere;
+        // empty components collapse.
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"global/", @"App/Foo.dylib", YES),
+              "trailing slash empty leaf no scope");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"", @"App/Foo.dylib", YES),
+              "empty path no scope");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"/Foo.dylib", @"App/Foo.dylib", NO),
+              "leading slash is root on old host");
+        CHECK(!LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"/Foo.dylib", @"App/Foo.dylib", YES),
+              "leading slash is root stray on new host");
+        CHECK(LCUpdaterTweakConflictScopesOverlapForHost(
+                  @"App//Foo.dylib", @"App/Bar.dylib", YES),
+              "double slash collapses to folder");
+
+        // m11: unreserved escapes decode, query order folds.
+        CHECK([LCUpdaterTweakConflictSourceIdentity(
+                   @"direct", nil,
+                   @"https://example.com/%7Euser/Foo.dylib?b=2&a=1")
+                  isEqualToString:
+                      LCUpdaterTweakConflictSourceIdentity(
+                          @"direct", nil,
+                          @"https://example.com/~user/Foo.dylib?a=1&b=2")],
+              "%7E and query order normalize");
+        CHECK(![LCUpdaterTweakConflictSourceIdentity(
+                    @"direct", nil,
+                    @"https://example.com/a%2Fb.dylib")
+                   isEqualToString:
+                       LCUpdaterTweakConflictSourceIdentity(
+                           @"direct", nil,
+                           @"https://example.com/a/b.dylib")],
+              "%2F stays escaped");
+
+        // M12: deb member names decide; unknown members only
+        // suppress inside one folder.
+        LCUpdaterTweakConflictDescriptor *m1 =
+            D(@"App/FooCopy.dylib.disabled", @"FooCopy.dylib", NO, gh1);
+        m1.sourceAssetName = @"pkg.deb";
+        m1.sourceIsDebPackage = YES;
+        m1.sourceMemberName = @"Foo.dylib";
+        LCUpdaterTweakConflictDescriptor *m2 =
+            D(@"App/Foo.dylib", @"Foo.dylib", YES, gh1);
+        m2.sourceAssetName = @"pkg.deb";
+        m2.sourceIsDebPackage = YES;
+        m2.sourceMemberName = @"foo.DYLIB";
+        conflicts = LCUpdaterTweakConflictsForCandidates(@[m1], @[m2]);
+        CHECK(conflicts.count == 1 &&
+              conflicts[0].kind == LCUpdaterTweakConflictSameSource,
+              "renamed deb member warns same-source");
+        m2.sourceMemberName = @"Bar.dylib";
+        CHECK(LCUpdaterTweakConflictsForCandidates(@[m1], @[m2]).count == 0,
+              "different deb members are siblings");
+        m1.sourceMemberName = nil;
+        m2.sourceMemberName = nil;
+        m1.relativePath = @"global/FooCopy.dylib.disabled";
+        conflicts = LCUpdaterTweakConflictsForCandidatesForHost(
+            @[m1], @[m2], YES);
+        CHECK(conflicts.count == 1 &&
+              conflicts[0].kind == LCUpdaterTweakConflictSameSource,
+              "unknown-member deb across folders warns");
 
         if (failures) {
             NSLog(@"%d tweak conflict policy test(s) failed", failures);

@@ -19,6 +19,10 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakSourcesDefaultsKey; // LCAppUpd
 /// Posted (main queue) whenever cached tweak update results change, so
 /// the entry badge can recount (1.5.21, Issue #26).
 FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
+/// Posted (main queue) when orphan-binding transfer prompts are
+/// queued by the background orphan check, so the Tweaks page can
+/// present them without waiting for the next viewWillAppear.
+FOUNDATION_EXPORT NSString * const LCUpdaterOrphanTransfersDidChangeNotification;
 
 @interface LCUpdaterTweakItem : NSObject
 @property (nonatomic, copy) NSString *relativePath; // "Foo.dylib" or "Folder/Bar.dylib"
@@ -72,6 +76,18 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// replaces: named on the card, left in place unless the user
 /// chooses Delete Disabled Copy and Replace.
 @property (nonatomic, copy, readonly) NSArray<LCUpdaterTweakItem *> *conflictDisabledItems;
+/// Enabled copies of a .deb member (same inner name, or bound
+/// to the importing source as the same member) in an
+/// overlapping injection scope — beside a renamed bound
+/// target, or across scopes (global/ copy vs per-app target
+/// and the reverse): installing while one of these stays
+/// enabled would load the same tweak twice. installDebPlan:
+/// refuses unless the caller passes deleteDisabledCopies:YES
+/// (the explicit delete-duplicates choice), which deletes
+/// these together with the disabled conflict copies after a
+/// successful install. The card must name these as enabled
+/// copies that will be deleted.
+@property (nonatomic, copy, readonly) NSArray<LCUpdaterTweakItem *> *duplicateEnabledItems;
 @property (nonatomic, readonly) BOOL hasExistingCopies;
 @property (nonatomic, readonly) BOOL hasConflictPair;
 /// Root names that appeared more than once inside the .deb
@@ -161,11 +177,16 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// path are no-ops, so it cannot be unbound or re-pointed.
 - (nullable LCUpdaterTweakSource *)sourceForRelativePath:(NSString *)relativePath;
 /// Orphan bindings awaiting a user decision: same-name
-/// unbound file found, old location gone, hash did not
-/// auto-claim. Each entry: @{@"orphan": oldKey,
-/// @"target": relativePath}. Same name in several
-/// folders is legitimate, so transfer is never guessed
-/// by filename — the UI prompts per pair.
+/// unbound file found, old location gone. Each entry:
+/// @{@"orphan": oldKey, @"target": relativePath}, plus
+/// @"hashMatch": @"1" when the target's content hash equals
+/// the orphan's recorded payload hash. A hash match is NOT
+/// auto-claimed: a pre-existing identical copy cannot be
+/// told apart from a moved file, so every candidate queues
+/// for the user. Same name in several folders is legitimate,
+/// so transfer is never guessed by filename either.
+/// Entries whose pair no longer validates (target gone or
+/// bound meanwhile, orphan file back) are pruned on read.
 - (NSArray<NSDictionary<NSString *, NSString *> *> *)
     pendingOrphanBindingTransfers;
 /// User confirmed: move binding (+Follow/Ignore inside
@@ -182,12 +203,25 @@ FOUNDATION_EXPORT NSString * const LCUpdaterTweakUpdatesDidChangeNotification;
 /// Tweaks row/Manage share the Settings self-update status
 /// without a second network check.
 - (nullable LCUpdaterTweakUpdateInfo *)selfPluginUpdateInfo;
-- (void)saveSource:(LCUpdaterTweakSource *)source forRelativePath:(NSString *)relativePath;
+/// NO when refused (self path, public HTTP, secondary
+/// instance, or the file is no longer at that path).
+- (BOOL)saveSource:(LCUpdaterTweakSource *)source forRelativePath:(NSString *)relativePath;
+/// The .deb member file name (e.g. @"Foo.dylib") the tweak at
+/// `relativePath` was installed from, recorded at .deb install
+/// time, or nil when unknown (bound by hand, installed before
+/// recording existed, or not a .deb install). Lets conflict
+/// detection tell a renamed second copy of one member from a
+/// legit multi-dylib sibling: same source + same member name
+/// is a duplicate, same source + different member is not.
+- (nullable NSString *)debMemberNameForRelativePath:(NSString *)relativePath;
+/// Snapshot of every recorded .deb member name, keyed by
+/// relative path (see debMemberNameForRelativePath:).
+- (NSDictionary<NSString *, NSString *> *)debMemberNamesSnapshot;
 /// Same as saveSource:, with control over whether an empty installedSHA256 may
 /// be inferred from the original-payload cache or the on-disk file. Pass NO
 /// after resetting installed state (rollback, source change) so stale hashes
 /// cannot be written straight back.
-- (void)saveSource:(LCUpdaterTweakSource *)source
+- (BOOL)saveSource:(LCUpdaterTweakSource *)source
     forRelativePath:(NSString *)relativePath
     fillMissingSHA:(BOOL)fillMissingSHA;
 - (void)removeSourceForRelativePath:(NSString *)relativePath;

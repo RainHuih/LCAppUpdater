@@ -88,7 +88,10 @@ NSString *LCUpdaterStorageDuplicateGroupKey(NSString *bundleIdentifier,
 /// volume is case-insensitive; treating case variants as one
 /// file only ever over-protects on a case-sensitive volume).
 static NSString *LCUpdaterStoragePathKey(NSString *path) {
-    return path.stringByStandardizingPath.lowercaseString;
+    // NFC + lowercase, matching LCUpdaterArchivePathKey
+    // (route-A part2 M2).
+    return path.stringByStandardizingPath
+        .precomposedStringWithCanonicalMapping.lowercaseString;
 }
 
 /// Valid items with duplicate paths collapsed, so a path listed

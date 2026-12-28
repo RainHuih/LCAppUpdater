@@ -33,6 +33,9 @@ int main(void) {
         CHECK((!LCUpdaterRelativePathIsInGlobalFolder(@"A.dylib")), "root not in global");
         CHECK((!LCUpdaterRelativePathIsInGlobalFolder(@"global")), "folder itself not in global");
         CHECK((!LCUpdaterRelativePathIsInGlobalFolder(@"App/global/A.dylib")), "nested global not in global");
+        CHECK((!LCUpdaterRelativePathIsInGlobalFolder(@"global/Sub/A.dylib")), "below global not directly in global");
+        CHECK((!LCUpdaterRelativePathIsInGlobalFolder(@"global/")), "global slash alone not in global");
+        CHECK((LCUpdaterRelativePathIsInGlobalFolder(@"GLOBAL/A.framework")), "framework directly in global any case");
         // Migration candidates: dylib/framework, enabled or
         // disabled; never loader/self/symlink/plain files.
         CHECK((LCUpdaterRootItemIsGlobalMigrationCandidate(@"A.dylib", NO, NO)), "dylib candidate");

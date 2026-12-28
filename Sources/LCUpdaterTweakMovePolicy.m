@@ -56,10 +56,16 @@ BOOL LCUpdaterRelativePathIsInGlobalFolder(NSString *relativePath) {
     if (!relativePath.length) {
         return NO;
     }
-    NSString *prefix = [LCUpdaterGlobalTweakFolderName
-        stringByAppendingString:@"/"];
-    return [relativePath.lowercaseString hasPrefix:prefix] &&
-        relativePath.length > prefix.length;
+    // Directly in global/ only, per the header: the host
+    // loads global non-recursively, so "global/Sub/Foo.dylib"
+    // is not a global tweak. A prefix check read it as one
+    // and fired the restart-needed prompt for a file that
+    // never loads.
+    NSArray<NSString *> *parts =
+        [relativePath componentsSeparatedByString:@"/"];
+    return parts.count == 2 &&
+        LCUpdaterIsGlobalTweakFolderName(parts[0]) &&
+        [parts[1] length] > 0;
 }
 
 NSString *LCUpdaterNormalizedImportFolder(NSString *folder,

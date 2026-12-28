@@ -64,7 +64,8 @@ static BOOL LCUpdaterHostHiddenField(id element, BOOL *found) {
         @try {
             if ([element isKindOfClass:[NSDictionary class]]) {
                 id value = [(NSDictionary *)element objectForKey:alias];
-                if ([value isKindOfClass:[NSNumber class]]) {
+                if ([value isKindOfClass:[NSNumber class]] ||
+                    [value isKindOfClass:[NSString class]]) {
                     *found = YES;
                     return [value boolValue];
                 }
@@ -79,16 +80,52 @@ static BOOL LCUpdaterHostHiddenField(id element, BOOL *found) {
             if (!types) {
                 continue;
             }
-            if (types[0] == 'B' || types[0] == 'c') {
-                *found = YES;
-                return ((BOOL (*)(id, SEL))objc_msgSend)(element, sel);
-            }
-            if (types[0] == '@') {
-                id value = ((id (*)(id, SEL))objc_msgSend)(element, sel);
-                if ([value isKindOfClass:[NSNumber class]]) {
+            // Dispatch on the declared return type: BOOL/char
+            // is one shape, but a host model exposing hidden
+            // as int/long (or an NSNumber) read as "no value"
+            // and the app showed visible. Each width gets
+            // its own correctly-typed msgSend cast.
+            switch (types[0]) {
+                case 'B':
+                case 'c':
+                case 'C':
                     *found = YES;
-                    return [value boolValue];
+                    return ((BOOL (*)(id, SEL))objc_msgSend)(element, sel);
+                case 's':
+                    *found = YES;
+                    return ((short (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case 'S':
+                    *found = YES;
+                    return ((unsigned short (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case 'i':
+                case 'I':
+                    *found = YES;
+                    return ((int (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case 'l':
+                case 'L':
+                    *found = YES;
+                    return ((long (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case 'q':
+                case 'Q':
+                    *found = YES;
+                    return ((long long (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case 'f':
+                    *found = YES;
+                    return ((float (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case 'd':
+                    *found = YES;
+                    return ((double (*)(id, SEL))objc_msgSend)(element, sel) != 0;
+                case '@': {
+                    id value = ((id (*)(id, SEL))objc_msgSend)(element, sel);
+                    if ([value isKindOfClass:[NSNumber class]] ||
+                        [value isKindOfClass:[NSString class]]) {
+                        *found = YES;
+                        return [value boolValue];
+                    }
+                    break;
                 }
+                default:
+                    break;
             }
         } @catch (__unused NSException *exception) {
             *found = NO;
@@ -124,6 +161,11 @@ LCUpdaterHostAppRecordsFromValue(id value, BOOL defaultHidden,
         }
     }
     NSUInteger limit = MIN(elements.count, (NSUInteger)2000);
+    if (stats && elements.count > limit) {
+        // The cap used to drop records silently; surface how
+        // many host apps were never even parsed.
+        stats[@"truncated"] = @(elements.count - limit);
+    }
     for (NSUInteger i = 0; i < limit; i++) {
         id element = elements[i];
         if (![element isKindOfClass:[NSDictionary class]] &&
@@ -210,23 +252,71 @@ LCUpdaterHostAppRecordsFromValue(id value, BOOL defaultHidden,
     return records;
 }
 
+/// Path comparison key: standardized, "/private/var" and
+/// "/private/tmp" spellings folded to "/var" / "/tmp" (the
+/// host and the filesystem scan disagree on the spelling),
+/// canonically composed and lowercased (APFS is case- and
+/// normalization-insensitive).
+static NSString *LCUpdaterHostPathKey(NSString *path) {
+    NSString *standard = path.stringByStandardizingPath;
+    if ([standard hasPrefix:@"/private/var/"]) {
+        standard = [standard substringFromIndex:@"/private".length];
+    } else if ([standard hasPrefix:@"/private/tmp/"]) {
+        standard = [standard substringFromIndex:@"/private".length];
+    }
+    return [[standard precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+
+static NSString *LCUpdaterHostNameKey(NSString *name) {
+    return [[name precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+
 BOOL LCUpdaterHostRecordMatchesInstalled(
     LCUpdaterHostAppRecord *record, NSString *bundleIdentifier,
     NSString *folderName, NSString *bundlePath) {
-    (void)bundleIdentifier;
+    // Bundle identifiers are identity, not decoration: when
+    // both sides name one and they differ, this record is a
+    // different app however similar the folder names are.
+    BOOL identifiersKnown = record.bundleIdentifier.length &&
+        bundleIdentifier.length;
+    BOOL identifiersMatch = identifiersKnown &&
+        [LCUpdaterHostNameKey(record.bundleIdentifier)
+            isEqualToString:LCUpdaterHostNameKey(bundleIdentifier)];
+    if (identifiersKnown && !identifiersMatch) {
+        return NO;
+    }
     if (record.bundlePath.length && bundlePath.length) {
-        NSString *a = record.bundlePath.stringByStandardizingPath;
-        NSString *b = bundlePath.stringByStandardizingPath;
-        if ([a isEqualToString:b]) {
+        if ([LCUpdaterHostPathKey(record.bundlePath)
+                isEqualToString:LCUpdaterHostPathKey(bundlePath)]) {
             return YES;
         }
+        // Both paths known and different: different installs
+        // (private vs shared clone — clones share the bundle
+        // identifier too, so it cannot corroborate). A
+        // container-name match must not override the paths;
+        // the caller's unique-bundle-id fallback remains for
+        // genuine spelling drift beyond normalization.
+        return NO;
     }
-    if (record.containerFolder.length && folderName.length) {
-        NSString *folder = folderName;
-        NSString *bare = folder.stringByDeletingPathExtension;
-        NSString *container = record.containerFolder.lastPathComponent;
-        if ([container isEqualToString:folder] ||
-            [container isEqualToString:bare]) {
+    if (record.containerFolder.length && folderName.length &&
+        identifiersMatch) {
+        // Container name (exact "Foo.app" or bare "Foo") is
+        // clone-ambiguous on its own: private/shared clones
+        // share it, and without a corroborating bundle
+        // identifier first-scan-wins claimed the wrong
+        // clone. The caller's unique-bundle-id fallback
+        // still covers records that name an id.
+        NSString *container =
+            record.containerFolder.lastPathComponent;
+        if ([LCUpdaterHostNameKey(container)
+                isEqualToString:LCUpdaterHostNameKey(folderName)]) {
+            return YES;
+        }
+        NSString *bare = folderName.stringByDeletingPathExtension;
+        if ([LCUpdaterHostNameKey(container)
+                isEqualToString:LCUpdaterHostNameKey(bare)]) {
             return YES;
         }
     }

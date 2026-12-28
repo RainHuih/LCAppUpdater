@@ -32,6 +32,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Stable identity of the update target (kind + repo/URL + asset), independent
 /// of installed-file state such as version, payload SHA and HEAD metadata.
+/// Equivalent spellings are one identity: repo/asset letter case, a pasted
+/// github.com repo URL, URL scheme/host case, default port, fragment,
+/// trailing slash and "%7E" vs "~" never read as a re-point.
 - (NSString *)identityFingerprint;
 - (BOOL)hasSameIdentityAsSource:(nullable LCUpdaterTweakSource *)other;
 
@@ -59,10 +62,12 @@ FOUNDATION_EXPORT BOOL LCUpdaterTweakAutoMatchShouldRecordRemoteSHA(
     NSString * _Nullable remotePayloadSHA);
 
 /// Registry key for a Tweaks-relative path: the exact key when
-/// present, else a case-only variant (the file was renamed with
+/// present, else a case/NFC variant (the file was renamed with
 /// only letter case changed, on a case-insensitive filesystem),
 /// else nil. Exact wins so a conflict pair's enabled/disabled
-/// keys never collapse into each other. Pure.
+/// keys never collapse into each other. A case/NFC double-key
+/// with identical values resolves deterministically (one
+/// binding spelled twice); divergent values return nil. Pure.
 FOUNDATION_EXPORT NSString * _Nullable LCUpdaterRegistryKeyForPath(
     NSDictionary * _Nullable registry,
     NSString * _Nullable relativePath);
@@ -80,10 +85,12 @@ LCUpdaterRegistryUniqueBasenameKey(
     NSString * _Nullable relativePath);
 
 /// All same-basename registry keys for a path (sorted),
-/// empty when the exact path is bound. Candidates for an
-/// orphan-binding transfer prompt: same name in several
-/// folders is legitimate, so the user picks — never an
-/// automatic filename claim. Pure.
+/// empty when the exact path is bound. Case/NFC variants of
+/// the path itself are excluded (that is this file's own
+/// binding, not an orphan). Candidates for an orphan-binding
+/// transfer prompt: same name in several folders is
+/// legitimate, so the user picks — never an automatic
+/// filename claim. Pure.
 FOUNDATION_EXPORT NSArray<NSString *> *
 LCUpdaterRegistryBasenameKeys(
     NSDictionary * _Nullable registry,
@@ -106,6 +113,9 @@ FOUNDATION_EXPORT NSString *LCUpdaterTweakBackupKey(
 /// Moves or merges the backup directory for a renamed tweak/folder.
 /// Existing destination backups are preserved rather than overwritten.
 /// Returns YES when there was nothing to move or migration succeeded.
+/// On failure the merge journal is replayed so backups stay under
+/// the old key, including when the merge landed but the old
+/// directory could not be removed.
 FOUNDATION_EXPORT BOOL LCUpdaterMoveTweakBackups(
     NSString * _Nullable backupsRoot,
     NSString * _Nullable oldRelativePath,
@@ -115,7 +125,9 @@ FOUNDATION_EXPORT BOOL LCUpdaterMoveTweakBackups(
 /// In-use protection for tweak backups: while an update, rollback,
 /// or backup creation for a tweak is in flight, its backup
 /// directory is marked in use (refcounted) so storage cleanup
-/// keeps those backups. Mark/unmark must pair.
+/// keeps those backups. Mark/unmark must pair. Matching is
+/// case/NFC- and /private-spelling-insensitive, so a case-only
+/// rename does not drop the protection.
 FOUNDATION_EXPORT void LCUpdaterTweakBackupMarkInUse(
     NSString * _Nullable backupsRoot,
     NSString * _Nullable relativePath);
@@ -143,8 +155,9 @@ FOUNDATION_EXPORT BOOL LCUpdaterRemoveTweakBackups(
 /// backup root is opened/created with O_NOFOLLOW directory-fd operations;
 /// existing entries (including dangling symlinks) count as name collisions.
 /// New files use yyyyMMdd-HHmmss.dylib, then -2.dylib, -3.dylib, ... on
-/// collisions. After a successful copy, regular backups are pruned to keep
-/// the newest keepCount entries. Returns YES when a backup file was created;
+/// collisions. The copy is fsynced (file, then directory) before
+/// regular backups are pruned to keep the newest keepCount
+/// entries. Returns YES when a backup file was created;
 /// outFileName optionally receives the new file's name.
 FOUNDATION_EXPORT BOOL LCUpdaterTweakCreateBackup(
     NSString * _Nullable backupsRoot,
@@ -167,6 +180,9 @@ FOUNDATION_EXPORT BOOL LCUpdaterTweakPruneBackups(
 /// tweak, or nil when none exists or any path component below the trusted
 /// root is a symlink/non-directory. The newest timestamp-named candidate must
 /// itself be a regular non-symlink file; otherwise lookup fails closed.
+/// Stamps that are not real calendar dates are not backup
+/// candidates; future-dated stamps (beyond 48h) never shadow
+/// a real backup as latest.
 FOUNDATION_EXPORT NSString * _Nullable LCUpdaterTweakLatestBackupPath(
     NSString * _Nullable backupsRoot,
     NSString * _Nullable relativePath);

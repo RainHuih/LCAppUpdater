@@ -118,6 +118,17 @@ int main(void) {
         failures += LCExpect(
             [names isEqualToArray:@[@"Foo.dylib", @"Bar.deb", @"Baz.dylib"]],
             @"tweak asset names unique in release order");
+        // NFC/NFD twins of one asset name collapse to one
+        // picker row (first spelling kept).
+        NSArray<NSString *> *twinNames =
+            LCUpdaterTweakAssetNamesInReleases(@[
+                LCRelease(NO, @[@"Caf\u00e9.dylib"]),
+                LCRelease(NO, @[@"Cafe\u0301.dylib"]),
+            ]);
+        failures += LCExpect(
+            twinNames.count == 1 &&
+            [twinNames.firstObject isEqualToString:@"Caf\u00e9.dylib"],
+            @"NFC/NFD asset twins dedupe");
         failures += LCExpect(
             LCUpdaterTweakAssetNamesInReleases(nil).count == 0 &&
             LCUpdaterTweakAssetNamesInReleases(
