@@ -1137,9 +1137,10 @@ void LCUpdaterConfirmInstallQueued(UIViewController *host, BOOL queued,
                 // A version/build mismatch against the declared
                 // tag warns here (declared vs actual) and
                 // proceeds on confirm, even rollback/backup-
-                // guarded; strict blocks only a bundle mismatch,
-                // an unreadable IPA, or a direction inversion
-                // against the installed version.
+                // guarded; a readable bundle mismatch likewise
+                // only warns (expected vs actual below), strict
+                // blocks only an unreadable IPA or a direction
+                // inversion against the installed version.
                 LCUpdaterIPAIdentityVerdict verdict =
                     LCUpdaterIPAIdentityCheckWithInstalled(
                         info, expectedBundleIdentifier,

@@ -793,14 +793,26 @@ LCUpdaterIPAIdentityVerdict LCUpdaterIPAIdentityCheckWithInstalled(
         }
         if ([actualBundle caseInsensitiveCompare:expectedBundle] !=
             NSOrderedSame) {
-            // Ordinary install: warn-and-allow via the confirm
-            // card, which shows the actual bundle ID. Encrypted
-            // sources declare synthetic bundle IDs, so a mismatch
-            // alone must not block, delete, or fall back. Strict
-            // (rollback/backup-guarded) still blocks: installing
-            // a different app defeats the rollback itself.
-            return strictVersion ? LCUpdaterIPAIdentityBlocked
-                                 : LCUpdaterIPAIdentityWarning;
+            // Readable bundle mismatch: warn-and-allow via the
+            // confirm card, which shows expected vs actual, on
+            // every install incl. rollback/backup-guarded.
+            // Sources declare synthetic/stale bundle IDs (an
+            // encrypted source, a listing that never updated
+            // after the app changed its ID), so a mismatch
+            // alone must not hard-reject, delete, or fall back;
+            // the user decides on the card, and confirming
+            // binds the actual bundle to the source on proven
+            // install. The version checks below still run
+            // (expected bundle dropped): a strict direction
+            // inversion or unverifiable version still blocks.
+            LCUpdaterIPAIdentityVerdict versionVerdict =
+                LCUpdaterIPAIdentityCheckWithInstalled(
+                    info, nil, declaredVersion, declaredBuild,
+                    strictVersion, installedVersion,
+                    installedBuild);
+            return versionVerdict == LCUpdaterIPAIdentityOK
+                ? LCUpdaterIPAIdentityWarning
+                : versionVerdict;
         }
     }
     NSString *actualVersion = LCTrimmedOrNil(info.version);

@@ -657,8 +657,9 @@ int main(void) {
               Contains(downloads, @"LCUpdaterRangeStrictInteger("),
               "restore multi strict integers");
         CHECK(Contains(downloads, @"LCUpdaterActualIdentityMatchesDeclared(") &&
-              ContainsLiteral(downloadsLiteral, @"Download identity mismatch"),
-              "commit/reuse actual identity gate");
+              ContainsLiteral(downloadsLiteral, @"Download identity unreadable") &&
+              !ContainsLiteral(downloadsLiteral, @"deleting archive and trying fallback"),
+              "commit/reuse readable-identity gate, mismatch warns at confirm");
         NSString *provenance =
             ReadSource(@"LCUpdaterArchiveProvenance.m");
         NSString *provenanceLiteral =

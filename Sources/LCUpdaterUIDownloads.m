@@ -897,8 +897,8 @@ void LCUpdaterInstallArchivedIPA(
             // Ordinary Downloads install warns on bundle/version/size
             // mismatch (declared vs actual on the card) and hands off
             // with the actual bundle ID; rollback/backup-guarded stays
-            // strict for bundle/unreadable/direction inversion, while
-            // a version tag mismatch only warns. Recorded actual
+            // strict for unreadable/direction inversion, while bundle
+            // and version tag mismatches only warn. Recorded actual
             // size/SHA verification below is integrity and stays
             // strict.
             // Archived-path intent is the IPA's ACTUAL identity: the

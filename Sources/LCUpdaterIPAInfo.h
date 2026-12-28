@@ -23,15 +23,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterIPAIdentityVerdict) {
     /// Bundle and version/build agree with the listing.
     LCUpdaterIPAIdentityOK = 0,
     /// Show a warning; install may proceed after the user confirms
-    /// (bundle mismatch on an ordinary install — encrypted
-    /// sources may declare a synthetic bundle ID — a
-    /// version/build mismatch against the declared tag on any
-    /// install, or identity could not be verified).
+    /// (a readable bundle mismatch on any install — encrypted
+    /// sources may declare a synthetic bundle ID, listings go
+    /// stale — a version/build mismatch against the declared
+    /// tag, or identity could not be verified).
     LCUpdaterIPAIdentityWarning,
     /// Do not hand off: on a rollback/backup-guarded install
-    /// (strictVersion) a bundle mismatch or an unreadable IPA
-    /// blocks, where installing a different app defeats the
-    /// rollback itself, as does a version mismatch whose actual
+    /// (strictVersion) an unreadable IPA blocks, as does a
+    /// version mismatch whose actual
     /// direction inverts the declared one against the installed
     /// version (see LCUpdaterIPAIdentityCheckWithInstalled).
     /// Self-update/tweak identity is checked separately and
@@ -48,9 +47,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterIPAIdentityVerdict) {
 /// warns — sources routinely tag a release differently from
 /// the IPA's internal version, and the confirm card shows the
 /// actual version — even on rollback/backup-guarded installs.
-/// Strict (strictVersion) blocks only a bundle mismatch, a
-/// missing bundle/version/build that cannot be verified, or a
-/// nil info (unreadable IPA); ordinary installs warn instead.
+/// A readable bundle mismatch only ever warns (the confirm
+/// card shows expected vs actual; confirming binds the actual
+/// bundle to the source). Strict (strictVersion) blocks only
+/// a missing bundle/version/build that cannot be verified, or
+/// a nil info (unreadable IPA); ordinary installs warn instead.
 /// With nothing declared, strict warns (version unverifiable)
 /// rather than reporting OK; a declared build matching the
 /// actual build while the declared "version" is that build

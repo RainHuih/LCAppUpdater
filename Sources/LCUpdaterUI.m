@@ -9692,64 +9692,19 @@ static void LCUpdaterDownloadThenInstallAttempt(
         }, nil);
     };
     // Strict identity when a backup guards this install or the
-    // download itself is a rollback: a bundle mismatch or an
-    // unreadable IPA blocks, on both the confirm sheet and the
-    // no-confirmation check, fresh and archived alike. A
-    // version/build mismatch against the declared tag only
-    // warns (direction inversion against the installed version
-    // aside), so a mis-tagged release can still install or
-    // roll back after the user confirms the actual version.
+    // download itself is a rollback: an unreadable IPA blocks,
+    // on both the confirm sheet and the no-confirmation check,
+    // fresh and archived alike. A readable bundle mismatch and
+    // a version/build mismatch against the declared tag only
+    // warn (direction inversion against the installed version
+    // aside): the confirm card shows expected vs actual and
+    // the user decides; confirming binds the actual bundle to
+    // the source on proven install, cancel keeps the archive
+    // and installs nothing.
     BOOL (^strictIdentity)(void) = ^BOOL {
         return (state.backupPath.length > 0 &&
                 !state.backupSpeculative) ||
             state.isRollbackDownload;
-    };
-    // Strict (rollback/backup-guarded) bundle mismatch only:
-    // this source served another app's package for an install
-    // where identity must hold, so delete the archive (never
-    // reuse it in a loop) and let failWithTitle try the next
-    // source. An ordinary install never reaches here: encrypted
-    // sources declare synthetic bundle IDs, so it warns on the
-    // confirm card and keeps the archive. Returns YES when it
-    // handled the file.
-    BOOL (^handleBundleMismatch)(NSString *, LCUpdaterIPAInfo *) =
-        ^BOOL(NSString *path, LCUpdaterIPAInfo *info) {
-        if (!strictIdentity() ||
-            !info.bundleIdentifier.length ||
-            !bundleIdentifier.length ||
-            [info.bundleIdentifier
-                caseInsensitiveCompare:bundleIdentifier] ==
-                NSOrderedSame) {
-            return NO;
-        }
-        LCUpdaterLog(@"Downloaded IPA bundle mismatch (%@ != %@), "
-                     @"deleting archive and trying fallback: %@",
-                     info.bundleIdentifier, bundleIdentifier,
-                     path.lastPathComponent);
-        void (^fail)(void) = ^{
-            failWithTitle(LCLocalized(@"Download Failed"),
-                LCLocalized(@"The downloaded content does not match its source. It was not handed to LiveContainer."));
-        };
-        // Never auto-delete a designated pre-update backup —
-        // this flow's own, or another flow's (the index flag is
-        // the designation record; a second install flow may be
-        // relying on this exact file for rollback).
-        NSDictionary *indexEntry = path.length
-            ? [manager archiveIndexEntryForFileName:path.lastPathComponent]
-            : nil;
-        BOOL designatedBackup =
-            [path isEqualToString:state.backupPath] ||
-            LCUpdaterPreUpdateBackupProtectionFromIndexEntry(
-                indexEntry, NULL, NULL, NULL, NULL);
-        if (designatedBackup) {
-            fail();
-        } else {
-            [manager deleteArchivedFileAtPath:path
-                                  completion:^(__unused NSError *e) {
-                fail();
-            }];
-        }
-        return YES;
     };
     LCUpdaterDownloadURLPolicyResult *policy = state.localImport
         ? LCUpdaterEvaluateArchiveDownloadURL(
@@ -9983,24 +9938,17 @@ static void LCUpdaterDownloadThenInstallAttempt(
                     return;
                 }
                 // "Download complete" toast likewise waits
-                // for the identity verdict below: a strict
-                // mismatch deletes the archive and falls
-                // back, a blocked verdict notifies failure —
-                // neither may be preceded by a success toast.
-                // Success notification is posted only after the
-                // IPA identity check below: a strict bundle
-                // mismatch deletes the archive and falls back, and
-                // the user must not be told "ready to install"
-                // for a package that is about to be rejected.
+                // for the identity verdict below: a blocked
+                // verdict notifies failure and must not be
+                // preceded by a success toast.
                 // Hui 2026-12-17: confirm after the download, right
                 // before the jump to LiveContainer's install flow.
                 // Cancel keeps the downloaded archive (Downloads page)
                 // and does not jump. This replaces the old
                 // pre-download confirm, so there is exactly one.
-                // The flow stays open until identity is checked: a
-                // strict bundle mismatch deletes the archive and
-                // tries a fallback source; an ordinary mismatch
-                // warns on the confirm card below.
+                // The flow stays open until identity is checked:
+                // a readable mismatch warns on the confirm card
+                // below (expected vs actual), never hard-rejects.
                 // Actual internal version/build, filled in by
                 // the identity read below before any handoff:
                 // the badge poll waits for these, not the
@@ -10156,10 +10104,6 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                 failWithTitle(
                                     LCLocalized(@"Download Failed"),
                                     LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer."));
-                                return;
-                            }
-                            if (handleBundleMismatch(fileURL.path,
-                                                     info)) {
                                 return;
                             }
                             LCUpdaterIPAIdentityVerdict verdict =
@@ -10351,10 +10295,9 @@ static void LCUpdaterDownloadThenInstallAttempt(
             }
             [manager verifyArchiveForRequest:request filePath:archived.path completion:^(BOOL valid, BOOL provenanceMiss) {
                 if (valid) {
-                    // Identity first, flow still open: a strict
-                    // bundle mismatch deletes the reused archive
-                    // and tries a fallback source; an ordinary
-                    // mismatch keeps it and warns at confirm.
+                    // Identity first, flow still open: a readable
+                    // mismatch keeps the archive and warns at
+                    // confirm (expected vs actual).
                     dispatch_async(dispatch_get_global_queue(
                                        QOS_CLASS_USER_INITIATED, 0), ^{
                         LCUpdaterIPAInfo *info =
@@ -10386,10 +10329,6 @@ static void LCUpdaterDownloadThenInstallAttempt(
                                 failWithTitle(
                                     LCLocalized(@"Download Failed"),
                                     LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer."));
-                                return;
-                            }
-                            if (handleBundleMismatch(archived.path,
-                                                     info)) {
                                 return;
                             }
                             endFlow();

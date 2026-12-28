@@ -128,12 +128,14 @@ int main(void){@autoreleasepool{
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.example.app",@"1.2.3",nil,NO)==LCUpdaterIPAIdentityOK);
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.example.app",@"1.2.3 (45)",nil,YES)==LCUpdaterIPAIdentityOK);
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.example.app",@"1.2.3",@"45",YES)==LCUpdaterIPAIdentityOK);
- // Ordinary install: bundle mismatch (incl. synthetic encrypted-
- // source IDs) warns, never blocks; strict rollback/backup blocks.
+ // Readable bundle mismatch (incl. synthetic encrypted-source
+ // IDs, stale listings) warns on every install, strict
+ // rollback/backup included: confirm card shows expected vs
+ // actual, user decides. Never blocks by itself.
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.other.app",@"1.2.3",nil,NO)==LCUpdaterIPAIdentityWarning);
- CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.other.app",@"1.2.3",nil,YES)==LCUpdaterIPAIdentityBlocked);
+ CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.other.app",@"1.2.3",nil,YES)==LCUpdaterIPAIdentityWarning);
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.linkstore.app51346.51346",@"25.0.0",nil,NO)==LCUpdaterIPAIdentityWarning);
- CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.linkstore.app51346.51346",@"25.0.0",nil,YES)==LCUpdaterIPAIdentityBlocked);
+ CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.linkstore.app51346.51346",@"25.0.0",nil,YES)==LCUpdaterIPAIdentityWarning);
  // Declared size mismatch alone warns (never rejects); invalid
  // declarations and exact sizes do not warn.
  CHECK(LCUpdaterDeclaredSizeMismatch(@171000000,179000000)==YES);
@@ -143,7 +145,7 @@ int main(void){@autoreleasepool{
  CHECK(LCUpdaterDeclaredSizeMismatch(@171.5,179000000)==NO);
  CHECK(LCUpdaterDeclaredSizeMismatch(@171000000,0)==NO);
  // Tag != actual version/build warns and may proceed even
- // strict (backup/rollback); bundle mismatch/unreadable block.
+ // strict (backup/rollback); unreadable blocks.
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.example.app",@"1.2.4",nil,NO)==LCUpdaterIPAIdentityWarning);
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.example.app",@"1.2.4",nil,YES)==LCUpdaterIPAIdentityWarning);
  CHECK(LCUpdaterIPAIdentityCheck(ident,@"com.example.app",@"1.2.3",@"46",YES)==LCUpdaterIPAIdentityWarning);
@@ -171,6 +173,11 @@ int main(void){@autoreleasepool{
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(ident,@"com.example.app",@"1.2.4",nil,YES,@"1.2.3",@"45")==LCUpdaterIPAIdentityWarning);
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(actualOlder,@"com.example.app",@"1.2.4",nil,YES,nil,nil)==LCUpdaterIPAIdentityWarning);
  CHECK(LCUpdaterIPAIdentityCheckWithInstalled(actualOlder,@"com.example.app",@"1.2.4",nil,YES,@"1.2.2 (40)",nil)==LCUpdaterIPAIdentityBlocked);
+ // Bundle mismatch does not mask direction safety: strict
+ // mismatch + inverted actual still blocks; mismatch +
+ // same-direction actual only warns.
+ CHECK(LCUpdaterIPAIdentityCheckWithInstalled(actualOlder,@"com.other.app",@"1.2.4",nil,YES,@"1.2.2",@"40")==LCUpdaterIPAIdentityBlocked);
+ CHECK(LCUpdaterIPAIdentityCheckWithInstalled(actualNewer,@"com.other.app",@"1.2.4",nil,YES,@"1.2.2",@"40")==LCUpdaterIPAIdentityWarning);
  // Build-only direction: declared build newer than installed,
  // actual build older, blocks; actual build newer warns.
  LCUpdaterIPAInfo *buildOlder=[[LCUpdaterIPAInfo alloc]init];

@@ -585,13 +585,14 @@ static NSError *LCUpdaterDownloadCancelledError(void); // defined with the deleg
 
 /// Actual-vs-declared identity gate for committing/reusing
 /// an archive: the package's own bundle and version must be
-/// readable and non-empty, and must match the declared
-/// bundle/version/build whenever the source declared them.
-/// An empty/mismatched actual identity committed here
-/// poisons the provenance slot — lookup would reuse the
-/// wrong (or unreadable) app forever. Declared-empty (a
-/// synthetic-bundle encrypted source, an untagged version)
-/// only requires the actual fields to exist.
+/// readable and non-empty. A readable bundle that differs
+/// from the declared one still commits/reuses (the index
+/// records the actual bundle): the confirm card shows
+/// expected vs actual and the user decides — hard-rejecting
+/// here made a stale/synthetic listing bundle unfixable.
+/// Only an empty/unreadable actual identity is refused: it
+/// would poison the provenance slot with a package nobody
+/// can identify on the card.
 static BOOL LCUpdaterActualIdentityMatchesDeclared(
     NSString *actualBundle, NSString *actualVersion,
     NSString *actualBuild, NSString *declaredBundle,
@@ -607,18 +608,12 @@ static BOOL LCUpdaterActualIdentityMatchesDeclared(
     if (!bundle.length || !version.length) {
         return NO;
     }
-    NSString *wantBundle =
-        [declaredBundle stringByTrimmingCharactersInSet:ws];
-    if (wantBundle.length &&
-        [bundle caseInsensitiveCompare:wantBundle] !=
-            NSOrderedSame) {
-        return NO;
-    }
-    // Declared version/build are source-side labels (a GitHub
-    // tag like 3.8.15.6-ultimate), not the package version
-    // (3.8.15): a mismatch is an alias to record, not a
-    // rejection. Bundle identity above is the hard gate;
-    // declared SHA-256, when present, is enforced at commit.
+    // Declared bundle/version/build are source-side labels:
+    // a mismatch against any of them is for the confirm card
+    // (expected vs actual) and alias/binding recording, not
+    // a rejection. Declared SHA-256, when present, is still
+    // enforced at commit.
+    (void)declaredBundle;
     (void)declaredVersion;
     (void)declaredBuild;
     (void)build;
@@ -6094,10 +6089,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
          !LCUpdaterFileLooksLikeIPAArchive(archived.path))) {
         // Slot poisoned before structural/identity staging
         // checks (truncated/PK-garbage body, empty .app
-        // shell, or a different app/version whose recorded
+        // shell, or an unreadable identity whose recorded
         // hash matches itself): re-download over it instead
-        // of skipping forever. Lookup's hash check proves
-        // the bytes unchanged, not that they are this app.
+        // of skipping forever. A readable bundle mismatch
+        // reuses: the confirm card warns expected vs actual.
         LCUpdaterLog(@"Download archived copy is not a complete IPA, re-downloading: %@ %@",
                      request.appName, request.version);
         archived = nil;
@@ -8789,14 +8784,15 @@ didFinishDownloadingToURL:(NSURL *)location {
     identity.actualBundleIdentifier = stagedInfo.bundleIdentifier;
     identity.actualVersion = stagedInfo.version;
     identity.actualBuild = stagedInfo.buildVersion;
-    // Identity gate: actual bundle/version must exist and
-    // match the declaration. Committing an empty/mismatched
-    // package poisons the slot (lookup reuses it forever).
+    // Identity gate: actual bundle/version must be readable.
+    // A readable bundle mismatch commits (index records the
+    // actual bundle; confirm card warns expected vs actual);
+    // an unreadable package would poison the slot.
     if (!LCUpdaterActualIdentityMatchesDeclared(
             stagedInfo.bundleIdentifier, stagedInfo.version,
             stagedInfo.buildVersion, identity.bundleIdentifier,
             identity.declaredVersion, identity.declaredBuild)) {
-        LCUpdaterLog(@"Download identity mismatch (declared %@ %@, actual %@ %@), not saved: %@",
+        LCUpdaterLog(@"Download identity unreadable (declared %@ %@, actual %@ %@), not saved: %@",
                      identity.bundleIdentifier ?: @"-",
                      identity.declaredVersion ?: @"-",
                      stagedInfo.bundleIdentifier ?: @"-",
