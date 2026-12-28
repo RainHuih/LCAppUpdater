@@ -415,6 +415,13 @@ static NSString *LCUpdaterFittingCacheKey(
 }
 
 @interface LCUpdaterCardAlertController () <UITextFieldDelegate>
+/// Install the fit detent at presentation time (after the
+/// pre-measure layout), like Confirm/Unlock/Waiting: setting
+/// detents in viewDidLoad left every CardAlert at the large
+/// detent on device (Restart/Unable to Delete/Clear All/
+/// IPA prompt all near full-screen, Hui 2026-12-28), while
+/// the present-time pattern fits content on sibling cards.
+- (void)lc_prepareSheetDetentWithPresenterBottomInset:(CGFloat)inset;
 @end
 @implementation LCUpdaterCardAlertController {
     NSMutableArray<LCUpdaterCardAction *> *_actions;
@@ -428,6 +435,8 @@ static NSString *LCUpdaterFittingCacheKey(
     NSLayoutConstraint *_buttonsKeyboardBottom;
     NSString *_fittingCacheKey;
     CGFloat _fittingCacheTotal;
+    CGFloat _fitHeight;
+    BOOL _didAppear;
 }
 + (instancetype)alertControllerWithTitle:(NSString *)title
                                  message:(NSString *)message
@@ -699,30 +708,10 @@ static NSString *LCUpdaterFittingCacheKey(
     for (UIButton *button in _buttons) {
         [button.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)].active = YES;
     }
-    if (self.sheetPresentationController) {
-        __weak typeof(self) weakSelf = self;
-        if (@available(iOS 16.0, *)) {
-            self.sheetPresentationController.detents = @[
-                [UISheetPresentationControllerDetent
-                    customDetentWithIdentifier:@"LCUpdaterCardAlertFit"
-                    resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
-                        CGFloat height = weakSelf.preferredContentSize.height;
-                        LCUpdaterLogDetentResolve(@"CardAlert", height,
-                            context.maximumDetentValue);
-                        return height > 0
-                            ? MIN(height, context.maximumDetentValue)
-                            : context.maximumDetentValue * 0.5;
-                    }]];
-            self.sheetPresentationController
-                .selectedDetentIdentifier = @"LCUpdaterCardAlertFit";
-        } else {
-            self.sheetPresentationController.detents = @[
-                UISheetPresentationControllerDetent.mediumDetent];
-        }
-        self.sheetPresentationController.prefersGrabberVisible = YES;
-        self.sheetPresentationController.preferredCornerRadius = 28;
-        LCUpdaterApplySolidSheetBackground(self);
-    }
+    // Detents are installed at presentation time by
+    // lc_prepareSheetDetent (see its declaration): every
+    // sibling card that fits content does it there, after
+    // the pre-measure layout at presenter width.
     // Pre-measure so the detent resolver's first read is
     // the content height, not the half-screen fallback
     // (which then had to shrink in). Layout remeasures at
@@ -734,14 +723,55 @@ static NSString *LCUpdaterFittingCacheKey(
             ? buttonHeight
             : _buttons.count * buttonHeight +
                   (_buttons.count - 1) * 8;
-        self.preferredContentSize = CGSizeMake(preWidth,
-            12 + LCUpdaterStackContentHeight(
-                     _contentStack, preWidth - 32) +
-                12 + buttonsHeight + 12);
+        _fitHeight = 12 + LCUpdaterStackContentHeight(
+                         _contentStack, preWidth - 32) +
+            12 + buttonsHeight + 12;
+        self.preferredContentSize =
+            CGSizeMake(preWidth, _fitHeight);
     }
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(keyboardFrameChanged:)
             name:UIKeyboardWillChangeFrameNotification object:nil];
+}
+- (void)lc_prepareSheetDetentWithPresenterBottomInset:(CGFloat)inset {
+    // Pre-measure ran unpresented (safe bottom 0): add the
+    // presenter's bottom inset so the first detent already
+    // includes the home-indicator area instead of squeezing
+    // the buttons until a post-appear invalidate.
+    CGFloat missing = inset - LCUpdaterCardBottomInset(self.view);
+    if (missing > 0 && _fitHeight > 0) {
+        _fitHeight += missing;
+        self.preferredContentSize = CGSizeMake(
+            CGRectGetWidth(self.view.bounds), _fitHeight);
+    }
+    self.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (!self.sheetPresentationController) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    if (@available(iOS 16.0, *)) {
+        self.sheetPresentationController.detents = @[
+            [UISheetPresentationControllerDetent
+                customDetentWithIdentifier:@"LCUpdaterCardAlertFit"
+                resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
+                    CGFloat height = weakSelf
+                        ? weakSelf->_fitHeight : 0;
+                    LCUpdaterLogDetentResolve(@"CardAlert", height,
+                        context.maximumDetentValue);
+                    return height > 0
+                        ? MIN(height, context.maximumDetentValue)
+                        : MIN(LCScaledValue(240),
+                              context.maximumDetentValue);
+                }]];
+        self.sheetPresentationController
+            .selectedDetentIdentifier = @"LCUpdaterCardAlertFit";
+    } else {
+        self.sheetPresentationController.detents = @[
+            UISheetPresentationControllerDetent.mediumDetent];
+    }
+    self.sheetPresentationController.prefersGrabberVisible = YES;
+    self.sheetPresentationController.preferredCornerRadius = 28;
+    LCUpdaterApplySolidSheetBackground(self);
 }
 - (void)dealloc { [[NSNotificationCenter defaultCenter] removeObserver:self]; }
 - (void)keyboardFrameChanged:(NSNotification *)note {
@@ -796,9 +826,23 @@ static NSString *LCUpdaterFittingCacheKey(
         _buttonsKeyboardBottom.active = NO;
         _buttonsBottom.active = YES;
     }
-    [UIView animateWithDuration:0.25 animations:^{
+    // Ride the keyboard's own animation, not a fixed
+    // 0.25s: mismatched timing left the button row
+    // lagging/overshooting the keyboard edge.
+    NSTimeInterval duration =
+        [note.userInfo[UIKeyboardAnimationDurationUserInfoKey]
+            doubleValue];
+    UIViewAnimationCurve curve =
+        [note.userInfo[UIKeyboardAnimationCurveUserInfoKey]
+            integerValue];
+    [UIView animateWithDuration:duration > 0 ? duration : 0.25
+                          delay:0
+                        options:(UIViewAnimationOptions)
+                            (curve << 16) |
+                            UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
         [self.view layoutIfNeeded];
-    }];
+    } completion:nil];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -814,16 +858,21 @@ static NSString *LCUpdaterFittingCacheKey(
         stringByAppendingFormat:@"|safe%.1f",
             LCUpdaterCardBottomInset(self.view)];
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
+        _fitHeight = _fittingCacheTotal;
         if (fabs(self.preferredContentSize.height -
                  _fittingCacheTotal) > 1) {
-            [UIView performWithoutAnimation:^{
-                self.preferredContentSize =
-                    CGSizeMake(width, self->_fittingCacheTotal);
+            self.preferredContentSize =
+                CGSizeMake(width, _fittingCacheTotal);
+            // No invalidate before first appear: the detent
+            // installed at presentation already resolves
+            // _fitHeight; invalidating mid-presentation made
+            // the sheet resize in from the top.
+            if (_didAppear) {
                 if (@available(iOS 16.0, *)) {
                     [self.sheetPresentationController
                         invalidateDetents];
                 }
-            }];
+            }
         }
         return;
     }
@@ -835,13 +884,16 @@ static NSString *LCUpdaterFittingCacheKey(
     CGFloat buttonHeight = LCScaledValue(48);
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
         : _buttons.count * buttonHeight + (_buttons.count - 1) * 8;
-    // Measure the action row at its capped width: a long title
-    // that wraps at 340 (wide sheet) grows past the fixed-height
-    // formula, and the detent must grow with it.
-    if (_buttonsStack &&
-        CGRectGetHeight(_buttonsStack.bounds) > 0) {
+    // Measure the action row intrinsically at its capped
+    // width: a long title that wraps at 340 grows past the
+    // fixed-height formula. Never read the stack frame:
+    // bottom-pinned under a flexible scroll view, the frame
+    // stretches in a tall pre-measure pass and inflated the
+    // detent toward full-screen.
+    if (_buttonsStack) {
         buttonsHeight = MAX(buttonsHeight,
-            ceil(CGRectGetHeight(_buttonsStack.bounds)));
+            LCUpdaterRowIntrinsicHeight(
+                _buttonsStack, MIN(340, width - 32)));
     }
     // + safe-area bottom: buttons anchor to the safe area,
     // whose bottom inset only exists once presented; the
@@ -855,20 +907,22 @@ static NSString *LCUpdaterFittingCacheKey(
         12 + LCUpdaterCardBottomInset(self.view);
     _fittingCacheKey = fittingKey;
     _fittingCacheTotal = total;
+    _fitHeight = total;
     if (fabs(self.preferredContentSize.height - total) > 1) {
         LCUpdaterLogCardFit(@"CardAlert", total,
                             contentHeight + buttonsHeight,
                             self.view);
-        [UIView performWithoutAnimation:^{
-            self.preferredContentSize = CGSizeMake(width, total);
+        self.preferredContentSize = CGSizeMake(width, total);
+        if (_didAppear) {
             if (@available(iOS 16.0, *)) {
                 [self.sheetPresentationController invalidateDetents];
             }
-        }];
+        }
     }
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    _didAppear = YES;
     // Focus once, on first appearance only: re-appearing after
     // a covering sheet / picker must not steal first responder
     // back (reopening the keyboard the user had dismissed, or
@@ -1181,8 +1235,14 @@ static void LCUpdaterPremeasureCard(UIViewController *controller,
     CGFloat width = CGRectGetWidth(presenter.view.bounds);
     if (width > 0) {
         controller.view.frame =
-            CGRectMake(0, 0, width, LCScaledValue(600));
+            CGRectMake(0, 0, width, 2000);
         [controller.view layoutIfNeeded];
+    }
+    if ([controller isKindOfClass:
+            [LCUpdaterCardAlertController class]]) {
+        [(LCUpdaterCardAlertController *)controller
+            lc_prepareSheetDetentWithPresenterBottomInset:
+                LCUpdaterCardBottomInset(presenter.view)];
     }
 }
 
@@ -7364,7 +7424,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
     _versionLabel.adjustsFontForContentSizeCategory = YES;
     NSString *fullVersion = self.download.version.length
         ? self.download.version : self.manualVersion;
-    if (LCUpdaterIsDirectLinkSourceKey(self.download.sourceKey)) {
+    if (LCUpdaterIsUndeclaredIPASourceKey(self.download.sourceKey)) {
         // The bare "direct" placeholder is an archive-slot
         // filler, not a version: hide it on the progress
         // card (a file-name-derived version may still show).
@@ -8465,6 +8525,13 @@ static LCUpdaterFallbackCandidate *LCUpdaterNextFallbackCandidate(
 /// placeholder never reaches them, and no alias records.
 @property (nonatomic, assign) BOOL directLink;
 @property (nonatomic, strong, nullable) NSURL *directURL;
+/// Local-file import variant of the direct flow: directURL
+/// is the picked file, localIdentityURL the stable content
+/// identity the archive slot keys on, localSHA256 the
+/// content hash the staged copy must match.
+@property (nonatomic, assign) BOOL localImport;
+@property (nonatomic, strong, nullable) NSURL *localIdentityURL;
+@property (nonatomic, copy, nullable) NSString *localSHA256;
 @property (nonatomic, copy, nullable) NSString *actualAppName;
 @property (nonatomic, copy, nullable) NSString *actualBundleIdentifier;
 @property (nonatomic, copy, nullable) NSString *actualVersion;
@@ -8885,13 +8952,20 @@ static LCUpdaterSourceDisplayIdentity *
 LCUpdaterDirectLinkDisplayIdentity(NSURL *url) {
     LCUpdaterSourceDisplayIdentity *identity =
         [[LCUpdaterSourceDisplayIdentity alloc] init];
-    NSString *host = url.host.length ? url.host : @"";
+    // Local import (file URL, incl. the synthetic identity
+    // URL from a reconstructed record): "Local File", no
+    // host. Direct link: "Direct Link · host".
+    BOOL local = url.isFileURL;
+    NSString *host = local ? @"" : (url.host.length ? url.host : @"");
+    NSString *origin = LCLocalized(
+        local ? @"Local File" : @"Direct Link");
     NSString *label = host.length
-        ? [NSString stringWithFormat:@"%@ · %@",
-              LCLocalized(@"Direct Link"), host]
-        : LCLocalized(@"Direct Link");
-    identity.stableKey = LCUpdaterDirectIPASourceKey;
-    identity.humanName = LCLocalized(@"Direct Link");
+        ? [NSString stringWithFormat:@"%@ · %@", origin, host]
+        : origin;
+    identity.stableKey = local
+        ? LCUpdaterLocalImportSourceKey
+        : LCUpdaterDirectIPASourceKey;
+    identity.humanName = origin;
     identity.spokenOrigin = host;
     identity.wideDisplayName = label;
     identity.gridDisplayName = label;
@@ -9063,9 +9137,9 @@ static void LCUpdaterPresentPersistedPendingOutcomeSync(
         // source/asset key instead, exactly like the
         // in-memory direct flow.
         BOOL directLink =
-            LCUpdaterIsDirectLinkSourceKey(
+            LCUpdaterIsUndeclaredIPASourceKey(
                 LCUpdaterPendingOutcomeSourceKey(record)) ||
-            LCUpdaterIsDirectLinkSourceKey(
+            LCUpdaterIsUndeclaredIPASourceKey(
                 LCSafeString(archiveEntry[@"sourceKey"]));
         NSString *declaredBuild = nil;
         NSString *sourceKey = nil;
@@ -9074,7 +9148,12 @@ static void LCUpdaterPresentPersistedPendingOutcomeSync(
             // Actual version/build, empty source/asset: no
             // placeholder alias (shared marker decision).
             LCUpdaterDirectLinkArchiveFacts(
-                LCUpdaterDirectIPASourceKey,
+                LCUpdaterIsLocalImportSourceKey(
+                    LCUpdaterPendingOutcomeSourceKey(record)) ||
+                LCUpdaterIsLocalImportSourceKey(
+                    LCSafeString(archiveEntry[@"sourceKey"]))
+                    ? LCUpdaterLocalImportSourceKey
+                    : LCUpdaterDirectIPASourceKey,
                 actualVersion, actualBuild,
                 &declaredVersion, &declaredBuild,
                 &sourceKey, &assetKey);
@@ -9692,7 +9771,10 @@ static void LCUpdaterDownloadThenInstallAttempt(
         }
         return YES;
     };
-    LCUpdaterDownloadURLPolicyResult *policy = state.directLink
+    LCUpdaterDownloadURLPolicyResult *policy = state.localImport
+        ? LCUpdaterEvaluateArchiveDownloadURL(
+              state.directURL, state.localIdentityURL, NO)
+        : state.directLink
         ? LCUpdaterEvaluateDirectIPADownloadURL(state.directURL)
         : (version.downloadURL
             ? LCUpdaterEvaluateArchiveDownloadURL(version.downloadURL, version.sourceURL, version.isGitHub)
@@ -9711,7 +9793,33 @@ static void LCUpdaterDownloadThenInstallAttempt(
         }
     }
     LCUpdaterAppDownloadRequest *request = nil;
-    if (policy.allowed && state.directLink) {
+    if (policy.allowed && state.localImport) {
+        // Local import: fetch reads the picked file, the
+        // archive slot keys on the stable content identity
+        // URL, and the staged copy must match the content
+        // hash taken at pick time. No declared size (the
+        // hash is the stronger gate; a size would also arm
+        // the range probe against a file URL).
+        request = [LCUpdaterAppDownloadRequest
+            requestWithAppName:appName
+              bundleIdentifier:nil
+                       version:version.version
+                     remoteURL:state.directURL
+                     sourceURL:state.localIdentityURL
+                sourceIsGitHub:NO
+                  expectedSize:nil
+                expectedSHA256:state.localSHA256];
+        request.sourceName = LCLocalized(@"Local File");
+        request.sourceKey = LCUpdaterLocalImportSourceKey;
+        request.declaredBundleIdentifier = @"";
+        request.identityURL = state.localIdentityURL;
+        request.canonicalSourceURL =
+            LCUpdaterCanonicalArchiveURLString(
+                state.localIdentityURL);
+        request.canonicalDownloadURL =
+            request.canonicalSourceURL;
+        request.downloadScheme = @"file";
+    } else if (policy.allowed && state.directLink) {
         // Placeholder identity only: derived name/version +
         // the pasted link as its own source context. No
         // bundle declared (@"": declared none), no size/SHA
@@ -9744,7 +9852,9 @@ static void LCUpdaterDownloadThenInstallAttempt(
                      policy.reason ?: @"missing",
                      LCUpdaterDiagnosticSourceOrigin(version.downloadURL));
         failWithTitle(LCLocalized(@"Download unavailable"),
-                      state.directLink
+                      state.localImport
+                          ? LCLocalized(@"This file is not a supported IPA file.")
+                          : state.directLink
                           ? LCLocalized(@"This link is not a supported IPA download link.")
                           : LCLocalized(@"This download link is not supported, so the download did not start. Check the source and try again."));
         return;
@@ -9761,7 +9871,9 @@ static void LCUpdaterDownloadThenInstallAttempt(
                      @"backupPath": state.backupPath ?: @"",
                      @"backupDesignation":
                          state.backupDesignation ?: @"",
-                     @"sourceKey": LCUpdaterDirectIPASourceKey,
+                     @"sourceKey": state.localImport
+                         ? LCUpdaterLocalImportSourceKey
+                         : LCUpdaterDirectIPASourceKey,
                      @"actualVersion": state.actualVersion ?: @"",
                      @"actualBuild":
                          state.actualBuildVersion ?: @"",
@@ -10548,6 +10660,150 @@ void LCUpdaterPresentDirectIPADownloadPrompt(
         LCUpdaterPresentDirectIPADownload(controller, url);
     }]];
     LCUpdaterPresentFromHost(host, alert);
+}
+
+/// Local-file import flow start: hash the picked copy off
+/// main (the archive slot keys on content, so the same
+/// file re-imported reuses its slot instead of piling up
+/// copies), then run the shared undeclared-identity flow.
+/// A non-IPA pick, an unreadable/vanished copy, or a hash
+/// failure stops here with a toast — nothing is archived.
+static void LCUpdaterStartLocalIPAImport(
+    UIViewController *host, NSURL *fileURL) {
+    __weak UIViewController *weakHost = host;
+    dispatch_async(dispatch_get_global_queue(
+                       QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *sha256 = fileURL.isFileURL
+            ? LCSHA256HexOfFileAtPath(fileURL.path) : nil;
+        NSURL *identityURL = LCUpdaterLocalImportIdentityURL(
+            fileURL.lastPathComponent, sha256);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *controller =
+                weakHost ?: LCUpdaterHostTopViewController();
+            if (!identityURL || !sha256.length) {
+                LCUpdaterLog(@"Local IPA import rejected: %@",
+                             fileURL.lastPathComponent ?: @"");
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"This file is not a supported IPA file."),
+                    LCUpdaterToastStyleWarning);
+                return;
+            }
+            if (!controller) {
+                LCUpdaterShowToastGlobal(
+                    LCLocalized(@"The page closed before the import could start. Pick the file again."),
+                    LCUpdaterToastStyleWarning);
+                return;
+            }
+            NSString *appName =
+                LCUpdaterDirectIPAAppNameForURL(fileURL);
+            NSString *placeholder =
+                LCUpdaterDirectIPAPlaceholderVersionForURLWithFallback(
+                    fileURL, @"local");
+            LCSourceVersion *version =
+                [[LCSourceVersion alloc] init];
+            version.version = placeholder;
+            version.downloadURL = fileURL;
+            version.sourceURL = identityURL;
+            version.sourceName = LCLocalized(@"Local File");
+            version.sourceKey = LCUpdaterLocalImportSourceKey;
+            version.declaredBundleIdentifier = @"";
+            LCUpdaterDownloadFallbackState *state =
+                [[LCUpdaterDownloadFallbackState alloc] init];
+            state.directLink = YES;
+            state.localImport = YES;
+            state.directURL = fileURL;
+            state.localIdentityURL = identityURL;
+            state.localSHA256 = sha256;
+            state.appName = appName;
+            state.confirmTitle = LCLocalized(@"Install");
+            state.requiresConfirmation = YES;
+            state.originalVersion = placeholder;
+            state.attemptVersion = version;
+            state.attemptToVersion = placeholder;
+            state.triedSourceKeys = [NSMutableSet set];
+            state.triedDownloadKeys = [NSMutableSet set];
+            // Duplicate guard keyed by content identity:
+            // picking the same file twice attaches to the
+            // one in-flight import.
+            state.flowKey = [@"local\n"
+                stringByAppendingString:sha256];
+            state.flowToken = [NSUUID UUID].UUIDString;
+            NSMutableDictionary<NSString *, NSString *> *inFlight =
+                LCUpdaterDownloadInstallInFlight();
+            if (inFlight[state.flowKey]) {
+                LCUpdaterShowToastGlobal(
+                    LCLocalizedFormat(@"Importing… %@", appName),
+                    LCUpdaterToastStyleInfo);
+                return;
+            }
+            inFlight[state.flowKey] = state.flowToken;
+            LCUpdaterDownloadThenInstallAttempt(controller, state);
+        });
+    });
+}
+
+/// Picker delegate for the local import entry. Retained by
+/// the static set until pick/cancel; the host is weak (the
+/// flow re-resolves the top host if the page went away).
+@interface LCUpdaterLocalIPAImportPickerDelegate
+    : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, weak) UIViewController *host;
+@end
+
+static NSMutableSet *LCUpdaterLocalImportDelegates(void) {
+    static NSMutableSet *delegates;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        delegates = [NSMutableSet set];
+    });
+    return delegates;
+}
+
+@implementation LCUpdaterLocalIPAImportPickerDelegate
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    [LCUpdaterLocalImportDelegates() removeObject:self];
+    NSURL *url = urls.firstObject;
+    if (url) {
+        LCUpdaterStartLocalIPAImport(
+            self.host ?: LCUpdaterHostTopViewController(), url);
+    }
+}
+- (void)documentPickerWasCancelled:
+    (UIDocumentPickerViewController *)controller {
+    [LCUpdaterLocalImportDelegates() removeObject:self];
+}
+@end
+
+/// Local-file IPA import entry (Browse/Installed + menus).
+/// One file, copied in by the picker (asCopy), so no
+/// security-scoped access bookkeeping; the copy is hashed
+/// and archived through the shared flow.
+void LCUpdaterPresentLocalIPAImport(UIViewController *host) {
+    if (!host) {
+        return;
+    }
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *extension in @[@"ipa", @"tipa"]) {
+        UTType *type =
+            [UTType typeWithFilenameExtension:extension];
+        if (type) {
+            [types addObject:type];
+        }
+    }
+    if (!types.count) {
+        [types addObject:UTTypeData];
+    }
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:types asCopy:YES];
+    picker.allowsMultipleSelection = NO;
+    LCUpdaterLocalIPAImportPickerDelegate *delegate =
+        [[LCUpdaterLocalIPAImportPickerDelegate alloc] init];
+    delegate.host = host;
+    picker.delegate = delegate;
+    [LCUpdaterLocalImportDelegates() addObject:delegate];
+    LCUpdaterPresentFromHost(host, picker);
 }
 
 /// Translation target follows the UI language: Chinese UI gets

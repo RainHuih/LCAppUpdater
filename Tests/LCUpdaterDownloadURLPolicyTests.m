@@ -779,5 +779,68 @@ int main(void) {
         LCUpdaterDirectLinkDisplayVersion(nil, @"") == nil,
         @"direct-link display version hides the sentinel");
 
+    // Local-file import: marker exactness, undeclared
+    // union, content identity URL, placeholder sentinel.
+    failures += LCCheck(
+        [LCUpdaterLocalImportSourceKey
+            isEqualToString:@"local-import"] &&
+        LCUpdaterIsLocalImportSourceKey(@"local-import") &&
+        !LCUpdaterIsLocalImportSourceKey(@"Local-Import") &&
+        !LCUpdaterIsLocalImportSourceKey(@"direct-link") &&
+        LCUpdaterIsUndeclaredIPASourceKey(@"direct-link") &&
+        LCUpdaterIsUndeclaredIPASourceKey(@"local-import") &&
+        !LCUpdaterIsUndeclaredIPASourceKey(
+            @"https://source.example/apps.json") &&
+        !LCUpdaterIsUndeclaredIPASourceKey(nil),
+        @"local-import marker recognition is exact");
+    {
+        NSString *hash = [@"" stringByPaddingToLength:64
+            withString:@"a" startingAtIndex:0];
+        NSURL *identity = LCUpdaterLocalImportIdentityURL(
+            @"My App_1.2.ipa", hash);
+        failures += LCCheck(
+            [identity.absoluteString hasPrefix:
+                [@"file:///local-import/" stringByAppendingString:hash]] &&
+            [identity.lastPathComponent
+                isEqualToString:@"My App_1.2.ipa"] &&
+            LCUpdaterLocalImportIdentityURL(
+                @"App.tipa", hash) != nil &&
+            LCUpdaterLocalImportIdentityURL(
+                @"App.dylib", hash) == nil &&
+            LCUpdaterLocalImportIdentityURL(
+                @"App.ipa", @"xyz") == nil &&
+            LCUpdaterLocalImportIdentityURL(
+                @"App.ipa",
+                [hash uppercaseString]) == nil &&
+            LCUpdaterLocalImportIdentityURL(nil, hash) == nil &&
+            [LCUpdaterLocalImportIdentityURL(
+                @"dir/App.ipa", hash).lastPathComponent
+                isEqualToString:@"App.ipa"],
+            @"local-import identity URL keys on content hash");
+        NSString *targetVersion = nil;
+        NSString *targetBuild = nil;
+        NSString *handoffSource = @"sentinel";
+        NSString *handoffAsset = @"sentinel";
+        failures += LCCheck(
+            LCUpdaterDirectLinkArchiveFacts(
+                @"local-import", @"3.0", @"9",
+                &targetVersion, &targetBuild,
+                &handoffSource, &handoffAsset) &&
+            [targetVersion isEqualToString:@"3.0"] &&
+            [targetBuild isEqualToString:@"9"] &&
+            handoffSource == nil && handoffAsset == nil,
+            @"local-import archive handoff: actual version, "
+            @"empty source/asset, no alias");
+    }
+    failures += LCCheck(
+        [LCUpdaterDirectIPAPlaceholderVersionForURLWithFallback(
+            [NSURL URLWithString:@"file:///tmp/App.ipa"],
+            @"local") isEqualToString:@"local"] &&
+        [LCUpdaterDirectIPAPlaceholderVersionForURLWithFallback(
+            [NSURL URLWithString:@"file:///tmp/App_1.2.ipa"],
+            @"local") isEqualToString:@"1.2"] &&
+        LCUpdaterDirectLinkDisplayVersion(nil, @"local") == nil,
+        @"local placeholder sentinel hides like direct");
+
     return failures == 0 ? 0 : 1;
 }

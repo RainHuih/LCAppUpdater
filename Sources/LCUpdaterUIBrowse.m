@@ -19,9 +19,10 @@
 /// from URL), so its accessibility label names both
 /// actions instead of a generic "Add".
 static NSString *LCUpdaterBrowsePlusAccessibilityLabel(void) {
-    return [NSString stringWithFormat:@"%@ / %@",
+    return [NSString stringWithFormat:@"%@ / %@ / %@",
         LCLocalized(@"Add Source"),
-        LCLocalized(@"Download IPA from URL")];
+        LCLocalized(@"Download IPA from URL"),
+        LCLocalized(@"Import IPA from File")];
 }
 
 static void LCUpdaterFlushBrowseCellTiming(void);
@@ -1571,7 +1572,15 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                                        @"folder.badge.plus"]
                        identifier:nil
                           handler:^(__unused UIAction *action) {
-            [weakSelf addSource];
+            // Let the menu dismissal finish before the
+            // sheet rises: presenting in the same runloop
+            // left a one-frame menu ghost over the card
+            // (Hui 2026-12-28 video).
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                [weakSelf addSource];
+            });
         }],
         [UIAction actionWithTitle:
                       LCLocalized(@"Download IPA from URL")
@@ -1579,10 +1588,32 @@ static NSUInteger LCUpdaterBrowseKeysHash(
                                        @"arrow.down.circle"]
                        identifier:nil
                           handler:^(__unused UIAction *action) {
-            LCUpdaterBrowseViewController *controller = weakSelf;
-            if (controller) {
-                LCUpdaterPresentDirectIPADownloadPrompt(controller);
-            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterBrowseViewController *controller =
+                    weakSelf;
+                if (controller) {
+                    LCUpdaterPresentDirectIPADownloadPrompt(
+                        controller);
+                }
+            });
+        }],
+        [UIAction actionWithTitle:
+                      LCLocalized(@"Import IPA from File")
+                            image:[UIImage systemImageNamed:
+                                       @"folder"]
+                       identifier:nil
+                          handler:^(__unused UIAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterBrowseViewController *controller =
+                    weakSelf;
+                if (controller) {
+                    LCUpdaterPresentLocalIPAImport(controller);
+                }
+            });
         }],
     ]];
 }

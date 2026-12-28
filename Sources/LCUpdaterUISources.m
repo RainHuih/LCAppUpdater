@@ -1328,15 +1328,21 @@ static CGFloat LCUpdaterFixedAppRowHeight(void) {
                 image:[UIImage systemImageNamed:@"square.and.arrow.up"]
                 identifier:nil
                 handler:^(__unused UIAction *action) {
-                    LCUpdaterSourcesViewController *controller = weakSelf;
-                    if (!controller) { return; }
-                    UIActivityViewController *activity =
-                        [[UIActivityViewController alloc] initWithActivityItems:@[value]
-                                                          applicationActivities:nil];
-                    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
-                    activity.popoverPresentationController.sourceView = cell ?: tableView;
-                    activity.popoverPresentationController.sourceRect = (cell ?: tableView).bounds;
-                    LCUpdaterPresentFromHost(controller, activity);
+                    // Delay past the context-menu dismissal
+                    // (ghost frame, Hui 2026-12-28).
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        LCUpdaterSourcesViewController *controller = weakSelf;
+                        if (!controller) { return; }
+                        UIActivityViewController *activity =
+                            [[UIActivityViewController alloc] initWithActivityItems:@[value]
+                                                              applicationActivities:nil];
+                        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+                        activity.popoverPresentationController.sourceView = cell ?: tableView;
+                        activity.popoverPresentationController.sourceRect = (cell ?: tableView).bounds;
+                        LCUpdaterPresentFromHost(controller, activity);
+                    });
                 }];
             return [UIMenu menuWithTitle:@"" children:@[copy, share]];
         }];

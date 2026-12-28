@@ -596,11 +596,12 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
 
 - (void)deleteArchivedFileAtPath:(NSString *)path completion:(nullable void (^)(NSError * _Nullable error))completion {
     if (!path.length) {
+        // Nothing named, nothing to delete: the requested
+        // end state already holds, so this is success, not
+        // an error card (Hui 2026-12-28).
         if (completion) {
-            NSError *error = LCUpdaterArchiveDeleteError(LCUpdaterAppDownloadsDeleteErrorNotFound,
-                                                         LCLocalized(@"This IPA file no longer exists. The list has been refreshed."), nil);
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(error);
+                completion(nil);
             });
         }
         return;
@@ -653,9 +654,16 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 changed = YES;
                 LCUpdaterLog(@"Archive deleted: %@", key.lastPathComponent);
             } else {
-                result = LCUpdaterArchiveRemovalError(rawError);
                 LCUpdaterArchiveDeleteFailure failure = LCUpdaterClassifyArchiveDeleteError(rawError);
+                // Already gone (pruned/externally removed
+                // between scan and tap): clean the index
+                // below and report success — the list
+                // refreshing is the whole feedback, no
+                // error card for a satisfied end state.
+                result = failure == LCUpdaterArchiveDeleteFailureNotFound
+                    ? nil : LCUpdaterArchiveRemovalError(rawError);
                 if (failure == LCUpdaterArchiveDeleteFailureNotFound) {
+                    LCUpdaterLog(@"Archive already gone, index cleaned: %@", key.lastPathComponent);
                     [deletedIndexNames addObject:key.lastPathComponent];
                     if (![self aliasRecordPendingForHandoff:handoff
                                                      atDate:[NSDate date]]) {
@@ -668,13 +676,13 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                 }
             }
         } else {
-            if (existedBefore) {
-                // Reconcile just auto-deleted the file (keep count 0); the
-                // requested end state is already satisfied.
-                result = nil;
-            } else {
-                result = LCUpdaterArchiveDeleteError(LCUpdaterAppDownloadsDeleteErrorNotFound,
-                                                     LCLocalized(@"This IPA file no longer exists. The list has been refreshed."), nil);
+            // Missing at delete time (reconcile auto-delete,
+            // prune, or external removal after the scan):
+            // index/handoff cleanup below + list refresh is
+            // the feedback. Success, never an error card.
+            result = nil;
+            if (!existedBefore) {
+                LCUpdaterLog(@"Archive already gone, index cleaned: %@", key.lastPathComponent);
             }
             [deletedIndexNames addObject:key.lastPathComponent];
             if (handoff) {

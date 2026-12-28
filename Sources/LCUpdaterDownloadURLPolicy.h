@@ -240,6 +240,43 @@ FOUNDATION_EXPORT NSString * const LCUpdaterDirectIPASourceKey;
 FOUNDATION_EXPORT BOOL LCUpdaterIsDirectLinkSourceKey(
     NSString * _Nullable sourceKey);
 
+/// Archive-index source key stamped on local-file imports
+/// (user-picked .ipa/.tipa, no source listing). Same
+/// non-bindable-marker role as the direct-link key: the
+/// placeholder identity stays in the archive slot, confirm/
+/// handoff use the actual IPA identity, no alias records.
+FOUNDATION_EXPORT NSString * const LCUpdaterLocalImportSourceKey;
+
+/// YES when a stored source key is exactly the local-import
+/// marker. Exact match only, like the direct-link marker.
+FOUNDATION_EXPORT BOOL LCUpdaterIsLocalImportSourceKey(
+    NSString * _Nullable sourceKey);
+
+/// YES for either undeclared-IPA marker (direct link or
+/// local import): the archive/record carries only a
+/// file-name placeholder identity, so confirm/handoff must
+/// use the IPA's actual identity with no source/asset key.
+FOUNDATION_EXPORT BOOL LCUpdaterIsUndeclaredIPASourceKey(
+    NSString * _Nullable sourceKey);
+
+/// Stable provenance identity URL for a local import:
+/// file:///local-import/<sha256>/<file name>. The picked
+/// file's own path is a one-off Inbox copy (different every
+/// pick), so the slot identity keys on content instead —
+/// re-importing the same file reuses its archive slot.
+/// nil unless the hash is 64 lowercase hex chars and the
+/// file name ends .ipa/.tipa.
+FOUNDATION_EXPORT NSURL * _Nullable LCUpdaterLocalImportIdentityURL(
+    NSString * _Nullable fileName,
+    NSString * _Nullable sha256Hex);
+
+/// Placeholder identity version with a caller-chosen
+/// sentinel when the file name carries no version
+/// ("direct" for links, "local" for file imports).
+FOUNDATION_EXPORT NSString *
+LCUpdaterDirectIPAPlaceholderVersionForURLWithFallback(
+    NSURL * _Nullable url, NSString * _Nullable fallback);
+
 /// Handoff facts for a direct-link archive (Downloads
 /// reinstall, reconstructed outcome): YES when `sourceKey`
 /// is the marker, with target version/build set to the

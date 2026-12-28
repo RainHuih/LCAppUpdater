@@ -121,6 +121,18 @@ int main(void) {
         CHECK([LCLocalized(@"The page closed before the download could start. Paste the link again.")
                   isEqualToString:@"页面已关闭，下载未能开始，请重新粘贴链接。"],
               "batch7 host-gone feedback Chinese");
+        CHECK([LCLocalized(@"Import IPA from File")
+                  isEqualToString:@"从文件导入 IPA"] &&
+              [LCLocalized(@"Local File")
+                  isEqualToString:@"本地文件"],
+              "local import menu/origin Chinese");
+        CHECK([LCLocalized(@"This file is not a supported IPA file.")
+                  isEqualToString:@"这个文件不是受支持的 IPA 文件。"] &&
+              [LCLocalized(@"The page closed before the import could start. Pick the file again.")
+                  isEqualToString:@"页面已关闭，导入未能开始，请重新选择文件。"] &&
+              [LCLocalized(@"Importing… %@")
+                  isEqualToString:@"正在导入… %@"],
+              "local import feedback Chinese");
 
         if (saved) {
             [defaults setObject:saved forKey:LCUpdaterLanguageDefaultsKey];

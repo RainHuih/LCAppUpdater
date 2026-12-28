@@ -175,6 +175,7 @@ LCUpdaterEvaluateRawArchiveDownloadURL(id rawValue,
 }
 
 NSString * const LCUpdaterDirectIPASourceKey = @"direct-link";
+NSString * const LCUpdaterLocalImportSourceKey = @"local-import";
 
 BOOL LCUpdaterDirectIPAURLLooksLikeIPA(NSURL *url) {
     if (![url isKindOfClass:[NSURL class]]) {
@@ -436,9 +437,21 @@ NSString *LCUpdaterDirectIPAAppNameForURL(NSURL *url) {
 }
 
 NSString *LCUpdaterDirectIPAPlaceholderVersionForURL(NSURL *url) {
+    return LCUpdaterDirectIPAPlaceholderVersionForURLWithFallback(
+        url, @"direct");
+}
+
+NSString *
+LCUpdaterDirectIPAPlaceholderVersionForURLWithFallback(
+    NSURL *url, NSString *fallback) {
     NSString *version = nil;
     LCUpdaterDirectIPASplitFileName(url, NULL, &version);
-    return version.length ? version : @"direct";
+    if (version.length) {
+        return version;
+    }
+    return [fallback isKindOfClass:[NSString class]] &&
+            fallback.length
+        ? fallback : @"direct";
 }
 
 BOOL LCUpdaterDirectIPAActualIdentityReadable(
@@ -457,6 +470,48 @@ BOOL LCUpdaterIsDirectLinkSourceKey(NSString *sourceKey) {
         [sourceKey isEqualToString:LCUpdaterDirectIPASourceKey];
 }
 
+BOOL LCUpdaterIsLocalImportSourceKey(NSString *sourceKey) {
+    return [sourceKey isKindOfClass:[NSString class]] &&
+        [sourceKey isEqualToString:LCUpdaterLocalImportSourceKey];
+}
+
+BOOL LCUpdaterIsUndeclaredIPASourceKey(NSString *sourceKey) {
+    return LCUpdaterIsDirectLinkSourceKey(sourceKey) ||
+        LCUpdaterIsLocalImportSourceKey(sourceKey);
+}
+
+NSURL *LCUpdaterLocalImportIdentityURL(NSString *fileName,
+                                       NSString *sha256Hex) {
+    if (![fileName isKindOfClass:[NSString class]] ||
+        ![sha256Hex isKindOfClass:[NSString class]] ||
+        sha256Hex.length != 64) {
+        return nil;
+    }
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdef"];
+    if ([sha256Hex rangeOfCharacterFromSet:hex.invertedSet]
+            .location != NSNotFound) {
+        return nil;
+    }
+    // Last path component only: a picked name never carries
+    // directories into the identity, and the extension gate
+    // keeps non-IPA picks out of the import slot entirely.
+    NSString *base = fileName.lastPathComponent;
+    NSString *lower = base.lowercaseString;
+    if (![lower hasSuffix:@".ipa"] &&
+        ![lower hasSuffix:@".tipa"]) {
+        return nil;
+    }
+    NSString *encoded = [base
+        stringByAddingPercentEncodingWithAllowedCharacters:
+            [NSCharacterSet URLPathAllowedCharacterSet]];
+    if (!encoded.length) {
+        return nil;
+    }
+    return [NSURL URLWithString:[NSString stringWithFormat:
+        @"file:///local-import/%@/%@", sha256Hex, encoded]];
+}
+
 BOOL LCUpdaterDirectLinkArchiveFacts(
     NSString *sourceKey, NSString *actualVersion,
     NSString *actualBuild, NSString **outTargetVersion,
@@ -466,7 +521,7 @@ BOOL LCUpdaterDirectLinkArchiveFacts(
     if (outTargetBuild) { *outTargetBuild = nil; }
     if (outSourceKey) { *outSourceKey = nil; }
     if (outAssetKey) { *outAssetKey = nil; }
-    if (!LCUpdaterIsDirectLinkSourceKey(sourceKey)) {
+    if (!LCUpdaterIsUndeclaredIPASourceKey(sourceKey)) {
         return NO;
     }
     if (outTargetVersion) {
@@ -493,7 +548,8 @@ NSString *LCUpdaterDirectLinkDisplayVersion(
     }
     if (![placeholderVersion isKindOfClass:[NSString class]] ||
         !placeholderVersion.length ||
-        [placeholderVersion isEqualToString:@"direct"]) {
+        [placeholderVersion isEqualToString:@"direct"] ||
+        [placeholderVersion isEqualToString:@"local"]) {
         return nil;
     }
     return placeholderVersion;

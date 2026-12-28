@@ -423,11 +423,12 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         // No navigation bar in native mode (blank title row);
         // search + filter/sort controls share the header row.
         UIButton *addButton = LCUpdaterMakeGroupedPlusButton(
-            LCLocalized(@"Download IPA from URL"));
+            [NSString stringWithFormat:@"%@ / %@",
+                LCLocalized(@"Download IPA from URL"),
+                LCLocalized(@"Import IPA from File")]);
         _directDownloadButton = addButton;
-        [addButton addTarget:self
-                      action:@selector(directDownloadTapped)
-            forControlEvents:UIControlEventTouchUpInside];
+        addButton.menu = [self directImportMenu];
+        addButton.showsMenuAsPrimaryAction = YES;
         searchRow = [[UIStackView alloc]
             initWithArrangedSubviews:@[_searchBar,
                 LCUpdaterGroupedIconCapsule(@[_filterMenuButton,
@@ -648,7 +649,10 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
     _filterMenuButton.accessibilityHint =
         LCLocalized(@"Opens filter and sort options");
     _directDownloadButton.accessibilityLabel =
-        LCLocalized(@"Download IPA from URL");
+        [NSString stringWithFormat:@"%@ / %@",
+            LCLocalized(@"Download IPA from URL"),
+            LCLocalized(@"Import IPA from File")];
+    _directDownloadButton.menu = [self directImportMenu];
     _searchBar.placeholder =
         LCLocalized(@"Search apps, bundle IDs, or sources");
     @try {
@@ -1956,12 +1960,16 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
         [items addObject:
             LCSymbolBarItem(@"arrow.clockwise", LCLocalized(@"Refresh"), self,
                             @selector(manualRefresh))];
-        // Direct IPA link entry, straight to the paste card
-        // (no menu: Add Source belongs on Browse).
-        [items addObject:
-            LCSymbolBarItem(@"plus",
-                            LCLocalized(@"Download IPA from URL"),
-                            self, @selector(directDownloadTapped))];
+        // Direct IPA entries (link / local file); Add
+        // Source belongs on Browse, so no source item here.
+        UIBarButtonItem *plusItem = [[UIBarButtonItem alloc]
+            initWithImage:[UIImage systemImageNamed:@"plus"]
+                     menu:[self directImportMenu]];
+        plusItem.accessibilityLabel =
+            [NSString stringWithFormat:@"%@ / %@",
+                LCLocalized(@"Download IPA from URL"),
+                LCLocalized(@"Import IPA from File")];
+        [items addObject:plusItem];
     }
     if (_filter == LCUpdaterInstalledFilterUnmatched) {
         UIBarButtonItem *autoLink = [[UIBarButtonItem alloc]
@@ -1976,6 +1984,44 @@ static uint64_t LCUpdaterInstalledContentKeysHash(
 }
 - (void)directDownloadTapped {
     LCUpdaterPresentDirectIPADownloadPrompt(self);
+}
+/// "+" menu: download an IPA from a pasted link, or import
+/// a local .ipa/.tipa file. Shared by the native search-row
+/// capsule and the modal navigation bar.
+- (UIMenu *)directImportMenu {
+    __weak typeof(self) weakSelf = self;
+    return [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:
+                      LCLocalized(@"Download IPA from URL")
+                            image:[UIImage systemImageNamed:
+                                       @"arrow.down.circle"]
+                       identifier:nil
+                          handler:^(__unused UIAction *action) {
+            // Menu dismissal first (ghost frame, Hui
+            // 2026-12-28 video), then the card.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                [weakSelf directDownloadTapped];
+            });
+        }],
+        [UIAction actionWithTitle:
+                      LCLocalized(@"Import IPA from File")
+                            image:[UIImage systemImageNamed:
+                                       @"folder"]
+                       identifier:nil
+                          handler:^(__unused UIAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.35 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                LCUpdaterInstalledViewController *controller =
+                    weakSelf;
+                if (controller) {
+                    LCUpdaterPresentLocalIPAImport(controller);
+                }
+            });
+        }],
+    ]];
 }
 
 /// Batch auto-link, effective for unmatched apps: the matcher

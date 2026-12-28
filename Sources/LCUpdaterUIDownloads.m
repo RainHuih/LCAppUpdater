@@ -675,14 +675,19 @@ static LCUpdaterSourceDisplayIdentity *
 LCDownloadsDirectLinkDisplayIdentity(NSString *canonicalSourceURL) {
     LCUpdaterSourceDisplayIdentity *identity =
         [[LCUpdaterSourceDisplayIdentity alloc] init];
-    NSString *host =
-        [NSURL URLWithString:canonicalSourceURL ?: @""].host ?: @"";
+    NSURL *sourceURL =
+        [NSURL URLWithString:canonicalSourceURL ?: @""];
+    BOOL local = sourceURL.isFileURL;
+    NSString *host = local ? @"" : (sourceURL.host ?: @"");
+    NSString *origin = LCLocalized(
+        local ? @"Local File" : @"Direct Link");
     NSString *label = host.length
-        ? [NSString stringWithFormat:@"%@ · %@",
-              LCLocalized(@"Direct Link"), host]
-        : LCLocalized(@"Direct Link");
-    identity.stableKey = LCUpdaterDirectIPASourceKey;
-    identity.humanName = LCLocalized(@"Direct Link");
+        ? [NSString stringWithFormat:@"%@ · %@", origin, host]
+        : origin;
+    identity.stableKey = local
+        ? LCUpdaterLocalImportSourceKey
+        : LCUpdaterDirectIPASourceKey;
+    identity.humanName = origin;
     identity.spokenOrigin = host;
     identity.wideDisplayName = label;
     identity.gridDisplayName = label;
@@ -755,7 +760,7 @@ void LCUpdaterInstallArchivedIPA(
         // like the in-memory direct flow — actual name and
         // version on the card, actual version with empty
         // source/asset keys at handoff, no alias recorded.
-        BOOL directLink = LCUpdaterIsDirectLinkSourceKey(
+        BOOL directLink = LCUpdaterIsUndeclaredIPASourceKey(
             LCSafeString(archiveEntry[@"sourceKey"]));
         NSString *directActualName = nil;
         NSString *directActualVersion = nil;
@@ -2218,14 +2223,25 @@ static NSString *LCDownloadsDisplaySignature(
                 image:[UIImage systemImageNamed:@"square.and.arrow.up"]
                 identifier:nil
                 handler:^(__unused UIAction *action) {
-                    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
-                    [weakSelf shareArchivedIPA:archived sourceView:cell ?: tableView];
+                    // Delay past the context-menu dismissal:
+                    // presenting into it ghosted one frame
+                    // (Hui 2026-12-28).
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+                        [weakSelf shareArchivedIPA:archived sourceView:cell ?: tableView];
+                    });
                 }];
             UIAction *deleteAction = [UIAction actionWithTitle:LCLocalized(@"Delete")
                 image:[UIImage systemImageNamed:@"trash"]
                 identifier:nil
                 handler:^(__unused UIAction *action) {
-                    [weakSelf deleteArchivedIPA:archived];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        [weakSelf deleteArchivedIPA:archived];
+                    });
                 }];
             deleteAction.attributes = UIMenuElementAttributesDestructive;
             return [UIMenu menuWithTitle:@"" children:@[share, deleteAction]];

@@ -1930,8 +1930,14 @@ static NSString *LCUpdaterIndexBundleForDeclared(
     if (!request) {
         return nil;
     }
-    LCUpdaterDownloadURLPolicyResult *policy =
-        LCUpdaterEvaluateArchiveDownloadURL(request.remoteURL, request.sourceURL, request.sourceIsGitHub);
+    // Local import: identity keys on the stable content
+    // identity URL (its own source context); the fetch
+    // policy for the picked file is judged separately in
+    // downloadAppOnQueue.
+    NSURL *identityURL = request.identityURL;
+    LCUpdaterDownloadURLPolicyResult *policy = identityURL
+        ? LCUpdaterEvaluateArchiveDownloadURL(identityURL, identityURL, NO)
+        : LCUpdaterEvaluateArchiveDownloadURL(request.remoteURL, request.sourceURL, request.sourceIsGitHub);
     if (!policy.allowed || !policy.resolvedURL) {
         return nil;
     }
@@ -1942,7 +1948,7 @@ static NSString *LCUpdaterIndexBundleForDeclared(
                                              request.declaredBundleIdentifier,
                                              request.bundleIdentifier)
                                               version:request.version
-                                            sourceURL:request.sourceURL
+                                            sourceURL:identityURL ?: request.sourceURL
                                           downloadURL:policy.resolvedURL
                                        downloadScheme:policy.resolvedURL.scheme];
     [self stampAliasMetadataOnIdentity:identity
@@ -1978,8 +1984,10 @@ static NSString *LCUpdaterIndexBundleForDeclared(
     if (!download) {
         return nil;
     }
-    LCUpdaterDownloadURLPolicyResult *policy =
-        LCUpdaterEvaluateArchiveDownloadURL(download.remoteURL, download.sourceURL, download.sourceIsGitHub);
+    NSURL *identityURL = download.identityURL;
+    LCUpdaterDownloadURLPolicyResult *policy = identityURL
+        ? LCUpdaterEvaluateArchiveDownloadURL(identityURL, identityURL, NO)
+        : LCUpdaterEvaluateArchiveDownloadURL(download.remoteURL, download.sourceURL, download.sourceIsGitHub);
     if (!policy.allowed || !policy.resolvedURL) {
         return nil;
     }
@@ -1990,7 +1998,7 @@ static NSString *LCUpdaterIndexBundleForDeclared(
                                              download.declaredBundleIdentifier,
                                              download.bundleIdentifier)
                                               version:download.version
-                                            sourceURL:download.sourceURL
+                                            sourceURL:identityURL ?: download.sourceURL
                                           downloadURL:policy.resolvedURL
                                        downloadScheme:policy.resolvedURL.scheme];
     [self stampAliasMetadataOnIdentity:identity
@@ -5809,6 +5817,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         failed.sourceIsGitHub = request.sourceIsGitHub;
         failed.sourceName = request.sourceName;
         failed.sourceKey = LCUpdaterNormalizedSourceKey(request.sourceKey);
+        failed.identityURL = request.identityURL;
         failed.canonicalSourceURL = request.canonicalSourceURL;
         failed.canonicalDownloadURL = request.canonicalDownloadURL;
         failed.downloadScheme = request.downloadScheme;
@@ -5861,6 +5870,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             existing.remoteURL = request.remoteURL;
             if (request.sourceURL) {
                 existing.sourceURL = request.sourceURL;
+            }
+            if (request.identityURL) {
+                existing.identityURL = request.identityURL;
             }
             existing.sourceIsGitHub = request.sourceIsGitHub;
         }
@@ -6061,6 +6073,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         done.sourceIsGitHub = request.sourceIsGitHub;
         done.sourceName = request.sourceName;
         done.sourceKey = LCUpdaterNormalizedSourceKey(request.sourceKey);
+        done.identityURL = request.identityURL;
         done.canonicalSourceURL = identity.canonicalSourceURL;
         done.canonicalDownloadURL = identity.canonicalDownloadURL;
         done.downloadScheme = identity.downloadScheme;
@@ -6089,6 +6102,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     download.sourceIsGitHub = request.sourceIsGitHub;
     download.sourceName = request.sourceName;
     download.sourceKey = LCUpdaterNormalizedSourceKey(request.sourceKey);
+    download.identityURL = request.identityURL;
     download.canonicalSourceURL = identity.canonicalSourceURL;
     download.canonicalDownloadURL = identity.canonicalDownloadURL;
     download.downloadScheme = identity.downloadScheme;

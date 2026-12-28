@@ -15,6 +15,7 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterDevWhitelistPolicy.h"
 #import "LCUpdaterDownloadURLPolicy.h"
+#import "LCUpdaterFileHashPolicy.h"
 #import "LCUpdaterDiagnosticsPolicy.h"
 #import "LCUpdaterDownloadSpeedPolicy.h"
 #import "LCUpdaterFallbackPolicy.h"
@@ -1044,6 +1045,14 @@ void LCUpdaterPresentDirectIPADownloadPrompt(
     UIViewController * _Nonnull host);
 void LCUpdaterPresentDirectIPADownload(
     UIViewController * _Nonnull host, NSURL * _Nonnull url);
+/// Local-file IPA import entry (Browse/Installed + menus):
+/// document picker for one .ipa/.tipa, then the same
+/// undeclared-identity flow as a direct link — archive,
+/// confirm with the actual identity, handoff with no alias.
+/// Provenance keys on the file content hash under the
+/// local-import marker, so re-imports reuse the slot.
+void LCUpdaterPresentLocalIPAImport(
+    UIViewController * _Nonnull host);
 @interface LCUpdaterExpandedHitButton : UIButton
 @end
 

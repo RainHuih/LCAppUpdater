@@ -116,6 +116,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 @property (nonatomic, copy, nullable) NSString *canonicalSourceURL;
 @property (nonatomic, copy, nullable) NSString *canonicalDownloadURL;
 @property (nonatomic, copy, nullable) NSString *downloadScheme;
+/// Provenance identity override (local-file import): the
+/// archive slot keys on this stable content identity URL
+/// instead of remoteURL, whose picked-file path changes on
+/// every pick. Fetching still reads remoteURL. nil for
+/// ordinary source/direct-link downloads.
+@property (nonatomic, strong, nullable) NSURL *identityURL;
 @property (nonatomic, assign) LCUpdaterAppDownloadState state;
 @property (nonatomic, assign) int64_t receivedBytes;
 @property (nonatomic, assign) int64_t expectedBytes;
@@ -153,6 +159,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 @property (nonatomic, copy, nullable) NSString *canonicalSourceURL;
 @property (nonatomic, copy, nullable) NSString *canonicalDownloadURL;
 @property (nonatomic, copy, nullable) NSString *downloadScheme;
+/// Provenance identity override (local-file import): the
+/// archive slot keys on this stable content identity URL
+/// instead of remoteURL, whose picked-file path changes on
+/// every pick. Fetching still reads remoteURL. nil for
+/// ordinary source/direct-link downloads.
+@property (nonatomic, strong, nullable) NSURL *identityURL;
 + (instancetype)requestWithAppName:(NSString *)appName
                   bundleIdentifier:(nullable NSString *)bundleIdentifier
                            version:(NSString *)version
