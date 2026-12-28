@@ -162,7 +162,7 @@
     _stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     _stack.axis = UILayoutConstraintAxisVertical;
     _stack.alignment = UIStackViewAlignmentFill;
-    _stack.spacing = 12;
+    _stack.spacing = 8;
     [_stack setCustomSpacing:6 afterView:title];
     [_stack setCustomSpacing:16 afterView:message];
     _stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -225,10 +225,10 @@
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-16],
+        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-12],
         [_stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16],
         [_stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-16],
-        [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [_stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:12],
         [_stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
         [_stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
         [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
@@ -244,12 +244,12 @@
     if (@available(iOS 26.0, *)) {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.bottomAnchor
-                           constant:-16];
+                           constant:-12];
         _buttonsBottom.active = YES;
         _buttonsKeyboardBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:
                 self.view.keyboardLayoutGuide.topAnchor
-                           constant:-16];
+                           constant:-12];
         [[NSNotificationCenter defaultCenter]
             addObserver:self
                selector:@selector(keyboardFrameChanged:)
@@ -258,10 +258,10 @@
     } else if (@available(iOS 15.0, *)) {
         [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor
-                           constant:-16].active = YES;
+                           constant:-12].active = YES;
     } else {
         [buttons.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor
-                                             constant:-16].active = YES;
+                                             constant:-12].active = YES;
     }
     [self fieldChanged];
 }
@@ -319,12 +319,12 @@
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
     } else {
-        CGFloat stackHeight = LCUpdaterStackContentHeight(
+        CGFloat stackHeight = LCUpdaterStackFrameHeight(
             _stack, width - 32);
         // 16 top + stack + 16 gap + 48 buttons + 16 bottom +
         // safe-area bottom (no grabber allowance).
-        total = stackHeight + 16 + 16 +
-            LCScaledValue(48) + 16 +
+        total = stackHeight + 12 + 12 +
+            LCScaledValue(48) + 12 +
             LCUpdaterCardBottomInset(self.view);
         LCUpdaterLogCardFit(@"Unlock", total, stackHeight,
                             self.view);
@@ -536,12 +536,16 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
                     customDetentWithIdentifier:@"LCUpdaterUnlockFit"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
                         CGFloat height = weakCard.preferredContentSize.height;
+                        LCUpdaterLogDetentResolve(@"Unlock", height,
+                            context.maximumDetentValue);
                         if (height <= 0) {
                             return MIN(LCScaledValue(480), context.maximumDetentValue);
                         }
                         return MIN(height, context.maximumDetentValue);
                     }];
             card.sheetPresentationController.detents = @[detent];
+            card.sheetPresentationController
+                .selectedDetentIdentifier = @"LCUpdaterUnlockFit";
         } else {
             card.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];

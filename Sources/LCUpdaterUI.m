@@ -200,6 +200,30 @@ CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
     return total;
 }
 
+void LCUpdaterLogDetentResolve(NSString *name, CGFloat height,
+                               CGFloat maximum) {
+    LCUpdaterLog(@"CardFitResolve %@ height=%.0f max=%.0f",
+                 name, height, maximum);
+}
+CGFloat LCUpdaterStackFrameHeight(UIStackView *stack, CGFloat width) {
+    // Ground truth: the laid-out frame. Every card stack is
+    // top-pinned with only a bottom ceiling (or pinned to a
+    // scroll view's content guide), so its frame height is
+    // exactly the content height even inside a taller sheet.
+    // Row-by-row fitting still inflated on device (Confirm
+    // detent hit the large maximum, Download hit its 260
+    // cap, both with a large blank; Hui 2026-12-28 on
+    // 6a5ceac): arranged rows carry stack-generated
+    // constraints to the stack, and fitting a row in place
+    // lets those external constraints pull the fitted
+    // height toward the stack/sheet height.
+    CGFloat frameHeight = CGRectGetHeight(stack.bounds);
+    if (frameHeight > 0) {
+        return ceil(frameHeight);
+    }
+    return LCUpdaterStackContentHeight(stack, width);
+}
+
 /// Content key for the card fitting caches below: width
 /// + Dynamic Type category + every label/button text
 /// (length+hash, never the full string), font size and
@@ -456,7 +480,7 @@ static NSString *LCUpdaterFittingCacheKey(
     }
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 8;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     _contentStack = stack;
     UIScrollView *scroll = [[UIScrollView alloc] init];
@@ -506,22 +530,22 @@ static NSString *LCUpdaterFittingCacheKey(
     if (@available(iOS 26.0, *)) {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:self.view.bottomAnchor
-                           constant:-16];
+                           constant:-12];
         _buttonsKeyboardBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:
                 self.view.keyboardLayoutGuide.topAnchor
-                           constant:-16];
+                           constant:-12];
     } else {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:
                 self.view.keyboardLayoutGuide.topAnchor
-                           constant:-16];
+                           constant:-12];
     }
     [NSLayoutConstraint activateConstraints:@[
-        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [scroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-16],
+        [scroll.bottomAnchor constraintEqualToAnchor:buttons.topAnchor constant:-12],
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
         [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
@@ -545,10 +569,14 @@ static NSString *LCUpdaterFittingCacheKey(
                     customDetentWithIdentifier:@"LCUpdaterCardAlertFit"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
                         CGFloat height = weakSelf.preferredContentSize.height;
+                        LCUpdaterLogDetentResolve(@"CardAlert", height,
+                            context.maximumDetentValue);
                         return height > 0
                             ? MIN(height, context.maximumDetentValue)
                             : context.maximumDetentValue * 0.5;
                     }]];
+            self.sheetPresentationController
+                .selectedDetentIdentifier = @"LCUpdaterCardAlertFit";
         } else {
             self.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];
@@ -630,7 +658,7 @@ static NSString *LCUpdaterFittingCacheKey(
     // Scroll view has no intrinsic height: measure the content
     // stack directly so long messages size the card (and scroll
     // only when the detent caps it).
-    CGFloat contentHeight = LCUpdaterStackContentHeight(
+    CGFloat contentHeight = LCUpdaterStackFrameHeight(
         _contentStack, width - 32);
     CGFloat buttonHeight = LCScaledValue(48);
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
@@ -638,14 +666,10 @@ static NSString *LCUpdaterFittingCacheKey(
     // Measure the action row at its capped width: a long title
     // that wraps at 340 (wide sheet) grows past the fixed-height
     // formula, and the detent must grow with it.
-    if (_buttonsStack) {
-        CGSize buttonsFitting = [_buttonsStack
-            systemLayoutSizeFittingSize:
-                CGSizeMake(MIN(340, width - 32),
-                           UILayoutFittingCompressedSize.height)
-            withHorizontalFittingPriority:UILayoutPriorityRequired
-            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        buttonsHeight = MAX(buttonsHeight, ceil(buttonsFitting.height));
+    if (_buttonsStack &&
+        CGRectGetHeight(_buttonsStack.bounds) > 0) {
+        buttonsHeight = MAX(buttonsHeight,
+            ceil(CGRectGetHeight(_buttonsStack.bounds)));
     }
     // + safe-area bottom: buttons anchor to the safe area,
     // whose bottom inset only exists once presented; the
@@ -655,8 +679,8 @@ static NSString *LCUpdaterFittingCacheKey(
     // safe-area bottom; no extra grabber allowance (the
     // 20/14/12 padding stack left visible blank, Hui
     // 2026-12-28).
-    CGFloat total = 16 + contentHeight + 16 + buttonsHeight +
-        16 + LCUpdaterCardBottomInset(self.view);
+    CGFloat total = 12 + contentHeight + 12 + buttonsHeight +
+        12 + LCUpdaterCardBottomInset(self.view);
     _fittingCacheKey = fittingKey;
     _fittingCacheTotal = total;
     if (fabs(self.preferredContentSize.height - total) > 1) {
@@ -1524,6 +1548,9 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
                         CGFloat height =
                             weakAlert.preferredContentSize.height;
+                        LCUpdaterLogDetentResolve(
+                            ringCard ? @"Download" : @"Waiting",
+                            height, context.maximumDetentValue);
                         if (ringCard) {
                             CGFloat safeBottom = weakAlert.isViewLoaded
                                 ? LCUpdaterCardBottomInset(
@@ -1536,6 +1563,10 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                         return MIN(height > 0 ? height : LCScaledValue(240),
                                    context.maximumDetentValue);
                     }]];
+            alert.sheetPresentationController
+                .selectedDetentIdentifier = ringCard
+                    ? @"LCUpdaterDownloadFit"
+                    : @"LCUpdaterWaitingFit";
         } else {
             alert.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];
@@ -6659,7 +6690,7 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
         initWithArrangedSubviews:@[spinner, title, message, cancel]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 12;
+    stack.spacing = 8;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     _stack = stack;
     [self.view addSubview:stack];
@@ -6670,10 +6701,10 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     cancelPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-16],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-12],
         [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
         [cancel.widthAnchor constraintLessThanOrEqualToConstant:340],
         [cancel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
@@ -6700,8 +6731,8 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
         total = _fittingCacheTotal;
     } else {
         contentHeight =
-            LCUpdaterStackContentHeight(_stack, width - 32);
-        total = 16 + contentHeight + 16 +
+            LCUpdaterStackFrameHeight(_stack, width - 32);
+        total = 12 + contentHeight + 12 +
             LCUpdaterCardBottomInset(self.view);
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
@@ -7309,7 +7340,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         initWithArrangedSubviews:@[header, buttons]];
     _stack = stack;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 8;
     // Center alignment only centers the button row: the header
     // is pinned to the full stack width below, so ring/text
     // layout is unchanged. Button row capped at 340 centered
@@ -7326,10 +7357,10 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         constraintEqualToAnchor:stack.widthAnchor];
     buttonsPreferredWidth.priority = UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-16],
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-12],
         [header.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.widthAnchor constraintLessThanOrEqualToAnchor:stack.widthAnchor],
@@ -7455,8 +7486,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
             total = _fittingCacheTotal;
         } else {
             contentHeight =
-                LCUpdaterStackContentHeight(_stack, width - 32);
-            total = MIN(16 + contentHeight + 16 +
+                LCUpdaterStackFrameHeight(_stack, width - 32);
+            total = MIN(12 + contentHeight + 12 +
                             LCUpdaterCardBottomInset(self.view),
                         LCScaledValue(260) +
                             LCUpdaterCardBottomInset(self.view));
@@ -7828,6 +7859,8 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                     customDetentWithIdentifier:@"LCUpdaterDownloadFit"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
                         CGFloat height = weakCard.preferredContentSize.height;
+                        LCUpdaterLogDetentResolve(@"Download", height,
+                            context.maximumDetentValue);
                         if (height <= 0) {
                             return LCScaledValue(240);
                         }
@@ -7839,6 +7872,8 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                                        context.maximumDetentValue));
                     }];
             card.sheetPresentationController.detents = @[detent];
+            card.sheetPresentationController
+                .selectedDetentIdentifier = @"LCUpdaterDownloadFit";
         } else {
             card.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];

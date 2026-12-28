@@ -8901,7 +8901,7 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         _previewLabel,
     ]];
     _contentStack.axis = UILayoutConstraintAxisVertical;
-    _contentStack.spacing = 12;
+    _contentStack.spacing = 8;
     _contentStack.translatesAutoresizingMaskIntoConstraints = NO;
     [_contentStack setCustomSpacing:16 afterView:title];
     [_contentStack setCustomSpacing:8 afterView:_kindControl];
@@ -8920,23 +8920,23 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     if (@available(iOS 26.0, *)) {
         _buttonsBottom = [buttons.bottomAnchor
-            constraintEqualToAnchor:self.view.bottomAnchor constant:-16];
+            constraintEqualToAnchor:self.view.bottomAnchor constant:-12];
         _buttonsKeyboardBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor constant:-16];
+                self.view.keyboardLayoutGuide.topAnchor constant:-12];
     } else {
         _buttonsBottom = [buttons.bottomAnchor
             constraintEqualToAnchor:
-                self.view.keyboardLayoutGuide.topAnchor constant:-16];
+                self.view.keyboardLayoutGuide.topAnchor constant:-12];
     }
     NSLayoutConstraint *buttonsWidth = [buttons.widthAnchor
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     buttonsWidth.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [_contentStack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [_contentStack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [_contentStack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [_contentStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [_contentStack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-16],
+        [_contentStack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-12],
         [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
@@ -8950,6 +8950,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     [self refreshEditorUI];
     // Fit height before presentation: the detent resolver
     // reads _fitHeight, so the sheet rises at final size.
+    // Lay out first so the stack frame height is real
+    // (frame-based measure; row fitting inflated).
+    self.view.frame = CGRectMake(0, 0, 390, LCScaledValue(600));
+    [self.view layoutIfNeeded];
     _fitHeight = [self measuredFitHeightForWidth:390];
     self.preferredContentSize = CGSizeMake(390, _fitHeight);
     self.modalPresentationStyle = UIModalPresentationPageSheet;
@@ -8966,10 +8970,13 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                     __strong typeof(weakSelf) strongSelf = weakSelf;
                     CGFloat height = strongSelf
                         ? strongSelf->_fitHeight : 0;
+                    LCUpdaterLogDetentResolve(@"SourceEditor",
+                        height, context.maximumDetentValue);
                     return height > 0
                         ? MIN(height, context.maximumDetentValue)
                         : LCScaledValue(320);
                 }]];
+        sheet.selectedDetentIdentifier = @"LCUpdaterSourceFit";
     } else {
         sheet.detents = @[
             UISheetPresentationControllerDetent.mediumDetent,
@@ -8978,9 +8985,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterApplySolidSheetBackground(self);
 }
 - (CGFloat)measuredFitHeightForWidth:(CGFloat)width {
-    CGFloat content = LCUpdaterStackContentHeight(
+    CGFloat content = LCUpdaterStackFrameHeight(
         _contentStack, MAX(280, width - 32));
-    return 16 + content + 16 + LCScaledValue(48) + 16 +
+    return 12 + content + 12 + LCScaledValue(48) + 12 +
         LCUpdaterCardBottomInset(self.view);
 }
 - (void)keyboardFrameChanged:(NSNotification *)note {

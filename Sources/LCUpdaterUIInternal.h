@@ -267,6 +267,8 @@ CGFloat LCScaledValue(CGFloat value);
 /// with a large blank under the buttons (Hui 2026-12-28
 /// download card). Rows are measured individually instead.
 CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width);
+CGFloat LCUpdaterStackFrameHeight(UIStackView *stack, CGFloat width);
+void LCUpdaterLogDetentResolve(NSString *name, CGFloat height, CGFloat maximum);
 /// Bottom inset a card sheet must reserve below its buttons.
 /// iOS 26 page sheets float above the home indicator, yet the
 /// sheet view still reports safeAreaInsets.bottom ~= 34:

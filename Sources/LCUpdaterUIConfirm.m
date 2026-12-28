@@ -499,7 +499,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     }
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 8;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     // Only the notes card may stretch if the detent is taller than the
     // content; every other row hugs its intrinsic height (the header
@@ -559,16 +559,16 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
     buttonsPreferredWidth.priority = UILayoutPriorityDefaultHigh;
     buttonsPreferredWidth.active = YES;
     NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
-        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [stack.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [stack.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [stack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [buttons.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
         [buttons.widthAnchor constraintLessThanOrEqualToConstant:340],
         [buttons.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
         [buttons.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
-        [buttons.bottomAnchor constraintEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-16],
+        [buttons.bottomAnchor constraintEqualToAnchor:LCUpdaterCardBottomAnchor(self.view) constant:-12],
         [buttons.heightAnchor constraintGreaterThanOrEqualToConstant:LCScaledValue(48)],
-        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-16]
+        [stack.bottomAnchor constraintLessThanOrEqualToAnchor:buttons.topAnchor constant:-12]
     ]];
     if (notes) {
         _notesHeight = [notes.heightAnchor constraintEqualToConstant:LCScaledValue(64)];
@@ -635,7 +635,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
                 CGSizeMake(width - 32, CGFLOAT_MAX)].height;
             notesHeight = MIN(MAX(ceil(fitting),
                                   LCScaledValue(44)),
-                              LCScaledValue(180));
+                              LCScaledValue(120));
             notesScroll = fitting > notesHeight + 1;
             _notesView.scrollEnabled = notesScroll ||
                 CGRectGetHeight(_notesView.bounds) <
@@ -651,23 +651,18 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         // again), so the detent came out far taller than
         // the content and the pinned stack stretched its
         // rows into huge gaps (Hui 2026-12-28 screenshot).
-        CGFloat stackHeight = LCUpdaterStackContentHeight(
+        CGFloat stackHeight = LCUpdaterStackFrameHeight(
             _stack, width - 32);
         CGFloat buttonsHeight = LCScaledValue(48);
-        if (_buttons) {
-            CGSize buttonsFitting = [_buttons
-                systemLayoutSizeFittingSize:
-                    CGSizeMake(MIN(340, width - 32),
-                               UILayoutFittingCompressedSize.height)
-                withHorizontalFittingPriority:UILayoutPriorityRequired
-                verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        if (_buttons &&
+            CGRectGetHeight(_buttons.bounds) > 0) {
             buttonsHeight = MAX(buttonsHeight,
-                                ceil(buttonsFitting.height));
+                ceil(CGRectGetHeight(_buttons.bounds)));
         }
         // 16 top + stack + 16 gap + buttons + 16 bottom +
         // safe-area bottom (buttons anchor to it).
-        total = 16 + stackHeight + 16 + buttonsHeight +
-            16 + LCUpdaterCardBottomInset(self.view);
+        total = 12 + stackHeight + 12 + buttonsHeight +
+            12 + LCUpdaterCardBottomInset(self.view);
         LCUpdaterLogCardFit(@"Confirm", total,
                             stackHeight + buttonsHeight,
                             self.view);
@@ -892,12 +887,16 @@ static void LCUpdaterPresentConfirmSheetAttempt(
                     customDetentWithIdentifier:@"LCUpdaterConfirmFit"
                     resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
                         CGFloat height = weakSheet.preferredContentSize.height;
+                        LCUpdaterLogDetentResolve(@"Confirm", height,
+                            context.maximumDetentValue);
                         if (height <= 0) {
                             return context.maximumDetentValue * 0.5;
                         }
                         return MIN(height, context.maximumDetentValue);
                     }];
             sheet.sheetPresentationController.detents = @[detent];
+            sheet.sheetPresentationController
+                .selectedDetentIdentifier = @"LCUpdaterConfirmFit";
         } else {
             sheet.sheetPresentationController.detents = @[
                 UISheetPresentationControllerDetent.mediumDetent];
