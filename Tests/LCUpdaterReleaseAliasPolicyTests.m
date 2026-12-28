@@ -20,6 +20,23 @@ int main(void){ @autoreleasepool{
   Expect(!LCUpdaterReleaseAliasDictionaryMatches(aliases,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.4",@"42",now),@"different installed not suppressed");
   Expect(!LCUpdaterReleaseAliasDictionaryMatches(aliases,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.5",@"43",now),@"actual build mismatch");
   Expect(LCUpdaterReleaseAliasDictionaryMatches(aliases,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.5",@"42",now+365*24*60*60),@"alias does not expire into false update");
+  // Canonical identity: respelled declared/actual version
+  // and build (trailing zero, leading zeros) still match.
+  NSDictionary *canon=LCUpdaterReleaseAliasDictionaryRecording(
+      nil,@"com.example.canon",@"gh:owner/repo",@"1.2.0",@"007",assetA,
+      @"1.1.0",@"042",now);
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(canon,@"com.example.canon",@"gh:owner/repo",@"v01.02",@"7",assetA,@"1.1",@"42",now),@"alias canonical version/build respelling matches");
+  Expect(!LCUpdaterReleaseAliasDictionaryMatches(canon,@"com.example.canon",@"gh:owner/repo",@"1.2",@"8",assetA,@"1.1",@"42",now),@"alias canonical other build not suppressed");
+  // Legacy record keyed by pre-canonical spelling (declared
+  // "1.2.0" build "007", asset unnormalized) still matches
+  // via the legacy key, with old-spelling actual fields.
+  NSString *legacyCanonKey=[NSString stringWithFormat:@"%@|%@|%@|%@|%@",
+      @"17:com.example.canon",@"13:gh:owner/repo",@"5:1.2.0",@"3:007",
+      [NSString stringWithFormat:@"%lu:%@",(unsigned long)assetA.length,assetA]];
+  NSDictionary *legacyCanon=@{legacyCanonKey:@{@"actualVersion":@"1.1.0",
+      @"actualBuild":@"042",@"recordedAt":@(now),
+      @"expiresAt":@(now+365*24*60*60)}};
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(legacyCanon,@"com.example.canon",@"gh:owner/repo",@"1.2.0",@"007",assetA,@"1.1",@"42",now),@"legacy-spelling alias record still matches");
   // Future-dated record (clock skew / restored backup):
   // expiresAt clamps by its start, so it is not expired
   // outright; recordedAt clamps to now for ranking instead
@@ -374,5 +391,15 @@ int main(void){ @autoreleasepool{
       @"1.1.5",nil,now+120);
   Expect(LCUpdaterReleaseAliasDictionaryMatches(downgraded,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.5",@"42",now+120),@"unknown-build re-record preserves known build");
   Expect(!LCUpdaterReleaseAliasDictionaryMatches(downgraded,@"com.example.app",@"gh:owner/repo",@"1.2.7",@"7",assetA,@"1.1.5",nil,now+120),@"preserved build still fail-closed on unknown installed");
+  // Sweep across build-knownness: recording the same
+  // identity with a known declared build supersedes the
+  // older unknown-build record, so it cannot resurrect
+  // suppression after the canonical record is cleared.
+  NSDictionary *knownAfterUnknown=LCUpdaterReleaseAliasDictionaryRecording(
+      unknownBuild,@"com.example.app",@"gh:owner/repo",@"1.3.0",@"7",assetA,
+      @"1.2.0",@"42",now+60);
+  Expect(LCUpdaterReleaseAliasDictionaryMatches(knownAfterUnknown,@"com.example.app",@"gh:owner/repo",@"1.3.0",@"7",assetA,@"1.2.0",@"42",now+60) &&
+      !LCUpdaterReleaseAliasDictionaryMatches(knownAfterUnknown,@"com.example.app",@"gh:owner/repo",@"1.3.0",nil,assetA,@"1.2.0",nil,now+60),
+      @"known-build recording sweeps unknown-build record");
   if(failures) return 1; NSLog(@"alias tests passed"); return 0;
 }}

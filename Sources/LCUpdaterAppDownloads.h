@@ -187,6 +187,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 - (nullable NSDictionary *)archiveIndexEntryForFileName:(NSString *)fileName;
 /// All archived IPAs, newest first. Reads the directory, so it never
 /// goes stale; the bundle-ID index only fills in metadata.
+/// SYNCHRONOUS: blocks the caller on the manager queue
+/// (behind any commit SHA/prune) plus a full directory
+/// scan — never call from the main thread in a user flow;
+/// use archivedIPAsCached for rendering or
+/// refreshArchivedIPAsCacheWithCompletion: when the flow
+/// needs state fresh as of now (route-A part2 M3).
 - (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAs;
 /// Total archived size in bytes.
 - (int64_t)totalArchivedBytes;
@@ -206,7 +212,11 @@ typedef NS_ENUM(NSInteger, LCUpdaterAppDownloadState) {
 - (NSArray<LCUpdaterArchivedIPA *> *)archivedIPAsCached;
 - (int64_t)totalArchivedBytesCached;
 /// Force an asynchronous archive-cache refresh; completion
-/// (main queue) receives the fresh list.
+/// (main queue) receives a list from a scan that began
+/// after this call (queued behind any in-flight scan, with
+/// one trailing scan serving all queued completions) —
+/// never the stale cache. This is the exact-but-async
+/// replacement for archivedIPAs on the main thread.
 - (void)refreshArchivedIPAsCacheWithCompletion:
     (nullable void (^)(NSArray<LCUpdaterArchivedIPA *> *))completion;
 /// Re-render failed downloads' errorMessage in the current UI

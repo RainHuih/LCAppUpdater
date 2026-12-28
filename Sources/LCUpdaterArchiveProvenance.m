@@ -1706,11 +1706,15 @@ LCUpdaterCompareArchiveRecord(id rawRecord,
         ![record.downloadScheme isEqualToString:expectedIdentity.downloadScheme]) {
         return LCUpdaterArchiveProvenanceMatchOriginMismatch;
     }
-    // Case-insensitive slot spelling is the same file on the
-    // archive volume; tuple/origin above already matched
-    // exactly, so a case variant cannot alias another slot.
-    if ([record.file caseInsensitiveCompare:expectedSlot] !=
-        NSOrderedSame) {
+    // Case/NFC-insensitive slot spelling is the same file
+    // on the archive volume; tuple/origin above already
+    // matched exactly, so a spelling variant cannot alias
+    // another slot (route-A part2 M2).
+    if (![record.file.precomposedStringWithCanonicalMapping
+              .lowercaseString
+            isEqualToString:expectedSlot
+                .precomposedStringWithCanonicalMapping
+                .lowercaseString]) {
         return LCUpdaterArchiveProvenanceMatchSlotMismatch;
     }
     return LCUpdaterArchiveProvenanceMatchExact;

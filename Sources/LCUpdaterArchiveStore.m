@@ -43,6 +43,25 @@ static BOOL LCUpdaterArchiveStoreSyncFD(int fd) {
     return fsync(fd) == 0;
 }
 
+static NSError *LCUpdaterArchiveStoreCancelledError(void) {
+    return [NSError errorWithDomain:LCUpdaterArchiveStoreErrorDomain
+                               code:LCUpdaterArchiveStoreErrorCancelled
+                           userInfo:@{NSLocalizedDescriptionKey:
+                               @"archive commit cancelled"}];
+}
+
+/// File-name identity key: NFC + lowercase. The archive
+/// volume folds both case and Unicode normalization, so an
+/// index spelling that differs from the disk spelling only
+/// by case or NFC/NFD names the same slot file; keying on
+/// the raw (or merely lowercased) spelling split one file
+/// into two identities and let exempt/scan lookups miss a
+/// designated backup (route-A part2 M2).
+static NSString *LCUpdaterIndexFileNameKey(NSString *fileName) {
+    return fileName.precomposedStringWithCanonicalMapping
+        .lowercaseString ?: @"";
+}
+
 static NSError *LCUpdaterArchiveStoreSHAError(NSString *message) {
     return [NSError errorWithDomain:LCUpdaterArchiveStoreErrorDomain
                                code:LCUpdaterArchiveStoreErrorSHAMismatch
@@ -347,8 +366,9 @@ static BOOL LCUpdaterIndexFileNameMatches(id file,
                                           NSString *fileName) {
     return [file isKindOfClass:[NSString class]] &&
         [fileName isKindOfClass:[NSString class]] &&
-        [(NSString *)file caseInsensitiveCompare:fileName] ==
-            NSOrderedSame;
+        [LCUpdaterIndexFileNameKey((NSString *)file)
+            isEqualToString:
+                LCUpdaterIndexFileNameKey(fileName)];
 }
 
 /// Duplicate entries for one file (restored/hand-edited
@@ -371,7 +391,7 @@ LCUpdaterArchiveStoreDedupedIndexEntries(
         if ([file isKindOfClass:[NSString class]] &&
             [(NSString *)file length]) {
             NSString *key =
-                ((NSString *)file).lowercaseString;
+                LCUpdaterIndexFileNameKey((NSString *)file);
             NSNumber *keptIndex = keptIndexByKey[key];
             if (keptIndex) {
                 // The shadowed duplicate may carry protection
@@ -458,6 +478,47 @@ LCUpdaterArchiveStoreDedupedIndexEntries(
     return [[reversed reverseObjectEnumerator] allObjects];
 }
 
+/// Upper bound on one entry's binary-plist size: every
+/// string at UTF-16 width (the widest binary-plist string
+/// form) plus fixed per-item overhead for the object table,
+/// references and length markers. Overestimating is safe —
+/// it only falls back to exact serialization sooner.
+static NSUInteger LCUpdaterIndexValueSizeUpperBound(id value,
+                                                    NSUInteger depth) {
+    if (depth > 8) {
+        return 4096;
+    }
+    if ([value isKindOfClass:[NSString class]]) {
+        return 32 + [(NSString *)value length] * 2;
+    }
+    if ([value isKindOfClass:[NSData class]]) {
+        return 32 + [(NSData *)value length];
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSUInteger total = 32;
+        for (id item in (NSArray *)value) {
+            total += LCUpdaterIndexValueSizeUpperBound(item,
+                                                      depth + 1);
+        }
+        return total;
+    }
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSUInteger total = 32;
+        for (id key in (NSDictionary *)value) {
+            total += LCUpdaterIndexValueSizeUpperBound(key,
+                                                      depth + 1);
+            total += LCUpdaterIndexValueSizeUpperBound(
+                ((NSDictionary *)value)[key], depth + 1);
+        }
+        return total;
+    }
+    return 32; // number / bool / date / null
+}
+static NSUInteger LCUpdaterIndexEntrySizeUpperBound(
+    NSDictionary *entry) {
+    return LCUpdaterIndexValueSizeUpperBound(entry, 0);
+}
+
 /// Count + total byte caps (the count cap alone allowed
 /// 2000 maximal entries): drop oldest UNPROTECTED entries
 /// until both fit. Protected entries (designation /
@@ -473,6 +534,25 @@ LCUpdaterArchiveStoreCappedIndexEntries(
             mutableCopy] ?: [NSMutableArray array];
     const NSUInteger countCap = 2000;
     const NSUInteger byteCap = 4 * 1024 * 1024;
+    // Fast path: serializing every entry to measure it made
+    // each index write O(index bytes) of plist encoding
+    // (route-A part2 m8). A generous upper-bound estimate —
+    // strings at UTF-16 width plus per-item overhead, the
+    // binary-plist worst case — proves the byte cap cannot
+    // bind for ordinary indexes; only an estimate over the
+    // cap pays for exact serialization below.
+    if (kept.count <= countCap) {
+        NSUInteger estimate = 0;
+        for (NSDictionary *entry in kept) {
+            estimate += LCUpdaterIndexEntrySizeUpperBound(entry);
+            if (estimate > byteCap) {
+                break;
+            }
+        }
+        if (estimate <= byteCap) {
+            return kept;
+        }
+    }
     NSMutableArray<NSNumber *> *sizes =
         [NSMutableArray arrayWithCapacity:kept.count];
     NSUInteger total = 0;
@@ -530,6 +610,16 @@ LCUpdaterArchiveStoreCappedIndexEntries(
 @property (nonatomic, strong, nullable)
     NSDictionary<NSString *, NSDictionary *> *cachedIndexByFile;
 - (void)putIndexEntry:(NSDictionary *)entry freshURLs:(BOOL)freshURLs;
+- (void)recoverCommitBackupForSlotLocked:(NSString *)slot;
+- (void)recoverCommitBackupForSlotLocked:(NSString *)slot
+                            knownBackups:(nullable NSArray<NSString *> *)knownBackups;
+- (BOOL)commitStagedFileAtPathLocked:(NSString *)stagedPath
+                            identity:(LCUpdaterArchiveIdentity *)identity
+                        declaredSize:(NSNumber *)declaredSize
+                      declaredSHA256:(NSString *)declaredSHA256
+                       abortChecker:(BOOL (^)(void))abortChecker
+                           finalURL:(NSURL **)outFinalURL
+                              error:(NSError **)error;
 - (LCUpdaterArchiveLookupResult *)
     lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
                         expectedSize:(NSNumber *)expectedSize
@@ -673,12 +763,12 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
             if ([file isKindOfClass:[NSString class]] &&
                 [(NSString *)file length]) {
                 // Newest (last) wins, matching put's replace.
-                byFile[((NSString *)file).lowercaseString] = entry;
+                byFile[LCUpdaterIndexFileNameKey((NSString *)file)] = entry;
             }
         }
         self.cachedIndexByFile = [byFile copy];
     }
-    return self.cachedIndexByFile[fileName.lowercaseString];
+    return self.cachedIndexByFile[LCUpdaterIndexFileNameKey(fileName)];
 }
 
 - (void)setIndexEntries:(NSArray<NSDictionary *> *)entries {
@@ -745,7 +835,7 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
     for (id name in fileNames) {
         if ([name isKindOfClass:[NSString class]] &&
             [(NSString *)name length]) {
-            [lower addObject:((NSString *)name).lowercaseString];
+            [lower addObject:LCUpdaterIndexFileNameKey((NSString *)name)];
         }
     }
     if (!lower.count) {
@@ -756,7 +846,7 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
     for (NSDictionary *entry in [self indexEntries]) {
         id file = entry[@"file"];
         if ([file isKindOfClass:[NSString class]] &&
-            [lower containsObject:((NSString *)file).lowercaseString]) {
+            [lower containsObject:LCUpdaterIndexFileNameKey((NSString *)file)]) {
             changed = YES;
         } else {
             [kept addObject:entry];
@@ -989,13 +1079,21 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
 }
 
 - (void)recoverCommitBackupForSlotLocked:(NSString *)slot {
+    [self recoverCommitBackupForSlotLocked:slot knownBackups:nil];
+}
+
+- (void)recoverCommitBackupForSlotLocked:(NSString *)slot
+                            knownBackups:(NSArray<NSString *> *)knownBackups {
     if (!slot.length || !self.archiveDirectory.length) {
         return;
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *prefix = [slot stringByAppendingString:@"."];
     NSMutableArray<NSString *> *backups = [NSMutableArray array];
-    for (NSString *name in
+    // recoverAll already enumerated the directory once;
+    // re-enumerating per slot made many-residue launches
+    // quadratic in directory size.
+    for (NSString *name in knownBackups ?:
          [fm contentsOfDirectoryAtPath:self.archiveDirectory
                                  error:nil] ?: @[]) {
         if (![name hasPrefix:prefix] ||
@@ -1020,9 +1118,33 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
     }
     NSString *slotPath =
         [self.archiveDirectory stringByAppendingPathComponent:slot];
+    NSDictionary *indexEntry = [self indexEntryForFileName:slot];
     NSString *indexSHA = LCUpdaterNormalizedDeclaredSHA256(
-        [self indexEntryForFileName:slot][@"actualSHA256"]);
-    NSString *slotSHA = [self SHA256OfContainedFileAtPath:slotPath];
+        indexEntry[@"actualSHA256"]);
+    if (!indexSHA.length) {
+        // Ambiguous by definition (see below): hashing the
+        // slot and every backup proves nothing and, for
+        // GB-scale residue left every launch, cost a full
+        // read of each file on every launch.
+        close(rootFd);
+        return;
+    }
+    NSNumber *indexSize =
+        [indexEntry[@"actualSize"] isKindOfClass:[NSNumber class]]
+            ? indexEntry[@"actualSize"] : nil;
+    int64_t indexedSize = indexSize.longLongValue;
+    // Size prefilter: a slot/backup whose size differs
+    // from the indexed size cannot be the indexed bytes,
+    // so skip its full-file hash.
+    struct stat slotInfo;
+    memset(&slotInfo, 0, sizeof(slotInfo));
+    BOOL slotSizeMatches = indexedSize <= 0 ||
+        (fstatat(rootFd, slot.fileSystemRepresentation,
+                 &slotInfo, AT_SYMLINK_NOFOLLOW) == 0 &&
+         S_ISREG(slotInfo.st_mode) &&
+         (int64_t)slotInfo.st_size == indexedSize);
+    NSString *slotSHA = slotSizeMatches
+        ? [self SHA256OfContainedFileAtPath:slotPath] : nil;
     // Snapshot BEFORE the loop: a restore below makes the
     // slot match the index, and judging later backups
     // against that new state reclassifies every remaining
@@ -1055,8 +1177,10 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
             }
             continue;
         }
-        NSString *backupSHA =
-            [self SHA256OfContainedFileAtPath:backupPath];
+        NSString *backupSHA = (indexedSize <= 0 ||
+                (int64_t)backupInfo.st_size == indexedSize)
+            ? [self SHA256OfContainedFileAtPath:backupPath]
+            : nil;
         // Restore ONLY the backup the index describes.
         // A missing index SHA proves nothing about which
         // backup (if any) belongs in the slot: restoring
@@ -1100,6 +1224,57 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
         }
     }
     close(rootFd);
+}
+
+- (void)recoverAllCommitBackups {
+    @synchronized (self) {
+        if (!self.archiveDirectory.length) {
+            return;
+        }
+        // Distinct slots with residue, from the same
+        // `<slot>.<UUID>.commit-backup` naming the per-slot
+        // recovery recognizes. Per-slot recovery decides
+        // restore vs residue-delete vs leave-ambiguous;
+        // this only makes sure every slot gets judged once
+        // at launch instead of leaking until its next
+        // lookup/commit (route-A part2 m3).
+        NSMutableDictionary<NSString *,
+            NSMutableArray<NSString *> *> *backupsBySlot =
+            [NSMutableDictionary dictionary];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:self.archiveDirectory
+                                     error:nil] ?: @[]) {
+            if (![name hasSuffix:@".commit-backup"]) {
+                continue;
+            }
+            NSString *stem = [name substringToIndex:
+                name.length - @".commit-backup".length];
+            NSRange dot = [stem rangeOfString:@"."
+                                      options:NSBackwardsSearch];
+            if (dot.location == NSNotFound || dot.location == 0) {
+                continue;
+            }
+            NSString *uuid = [stem substringFromIndex:
+                dot.location + 1];
+            if ([[NSUUID alloc] initWithUUIDString:uuid]) {
+                NSString *slot =
+                    [stem substringToIndex:dot.location];
+                NSMutableArray<NSString *> *names =
+                    backupsBySlot[slot];
+                if (!names) {
+                    names = [NSMutableArray array];
+                    backupsBySlot[slot] = names;
+                }
+                [names addObject:name];
+            }
+        }
+        for (NSString *slot in backupsBySlot) {
+            [self recoverCommitBackupForSlotLocked:slot
+                                      knownBackups:
+                                          backupsBySlot[slot]];
+        }
+    }
 }
 
 - (LCUpdaterArchiveLookupResult *)lookupReusableArchiveForIdentity:(LCUpdaterArchiveIdentity *)identity
@@ -1240,6 +1415,22 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
                 declaredSHA256:(NSString *)declaredSHA256
                      finalURL:(NSURL **)outFinalURL
                         error:(NSError **)error {
+    return [self commitStagedFileAtPath:stagedPath
+                               identity:identity
+                           declaredSize:declaredSize
+                         declaredSHA256:declaredSHA256
+                          abortChecker:nil
+                               finalURL:outFinalURL
+                                  error:error];
+}
+
+- (BOOL)commitStagedFileAtPath:(NSString *)stagedPath
+                      identity:(LCUpdaterArchiveIdentity *)identity
+                  declaredSize:(NSNumber *)declaredSize
+                declaredSHA256:(NSString *)declaredSHA256
+                 abortChecker:(BOOL (^)(void))abortChecker
+                     finalURL:(NSURL **)outFinalURL
+                        error:(NSError **)error {
     // Serialized with commit-backup recovery: recovery
     // judging a live commit's backup would delete it
     // (pre-rename) or restore over it (post-rename).
@@ -1248,6 +1439,7 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
                                          identity:identity
                                      declaredSize:declaredSize
                                    declaredSHA256:declaredSHA256
+                                    abortChecker:abortChecker
                                         finalURL:outFinalURL
                                            error:error];
     }
@@ -1257,6 +1449,7 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
                             identity:(LCUpdaterArchiveIdentity *)identity
                         declaredSize:(NSNumber *)declaredSize
                       declaredSHA256:(NSString *)declaredSHA256
+                       abortChecker:(BOOL (^)(void))abortChecker
                            finalURL:(NSURL **)outFinalURL
                               error:(NSError **)error {
     if (error) {
@@ -1422,6 +1615,19 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
         close(rootFd);
         if (error) {
             *error = LCUpdaterArchiveStoreSHAError(@"archive SHA-256 does not match the declared digest");
+        }
+        return NO;
+    }
+    // Abort checkpoint 1 (route-A part2 M1): a cancel that
+    // landed during the staged hash stops here, before the
+    // protection check (which may mutate stale index state)
+    // and before anything is published. The previous slot
+    // archive and its record are untouched.
+    if (abortChecker && abortChecker()) {
+        if (!parentIsRoot) { close(parentFd); }
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreCancelledError();
         }
         return NO;
     }
@@ -1693,7 +1899,47 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
         identity.actualBundleIdentifier;
     record.actualVersion = identity.actualVersion;
     record.actualBuild = identity.actualBuild;
-    [self putIndexEntry:[record dictionaryValue] freshURLs:NO];
+    NSMutableDictionary *recordEntry =
+        [[record dictionaryValue] mutableCopy];
+    // Carry the previous record's backup-designation state
+    // into the replacement record: putIndexEntry replaces
+    // the whole entry, so a same-slot re-download silently
+    // dropped the designation protecting this archive as a
+    // pre-update backup (route-A part2 M1). Delete-pending
+    // is deliberately NOT carried: an explicit re-download
+    // supersedes the owed delete of the old copy. (The
+    // abort-restore path below restores the old record
+    // whole, delete-pending included.)
+    // Carry only when the replacement is the same app: a
+    // designation inherited by a different bundle's bytes
+    // protects (and would roll back to) the wrong app.
+    // Same bundle, different version still carries — the
+    // old bytes are gone either way, and the designation
+    // at least keeps the slot from pruning.
+    NSString *oldActualBundle =
+        [oldIndexEntry[@"actualBundleIdentifier"]
+            isKindOfClass:[NSString class]]
+            ? oldIndexEntry[@"actualBundleIdentifier"] : nil;
+    BOOL sameActualBundle = !oldActualBundle.length ||
+        !identity.actualBundleIdentifier.length ||
+        [oldActualBundle caseInsensitiveCompare:
+            identity.actualBundleIdentifier] == NSOrderedSame;
+    if (oldIndexEntry && sameActualBundle &&
+        LCUpdaterArchiveIndexEntryIsProtected(oldIndexEntry)) {
+        for (NSString *field in @[
+                 @"preUpdateBackup",
+                 @"preUpdateBackupDesignations",
+                 @"preUpdateBackupForVersion",
+                 @"preUpdateBackupForBuild",
+                 @"preUpdateBackupUpdateFile",
+                 @"preUpdateBackupSince",
+                 @"preUpdateBackupHandoffDate"]) {
+            if (!recordEntry[field] && oldIndexEntry[field]) {
+                recordEntry[field] = oldIndexEntry[field];
+            }
+        }
+    }
+    [self putIndexEntry:recordEntry freshURLs:NO];
     // Rename-then-index is not atomic (defaults has no
     // transaction with the filesystem): prove the record
     // landed for these exact bytes, or roll the published
@@ -1711,6 +1957,39 @@ static int LCUpdaterArchiveStoreOpenRootFD(NSString *directory) {
         if (error) {
             *error = LCUpdaterArchiveStoreError(
                 @"archive index write did not land; commit rolled back");
+        }
+        return NO;
+    }
+    // Abort checkpoint 2 (route-A part2 M1): a cancel that
+    // landed during the publish/re-hash/index window rolls
+    // back to the exact previous slot bytes and record
+    // while the commit-backup hardlink still exists.
+    // Deleting the destination here (the old caller-side
+    // rollback) destroyed the pre-existing archive too.
+    if (abortChecker && abortChecker()) {
+        if (!restorePreviousSlot(YES) &&
+            !restorePreviousSlot(YES)) {
+            NSLog(@"LCAppUpdater archive commit abort "
+                  @"restore incomplete: %@", slot);
+            // Slot may still hold the new bytes while the
+            // index was restored to the old record: scan
+            // metadata then describes bytes that are gone.
+            // If the slot is still the published inode,
+            // re-land the new record so index and bytes
+            // agree (designation carry included) until
+            // recovery/next commit settles the backup.
+            struct stat current;
+            memset(&current, 0, sizeof(current));
+            if (fstatat(rootFd, slot.fileSystemRepresentation,
+                        &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+                current.st_dev == info.st_dev &&
+                current.st_ino == info.st_ino) {
+                [self putIndexEntry:recordEntry freshURLs:NO];
+            }
+        }
+        close(rootFd);
+        if (error) {
+            *error = LCUpdaterArchiveStoreCancelledError();
         }
         return NO;
     }

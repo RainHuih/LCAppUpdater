@@ -32,6 +32,10 @@ NSError *LCUpdaterArchiveDeleteError(LCUpdaterAppDownloadsDeleteErrorCode code,
 NSError *LCUpdaterProtectedArchiveError(NSDate * _Nullable expiry);
 NSError *LCUpdaterArchiveRemovalError(NSError * _Nullable rawError);
 NSString *LCUpdaterArchivePathKey(NSString * _Nullable path);
+/// NFC + lowercase file-name identity key (route-A part2
+/// M2): archiveIndexByFileName is keyed by this, and every
+/// lookup/comparison of archive file names must use it.
+NSString *LCUpdaterArchiveFileNameKey(NSString * _Nullable fileName);
 NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
     NSSet<NSString *> * _Nullable wantedBundleIDs,
     NSDate * _Nullable modifiedAfter);
@@ -148,6 +152,10 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 @property (nonatomic, assign) BOOL archiveRefreshInFlight;
 @property (nonatomic, assign) NSUInteger archiveCacheGeneration;
 @property (nonatomic, assign) BOOL archiveRefreshNotifyPending;
+/// Completions waiting for a fresh archive scan
+/// (cacheLock-guarded): a refresh requested while one is
+/// in flight must not answer with the stale cache.
+@property (nonatomic, strong, nullable) NSMutableArray<void (^)(NSArray<LCUpdaterArchivedIPA *> *)> *archiveRefreshPendingCompletions;
 @property (nonatomic, copy, nullable) NSString *archiveCacheSignature;
 @property (nonatomic, strong, nullable) NSDate *lastProgressPostDate;
 @property (nonatomic, assign) BOOL progressPostScheduled;
@@ -310,6 +318,9 @@ NSArray<LCUpdaterInstalledAppMarker *> *LCUpdaterInstalledAppMarkers(
 /// extension) declarations so the primary @implementation
 /// in LCUpdaterAppDownloads.m is not incomplete for them.
 @interface LCUpdaterAppDownloadManager (PruneInternal)
+/// YES while a confirm card pin for pathKey is live.
+/// Caller must hold cacheLock (see Prune implementation).
+- (BOOL)confirmPinActiveForPathKeyLocked:(NSString *)pathKey;
 - (void)pruneArchivesExceptPath:(nullable NSString *)exceptPath;
 - (void)pruneArchivesExceptPath:(nullable NSString *)exceptPath
                      forceRetry:(BOOL)forceRetry

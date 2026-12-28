@@ -256,6 +256,38 @@ BOOL LCUpdaterRangeValidatorsMatch(NSString *probeETag,
     return NO;
 }
 
+BOOL LCUpdaterRangeContentEncodingIsIdentity(
+    NSString *contentEncodingHeader) {
+    if (![contentEncodingHeader isKindOfClass:[NSString class]]) {
+        return contentEncodingHeader == nil;
+    }
+    // Content-Encoding is a list of codings applied, in
+    // order; every one must be identity. Parameters do not
+    // occur in this header, so any ";" token fails closed.
+    // An empty header is no coding; a separators-only
+    // header (",") names no coding either but is malformed
+    // — fail closed rather than read it as identity.
+    BOOL sawCoding = NO;
+    for (NSString *coding in
+         [contentEncodingHeader componentsSeparatedByString:@","]) {
+        NSString *trimmed = [coding
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+        if (!trimmed.length) {
+            continue;
+        }
+        sawCoding = YES;
+        if ([trimmed caseInsensitiveCompare:@"identity"] !=
+            NSOrderedSame) {
+            return NO;
+        }
+    }
+    return sawCoding ||
+        ![contentEncodingHeader
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]].length;
+}
+
 BOOL LCUpdaterRangeChunkResponseValid(NSInteger statusCode,
                                       NSString *contentRangeHeader,
                                       LCUpdaterRangeChunk *chunk,

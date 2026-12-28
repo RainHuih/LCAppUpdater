@@ -183,6 +183,22 @@ int main(void) {
                   206, @"bytes 8388608-16777215/*", chunk, 32 * MB),
               "chunk star total invalid");
 
+        // Content-Encoding: only identity (or absent) lets
+        // chunk bytes land at offsets.
+        CHECK(LCUpdaterRangeContentEncodingIsIdentity(nil) &&
+              LCUpdaterRangeContentEncodingIsIdentity(@"") &&
+              LCUpdaterRangeContentEncodingIsIdentity(@"identity") &&
+              LCUpdaterRangeContentEncodingIsIdentity(
+                  @" Identity , identity "),
+              "content-encoding identity accepted");
+        CHECK(!LCUpdaterRangeContentEncodingIsIdentity(@"gzip") &&
+              !LCUpdaterRangeContentEncodingIsIdentity(
+                  @"identity, gzip") &&
+              !LCUpdaterRangeContentEncodingIsIdentity(@"br") &&
+              !LCUpdaterRangeContentEncodingIsIdentity(@",") &&
+              !LCUpdaterRangeContentEncodingIsIdentity(@" , "),
+              "content-encoding non-identity rejected");
+
         // Validator matching: chunks must provably be the
         // version the probe measured, or ranges never splice.
         CHECK(LCUpdaterRangeValidatorsMatch(

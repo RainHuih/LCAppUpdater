@@ -14,7 +14,12 @@ typedef NS_ENUM(NSInteger, LCUpdaterArchiveStoreErrorCode) {
     /// commit refused without touching the existing archive or its record.
     LCUpdaterArchiveStoreErrorDestinationProtected = 2,
     /// Declared SHA-256 does not match the archive bytes.
-    LCUpdaterArchiveStoreErrorSHAMismatch = 3
+    LCUpdaterArchiveStoreErrorSHAMismatch = 3,
+    /// The caller's abort checker fired during commit; the
+    /// previous slot archive and its index record were
+    /// restored (or, with no previous archive, nothing was
+    /// published). The staged file is left for the caller.
+    LCUpdaterArchiveStoreErrorCancelled = 4
 };
 
 typedef NS_ENUM(NSInteger, LCUpdaterArchiveStoreLookupStatus) {
@@ -78,6 +83,32 @@ typedef NS_ENUM(NSInteger, LCUpdaterArchiveStoreLookupStatus) {
                 declaredSHA256:(nullable NSString *)declaredSHA256
                      finalURL:(NSURL * _Nullable * _Nullable)outFinalURL
                         error:(NSError * _Nullable * _Nullable)error;
+
+/// As above, with an abort checker consulted after the staged
+/// hash and again after the new index record lands but before
+/// the previous slot's commit-backup is dropped. Returning YES
+/// rolls the commit back to the exact previous slot bytes and
+/// index record (LCUpdaterArchiveStoreErrorCancelled): a cancel
+/// landing during the commit SHA must not delete the archive
+/// that existed before the download started. The checker runs
+/// on the caller's serialized queue and must be cheap and
+/// non-blocking (a flag read).
+- (BOOL)commitStagedFileAtPath:(NSString *)stagedPath
+                      identity:(LCUpdaterArchiveIdentity *)identity
+                  declaredSize:(nullable NSNumber *)declaredSize
+                declaredSHA256:(nullable NSString *)declaredSHA256
+                 abortChecker:(nullable BOOL (^)(void))abortChecker
+                     finalURL:(NSURL * _Nullable * _Nullable)outFinalURL
+                        error:(NSError * _Nullable * _Nullable)error;
+
+/// Settle every leftover `<slot>.<UUID>.commit-backup` in the
+/// archive root (crash / cleanup failure during a commit):
+/// the same recovery a same-slot lookup/commit runs, applied
+/// to all slots so residue cannot leak a whole IPA forever
+/// when that slot is never touched again. Ambiguous backups
+/// (no index record describing either side) are left alone,
+/// exactly as in the per-slot recovery.
+- (void)recoverAllCommitBackups;
 
 /// Explicit Downloads-page selections have no automatic provenance lookup.
 /// Verify only the record's own saved/current expected facts and contain the

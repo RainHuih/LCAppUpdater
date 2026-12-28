@@ -1617,6 +1617,147 @@ int main(void) {
             @"commit-backup restores only indexed backup");
     }
 
+    // Route-A part2 M1/m3/M2: abort-aware commit restores
+    // the previous slot + record; designation carries into
+    // a replacement record, delete-pending does not;
+    // recoverAllCommitBackups settles residue; index file
+    // identity folds case and NFC/NFD.
+    {
+        NSString *abortDir = [archiveDir
+            stringByAppendingPathComponent:@"abort"];
+        [[NSFileManager defaultManager]
+            createDirectoryAtPath:abortDir
+            withIntermediateDirectories:YES
+                             attributes:nil error:nil];
+        LCMemoryStorage *abortStorage =
+            [[LCMemoryStorage alloc] init];
+        LCUpdaterArchiveStore *abortStore =
+            [[LCUpdaterArchiveStore alloc]
+                initWithArchiveDirectory:abortDir
+                                 storage:abortStorage
+                         indexDefaultsKey:@"abortIndex"];
+        LCUpdaterArchiveIdentity *identity =
+            LCIdentity(@"Abort", @"com.example.abort",
+                       @"1.0",
+                       @"https://abort.example/apps.json",
+                       @"https://cdn.example/abort.ipa",
+                       @"https");
+        NSString *slot = identity.slotFileName;
+        NSString *slotPath =
+            [abortDir stringByAppendingPathComponent:slot];
+        NSString *stagedOld = [abortDir
+            stringByAppendingPathComponent:@"old.part"];
+        LCWriteData(stagedOld, @"OLD_BYTES");
+        failures += LCCheck(
+            [abortStore commitStagedFileAtPath:stagedOld
+                                      identity:identity
+                                  declaredSize:nil
+                                declaredSHA256:nil
+                                      finalURL:nil
+                                         error:nil],
+            @"abort setup commit");
+        [abortStore updateIndexEntryForFileName:slot
+            fields:@{@"preUpdateBackup": @YES,
+                     @"preUpdateBackupDeletePending": @YES}
+            removingKeys:@[]];
+        // Cancel lands after publish (second checkpoint):
+        // previous bytes and record come back whole.
+        NSString *stagedNew = [abortDir
+            stringByAppendingPathComponent:@"new.part"];
+        LCWriteData(stagedNew, @"NEW_BYTES");
+        __block NSUInteger abortCalls = 0;
+        NSError *abortError = nil;
+        BOOL aborted = [abortStore
+            commitStagedFileAtPath:stagedNew
+                          identity:identity
+                      declaredSize:nil
+                    declaredSHA256:nil
+                     abortChecker:^BOOL{
+                         return ++abortCalls > 1;
+                     }
+                          finalURL:nil
+                             error:&abortError];
+        NSDictionary *restored =
+            [abortStore indexEntryForFileName:slot];
+        failures += LCCheck(
+            !aborted &&
+            abortError.code ==
+                LCUpdaterArchiveStoreErrorCancelled &&
+            [LCReadText(slotPath) isEqualToString:@"OLD_BYTES"] &&
+            [restored[@"actualSHA256"] isEqualToString:
+                LCSHA256([@"OLD_BYTES"
+                    dataUsingEncoding:NSUTF8StringEncoding])] &&
+            [restored[@"preUpdateBackupDeletePending"]
+                isEqual:@YES],
+            @"cancel during commit restores previous archive");
+        // Cancel before publish (first checkpoint): nothing
+        // changes either.
+        LCWriteData(stagedNew, @"NEW_BYTES");
+        abortError = nil;
+        failures += LCCheck(
+            ![abortStore commitStagedFileAtPath:stagedNew
+                                       identity:identity
+                                   declaredSize:nil
+                                 declaredSHA256:nil
+                                  abortChecker:^BOOL{ return YES; }
+                                       finalURL:nil
+                                          error:&abortError] &&
+            abortError.code ==
+                LCUpdaterArchiveStoreErrorCancelled &&
+            [LCReadText(slotPath) isEqualToString:@"OLD_BYTES"],
+            @"cancel before publish keeps previous archive");
+        // A completed re-download carries the designation
+        // but not the owed delete.
+        LCWriteData(stagedNew, @"NEW_BYTES");
+        failures += LCCheck(
+            [abortStore commitStagedFileAtPath:stagedNew
+                                      identity:identity
+                                  declaredSize:nil
+                                declaredSHA256:nil
+                                      finalURL:nil
+                                         error:nil] &&
+            [LCReadText(slotPath) isEqualToString:@"NEW_BYTES"] &&
+            [[abortStore indexEntryForFileName:slot]
+                [@"preUpdateBackup"] isEqual:@YES] &&
+            [abortStore indexEntryForFileName:slot]
+                [@"preUpdateBackupDeletePending"] == nil,
+            @"recommit carries designation, not delete-pending");
+        // Residue the index already superseded settles at
+        // launch recovery; ambiguous residue stays.
+        NSString *residue = [abortDir
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:
+                    @"%@.%@.commit-backup", slot,
+                    NSUUID.UUID.UUIDString]];
+        LCWriteData(residue, @"OLD_BYTES");
+        NSString *ambiguous = [abortDir
+            stringByAppendingPathComponent:
+                [NSString stringWithFormat:
+                    @"ghost.ipa.%@.commit-backup",
+                    NSUUID.UUID.UUIDString]];
+        LCWriteData(ambiguous, @"GHOST");
+        [abortStore recoverAllCommitBackups];
+        failures += LCCheck(
+            ![[NSFileManager defaultManager]
+                fileExistsAtPath:residue] &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:ambiguous] &&
+            [LCReadText(slotPath) isEqualToString:@"NEW_BYTES"],
+            @"recoverAll settles residue, keeps ambiguous");
+        // Index identity: NFC/case spelling variants find
+        // the same entry.
+        [abortStore putIndexEntry:@{
+            @"file": @"Caf\u00e9.ipa",
+            @"appName": @"Cafe",
+        }];
+        failures += LCCheck(
+            [abortStore indexEntryForFileName:
+                @"cafe\u0301.ipa"] != nil &&
+            [abortStore indexEntryForFileName:
+                @"CAF\u00c9.IPA"] != nil,
+            @"index lookup folds case and NFC/NFD");
+    }
+
     // --- Global-review follow-up fixes ---
     {
         // Binding repo URL form: github.com only.
@@ -1811,6 +1952,68 @@ int main(void) {
                 isEqualToString:@"https://example.com/apps.json"] &&
             afterAlias[@"url"] == nil,
             @"updateIndexEntry cannot rewrite legacy URL aliases");
+    }
+
+    // Batch 7 direct-link placeholder identity: derived
+    // name/version + link as its own source context forms a
+    // valid slot, and the signed query never lands in the
+    // canonical identity in clear.
+    {
+        NSURL *signedURL = [NSURL URLWithString:
+            @"https://downloads.example/My_App.ipa?token=SECRET99"];
+        LCUpdaterArchiveIdentity *direct = LCIdentity(
+            LCUpdaterDirectIPAAppNameForURL(signedURL), nil,
+            LCUpdaterDirectIPAPlaceholderVersionForURL(signedURL),
+            signedURL.absoluteString, signedURL.absoluteString,
+            @"https");
+        failures += LCCheck(
+            direct.isValid &&
+            [direct.appName isEqualToString:@"My App"] &&
+            [direct.version isEqualToString:@"direct"] &&
+            ![direct.canonicalSourceURL
+                containsString:@"SECRET99"] &&
+            ![direct.canonicalDownloadURL
+                containsString:@"SECRET99"] &&
+            [direct.slotFileName containsString:@"_direct_"],
+            @"direct-link placeholder identity valid, token hashed");
+        NSURL *httpURL = [NSURL URLWithString:
+            @"http://downloads.example/App_1.0.ipa"];
+        LCUpdaterDownloadURLPolicyResult *upgraded =
+            LCUpdaterEvaluateDirectIPADownloadURL(httpURL);
+        // The request carries the policy-resolved URL as
+        // BOTH source and download context, so the http and
+        // https spellings of one public link land in the
+        // same archive slot instead of downloading twice.
+        LCUpdaterArchiveIdentity *upgradedIdentity = LCIdentity(
+            LCUpdaterDirectIPAAppNameForURL(httpURL), nil,
+            LCUpdaterDirectIPAPlaceholderVersionForURL(httpURL),
+            upgraded.resolvedURL.absoluteString,
+            upgraded.resolvedURL.absoluteString, @"https");
+        NSURL *httpsURL = [NSURL URLWithString:
+            @"https://downloads.example/App_1.0.ipa"];
+        LCUpdaterDownloadURLPolicyResult *httpsPolicy =
+            LCUpdaterEvaluateDirectIPADownloadURL(httpsURL);
+        LCUpdaterArchiveIdentity *httpsIdentity = LCIdentity(
+            LCUpdaterDirectIPAAppNameForURL(httpsURL), nil,
+            LCUpdaterDirectIPAPlaceholderVersionForURL(httpsURL),
+            httpsPolicy.resolvedURL.absoluteString,
+            httpsPolicy.resolvedURL.absoluteString, @"https");
+        failures += LCCheck(
+            upgraded.allowed && upgradedIdentity.isValid &&
+            [upgradedIdentity.canonicalSourceURL
+                hasPrefix:@"https://"] &&
+            [upgradedIdentity.canonicalDownloadURL
+                hasPrefix:@"https://"] &&
+            httpsPolicy.allowed && httpsIdentity.isValid &&
+            [upgradedIdentity.canonicalSourceURL
+                isEqualToString:
+                    httpsIdentity.canonicalSourceURL] &&
+            [upgradedIdentity.canonicalDownloadURL
+                isEqualToString:
+                    httpsIdentity.canonicalDownloadURL] &&
+            [upgradedIdentity.slotFileName
+                isEqualToString:httpsIdentity.slotFileName],
+            @"direct-link http/https spellings share one slot");
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:archiveDir error:nil];

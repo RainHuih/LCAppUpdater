@@ -20,6 +20,121 @@ static int failures = 0;
     } \
 } while (0)
 
+
+/// E-M1: source contracts read normalized code, not raw
+/// text. Comments are stripped (a needle quoted in a
+/// comment cannot fake a guard) and whitespace runs
+/// collapse to one space (re-indenting or re-wrapping a
+/// guard does not break its anchor, and a negative anchor
+/// still matches the forbidden shape at any indent).
+/// String-literal contents are preserved verbatim, and
+/// adjacent @"a" @"b" literals merge, so a needle may
+/// quote a log/localization string split across lines.
+static NSString *NormalizedCode(NSString *src) {
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger n = src.length;
+    NSUInteger i = 0;
+    BOOL pendingSpace = NO;
+    BOOL lastWasAtString = NO;
+    while (i < n) {
+        unichar c = [src characterAtIndex:i];
+        unichar next = i + 1 < n ? [src characterAtIndex:i + 1] : 0;
+        if (c == '/' && next == '/') {
+            while (i < n && [src characterAtIndex:i] != '\n') { i++; }
+            pendingSpace = YES;
+            continue;
+        }
+        if (c == '/' && next == '*') {
+            i += 2;
+            while (i + 1 < n &&
+                   !([src characterAtIndex:i] == '*' &&
+                     [src characterAtIndex:i + 1] == '/')) { i++; }
+            i = i + 1 < n ? i + 2 : n;
+            pendingSpace = YES;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+            c == '\f' || c == '\v') {
+            pendingSpace = YES;
+            i++;
+            continue;
+        }
+        BOOL atString = c == '@' && next == '"';
+        if (atString || c == '"') {
+            NSUInteger start = i + (atString ? 2 : 1);
+            NSUInteger j = start;
+            while (j < n) {
+                unichar d = [src characterAtIndex:j];
+                if (d == '\\') { j += 2; continue; }
+                if (d == '"') { break; }
+                j++;
+            }
+            NSString *body = [src substringWithRange:
+                NSMakeRange(start, j - start)];
+            if (atString && lastWasAtString && out.length &&
+                [out characterAtIndex:out.length - 1] == '"') {
+                // Adjacent literal: splice into the previous
+                // one instead of emitting @"a" @"b".
+                [out deleteCharactersInRange:
+                    NSMakeRange(out.length - 1, 1)];
+                [out appendString:body];
+                [out appendString:@"\""];
+            } else {
+                if (pendingSpace && out.length) {
+                    [out appendString:@" "];
+                }
+                [out appendString:atString ? @"@\"" : @"\""];
+                [out appendString:body];
+                [out appendString:@"\""];
+            }
+            pendingSpace = NO;
+            lastWasAtString = atString;
+            i = j + 1;
+            continue;
+        }
+        if (c == '\'') {
+            NSUInteger j = i + 1;
+            while (j < n) {
+                unichar d = [src characterAtIndex:j];
+                if (d == '\\') { j += 2; continue; }
+                if (d == '\'') { break; }
+                j++;
+            }
+            if (pendingSpace && out.length) {
+                [out appendString:@" "];
+            }
+            [out appendString:[src substringWithRange:
+                NSMakeRange(i, j + 1 - i)]];
+            pendingSpace = NO;
+            lastWasAtString = NO;
+            i = j + 1;
+            continue;
+        }
+        if (pendingSpace && out.length) {
+            [out appendString:@" "];
+        }
+        [out appendFormat:@"%C", c];
+        pendingSpace = NO;
+        lastWasAtString = NO;
+        i++;
+    }
+    return out;
+}
+
+/// Needles get the same whitespace treatment as the code
+/// they search (literal contents in needles use single
+/// spaces, as in the sources).
+static NSString *NormalizedNeedle(NSString *needle) {
+    NSArray<NSString *> *parts = [needle
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSString *part in parts) {
+        if (part.length) { [kept addObject:part]; }
+    }
+    return [kept componentsJoinedByString:@" "];
+}
+
 static NSString *ReadSource(NSString *name) {
     for (NSString *prefix in @[@"Sources/", @"../Sources/",
                                @"../../Sources/"]) {
@@ -28,20 +143,21 @@ static NSString *ReadSource(NSString *name) {
                                                    encoding:NSUTF8StringEncoding
                                                       error:nil];
         if (text.length) {
-            return text;
+            return NormalizedCode(text);
         }
     }
     return @"";
 }
 
 static BOOL Contains(NSString *text, NSString *needle) {
-    return [text rangeOfString:needle].location != NSNotFound;
+    return [text rangeOfString:NormalizedNeedle(needle)]
+               .location != NSNotFound;
 }
 
 /// YES when `first` occurs before `second` in `text`.
 static BOOL Ordered(NSString *text, NSString *first, NSString *second) {
-    NSRange a = [text rangeOfString:first];
-    NSRange b = [text rangeOfString:second];
+    NSRange a = [text rangeOfString:NormalizedNeedle(first)];
+    NSRange b = [text rangeOfString:NormalizedNeedle(second)];
     return a.location != NSNotFound && b.location != NSNotFound &&
         a.location < b.location;
 }
@@ -49,10 +165,11 @@ static BOOL Ordered(NSString *text, NSString *first, NSString *second) {
 /// Substring from `start` to the next `end` (method-body slice,
 /// so "no dispatch_sync in X" cannot be fooled by other methods).
 static NSString *Slice(NSString *text, NSString *start, NSString *end) {
-    NSRange a = [text rangeOfString:start];
+    NSRange a = [text rangeOfString:NormalizedNeedle(start)];
     if (a.location == NSNotFound) { return @""; }
     NSRange rest = NSMakeRange(a.location, text.length - a.location);
-    NSRange b = [text rangeOfString:end options:0 range:rest];
+    NSRange b = [text rangeOfString:NormalizedNeedle(end)
+                                options:0 range:rest];
     if (b.location == NSNotFound) { return @""; }
     return [text substringWithRange:
         NSMakeRange(a.location, b.location - a.location)];
@@ -60,6 +177,21 @@ static NSString *Slice(NSString *text, NSString *start, NSString *end) {
 
 int main(void) {
     @autoreleasepool {
+        // E-M1: the anchor reader itself — comments cannot
+        // fake a needle, whitespace shape does not matter,
+        // adjacent literals merge.
+        CHECK(!Contains(NormalizedCode(
+                  @"// cached.host != host\nint x;"),
+                  @"cached.host != host"),
+              "E-M1 comment cannot fake an anchor");
+        CHECK(Contains(NormalizedCode(@"a  ==\n    b {"),
+                       @"a == b {"),
+              "E-M1 whitespace shape is normalized");
+        CHECK(Contains(NormalizedCode(
+                  @"x = @\"foo \" @\"bar\";"),
+                  @"foo bar"),
+              "E-M1 adjacent literals merge");
+
         NSString *downloads = ReadSource(@"LCUpdaterAppDownloads.m");
         NSString *prune = ReadSource(@"LCUpdaterAppDownloadsPrune.m");
         CHECK(downloads.length > 0, "AppDownloads source readable");
@@ -73,17 +205,27 @@ int main(void) {
               "attach adopts fresh remoteURL");
         CHECK(Contains(downloads, @"partial kept"),
               "redaction guard keeps multi partial");
-        CHECK(Ordered(downloads, @"download.multiPartialPath.length) {\n            // Multi partial",
-                      @"[self clearResumeDataForDownload:download];\n        download.resumeFileName = nil;\n        [self completeDownload:download"),
+        CHECK(Ordered(downloads, @"download.multiPartialPath.length) {",
+                      @"[self clearResumeDataForDownload:download]; "
+                      @"download.resumeFileName = nil; "
+                      @"[self completeDownload:download"),
               "multi guard precedes destructive completion");
 
         // Journal sync: in-flight exemptions and restore
         // cleanup writes flush defaults like the other journals.
-        CHECK(Contains(downloads,
-                       @"LCAppUpdaterInFlightExemptions\"];\n    }\n    // Same kill-process durability"),
+        NSString *persistExemptions = Slice(downloads,
+            @"- (void)persistInFlightExemptionsOnQueue {",
+            @"- (void)restoreInFlightExemptionsOnQueue {");
+        CHECK(Ordered(persistExemptions,
+                      @"forKey:@\"LCAppUpdaterInFlightExemptions\"];",
+                      @"[defaults synchronize];"),
               "in-flight exemptions synchronize");
-        CHECK(Contains(downloads,
-                       @"setObject:cleaned forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];\n        // Dropped/sanitized records"),
+        NSString *restorePaused = Slice(downloads,
+            @"- (void)restorePausedDownloads {",
+            @"- (BOOL)stageFinishedFileAtPath:(NSString *)path");
+        CHECK(Ordered(restorePaused,
+                      @"setObject:cleaned forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];",
+                      @"[[NSUserDefaults standardUserDefaults] synchronize];"),
               "restore cleanup synchronizes");
 
         // Duplicate-clean hashing runs off the serial queue and
@@ -125,7 +267,15 @@ int main(void) {
         // and legacy names), not just .resume/.multipart.
         CHECK(!Contains(downloads, @"[name hasSuffix:@\".resume\"]"),
               "orphan sweep not suffix-limited");
-        CHECK(Contains(downloads, @"atomic-\n/// write temps"),
+        NSString *orphanSweep = Slice(downloads,
+            @"- (void)sweepOrphanResumeFilesInDirectory:",
+            @"keepingFileNames:(NSSet<NSString *> *)kept {");
+        NSString *orphanSweepBody = Slice(downloads,
+            @"keepingFileNames:(NSSet<NSString *> *)kept {",
+            @"- (void)restorePausedDownloads");
+        CHECK(orphanSweep.length > 0 &&
+              Contains(orphanSweepBody, @"[kept containsObject:name]") &&
+              !Contains(orphanSweepBody, @"hasSuffix:"),
               "orphan sweep covers atomic temps");
 
         // Prune dead code stays removed.
@@ -175,7 +325,7 @@ int main(void) {
         // downloadAppAsync: onStarted delivered before completion.
         NSString *asyncDL = Slice(downloads,
             @"- (void)downloadAppAsync:",
-            @"/// Queue-private core of downloadApp:");
+            @"- (LCUpdaterAppDownload *)downloadAppOnQueue:(LCUpdaterAppDownloadRequest *)request");
         CHECK(asyncDL.length &&
               !Contains(asyncDL, @"dispatch_sync") &&
               Ordered(asyncDL, @"startedDelivered = YES",
@@ -196,12 +346,7 @@ int main(void) {
               "drain waits writeQueue");
         NSString *rangeDone = Slice(downloads,
             @"- (void)handleRangeTaskCompletion:",
-            @"- (void)handleMultiTaskCompletion:");
-        if (!rangeDone.length) {
-            rangeDone = [downloads substringFromIndex:
-                [downloads rangeOfString:
-                    @"- (void)handleRangeTaskCompletion:"].location];
-        }
+            @"- (void)pauseDownload:(LCUpdaterAppDownload *)download {");
         CHECK(Contains(rangeDone,
                   @"[self drainMultiWritesOnQueue];"),
               "range completion drains writes first");
@@ -249,7 +394,8 @@ int main(void) {
         NSString *urlPolicy =
             ReadSource(@"LCUpdaterDownloadURLPolicy.m");
         CHECK(Contains(urlPolicy,
-                  @"downgrade refused, same-host included") &&
+                  @"[fromScheme isEqualToString:@\"https\"] && "
+                  @"[toScheme isEqualToString:@\"http\"]) { return NO;") &&
               Contains(urlPolicy, @"getaddrinfo") &&
               Contains(urlPolicy,
                   @"LCUpdaterURLHostResolvesOnlyPublic"),
@@ -275,14 +421,11 @@ int main(void) {
                   @"parentSynced = LCUpdaterArchiveStoreSyncFD(parentFd)") &&
               Contains(store, @"if (!parentSynced) {") &&
               Contains(store,
-                  @"Directory sync is mandatory before indexing") &&
-              Contains(store,
                   @"BOOL rootSynced = publishedStillHashed &&") &&
               Contains(store,
                   @"if (!publishedStillHashed || !rootSynced) {") &&
               Contains(store,
-                  @"archive directory could not be synced to disk") &&
-              !Contains(store, @"Directory sync is best-effort"),
+                  @"archive directory could not be synced to disk"),
               "archive commit fsyncs file and directories");
         CHECK(Contains(prune, @"LCUpdaterPruneDeleteScannedFile") &&
               Contains(prune, @"item.fileInode") &&
@@ -323,7 +466,10 @@ int main(void) {
               !Contains(downloads, @"cancel ignored during verification"),
               "pause parks staged, cancel intercepts verify");
         CHECK(Contains(downloads, @"Download cancel intercepts verification") &&
-              Ordered(downloads, @"if (download.cancelRequested) {\n        // Cancel during stage/verify",
+              Ordered(Slice(downloads,
+                          @"- (void)verifyStagedDownload:(LCUpdaterAppDownload *)download {",
+                          @"storeStagedResumeStateForDownload:download"),
+                      @"if (download.cancelRequested) {",
                       @"if (download.pauseRequested || download.pausing)"),
               "verify checks cancel before pause park");
         CHECK(Contains(downloads, @"LCUpdaterRangeCompletedChunkIndices(") &&
@@ -342,7 +488,8 @@ int main(void) {
         CHECK(Contains(urlPolicy, @"3 * NSEC_PER_SEC") &&
               Contains(urlPolicy, @"LCUpdaterURLHostResolvesOnlyPublicUncached"),
               "DNS check timed and cached");
-        CHECK(Contains(downloads, @"Resume paths are NOT exempt") &&
+        CHECK(Contains(downloads,
+                  @"Download resume DNS check failed, parked paused") &&
               Contains(downloads, @"parked paused"),
               "resume DNS check not skipped");
         CHECK(Contains(downloads, @"config.URLCache = nil") &&
@@ -410,6 +557,37 @@ int main(void) {
               Contains(prune,
                   @"LCUpdaterCleanupQuarantineOrphans("),
               "prune rechecks confirm pin before delete");
+
+        // Route-A part2 batch contracts.
+        CHECK(Contains(downloads, @"abortChecker:^BOOL") &&
+              Contains(downloads,
+                  @"LCUpdaterArchiveStoreErrorCancelled") &&
+              !Contains(downloads,
+                  @"LCUpdaterRemoveContainedRegularFile(dest, archiveDir, nil)"),
+              "cancel during commit never deletes destination");
+        CHECK(Contains(downloads,
+                  @"precomposedStringWithCanonicalMapping") &&
+              Contains(downloads,
+                  @"LCUpdaterArchiveFileNameKey(name)"),
+              "archive path/index keys fold case and NFC/NFD");
+        CHECK(Contains(downloads,
+                  @"archiveRefreshPendingCompletions") &&
+              Contains(downloads, @"[_archiveRefreshPendingCompletions addObject:completion];"),
+              "archive refresh completion is fresh, not stale cache");
+        CHECK(Contains(downloads, @"exemptSnapshot") &&
+              Contains(downloads,
+                  @"confirmPinActiveForPathKeyLocked:path"),
+              "reconcile exempt snapshot with live pin recheck");
+        CHECK(Contains(downloads, @"recoverAllCommitBackups") &&
+              Contains(downloads,
+                  @"storeStagedResumeStateForDownload") &&
+              Contains(downloads, @"![journaled containsObject: LCUpdaterArchiveFileNameKey(name)]"),
+              "commit-backup sweep and staged park journal");
+        CHECK(Contains(downloads,
+                  @"task.currentRequest.URL") &&
+              Contains(downloads,
+                  @"LCUpdaterRangeContentEncodingIsIdentity"),
+              "resume blob host and chunk encoding checked");
 
         NSString *deb = ReadSource(@"LCUpdaterDeb.m");
         CHECK(Contains(deb, @"LCDebIdentityFromMembers") &&

@@ -519,6 +519,53 @@ BOOL LCUpdaterPathIsContainedInDirectory(NSString *path,
     return YES;
 }
 
+/// Park a quarantined file under a visible recovered name
+/// instead of leaving it hidden (route-A part2 m2): the
+/// file was never authorized for deletion (a swap put it at
+/// the leaf), or its delete was interrupted, so the sweep
+/// must not destroy it after a grace period. The recovered
+/// name keeps the original leaf recognizable, carries no
+/// .ipa suffix (never re-enters the archive scan/prune),
+/// and is renamed exclusively — never overwriting.
+static BOOL LCUpdaterParkQuarantineRecovered(int parentFd,
+                                             NSString *quarantine,
+                                             NSString *leaf) {
+    // A leaf near the 255-byte name limit plus the
+    // ".lc-recovered-<UUID>" suffix (50 bytes) overflowed
+    // ENAMETOOLONG, leaving the file hidden and every
+    // sweep retrying the same failing rename. Truncate
+    // the recognizable prefix (whole composed sequences)
+    // so the recovered name always fits.
+    NSString *prefix = leaf.length ? leaf : @"LCAppUpdater";
+    while (prefix.length &&
+           [prefix lengthOfBytesUsingEncoding:
+               NSUTF8StringEncoding] > 200) {
+        NSRange last = [prefix
+            rangeOfComposedCharacterSequenceAtIndex:
+                prefix.length - 1];
+        prefix = [prefix substringToIndex:last.location];
+    }
+    if (!prefix.length) {
+        prefix = @"LCAppUpdater";
+    }
+    for (int attempt = 0; attempt < 8; attempt++) {
+        NSString *recovered = [NSString stringWithFormat:
+            @"%@.lc-recovered-%@", prefix,
+            NSUUID.UUID.UUIDString];
+        if (renameatx_np(parentFd,
+                         quarantine.fileSystemRepresentation,
+                         parentFd,
+                         recovered.fileSystemRepresentation,
+                         RENAME_EXCL) == 0) {
+            return YES;
+        }
+        if (errno != EEXIST) {
+            return NO;
+        }
+    }
+    return NO;
+}
+
 /// Delete-by-name race fix: verifying the leaf with
 /// fstatat and then unlinkat(leaf) deletes whatever a swap
 /// put at that name in between. Instead rename the leaf to
@@ -563,11 +610,19 @@ static BOOL LCUpdaterQuarantineDeleteContained(
                   expectedMtimeNsec));
         if (!matches) {
             // Not the authorized file: put it back under its
-            // name if that name is still free.
-            renameatx_np(parentFd,
-                         quarantine.fileSystemRepresentation,
-                         parentFd, leaf.fileSystemRepresentation,
-                         RENAME_EXCL);
+            // name if that name is still free; if the leaf was
+            // recreated meanwhile, park it under a visible
+            // recovered name — leaving it hidden let the
+            // orphan sweep delete a never-authorized file.
+            if (renameatx_np(parentFd,
+                             quarantine.fileSystemRepresentation,
+                             parentFd,
+                             leaf.fileSystemRepresentation,
+                             RENAME_EXCL) != 0) {
+                LCUpdaterParkQuarantineRecovered(parentFd,
+                                                 quarantine,
+                                                 leaf);
+            }
             LCUpdaterSetPOSIXError(error, EPERM);
             return NO;
         }
@@ -575,10 +630,15 @@ static BOOL LCUpdaterQuarantineDeleteContained(
                      quarantine.fileSystemRepresentation,
                      0) != 0) {
             int saved = errno;
-            renameatx_np(parentFd,
-                         quarantine.fileSystemRepresentation,
-                         parentFd, leaf.fileSystemRepresentation,
-                         RENAME_EXCL);
+            if (renameatx_np(parentFd,
+                             quarantine.fileSystemRepresentation,
+                             parentFd,
+                             leaf.fileSystemRepresentation,
+                             RENAME_EXCL) != 0) {
+                LCUpdaterParkQuarantineRecovered(parentFd,
+                                                 quarantine,
+                                                 leaf);
+            }
             LCUpdaterSetPOSIXError(error, saved);
             return NO;
         }
@@ -607,12 +667,16 @@ static BOOL LCUpdaterIsQuarantineOrphanName(NSString *name) {
     return YES;
 }
 
-/// Remove stale quarantine orphans in one directory. Age is
+/// Settle stale quarantine orphans in one directory. Age is
 /// judged by ctime, which the quarantine rename sets, so a
-/// just-orphaned file (possibly a swapped-in file that was
-/// never authorized for deletion) survives the grace period
-/// and an in-flight delete is never swept. Each removal
-/// re-verifies the inode through the quarantine delete.
+/// just-orphaned file survives the grace period and an
+/// in-flight delete is never swept. An orphan is renamed
+/// to a visible recovered name, never deleted: it may be a
+/// swapped-in file that was never authorized for deletion
+/// (route-A part2 m2), and an interrupted authorized delete
+/// resurrecting visibly is the safe direction. The rename
+/// re-verifies the inode first, so a swapped orphan name
+/// is left alone.
 static NSUInteger LCUpdaterSweepQuarantineOrphans(
     int parentFd, NSTimeInterval olderThan) {
     int scanFd = dup(parentFd);
@@ -648,9 +712,15 @@ static NSUInteger LCUpdaterSweepQuarantineOrphans(
                 olderThan) {
             continue;
         }
-        if (LCUpdaterQuarantineDeleteContained(
-                parentFd, name, info.st_dev, info.st_ino,
-                NO, 0, 0, 0, nil)) {
+        struct stat now;
+        memset(&now, 0, sizeof(now));
+        if (fstatat(parentFd, name.fileSystemRepresentation,
+                    &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(now.st_mode) &&
+            now.st_dev == info.st_dev &&
+            now.st_ino == info.st_ino &&
+            LCUpdaterParkQuarantineRecovered(parentFd, name,
+                                             @"LCAppUpdater")) {
             removed++;
         }
     }
@@ -933,12 +1003,27 @@ static BOOL LCUpdaterZipEntryNameIsSafe(const uint8_t *name,
     return YES;
 }
 
-/// ASCII-lowercased copy of an entry name (or one path
+/// Normalized copy of an entry name (or one path
 /// component) for duplicate / app-root comparison: the
-/// destination volume is case-insensitive, so "A.plist"
-/// and "a.plist" are one extraction target.
-static NSData *LCUpdaterZipLowercasedBytes(const uint8_t *bytes,
-                                           NSUInteger length) {
+/// destination volume folds case and Unicode
+/// normalization, so "A.plist"/"a.plist", NFC/NFD
+/// spellings and non-ASCII case pairs are one extraction
+/// target (route-A part2 m5). ASCII-only lowering let
+/// Unicode variants through to overwrite each other at
+/// extraction, splitting the identity read from the
+/// installed bytes. Non-UTF-8 names (legacy code pages)
+/// fall back to ASCII lowering of the raw bytes.
+static NSData *LCUpdaterZipNormalizedNameKey(
+    const uint8_t *bytes, NSUInteger length) {
+    NSString *name = [[NSString alloc]
+        initWithBytes:bytes
+               length:length
+             encoding:NSUTF8StringEncoding];
+    if (name) {
+        return [name.precomposedStringWithCanonicalMapping
+                    .lowercaseString
+            dataUsingEncoding:NSUTF8StringEncoding];
+    }
     NSMutableData *out = [NSMutableData dataWithLength:length];
     uint8_t *target = out.mutableBytes;
     for (NSUInteger i = 0; i < length; i++) {
@@ -1102,6 +1187,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
         [NSMutableSet set];
     uint64_t totalNameBytes = 0;
     uint64_t totalUncompressedBytes = 0;
+    uint64_t totalCompressedBytes = 0;
     // Installer-supported methods are stored (0) and
     // deflate (8) — the identity reader accepts only
     // those, and real IPAs carry nothing else. A
@@ -1228,6 +1314,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             return NO;
         }
         totalUncompressedBytes += uncompressedSize;
+        totalCompressedBytes += compressedSize;
         NSMutableData *nameData =
             [NSMutableData dataWithLength:nameLength];
         if (nameLength &&
@@ -1275,7 +1362,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                 }
             }
             NSData *nameKey =
-                LCUpdaterZipLowercasedBytes(name, nameLength);
+                LCUpdaterZipNormalizedNameKey(name, nameLength);
             if ([seenEntryNames containsObject:nameKey]) {
                 free(ranges);
                 close(fd);
@@ -1310,7 +1397,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                 // Payload/*.app makes which bundle the
                 // installer picks (and which identity was
                 // verified) ambiguous.
-                NSData *rootKey = LCUpdaterZipLowercasedBytes(
+                NSData *rootKey = LCUpdaterZipNormalizedNameKey(
                     component, componentLength);
                 if (payloadAppRoot &&
                     ![payloadAppRoot isEqualToData:rootKey]) {
@@ -1336,7 +1423,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                 if (rest && restLength > 0 &&
                     !memchr(rest, '/', restLength) &&
                     uncompressedSize > 0) {
-                    NSData *restKey = LCUpdaterZipLowercasedBytes(
+                    NSData *restKey = LCUpdaterZipNormalizedNameKey(
                         rest, restLength);
                     NSString *restName = [[NSString alloc]
                         initWithData:restKey
@@ -1385,8 +1472,16 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
             return NO;
         }
     }
+    // Compression-ratio bound on top of the absolute cap
+    // (route-A part2 m5): a small download must not declare
+    // an extraction many times its own size. 100x total
+    // (plus slack for small archives) is far above real IPA
+    // ratios; the 32 GB absolute cap still bounds the
+    // large-download case.
+    BOOL ratioOK = totalUncompressedBytes <=
+        totalCompressedBytes * 100 + 256ULL * 1024 * 1024;
     looks = parsed == entries && foundPayloadApp &&
-        foundInfoPlist && foundExecutable;
+        foundInfoPlist && foundExecutable && ratioOK;
     if (looks) {
         qsort(ranges, (size_t)parsed, sizeof(LCUpdaterZipRange),
               LCUpdaterZipRangeCompare);
@@ -1431,8 +1526,13 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
     // real archives early. Dedupe first (newest occurrence
     // wins, size takes the max), then group and total.
     NSString *(^pathKey)(NSString *) = ^NSString *(NSString *path) {
+        // NFC + lowercase, matching LCUpdaterArchivePathKey:
+        // case-only or NFC/NFD spelling differences name the
+        // same file on the archive volume (part2 M2).
         return path.length
-            ? path.stringByStandardizingPath.lowercaseString
+            ? path.stringByStandardizingPath
+                  .precomposedStringWithCanonicalMapping
+                  .lowercaseString
             : @"";
     };
     NSMutableSet<NSString *> *protectedKeys = [NSMutableSet set];
@@ -2724,7 +2824,12 @@ BOOL LCUpdaterHandoffSummaryMatchesBackupRecord(
             return NO;
         }
         if (backupFile.length > 0 &&
-            ![summary.backupFile isEqualToString:backupFile]) {
+            ![summary.backupFile
+                  .precomposedStringWithCanonicalMapping
+                  .lowercaseString
+                isEqualToString:backupFile
+                    .precomposedStringWithCanonicalMapping
+                    .lowercaseString]) {
             return NO;
         }
     } else {
@@ -2736,7 +2841,12 @@ BOOL LCUpdaterHandoffSummaryMatchesBackupRecord(
         }
         if (summary.backupFile.length > 0 &&
             backupFile.length > 0 &&
-            ![summary.backupFile isEqualToString:backupFile]) {
+            ![summary.backupFile
+                  .precomposedStringWithCanonicalMapping
+                  .lowercaseString
+                isEqualToString:backupFile
+                    .precomposedStringWithCanonicalMapping
+                    .lowercaseString]) {
             return NO;
         }
     }

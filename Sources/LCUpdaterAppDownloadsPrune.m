@@ -66,16 +66,14 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
         error.code == EPERM;
 }
 
-@interface LCUpdaterAppDownloadManager (PruneConfirmPin)
-/// YES while a confirm card pin for pathKey is live.
-/// Caller must hold cacheLock: automatic deleters check
-/// this and delete under the same lock hold, so a pin
-/// landing after the exemption snapshot (beginConfirm
-/// records synchronously under cacheLock) either is seen
-/// here or blocks until the delete is done — it can
-/// never slip between check and unlink.
-- (BOOL)confirmPinActiveForPathKeyLocked:(NSString *)pathKey;
-@end
+// confirmPinActiveForPathKeyLocked: is declared in
+// LCUpdaterAppDownloadsInternal.h (PruneInternal). Caller
+// must hold cacheLock: automatic deleters check this and
+// delete under the same lock hold, so a pin landing after
+// the exemption snapshot (beginConfirm records
+// synchronously under cacheLock) either is seen here or
+// blocks until the delete is done — it can never slip
+// between check and unlink.
 
 @implementation LCUpdaterAppDownloadManager (Prune)
 
@@ -803,7 +801,9 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                                                             expectedSHA256:request.expectedSHA256
                                                                   fileURL:NULL
                                                                     error:&verifyError] &&
-                    [filePath isEqualToString:lookup.fileURL.path];
+                    [LCUpdaterArchivePathKey(filePath)
+                        isEqualToString:LCUpdaterArchivePathKey(
+                                            lookup.fileURL.path)];
             }
         }
         if (completion) {
@@ -1010,7 +1010,7 @@ static BOOL LCUpdaterPruneDeleteWasSwap(NSError *error) {
                   ((reasons &
                       LCUpdaterArchiveExemptionAliasPending)
                       ? LCUpdaterStorageProtectionAliasPending : 0)];
-        NSDictionary *entry = index[archived.fileName];
+        NSDictionary *entry = index[LCUpdaterArchiveFileNameKey(archived.fileName)];
         item.buildVersion = archived.buildVersion.length
             ? archived.buildVersion : suffixBuild;
         // Duplicate proof rests on the actual hash recorded at

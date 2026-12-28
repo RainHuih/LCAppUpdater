@@ -306,6 +306,22 @@ NSComparisonResult LCUpdaterVersionCompare(NSString *a,
                     return c;
                 }
             }
+            // Numeric magnitude tied. When exactly one build
+            // is numeric, that magnitude is 0 and the other
+            // build is a known non-numeric spelling: they are
+            // different builds (canonical identity already
+            // says so), never the same version. Class rank
+            // matches the Service sort (numeric < non-numeric
+            // at zero magnitude; a positive numeric build
+            // still outranks a non-numeric one above). An
+            // empty build stays tied with "0": unknown build
+            // proves nothing either way.
+            BOOL aKnown = LCUpdaterVersionSafeString(aBuild).length > 0;
+            BOOL bKnown = LCUpdaterVersionSafeString(bBuild).length > 0;
+            if (aKnown && bKnown && (abn.count == 0) != (bbn.count == 0)) {
+                return abn.count == 0 ? NSOrderedDescending
+                                      : NSOrderedAscending;
+            }
         } else {
             // Neither build is numeric: compare canonical
             // spellings, so "Beta01" and "beta1" are the same

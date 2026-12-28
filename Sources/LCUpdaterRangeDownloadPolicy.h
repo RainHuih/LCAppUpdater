@@ -146,6 +146,16 @@ BOOL LCUpdaterRangeValidatorsMatch(NSString *_Nullable probeETag,
                                    NSString *_Nullable chunkETag,
                                    NSString *_Nullable chunkLastModified);
 
+/// Whether a Content-Encoding header value means the body
+/// bytes are the resource bytes (absent/empty, or only
+/// "identity" codings). Range requests ask for identity
+/// encoding; a server/CDN answering gzip anyway would have
+/// its compressed bytes written at chunk offsets
+/// (route-A part2 m7), so probe/chunk validation requires
+/// this to hold.
+BOOL LCUpdaterRangeContentEncodingIsIdentity(
+    NSString *_Nullable contentEncodingHeader);
+
 BOOL LCUpdaterRangeChunkResponseValid(NSInteger statusCode,
                                       NSString * _Nullable contentRangeHeader,
                                       LCUpdaterRangeChunk *chunk,

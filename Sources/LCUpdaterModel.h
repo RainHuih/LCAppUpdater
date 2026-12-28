@@ -55,7 +55,24 @@ BOOL LCVersionsAreComparable(NSString * _Nullable a, NSString * _Nullable b);
 @property (nonatomic, assign) BOOL isShared;
 @property (nonatomic, assign) BOOL isHidden;
 @property (nonatomic, assign) BOOL isLocked;
+/// Lazily decoded from iconFilePaths on first read and held
+/// only by a shared cost/count-capped NSCache (plus whoever
+/// retains the returned image): a scan of thousands of apps
+/// must not decode and pin every icon. An explicitly set
+/// icon is retained as before and wins over the paths.
 @property (nonatomic, strong, nullable) UIImage *icon;
+/// Existing icon files in preference order, resolved at scan
+/// time without decoding. Setting replaces the lazy source.
+@property (nonatomic, copy, nullable) NSArray<NSString *> *iconFilePaths;
+/// Cheap presence check (explicit icon or a resolved path):
+/// use this instead of `icon != nil` anywhere that iterates
+/// many apps, or the check itself decodes every icon.
+/// Optimistic before first decode: if every candidate file
+/// turns out undecodable, hasIcon flips to NO after that
+/// first `icon` read, so signatures including it can change
+/// once. Setting `icon` to nil clears explicitly (no lazy
+/// fallback) until iconFilePaths is set again.
+@property (nonatomic, readonly) BOOL hasIcon;
 - (NSString *)secondaryLabel; // bundle ID, folder, remark
 @end
 

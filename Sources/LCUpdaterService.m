@@ -24,7 +24,6 @@
 #import "LCUpdaterVersionOrder.h"
 #import <UIKit/UIKit.h>
 #import <errno.h>
-#import <ImageIO/ImageIO.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -77,7 +76,25 @@ typedef NS_ENUM(NSInteger, LCUpdaterRefreshMode) {
                                       installed:(NSArray<LCInstalledApp *> *)installed
                                          status:(LCSourceStatus *)status
                                        deadline:(NSDate * _Nullable)deadline
+                                     fetchStart:(NSDate * _Nullable)fetchStart
+                                        partial:(BOOL * _Nullable)partial;
+- (NSArray<LCSourceApp *> *)appsFromSourceJSON:(NSDictionary *)json
+                                      baseURL:(NSURL *)baseURL
+                                  identityURL:(NSURL *)identityURL
+                                       status:(LCSourceStatus *)status
+                                     deadline:(NSDate * _Nullable)deadline
+                                      partial:(BOOL * _Nullable)partial;
+- (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
+                                           repo:(LCGitHubRepo *)repo
+                                      installed:(NSArray<LCInstalledApp *> *)installed
+                                         status:(LCSourceStatus *)status
+                                       deadline:(NSDate * _Nullable)deadline
                                      fetchStart:(NSDate * _Nullable)fetchStart;
+- (NSArray<LCSourceApp *> *)appsFromSourceJSON:(NSDictionary *)json
+                                      baseURL:(NSURL *)baseURL
+                                  identityURL:(NSURL *)identityURL
+                                       status:(LCSourceStatus *)status
+                                     deadline:(NSDate * _Nullable)deadline;
 /// Bounded wait for one shared fetch slot (single-source /
 /// unlock loads): NO when the deadline passes first, in
 /// which case no slot was acquired and nothing is released.
@@ -170,6 +187,109 @@ NSTimeInterval LCUpdaterSourceCacheTTL(void) {
 /// API, search). A hostile/broken source must not be able to
 /// OOM the host process with a multi-GB "JSON" response.
 static const NSUInteger kServiceFetchMaxBytes = 64 * 1024 * 1024;
+
+/// Bounded JSON parse for source payloads. The 64MB byte cap
+/// alone does not bound the object graph: 64MB of minimal
+/// entries ({"a":0} ~9B) is millions of Foundation objects,
+/// and 6 fetch slots parsing at once multiplies the peak.
+/// Pre-scan (outside strings) counts containers/separators/
+/// depth and rejects past caps before NSJSONSerialization
+/// allocates anything; complex payloads additionally parse
+/// at most 2-at-a-time, waiting no longer than the caller's
+/// deadline.
+///
+/// Cap calibration: the caps must not reject a legitimate
+/// source inside the design bounds (64MB fetch cap, 20k
+/// accepted apps, 200 versions/app in conversion). A typical
+/// AltStore app with 10 versions carries ~140 separators /
+/// ~3KB, so a full 64MB legitimate payload reaches roughly
+/// 3M separators and ~250k containers; aggregated sources
+/// with long version histories run denser per byte but stay
+/// in the same order. The caps below sit several times
+/// above that reachable legitimate range and only cut off
+/// pathological density (minimal-entry floods) whose object
+/// graph would dwarf anything conversion can retain; peak
+/// memory for merely-large payloads is controlled by the
+/// complexity gate, not by rejecting them. Depth 256 is far
+/// above any legitimate source (<10).
+static id LCParseJSONDataBounded(NSData *data, NSDate *deadline,
+                                 NSError **outError) {
+    if (!data.length) {
+        return nil;
+    }
+    const unsigned char *bytes = data.bytes;
+    NSUInteger containers = 0, separators = 0;
+    NSInteger depth = 0, maxDepth = 0;
+    BOOL inString = NO, escaped = NO;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        unsigned char c = bytes[i];
+        if (inString) {
+            if (escaped) {
+                escaped = NO;
+            } else if (c == '\\') {
+                escaped = YES;
+            } else if (c == '"') {
+                inString = NO;
+            }
+            continue;
+        }
+        switch (c) {
+            case '"': inString = YES; break;
+            case '{': case '[':
+                containers++;
+                if (++depth > maxDepth) maxDepth = depth;
+                break;
+            case '}': case ']': depth--; break;
+            case ',': case ':': separators++; break;
+            default: break;
+        }
+        if (containers > 4000000 || separators > 12000000 ||
+            maxDepth > 256) {
+            if (outError) {
+                *outError = LCUpdaterStructuredError(
+                    @"LCAppUpdater", 7,
+                    @"Source payload is too complex to parse safely.",
+                    nil);
+            }
+            return nil;
+        }
+    }
+    // Gate on complexity, not bytes alone: a dense payload
+    // under any byte threshold ({"a":0} entries at ~9B, or
+    // [0,0,...] at ~2B per element) builds as large an
+    // object graph as a multi-MB sparse one, and 6 fetch
+    // slots must not build 6 such graphs at once. Either
+    // signal puts the parse in the 2-slot lane.
+    BOOL gated = data.length > 1024 * 1024 ||
+        containers > 50000 || separators > 150000;
+    static dispatch_semaphore_t parseSlots;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        parseSlots = dispatch_semaphore_create(2);
+    });
+    if (gated) {
+        NSTimeInterval wait = deadline
+            ? deadline.timeIntervalSinceNow : 60;
+        if (wait <= 0 ||
+            dispatch_semaphore_wait(parseSlots,
+                dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(wait * NSEC_PER_SEC))) != 0) {
+            if (outError) {
+                *outError = LCUpdaterStructuredError(
+                    @"LCAppUpdater", 8,
+                    @"Source refresh timed out", nil);
+            }
+            return nil;
+        }
+    }
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:0
+                                                error:outError];
+    if (gated) {
+        dispatch_semaphore_signal(parseSlots);
+    }
+    return json;
+}
 
 
 /// Cache files live in shared storage; never read an unbounded
@@ -341,6 +461,13 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     // finishers from a timed-out build still count against
     // the cap instead of the next build minting a fresh six.
     dispatch_semaphore_t _fetchSlots;
+    // Name/token index for suggestedBundleIdentifierForRepo,
+    // keyed by the installed array's identity (weak: never
+    // retains a snapshot). Every unbound repo in a build
+    // shares the one installed array; without this each repo
+    // re-tokenized all 8000 apps. Guarded by @synchronized.
+    __weak NSArray<LCInstalledApp *> *_suggestedIndexInstalled;
+    NSArray<NSDictionary *> *_suggestedIndexEntries;
     // Authorization keys with a redeem/recovery in flight:
     // one at a time per source, held to completion, so a
     // cancelled waiting card cannot leave work running that a
@@ -447,15 +574,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 
 #pragma mark - Icons
 
-/// Installed icon at display size. imageWithContentsOfFile
-/// kept the full-size bitmap (LCAppIcon/AppIcon files run
-/// 180-1024px) with lazy decode: first draw decoded on the
-/// render path and every scroll frame sampled the large
-/// texture down to the 44-48pt slot. ImageIO thumbnail at
-/// 144px (48pt @3x, same cap as the remote icon loader),
-/// decoded immediately here on the scan path. No plain-
-/// load fallback if thumbnailing fails: that full-size
-/// decode is what the cap exists to avoid.
+/// Installed icons resolve to file paths at scan time and
+/// decode lazily on first display (LCInstalledApp.icon,
+/// shared capped NSCache): decoding every app's icon during
+/// the scan pinned hundreds of MB in the snapshot at
+/// 8000-app scale.
 /// One URL path component, percent-encoded.
 /// URLPathAllowed alone leaves "/" intact, so a crafted
 /// owner "x/y" would splice an extra segment into a
@@ -700,57 +823,7 @@ static LCSourceVersion *LCUpdaterLatestSourceVersion(
     return best;
 }
 
-static UIImage *LCDownsampledIconAtPath(NSString *path) {
-    CGImageSourceRef source = CGImageSourceCreateWithURL(
-        (__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
-    if (!source) {
-        // No plain-load fallback: imageWithContentsOfFile
-        // decodes at full size, which is exactly what the
-        // downsample cap exists to avoid for a crafted
-        // bundle icon (and a file ImageIO cannot open is
-        // not a usable icon anyway). The caller moves on
-        // to the next candidate.
-        return nil;
-    }
-    // A crafted bundle icon with huge dimensions must
-    // not force a full-size decode on the scan path
-    // (same caps as the remote icon loader).
-    NSDictionary *properties = (__bridge_transfer NSDictionary *)
-        CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
-    double width = [properties[(__bridge NSString *)
-        kCGImagePropertyPixelWidth] doubleValue];
-    double height = [properties[(__bridge NSString *)
-        kCGImagePropertyPixelHeight] doubleValue];
-    if (width > 4096 || height > 4096 ||
-        width * height > 16 * 1024 * 1024) {
-        CFRelease(source);
-        return nil;
-    }
-    NSDictionary *options = @{
-        (__bridge NSString *)
-            kCGImageSourceCreateThumbnailFromImageAlways: @YES,
-        (__bridge NSString *)
-            kCGImageSourceCreateThumbnailWithTransform: @YES,
-        (__bridge NSString *)
-            kCGImageSourceThumbnailMaxPixelSize: @144,
-        (__bridge NSString *)
-            kCGImageSourceShouldCacheImmediately: @YES,
-    };
-    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
-        source, 0, (__bridge CFDictionaryRef)options);
-    CFRelease(source);
-    if (!thumb) {
-        // Thumbnail failure is not a licence to decode the
-        // file at full size; the caller tries the next
-        // candidate instead.
-        return nil;
-    }
-    UIImage *image = [UIImage imageWithCGImage:thumb];
-    CGImageRelease(thumb);
-    return image;
-}
-
-static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
+static NSArray<NSString *> *LCIconPathsFromInfo(NSString *bundlePath, NSDictionary *info) {
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     // Deduped, order-preserving: a plist repeating one name
@@ -802,6 +875,7 @@ static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
         }
     }
     NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
     NSArray<NSString *> *suffixes = @[@"@2x.png", @"@3x.png", @".png", @"@2x~iphone.png", @""];
     for (NSString *name in candidates) {
         // Plist-controlled names must stay inside the bundle
@@ -832,38 +906,75 @@ static UIImage *LCIconFromInfo(NSString *bundlePath, NSDictionary *info) {
             }
             [probed addObject:fileName];
             NSString *path = [bundlePath stringByAppendingPathComponent:fileName];
-            if ([fm fileExistsAtPath:path]) {
-                UIImage *image = LCDownsampledIconAtPath(path);
-                if (image) {
-                    return image;
-                }
+            if ([fm fileExistsAtPath:path] &&
+                ![paths containsObject:path]) {
+                [paths addObject:path];
             }
             if (hasPNGExtension) {
                 break;
             }
         }
+        // Retain only the first few existing candidates:
+        // they are preference-ordered fallthrough for a
+        // corrupt decode, and probing/retaining all ~160
+        // per app on every scan bought nothing past a
+        // handful of fallbacks.
+        if (paths.count >= 8) {
+            break;
+        }
     }
-    return nil;
+    return paths;
 }
 
-static UIImage *LCLoadAppIcon(NSString *bundlePath, NSDictionary *info) {
+/// Existing icon files in display preference order (trait
+/// variant first, then declared/default names). Existence
+/// only — decoding is lazy in the model, and a corrupt
+/// first candidate falls through to the next at decode time
+/// exactly as the old eager loader fell through here.
+static NSArray<NSString *> *LCAppIconFilePaths(
+        NSString *bundlePath, NSDictionary *info) {
     BOOL dark = NO;
     if (@available(iOS 13.0, *)) {
         dark = UITraitCollection.currentTraitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     }
-    NSString *preferred = [bundlePath stringByAppendingPathComponent:dark ? @"LCAppIconDark.png" : @"LCAppIconLight.png"];
-    UIImage *image = LCDownsampledIconAtPath(preferred);
-    if (image) {
-        return image;
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *name in @[dark ? @"LCAppIconDark.png" : @"LCAppIconLight.png",
+                             dark ? @"LCAppIconLight.png" : @"LCAppIconDark.png"]) {
+        NSString *path = [bundlePath stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:path]) {
+            [paths addObject:path];
+        }
     }
-    NSString *other = [bundlePath stringByAppendingPathComponent:dark ? @"LCAppIconLight.png" : @"LCAppIconDark.png"];
-    image = LCDownsampledIconAtPath(other);
-    if (image) {
-        return image;
+    for (NSString *path in LCIconPathsFromInfo(bundlePath, info)) {
+        if (paths.count >= 8) {
+            break;
+        }
+        if (![paths containsObject:path]) {
+            [paths addObject:path];
+        }
     }
-    return LCIconFromInfo(bundlePath, info);
+    return paths;
 }
 
+
+/// Index keys mirroring LCUpdaterHostAppsPolicy's path/name
+/// normalization, so candidate lookup below finds exactly the
+/// apps the strict matcher could accept (it still verifies
+/// each candidate, in list order, before claiming a match).
+static NSString *LCHostIndexPathKey(NSString *path) {
+    NSString *standard = path.stringByStandardizingPath;
+    if ([standard hasPrefix:@"/private/var/"] ||
+        [standard hasPrefix:@"/private/tmp/"]) {
+        standard = [standard substringFromIndex:@"/private".length];
+    }
+    return [[standard precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
+static NSString *LCHostIndexNameKey(NSString *name) {
+    return [[name precomposedStringWithCanonicalMapping]
+        lowercaseString] ?: @"";
+}
 
 /// Host app-list consumption (migration doc PR3): annotate the
 /// filesystem scan with LCUITweakHelper apps/hiddenApps records
@@ -912,17 +1023,100 @@ static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
                          (unsigned long)records.count, stats);
         }
     }
-    // Bundle-id uniqueness for the non-strict fallback.
+    // Indexes over the scan, built once: the old per-record
+    // linear scan was O(records x installed) with two path
+    // standardizations per pair (4000 records x 8000 apps).
+    // Candidates come from the index; the strict matcher
+    // still verifies them in original list order, so match
+    // choice (first strict match) is unchanged.
     NSMutableDictionary<NSString *, NSNumber *> *bundleCounts =
         [NSMutableDictionary dictionary];
-    for (LCInstalledApp *app in list) {
+    NSMutableDictionary<NSString *, LCInstalledApp *> *firstByBundle =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *>
+        *indexesByPath = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *>
+        *indexesByFolder = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSNumber *> *>
+        *indexesByBareFolder = [NSMutableDictionary dictionary];
+    NSMutableArray<NSNumber *> *pathlessIndexes =
+        [NSMutableArray array];
+    void (^indexApp)(LCInstalledApp *, NSUInteger) =
+        ^(LCInstalledApp *app, NSUInteger index) {
+            if (app.bundlePath.length) {
+                NSString *key = LCHostIndexPathKey(app.bundlePath);
+                NSMutableArray *bucket = indexesByPath[key];
+                if (!bucket) {
+                    bucket = [NSMutableArray array];
+                    indexesByPath[key] = bucket;
+                }
+                [bucket addObject:@(index)];
+            } else {
+                [pathlessIndexes addObject:@(index)];
+            }
+            if (app.folderName.length) {
+                NSString *folderKey =
+                    LCHostIndexNameKey(app.folderName);
+                NSMutableArray *bucket = indexesByFolder[folderKey];
+                if (!bucket) {
+                    bucket = [NSMutableArray array];
+                    indexesByFolder[folderKey] = bucket;
+                }
+                [bucket addObject:@(index)];
+                NSString *bareKey = LCHostIndexNameKey(
+                    app.folderName.stringByDeletingPathExtension);
+                bucket = indexesByBareFolder[bareKey];
+                if (!bucket) {
+                    bucket = [NSMutableArray array];
+                    indexesByBareFolder[bareKey] = bucket;
+                }
+                [bucket addObject:@(index)];
+            }
+        };
+    for (NSUInteger i = 0; i < list.count; i++) {
+        LCInstalledApp *app = list[i];
         bundleCounts[app.bundleIdentifier] =
             @([bundleCounts[app.bundleIdentifier] integerValue] + 1);
+        if (!firstByBundle[app.bundleIdentifier]) {
+            firstByBundle[app.bundleIdentifier] = app;
+        }
+        indexApp(app, i);
     }
     NSFileManager *fm = [NSFileManager defaultManager];
     for (LCUpdaterHostAppRecord *record in records) {
         LCInstalledApp *match = nil;
-        for (LCInstalledApp *app in list) {
+        NSMutableSet<NSNumber *> *candidateIndexes =
+            [NSMutableSet set];
+        if (record.bundlePath.length) {
+            // Equal-path candidates plus pathless apps. This
+            // is not the whole candidate set: the container
+            // buckets below are merged unconditionally, not
+            // only for pathless records, so no app the strict
+            // matcher could accept (pathless installed app
+            // matched by containerFolder, spelling variants
+            // the path key folds differently) is missing from
+            // the candidate set merely because the record
+            // also carries a bundlePath. The matcher verifies
+            // each candidate (including its known-but-
+            // different-path clone veto), so extra candidates
+            // cost time only.
+            [candidateIndexes addObjectsFromArray:
+                indexesByPath[LCHostIndexPathKey(record.bundlePath)]
+                    ?: @[]];
+            [candidateIndexes addObjectsFromArray:pathlessIndexes];
+        }
+        if (record.containerFolder.length) {
+            NSString *containerKey = LCHostIndexNameKey(
+                record.containerFolder.lastPathComponent);
+            [candidateIndexes addObjectsFromArray:
+                indexesByFolder[containerKey] ?: @[]];
+            [candidateIndexes addObjectsFromArray:
+                indexesByBareFolder[containerKey] ?: @[]];
+        }
+        NSArray<NSNumber *> *ordered = [candidateIndexes.allObjects
+            sortedArrayUsingSelector:@selector(compare:)];
+        for (NSNumber *index in ordered) {
+            LCInstalledApp *app = list[index.unsignedIntegerValue];
             if (LCUpdaterHostRecordMatchesInstalled(
                     record, app.bundleIdentifier, app.folderName,
                     app.bundlePath)) {
@@ -932,13 +1126,7 @@ static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
         }
         if (!match && record.bundleIdentifier.length &&
             [bundleCounts[record.bundleIdentifier] integerValue] == 1) {
-            for (LCInstalledApp *app in list) {
-                if ([app.bundleIdentifier
-                        isEqualToString:record.bundleIdentifier]) {
-                    match = app;
-                    break;
-                }
-            }
+            match = firstByBundle[record.bundleIdentifier];
         }
         if (match) {
             if (record.hidden || record.hasHiddenValue) {
@@ -1009,9 +1197,13 @@ static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
         app.bundlePath = path;
         app.isShared = shared;
         app.isHidden = record.hidden;
-        app.icon = LCLoadAppIcon(path, info);
+        app.iconFilePaths = LCAppIconFilePaths(path, info);
         [seen addObject:canonical];
         [list addObject:app];
+        // Later records scan the enlarged list; index the
+        // supplement too (bundleCounts/firstByBundle keep
+        // their pre-loop semantics for the fallback).
+        indexApp(app, list.count - 1);
         LCUpdaterLog(@"Host apps supplemented: %@ (%@)",
                      app.displayName, app.bundleIdentifier);
     }
@@ -1095,7 +1287,7 @@ static void LCApplyHostAppRecords(NSMutableArray<LCInstalledApp *> *list,
             app.isShared = shared;
             app.isHidden = LCSafeBool(lcInfo[@"isHidden"], NO);
             app.isLocked = LCSafeBool(lcInfo[@"isLocked"], NO);
-            app.icon = LCLoadAppIcon(folder, info);
+            app.iconFilePaths = LCAppIconFilePaths(folder, info);
             [list addObject:app];
         }
     }
@@ -3169,6 +3361,9 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         return [self errorWithCode:2 message:LCLocalized(@"That is not a valid URL.")];
     }
     NSArray<NSURL *> *existing = [self jsonSourceURLs];
+    // Duplicate before cap, matching the batch path: at the
+    // limit, re-adding an existing source is a duplicate,
+    // not a limit error.
     NSString *key = LCUpdaterCanonicalJSONSourceKey(url.absoluteString);
     for (NSURL *item in existing) {
         BOOL duplicate = key.length
@@ -3178,6 +3373,9 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
         if (duplicate) {
             return [self errorWithCode:3 message:LCLocalized(@"This JSON source has already been added.")];
         }
+    }
+    if (existing.count >= LCUpdaterSourceListMaxEntries) {
+        return [self errorWithCode:6 message:LCLocalized(@"Source limit reached. Remove a source before adding another.")];
     }
     NSMutableArray<NSURL *> *next = [existing mutableCopy];
     [next addObject:url];
@@ -3277,16 +3475,21 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     if (![LCGitHubRepo parseInput:input owner:&owner repo:&repoName]) {
         return [self errorWithCode:4 message:LCLocalized(@"Could not recognize a GitHub repository. Use https://github.com/owner/repo or owner/repo.")];
     }
-    for (LCGitHubRepo *existing in [self gitHubRepos]) {
+    NSArray<LCGitHubRepo *> *existingRepos = [self gitHubRepos];
+    // Duplicate before cap, as in addJSONSourceURLString:.
+    for (LCGitHubRepo *existing in existingRepos) {
         if ([existing.owner.lowercaseString isEqualToString:owner.lowercaseString] &&
             [existing.repo.lowercaseString isEqualToString:repoName.lowercaseString]) {
             return [self errorWithCode:5 message:LCLocalized(@"This GitHub repository has already been added.")];
         }
     }
+    if (existingRepos.count >= LCUpdaterSourceListMaxEntries) {
+        return [self errorWithCode:6 message:LCLocalized(@"Source limit reached. Remove a source before adding another.")];
+    }
     LCGitHubRepo *repo = [[LCGitHubRepo alloc] init];
     repo.owner = owner;
     repo.repo = repoName;
-    NSMutableArray<LCGitHubRepo *> *next = [[self gitHubRepos] mutableCopy];
+    NSMutableArray<LCGitHubRepo *> *next = [existingRepos mutableCopy];
     [next addObject:repo];
     [self persistGitHubRepos:next];
     // See addJSONSourceURLString: an in-flight build without
@@ -3294,6 +3497,114 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
     [self bumpStateGeneration];
     return nil;
     }
+}
+
+- (NSDictionary<NSString *, NSNumber *> *)addSourceEntries:
+        (NSArray<NSDictionary *> *)entries {
+    NSUInteger added = 0, duplicates = 0, invalid = 0, truncated = 0;
+    NSUInteger jsonAdded = 0, repoAdded = 0;
+    @synchronized (_persistLock) {
+        NSMutableArray<NSURL *> *jsonNext = nil;
+        NSMutableSet<NSString *> *jsonKeys = nil;
+        NSMutableArray<LCGitHubRepo *> *repoNext = nil;
+        NSMutableSet<NSString *> *repoKeys = nil;
+        for (id item in entries ?: @[]) {
+            if (![item isKindOfClass:[NSDictionary class]]) {
+                invalid++;
+                continue;
+            }
+            NSDictionary *entry = item;
+            // Revalidate: callers pass parser output, but the
+            // batch path must not trust kind/value blindly.
+            NSDictionary *valid = LCUpdaterSourceEntryFromString(
+                LCSafeString(entry[LCUpdaterSourceEntryValueKey]));
+            if (!valid ||
+                ![valid[LCUpdaterSourceEntryKindKey] isEqualToString:
+                    LCSafeString(entry[LCUpdaterSourceEntryKindKey])]) {
+                invalid++;
+                continue;
+            }
+            NSString *value = valid[LCUpdaterSourceEntryValueKey];
+            if ([valid[LCUpdaterSourceEntryKindKey]
+                    isEqualToString:LCUpdaterSourceEntryKindGitHub]) {
+                if (!repoNext) {
+                    repoNext = [[self gitHubRepos] mutableCopy];
+                    repoKeys = [NSMutableSet set];
+                    for (LCGitHubRepo *repo in repoNext) {
+                        [repoKeys addObject:
+                            repo.fullName.lowercaseString];
+                    }
+                }
+                NSString *owner = nil, *repoName = nil;
+                if (![LCGitHubRepo parseInput:value
+                                        owner:&owner repo:&repoName]) {
+                    invalid++;
+                    continue;
+                }
+                NSString *key = [NSString stringWithFormat:@"%@/%@",
+                    owner.lowercaseString, repoName.lowercaseString];
+                if ([repoKeys containsObject:key]) {
+                    duplicates++;
+                    continue;
+                }
+                if (repoNext.count >=
+                        LCUpdaterSourceListMaxEntries) {
+                    truncated++;
+                    continue;
+                }
+                LCGitHubRepo *repo = [[LCGitHubRepo alloc] init];
+                repo.owner = owner;
+                repo.repo = repoName;
+                [repoNext addObject:repo];
+                [repoKeys addObject:key];
+                added++;
+                repoAdded++;
+            } else {
+                if (!jsonNext) {
+                    jsonNext = [[self jsonSourceURLs] mutableCopy];
+                    NSMutableArray<NSString *> *strings =
+                        [NSMutableArray array];
+                    for (NSURL *url in jsonNext) {
+                        [strings addObject:url.absoluteString];
+                    }
+                    jsonKeys = [LCUpdaterExistingJSONSourceKeys(strings)
+                        mutableCopy];
+                }
+                NSString *key =
+                    LCUpdaterCanonicalJSONSourceKey(value) ?:
+                    [@"raw:" stringByAppendingString:value];
+                if ([jsonKeys containsObject:key]) {
+                    duplicates++;
+                    continue;
+                }
+                NSURL *url = LCSafeURL(value, nil);
+                if (!url) {
+                    invalid++;
+                    continue;
+                }
+                if (jsonNext.count >=
+                        LCUpdaterSourceListMaxEntries) {
+                    truncated++;
+                    continue;
+                }
+                [jsonNext addObject:url];
+                [jsonKeys addObject:key];
+                added++;
+                jsonAdded++;
+            }
+        }
+        if (jsonNext && jsonAdded) {
+            [self persistJSONSourceURLs:jsonNext];
+        }
+        if (repoNext && repoAdded) {
+            [self persistGitHubRepos:repoNext];
+        }
+        if (added) {
+            [self bumpStateGeneration];
+        }
+    }
+    return @{@"added": @(added), @"duplicates": @(duplicates),
+             @"invalid": @(invalid), @"truncated": @(truncated)};
 }
 
 /// Unified-import detection: exactly one Releases request, on a
@@ -3371,7 +3682,7 @@ targetWasLockedUndownloadable:(BOOL)targetWasLockedUndownloadable
             return;
         }
         NSArray *releases = LCSafeArray(
-            [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+            LCParseJSONDataBounded(data, nil, nil));
         if (releases) {
             [self noteGitHubSuccessCompletion];
         }
@@ -5262,7 +5573,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
     if (!data.length) {
         return nil;
     }
-    NSArray *releases = LCSafeArray([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+    NSArray *releases = LCSafeArray(LCParseJSONDataBounded(data, nil, nil));
     if (!releases) {
         return nil;
     }
@@ -5661,12 +5972,13 @@ static NSString *LCStripQueryMarker(NSString *text) {
 - (NSArray<LCSourceVersion *> *)versionsFromAppResponse:(NSDictionary *)response baseURL:(NSURL *)baseURL sourceName:(NSString *)sourceName sourceURL:(NSURL *)sourceURL declaredBundleIdentifier:(NSString *)declaredBundleIdentifier {
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     NSArray *raw = LCSafeArray(response[@"versions"]);
+    NSUInteger rawSeen = 0;
     for (id item in raw ?: @[]) {
         // Hostile-source cap on ACCEPTED versions: counting
         // raw entries let 200 junk entries hide every real
-        // version behind them. Junk entries are cheap to
-        // skip and the payload itself is already size-capped.
-        if (versions.count >= 200) { break; }
+        // version behind them. A generous raw bound still
+        // caps the junk scan itself.
+        if (versions.count >= 200 || ++rawSeen > 5000) { break; }
         NSDictionary *dict = LCSafeDictionary(item);
         if (!dict) {
             continue;
@@ -5782,7 +6094,13 @@ static NSString *LCStripQueryMarker(NSString *text) {
 /// identityURL is the configured source URL and is what app/version
 /// sourceURL + sourceKey must carry, so a signed source keeps one
 /// identity whether it was fetched directly, refetched, or cached.
-- (NSArray<LCSourceApp *> *)appsFromSourceJSON:(NSDictionary *)json baseURL:(NSURL *)baseURL identityURL:(NSURL *)identityURL status:(LCSourceStatus *)status {
+/// partial (out, nullable): YES when the deadline cut conversion
+/// short — the returned list is then a prefix, not the source,
+/// and the caller must treat it as a timeout, never publish it
+/// as a complete result. Cap truncation (accepted/raw bounds)
+/// is a design bound and does not set partial.
+- (NSArray<LCSourceApp *> *)appsFromSourceJSON:(NSDictionary *)json baseURL:(NSURL *)baseURL identityURL:(NSURL *)identityURL status:(LCSourceStatus *)status deadline:(NSDate * _Nullable)deadline partial:(BOOL * _Nullable)partial {
+    if (partial) { *partial = NO; }
     NSString *name = LCUpdaterTruncatedString(
         LCSafeString(json[@"name"]), 512);
     if (name.length == 0) {
@@ -5810,11 +6128,20 @@ static NSString *LCStripQueryMarker(NSString *text) {
     status.payURL = payURL;
     NSMutableArray<LCSourceApp *> *apps = [NSMutableArray array];
     NSArray *rawApps = LCSafeArray(json[@"apps"]);
+    NSUInteger rawSeen = 0;
     for (id item in rawApps ?: @[]) {
         // Hostile-source cap on ACCEPTED apps, as with
         // versions: raw counting let junk entries hide
-        // every real app behind them.
-        if (apps.count >= 20000) { break; }
+        // every real app behind them. Raw scan and the
+        // conversion itself are bounded too: past the raw
+        // bound or the build deadline, stop instead of
+        // holding the fetch slot converting junk.
+        if (apps.count >= 20000 || ++rawSeen > 100000) { break; }
+        if ((rawSeen & 1023) == 0 && deadline &&
+            deadline.timeIntervalSinceNow <= 0) {
+            if (partial) { *partial = YES; }
+            break;
+        }
         NSDictionary *dict = LCSafeDictionary(item);
         if (!dict) {
             continue;
@@ -5858,6 +6185,14 @@ static NSString *LCStripQueryMarker(NSString *text) {
     status.appCount = apps.count;
     status.apps = apps;
     return apps;
+}
+
+/// Deadline-free convenience (cache-only reads): conversion
+/// runs to the caps, so the result is never deadline-partial.
+- (NSArray<LCSourceApp *> *)appsFromSourceJSON:(NSDictionary *)json baseURL:(NSURL *)baseURL identityURL:(NSURL *)identityURL status:(LCSourceStatus *)status deadline:(NSDate * _Nullable)deadline {
+    return [self appsFromSourceJSON:json baseURL:baseURL
+                        identityURL:identityURL status:status
+                           deadline:deadline partial:NULL];
 }
 
 /// Decodes cached source bytes for use as a fallback. Returns the
@@ -6233,7 +6568,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
             : [self decodedCachedSourceData:(cacheURL ? LCReadCacheDataCapped(cacheURL) : nil)
                                         url:url];
         NSDictionary *cachedDict = cachedDecoded.length
-            ? LCSafeDictionary([NSJSONSerialization JSONObjectWithData:cachedDecoded options:0 error:nil])
+            ? LCSafeDictionary(LCParseJSONDataBounded(cachedDecoded, deadline, nil))
             : nil;
         if (cachedDict) {
             data = cachedDecoded;
@@ -6255,7 +6590,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
     // Parse into a separate error so a successful parse cannot clear
     // the network/decode error the cache-fallback message relies on.
     NSError *parseError = nil;
-    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseError];
+    id json = LCParseJSONDataBounded(data, deadline, &parseError);
     NSDictionary *dict = LCSafeDictionary(json);
     if (!dict) {
         if (!fromCache) {
@@ -6264,7 +6599,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
             NSData *cachedDecoded = [self decodedCachedSourceData:(cacheURL ? LCReadCacheDataCapped(cacheURL) : nil)
                                                                url:url];
             if (cachedDecoded.length) {
-                json = [NSJSONSerialization JSONObjectWithData:cachedDecoded options:0 error:nil];
+                json = LCParseJSONDataBounded(cachedDecoded, deadline, nil);
                 dict = LCSafeDictionary(json);
                 if (dict) {
                     fromCache = YES;
@@ -6273,15 +6608,29 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                          configuredURL:url]
                         ?: url;
                     rawDataForCache = nil;
-                    error = [self errorWithCode:4
-                                     messageKey:@"The source is not valid AltStore JSON."
-                                      arguments:nil];
+                    // Surface the bounded-parse reason (too
+                    // complex / parse-slot timeout) instead of
+                    // flattening every failure into "not valid
+                    // JSON"; only our structured errors pass
+                    // through, raw parser errors stay hidden.
+                    error = [parseError.domain
+                                isEqualToString:@"LCAppUpdater"]
+                        ? parseError
+                        : [self errorWithCode:4
+                                   messageKey:@"The source is not valid AltStore JSON."
+                                    arguments:nil];
                 }
             }
         }
         if (!dict) {
-            [self setErrorForStatus:status error:nil
-                         messageKey:@"The source is not valid AltStore JSON."];
+            BOOL boundedReason = [parseError.domain
+                isEqualToString:@"LCAppUpdater"];
+            NSError *shownError = (fromCache && error) ? error
+                : boundedReason ? parseError : nil;
+            [self setErrorForStatus:status
+                              error:shownError
+                         messageKey:shownError ? nil
+                             : @"The source is not valid AltStore JSON."];
             LCUpdaterLog(@"JSON source parse failed: %@", LCUpdaterDiagnosticSourceOrigin(url));
             [self recordHealthForStatus:status success:NO date:[NSDate date]
                          unlessDeadlinePassed:deadline
@@ -6294,13 +6643,21 @@ static NSString *LCStripQueryMarker(NSString *text) {
     // caching one pinned an empty source for the whole TTL
     // while health claimed a successful fetch. Zero apps is a
     // failure, exactly like a malformed payload.
+    BOOL conversionPartial = NO;
     NSArray<LCSourceApp *> *apps =
         [self appsFromSourceJSON:dict baseURL:baseURL
-                     identityURL:url status:status];
+                     identityURL:url status:status deadline:deadline
+                         partial:&conversionPartial];
     if (apps.count == 0) {
-        NSError *emptyError = [self errorWithCode:4
-            messageKey:@"This source returned no apps."
-             arguments:nil];
+        // A deadline-cut conversion that reached no app is a
+        // timeout, not an empty source.
+        NSError *emptyError = conversionPartial
+            ? [self errorWithCode:3
+                       messageKey:@"Source refresh timed out"
+                        arguments:nil]
+            : [self errorWithCode:4
+                       messageKey:@"This source returned no apps."
+                        arguments:nil];
         if (!fromCache) {
             // Fall back to the previous cache, decoded the same
             // way; only a cache that itself yields apps counts.
@@ -6308,23 +6665,27 @@ static NSString *LCStripQueryMarker(NSString *text) {
                 (cacheURL ? LCReadCacheDataCapped(cacheURL) : nil)
                 url:url];
             NSDictionary *cachedDict = cachedDecoded.length
-                ? LCSafeDictionary([NSJSONSerialization
-                      JSONObjectWithData:cachedDecoded
-                                 options:0 error:nil])
+                ? LCSafeDictionary(LCParseJSONDataBounded(cachedDecoded, deadline, nil))
                 : nil;
+            BOOL cachedPartial = NO;
             NSArray<LCSourceApp *> *cachedApps = cachedDict
                 ? [self appsFromSourceJSON:cachedDict
                                    baseURL:[self
                                        persistedRedirectBaseForCacheURL:
                                            cacheURL
                                        configuredURL:url] ?: url
-                               identityURL:url status:status]
+                               identityURL:url status:status deadline:deadline
+                                   partial:&cachedPartial]
                 : @[];
-            if (cachedApps.count) {
+            // Only a complete cached conversion counts: a
+            // deadline-cut prefix published as the cache
+            // fallback is a transient shrink, not the source.
+            if (cachedApps.count && !cachedPartial) {
                 fromCache = YES;
                 rawDataForCache = nil;
                 error = emptyError;
                 apps = cachedApps;
+                conversionPartial = NO;
             }
         }
         if (!fromCache || apps.count == 0) {
@@ -6359,6 +6720,36 @@ static NSString *LCStripQueryMarker(NSString *text) {
             }
             return @[];
         }
+    }
+    if (conversionPartial && fromCache) {
+        // The cache conversion itself was cut by the deadline:
+        // publishing the prefix as a complete cached source
+        // shrinks the library/badge transiently. Report the
+        // timeout instead; the build-level fallback fills
+        // from the previous snapshot. (A partial network
+        // conversion falls into the zombie guard below,
+        // whose cache fallback must likewise be complete.)
+        status.usedCache = YES;
+        status.payloadSuccessfullyFetched = NO;
+        status.unlockedFetch = unlocked;
+        status.unlockedUDIDHash = unlocked
+            ? LCSHA256Hex(fetchUDID) : nil;
+        status.lastRefresh = [NSDate date];
+        status.apps = @[];
+        status.appCount = 0;
+        [self setErrorForStatus:status
+                          error:[self errorWithCode:3
+                                         messageKey:@"Source refresh timed out"
+                                          arguments:nil]
+                     messageKey:nil];
+        LCUpdaterLog(@"JSON source cache conversion cut by "
+                     @"the build deadline; dropped: %@",
+                     LCUpdaterDiagnosticSourceOrigin(url));
+        status.lastSuccessAt =
+            [self modificationDateOfFileAtURL:cacheURL]
+                ?: status.lastSuccessAt;
+        [self applyStoredHealthToStatus:status];
+        return @[];
     }
     // Zombie guard: the deadline checks above gate starting
     // fetches, not their side effects. A fetch that started
@@ -6396,19 +6787,19 @@ static NSString *LCStripQueryMarker(NSString *text) {
             (cacheURL ? LCReadCacheDataCapped(cacheURL) : nil)
             url:url];
         NSDictionary *cachedDict = cachedDecoded.length
-            ? LCSafeDictionary([NSJSONSerialization
-                  JSONObjectWithData:cachedDecoded
-                             options:0 error:nil])
+            ? LCSafeDictionary(LCParseJSONDataBounded(cachedDecoded, deadline, nil))
             : nil;
+        BOOL cachedPartial = NO;
         NSArray<LCSourceApp *> *cachedApps = cachedDict
             ? [self appsFromSourceJSON:cachedDict
                                baseURL:[self
                                    persistedRedirectBaseForCacheURL:
                                        cacheURL
                                    configuredURL:url] ?: url
-                           identityURL:url status:status]
+                           identityURL:url status:status deadline:deadline
+                               partial:&cachedPartial]
             : @[];
-        if (cachedApps.count) {
+        if (cachedApps.count && !cachedPartial) {
             fromCache = YES;
             rawDataForCache = nil;
             error = timeoutError;
@@ -6518,7 +6909,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
     if (!data.length) {
         return nil;
     }
-    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    id json = LCParseJSONDataBounded(data, nil, nil);
     NSDictionary *dict = LCSafeDictionary(json);
     if (!dict) {
         return nil;
@@ -6530,7 +6921,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
     }
     return [self appsFromSourceJSON:dict
                             baseURL:baseURL ?: url
-                        identityURL:url status:status];
+                        identityURL:url status:status deadline:nil];
 }
 
 #pragma mark - GitHub
@@ -6684,15 +7075,14 @@ static NSString *LCStripQueryMarker(NSString *text) {
             return @[];
         }
     }
-    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    id json = LCParseJSONDataBounded(data, deadline, nil);
     NSArray *releases = LCSafeArray(json);
     if (!releases && !fromCache) {
         // An error object / malformed payload must not clobber
         // a good cache: fall back to it, like the JSON path.
         NSData *cached = cacheURL ? LCReadCacheDataCapped(cacheURL) : nil;
         NSArray *cachedReleases = cached.length
-            ? LCSafeArray([NSJSONSerialization
-                  JSONObjectWithData:cached options:0 error:nil])
+            ? LCSafeArray(LCParseJSONDataBounded(cached, deadline, nil))
             : nil;
         if (cachedReleases) {
             releases = cachedReleases;
@@ -6727,13 +7117,17 @@ static NSString *LCStripQueryMarker(NSString *text) {
         ? ([self modificationDateOfFileAtURL:cacheURL] ?:
            [NSDate distantPast])
         : fetchStart;
+    BOOL conversionPartial = NO;
     NSArray<LCSourceApp *> *apps =
         [self applyGitHubReleases:releases repo:repo
                         installed:installed status:status
                          deadline:deadline
-                       fetchStart:payloadStart];
+                       fetchStart:payloadStart
+                          partial:&conversionPartial];
     if (apps.count == 0) {
-        NSString *detailKey = status.errorMessageKey.length
+        NSString *detailKey = conversionPartial
+            ? @"Source refresh timed out"
+            : status.errorMessageKey.length
             ? status.errorMessageKey
             : @"This repository's recent Releases contain no .ipa files.";
         BOOL networkTweakAssets = status.hasTweakReleaseAssets;
@@ -6741,14 +7135,14 @@ static NSString *LCStripQueryMarker(NSString *text) {
             NSData *cached = cacheURL
                 ? LCReadCacheDataCapped(cacheURL) : nil;
             NSArray *cachedReleases = cached.length
-                ? LCSafeArray([NSJSONSerialization
-                      JSONObjectWithData:cached options:0 error:nil])
+                ? LCSafeArray(LCParseJSONDataBounded(cached, deadline, nil))
                 : nil;
             if (cachedReleases) {
                 status.error = nil;
                 status.errorMessage = nil;
                 status.errorMessageKey = nil;
                 status.errorMessageArguments = nil;
+                BOOL cachedPartial = NO;
                 NSArray<LCSourceApp *> *cachedApps =
                     [self applyGitHubReleases:cachedReleases
                                          repo:repo
@@ -6758,13 +7152,15 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                    fetchStart:([self
                                        modificationDateOfFileAtURL:
                                            cacheURL] ?:
-                                       [NSDate distantPast])];
-                if (cachedApps.count) {
+                                       [NSDate distantPast])
+                                      partial:&cachedPartial];
+                if (cachedApps.count && !cachedPartial) {
                     fromCache = YES;
                     error = [self errorWithCode:4
                                      messageKey:detailKey
                                       arguments:nil];
                     apps = cachedApps;
+                    conversionPartial = NO;
                 }
             }
             // The network payload is the fresher word on
@@ -6814,6 +7210,31 @@ static NSString *LCStripQueryMarker(NSString *text) {
             return @[];
         }
     }
+    if (conversionPartial && fromCache) {
+        // Cache conversion cut by the deadline: the version
+        // prefix must not publish as the complete cached
+        // source. Report the timeout; build-level fallback
+        // fills from the previous snapshot. A partial network
+        // conversion falls into the zombie guard below.
+        status.usedCache = YES;
+        status.payloadSuccessfullyFetched = NO;
+        status.lastRefresh = [NSDate date];
+        status.apps = @[];
+        status.appCount = 0;
+        [self setErrorForStatus:status
+                          error:[self errorWithCode:3
+                                         messageKey:@"Source refresh timed out"
+                                          arguments:nil]
+                     messageKey:nil];
+        LCUpdaterLog(@"GitHub source cache conversion cut by "
+                     @"the build deadline; dropped: %@",
+                     repo.fullName);
+        status.lastSuccessAt =
+            [self modificationDateOfFileAtURL:cacheURL]
+                ?: status.lastSuccessAt;
+        [self applyStoredHealthToStatus:status];
+        return @[];
+    }
     // Zombie guard, mirroring the JSON path: re-check the
     // deadline immediately before the cache write. A
     // post-deadline success records no health and persists
@@ -6842,10 +7263,10 @@ static NSString *LCStripQueryMarker(NSString *text) {
         NSData *cached = cacheURL
             ? LCReadCacheDataCapped(cacheURL) : nil;
         NSArray *cachedReleases = cached.length
-            ? LCSafeArray([NSJSONSerialization
-                  JSONObjectWithData:cached options:0 error:nil])
+            ? LCSafeArray(LCParseJSONDataBounded(cached, deadline, nil))
             : nil;
         NSArray<LCSourceApp *> *cachedApps = @[];
+        BOOL cachedPartial = NO;
         if (cachedReleases) {
             status.error = nil;
             status.errorMessage = nil;
@@ -6860,9 +7281,10 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                fetchStart:([self
                                    modificationDateOfFileAtURL:
                                        cacheURL] ?:
-                                   [NSDate distantPast])];
+                                   [NSDate distantPast])
+                                  partial:&cachedPartial];
         }
-        if (cachedApps.count) {
+        if (cachedApps.count && !cachedPartial) {
             fromCache = YES;
             error = timeoutError;
             apps = cachedApps;
@@ -6936,13 +7358,19 @@ static NSString *LCStripQueryMarker(NSString *text) {
 /// apply after a dropped zombie must not resurrect the
 /// older cached marker over it either. fetchStart (cache
 /// mtime for a disk payload) stamp-gates the persist the
-/// same way inside the deadline.
+/// same way inside the deadline. partial (out, nullable):
+/// YES when the deadline cut conversion short — the version
+/// list is then a prefix and the caller must treat it as a
+/// timeout, never publish it as complete. Cap truncation
+/// does not set partial.
 - (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
                                            repo:(LCGitHubRepo *)repo
                                       installed:(NSArray<LCInstalledApp *> *)installed
                                          status:(LCSourceStatus *)status
                                        deadline:(NSDate * _Nullable)deadline
-                                     fetchStart:(NSDate * _Nullable)fetchStart {
+                                     fetchStart:(NSDate * _Nullable)fetchStart
+                                        partial:(BOOL * _Nullable)partial {
+    if (partial) { *partial = NO; }
     NSMutableArray<LCSourceVersion *> *versions = [NSMutableArray array];
     // Hostile/corrupt-payload caps, mirroring the JSON
     // source path (200 accepted versions, truncated
@@ -6954,9 +7382,16 @@ static NSString *LCStripQueryMarker(NSString *text) {
     // releases behind it; scanning itself is linear in an
     // already size-capped payload.
     NSUInteger acceptedReleases = 0;
+    NSUInteger rawReleases = 0;
     for (id item in releases) {
         if (acceptedReleases >= 100 ||
-            versions.count >= 200) {
+            versions.count >= 200 ||
+            ++rawReleases > 1000) {
+            break;
+        }
+        if ((rawReleases & 255) == 0 && deadline &&
+            deadline.timeIntervalSinceNow <= 0) {
+            if (partial) { *partial = YES; }
             break;
         }
         NSDictionary *release = LCSafeDictionary(item);
@@ -6986,8 +7421,9 @@ static NSString *LCStripQueryMarker(NSString *text) {
         }
         NSDate *date = LCSafeDate(release[@"published_at"]);
         NSMutableArray<NSDictionary *> *ipas = [NSMutableArray array];
+        NSUInteger rawAssets = 0;
         for (id assetObj in LCSafeArray(release[@"assets"]) ?: @[]) {
-            if (ipas.count >= 50) {
+            if (ipas.count >= 50 || ++rawAssets > 500) {
                 break;
             }
             NSDictionary *asset = LCSafeDictionary(assetObj);
@@ -7122,6 +7558,19 @@ static NSString *LCStripQueryMarker(NSString *text) {
     return status.apps;
 }
 
+/// Deadline-free convenience (disk-cache fast path).
+- (NSArray<LCSourceApp *> *)applyGitHubReleases:(NSArray *)releases
+                                           repo:(LCGitHubRepo *)repo
+                                      installed:(NSArray<LCInstalledApp *> *)installed
+                                         status:(LCSourceStatus *)status
+                                       deadline:(NSDate * _Nullable)deadline
+                                     fetchStart:(NSDate * _Nullable)fetchStart {
+    return [self applyGitHubReleases:releases repo:repo
+                           installed:installed status:status
+                            deadline:deadline fetchStart:fetchStart
+                             partial:NULL];
+}
+
 - (NSString *)normalizedName:(NSString *)name {
     NSString *text = LCSafeString(name).lowercaseString;
     if (text.length == 0) {
@@ -7204,6 +7653,54 @@ static NSString *LCStripQueryMarker(NSString *text) {
     return NO;
 }
 
+- (NSArray<NSDictionary *> *)suggestedNameEntriesForInstalled:
+        (NSArray<LCInstalledApp *> *)installed {
+    @synchronized (self) {
+        // Identity alone is not enough: a mutable array
+        // appended to in place keeps its identity while the
+        // index misses the new apps. Count plus first/last
+        // identity catches appends/removals/replacements at
+        // the ends; an in-place rename of a middle app can
+        // still serve stale tokens until the next snapshot
+        // array arrives (display names do not mutate in
+        // practice — scans rebuild the models).
+        if (_suggestedIndexInstalled == installed &&
+            _suggestedIndexEntries &&
+            _suggestedIndexEntries.count == installed.count &&
+            (installed.count == 0 ||
+             (_suggestedIndexEntries.firstObject[@"app"] ==
+                  installed.firstObject &&
+              _suggestedIndexEntries.lastObject[@"app"] ==
+                  installed.lastObject))) {
+            return _suggestedIndexEntries;
+        }
+        if (installed.count == 0) {
+            // Release the retained snapshot apps promptly
+            // instead of holding them until a non-empty
+            // build happens to ask.
+            _suggestedIndexInstalled = installed;
+            _suggestedIndexEntries = @[];
+            return _suggestedIndexEntries;
+        }
+        NSMutableArray<NSDictionary *> *entries =
+            [NSMutableArray arrayWithCapacity:installed.count];
+        for (LCInstalledApp *app in installed) {
+            NSString *lastComponent = [[app.bundleIdentifier
+                componentsSeparatedByString:@"."] lastObject];
+            [entries addObject:@{
+                @"app": app,
+                @"name": [self normalizedName:app.displayName],
+                @"last": [self normalizedName:lastComponent],
+                @"nameTokens": [self nameTokens:app.displayName],
+                @"lastTokens": [self nameTokens:lastComponent],
+            }];
+        }
+        _suggestedIndexInstalled = installed;
+        _suggestedIndexEntries = [entries copy];
+        return _suggestedIndexEntries;
+    }
+}
+
 - (NSString *)suggestedBundleIdentifierForRepo:(LCGitHubRepo *)repo installed:(NSArray<LCInstalledApp *> *)installed {
     NSString *targetName =
         repo.displayName.length ? repo.displayName : repo.repo;
@@ -7214,10 +7711,11 @@ static NSString *LCStripQueryMarker(NSString *text) {
     NSArray<NSString *> *targetTokens = [self nameTokens:targetName];
     LCInstalledApp *exact = nil;
     NSMutableArray<LCInstalledApp *> *fuzzy = [NSMutableArray array];
-    for (LCInstalledApp *app in installed) {
-        NSString *name = [self normalizedName:app.displayName];
-        NSString *lastComponent = [[app.bundleIdentifier componentsSeparatedByString:@"."] lastObject];
-        NSString *last = [self normalizedName:lastComponent];
+    for (NSDictionary *entry in
+             [self suggestedNameEntriesForInstalled:installed]) {
+        LCInstalledApp *app = entry[@"app"];
+        NSString *name = entry[@"name"];
+        NSString *last = entry[@"last"];
         if ([name isEqualToString:target] || [last isEqualToString:target]) {
             if (exact && ![exact.bundleIdentifier.lowercaseString isEqualToString:app.bundleIdentifier.lowercaseString]) {
                 // Ambiguous exact matches.
@@ -7235,10 +7733,8 @@ static NSString *LCStripQueryMarker(NSString *text) {
         if (target.length < 4) {
             continue;
         }
-        NSArray<NSString *> *nameTokens =
-            [self nameTokens:app.displayName];
-        NSArray<NSString *> *lastTokens =
-            [self nameTokens:lastComponent];
+        NSArray<NSString *> *nameTokens = entry[@"nameTokens"];
+        NSArray<NSString *> *lastTokens = entry[@"lastTokens"];
         BOOL nameHit = name.length >= 4 &&
             ([self tokens:nameTokens containRun:targetTokens] ||
              [self tokens:targetTokens containRun:nameTokens]);
@@ -9211,7 +9707,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         NSInteger remaining = -1, limit = -1; NSDate *reset = nil;
         BOOL rateParsed = NO;
         if (rateData.length && rateResponse.statusCode == 200) {
-            NSDictionary *rate = LCSafeDictionary(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:rateData options:0 error:nil])[@"rate"]);
+            NSDictionary *rate = LCSafeDictionary(LCSafeDictionary(LCParseJSONDataBounded(rateData, nil, nil))[@"rate"]);
             // A 200 without a rate object is not GitHub
             // answering (captive portal / proxy error page
             // with a 200): it must not report valid below.
@@ -9253,7 +9749,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                  [self errorWithCode:401 message:LCLocalized(@"The GitHub token is invalid. Re-enter it in Settings.")]);
             return;
         }
-        NSString *login = LCSafeString(LCSafeDictionary([NSJSONSerialization JSONObjectWithData:userData ?: [NSData data] options:0 error:nil])[@"login"]);
+        NSString *login = LCSafeString(LCSafeDictionary(LCParseJSONDataBounded(userData ?: [NSData data], nil, nil))[@"login"]);
         NSError *userFailure = userError;
         if (!userFailure &&
             (userResponse.statusCode != 200 || !login.length)) {
@@ -9313,7 +9809,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
         return nil;
     }
     NSDictionary *json = LCSafeDictionary(
-        [NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
+        LCParseJSONDataBounded(data, nil, nil));
     if (json) {
         [self noteGitHubSuccessCompletion];
     }
@@ -9501,9 +9997,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                     error:&fetchError];
             if (response.statusCode == 200 && data.length) {
                 NSArray *releases = LCSafeArray(
-                    [NSJSONSerialization JSONObjectWithData:data
-                                                    options:0
-                                                      error:nil]);
+                    LCParseJSONDataBounded(data, nil, nil));
                 if (releases) {
                     [self noteGitHubSuccessCompletion];
                     LCUpdaterApplyGitHubReleasesToCandidate(
@@ -9569,9 +10063,7 @@ static NSString *LCStripQueryMarker(NSString *text) {
                                                    fetchError:fetchError]);
                 return;
             }
-            id json = [NSJSONSerialization JSONObjectWithData:data
-                                                      options:0
-                                                        error:nil];
+            id json = LCParseJSONDataBounded(data, nil, nil);
             LCUpdaterGitHubCandidate *candidate =
                 LCUpdaterGitHubCandidateFromSearchItem(
                     json, LCUpdaterGitHubMatchViaExactRepo);

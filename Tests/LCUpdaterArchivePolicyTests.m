@@ -2392,6 +2392,20 @@ int main(void) {
              makeZipEntries(@[appEntry,
                               @"payload/test.app/info.plist"], 0),
              NO},
+            // NFC vs NFD spellings are one extraction target.
+            {@"zip-nfd-duplicate.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/Test",
+                              @"Payload/Test.app/Caf\u00e9",
+                              @"Payload/Test.app/Cafe\u0301"], 0),
+             NO},
+            // Non-ASCII case pair likewise.
+            {@"zip-unicode-case.ipa",
+             makeZipEntries(@[appEntry,
+                              @"Payload/Test.app/Test",
+                              @"Payload/Test.app/\u00c9tude",
+                              @"Payload/Test.app/\u00e9tude"], 0),
+             NO},
             {@"zip-multiapp.ipa",
              makeZipEntries(@[appEntry,
                               @"Payload/Other.app/Info.plist"], 0),
@@ -2499,6 +2513,40 @@ int main(void) {
                 !LCUpdaterFileLooksLikeIPAArchive(bombPath),
                 @"ZIP uncompressed total over cap rejected");
         }
+        // Ratio bomb under the absolute cap: two deflate
+        // entries declaring 200 MB each behind 1-byte
+        // bodies (>100x + slack) are refused.
+        {
+            NSArray<NSString *> *names = @[
+                appEntry, @"Payload/Test.app/Test"];
+            NSMutableData *ratio =
+                [makeZipEntries(names, 0) mutableCopy];
+            uint8_t *bytes = ratio.mutableBytes;
+            NSUInteger localOffset = 0;
+            NSMutableArray<NSNumber *> *localOffsets =
+                [NSMutableArray array];
+            for (NSString *name in names) {
+                [localOffsets addObject:@(localOffset)];
+                localOffset += 30 + name.length + 1;
+            }
+            NSUInteger cdOffset = localOffset;
+            for (NSUInteger i = 0; i < names.count; i++) {
+                NSUInteger local =
+                    localOffsets[i].unsignedIntegerValue;
+                bytes[local + 8] = 8;
+                uint32_t uncomp = 200000000U;
+                memcpy(bytes + local + 22, &uncomp, 4);
+                bytes[cdOffset + 10] = 8;
+                memcpy(bytes + cdOffset + 24, &uncomp, 4);
+                cdOffset += 46 + names[i].length;
+            }
+            NSString *ratioPath = [tempRoot
+                stringByAppendingPathComponent:@"ratio.ipa"];
+            [ratio writeToFile:ratioPath atomically:YES];
+            failures += LCExpect(
+                !LCUpdaterFileLooksLikeIPAArchive(ratioPath),
+                @"ZIP compression ratio over bound rejected");
+        }
     }
 
     // Clean-version comparisons: "v1.2" / "1.2 (45)" are
@@ -2571,14 +2619,31 @@ int main(void) {
         LCWriteText(notOrphan, @"keep");
         NSUInteger swept =
             LCUpdaterCleanupQuarantineOrphans(tempRoot, 0);
+        // The orphan is parked under a visible recovered
+        // name with its bytes intact, never deleted: it
+        // may never have been authorized for deletion.
+        BOOL recoveredFound = NO;
+        for (NSString *name in [[NSFileManager defaultManager]
+                 contentsOfDirectoryAtPath:tempRoot error:nil]) {
+            if ([name containsString:@".lc-recovered-"]) {
+                NSString *text = [NSString
+                    stringWithContentsOfFile:
+                        [tempRoot stringByAppendingPathComponent:name]
+                                    encoding:NSUTF8StringEncoding
+                                       error:nil];
+                recoveredFound =
+                    [text isEqualToString:@"orphan"];
+            }
+        }
         failures += LCExpect(
             swept == 1 &&
             ![[NSFileManager defaultManager]
                 fileExistsAtPath:orphan] &&
+            recoveredFound &&
             [[NSFileManager defaultManager]
                 fileExistsAtPath:notOrphan] &&
             LCUpdaterCleanupQuarantineOrphans(tempRoot, 3600) == 0,
-            @"quarantine orphan sweep removes only stale orphans");
+            @"quarantine orphan sweep recovers, never deletes");
         failures += LCExpect(
             !LCUpdaterMarkerMatchesTargetVersion(
                 @"1.2", nil, @"1.2 (999)", nil) &&

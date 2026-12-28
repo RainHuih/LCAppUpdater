@@ -1,6 +1,7 @@
 // LCAppUpdater — installed release-tag alias policy (issue #32).
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 #import "LCUpdaterReleaseAliasPolicy.h"
+#import "LCUpdaterVersionOrder.h"
 #import <CommonCrypto/CommonDigest.h>
 
 /// Identity marker without plaintext: query/userinfo may
@@ -77,7 +78,11 @@ static void LCUpdaterAliasSplitVersion(NSString *version,
     if (outClean) *outClean = clean.length ? clean : nil;
     if (outBuild) *outBuild = build;
 }
-static NSString *LCUpdaterAliasCleanVersion(NSString *version) {
+/// Pre-canonical spelling (trim / strip v / lowercase only).
+/// Kept ONLY to compute the legacy key for records stored
+/// before alias identity canonicalized, so they still match
+/// and are superseded on re-record.
+static NSString *LCUpdaterAliasLegacyCleanVersion(NSString *version) {
     NSString *trimmed = nil;
     LCUpdaterAliasSplitVersion(version, &trimmed, NULL);
     if (!trimmed.length) return nil;
@@ -87,6 +92,28 @@ static NSString *LCUpdaterAliasCleanVersion(NSString *version) {
         if (next >= '0' && next <= '9') trimmed = [trimmed substringFromIndex:1];
     }
     return trimmed.length ? trimmed.lowercaseString : nil;
+}
+/// Canonical version identity, shared with ordering/dedupe:
+/// "1.2" == "1.2.0" == "v01.02", suffix separator respellings
+/// collapse. Exact-spelling matching lost the alias (and
+/// re-reported the update) when a source respelled its tag.
+static NSString *LCUpdaterAliasCleanVersion(NSString *version) {
+    NSString *trimmed = nil;
+    LCUpdaterAliasSplitVersion(version, &trimmed, NULL);
+    if (!trimmed.length) return nil;
+    NSString *canonical =
+        LCUpdaterVersionCanonicalComponent(trimmed, NO);
+    return canonical.length ? canonical : nil;
+}
+static NSString *LCUpdaterAliasCleanField(NSString *value);
+/// Canonical build identity ("007" == "7", "Beta01" ==
+/// "beta1"); nil for an unknown/blank build.
+static NSString *LCUpdaterAliasCleanBuild(NSString *build) {
+    NSString *trimmed = LCUpdaterAliasCleanField(build);
+    if (!trimmed.length) return nil;
+    NSString *canonical =
+        LCUpdaterVersionCanonicalComponent(trimmed, YES);
+    return canonical.length ? canonical : nil;
 }
 static NSString *LCUpdaterAliasCleanField(NSString *value) {
     if (![value isKindOfClass:[NSString class]]) return nil;
@@ -108,6 +135,21 @@ static void LCUpdaterAliasDeclaredIdentity(NSString *declaredVersion,
     LCUpdaterAliasSplitVersion(declaredVersion, NULL, &suffixBuild);
     if (outDeclared) {
         *outDeclared = LCUpdaterAliasCleanVersion(declaredVersion);
+    }
+    if (outBuild) {
+        *outBuild = LCUpdaterAliasCleanBuild(declaredBuild) ?:
+            LCUpdaterAliasCleanBuild(suffixBuild);
+    }
+}
+/// Legacy-spelling declared identity for the legacy key.
+static void LCUpdaterAliasLegacyDeclaredIdentity(
+    NSString *declaredVersion, NSString *declaredBuild,
+    NSString **outDeclared, NSString **outBuild) {
+    NSString *suffixBuild = nil;
+    LCUpdaterAliasSplitVersion(declaredVersion, NULL, &suffixBuild);
+    if (outDeclared) {
+        *outDeclared =
+            LCUpdaterAliasLegacyCleanVersion(declaredVersion);
     }
     if (outBuild) {
         *outBuild = LCUpdaterAliasCleanField(declaredBuild) ?:
@@ -463,9 +505,18 @@ static NSString *LCUpdaterReleaseAliasKeyWithSource(
     NSString *bundle = LCUpdaterAliasCleanField(installedBundleIdentifier);
     NSString *declared = nil;
     NSString *declaredBuildNormalized = nil;
-    LCUpdaterAliasDeclaredIdentity(declaredVersion, declaredBuild,
-                                   &declared,
-                                   &declaredBuildNormalized);
+    // normalizeAsset doubles as the canonical-identity flag:
+    // the legacy key (NO) keeps the pre-canonical declared
+    // version/build spelling its stored records were keyed by.
+    if (normalizeAsset) {
+        LCUpdaterAliasDeclaredIdentity(declaredVersion, declaredBuild,
+                                       &declared,
+                                       &declaredBuildNormalized);
+    } else {
+        LCUpdaterAliasLegacyDeclaredIdentity(
+            declaredVersion, declaredBuild, &declared,
+            &declaredBuildNormalized);
+    }
     // Asset identity is required: without it two variants of one
     // release (same tag, different assets) would suppress each
     // other, and a legacy record keyed without it must never
@@ -585,6 +636,7 @@ static void LCUpdaterAliasEvictOldestToCap(
         [result removeObjectForKey:candidates[i]];
     }
 }
+static NSArray<NSString *> *LCUpdaterAliasKeyFields(NSString *key);
 NSDictionary *LCUpdaterReleaseAliasDictionaryRecording(
     NSDictionary *aliases,
     NSString *installedBundleIdentifier,
@@ -609,17 +661,79 @@ NSDictionary *LCUpdaterReleaseAliasDictionaryRecording(
     }
     NSMutableDictionary *result = [aliases isKindOfClass:[NSDictionary class]]
         ? [aliases mutableCopy] : [NSMutableDictionary dictionary];
+    NSString *declaredBuildClean = declaredBuildNormalized;
+    NSString *actualBuildClean = LCUpdaterAliasCleanBuild(actualBuild);
+    NSString *legacyKey = LCUpdaterReleaseAliasLegacyKey(
+        installedBundleIdentifier, sourceKey,
+        declaredVersion, declaredBuild, assetKey);
+    // Build knowledge carried by a record the spelling sweep
+    // below removes (see preservedBuild further down).
+    NSString *sweptPreservedBuild = nil;
     // Sweep expired/legacy records on every write.
     for (NSString *existing in result.allKeys) {
         if (LCUpdaterAliasRecordExpired(result[existing], now)) {
             [result removeObjectForKey:existing];
         }
     }
-    NSString *declaredBuildClean = declaredBuildNormalized;
-    NSString *actualBuildClean = LCUpdaterAliasCleanField(actualBuild);
-    NSString *legacyKey = LCUpdaterReleaseAliasLegacyKey(
-        installedBundleIdentifier, sourceKey,
-        declaredVersion, declaredBuild, assetKey);
+    // Supersede any older spelling of this same identity
+    // (pre-canonical key, respelled tag/build/asset): left
+    // behind, it would resurrect suppression after the
+    // canonical record is cleared by a declared match.
+    {
+        NSString *bundleLower =
+            LCUpdaterAliasCleanField(installedBundleIdentifier)
+                .lowercaseString;
+        NSString *sourceNorm =
+            LCUpdaterAliasCleanSourceKey(sourceKey);
+        NSString *assetNorm =
+            LCUpdaterAliasCleanSourceKey(assetKey);
+        for (NSString *existing in result.allKeys) {
+            if ([existing isEqualToString:key]) {
+                continue;
+            }
+            NSArray<NSString *> *fields =
+                LCUpdaterAliasKeyFields(existing);
+            if (fields.count != 5 ||
+                ![fields[0] isEqualToString:bundleLower] ||
+                ![LCUpdaterAliasCleanSourceKey(fields[1])
+                    isEqualToString:sourceNorm] ||
+                ![LCUpdaterAliasCleanSourceKey(fields[4])
+                    isEqualToString:assetNorm] ||
+                ![LCUpdaterAliasCleanVersion(fields[2])
+                    isEqualToString:declared]) {
+                continue;
+            }
+            NSString *fieldBuild =
+                LCUpdaterAliasCleanBuild(fields[3]);
+            // Sweep when builds agree OR either side is
+            // unknown: an unknown-build older record left
+            // behind resurrects suppression for unknown-
+            // build queries after the canonical record is
+            // cleared (and vice versa). Only two different
+            // KNOWN builds are distinct releases that must
+            // both survive. Losing a known-build record to
+            // a newer unknown-build recording fails open
+            // (update shown), never hides one.
+            if (fieldBuild.length &&
+                declaredBuildNormalized.length &&
+                ![fieldBuild isEqualToString:
+                    declaredBuildNormalized]) {
+                continue;
+            }
+            if (!actualBuildClean.length &&
+                !sweptPreservedBuild.length) {
+                id swept = result[existing];
+                if ([swept isKindOfClass:[NSDictionary class]] &&
+                    [LCUpdaterAliasCleanVersion(
+                        ((NSDictionary *)swept)[@"actualVersion"])
+                        isEqualToString:actual]) {
+                    sweptPreservedBuild = LCUpdaterAliasCleanBuild(
+                        ((NSDictionary *)swept)[@"actualBuild"]);
+                }
+            }
+            [result removeObjectForKey:existing];
+        }
+    }
     if ([actual isEqualToString:declared] &&
         (!declaredBuildClean.length ||
          [declaredBuildClean isEqualToString:actualBuildClean])) {
@@ -684,7 +798,7 @@ NSDictionary *LCUpdaterReleaseAliasDictionaryRecording(
     // recorded from (known build vs unknown-build record).
     // Expired records were swept above, so anything left in
     // `result` is live.
-    NSString *preservedBuild = nil;
+    NSString *preservedBuild = sweptPreservedBuild;
     if (!actualBuildClean.length) {
         for (NSString *existingKey in
              @[key, legacyKey ?: @""]) {
@@ -696,7 +810,7 @@ NSDictionary *LCUpdaterReleaseAliasDictionaryRecording(
                 LCUpdaterAliasCleanVersion(
                     ((NSDictionary *)existing)[@"actualVersion"]);
             NSString *existingBuild =
-                LCUpdaterAliasCleanField(
+                LCUpdaterAliasCleanBuild(
                     ((NSDictionary *)existing)[@"actualBuild"]);
             if ([existingVersion isEqualToString:actual] &&
                 existingBuild.length) {
@@ -759,9 +873,9 @@ BOOL LCUpdaterReleaseAliasDictionaryMatches(
         ![recorded isEqualToString:installed]) {
         return NO;
     }
-    NSString *recordedBuild = LCUpdaterAliasCleanField(
+    NSString *recordedBuild = LCUpdaterAliasCleanBuild(
         ((NSDictionary *)record)[@"actualBuild"]);
-    NSString *build = LCUpdaterAliasCleanField(installedBuild);
+    NSString *build = LCUpdaterAliasCleanBuild(installedBuild);
     if (!recordedBuild.length) {
         // Recorded with the actual build unknown (no
         // actualBuild field — including every pre-existing
@@ -1308,9 +1422,11 @@ static NSString * const LCUpdaterReleaseAliasUnlinkedDefaultsKey =
 /// bump, and binding mutations take persist -> alias, so
 /// posting under the alias lock would invert that order
 /// (alias -> persist) and deadlock against a concurrent
-/// binding save/remove. Posting after the write but outside
-/// the lock preserves the synchronous generation-bump timing
-/// observers rely on.
+/// binding save/remove. The generation bump is NOT part of
+/// the notification: writers bump it inside the lock, before
+/// releasing it, so a racing writer can never read the
+/// pre-write cached dictionary and overwrite this write;
+/// only the notification posts after the lock drops.
 static NSObject *LCUpdaterAliasStoreLock(void) {
     static NSObject *lock;
     static dispatch_once_t once;
@@ -1365,13 +1481,26 @@ NSUInteger LCUpdaterInstalledReleaseAliasGeneration(void) {
     return __atomic_load_n(&LCUpdaterAliasGenerationCounter,
                            __ATOMIC_RELAXED);
 }
-void LCUpdaterPostInstalledReleaseAliasDidChange(void) {
+/// Caller holds the alias store lock and has just written
+/// defaults: invalidate the generation-keyed cache before
+/// any other writer can take the lock and read it stale.
+static void LCUpdaterBumpAliasGenerationLocked(void) {
     __atomic_add_fetch(&LCUpdaterAliasGenerationCounter, 1,
                        __ATOMIC_RELAXED);
+}
+static void LCUpdaterNotifyAliasDidChange(void) {
     [[NSNotificationCenter defaultCenter]
         postNotificationName:
             LCUpdaterInstalledReleaseAliasDidChangeNotification
                       object:nil];
+}
+void LCUpdaterPostInstalledReleaseAliasDidChange(void) {
+    // External callers (store replaced outside this file):
+    // bump under the lock for the same reason writers do.
+    @synchronized (LCUpdaterAliasStoreLock()) {
+        LCUpdaterBumpAliasGenerationLocked();
+    }
+    LCUpdaterNotifyAliasDidChange();
 }
 void LCUpdaterRecordInstalledReleaseAlias(
     NSString *installedBundleIdentifier,
@@ -1428,9 +1557,12 @@ void LCUpdaterRecordInstalledReleaseAlias(
                 changed = YES;
             }
         }
+        if (changed) {
+            LCUpdaterBumpAliasGenerationLocked();
+        }
     }
     if (changed) {
-        LCUpdaterPostInstalledReleaseAliasDidChange();
+        LCUpdaterNotifyAliasDidChange();
     }
 }
 BOOL LCUpdaterInstalledReleaseAliasMatches(
@@ -1535,9 +1667,12 @@ void LCUpdaterRecordInstalledReleaseAliasUnlink(
                 previous, installedBundleIdentifier, sourceKey,
                 [NSDate date].timeIntervalSince1970),
             previous);
+        if (changed) {
+            LCUpdaterBumpAliasGenerationLocked();
+        }
     }
     if (changed) {
-        LCUpdaterPostInstalledReleaseAliasDidChange();
+        LCUpdaterNotifyAliasDidChange();
     }
 }
 void LCUpdaterClearInstalledReleaseAliasUnlink(
@@ -1553,9 +1688,12 @@ void LCUpdaterClearInstalledReleaseAliasUnlink(
                     previous, installedBundleIdentifier, sourceKey),
                 previous);
         }
+        if (changed) {
+            LCUpdaterBumpAliasGenerationLocked();
+        }
     }
     if (changed) {
-        LCUpdaterPostInstalledReleaseAliasDidChange();
+        LCUpdaterNotifyAliasDidChange();
     }
 }
 void LCUpdaterRestoreInstalledReleaseAliasStore(
@@ -1582,9 +1720,12 @@ void LCUpdaterRestoreInstalledReleaseAliasStore(
             changed = LCUpdaterStoredAliasDictionary(key) != nil;
             [[NSUserDefaults standardUserDefaults]
                 removeObjectForKey:key];
+            if (changed) {
+                LCUpdaterBumpAliasGenerationLocked();
+            }
         }
         if (changed) {
-            LCUpdaterPostInstalledReleaseAliasDidChange();
+            LCUpdaterNotifyAliasDidChange();
         }
         return;
     }
@@ -1646,10 +1787,14 @@ void LCUpdaterRestoreInstalledReleaseAliasStore(
             [[NSUserDefaults standardUserDefaults]
                 removeObjectForKey:key];
         }
+        if (changed) {
+            LCUpdaterBumpAliasGenerationLocked();
+        }
     }
     // Restore must invalidate generation-keyed read caches
-    // when it actually changed the store.
+    // when it actually changed the store (bumped above,
+    // under the lock).
     if (changed) {
-        LCUpdaterPostInstalledReleaseAliasDidChange();
+        LCUpdaterNotifyAliasDidChange();
     }
 }

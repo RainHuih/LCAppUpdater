@@ -117,6 +117,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterDataContainerResolution) {
 
 - (NSArray<NSURL *> *)jsonSourceURLs;
 - (nullable NSError *)addJSONSourceURLString:(NSString *)raw;
+/// Batch add parsed source-list entries (LCUpdaterBatchPolicy
+/// entry dictionaries): one dedupe pass, one persist per
+/// kind, one generation bump — the per-entry add loop was
+/// O(N^2) canonicalization + N whole-list persists on the
+/// caller's (main) thread. Configured sources are capped at
+/// LCUpdaterSourceListMaxEntries per kind; excess counts as
+/// truncated. Returns {added, duplicates, invalid,
+/// truncated} counts (NSNumber values).
+- (NSDictionary<NSString *, NSNumber *> *)addSourceEntries:
+    (NSArray<NSDictionary *> *)entries;
 - (void)removeJSONSourceURL:(NSURL *)url;
 
 - (NSArray<LCGitHubRepo *> *)gitHubRepos;

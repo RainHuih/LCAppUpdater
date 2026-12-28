@@ -5,6 +5,7 @@
 #import "LCUpdaterLocalization.h"
 #import "LCUpdaterVersionOrder.h"
 #import <CommonCrypto/CommonDigest.h>
+#import <ImageIO/ImageIO.h>
 
 NSString * const LCUpdaterVersion = @"2.1-beta.11";
 NSString * const LCUpdaterJSONSourceDefaultsKey = @"LCAltStoreSourceURLs";
@@ -50,7 +51,147 @@ BOOL LCVersionsAreComparable(NSString *a, NSString *b) {
 }
 
 
-@implementation LCInstalledApp
+/// Shared decoded-icon cache: bounded resident cost however
+/// many installed apps the snapshot holds. 144px thumbnails
+/// cost ~83KB decoded, so 48MB / 384 entries covers far more
+/// than a screenful while capping the 8000-app worst case.
+static NSCache<NSString *, UIImage *> *LCInstalledIconCache(void) {
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 384;
+        cache.totalCostLimit = 48 * 1024 * 1024;
+    });
+    return cache;
+}
+
+/// Downsampled decode with the scan path's old guards: no
+/// full-size fallback, crafted dimensions rejected.
+static UIImage *LCInstalledIconAtPath(NSString *path) {
+    CGImageSourceRef source = CGImageSourceCreateWithURL(
+        (__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (!source) {
+        return nil;
+    }
+    NSDictionary *properties = (__bridge_transfer NSDictionary *)
+        CGImageSourceCopyPropertiesAtIndex(source, 0, NULL);
+    double width = [properties[(__bridge NSString *)
+        kCGImagePropertyPixelWidth] doubleValue];
+    double height = [properties[(__bridge NSString *)
+        kCGImagePropertyPixelHeight] doubleValue];
+    if (width > 4096 || height > 4096 ||
+        width * height > 16 * 1024 * 1024) {
+        CFRelease(source);
+        return nil;
+    }
+    NSDictionary *options = @{
+        (__bridge NSString *)
+            kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (__bridge NSString *)
+            kCGImageSourceCreateThumbnailWithTransform: @YES,
+        (__bridge NSString *)
+            kCGImageSourceThumbnailMaxPixelSize: @144,
+        (__bridge NSString *)
+            kCGImageSourceShouldCacheImmediately: @YES,
+    };
+    CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+        source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!thumb) {
+        return nil;
+    }
+    UIImage *image = [UIImage imageWithCGImage:thumb];
+    CGImageRelease(thumb);
+    return image;
+}
+
+@implementation LCInstalledApp {
+    UIImage *_explicitIcon;
+    NSString *_resolvedIconPath;
+    BOOL _iconDecodeFailed;
+    BOOL _iconCleared;
+}
+- (void)setIcon:(UIImage *)icon {
+    @synchronized (self) {
+        _explicitIcon = icon;
+        // Setting nil is an explicit clear: it must not
+        // fall back to decoding iconFilePaths. Setting
+        // iconFilePaths again re-arms the lazy source.
+        _iconCleared = icon == nil;
+        _iconDecodeFailed = NO;
+    }
+}
+- (void)setIconFilePaths:(NSArray<NSString *> *)iconFilePaths {
+    @synchronized (self) {
+        _iconFilePaths = [iconFilePaths copy];
+        _resolvedIconPath = nil;
+        _iconDecodeFailed = NO;
+        _iconCleared = NO;
+    }
+}
+- (BOOL)hasIcon {
+    @synchronized (self) {
+        return _explicitIcon != nil ||
+            (!_iconCleared && _iconFilePaths.count > 0 &&
+             !_iconDecodeFailed);
+    }
+}
+- (UIImage *)icon {
+    NSArray<NSString *> *paths = nil;
+    @synchronized (self) {
+        if (_explicitIcon) {
+            return _explicitIcon;
+        }
+        if (_iconCleared || _iconDecodeFailed) {
+            return nil;
+        }
+        paths = _resolvedIconPath
+            ? @[_resolvedIconPath] : _iconFilePaths;
+    }
+    if (!paths.count) {
+        return nil;
+    }
+    NSCache<NSString *, UIImage *> *cache = LCInstalledIconCache();
+    for (NSString *path in paths) {
+        // Key carries size+mtime so an updated app at the same
+        // path does not serve the previous icon forever.
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:path error:nil];
+        NSString *key = [NSString stringWithFormat:@"%@|%llu|%.3f",
+            path,
+            [attrs[NSFileSize] unsignedLongLongValue],
+            [attrs[NSFileModificationDate] timeIntervalSince1970]];
+        UIImage *cached = [cache objectForKey:key];
+        if (cached) {
+            @synchronized (self) {
+                _resolvedIconPath = path;
+            }
+            return cached;
+        }
+        UIImage *image = LCInstalledIconAtPath(path);
+        if (image) {
+            NSUInteger cost = (NSUInteger)(
+                image.size.width * image.scale *
+                image.size.height * image.scale * 4);
+            [cache setObject:image forKey:key
+                        cost:MAX(cost, (NSUInteger)1)];
+            @synchronized (self) {
+                _resolvedIconPath = path;
+            }
+            return image;
+        }
+    }
+    @synchronized (self) {
+        // Every candidate failed: remember, so repeated cell
+        // binds do not re-probe corrupt files. A rescan
+        // rebuilds the model (or resets iconFilePaths).
+        if (!_explicitIcon && !_iconCleared) {
+            _iconDecodeFailed = YES;
+        }
+    }
+    return nil;
+}
 - (void)setBundleIdentifier:(NSString *)bundleIdentifier {
     _bundleIdentifier = [LCTrimmedBundleIdentifier(bundleIdentifier) copy];
 }

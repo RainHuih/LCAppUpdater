@@ -214,8 +214,29 @@ NSError *LCUpdaterArchiveRemovalError(NSError *rawError) {
     }
 }
 
+/// Path identity key: standardized, NFC, lowercased.
+/// The archive volume folds case and Unicode
+/// normalization, so spellings differing only that way
+/// name one file; keying on the raw spelling split one
+/// archive into two identities and exempt/scan lookups
+/// missed designated backups (route-A part2 M2). Every
+/// producer and consumer of archive path keys goes
+/// through here, so the folded form is consistent; on
+/// the case-insensitive archive volume it also still
+/// opens the same file where a key is used as a path.
 NSString *LCUpdaterArchivePathKey(NSString *path) {
-    return path.length ? path.stringByStandardizingPath : @"";
+    return path.length
+        ? path.stringByStandardizingPath
+              .precomposedStringWithCanonicalMapping
+              .lowercaseString
+        : @"";
+}
+
+NSString *LCUpdaterArchiveFileNameKey(NSString *fileName) {
+    return fileName.length
+        ? fileName.precomposedStringWithCanonicalMapping
+              .lowercaseString
+        : @"";
 }
 
 /// Marker bundle match accepting the alternate (original)
@@ -845,6 +866,11 @@ static const char LCUpdaterAppDownloadsQueueSpecificKey;
             [self->_archiveStore sanitizePersistedIndexEntries];
             [self restoreInFlightExemptionsOnQueue];
             [self restoreInstallHandoffsOnQueue];
+            // Settle commit-backup residue for every slot,
+            // not just ones a later lookup touches: a crash
+            // mid-commit otherwise leaks a whole IPA under a
+            // hidden name forever (route-A part2 m3).
+            [self->_archiveStore recoverAllCommitBackups];
             [self removeStaleStagingFiles];
             BOOL pending = [self reconcileInstallHandoffsOnQueueForce:YES];
             [self syncReconcileTimerForPending:pending];
@@ -1833,13 +1859,17 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
             continue;
         }
         if (handoff.backupFile.length &&
-            [candidateFile isEqualToString:handoff.backupFile]) {
+            [LCUpdaterArchiveFileNameKey(candidateFile)
+                isEqualToString:LCUpdaterArchiveFileNameKey(
+                                    handoff.backupFile)]) {
             backupLinked = YES;
             break;
         }
         for (LCUpdaterBackupDesignation *record in
              candidateRecords) {
-            if ([record.updateFile isEqualToString:fileName]) {
+            if ([LCUpdaterArchiveFileNameKey(record.updateFile)
+                    isEqualToString:
+                        LCUpdaterArchiveFileNameKey(fileName)]) {
                 backupLinked = YES;
                 break;
             }
@@ -1979,8 +2009,30 @@ static NSString *LCUpdaterIndexBundleForDeclared(
 - (void)removeStaleStagingFiles {
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *dir = [self archiveDirectory];
+    // Parked staged downloads journal their .part in the
+    // resume map (route-A part2 m4); those are explicit
+    // user pauses, not crash residue.
+    NSMutableSet<NSString *> *journaled = [NSMutableSet set];
+    NSDictionary *map = [[NSUserDefaults standardUserDefaults]
+        dictionaryForKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
+    for (id key in map ?: @{}) {
+        NSDictionary *entry = LCSafeDictionary(map[key]);
+        if (LCSafeDictionary(entry[@"staged"])) {
+            NSString *file = LCSafeString(entry[@"file"]);
+            if (file.length) {
+                // Folded key, like every other archive-name
+                // lookup: a journal spelling differing from
+                // disk only in case/NFC still protects its
+                // parked .part from this sweep.
+                [journaled addObject:
+                    LCUpdaterArchiveFileNameKey(file)];
+            }
+        }
+    }
     for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
-        if ([name hasSuffix:@".part"]) {
+        if ([name hasSuffix:@".part"] &&
+            ![journaled containsObject:
+                LCUpdaterArchiveFileNameKey(name)]) {
             NSString *path = [dir stringByAppendingPathComponent:name];
             LCUpdaterRemoveContainedRegularFile(path, dir, nil);
         }
@@ -2290,16 +2342,21 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     LCUpdaterParseArchiveFileName(fileName, appName, version);
 }
 
-/// fileName -> full index entry, from UserDefaults. The directory
-/// scan is authoritative for what exists; the index only adds
-/// metadata the file name cannot carry.
+/// File-name key -> full index entry, from UserDefaults.
+/// Keyed by LCUpdaterArchiveFileNameKey (NFC + lowercase):
+/// the index spelling and the disk spelling may differ by
+/// case or normalization for the same file, and an exact
+/// map silently dropped its bundle/backup metadata in
+/// scan (route-A part2 M2). Lookups must key the same way.
+/// The directory scan is authoritative for what exists;
+/// the index only adds metadata the file name cannot carry.
 - (NSDictionary<NSString *, NSDictionary *> *)archiveIndexByFileName {
     NSMutableDictionary *map = [NSMutableDictionary dictionary];
     for (id item in [self.archiveStore indexEntries]) {
         NSDictionary *d = LCSafeDictionary(item);
         NSString *file = LCSafeString(d[@"file"]);
         if (file.length) {
-            map[file] = d;
+            map[LCUpdaterArchiveFileNameKey(file)] = d;
         }
     }
     return map;
@@ -2425,7 +2482,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             continue;
         }
         LCUpdaterArchivedIPA *archived = [[LCUpdaterArchivedIPA alloc] init];
-        NSDictionary *entry = index[name];
+        NSDictionary *entry =
+            index[LCUpdaterArchiveFileNameKey(name)];
         NSString *appName = LCSafeString(entry[@"appName"]);
         NSString *version = LCSafeString(entry[@"version"]);
         if (!appName.length || !version.length) {
@@ -2555,26 +2613,38 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
 /// to reload, and a second post from the refresh would
 /// reload every page twice. Notify YES when a cached read
 /// discovered staleness (external change, no post coming).
+///
+/// Completion semantics (route-A part2 M3): a non-nil
+/// completion always receives a scan that BEGAN after the
+/// call, so main-thread flows (install confirm) can await
+/// fresh backup/archive state without the synchronous
+/// archivedIPAs scan. A refresh requested while one is in
+/// flight queues its completion and one trailing scan
+/// serves every queued completion; answering with the
+/// stale cache (the old behavior) made the async API
+/// unusable for exact callers.
 - (void)refreshArchivedIPAsCacheNotify:(BOOL)notify
     completion:
     (nullable void (^)(NSArray<LCUpdaterArchivedIPA *> *))completion {
     [_cacheLock lock];
+    if (completion) {
+        if (!_archiveRefreshPendingCompletions) {
+            _archiveRefreshPendingCompletions =
+                [NSMutableArray array];
+        }
+        [_archiveRefreshPendingCompletions addObject:completion];
+    }
     if (_archiveRefreshInFlight) {
         if (notify) {
             _archiveRefreshNotifyPending = YES;
         }
-        NSArray<LCUpdaterArchivedIPA *> *cached =
-            _cachedArchivedIPAs ?: @[];
         [_cacheLock unlock];
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(cached);
-            });
-        }
         return;
     }
     _archiveRefreshInFlight = YES;
     NSUInteger generation = _archiveCacheGeneration;
+    NSUInteger pendingAtStart =
+        _archiveRefreshPendingCompletions.count;
     [_cacheLock unlock];
     __weak typeof(self) weakSelf = self;
     dispatch_async(_queue, ^{
@@ -2591,15 +2661,39 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (strongSelf->_archiveCacheGeneration != generation) {
             strongSelf->_archiveCacheStale = YES;
         }
-        // A structural change landing during the scan marked
-        // the cache stale again; one trailing refresh covers
-        // it instead of serving the pre-change scan as fresh.
-        BOOL again = strongSelf->_archiveCacheStale;
-        [strongSelf->_cacheLock unlock];
-        [strongSelf->_cacheLock lock];
+        // A structural change during the scan, or a
+        // completion that arrived during it (owed a scan
+        // begun after its call): one trailing refresh
+        // covers both instead of serving this scan as
+        // fresh to either. Completions already pending
+        // when this scan began are owed exactly this scan
+        // and are delivered now even when a trailing scan
+        // follows — holding them for the trailing round
+        // starved them under continuous arrivals, each new
+        // completion pushing delivery one more scan out.
+        BOOL again = strongSelf->_archiveCacheStale ||
+            strongSelf->_archiveRefreshPendingCompletions.count >
+                pendingAtStart;
         BOOL notifyPending =
             strongSelf->_archiveRefreshNotifyPending;
-        strongSelf->_archiveRefreshNotifyPending = NO;
+        if (!again) {
+            strongSelf->_archiveRefreshNotifyPending = NO;
+        }
+        NSArray *deliver = nil;
+        // Structural staleness still holds everyone for the
+        // trailing scan: this scan may predate the change.
+        NSUInteger deliverCount =
+            strongSelf->_archiveCacheStale ? 0 : MIN(
+                pendingAtStart,
+                strongSelf->
+                    _archiveRefreshPendingCompletions.count);
+        if (deliverCount) {
+            deliver = [strongSelf->_archiveRefreshPendingCompletions
+                subarrayWithRange:NSMakeRange(0, deliverCount)];
+            [strongSelf->_archiveRefreshPendingCompletions
+                removeObjectsInRange:
+                    NSMakeRange(0, deliverCount)];
+        }
         [strongSelf->_cacheLock unlock];
         if (changed && (notify || notifyPending)) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -2610,9 +2704,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                                 userInfo:nil];
             });
         }
-        if (completion) {
+        for (void (^pending)(NSArray<LCUpdaterArchivedIPA *> *)
+                 in deliver ?: @[]) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                completion(archives);
+                pending(archives);
             });
         }
         if (again) {
@@ -2926,7 +3021,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         NSArray<LCUpdaterBackupDesignation *> *existing =
             LCUpdaterBackupDesignationsByExpiring(
                 LCUpdaterBackupDesignationsFromIndexEntryIncludingLegacy(
-                    index[result.fileName]),
+                    index[LCUpdaterArchiveFileNameKey(result.fileName)]),
                 now);
         NSString *targetClean = nil;
         NSString *targetSuffixBuild = nil;
@@ -3185,6 +3280,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 &assetKey)) {
             continue;
         }
+        // Re-key under the normalized path identity: a
+        // record persisted before NFC/lowercase folding (or
+        // with a case-variant spelling) must be found by
+        // the normalized lookups prune/reconcile make.
+        key = LCUpdaterArchivePathKey(key);
         LCUpdaterInstallHandoff *handoff = [[LCUpdaterInstallHandoff alloc] init];
         handoff.path = key;
         handoff.bundleIdentifier = bundleIdentifier;
@@ -3737,7 +3837,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             }
             [backups addObject:item];
         } else if (LCUpdaterIndexEntryBackupDeletePending(
-                       indexByFileName[item.fileName])) {
+                       indexByFileName[LCUpdaterArchiveFileNameKey(item.fileName)])) {
             [deletePendingBackups addObject:item];
         }
     }
@@ -3766,7 +3866,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             [NSMutableArray array];
         NSMutableSet<NSString *> *wanted = [NSMutableSet set];
         for (LCUpdaterArchivedIPA *item in allArchives) {
-            NSDictionary *entry = indexByFileName[item.fileName];
+            NSDictionary *entry = indexByFileName[LCUpdaterArchiveFileNameKey(item.fileName)];
             NSString *sourceKey =
                 LCUpdaterNormalizedSourceKey(
                     LCSafeString(entry[@"sourceKey"]))
@@ -3823,7 +3923,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 }
                 if (!markerDate) continue;
                 NSDictionary *entry =
-                    indexByFileName[item.fileName];
+                    indexByFileName[LCUpdaterArchiveFileNameKey(item.fileName)];
                 NSString *declared = candidateDeclared[i];
                 BOOL declaredMatches = declared.length &&
                     [declared caseInsensitiveCompare:
@@ -3887,7 +3987,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     continue;
                 }
                 NSDictionary *entry =
-                    indexByFileName[item.fileName];
+                    indexByFileName[LCUpdaterArchiveFileNameKey(item.fileName)];
                 NSDate *markerDate = matchingMarkerDates[
                     pick.unsignedIntegerValue];
                 if ([self autoBindProvenSourceKey:
@@ -4000,10 +4100,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     NSTimeInterval youngestHandedAge = -1;
     BOOL hasBackupAwaitingConfirmation = NO;
     for (LCUpdaterArchivedIPA *item in backups) {
-        [flaggedBackupFiles addObject:item.fileName];
+        [flaggedBackupFiles addObject:LCUpdaterArchiveFileNameKey(item.fileName)];
         NSArray<LCUpdaterBackupDesignation *> *records =
             LCUpdaterBackupDesignationsFromIndexEntryIncludingLegacy(
-                indexByFileName[item.fileName]);
+                indexByFileName[LCUpdaterArchiveFileNameKey(item.fileName)]);
         recordsByFile[item.fileName] = records;
         for (LCUpdaterBackupDesignation *record in records) {
             if (!record.handoffDate) {
@@ -4075,7 +4175,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         BOOL backupLinked =
             [backupUpdatePaths containsObject:path] ||
             (handoff.backupFile.length &&
-             [flaggedBackupFiles containsObject:handoff.backupFile]);
+             [flaggedBackupFiles containsObject:LCUpdaterArchiveFileNameKey(handoff.backupFile)]);
         if (backupLinked) {
             [backupLinkedPaths addObject:path];
         }
@@ -4231,8 +4331,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                         _handoffs[path];
                     BOOL stamped =
                         !legacyToken && record.token.length &&
-                        [handoff.backupFile
-                            isEqualToString:item.fileName] &&
+                        [LCUpdaterArchiveFileNameKey(
+                             handoff.backupFile)
+                            isEqualToString:
+                                LCUpdaterArchiveFileNameKey(
+                                    item.fileName)] &&
                         [handoff.backupDesignation
                             isEqualToString:record.token];
                     BOOL sameMoment =
@@ -4347,7 +4450,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             continue;
         }
         NSDictionary *entry =
-            indexByFileName[path.lastPathComponent];
+            indexByFileName[LCUpdaterArchiveFileNameKey(path.lastPathComponent)];
         // Explicit reinstall from a source after unlink is a
         // relink: clear its tombstone, or auto-bind stays
         // blocked forever. (Self-heal never clears: a merely
@@ -4366,6 +4469,26 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             changed = YES;
         }
     }
+    // Exemption snapshot for the completed-delete checks
+    // below, computed once at the first completed handoff
+    // (route-A part2 M4: recomputing the full exempt table
+    // per handoff was O(handoffs x index) on the manager
+    // queue). For queue-owned exemptions (handoff,
+    // alias-pending, in-flight) loop mutations only remove,
+    // so the snapshot is a superset — it can retain one
+    // round longer, never delete under a live exemption.
+    // Three exemptions can ARRIVE mid-loop from outside
+    // this queue and are re-checked live per candidate
+    // below: a confirm pin (main thread, under cacheLock,
+    // held through the unlink), a pending-download outcome
+    // (written synchronously to defaults by the outcome
+    // flow), and a backup designation (landed in the index
+    // by another flow). The live checks are per-path and
+    // cheap (defaults dict / single index entry), so the
+    // snapshot still avoids the quadratic full-table cost.
+    NSDictionary<NSString *, NSNumber *> *exemptSnapshot = nil;
+    NSDictionary<NSString *, NSNumber *> *pendingArchiveDates =
+        nil;
     for (NSString *path in _handoffs.allKeys) {
         LCUpdaterInstallHandoff *handoff = _handoffs[path];
         BOOL wasAmbiguousFinished = handoff.ambiguousFinished;
@@ -4663,12 +4786,41 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             // IPA LiveContainer is installing now.
             continue;
         }
+        if (!exemptSnapshot) {
+            exemptSnapshot =
+                [self exemptArchivePathsAtDate:now
+                                 finishedPaths:finishedPaths
+                                    nextExpiry:NULL
+                              expiredExemption:NULL];
+            pendingArchiveDates =
+                [self pendingOutcomeArchivePathDatesAtDate:now];
+        }
         NSUInteger exemptReasons =
-            [self exemptArchivePathsAtDate:now
-                             finishedPaths:finishedPaths
-                                nextExpiry:NULL
-                          expiredExemption:NULL][path]
-                .unsignedIntegerValue;
+            exemptSnapshot[path].unsignedIntegerValue;
+        [_cacheLock lock];
+        if ([self confirmPinActiveForPathKeyLocked:path]) {
+            exemptReasons |= LCUpdaterArchiveExemptionConfirm;
+        }
+        [_cacheLock unlock];
+        // Live arrival re-checks (see snapshot comment): a
+        // pending outcome or backup designation that landed
+        // after the snapshot must defer this delete exactly
+        // as if the snapshot had seen it.
+        pendingArchiveDates =
+            [self pendingOutcomeArchivePathDatesAtDate:now];
+        if ([self pendingOutcomePathDatesAtDate:now][path]) {
+            exemptReasons |=
+                LCUpdaterArchiveExemptionPendingOutcome;
+        }
+        NSDictionary *liveEntry = [self.archiveStore
+            indexEntryForFileName:path.lastPathComponent];
+        if (liveEntry &&
+            LCUpdaterBackupDesignationsPending(
+                LCUpdaterBackupDesignationsFromIndexEntryIncludingLegacy(
+                    liveEntry),
+                now)) {
+            exemptReasons |= LCUpdaterArchiveExemptionBackup;
+        }
         // Pending-outcome parity with prune: a pending record
         // created before the succeeded marker matching this
         // archive's actual identity is stale and does not
@@ -4677,10 +4829,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         BOOL pendingOutcomeStale = NO;
         if (exemptReasons &
             LCUpdaterArchiveExemptionPendingOutcome) {
-            NSNumber *created = [self
-                pendingOutcomeArchivePathDatesAtDate:now][path];
-            NSDictionary *entry =
-                indexByFileName[path.lastPathComponent];
+            NSNumber *created = pendingArchiveDates[path];
+            NSDictionary *entry = liveEntry ?:
+                indexByFileName[LCUpdaterArchiveFileNameKey(path.lastPathComponent)];
             NSString *actualBundle =
                 LCSafeString(entry[@"actualBundleIdentifier"]);
             NSString *actualVersion =
@@ -4729,9 +4880,30 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                          path.lastPathComponent);
             continue;
         }
-        handoff.lastDeleteAttempt = now;
+        // Final confirm-pin check under cacheLock, held
+        // through the unlink (same discipline as prune):
+        // a pin landing after the exemption checks above
+        // either is seen here or blocks in
+        // beginConfirmPresenting until the delete is done —
+        // it cannot slip between check and unlink.
         NSError *rawError = nil;
-        if (LCUpdaterRemoveContainedRegularFile(path, archiveDir, &rawError)) {
+        [_cacheLock lock];
+        BOOL confirmPinned =
+            [self confirmPinActiveForPathKeyLocked:path];
+        BOOL removed = NO;
+        if (!confirmPinned) {
+            handoff.lastDeleteAttempt = now;
+            removed = LCUpdaterRemoveContainedRegularFile(
+                path, archiveDir, &rawError);
+        }
+        [_cacheLock unlock];
+        if (confirmPinned) {
+            LCUpdaterLog(@"Keep-0 auto-delete deferred "
+                         @"(confirm pin): %@",
+                         path.lastPathComponent);
+            continue;
+        }
+        if (removed) {
             [self removeArchiveIndexForFileName:path.lastPathComponent];
             // Finished delete: file goes, alias-pending record
             // stays (persisted via `changed` below).
@@ -5140,9 +5312,17 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // present file keeps reconciliation scheduled.
         NSDictionary<NSString *, NSDictionary *> *index =
             [self archiveIndexByFileName];
-        for (NSString *fileName in index) {
-            if (!LCUpdaterIndexEntryBackupDeletePending(
-                    index[fileName])) {
+        for (NSString *fileKey in index) {
+            NSDictionary *entry = index[fileKey];
+            if (!LCUpdaterIndexEntryBackupDeletePending(entry)) {
+                continue;
+            }
+            // The map key is the folded name; build the path
+            // from the entry's actual on-disk spelling.
+            NSString *fileName = LCSafeString(entry[@"file"]);
+            if (!fileName.length ||
+                ![fileName.lastPathComponent
+                    isEqualToString:fileName]) {
                 continue;
             }
             NSString *path = [archiveDir
@@ -6158,9 +6338,11 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                      provenanceKey:(NSString *)provenanceKey
                        redactedURL:(BOOL)redactedURL {
     NSURLSessionDownloadTask *task = nil;
+    BOOL taskFromResumeBlob = NO;
     if (resumeData.length) {
         @try {
             task = [_session downloadTaskWithResumeData:resumeData];
+            taskFromResumeBlob = task != nil;
         } @catch (NSException *exception) {
             // Corrupt resume data throws NSInvalidArgumentException and
             // would kill the whole LiveContainer process on this serial
@@ -6183,6 +6365,70 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     [self requestForURL:
                               [self effectiveDownloadURLForDownload:
                                         download]]];
+    }
+    if (taskFromResumeBlob && !task.currentRequest.URL) {
+        // A blob whose task carries no request can never
+        // resume; parking Paused with the blob kept retries
+        // the same failure forever. Treat it as corrupt:
+        // drop the blob and start fresh (or fail honestly
+        // when only the redacted URL remains).
+        [task cancel];
+        task = nil;
+        taskFromResumeBlob = NO;
+        [self clearResumeDataForDownload:download];
+        download.resumeFileName = nil;
+        if (redactedURL) {
+            [self completeDownload:download archivedFileURL:nil
+                             error:LCUpdaterDownloadErrorWithKey(@"The download link is no longer usable. Start the download again from its source.", nil)];
+            return;
+        }
+        task = [_session downloadTaskWithRequest:
+                    [self requestForURL:
+                              [self effectiveDownloadURLForDownload:
+                                        download]]];
+    }
+    if (taskFromResumeBlob && task) {
+        // The resume blob archives the REDIRECTED request:
+        // its host is not the effective URL startTask
+        // DNS-checked (route-A part2 m1). Judge the actual
+        // request the blob will fetch by the same rule —
+        // source-origin exempt, otherwise public-only —
+        // before resuming. Failure parks Paused with the
+        // blob kept, like the startTask resume gate. A
+        // non-http(s) scheme in a crafted blob never
+        // resumes at all. (A fresh task after a corrupt
+        // blob skips this: its URL is the effective URL
+        // startTask already judged, and the blob is gone.)
+        NSURL *resumeURL = task.currentRequest.URL;
+        NSString *resumeScheme =
+            resumeURL.scheme.lowercaseString;
+        if (!resumeURL.host.length ||
+            (![resumeScheme isEqualToString:@"http"] &&
+             ![resumeScheme isEqualToString:@"https"]) ||
+            (!LCUpdaterURLsShareOrigin(resumeURL,
+                                       download.sourceURL) &&
+             !LCUpdaterURLHostResolvesOnlyPublic(resumeURL))) {
+            [task cancel];
+            download.state = LCUpdaterAppDownloadStatePaused;
+            download.speedBytesPerSecond = 0;
+            NSString *messageKey = @"Download unavailable";
+            download.error = LCUpdaterDownloadErrorWithKey(
+                messageKey, nil);
+            download.errorMessageKey = messageKey;
+            download.errorMessageArguments = nil;
+            download.errorMessage = LCLocalized(messageKey);
+            LCUpdaterLog(@"Download resume blob host DNS check "
+                         @"failed, parked paused: %@ %@",
+                         download.appName, download.version);
+            [self postChangeNotification];
+            return;
+        }
+    }
+    if (!task) {
+        [self completeDownload:download archivedFileURL:nil
+                         error:LCUpdaterDownloadErrorWithKey(
+                             @"Download unavailable", nil)];
+        return;
     }
     task.taskDescription = provenanceKey;
     download.task = task;
@@ -6614,10 +6860,16 @@ didReceiveResponse:(NSURLResponse *)response
         // "ETAG" spelling silently disables ranges.
         NSString *contentRange = LCUpdaterRangeHeaderValue(
             http.allHeaderFields, @"Content-Range");
+        NSString *contentEncoding = LCUpdaterRangeHeaderValue(
+            http.allHeaderFields, @"Content-Encoding");
         if (context.isProbe) {
             int64_t total = 0;
-            context.probeDecision = LCUpdaterRangeProbeDecide(
-                context.statusCode, contentRange, &total);
+            context.probeDecision =
+                LCUpdaterRangeContentEncodingIsIdentity(
+                    contentEncoding)
+                ? LCUpdaterRangeProbeDecide(
+                      context.statusCode, contentRange, &total)
+                : LCUpdaterRangeProbeUseSingle;
             context.probeTotalBytes = total;
             context.probeETag = LCUpdaterRangeHeaderValue(
                 http.allHeaderFields, @"ETag");
@@ -6632,6 +6884,11 @@ didReceiveResponse:(NSURLResponse *)response
         context.responseValid = LCUpdaterRangeChunkResponseValid(
             context.statusCode, contentRange, context.chunk,
             context.download.multiTotalBytes) &&
+            // Identity encoding was requested; a gzip body
+            // written at chunk offsets splices compressed
+            // bytes into the partial (route-A part2 m7).
+            LCUpdaterRangeContentEncodingIsIdentity(
+                contentEncoding) &&
             // If-Range only binds compliant servers; a CDN node
             // or origin that ignores it can serve a replaced
             // resource's chunk with a perfectly valid
@@ -7650,6 +7907,81 @@ didReceiveResponse:(NSURLResponse *)response
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
+/// Persist a verify-stage paused download: the finished
+/// .part stays in the archive directory (commit requires a
+/// contained staged file), the resume-map record carries
+/// its basename + size so a relaunch restores the Paused
+/// entry and resume re-verifies without network
+/// (route-A part2 m4). Same credential-free canonical
+/// fields as the multi journal.
+- (BOOL)storeStagedResumeStateForDownload:
+    (LCUpdaterAppDownload *)download {
+    NSString *staged = download.stagedPath;
+    NSString *fileName = staged.lastPathComponent;
+    if (!staged.length || !fileName.length ||
+        ![fileName hasSuffix:@".part"] ||
+        !LCUpdaterPathIsContainedInDirectory(
+            staged, [self archiveDirectory], YES)) {
+        return NO;
+    }
+    LCUpdaterArchiveIdentity *identity =
+        [self identityForDownload:download];
+    NSString *key = [self provenanceKeyForIdentity:identity];
+    if (key.length == 0) {
+        return NO;
+    }
+    // Durability before journaling: sync the staged bytes
+    // so the record never claims a file power loss zeroed.
+    int stagedFd = open(staged.fileSystemRepresentation,
+                        O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    BOOL synced = NO;
+    int64_t size = 0;
+    if (stagedFd >= 0) {
+        struct stat info;
+        if (fstat(stagedFd, &info) == 0 &&
+            S_ISREG(info.st_mode) && info.st_size > 0) {
+            size = (int64_t)info.st_size;
+#if defined(F_FULLFSYNC)
+            synced = fcntl(stagedFd, F_FULLFSYNC) == 0;
+#endif
+            if (!synced) {
+                synced = fsync(stagedFd) == 0;
+            }
+        }
+        close(stagedFd);
+    }
+    if (!synced || size <= 0) {
+        return NO;
+    }
+    download.resumeFileName = fileName;
+    NSMutableDictionary *map = [[[NSUserDefaults standardUserDefaults] dictionaryForKey:LCUpdaterAppDownloadResumeMapDefaultsKey] ?: @{} mutableCopy];
+    map[key] = @{
+        @"file": fileName,
+        @"appName": download.appName ?: @"",
+        @"version": download.version ?: @"",
+        @"bundleIdentifier": download.bundleIdentifier ?: @"",
+        @"declaredBundleIdentifier":
+            download.declaredBundleIdentifier ?: [NSNull null],
+        @"sourceURL": identity.canonicalSourceURL,
+        @"canonicalSourceURL": identity.canonicalSourceURL,
+        @"canonicalDownloadURL": identity.canonicalDownloadURL,
+        @"downloadScheme": identity.downloadScheme,
+        @"sourceIsGitHub": @(download.sourceIsGitHub),
+        @"sourceName": download.sourceName ?: @"",
+        @"sourceKey": LCUpdaterNormalizedSourceKey(download.sourceKey) ?: @"",
+        @"provenanceVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
+        @"size": LCUpdaterNormalizedDeclaredSize(download.expectedSize) ?: [NSNull null],
+        @"sha256": LCUpdaterNormalizedDeclaredSHA256(download.expectedSHA256) ?: @"",
+        @"received": @(size),
+        @"staged": @{
+            @"size": @(size),
+        },
+    };
+    [[NSUserDefaults standardUserDefaults] setObject:map forKey:LCUpdaterAppDownloadResumeMapDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    return YES;
+}
+
 /// Delete resume-directory files no map record references
 /// (crash between blob/partial write and journal, superseded
 /// single blob after a multi restart, …): partials are
@@ -7773,10 +8105,29 @@ didReceiveResponse:(NSURLResponse *)response
                         [NSCharacterSet
                             whitespaceAndNewlineCharacterSet]].length &&
                !LCUpdaterNormalizedDeclaredSHA256(shaRaw))));
+        // Verify-stage paused record (route-A part2 m4):
+        // its file is the finished .part in the ARCHIVE
+        // directory, not a resume blob. Both shapes at once
+        // is malformed.
+        NSDictionary *stagedRecord = LCSafeDictionary(d[@"staged"]);
+        BOOL isStaged = stagedRecord != nil;
+        NSString *stagedPath = isStaged && fileNameSafe
+            ? [[self archiveDirectory]
+                  stringByAppendingPathComponent:fileName]
+            : nil;
+        BOOL stagedFileOK = isStaged &&
+            [fileName hasSuffix:@".part"] &&
+            LCUpdaterPathIsContainedInDirectory(
+                stagedPath, [self archiveDirectory], YES);
         if (!url || !sourceURL || !fileNameSafe || metadataMalformed ||
             version.integerValue != LCUpdaterArchiveProvenanceSchemaVersion ||
-            ![fm fileExistsAtPath:[self resumeFilePathForFileName:fileName]]) {
-            if (fileNameSafe) {
+            (isStaged && LCSafeDictionary(d[@"multi"])) ||
+            (isStaged ? !stagedFileOK
+                      : ![fm fileExistsAtPath:[self resumeFilePathForFileName:fileName]])) {
+            if (fileNameSafe && isStaged) {
+                LCUpdaterRemoveContainedRegularFile(
+                    stagedPath, [self archiveDirectory], nil);
+            } else if (fileNameSafe) {
                 [fm removeItemAtPath:[self resumeFilePathForFileName:fileName] error:nil];
             }
             changed = YES;
@@ -7815,9 +8166,41 @@ didReceiveResponse:(NSURLResponse *)response
         LCUpdaterArchiveIdentity *identity = [self identityForDownload:download];
         NSString *computedKey = [self provenanceKeyForIdentity:identity];
         if (!identity.isValid || ![computedKey isEqualToString:mapKey]) {
-            [fm removeItemAtPath:[self resumeFilePathForFileName:fileName] error:nil];
+            if (isStaged) {
+                LCUpdaterRemoveContainedRegularFile(
+                    stagedPath, [self archiveDirectory], nil);
+            } else {
+                [fm removeItemAtPath:[self resumeFilePathForFileName:fileName] error:nil];
+            }
             changed = YES;
             continue;
+        }
+        // Staged record: the .part must be exactly the size
+        // journaled at park time; resume re-verifies its
+        // structure/identity/SHA before commit.
+        NSDictionary *sanitizedStaged = nil;
+        if (isStaged) {
+            int64_t stagedSize = 0;
+            struct stat stagedStat;
+            BOOL stagedValid =
+                LCUpdaterRangeStrictInteger(stagedRecord[@"size"],
+                                            &stagedSize) &&
+                stagedSize > 0 &&
+                stagedSize <= LCUpdaterRangeDownloadMaxBytes &&
+                lstat(stagedPath.fileSystemRepresentation,
+                      &stagedStat) == 0 &&
+                S_ISREG(stagedStat.st_mode) &&
+                (int64_t)stagedStat.st_size == stagedSize;
+            if (!stagedValid) {
+                LCUpdaterRemoveContainedRegularFile(
+                    stagedPath, [self archiveDirectory], nil);
+                changed = YES;
+                continue;
+            }
+            download.stagedPath = stagedPath;
+            download.receivedBytes = stagedSize;
+            download.expectedBytes = stagedSize;
+            sanitizedStaged = @{@"size": @(stagedSize)};
         }
         // Multi-thread record: validate the partial file and the
         // completed-chunk list before trusting either. Anything
@@ -7919,6 +8302,9 @@ didReceiveResponse:(NSURLResponse *)response
         } mutableCopy];
         if (sanitizedMulti) {
             sanitized[@"multi"] = sanitizedMulti;
+        }
+        if (sanitizedStaged) {
+            sanitized[@"staged"] = sanitizedStaged;
         }
         cleaned[mapKey] = sanitized;
         if (![sanitized isEqualToDictionary:d]) {
@@ -8252,6 +8638,15 @@ didFinishDownloadingToURL:(NSURL *)location {
         download.lastSpeedSampleTime = 0;
         download.verifying = NO;
         download.pausing = NO;
+        // Journal the parked .part (route-A part2 m4):
+        // without a record the launch staging sweep deleted
+        // the fully-downloaded file and the Paused entry
+        // never restored, forcing a whole re-download.
+        if (![self storeStagedResumeStateForDownload:download]) {
+            LCUpdaterLog(@"Staged download park journal failed, "
+                         @"pause is in-memory only: %@ %@",
+                         download.appName, download.version);
+        }
         LCUpdaterLog(@"Staged download parked paused: %@ %@",
                      download.appName, download.version);
         [self postChangeNotification];
@@ -8326,11 +8721,20 @@ didFinishDownloadingToURL:(NSURL *)location {
     }
     NSURL *committedURL = nil;
     NSError *commitError = nil;
+    // Abort-aware commit (route-A part2 M1): a cancel
+    // landing during the commit SHA/rename rolls back to
+    // the previous slot archive + index inside the store,
+    // while its commit-backup still exists. The old
+    // caller-side rollback deleted the destination and
+    // its index, destroying the pre-existing archive.
     BOOL committed = identity.isValid &&
         [self.archiveStore commitStagedFileAtPath:staged
                                         identity:identity
                                     declaredSize:download.expectedSize
                                   declaredSHA256:download.expectedSHA256
+                                   abortChecker:^BOOL{
+                                       return download.cancelRequested;
+                                   }
                                        finalURL:&committedURL
                                           error:&commitError];
     NSString *dest = committedURL.path;
@@ -8343,12 +8747,16 @@ didFinishDownloadingToURL:(NSURL *)location {
         BOOL shaMismatch =
             [commitError.domain isEqualToString:LCUpdaterArchiveStoreErrorDomain] &&
             commitError.code == LCUpdaterArchiveStoreErrorSHAMismatch;
+        BOOL commitCancelled =
+            [commitError.domain isEqualToString:LCUpdaterArchiveStoreErrorDomain] &&
+            commitError.code == LCUpdaterArchiveStoreErrorCancelled;
         NSString *failureKey = protectedDestination
             ? @"This IPA is still install-protected, so the new download did not overwrite it. Try again after installation finishes."
             : (shaMismatch
                 ? @"The download does not match the source's declared SHA-256. Not saved."
                 : @"Could not save the downloaded IPA file.");
-        if (!protectedDestination && !shaMismatch) {
+        if (!protectedDestination && !shaMismatch &&
+            !commitCancelled) {
             LCUpdaterLog(@"Download commit failed: %@ %@ (%@)",
                          download.appName, download.version,
                          commitError.localizedDescription ?: @"unknown");
@@ -8358,6 +8766,13 @@ didFinishDownloadingToURL:(NSURL *)location {
                          download.appName, download.version);
         }
         LCUpdaterRemoveContainedRegularFile(staged, archiveDir, nil);
+        if (commitCancelled) {
+            // The store already restored the previous slot
+            // archive and index; only the staged copy goes.
+            [self completeDownload:download archivedFileURL:nil
+                             error:LCUpdaterDownloadCancelledError()];
+            return;
+        }
         download.finishError =
             LCUpdaterDownloadErrorWithKey(failureKey, nil);
         [self completeDownload:download archivedFileURL:nil
@@ -8365,14 +8780,16 @@ didFinishDownloadingToURL:(NSURL *)location {
         return;
     }
     if (download.cancelRequested) {
-        // Cancel landed during the commit SHA/rename (the
-        // flag is set synchronously, commit runs on this
-        // queue): roll the just-published archive back
-        // instead of completing a cancelled download as a
-        // success. Pause this late cannot unpublish; it
-        // completes as finished below.
-        LCUpdaterRemoveContainedRegularFile(dest, archiveDir, nil);
-        [self removeArchiveIndexForFileName:dest.lastPathComponent];
+        // Cancel landed after the commit's final abort
+        // checkpoint: the archive is published and indexed,
+        // and the previous slot copy is already superseded.
+        // Deleting the destination here would destroy the
+        // only copy (route-A part2 M1) — keep the archive,
+        // exempt it in-flight like a finished download, and
+        // complete as cancelled without a confirm flow.
+        [self noteInFlightExemptionForPath:dest];
+        [self stampArchiveFingerprintForFileName:dest.lastPathComponent
+                                            path:dest];
         [self completeDownload:download archivedFileURL:nil
                          error:LCUpdaterDownloadCancelledError()];
         return;
