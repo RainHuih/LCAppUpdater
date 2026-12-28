@@ -71,7 +71,7 @@ static void LCUpdaterSigField(LCUpdaterSigState *sig, NSString *value) {
         // other unencodable value. Sign the UTF-16 units with
         // a distinct marker instead.
         NSData *utf16 =
-            [value dataUsingEncoding:NSUTF16LittleEndianEncoding];
+            [value dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
         LCUpdaterSigRaw(sig, @"u16:");
         LCUpdaterSigInteger(sig, (NSInteger)utf16.length);
         LCUpdaterSigBytes(sig, utf16.bytes, utf16.length);

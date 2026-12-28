@@ -1109,7 +1109,7 @@ static void LCTweakTryPatchRPath(NSString *path) {
 /// same .deb member, in an overlapping injection scope
 /// (global <-> per-app included). Excludes the destination
 /// itself and `excludedPaths` (target/conflict copies).
-- (NSArray<LCUpdaterTweakItem *>)
+- (NSArray<LCUpdaterTweakItem *> *)
     enabledDuplicateItemsForMemberName:(NSString *)memberName
                        destinationPath:(NSString *)destinationPath
                                 source:(nullable LCUpdaterTweakSource *)source
@@ -8246,7 +8246,8 @@ static BOOL LCTweakNameIsBackupStaging(NSString *name) {
                     importedPaths:importedPaths
                           success:0
                        completion:^(NSUInteger installedCount,
-                                    NSError *installError) {
+                                    NSError *entryError) {
+        __block NSError *installError = entryError;
         // Marker fsync, registry recording (streaming
         // hash in saveSource) and journal discard are
         // synchronous file IO on what was the main queue.
@@ -8925,7 +8926,7 @@ static BOOL LCTweakImportFolderIsValid(NSString *folder) {
     return all;
 }
 
-- (NSArray<LCUpdaterTweakItem *>)
+- (NSArray<LCUpdaterTweakItem *> *)
     enabledDuplicateItemsForMemberName:(NSString *)memberName
                        destinationPath:(NSString *)destinationPath
                                 source:(LCUpdaterTweakSource *)source

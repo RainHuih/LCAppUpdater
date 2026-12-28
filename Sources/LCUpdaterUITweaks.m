@@ -57,15 +57,11 @@ static void LCUpdaterDispatchImportWork(void (^work)(void)) {
     }
     if (self.onDismiss) { self.onDismiss(); }
 }
-- (void)popoverPresentationControllerWillDismissPopover:
-    (UIPopoverPresentationController *)popoverController {
-    if ([self.previousPopoverDelegate respondsToSelector:
-            @selector(popoverPresentationControllerWillDismissPopover:)]) {
-        [self.previousPopoverDelegate
-            popoverPresentationControllerWillDismissPopover:
-                popoverController];
-    }
-}
+// No popoverPresentationControllerWillDismissPopover: in
+// UIPopoverPresentationControllerDelegate; the will-dismiss
+// signal is presentationControllerWillDismiss: above.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)popoverPresentationControllerDidDismissPopover:
     (UIPopoverPresentationController *)popoverController {
     if ([self.previousPopoverDelegate respondsToSelector:
@@ -76,6 +72,7 @@ static void LCUpdaterDispatchImportWork(void (^work)(void)) {
     }
     if (self.onDismiss) { self.onDismiss(); }
 }
+#pragma clang diagnostic pop
 @end
 static void LCUpdaterResolveOnInteractiveDismiss(
         UIViewController *controller, void (^onDismiss)(void)) {
