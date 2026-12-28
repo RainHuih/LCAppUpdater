@@ -694,12 +694,9 @@ int main(void) {
         // breaker, or burn a downgrade halving max_tokens;
         // a true account needle in the same text still does.
         for (NSString *contentShape in @[
-                 @"HTTP 400: invalid argument: input too long "
-                 @"for context length",
-                 @"HTTP 400: max_tokens exceeds maximum "
-                 @"context length",
-                 @"HTTP 400: unsupported parameter: prompt "
-                 @"too long",
+                 @"HTTP 400: invalid argument: input too long for context length",
+                 @"HTTP 400: max_tokens exceeds maximum context length",
+                 @"HTTP 400: unsupported parameter: prompt too long",
              ]) {
             CHECK(LCUpdaterTranslationFailureClassify(
                       contentShape) ==
