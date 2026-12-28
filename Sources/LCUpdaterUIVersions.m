@@ -218,6 +218,7 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     }
 }
 - (void)handleExpand {
+    LCUpdaterLog(@"ExpandDiag tap handler=%d", self.expandHandler != nil);
     if (self.expandHandler) {
         self.expandHandler();
     }
@@ -4402,10 +4403,28 @@ typedef struct {
         row < 0 ||
         row >= [self tableView:self.tableView
             numberOfRowsInSection:section]) {
+        LCUpdaterLog(@"ExpandDiag reload deferred counts "
+                     @"match=%d section=%ld row=%ld",
+                     countsMatch, (long)section, (long)row);
         [self scheduleCoalescedReloadData:YES header:YES];
         return;
     }
     if (![self coalescedReloadCanRunAllowingTracking:animated]) {
+        LCUpdaterLog(@"ExpandDiag reload deferred gate "
+                     @"appeared=%d window=%d visibleTop=%d "
+                     @"active=%d presented=%d transition=%d "
+                     @"dragging=%d decelerating=%d tracking=%d "
+                     @"animInFlight=%d",
+                     _viewAppeared, self.view.window != nil,
+                     LCUpdaterHostIsVisibleTop(self),
+                     UIApplication.sharedApplication.applicationState ==
+                         UIApplicationStateActive,
+                     self.presentedViewController != nil,
+                     LCUpdaterHostTransitionCoordinator(self) != nil,
+                     self.tableView.isDragging,
+                     self.tableView.isDecelerating,
+                     self.tableView.isTracking,
+                     _rowAnimationInFlight);
         // Defer as row work, not a full reload: the flush
         // re-checks counts when it can run and escalates
         // only on a real mismatch.
@@ -4433,6 +4452,9 @@ typedef struct {
                 [controller scheduleCoalescedReloadData:NO header:NO];
             }
         }];
+        LCUpdaterLog(@"ExpandDiag reloadRows executed "
+                     @"section=%ld row=%ld",
+                     (long)section, (long)row);
         [self.tableView reloadRowsAtIndexPaths:
             @[[NSIndexPath indexPathForRow:row inSection:section]]
                               withRowAnimation:
@@ -4642,11 +4664,14 @@ typedef struct {
         return;
     }
     NSNumber *key = @(versionIndex);
-    if ([_expandedRows containsObject:key]) {
+    BOOL wasExpanded = [_expandedRows containsObject:key];
+    if (wasExpanded) {
         [_expandedRows removeObject:key];
     } else {
         [_expandedRows addObject:key];
     }
+    LCUpdaterLog(@"ExpandDiag toggle row=%ld %d->%d",
+                 (long)versionIndex, wasExpanded, !wasExpanded);
     [self reloadVersionRow:versionIndex animated:YES];
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -4658,6 +4683,8 @@ typedef struct {
     if ([self sectionKindAtIndex:indexPath.section] == LCUpdaterVersionsSectionVersions &&
         indexPath.row >= 0 &&
         indexPath.row < [self visibleVersionCount]) {
+        LCUpdaterLog(@"ExpandDiag didSelect row=%ld",
+                     (long)indexPath.row);
         [self toggleNotesExpandedForRow:[self versionIndexForDisplayRow:indexPath.row]];
         return;
     }
