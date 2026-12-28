@@ -164,10 +164,25 @@ NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view) {
     }
     return view.safeAreaLayoutGuide.bottomAnchor;
 }
+/// Download progress card height cap (pre-scale points).
+/// One constant for the preferredContentSize cap and both
+/// detent resolvers: they previously read 260/260/320, and
+/// the 320 could never take effect under the 260 content
+/// cap (route-D r2 m4). Value is the settled 260 — this
+/// unification changes no effective size.
+static const CGFloat kLCDownloadCardMaxHeight = 260;
 CGFloat LCUpdaterSanitizedCardHeight(CGFloat height,
                                      CGFloat fallback) {
-    return isfinite(height) && height > 0 && height <= 10000
-        ? height : fallback;
+    // Sentinel defense without punishing legit long
+    // content (route-D r2 M1): only non-finite, non-
+    // positive or astronomical values (FLT_MAX spacing
+    // sentinel class) fall back; a real measure above
+    // 10000 (500-line message) clamps to 10000 and the
+    // detent resolver's MIN(maximum) caps it on screen.
+    if (!isfinite(height) || height <= 0 || height > 1e6) {
+        return fallback;
+    }
+    return MIN(height, 10000);
 }
 void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
                          CGFloat content, UIView *view) {
@@ -423,7 +438,7 @@ static void LCUpdaterAppendFittingKey(UIView *view,
     }
     [key appendString:@";"];
 }
-static NSString *LCUpdaterFittingCacheKey(
+NSString *LCUpdaterFittingCacheKey(
         NSArray *roots, CGFloat width,
         UITraitCollection *traits) {
     NSMutableString *key = [NSMutableString
@@ -1814,7 +1829,7 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                                 : 0;
                             return MIN(LCUpdaterSanitizedCardHeight(
                                            height, LCScaledValue(200)),
-                                       MIN(LCScaledValue(260) + safeBottom,
+                                       MIN(LCScaledValue(kLCDownloadCardMaxHeight) + safeBottom,
                                            context.maximumDetentValue));
                         }
                         return MIN(LCUpdaterSanitizedCardHeight(
@@ -2272,6 +2287,13 @@ UIView *LCUpdaterExpandedButtonHit(UIView *root, CGPoint point) {
     config.image = [UIImage systemImageNamed:symbol];
     _menuButton.configuration = config;
     _menuButton.accessibilityValue = value;
+    // Refresh label/hint with the value: init wrote them in
+    // the then-current language, and refreshControlMenus
+    // (the language-switch path) only reached this setter,
+    // so VoiceOver kept the old language (route-D r2 m3).
+    _menuButton.accessibilityLabel = LCLocalized(@"Layout");
+    _menuButton.accessibilityHint =
+        LCLocalized(@"Switches between list and grid");
 }
 @end
 
@@ -3497,20 +3519,6 @@ UIView *LCUpdaterFlexibleSpacer(void) {
     [spacer setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
                                             forAxis:UILayoutConstraintAxisHorizontal];
     return spacer;
-}
-UIButton *LCUpdaterMakePlusButton(NSString *label) {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    UIButtonConfiguration *config =
-        [UIButtonConfiguration grayButtonConfiguration];
-    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
-    config.image = [UIImage systemImageNamed:@"plus"];
-    config.contentInsets = NSDirectionalEdgeInsetsMake(0, 0, 0, 0);
-    button.configuration = config;
-    button.accessibilityLabel = label;
-    [button.widthAnchor constraintEqualToConstant:36].active = YES;
-    [button.heightAnchor constraintEqualToConstant:36].active = YES;
-    return button;
 }
 
 UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label) {
@@ -5847,47 +5855,6 @@ UIButton *LCMakePillButton(NSString *title, LCPillStyle style) {
     return LCMakeSizedPill(title, style, kActionPillWidth, kActionPillHeight, kActionPillRadius);
 }
 
-/// Content-sized pill for header-card actions whose title cannot fit
-/// the fixed 68x30 row pill ("Check Updates" / "Checking…"): width
-/// follows the title with 12pt padding each side, height 32. Row
-/// pills keep Hui's fixed 68x30; only header actions use this.
-UIButton *LCMakeAdaptivePillButton(NSString *title, LCPillStyle style) {
-    UIButton *button = [LCUpdaterActionButton buttonWithType:UIButtonTypeCustom];
-    UIButtonConfiguration *config =
-        [UIButtonConfiguration plainButtonConfiguration];
-    config.title = title;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(0, 12, 0, 12);
-    config.background.cornerRadius = 16;
-    config.titleTextAttributesTransformer =
-        ^NSDictionary<NSAttributedStringKey, id> *
-        (NSDictionary<NSAttributedStringKey, id> *attributes) {
-            NSMutableDictionary<NSAttributedStringKey, id> *updated =
-                [attributes mutableCopy];
-            updated[NSFontAttributeName] =
-                LCScaledFont(13, UIFontWeightSemibold);
-            return updated;
-        };
-    UIColor *background = nil;
-    UIColor *foreground = nil;
-    LCUpdaterPillColors(style, &background, &foreground);
-    config.background.backgroundColor = background;
-    config.baseForegroundColor = foreground;
-    button.configuration = config;
-    button.titleLabel.numberOfLines = 1;
-    button.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    button.titleLabel.adjustsFontForContentSizeCategory = YES;
-    button.translatesAutoresizingMaskIntoConstraints = NO;
-    [button setContentHuggingPriority:UILayoutPriorityRequired
-                              forAxis:UILayoutConstraintAxisHorizontal];
-    [button setContentCompressionResistancePriority:UILayoutPriorityRequired
-                                            forAxis:UILayoutConstraintAxisHorizontal];
-    [NSLayoutConstraint activateConstraints:@[
-        [button.heightAnchor constraintEqualToConstant:32],
-        [button.widthAnchor constraintGreaterThanOrEqualToConstant:kActionPillWidth]
-    ]];
-    return button;
-}
-
 UIButton *LCMakeCTAButton(NSString *title) {
     return LCMakeSizedPill(title, LCPillStylePrimary, 132.0, 36.0, 18.0);
 }
@@ -7766,7 +7733,7 @@ void LCUpdaterConfirmEnableDespiteConflicts(
                 &_remeasuringFitting);
             total = MIN(12 + contentHeight + 12 +
                             LCUpdaterCardBottomInset(self.view),
-                        LCScaledValue(260) +
+                        LCScaledValue(kLCDownloadCardMaxHeight) +
                             LCUpdaterCardBottomInset(self.view));
             _fittingCacheKey = fittingKey;
             _fittingCacheTotal = total;
@@ -8146,7 +8113,7 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                             : 0;
                         return MIN(LCUpdaterSanitizedCardHeight(
                                        height, LCScaledValue(240)),
-                                   MIN(LCScaledValue(320) + safeBottom,
+                                   MIN(LCScaledValue(kLCDownloadCardMaxHeight) + safeBottom,
                                        context.maximumDetentValue));
                     }];
             card.sheetPresentationController.detents = @[detent];

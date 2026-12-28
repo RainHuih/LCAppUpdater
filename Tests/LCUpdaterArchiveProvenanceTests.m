@@ -2016,6 +2016,71 @@ int main(void) {
             @"direct-link http/https spellings share one slot");
     }
 
+    // Local import rename dedup (route-A r2 M1): same bytes
+    // under a different file name (different placeholder
+    // appName/version) share digest and slot; a record
+    // written by the first pick — including the legacy
+    // canonical form with the /<file name> tail — compares
+    // exact against the renamed re-import.
+    {
+        NSString *hash = [@"" stringByPaddingToLength:64
+            withString:@"b" startingAtIndex:0];
+        NSString *identityString =
+            [@"file:///local-import/" stringByAppendingString:hash];
+        LCUpdaterArchiveIdentity *first = LCIdentity(
+            @"Example", nil, @"1.0",
+            identityString, identityString, @"file");
+        LCUpdaterArchiveIdentity *renamed = LCIdentity(
+            @"Example (1)", nil, @"local",
+            identityString, identityString, @"file");
+        NSString *legacyString = [identityString
+            stringByAppendingString:@"/Example_1.0.ipa"];
+        LCUpdaterArchiveIdentity *legacy = LCIdentity(
+            @"Example", nil, @"1.0",
+            legacyString, legacyString, @"file");
+        failures += LCCheck(
+            first.isValid && renamed.isValid && legacy.isValid &&
+            [first.provenanceDigest
+                isEqualToString:renamed.provenanceDigest] &&
+            [first.slotFileName
+                isEqualToString:renamed.slotFileName] &&
+            [legacy.canonicalSourceURL
+                isEqualToString:identityString] &&
+            [legacy.slotFileName
+                isEqualToString:first.slotFileName],
+            @"local-import renamed copy shares slot/digest");
+        NSDictionary *record = @{
+            @"schemaVersion": @(LCUpdaterArchiveProvenanceSchemaVersion),
+            @"file": first.slotFileName,
+            @"appName": @"Example",
+            @"version": @"1.0",
+            @"canonicalSourceURL": legacyString,
+            @"canonicalDownloadURL": legacyString,
+            @"downloadScheme": @"file",
+            @"actualSize": @1234,
+            @"actualSHA256": hash,
+        };
+        failures += LCCheck(
+            LCUpdaterCompareArchiveRecord(
+                record, renamed, renamed.slotFileName) ==
+                LCUpdaterArchiveProvenanceMatchExact,
+            @"local-import record matches renamed re-import");
+        // Different content still splits.
+        NSString *otherHash = [@"" stringByPaddingToLength:64
+            withString:@"c" startingAtIndex:0];
+        NSString *otherString =
+            [@"file:///local-import/" stringByAppendingString:otherHash];
+        LCUpdaterArchiveIdentity *other = LCIdentity(
+            @"Example", nil, @"1.0",
+            otherString, otherString, @"file");
+        failures += LCCheck(
+            ![other.slotFileName isEqualToString:first.slotFileName] &&
+            LCUpdaterCompareArchiveRecord(
+                record, other, other.slotFileName) !=
+                LCUpdaterArchiveProvenanceMatchExact,
+            @"local-import different content, different slot");
+    }
+
     [[NSFileManager defaultManager] removeItemAtPath:archiveDir error:nil];
     return failures == 0 ? 0 : 1;
 }

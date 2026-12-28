@@ -799,10 +799,11 @@ int main(void) {
         NSURL *identity = LCUpdaterLocalImportIdentityURL(
             @"My App_1.2.ipa", hash);
         failures += LCCheck(
-            [identity.absoluteString hasPrefix:
+            [identity.absoluteString isEqualToString:
                 [@"file:///local-import/" stringByAppendingString:hash]] &&
-            [identity.lastPathComponent
-                isEqualToString:@"My App_1.2.ipa"] &&
+            [LCUpdaterLocalImportIdentityURL(
+                @"Renamed (1).ipa", hash).absoluteString
+                isEqualToString:identity.absoluteString] &&
             LCUpdaterLocalImportIdentityURL(
                 @"App.tipa", hash) != nil &&
             LCUpdaterLocalImportIdentityURL(
@@ -814,9 +815,9 @@ int main(void) {
                 [hash uppercaseString]) == nil &&
             LCUpdaterLocalImportIdentityURL(nil, hash) == nil &&
             [LCUpdaterLocalImportIdentityURL(
-                @"dir/App.ipa", hash).lastPathComponent
-                isEqualToString:@"App.ipa"],
-            @"local-import identity URL keys on content hash");
+                @"dir/App.ipa", hash).absoluteString
+                isEqualToString:identity.absoluteString],
+            @"local-import identity URL keys on content hash only");
         NSString *targetVersion = nil;
         NSString *targetBuild = nil;
         NSString *handoffSource = @"sentinel";

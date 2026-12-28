@@ -493,23 +493,18 @@ NSURL *LCUpdaterLocalImportIdentityURL(NSString *fileName,
             .location != NSNotFound) {
         return nil;
     }
-    // Last path component only: a picked name never carries
-    // directories into the identity, and the extension gate
-    // keeps non-IPA picks out of the import slot entirely.
-    NSString *base = fileName.lastPathComponent;
-    NSString *lower = base.lowercaseString;
+    // Extension gate only: the file name itself never enters
+    // the identity. Keying on it made a renamed copy of the
+    // same IPA archive into a second slot (route-A r2 M1);
+    // content hash alone is the identity, the picked name
+    // stays display-only in the request/record.
+    NSString *lower = fileName.lastPathComponent.lowercaseString;
     if (![lower hasSuffix:@".ipa"] &&
         ![lower hasSuffix:@".tipa"]) {
         return nil;
     }
-    NSString *encoded = [base
-        stringByAddingPercentEncodingWithAllowedCharacters:
-            [NSCharacterSet URLPathAllowedCharacterSet]];
-    if (!encoded.length) {
-        return nil;
-    }
     return [NSURL URLWithString:[NSString stringWithFormat:
-        @"file:///local-import/%@/%@", sha256Hex, encoded]];
+        @"file:///local-import/%@", sha256Hex]];
 }
 
 BOOL LCUpdaterDirectLinkArchiveFacts(

@@ -9373,6 +9373,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     // http tweak source: warn once per editor, never block
     // (Hui 2026-12-22, option c warn-only).
     BOOL _httpWarningConfirmed;
+    NSString *_fittingCacheKey;
+    CGFloat _fittingCacheTotal;
     // Sheet height maintained in viewDidLayoutSubviews.
     // Stored here, not read back from the nav controller's
     // preferredContentSize: UIKit derives that from the
@@ -9664,10 +9666,27 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     LCUpdaterApplySolidSheetBackground(self);
 }
 - (CGFloat)measuredFitHeightForWidth:(CGFloat)width {
+    // Fitting cache like the sibling cards (route-D r2
+    // m5): viewDidLayoutSubviews runs on every keyboard
+    // animation frame, and re-measuring the whole stack
+    // each pass was pure main-thread cost. Key covers
+    // width, Dynamic Type, texts/hidden flags in the
+    // stack, plus the bottom inset folded into the total.
+    NSString *fittingKey = [LCUpdaterFittingCacheKey(
+        _contentStack ? @[_contentStack] : @[],
+        width, self.traitCollection)
+        stringByAppendingFormat:@"|safe%.1f",
+            LCUpdaterCardBottomInset(self.view)];
+    if ([fittingKey isEqualToString:_fittingCacheKey]) {
+        return _fittingCacheTotal;
+    }
     CGFloat content = LCUpdaterStackFrameHeight(
         _contentStack, MAX(280, width - 32));
-    return 12 + content + 12 + LCScaledValue(48) + 12 +
-        LCUpdaterCardBottomInset(self.view);
+    CGFloat total = 12 + content + 12 + LCScaledValue(48) +
+        12 + LCUpdaterCardBottomInset(self.view);
+    _fittingCacheKey = fittingKey;
+    _fittingCacheTotal = total;
+    return total;
 }
 - (void)editorFieldEditingBegan:(UITextField *)field {
     _focusedField = field;

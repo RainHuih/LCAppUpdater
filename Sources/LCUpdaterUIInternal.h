@@ -243,7 +243,6 @@ UIButton *LCMakePillButton(NSString *title, LCPillStyle style);
 UIButton *LCMakeSizedPill(NSString *title, LCPillStyle style, CGFloat width, CGFloat height, CGFloat radius);
 UIButton *LCMakeCTAButton(NSString *title);
 void LCStyleTypeBadge(UILabel *badge, BOOL github);
-UIButton *LCMakeAdaptivePillButton(NSString *title, LCPillStyle style);
 /// Header cards sit at a 20pt inset; insetGrouped sections default
 /// to 16 and look wider than the card above them. Narrow the
 /// sections to the card (Hui: align narrow, not wide) — section
@@ -305,14 +304,22 @@ void LCUpdaterLogDetentResolve(NSString *name, CGFloat height, CGFloat maximum);
 /// safe-area inset.
 CGFloat LCUpdaterCardBottomInset(UIView *view);
 /// Detent-height defense: a measured height that is
-/// non-finite, non-positive or absurd (>10000, e.g. the
-/// FLT_MAX UIStackViewSpacingUseDefault sentinel leaking
-/// into a total) falls back instead of clamping to the
-/// maximum detent (full-screen card). Legit long content
-/// still clamps to the maximum at the resolver.
+/// non-finite, non-positive or astronomical (>1e6, e.g.
+/// the FLT_MAX UIStackViewSpacingUseDefault sentinel
+/// leaking into a total) falls back. A legit long-content
+/// measure above 10000 clamps to 10000 instead of being
+/// zeroed (route-D r2 M1); the resolver's MIN(maximum)
+/// caps it on screen.
 CGFloat LCUpdaterSanitizedCardHeight(CGFloat height,
                                     CGFloat fallback);
 NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view);
+/// Content key for card fitting caches: width + Dynamic
+/// Type category + label/button text hashes, font sizes
+/// and hidden flags under the roots. Shared so every card
+/// (incl. SourceEditor, route-D r2 m5) keys alike.
+NSString *LCUpdaterFittingCacheKey(NSArray *roots,
+                                   CGFloat width,
+                                   UITraitCollection *traits);
 void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
                          CGFloat content, UIView *view);
 void LCSizeTableHeader(UITableView * _Nullable tableView, UIView * _Nullable header);
@@ -401,7 +408,6 @@ void LCUpdaterRefreshToastBottomConstant(void);
 /// batch bar owns the same spot.
 extern NSString *const
     LCUpdaterTweaksBatchBarVisibilityDidChangeNotification;
-UIButton *LCUpdaterMakePlusButton(NSString *label);
 /// Plus button sized/styled to sit inside LCUpdaterGroupedIconCapsule.
 UIButton *LCUpdaterMakeGroupedPlusButton(NSString *label);
 UIView *LCUpdaterFlexibleSpacer(void);

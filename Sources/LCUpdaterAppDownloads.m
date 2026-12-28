@@ -8240,7 +8240,35 @@ didReceiveResponse:(NSURLResponse *)response
             ? 0 : MIN(restoredReceived, receivedCap);
         LCUpdaterArchiveIdentity *identity = [self identityForDownload:download];
         NSString *computedKey = [self provenanceKeyForIdentity:identity];
-        if (!identity.isValid || ![computedKey isEqualToString:mapKey]) {
+        // Local-import records persisted before the content-
+        // only identity (route-A r2 M1) carry a file-name-
+        // bound provenance key: rekey them to the computed
+        // content key instead of dropping the record and
+        // deleting its staged/resume file. A second record
+        // already claiming the computed key wins; this one
+        // is a duplicate of the same bytes and drops.
+        BOOL localImportRecord = identity.isValid &&
+            LCUpdaterIsLocalImportSourceKey(download.sourceKey) &&
+            [identity.canonicalSourceURL
+                hasPrefix:@"file:///local-import/"] &&
+            [identity.canonicalSourceURL
+                isEqualToString:identity.canonicalDownloadURL];
+        NSString *effectiveKey = mapKey;
+        if (identity.isValid &&
+            ![computedKey isEqualToString:mapKey] &&
+            localImportRecord && computedKey.length &&
+            !cleaned[computedKey] && !_byURL[computedKey]) {
+            effectiveKey = computedKey;
+            changed = YES;
+        }
+        if (localImportRecord) {
+            download.canonicalSourceURL =
+                identity.canonicalSourceURL;
+            download.canonicalDownloadURL =
+                identity.canonicalDownloadURL;
+        }
+        if (!identity.isValid ||
+            ![computedKey isEqualToString:effectiveKey]) {
             if (isStaged) {
                 LCUpdaterRemoveContainedRegularFile(
                     stagedPath, [self archiveDirectory], nil);
@@ -8354,8 +8382,8 @@ didReceiveResponse:(NSURLResponse *)response
         }
         [claimedFileNames addObject:fileName];
         [_downloads addObject:download];
-        download.provenanceKey = mapKey;
-        _byURL[mapKey] = download;
+        download.provenanceKey = effectiveKey;
+        _byURL[effectiveKey] = download;
         NSMutableDictionary *sanitized = [@{
             @"file": fileName,
             @"appName": download.appName ?: @"",
@@ -8363,9 +8391,9 @@ didReceiveResponse:(NSURLResponse *)response
             @"bundleIdentifier": download.bundleIdentifier ?: @"",
             @"declaredBundleIdentifier":
                 download.declaredBundleIdentifier ?: [NSNull null],
-            @"sourceURL": canonicalSource,
-            @"canonicalSourceURL": canonicalSource,
-            @"canonicalDownloadURL": canonicalDownload,
+            @"sourceURL": download.canonicalSourceURL ?: canonicalSource,
+            @"canonicalSourceURL": download.canonicalSourceURL ?: canonicalSource,
+            @"canonicalDownloadURL": download.canonicalDownloadURL ?: canonicalDownload,
             @"downloadScheme": identity.downloadScheme ?: @"",
             @"sourceIsGitHub": @(download.sourceIsGitHub),
             @"sourceName": download.sourceName ?: @"",
@@ -8381,7 +8409,7 @@ didReceiveResponse:(NSURLResponse *)response
         if (sanitizedStaged) {
             sanitized[@"staged"] = sanitizedStaged;
         }
-        cleaned[mapKey] = sanitized;
+        cleaned[effectiveKey] = sanitized;
         if (![sanitized isEqualToDictionary:d]) {
             changed = YES;
         }

@@ -1340,6 +1340,51 @@ static NSString *LCUpdaterArchiveSanitizedComponent(NSString *value) {
     return out.length ? out : @"App";
 }
 
+/// Local-import content identity: canonical
+/// file:///local-import/<sha256> (the pre-r2 form carried a
+/// trailing /<file name>). Returns the name-free canonical
+/// form, or nil for any other URL. A renamed copy of the
+/// same IPA must land in the same slot (route-A r2 M1), so
+/// identity creation, the digest/slot and record comparison
+/// all normalize through here; appName/version stay in the
+/// record as display facts only.
+static NSString *LCUpdaterLocalImportCanonicalKey(
+    NSString *canonical) {
+    NSString *prefix = @"file:///local-import/";
+    if (![canonical isKindOfClass:[NSString class]] ||
+        ![canonical hasPrefix:prefix] ||
+        canonical.length < prefix.length + 64) {
+        return nil;
+    }
+    NSString *hash = [canonical substringWithRange:
+        NSMakeRange(prefix.length, 64)];
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"0123456789abcdef"];
+    if ([hash rangeOfCharacterFromSet:hex.invertedSet]
+            .location != NSNotFound) {
+        return nil;
+    }
+    NSString *rest = [canonical
+        substringFromIndex:prefix.length + 64];
+    if (rest.length && ![rest hasPrefix:@"/"]) {
+        return nil;
+    }
+    return [prefix stringByAppendingString:hash];
+}
+
+/// YES only when BOTH canonical URLs are the same local-
+/// import content identity (the import flow stamps the
+/// identity URL as source and download alike).
+static BOOL LCUpdaterIsLocalImportCanonicalPair(
+    NSString *canonicalSource, NSString *canonicalDownload) {
+    NSString *key =
+        LCUpdaterLocalImportCanonicalKey(canonicalSource);
+    return key.length &&
+        [key isEqualToString:
+            LCUpdaterLocalImportCanonicalKey(canonicalDownload)];
+}
+
 @interface LCUpdaterArchiveIdentity ()
 @property (nonatomic, assign, readwrite) BOOL valid;
 @end
@@ -1359,6 +1404,17 @@ static NSString *LCUpdaterArchiveSanitizedComponent(NSString *value) {
         ? version : @"";
     identity.canonicalSourceURL = LCUpdaterCanonicalArchiveURLString(sourceURL) ?: @"";
     identity.canonicalDownloadURL = LCUpdaterCanonicalArchiveURLString(downloadURL) ?: @"";
+    // Strip the legacy /<file name> tail from a local-import
+    // identity (persisted resume records still carry it) so
+    // old and new spellings share one slot/digest.
+    if (LCUpdaterIsLocalImportCanonicalPair(
+            identity.canonicalSourceURL,
+            identity.canonicalDownloadURL)) {
+        NSString *key = LCUpdaterLocalImportCanonicalKey(
+            identity.canonicalSourceURL);
+        identity.canonicalSourceURL = key;
+        identity.canonicalDownloadURL = key;
+    }
     NSString *scheme = downloadScheme.lowercaseString ?: @"";
     if ([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
         [scheme isEqualToString:@"file"]) {
@@ -1411,9 +1467,19 @@ static NSString *LCUpdaterArchiveSanitizedComponent(NSString *value) {
     if (!self.valid) {
         return nil;
     }
-    NSArray<NSString *> *parts = @[self.appName, self.bundleIdentifier ?: @"", self.version,
-                                   self.canonicalSourceURL, self.canonicalDownloadURL,
-                                   self.downloadScheme];
+    // Local import: appName/version are file-name-derived
+    // placeholders, so they must not split the slot on
+    // rename — the content hash in the canonical URL is
+    // the whole identity (route-A r2 M1).
+    BOOL localImport = LCUpdaterIsLocalImportCanonicalPair(
+        self.canonicalSourceURL, self.canonicalDownloadURL);
+    NSArray<NSString *> *parts = localImport
+        ? @[@"local-import", @"", @"local",
+            self.canonicalSourceURL, self.canonicalDownloadURL,
+            self.downloadScheme]
+        : @[self.appName, self.bundleIdentifier ?: @"", self.version,
+            self.canonicalSourceURL, self.canonicalDownloadURL,
+            self.downloadScheme];
     NSMutableData *data = [NSMutableData data];
     for (NSString *part in parts) {
         NSData *bytes = [part dataUsingEncoding:NSUTF8StringEncoding];
@@ -1441,8 +1507,14 @@ static NSString *LCUpdaterArchiveSanitizedComponent(NSString *value) {
     if (!digest.length) {
         return nil;
     }
-    NSString *app = LCUpdaterArchiveSanitizedComponent(self.appName);
-    NSString *version = LCUpdaterArchiveSanitizedComponent(self.version);
+    // Local-import slot name is name-free like its digest:
+    // a renamed re-import resolves to this same file.
+    BOOL localImport = LCUpdaterIsLocalImportCanonicalPair(
+        self.canonicalSourceURL, self.canonicalDownloadURL);
+    NSString *app = LCUpdaterArchiveSanitizedComponent(
+        localImport ? @"LocalImport" : self.appName);
+    NSString *version = LCUpdaterArchiveSanitizedComponent(
+        localImport ? @"local" : self.version);
     return [NSString stringWithFormat:@"origin_%@_%@_%@.ipa", app, version, digest];
 }
 - (BOOL)isValid {
@@ -1696,13 +1768,28 @@ LCUpdaterCompareArchiveRecord(id rawRecord,
     if (!record) {
         return LCUpdaterArchiveProvenanceMatchMalformed;
     }
-    if (![record.appName isEqualToString:expectedIdentity.appName] ||
-        ![record.version isEqualToString:expectedIdentity.version] ||
-        ![(record.bundleIdentifier ?: @"") isEqualToString:(expectedIdentity.bundleIdentifier ?: @"")]) {
+    // Local import: the record's appName/version are the
+    // first pick's file-name placeholders and its canonical
+    // URLs may carry the legacy /<file name> tail. Neither
+    // may reject a renamed re-import of the same bytes —
+    // content identity (normalized canonical pair) decides.
+    BOOL localImport = LCUpdaterIsLocalImportCanonicalPair(
+        expectedIdentity.canonicalSourceURL,
+        expectedIdentity.canonicalDownloadURL);
+    if (!localImport &&
+        (![record.appName isEqualToString:expectedIdentity.appName] ||
+         ![record.version isEqualToString:expectedIdentity.version] ||
+         ![(record.bundleIdentifier ?: @"") isEqualToString:(expectedIdentity.bundleIdentifier ?: @"")])) {
         return LCUpdaterArchiveProvenanceMatchTupleMismatch;
     }
-    if (![record.canonicalSourceURL isEqualToString:expectedIdentity.canonicalSourceURL] ||
-        ![record.canonicalDownloadURL isEqualToString:expectedIdentity.canonicalDownloadURL] ||
+    NSString *recordSource = localImport
+        ? LCUpdaterLocalImportCanonicalKey(record.canonicalSourceURL)
+        : record.canonicalSourceURL;
+    NSString *recordDownload = localImport
+        ? LCUpdaterLocalImportCanonicalKey(record.canonicalDownloadURL)
+        : record.canonicalDownloadURL;
+    if (![recordSource isEqualToString:expectedIdentity.canonicalSourceURL] ||
+        ![recordDownload isEqualToString:expectedIdentity.canonicalDownloadURL] ||
         ![record.downloadScheme isEqualToString:expectedIdentity.downloadScheme]) {
         return LCUpdaterArchiveProvenanceMatchOriginMismatch;
     }

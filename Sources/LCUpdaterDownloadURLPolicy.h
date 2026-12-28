@@ -260,12 +260,13 @@ FOUNDATION_EXPORT BOOL LCUpdaterIsUndeclaredIPASourceKey(
     NSString * _Nullable sourceKey);
 
 /// Stable provenance identity URL for a local import:
-/// file:///local-import/<sha256>/<file name>. The picked
-/// file's own path is a one-off Inbox copy (different every
-/// pick), so the slot identity keys on content instead —
-/// re-importing the same file reuses its archive slot.
-/// nil unless the hash is 64 lowercase hex chars and the
-/// file name ends .ipa/.tipa.
+/// file:///local-import/<sha256>. The picked file's own
+/// path is a one-off Inbox copy (different every pick) and
+/// its name changes on rename, so the slot identity keys
+/// on content alone — re-importing the same bytes under
+/// any name reuses its archive slot. nil unless the hash
+/// is 64 lowercase hex chars and the file name ends
+/// .ipa/.tipa (extension gate only; name not embedded).
 FOUNDATION_EXPORT NSURL * _Nullable LCUpdaterLocalImportIdentityURL(
     NSString * _Nullable fileName,
     NSString * _Nullable sha256Hex);

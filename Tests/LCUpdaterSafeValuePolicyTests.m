@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import <Foundation/Foundation.h>
+#include <math.h>
 #include <stdio.h>
 #import "LCUpdaterSafeValuePolicy.h"
 
@@ -48,6 +49,22 @@ int main(void) {
         CHECK(LCSafeNumber(@"") == nil, "safe number empty string");
         CHECK(LCSafeNumber(nil) == nil, "safe number nil");
         CHECK(LCSafeNumber(@[@3]) == nil, "safe number array rejected");
+        // Non-finite never passes (route-A r2 m1), from
+        // either an NSNumber or a numeric string.
+        CHECK(LCSafeNumber(@(INFINITY)) == nil,
+              "safe number +inf NSNumber rejected");
+        CHECK(LCSafeNumber(@(-INFINITY)) == nil,
+              "safe number -inf NSNumber rejected");
+        CHECK(LCSafeNumber(@(NAN)) == nil,
+              "safe number NaN NSNumber rejected");
+        CHECK(LCSafeNumber(@"inf") == nil,
+              "safe number inf string rejected");
+        CHECK(LCSafeNumber(@"nan") == nil,
+              "safe number nan string rejected");
+        CHECK(LCSafeNumber(@"1e999") == nil,
+              "safe number overflow string rejected");
+        CHECK([LCSafeNumber(@"1e308") doubleValue] > 0,
+              "safe number huge finite string passes");
 
         // LCSafeBool whitelist + fallback
         CHECK(LCSafeBool(@YES, NO) == YES, "safe bool number true");

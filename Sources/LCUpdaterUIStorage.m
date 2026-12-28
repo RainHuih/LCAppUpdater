@@ -319,9 +319,13 @@ static void LCUpdaterStorageDeleteItems(
     // (Hui video 2026-12-25).
     self.tableView.estimatedRowHeight = 62;
     LCApplyCardSectionInset(self.tableView);
-    // Room for the pinned Clean Selected bar (44 button +
-    // 8 top padding + 16 clearance above the bar, less the
-    // 24 the button sits into the safe area, see below).
+    // Room for the pinned Clean Selected bar (44 button,
+    // 8 top padding, button bottom 16 into the safe area —
+    // see installCleanBar). The 56 inset is settled
+    // geometry; the old comment's arithmetic did not match
+    // these constants (route-D r2 m2), so no derived
+    // formula is stated here — change the inset only with
+    // a device check, not by recomputing from this note.
     self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 56, 0);
     self.tableView.verticalScrollIndicatorInsets =
         UIEdgeInsetsMake(0, 0, 56, 0);

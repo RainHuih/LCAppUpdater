@@ -2,6 +2,7 @@
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 
 #import "LCUpdaterSafeValuePolicy.h"
+#import <math.h>
 
 NSString *LCSafeString(id value) {
     if ([value isKindOfClass:[NSString class]]) {
@@ -22,13 +23,19 @@ NSDictionary *LCSafeDictionary(id value) {
 }
 
 NSNumber *LCSafeNumber(id value) {
+    // Non-finite values never pass: a JSON 1e999 or an
+    // "inf"/"nan" string otherwise reached size/date/rate
+    // consumers as inf/NaN (route-A r2 m1). One gate here
+    // covers every caller.
     if ([value isKindOfClass:[NSNumber class]]) {
-        return (NSNumber *)value;
+        return isfinite([(NSNumber *)value doubleValue])
+            ? (NSNumber *)value : nil;
     }
     if ([value isKindOfClass:[NSString class]]) {
         NSScanner *scanner = [NSScanner scannerWithString:(NSString *)value];
         double d = 0;
-        if ([scanner scanDouble:&d] && scanner.atEnd) {
+        if ([scanner scanDouble:&d] && scanner.atEnd &&
+            isfinite(d)) {
             return @(d);
         }
     }
