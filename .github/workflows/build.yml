@@ -210,17 +210,27 @@ jobs:
               --repo RainHuih/LCAppUpdater-dev \
               --title "v$DEV" --notes "Private dev build $GITHUB_SHA" --prerelease
           fi
-          # Keep newest 10 exactly (route-E r2 m8): loop
-          # until a listing shows nothing past the newest
-          # 10, so a backlog over the 100-listing window
-          # still fully prunes. No exemption for the
-          # just-published version: re-running an old
-          # artifact must not leave an 11th release behind
-          # (the current build is newest in the normal
-          # path and survives on rank alone).
+          # Keep newest 10 by publishedAt. NOT createdAt:
+          # gh's createdAt does not track publish time for
+          # these releases (2026-12-28 incident: sort was
+          # effectively inverted, prune kept the oldest 10
+          # and deleted every new dev build). The
+          # just-published tag is exempt and asserted: if
+          # it ever lands in the stale list, abort prune
+          # instead of deleting the current build.
           while :; do
-            STALE=$(gh release list --repo RainHuih/LCAppUpdater-dev --limit 100 --json tagName,createdAt \
-              --jq 'sort_by(.createdAt) | reverse | .[10:][] | .tagName')
+            LIST=$(gh release list --repo RainHuih/LCAppUpdater-dev --limit 100 --order desc \
+              --json tagName,publishedAt \
+              --jq 'sort_by(.publishedAt) | reverse | .[] | .tagName')
+            echo "dev releases newest-first:"; echo "$LIST"
+            KEEP=$(echo "$LIST" | head -n 10)
+            STALE=$(echo "$LIST" | tail -n +11 | grep -vx "v$DEV" || true)
+            echo "keep:"; echo "$KEEP"
+            echo "prune:"; echo "$STALE"
+            if ! echo "$KEEP" | grep -qx "v$DEV"; then
+              echo "::error::just-published v$DEV not in newest 10, aborting prune" >&2
+              exit 1
+            fi
             [ -n "$STALE" ] || break
             DELETED=0
             for tag in $STALE; do
@@ -229,3 +239,5 @@ jobs:
             done
             [ "$DELETED" -eq 1 ] || break
           done
+          gh release view "v$DEV" --repo RainHuih/LCAppUpdater-dev >/dev/null
+          echo "published v$DEV verified present"
