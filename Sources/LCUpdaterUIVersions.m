@@ -184,6 +184,33 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     _betaBadgeLabel.layer.cornerRadius =
         MAX(8, _betaBadgeLabel.font.lineHeight / 2);
 }
+/// Expand/Translate are ~24pt tall text buttons inside
+/// nested stacks: the stacks' bounds clip hit testing
+/// before ExpandedHitButton's expanded pointInside can
+/// run, so the 44pt region never existed and taps just
+/// above/below the glyphs fell through to the cell.
+/// Route the expanded frame (visual size unchanged)
+/// here at the cell level, which hit-tests first.
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (!hit || hit == _actionButton ||
+        [hit isDescendantOfView:_actionButton]) {
+        return hit;
+    }
+    for (UIButton *button in @[_expandButton, _translateButton]) {
+        if (button.hidden || !button.enabled ||
+            !button.userInteractionEnabled) {
+            continue;
+        }
+        CGRect frame = [button convertRect:button.bounds toView:self];
+        CGRect expanded = CGRectInset(
+            LCUpdaterExpandedHitFrame(frame), -8, 0);
+        if (CGRectContainsPoint(expanded, point)) {
+            return button;
+        }
+    }
+    return hit;
+}
 - (void)handleAction {
     if (self.actionHandler) {
         LCUpdaterLightHaptic();
@@ -1003,6 +1030,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 /// controller. view.window alone is set throughout the push
 /// transition, which is exactly when reloads crashed.
 - (BOOL)coalescedReloadCanRun {
+    return [self coalescedReloadCanRunAllowingTracking:NO];
+}
+/// Manual Expand/Collapse taps land while the scroll view
+/// is still tracking the touch that tapped, so the plain
+/// gate deferred every manual toggle to the 0.4s flush
+/// poll: the tap looked dead and a second tap toggled
+/// back. A stationary tracking touch (not dragging /
+/// decelerating) is safe to reload under; every other
+/// blocker still applies.
+- (BOOL)coalescedReloadCanRunAllowingTracking:(BOOL)allowTracking {
     // Beyond appeared/no-transition: no modal covering the
     // page (reload under a sheet re-lays-out behind it and can
     // fight its dismissal), app active (no table surgery while
@@ -1016,7 +1053,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
         !LCUpdaterHostTransitionCoordinator(self) &&
         !self.tableView.isDragging &&
         !self.tableView.isDecelerating &&
-        !self.tableView.isTracking &&
+        (allowTracking || !self.tableView.isTracking) &&
         !_rowAnimationInFlight;
 }
 /// Mark reload work dirty and schedule the single flush.
@@ -1206,8 +1243,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
             // stays dirty; viewDidAppear, the transition
             // hook below, or fresh dirty work re-arms it.
             _flushPollCount++;
-            NSTimeInterval pollDelay =
-                _flushPollCount <= 25 ? 0.4 : 2.0;
+            // Tracking-only block (the tap that dirtied the
+            // work is still down): retry almost immediately
+            // instead of the 0.4s poll, or manual toggles
+            // through the coalesced path feel dead.
+            BOOL trackingOnly =
+                [self coalescedReloadCanRunAllowingTracking:YES];
+            NSTimeInterval pollDelay = trackingOnly ? 0.05
+                : (_flushPollCount <= 25 ? 0.4 : 2.0);
             __weak typeof(self) weakRetry = self;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(pollDelay * NSEC_PER_SEC)),
@@ -4362,7 +4405,7 @@ typedef struct {
         [self scheduleCoalescedReloadData:YES header:YES];
         return;
     }
-    if (![self coalescedReloadCanRun]) {
+    if (![self coalescedReloadCanRunAllowingTracking:animated]) {
         // Defer as row work, not a full reload: the flush
         // re-checks counts when it can run and escalates
         // only on a real mismatch.
