@@ -412,6 +412,7 @@ typedef NS_ENUM(NSInteger, LCUpdaterVersionsSectionKind) {
 
 @interface LCUpdaterVersionsViewController ()
     <UITableViewDataSourcePrefetching>
+- (LCUpdaterVersionsSectionKind)sectionKindAtIndex:(NSInteger)section;
 @end
 
 @implementation LCUpdaterVersionsViewController {
@@ -2760,8 +2761,10 @@ typedef struct {
     // section too high, at the 48pt Copy header row
     // (ExpandDiag: reloadRows section=0, version rows in
     // section=1).
-    NSInteger sections = [self numberOfSectionsInTableView:nil];
-    for (NSInteger section = 0; section < sections; section++) {
+    // Versions always precedes Description (the fallback
+    // kind), so the scan terminates at the Versions
+    // section without needing the section count.
+    for (NSInteger section = 0; section < 8; section++) {
         if ([self sectionKindAtIndex:section] ==
             LCUpdaterVersionsSectionVersions) {
             return section;
