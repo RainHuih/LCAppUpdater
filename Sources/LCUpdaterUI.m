@@ -152,6 +152,33 @@ NSString *LCUpdaterEntryModeLabel(LCUpdaterEntryMode mode) {
 }
 @end
 
+CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
+    CGFloat total = 0;
+    UIView *previous = nil;
+    for (UIView *row in stack.arrangedSubviews) {
+        if (row.hidden) { continue; }
+        if (previous) {
+            total += [stack customSpacingAfterView:previous];
+        }
+        CGFloat rowHeight;
+        if ([row isKindOfClass:[UITextView class]] &&
+            CGRectGetHeight(row.bounds) > 0) {
+            // Scrollable notes: height is constraint-driven;
+            // fitting returns the full text height instead.
+            rowHeight = CGRectGetHeight(row.bounds);
+        } else {
+            rowHeight = ceil([row systemLayoutSizeFittingSize:
+                CGSizeMake(width, UILayoutFittingCompressedSize.height)
+                withHorizontalFittingPriority:UILayoutPriorityRequired
+                verticalFittingPriority:UILayoutPriorityFittingSizeLevel]
+                .height);
+        }
+        total += rowHeight;
+        previous = row;
+    }
+    return total;
+}
+
 /// Content key for the card fitting caches below: width
 /// + Dynamic Type category + every label/button text
 /// (length+hash, never the full string), font size and
@@ -559,10 +586,8 @@ static NSString *LCUpdaterFittingCacheKey(
     // Scroll view has no intrinsic height: measure the content
     // stack directly so long messages size the card (and scroll
     // only when the detent caps it).
-    CGSize fitting = [_contentStack systemLayoutSizeFittingSize:
-        CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
-        withHorizontalFittingPriority:UILayoutPriorityRequired
-        verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat contentHeight = LCUpdaterStackContentHeight(
+        _contentStack, width - 32);
     CGFloat buttonHeight = LCScaledValue(48);
     CGFloat buttonsHeight = _buttons.count <= 2 ? buttonHeight
         : _buttons.count * buttonHeight + (_buttons.count - 1) * 8;
@@ -586,7 +611,7 @@ static NSString *LCUpdaterFittingCacheKey(
     // safe-area bottom; no extra grabber allowance (the
     // 20/14/12 padding stack left visible blank, Hui
     // 2026-12-28).
-    CGFloat total = 16 + ceil(fitting.height) + 16 + buttonsHeight +
+    CGFloat total = 16 + contentHeight + 16 + buttonsHeight +
         16 + self.view.safeAreaInsets.bottom;
     _fittingCacheKey = fittingKey;
     _fittingCacheTotal = total;
@@ -6611,12 +6636,8 @@ void LCDismissAndInstall(UIViewController *from, NSURL *url,
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
     } else {
-        CGSize fitting = [_stack systemLayoutSizeFittingSize:
-            CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
-            withHorizontalFittingPriority:UILayoutPriorityRequired
-            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-        total = 16 + ceil(fitting.height) + 16 +
-            self.view.safeAreaInsets.bottom;
+        total = 16 + LCUpdaterStackContentHeight(_stack, width - 32) +
+            16 + self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;
     }
@@ -7365,11 +7386,8 @@ void LCUpdaterConfirmEnableDespiteConflicts(
         if ([fittingKey isEqualToString:_fittingCacheKey]) {
             total = _fittingCacheTotal;
         } else {
-            CGSize fitting = [_stack systemLayoutSizeFittingSize:
-                CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
-                withHorizontalFittingPriority:UILayoutPriorityRequired
-                verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-            total = MIN(16 + ceil(fitting.height) + 16 +
+            total = MIN(16 + LCUpdaterStackContentHeight(
+                                _stack, width - 32) + 16 +
                             self.view.safeAreaInsets.bottom,
                         LCScaledValue(260) +
                             self.view.safeAreaInsets.bottom);

@@ -651,10 +651,8 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         // again), so the detent came out far taller than
         // the content and the pinned stack stretched its
         // rows into huge gaps (Hui 2026-12-28 screenshot).
-        CGSize fitting = [_stack systemLayoutSizeFittingSize:
-            CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
-            withHorizontalFittingPriority:UILayoutPriorityRequired
-            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        CGFloat stackHeight = LCUpdaterStackContentHeight(
+            _stack, width - 32);
         CGFloat buttonsHeight = LCScaledValue(48);
         if (_buttons) {
             CGSize buttonsFitting = [_buttons
@@ -668,7 +666,7 @@ NSAttributedString *LCUpdaterConfirmNotesText(NSString *rawNotes);
         }
         // 16 top + stack + 16 gap + buttons + 16 bottom +
         // safe-area bottom (buttons anchor to it).
-        total = 16 + ceil(fitting.height) + 16 + buttonsHeight +
+        total = 16 + stackHeight + 16 + buttonsHeight +
             16 + self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;
         _fittingCacheTotal = total;

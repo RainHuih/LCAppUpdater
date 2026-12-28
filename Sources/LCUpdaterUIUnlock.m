@@ -281,13 +281,11 @@
     if ([fittingKey isEqualToString:_fittingCacheKey]) {
         total = _fittingCacheTotal;
     } else {
-        CGSize fitting = [_stack systemLayoutSizeFittingSize:
-            CGSizeMake(width - 32, UILayoutFittingCompressedSize.height)
-            withHorizontalFittingPriority:UILayoutPriorityRequired
-            verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+        CGFloat stackHeight = LCUpdaterStackContentHeight(
+            _stack, width - 32);
         // 16 top + stack + 16 gap + 48 buttons + 16 bottom +
         // safe-area bottom (no grabber allowance).
-        total = ceil(fitting.height) + 16 + 16 +
+        total = stackHeight + 16 + 16 +
             LCScaledValue(48) + 16 +
             self.view.safeAreaInsets.bottom;
         _fittingCacheKey = fittingKey;

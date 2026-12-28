@@ -259,6 +259,14 @@ UIFont *LCScaledMono(CGFloat size, UIFontWeight weight);
 /// (UIFontMetrics, clamped 0.75x-2x so AX sizes grow without the
 /// sheet exploding). NOT for Hui's fixed pill/badge dimensions.
 CGFloat LCScaledValue(CGFloat value);
+/// Content height of a vertical card stack, summed row by
+/// row. Fitting the stack itself (systemLayoutSizeFittingSize)
+/// inflates: Fill distribution plus the stack's external
+/// top/bottom constraints in a taller sheet stretch the
+/// fitted height to the sheet, so the detent stayed tall
+/// with a large blank under the buttons (Hui 2026-12-28
+/// download card). Rows are measured individually instead.
+CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width);
 void LCSizeTableHeader(UITableView * _Nullable tableView, UIView * _Nullable header);
 UIBarButtonItem *LCSymbolBarItem(NSString *symbol, NSString * _Nullable fallbackTitle, id _Nullable target, SEL action);
 BOOL LCUpdaterBeginWaitingOperation(NSString *key, id _Nullable alert);
