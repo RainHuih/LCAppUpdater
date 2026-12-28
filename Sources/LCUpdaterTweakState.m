@@ -117,6 +117,26 @@ NSString *LCUpdaterRegistryKeyForPath(NSDictionary *registry,
     return match;
 }
 
+BOOL LCUpdaterDeleteRegistryPathVariants(
+        NSMutableDictionary *registry, NSString *relativePath) {
+    if (![registry isKindOfClass:[NSMutableDictionary class]] ||
+        !relativePath.length) {
+        return NO;
+    }
+    NSString *targetKey = LCTweakStateNameKey(relativePath);
+    BOOL changed = NO;
+    for (id existing in registry.allKeys) {
+        if ([existing isKindOfClass:[NSString class]] &&
+            ![existing isEqualToString:relativePath] &&
+            [LCTweakStateNameKey((NSString *)existing)
+                isEqualToString:targetKey]) {
+            [registry removeObjectForKey:existing];
+            changed = YES;
+        }
+    }
+    return changed;
+}
+
 static NSString *LCTweakStateBasenameKey(NSString *path) {
     NSString *name = path.lastPathComponent ?: @"";
     if ([name.lowercaseString hasSuffix:@".disabled"]) {

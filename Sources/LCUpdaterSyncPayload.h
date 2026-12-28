@@ -521,4 +521,12 @@ NSDictionary<NSString *, id> *LCUpdaterSyncKnownFieldsValue(
     NSDictionary<NSString *, id> *_Nullable value,
     NSArray<NSString *> *_Nullable knownProviders);
 
+
+/// YES when a stored/returned Gist id is safe to interpolate
+/// into an API path: 1-64 chars of [A-Za-z0-9_-] only. A
+/// crafted id (slash, dot-dot, whitespace, query) must never
+/// reach request construction. Moved out of the GistSync
+/// engine so the gate has host tests (route-E r2 M4).
+BOOL LCUpdaterSyncGistIDValid(NSString * _Nullable gistID);
+
 NS_ASSUME_NONNULL_END

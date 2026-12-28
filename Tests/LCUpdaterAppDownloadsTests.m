@@ -27,10 +27,90 @@ static int failures = 0;
 /// collapse to one space (re-indenting or re-wrapping a
 /// guard does not break its anchor, and a negative anchor
 /// still matches the forbidden shape at any indent).
-/// String-literal contents are preserved verbatim, and
-/// adjacent @"a" @"b" literals merge, so a needle may
-/// quote a log/localization string split across lines.
-static NSString *NormalizedCode(NSString *src) {
+/// Route-E r2 M5: string/char literal contents are
+/// replaced by @"<str>" / '<chr>' placeholders, so needle
+/// text quoted inside a log string cannot fake a guard,
+/// and #if 0 branches are dropped before scanning. The
+/// few needles that genuinely assert a literal's content
+/// (a defaults key, a host suffix) opt in explicitly via
+/// ReadSourceLiteral + ContainsLiteral, where adjacent
+/// @"a" @"b" literals merge as before.
+
+/// Drop provably-dead preprocessor branches (#if 0 and its
+/// #elif/#else complement logic) before normalizing, so a
+/// guard quoted inside #if 0 cannot fake an anchor
+/// (route-E r2 M5). Unknown conditions keep every branch:
+/// the reader cannot evaluate them, and hiding live code
+/// would break real anchors.
+static NSString *StripDeadCode(NSString *src) {
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    // Frame: parentActive, knownTaken, active (packed bits).
+    NSMutableArray<NSNumber *> *stack = [NSMutableArray array];
+    BOOL active = YES;
+    for (NSString *line in
+         [src componentsSeparatedByString:@"\n"]) {
+        NSString *trimmed = [line
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceCharacterSet]];
+        BOOL isIf = [trimmed hasPrefix:@"#if "] ||
+            [trimmed hasPrefix:@"#ifdef "] ||
+            [trimmed hasPrefix:@"#ifndef "] ||
+            [trimmed isEqualToString:@"#if"];
+        BOOL isElif = [trimmed hasPrefix:@"#elif "];
+        BOOL isElse = [trimmed hasPrefix:@"#else"];
+        BOOL isEndif = [trimmed hasPrefix:@"#endif"];
+        if (!isIf && !isElif && !isElse && !isEndif) {
+            if (active) { [kept addObject:line]; }
+            continue;
+        }
+        NSString *expr = @"";
+        NSRange space = [trimmed rangeOfString:@" "];
+        if (space.location != NSNotFound) {
+            expr = [[trimmed substringFromIndex:space.location + 1]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceCharacterSet]];
+        }
+        BOOL knownFalse = [expr isEqualToString:@"0"] ||
+            [expr isEqualToString:@"(0)"] ||
+            [expr isEqualToString:@"false"];
+        BOOL knownTrue = [expr isEqualToString:@"1"] ||
+            [expr isEqualToString:@"(1)"] ||
+            [expr isEqualToString:@"true"];
+        if (isIf) {
+            BOOL parent = active;
+            BOOL branch = parent && !knownFalse;
+            NSInteger frame = (parent ? 4 : 0) |
+                ((parent && knownTrue) ? 2 : 0) |
+                (branch ? 1 : 0);
+            [stack addObject:@(frame)];
+            active = branch;
+        } else if (isElif || isElse) {
+            if (!stack.count) { continue; }
+            NSInteger frame = stack.lastObject.integerValue;
+            BOOL parent = (frame & 4) != 0;
+            BOOL knownTaken = (frame & 2) != 0;
+            BOOL branch = parent && !knownTaken &&
+                (isElse || !knownFalse);
+            if (branch && (isElse || knownTrue)) {
+                knownTaken = YES;
+            }
+            frame = (parent ? 4 : 0) |
+                (knownTaken ? 2 : 0) | (branch ? 1 : 0);
+            stack[stack.count - 1] = @(frame);
+            active = branch;
+        } else { // #endif
+            if (!stack.count) { continue; }
+            NSInteger frame = stack.lastObject.integerValue;
+            [stack removeLastObject];
+            active = (frame & 4) != 0;
+        }
+    }
+    return [kept componentsJoinedByString:@"\n"];
+}
+
+static NSString *NormalizedCodeMode(NSString *src,
+                                    BOOL keepLiterals) {
+    src = StripDeadCode(src);
     NSMutableString *out = [NSMutableString string];
     NSUInteger n = src.length;
     NSUInteger i = 0;
@@ -69,9 +149,13 @@ static NSString *NormalizedCode(NSString *src) {
                 if (d == '"') { break; }
                 j++;
             }
-            NSString *body = [src substringWithRange:
-                NSMakeRange(start, j - start)];
-            if (atString && lastWasAtString && out.length &&
+            NSString *body = keepLiterals
+                ? [src substringWithRange:
+                      NSMakeRange(start, j - start)]
+                : @"<str>";
+            if (!keepLiterals && atString && lastWasAtString) {
+                // Adjacent literals are one placeholder.
+            } else if (atString && lastWasAtString && out.length &&
                 [out characterAtIndex:out.length - 1] == '"') {
                 // Adjacent literal: splice into the previous
                 // one instead of emitting @"a" @"b".
@@ -103,8 +187,10 @@ static NSString *NormalizedCode(NSString *src) {
             if (pendingSpace && out.length) {
                 [out appendString:@" "];
             }
-            [out appendString:[src substringWithRange:
-                NSMakeRange(i, j + 1 - i)]];
+            [out appendString:keepLiterals
+                ? [src substringWithRange:
+                      NSMakeRange(i, j + 1 - i)]
+                : @"'<chr>'"];
             pendingSpace = NO;
             lastWasAtString = NO;
             i = j + 1;
@@ -121,10 +207,25 @@ static NSString *NormalizedCode(NSString *src) {
     return out;
 }
 
+static NSString *NormalizedCode(NSString *src) {
+    return NormalizedCodeMode(src, NO);
+}
+
+/// Explicit opt-in for needles asserting literal content.
+static NSString *NormalizedCodeLiteral(NSString *src) {
+    return NormalizedCodeMode(src, YES);
+}
+
 /// Needles get the same whitespace treatment as the code
 /// they search (literal contents in needles use single
 /// spaces, as in the sources).
-static NSString *NormalizedNeedle(NSString *needle) {
+static NSString *NormalizedNeedleMode(NSString *needle,
+                                      BOOL keepLiterals) {
+    if (!keepLiterals) {
+        // Placeholder mode: a needle quoting @"https" must
+        // match the @"<str>" placeholder in normalized code.
+        return NormalizedCodeMode(needle, NO);
+    }
     NSArray<NSString *> *parts = [needle
         componentsSeparatedByCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -133,6 +234,10 @@ static NSString *NormalizedNeedle(NSString *needle) {
         if (part.length) { [kept addObject:part]; }
     }
     return [kept componentsJoinedByString:@" "];
+}
+
+static NSString *NormalizedNeedle(NSString *needle) {
+    return NormalizedNeedleMode(needle, NO);
 }
 
 static NSString *ReadSource(NSString *name) {
@@ -149,9 +254,56 @@ static NSString *ReadSource(NSString *name) {
     return @"";
 }
 
+/// Same file, literal contents kept. Only for needles
+/// explicitly marked ContainsLiteral (route-E r2 M5).
+static NSString *ReadSourceLiteral(NSString *name) {
+    for (NSString *prefix in @[@"Sources/", @"../Sources/",
+                               @"../../Sources/"]) {
+        NSString *path = [prefix stringByAppendingString:name];
+        NSString *text = [NSString stringWithContentsOfFile:path
+                                                   encoding:NSUTF8StringEncoding
+                                                      error:nil];
+        if (text.length) {
+            return NormalizedCodeLiteral(text);
+        }
+    }
+    return @"";
+}
+
 static BOOL Contains(NSString *text, NSString *needle) {
     return [text rangeOfString:NormalizedNeedle(needle)]
                .location != NSNotFound;
+}
+
+/// Contains for ReadSourceLiteral text: the needle asserts
+/// a string literal's content. Every use is a deliberate
+/// opt-in; plain Contains needles cannot be faked by a log
+/// string (route-E r2 M5).
+static BOOL ContainsLiteral(NSString *text, NSString *needle) {
+    return [text rangeOfString:NormalizedNeedleMode(needle, YES)]
+               .location != NSNotFound;
+}
+
+/// Ordered/Slice for ReadSourceLiteral text (explicit
+/// literal-content opt-in, same rule as ContainsLiteral).
+static BOOL __attribute__((unused)) OrderedLiteral(NSString *text, NSString *first,
+                           NSString *second) {
+    NSRange a = [text rangeOfString:NormalizedNeedleMode(first, YES)];
+    NSRange b = [text rangeOfString:NormalizedNeedleMode(second, YES)];
+    return a.location != NSNotFound && b.location != NSNotFound &&
+        a.location < b.location;
+}
+
+static NSString * __attribute__((unused)) SliceLiteral(NSString *text, NSString *start,
+                              NSString *end) {
+    NSRange a = [text rangeOfString:NormalizedNeedleMode(start, YES)];
+    if (a.location == NSNotFound) { return @""; }
+    NSRange rest = NSMakeRange(a.location, text.length - a.location);
+    NSRange b = [text rangeOfString:NormalizedNeedleMode(end, YES)
+                                options:0 range:rest];
+    if (b.location == NSNotFound) { return @""; }
+    return [text substringWithRange:
+        NSMakeRange(a.location, b.location - a.location)];
 }
 
 /// YES when `first` occurs before `second` in `text`.
@@ -187,13 +339,35 @@ int main(void) {
         CHECK(Contains(NormalizedCode(@"a  ==\n    b {"),
                        @"a == b {"),
               "E-M1 whitespace shape is normalized");
-        CHECK(Contains(NormalizedCode(
+        CHECK(Contains(NormalizedCodeLiteral(
                   @"x = @\"foo \" @\"bar\";"),
                   @"foo bar"),
-              "E-M1 adjacent literals merge");
+              "E-M1 adjacent literals merge (literal mode)");
+        CHECK(!Contains(NormalizedCode(
+                  @"log(@\"cached.host != host\");"),
+                  @"cached.host != host"),
+              "M5 log string cannot fake an anchor");
+        CHECK(Contains(NormalizedCode(
+                  @"log(@\"anything\");"),
+                  @"log(@\"<str>\")"),
+              "M5 literal placeholder keeps call shape");
+        CHECK(!Contains(NormalizedCode(
+                  @"#if 0\ncached.host != host\n#endif\nint x;"),
+                  @"cached.host != host"),
+              "M5 #if 0 cannot fake an anchor");
+        CHECK(Contains(NormalizedCode(
+                  @"#if 0\nint a;\n#else\ncached.host != host\n#endif"),
+                  @"cached.host != host"),
+              "M5 #else of #if 0 stays live");
 
         NSString *downloads = ReadSource(@"LCUpdaterAppDownloads.m");
         NSString *prune = ReadSource(@"LCUpdaterAppDownloadsPrune.m");
+        // Literal-content opt-ins (route-E r2 M5): only the
+        // ContainsLiteral needles below read these.
+        NSString *downloadsLiteral =
+            ReadSourceLiteral(@"LCUpdaterAppDownloads.m");
+        NSString *pruneLiteral =
+            ReadSourceLiteral(@"LCUpdaterAppDownloadsPrune.m");
         CHECK(downloads.length > 0, "AppDownloads source readable");
         CHECK(prune.length > 0, "AppDownloadsPrune source readable");
 
@@ -203,7 +377,7 @@ int main(void) {
         // (which deletes partial + resume record).
         CHECK(Contains(downloads, @"existing.remoteURL = request.remoteURL"),
               "attach adopts fresh remoteURL");
-        CHECK(Contains(downloads, @"partial kept"),
+        CHECK(ContainsLiteral(downloadsLiteral, @"partial kept"),
               "redaction guard keeps multi partial");
         CHECK(Ordered(downloads, @"download.multiPartialPath.length) {",
                       @"[self clearResumeDataForDownload:download]; "
@@ -213,10 +387,10 @@ int main(void) {
 
         // Journal sync: in-flight exemptions and restore
         // cleanup writes flush defaults like the other journals.
-        NSString *persistExemptions = Slice(downloads,
+        NSString *persistExemptions = SliceLiteral(downloadsLiteral,
             @"- (void)persistInFlightExemptionsOnQueue {",
             @"- (void)restoreInFlightExemptionsOnQueue {");
-        CHECK(Ordered(persistExemptions,
+        CHECK(OrderedLiteral(persistExemptions,
                       @"forKey:@\"LCAppUpdaterInFlightExemptions\"];",
                       @"[defaults synchronize];"),
               "in-flight exemptions synchronize");
@@ -265,7 +439,7 @@ int main(void) {
 
         // Orphan sweep covers every non-kept leaf (atomic temps
         // and legacy names), not just .resume/.multipart.
-        CHECK(!Contains(downloads, @"[name hasSuffix:@\".resume\"]"),
+        CHECK(!ContainsLiteral(downloadsLiteral, @"[name hasSuffix:@\".resume\"]"),
               "orphan sweep not suffix-limited");
         NSString *orphanSweep = Slice(downloads,
             @"- (void)sweepOrphanResumeFilesInDirectory:",
@@ -281,7 +455,7 @@ int main(void) {
         // Prune dead code stays removed.
         CHECK(!Contains(prune, @"(void)failed"),
               "other-cache dead failed counter removed");
-        CHECK(!Contains(prune, @"#import \"LCUpdaterMachO.h\""),
+        CHECK(!ContainsLiteral(pruneLiteral, @"#import \"LCUpdaterMachO.h\""),
               "prune unused imports removed");
         // --- Cached/async/pin/writeQueue contracts (perf batch) ---
         // Cached readers never wait on the serial queue.
@@ -332,7 +506,7 @@ int main(void) {
                       @"pending()"),
               "downloadAppAsync gates completion behind onStarted");
         // writeQueue: serial, 32MB backpressure, drain before judge.
-        CHECK(Contains(downloads,
+        CHECK(ContainsLiteral(downloadsLiteral,
                   @"\"com.lcappupdater.appdownloads.write\",\n            DISPATCH_QUEUE_SERIAL"),
               "writeQueue is serial");
         CHECK(Contains(downloads, @"pendingWrites > 32LL * 1024 * 1024") &&
@@ -368,6 +542,8 @@ int main(void) {
               "confirm unpin decrements and removes at zero");
         // Fresh/persisted split stays wired in ArchiveStore.
         NSString *store = ReadSource(@"LCUpdaterArchiveStore.m");
+        NSString *storeLiteral =
+            ReadSourceLiteral(@"LCUpdaterArchiveStore.m");
         CHECK(Contains(store, @"LCUpdaterNormalizedFreshSourceKey") &&
               Contains(store, @"LCUpdaterNormalizedPersistedSourceKey") &&
               Contains(store,
@@ -377,9 +553,10 @@ int main(void) {
         // Core MAJOR batch (2026-12-27): each guard below is
         // pinned so a refactor cannot silently drop it.
         NSString *entry = ReadSource(@"LCUpdaterEntry.m");
+        NSString *entryLiteral = ReadSourceLiteral(@"LCUpdaterEntry.m");
         CHECK(Contains(entry,
                   @"LCUpdaterLegacyEntryBundleVerified") &&
-              Contains(entry, @"CFBundleIdentifier") &&
+              ContainsLiteral(entryLiteral, @"CFBundleIdentifier") &&
               Contains(entry, @"O_NOFOLLOW"),
               "legacy cleanup verifies bundle id before delete");
         NSString *service = ReadSource(@"LCUpdaterService.m");
@@ -393,7 +570,9 @@ int main(void) {
               "UDID keychain-only, plaintext defaults migrated away");
         NSString *urlPolicy =
             ReadSource(@"LCUpdaterDownloadURLPolicy.m");
-        CHECK(Contains(urlPolicy,
+        NSString *urlPolicyLiteral =
+            ReadSourceLiteral(@"LCUpdaterDownloadURLPolicy.m");
+        CHECK(ContainsLiteral(urlPolicyLiteral,
                   @"[fromScheme isEqualToString:@\"https\"] && "
                   @"[toScheme isEqualToString:@\"http\"]) { return NO;") &&
               Contains(urlPolicy, @"getaddrinfo") &&
@@ -415,7 +594,7 @@ int main(void) {
         CHECK(Contains(store, @"LCUpdaterArchiveStoreSyncFD") &&
               Ordered(store, @"stagedSynced",
                       @"renameat(parentFd") &&
-              Contains(store,
+              ContainsLiteral(storeLiteral,
                   @"staged archive could not be synced to disk") &&
               Contains(store,
                   @"parentSynced = LCUpdaterArchiveStoreSyncFD(parentFd)") &&
@@ -424,7 +603,7 @@ int main(void) {
                   @"BOOL rootSynced = publishedStillHashed &&") &&
               Contains(store,
                   @"if (!publishedStillHashed || !rootSynced) {") &&
-              Contains(store,
+              ContainsLiteral(storeLiteral,
                   @"archive directory could not be synced to disk"),
               "archive commit fsyncs file and directories");
         CHECK(Contains(prune, @"LCUpdaterPruneDeleteScannedFile") &&
@@ -434,14 +613,16 @@ int main(void) {
               "prune deletes bind scan inode/size/mtime");
         NSString *selfUpdate =
             ReadSource(@"LCUpdaterSelfUpdate.m");
-        CHECK(Contains(selfUpdate, @"inode:%llu:%llu") &&
+        NSString *selfUpdateLiteral =
+            ReadSourceLiteral(@"LCUpdaterSelfUpdate.m");
+        CHECK(ContainsLiteral(selfUpdateLiteral, @"inode:%llu:%llu") &&
               Contains(selfUpdate, @"endInstallClaim:") &&
               Contains(selfUpdate, @"token:installClaimToken") &&
               Contains(selfUpdate, @"stagedVerified") &&
               Contains(selfUpdate, @"destinationUnchanged") &&
               Contains(selfUpdate, @"temporaryInfo.st_nlink == 1"),
               "install claim ownership + staged/destination TOCTOU");
-        CHECK(Contains(downloads,
+        CHECK(ContainsLiteral(downloadsLiteral,
                   @"Resume directory is not a real directory") &&
               Contains(downloads,
                   @"resumeFilePathForFileName") &&
@@ -460,12 +641,12 @@ int main(void) {
         // stage/verify, strict completed indices, identity
         // gate, path-credential canonicalization.
         CHECK(Contains(downloads, @"download.pauseRequested = YES") &&
-              Contains(downloads, @"Staged download parked paused") &&
-              Contains(downloads, @"pause parks staged file") &&
-              !Contains(downloads, @"pause ignored during verification") &&
-              !Contains(downloads, @"cancel ignored during verification"),
+              ContainsLiteral(downloadsLiteral, @"Staged download parked paused") &&
+              ContainsLiteral(downloadsLiteral, @"pause parks staged file") &&
+              !ContainsLiteral(downloadsLiteral, @"pause ignored during verification") &&
+              !ContainsLiteral(downloadsLiteral, @"cancel ignored during verification"),
               "pause parks staged, cancel intercepts verify");
-        CHECK(Contains(downloads, @"Download cancel intercepts verification") &&
+        CHECK(ContainsLiteral(downloadsLiteral, @"Download cancel intercepts verification") &&
               Ordered(Slice(downloads,
                           @"- (void)verifyStagedDownload:(LCUpdaterAppDownload *)download {",
                           @"storeStagedResumeStateForDownload:download"),
@@ -476,21 +657,23 @@ int main(void) {
               Contains(downloads, @"LCUpdaterRangeStrictInteger("),
               "restore multi strict integers");
         CHECK(Contains(downloads, @"LCUpdaterActualIdentityMatchesDeclared(") &&
-              Contains(downloads, @"Download identity mismatch"),
+              ContainsLiteral(downloadsLiteral, @"Download identity mismatch"),
               "commit/reuse actual identity gate");
         NSString *provenance =
             ReadSource(@"LCUpdaterArchiveProvenance.m");
+        NSString *provenanceLiteral =
+            ReadSourceLiteral(@"LCUpdaterArchiveProvenance.m");
         CHECK(Contains(provenance, @"LCUpdaterRedactCanonicalPath") &&
-              Contains(provenance, @"__lc_path_sha256=") &&
-              Contains(downloads, @"__lc_path_sha256="),
+              ContainsLiteral(provenanceLiteral, @"__lc_path_sha256=") &&
+              ContainsLiteral(downloadsLiteral, @"__lc_path_sha256="),
               "canonical path credential redaction wired");
         // MAJOR perf/safety batch contracts.
         CHECK(Contains(urlPolicy, @"3 * NSEC_PER_SEC") &&
               Contains(urlPolicy, @"LCUpdaterURLHostResolvesOnlyPublicUncached"),
               "DNS check timed and cached");
-        CHECK(Contains(downloads,
+        CHECK(ContainsLiteral(downloadsLiteral,
                   @"Download resume DNS check failed, parked paused") &&
-              Contains(downloads, @"parked paused"),
+              ContainsLiteral(downloadsLiteral, @"parked paused"),
               "resume DNS check not skipped");
         CHECK(Contains(downloads, @"config.URLCache = nil") &&
               Contains(downloads, @"config.HTTPCookieStorage = nil") &&
@@ -499,8 +682,8 @@ int main(void) {
         CHECK(Contains(downloads, @"multiCompletedChunks.count % 4 == 0"),
               "chunk journal throttled");
         CHECK(Contains(store, @"cachedIndexEntries") &&
-              Contains(store, @"archive index cap: dropped") &&
-              Contains(store, @"commit rolled back"),
+              ContainsLiteral(storeLiteral, @"archive index cap: dropped") &&
+              ContainsLiteral(storeLiteral, @"commit rolled back"),
               "index cache, cap log, commit rollback");
         CHECK(Contains(prune, @"removeArchiveIndexForFileNames:deletedIndexNames") &&
               Contains(prune, @"markersByBundle") &&
@@ -550,8 +733,8 @@ int main(void) {
               "first-hop DNS exemption is same-origin");
         CHECK(Contains(prune,
                   @"confirmPinActiveForPathKeyLocked") &&
-              Contains(prune, @"Keep-0 archive kept (confirm pin)") &&
-              Contains(prune, @"Archive kept (confirm pin)") &&
+              ContainsLiteral(pruneLiteral, @"Keep-0 archive kept (confirm pin)") &&
+              ContainsLiteral(pruneLiteral, @"Archive kept (confirm pin)") &&
               Contains(prune,
                   @"DeferringOrphanSweep") &&
               Contains(prune,
@@ -590,9 +773,10 @@ int main(void) {
               "resume blob host and chunk encoding checked");
 
         NSString *deb = ReadSource(@"LCUpdaterDeb.m");
+        NSString *debLiteral = ReadSourceLiteral(@"LCUpdaterDeb.m");
         CHECK(Contains(deb, @"LCDebIdentityFromMembers") &&
-              Contains(deb, @"debian-binary") &&
-              Contains(deb, @"iphoneos-arm64"),
+              ContainsLiteral(debLiteral, @"debian-binary") &&
+              ContainsLiteral(debLiteral, @"iphoneos-arm64"),
               "deb identity proven before extraction");
 
     }

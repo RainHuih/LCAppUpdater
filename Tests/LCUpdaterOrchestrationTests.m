@@ -13,6 +13,14 @@
 // change that breaks the sequence fails here even when
 // every single-decision test still passes.
 //
+// Route-E r2 M4 increment: two decisions that used to live
+// only inside the engines moved down to policy/payload and
+// are exercised here in sequence — the Gist-id gate that
+// guards every sync API path (LCUpdaterSyncGistIDValid, was
+// static in GistSync) and the replace-residue name
+// classifier that decides what the startup sweep may touch
+// (LCUpdaterReplaceResidueSuffix, was static in SelfUpdate).
+//
 // Still untested by construction (gap list, route-E E-M2):
 // GistSync network legs (PATCH/readback/pagination against
 // a real Gist), SelfUpdate download/rename/rpath execution,
@@ -265,6 +273,60 @@ static void TestSelfUpdateGateSequence(void) {
           "orchestration: hardlink/unbound/bad-signature blocks");
 }
 
+/// Engine decisions moved down in route-E r2 M4, composed
+/// the way the engines compose them: a stored Gist id is
+/// gated before it can name the sync copy, and a directory
+/// listing is classified before the residue sweep stats
+/// anything.
+static void TestEngineDecisionSequence(void) {
+    CHECK(LCUpdaterSyncGistIDValid(@"a1b2C3-_x") &&
+          LCUpdaterSyncGistIDValid(@"abc123"),
+          "orchestration: well-formed Gist ids pass the gate");
+    CHECK(!LCUpdaterSyncGistIDValid(nil) &&
+          !LCUpdaterSyncGistIDValid(@"") &&
+          !LCUpdaterSyncGistIDValid(@"../etc") &&
+          !LCUpdaterSyncGistIDValid(@"a/b") &&
+          !LCUpdaterSyncGistIDValid(@"a b") &&
+          !LCUpdaterSyncGistIDValid(@"a?x=1") &&
+          !LCUpdaterSyncGistIDValid(@"a.b"),
+          "orchestration: crafted Gist ids never reach a path");
+    NSString *longID = [@"" stringByPaddingToLength:65
+                                         withString:@"a"
+                                    startingAtIndex:0];
+    NSString *maxID = [@"" stringByPaddingToLength:64
+                                        withString:@"a"
+                                   startingAtIndex:0];
+    CHECK(LCUpdaterSyncGistIDValid(maxID) &&
+          !LCUpdaterSyncGistIDValid(longID),
+          "orchestration: Gist id length cap is 64");
+    // Identity match only counts for an id that passed the
+    // gate: the engine checks validity before identity.
+    NSDictionary *gist = @{
+        @"id" : @"a/b", @"description" : @"LCAppUpdater sync",
+        @"public" : @NO,
+        @"files" : @{@"lcappupdater-sync.json" : @{}},
+    };
+    CHECK(!LCUpdaterSyncGistIDValid(gist[@"id"]),
+          "orchestration: invalid listed id stops before identity");
+
+    CHECK([LCUpdaterReplaceResidueSuffix(
+               @"LCAppUpdater.dylib.1234.rollback")
+              isEqualToString:@".rollback"] &&
+          [LCUpdaterReplaceResidueSuffix(
+               @"LCAppUpdater.dylib.1234.tmp")
+              isEqualToString:@".tmp"] &&
+          [LCUpdaterReplaceResidueSuffix(
+               @"LCAppUpdater.dylib.1234.signing-quarantine")
+              isEqualToString:@".signing-quarantine"],
+          "orchestration: residue names classify by suffix");
+    CHECK(LCUpdaterReplaceResidueSuffix(@"LCAppUpdater.dylib") == nil &&
+          LCUpdaterReplaceResidueSuffix(@"Foo.rollback.dylib") == nil &&
+          LCUpdaterReplaceResidueSuffix(@"Foo.tmp.disabled") == nil &&
+          LCUpdaterReplaceResidueSuffix(nil) == nil &&
+          LCUpdaterReplaceResidueSuffix(@"") == nil,
+          "orchestration: live tweak names are not residue");
+}
+
 int main(void) {
     @autoreleasepool {
         TestSyncConvergenceSequence();
@@ -272,6 +334,7 @@ int main(void) {
         TestPurgeLifecycleSequence();
         TestDuplicateCleanupSequence();
         TestSelfUpdateGateSequence();
+        TestEngineDecisionSequence();
         if (failures) {
             fprintf(stderr, "%d orchestration test(s) failed\n",
                     failures);

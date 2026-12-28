@@ -847,18 +847,14 @@ static BOOL LCUpdaterIsStaleReplaceResidueFile(NSString *path,
 /// possibly still in flight in another process — is never
 /// touched (see the age checks above).
 static void LCUpdaterSweepStaleReplaceResidueAtPath(NSString *path) {
-    NSString *suffix = nil;
-    NSTimeInterval staleAge = LCUpdaterRollbackStaleAge;
-    if ([path hasSuffix:@".signing-quarantine"]) {
-        suffix = @".signing-quarantine";
-        staleAge = LCUpdaterQuarantineStaleAge;
-    } else if ([path hasSuffix:@".rollback"]) {
-        suffix = @".rollback";
-    } else if ([path hasSuffix:@".tmp"]) {
-        suffix = @".tmp";
-    } else {
+    NSString *suffix = LCUpdaterReplaceResidueSuffix(path);
+    if (!suffix) {
         return;
     }
+    NSTimeInterval staleAge =
+        [suffix isEqualToString:@".signing-quarantine"]
+            ? LCUpdaterQuarantineStaleAge
+            : LCUpdaterRollbackStaleAge;
     struct stat info;
     memset(&info, 0, sizeof(info));
     if (!LCUpdaterIsStaleReplaceResidueFile(path, suffix,
@@ -909,9 +905,9 @@ static void LCUpdaterSweepStaleReplaceResidueAtPath(NSString *path) {
 }
 
 static BOOL LCUpdaterIsReplaceResidueName(NSString *name) {
-    return [name hasSuffix:@".rollback"] ||
-        [name hasSuffix:@".tmp"] ||
-        [name hasSuffix:@".signing-quarantine"];
+    // Classification lives in SelfUpdatePolicy (host-tested,
+    // route-E r2 M4); this stays as the engine-local name.
+    return LCUpdaterReplaceResidueSuffix(name) != nil;
 }
 
 static void LCUpdaterSweepStaleRollbacksInDirectory(NSString *directory,

@@ -397,16 +397,8 @@ static NSString *LCTweakSyncID(NSString *path) {
     return lower;
 }
 
-static BOOL LCIsValidGistId(NSString *_Nullable gistId) {
-    if (!gistId.length || gistId.length > 64) {
-        return NO;
-    }
-    NSCharacterSet *allowed = [NSCharacterSet
-        characterSetWithCharactersInString:
-            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"];
-    return [gistId rangeOfCharacterFromSet:[allowed invertedSet]].location ==
-           NSNotFound;
-}
+// LCUpdaterSyncGistIDValid lives in LCUpdaterSyncPayload
+// (host-tested, route-E r2 M4).
 
 static NSUInteger LCLiveEntryCount(NSArray<NSDictionary *> *entries) {
     NSUInteger count = 0;
@@ -889,7 +881,7 @@ didCompleteWithError:(NSError *_Nullable)error {
 
 - (NSString *_Nullable)gistId {
     NSString *stored = [[self defaults] stringForKey:kSyncGistGistIdKey];
-    return LCIsValidGistId(stored) ? stored : nil;
+    return LCUpdaterSyncGistIDValid(stored) ? stored : nil;
 }
 
 /// Any surviving evidence this device synced before. An empty
@@ -4698,7 +4690,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             [[self defaults] objectForKey:kSyncGistKnownGistIdsKey]);
     NSMutableArray<NSString *> *valid = [NSMutableArray array];
     for (NSString *gistId in ids) {
-        if (LCIsValidGistId(gistId)) {
+        if (LCUpdaterSyncGistIDValid(gistId)) {
             [valid addObject:gistId];
         }
     }
@@ -4709,7 +4701,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     NSMutableArray<NSString *> *known =
         [[self knownSyncGistIds] mutableCopy];
     for (NSString *gistId in gistIds ?: @[]) {
-        if (LCIsValidGistId(gistId) &&
+        if (LCUpdaterSyncGistIDValid(gistId) &&
             ![known containsObject:gistId]) {
             [known addObject:gistId];
         }
@@ -4849,7 +4841,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSString *candidate = LCSyncSafeString(gist[@"id"]);
             // Exact identity: substring match deleted user
             // backups/forks carrying extra files.
-            if (LCIsValidGistId(candidate) &&
+            if (LCUpdaterSyncGistIDValid(candidate) &&
                 LCUpdaterGistSyncGistIdentityMatches(
                     gist, candidate, kSyncGistGistDescription,
                     kSyncGistGistFileName, YES)) {
@@ -5148,7 +5140,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             [deleted containsObject:expectedId]) {
             continue;
         }
-        if (!LCIsValidGistId(expectedId)) {
+        if (!LCUpdaterSyncGistIDValid(expectedId)) {
             unproven++;
             continue;
         }
@@ -5422,7 +5414,7 @@ didCompleteWithError:(NSError *_Nullable)error {
     }
     NSDictionary *gist = LCSyncSafeDictionary([self jsonObjectFromResult:result]);
     NSString *resultId = LCSyncSafeString(gist[@"id"]);
-    if (!LCIsValidGistId(resultId) ||
+    if (!LCUpdaterSyncGistIDValid(resultId) ||
         (!creating && ![resultId isEqualToString:gistId]) ||
         !LCUpdaterGistSyncGistIdentityMatches(
             gist, resultId, kSyncGistGistDescription,
@@ -5430,7 +5422,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // The write may have landed under the reported id;
         // surface it so rotation can track the orphan instead
         // of certifying an unverified identity.
-        if (outGistId && LCIsValidGistId(resultId)) {
+        if (outGistId && LCUpdaterSyncGistIDValid(resultId)) {
             *outGistId = resultId;
         }
         if (message) {
@@ -5949,7 +5941,7 @@ token:token
             [[self defaults] objectForKey:kSyncGistPendingCleanupKey]);
     NSMutableArray<NSString *> *valid = [NSMutableArray array];
     for (NSString *gistId in ids) {
-        if (LCIsValidGistId(gistId)) {
+        if (LCUpdaterSyncGistIDValid(gistId)) {
             [valid addObject:gistId];
         }
     }
@@ -5968,7 +5960,7 @@ token:token
                 objectForKey:kSyncGistPendingCleanupPurgeIdsKey]);
     NSMutableArray<NSString *> *valid = [NSMutableArray array];
     for (NSString *gistId in ids) {
-        if (LCIsValidGistId(gistId)) {
+        if (LCUpdaterSyncGistIDValid(gistId)) {
             [valid addObject:gistId];
         }
     }
@@ -6022,7 +6014,7 @@ token:token
         LCUpdaterSyncPendingCleanupIdsFromStoredValue(info[key]);
     NSMutableSet<NSString *> *valid = [NSMutableSet set];
     for (NSString *gistId in ids) {
-        if (LCIsValidGistId(gistId)) {
+        if (LCUpdaterSyncGistIDValid(gistId)) {
             [valid addObject:gistId];
         }
     }
@@ -6043,7 +6035,7 @@ token:token
                         purgeAt:(long long)purgeAt
                     expectedIds:(NSSet<NSString *> *)expectedIds
                    deletableIds:(NSSet<NSString *> *)deletableIds {
-    if (!LCIsValidGistId(gistId)) {
+    if (!LCUpdaterSyncGistIDValid(gistId)) {
         return;
     }
     [self storePendingCleanupGistIds:

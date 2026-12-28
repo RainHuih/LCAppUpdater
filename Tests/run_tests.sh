@@ -8,12 +8,19 @@
 # Logs print in registration order after all tests finish;
 # every test runs even when an earlier one fails.
 #
-# Sanitizers (route-E E-M3): LC_TEST_SANITIZE=big|all|0.
-# Unset means big in CI (GITHUB_ACTIONS=true), off locally:
-# the big stateful suites (sync/translation/provenance/
-# tweak-state/orchestration/Mach-O) build with
-# ASan+UBSan, the rest stay plain for speed. =all
-# sanitizes every test; =0 disables. =1 is an alias of big.
+# Sanitizers (route-E E-M3, r2 m5): LC_TEST_SANITIZE=
+# big|all|0. Unset means big everywhere, local included,
+# so a local green means the same thing as a CI green;
+# =0 is the explicit fast opt-out. The big stateful
+# suites (sync/translation/provenance/tweak-state/
+# orchestration/Mach-O) build with ASan+UBSan, the rest
+# stay plain for speed. =all sanitizes every test; =1 is
+# an alias of big.
+#
+# Coverage (r2 m5): LC_TEST_COVERAGE=1 adds LLVM source
+# coverage flags and prints an llvm-cov summary at the
+# end. Report-only, no threshold gate: no baseline has
+# been measured yet, and an invented gate would be noise.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,23 +40,28 @@ RUN_TIMEOUT="${LC_TEST_TIMEOUT:-60}"
 COMPILE_TIMEOUT="${LC_TEST_COMPILE_TIMEOUT:-180}"
 case "$RUN_TIMEOUT" in ''|*[!0-9]*) RUN_TIMEOUT=60 ;; esac
 case "$COMPILE_TIMEOUT" in ''|*[!0-9]*) COMPILE_TIMEOUT=180 ;; esac
-SANITIZE="${LC_TEST_SANITIZE:-}"
-if [ -z "$SANITIZE" ]; then
-  if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-    SANITIZE=big
-  else
-    SANITIZE=0
-  fi
-fi
+SANITIZE="${LC_TEST_SANITIZE:-big}"
 case "$SANITIZE" in
   0|big|all) ;;
   1) SANITIZE=big ;;
   *) echo "unknown LC_TEST_SANITIZE: $SANITIZE (want 0|big|all)" >&2; exit 1 ;;
 esac
-export ASAN_OPTIONS="abort_on_error=1"
+# Leak detection: explicit, not assumed (r2 m5). ASan's
+# LeakSanitizer is unsupported on macOS, so detect_leaks=1
+# there is at best ignored; declare 0 on Darwin, 1 elsewhere.
+if [ "$(uname -s)" = "Darwin" ]; then
+  export ASAN_OPTIONS="abort_on_error=1:detect_leaks=0"
+else
+  export ASAN_OPTIONS="abort_on_error=1:detect_leaks=1"
+fi
+COVERAGE="${LC_TEST_COVERAGE:-0}"
+case "$COVERAGE" in
+  0|1) ;;
+  *) echo "unknown LC_TEST_COVERAGE: $COVERAGE (want 0|1)" >&2; exit 1 ;;
+esac
 export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
 BIG_TESTS=" LCUpdaterSync LCUpdaterTranslation LCUpdaterArchiveProvenance LCUpdaterTweakState LCUpdaterOrchestration LCUpdaterMachO "
-echo "run_tests: jobs=$JOBS sanitize=$SANITIZE run-timeout=${RUN_TIMEOUT}s compile-timeout=${COMPILE_TIMEOUT}s"
+echo "run_tests: jobs=$JOBS sanitize=$SANITIZE coverage=$COVERAGE run-timeout=${RUN_TIMEOUT}s compile-timeout=${COMPILE_TIMEOUT}s"
 
 # run_with_timeout <seconds> <logfile> <command...>
 # No GNU timeout on stock macOS: poll the child, TERM then
@@ -58,16 +70,26 @@ run_with_timeout() {
   # Prefixed names: sh functions share globals, and the
   # caller keeps its own $log/$name across this call.
   rwt_limit="$1"; rwt_log="$2"; shift 2
-  "$@" >"$rwt_log" 2>&1 &
+  # Own process group (route-E r2 m6): TERM/KILL must reach
+  # cc1 and any process the test forks, not only the direct
+  # child, or orphans keep eating CPU and writing into the
+  # deleted TMP. perl setsid+exec preserves the pid; stock
+  # macOS has perl. Without it, fall back to direct kill.
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'use POSIX qw(setsid); setsid(); exec @ARGV' -- "$@" \
+      >"$rwt_log" 2>&1 &
+  else
+    "$@" >"$rwt_log" 2>&1 &
+  fi
   rwt_pid=$!
   rwt_waited=0
   rwt_limit_tenths=$((rwt_limit * 10))
   while kill -0 "$rwt_pid" 2>/dev/null; do
     if [ "$rwt_waited" -ge "$rwt_limit_tenths" ]; then
       echo "TIMEOUT after ${rwt_limit}s: $*" >>"$rwt_log"
-      kill -TERM "$rwt_pid" 2>/dev/null || true
+      kill -TERM "-$rwt_pid" 2>/dev/null || kill -TERM "$rwt_pid" 2>/dev/null || true
       sleep 2
-      kill -KILL "$rwt_pid" 2>/dev/null || true
+      kill -KILL "-$rwt_pid" 2>/dev/null || kill -KILL "$rwt_pid" 2>/dev/null || true
       wait "$rwt_pid" 2>/dev/null || true
       return 124
     fi
@@ -108,6 +130,9 @@ run_one() {
   else
     echo "== $name" >>"$log"
   fi
+  if [ "$COVERAGE" -eq 1 ]; then
+    set -- -fprofile-instr-generate -fcoverage-mapping "$@"
+  fi
   # Capture output so a CI failure annotation carries the actual
   # compiler error / FAIL line, not only the test name (job logs
   # are not always reachable when triaging a red run).
@@ -118,7 +143,8 @@ run_one() {
     return
   fi
   cat "$TMP/$name.compile.log" >>"$log"
-  if ! run_with_timeout "$RUN_TIMEOUT" "$TMP/$name.run.log" "$out"; then
+  if ! run_with_timeout "$RUN_TIMEOUT" "$TMP/$name.run.log" \
+      env LLVM_PROFILE_FILE="$TMP/$name.profraw" "$out"; then
     cat "$TMP/$name.run.log" >>"$log"
     echo 1 >"$TMP/$name.status"
     return
@@ -162,6 +188,26 @@ finish_tests() {
       fi
     fi
   done
+  if [ "$COVERAGE" -eq 1 ]; then
+    # Report-only summary (r2 m5): merge every profraw and
+    # print llvm-cov totals. Best-effort — a coverage tool
+    # failure must not mask the test verdict.
+    if ls "$TMP"/*.profraw >/dev/null 2>&1 && \
+       xcrun llvm-profdata merge -sparse "$TMP"/*.profraw \
+         -o "$TMP/coverage.profdata" 2>/dev/null; then
+      cov_objects=""
+      for name in $NAMES; do
+        [ -f "$TMP/$name" ] && cov_objects="$cov_objects -object $TMP/$name"
+      done
+      echo "run_tests: coverage summary (report-only, no gate)"
+      # shellcheck disable=SC2086
+      xcrun llvm-cov report $cov_objects \
+        -instr-profile="$TMP/coverage.profdata" \
+        -ignore-filename-regex='Tests/' 2>/dev/null | tail -5 || true
+    else
+      echo "run_tests: coverage requested but no profraw/toolchain summary available"
+    fi
+  fi
   echo "run_tests: $passed passed, failed:${failed:- none}"
   if [ -n "$failed" ]; then
     if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
@@ -227,6 +273,7 @@ run_test LCUpdaterSync "" Sources/LCUpdaterSyncCrypto.m Sources/LCUpdaterVersion
 run_test LCUpdaterAppDownloads "" Tests/LCUpdaterAppDownloadsTests.m
 run_test LCUpdaterTweaks "" Tests/LCUpdaterTweaksTests.m
 run_test LCUpdaterNativeTab "" Tests/LCUpdaterNativeTabTests.m
+run_test LCUpdaterCardHeightPolicy "" Sources/LCUpdaterCardHeightPolicy.m Tests/LCUpdaterCardHeightPolicyTests.m
 run_test LCUpdaterOrchestration "" Sources/LCUpdaterSyncPayload.m Sources/LCUpdaterVersionOrder.m Sources/LCUpdaterBatchPolicy.m Sources/LCUpdaterSafeValuePolicy.m Sources/LCUpdaterSelfUpdatePolicy.m Tests/LCUpdaterOrchestrationTests.m
 
 finish_tests

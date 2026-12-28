@@ -3,6 +3,7 @@
 #import "LCUpdaterUI.h"
 #import <stdatomic.h>
 #import "LCUpdaterBrowsePolicy.h"
+#import "LCUpdaterCardHeightPolicy.h"
 #import "LCUpdaterCollapsePolicy.h"
 #import "LCUpdaterHitPolicy.h"
 #import "LCUpdaterEntry.h"
@@ -303,15 +304,6 @@ void LCUpdaterLogDetentResolve(NSString *name, CGFloat height, CGFloat maximum);
 /// bottom; older sheets reach the screen bottom and keep the
 /// safe-area inset.
 CGFloat LCUpdaterCardBottomInset(UIView *view);
-/// Detent-height defense: a measured height that is
-/// non-finite, non-positive or astronomical (>1e6, e.g.
-/// the FLT_MAX UIStackViewSpacingUseDefault sentinel
-/// leaking into a total) falls back. A legit long-content
-/// measure above 10000 clamps to 10000 instead of being
-/// zeroed (route-D r2 M1); the resolver's MIN(maximum)
-/// caps it on screen.
-CGFloat LCUpdaterSanitizedCardHeight(CGFloat height,
-                                    CGFloat fallback);
 NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view);
 /// Content key for card fitting caches: width + Dynamic
 /// Type category + label/button text hashes, font sizes

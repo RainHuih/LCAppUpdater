@@ -26,9 +26,11 @@ Chinese, kept in the language they were originally written in.
   orchestration sequence tests, parallel runner with
   per-test timeouts and ASan/UBSan on the big suites),
   localization (14 missing keys translated, 50 dead keys
-  removed), and docs. Reserved, not yet implemented:
-  a unified "Download IPA from URL" entry (Browse/
-  Installed, plus .ipa/.tipa detection in tweak import).
+  removed), and docs. Also new: a unified "Download IPA
+  from URL" direct-link entry and "Import IPA from File"
+  local import (Browse/Installed; .ipa/.tipa detection in
+  tweak import), with content-hash identity so re-imports
+  dedupe across renames.
 - 中文：2.1-beta.11 之后的 Dev 改动：global 插件文件夹适配
   （宿主+客体注入范围、跨范围重复检测）、插件文件移动后的
   孤儿绑定转移提示、导入时安装选文件夹、Search/Import
@@ -41,9 +43,10 @@ Chinese, kept in the language they were originally written in.
   界面（卡片贴合、toast、间距、VoiceOver）、测试（防注释
   假绿的源码锚点、编排序列测试、并行 runner 带单测超时与
   大测试 ASan/UBSan）、本地化（补译 14 个缺失 key、删除
-  50 个死 key）与文档。预留未实施：统一的「从 URL 下载
-  IPA」入口（Browse/Installed，及插件导入识别
-  .ipa/.tipa）。
+  50 个死 key）与文档。新增：统一的「从链接下载 IPA」直链
+  入口与「从文件导入 IPA」本地导入（Browse/Installed，
+  插件导入识别 .ipa/.tipa），身份按内容哈希计算，改名
+  重导入不重复。
 
 ## 2.1-beta.11
 

@@ -37,9 +37,15 @@ LiveContainer's native flow. Latest stable: **2.0.1** · iOS 15+, arm64 · MIT.
   them as tweaks.
 - **Downloads** — resumable multi-thread downloads with integrity
   checks; installs use the native flow (choose "Replace" to keep data).
+  A direct IPA link ("Download IPA from URL") or a local file
+  ("Import IPA from File") can be added without a source; identity
+  is by content hash, so re-importing a renamed file dedupes.
 - **Tweaks** — enable/disable, rename, delete, import, per-tweak update
   sources, update checks, pre-update backups with rollback, re-signing;
-  conflicts and dead update sources are flagged.
+  conflicts and dead update sources are flagged. Tweaks can live in
+  the app folder, `global/`, or `UIAddOns/`; moving one between
+  folders keeps its binding, and a file moved outside the app
+  prompts to transfer its orphaned binding.
 - **Cloud Sync** (Settings → Sync & Backup, optional) — syncs sources,
   bindings, followed/ignored apps and more between devices through a
   private GitHub Gist, end-to-end encrypted with your sync password

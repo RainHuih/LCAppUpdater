@@ -24,10 +24,12 @@ trap cleanup EXIT
 # (self-update verifies against it); fail before compiling
 # when no checksum tool exists instead of silently
 # shipping a dylib without one.
+# Function, not a word-split string (route-E r2 m6): paths
+# with spaces must survive every step below.
 if command -v shasum >/dev/null 2>&1; then
-  SHA256_CMD="shasum -a 256"
+  sha256_file() { shasum -a 256 "$1"; }
 elif command -v sha256sum >/dev/null 2>&1; then
-  SHA256_CMD="sha256sum"
+  sha256_file() { sha256sum "$1"; }
 else
   echo "error: neither shasum nor sha256sum found; cannot write the .sha256 sidecar" >&2
   exit 1
@@ -44,31 +46,50 @@ mkdir -p "$(dirname "$OUT")" "$WORK/obj" "$WORK/log"
 
 CLANG="$(xcrun -f clang)"
 if command -v ccache >/dev/null 2>&1; then
-  CC="ccache $CLANG"
+  USE_CCACHE=1
 else
-  CC="$CLANG"
+  USE_CCACHE=0
 fi
-export SDK CC WORK
-# Compile flags: exactly the compile-relevant subset of the old
-# single clang invocation (link-only flags move to the link step).
-export CFLAGS="-Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot $SDK -miphoneos-version-min=15.0 -fobjc-arc -O2"
+export SDK CLANG USE_CCACHE WORK ROOT
+# Compile flags live literally in the xargs worker below
+# (exactly the compile-relevant subset of the old single
+# clang invocation; link-only flags move to the link
+# step). No $CC/$CFLAGS word splitting: an SDK, TMPDIR or
+# repo path containing spaces used to shatter them
+# (route-E r2 m6).
 
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 case "$JOBS" in ''|*[!0-9]*) JOBS=4 ;; esac
 [ "$JOBS" -ge 1 ] || JOBS=4
 
 # Sorted source list: object/link order is deterministic.
-ls "$ROOT"/Sources/*.m | sort > "$WORK/sources.txt"
-echo "Compiling $(wc -l < "$WORK/sources.txt" | tr -d ' ') files, $JOBS jobs, CC=$CC"
+# Basenames only (repo-controlled, no spaces): the worker
+# re-joins $ROOT/Sources, so a spaced repo path never
+# passes through xargs word splitting. Shell glob order
+# is sorted.
+: > "$WORK/sources.txt"
+for src in "$ROOT"/Sources/*.m; do
+  basename "$src" >> "$WORK/sources.txt"
+done
+echo "Compiling $(wc -l < "$WORK/sources.txt" | tr -d ' ') files, $JOBS jobs, ccache=$USE_CCACHE"
 START="$(date +%s)"
 # xargs exits non-zero if any compile fails; per-file logs are
 # printed below so the failing file/error is readable.
 set +e
 xargs -P "$JOBS" -I SRC sh -c '
-  src="$1"
-  base="$(basename "$src" .m)"
-  # shellcheck disable=SC2086
-  $CC $CFLAGS -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
+  base="$(basename "$1" .m)"
+  src="$ROOT/Sources/$1"
+  if [ "$USE_CCACHE" -eq 1 ]; then
+    ccache "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
+      -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
+      -miphoneos-version-min=15.0 -fobjc-arc -O2 \
+      -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
+  else
+    "$CLANG" -Wall -Wextra -Werror -fstack-protector-strong \
+      -D_FORTIFY_SOURCE=2 -arch arm64 -isysroot "$SDK" \
+      -miphoneos-version-min=15.0 -fobjc-arc -O2 \
+      -c "$src" -o "$WORK/obj/$base.o" 2>"$WORK/log/$base.log"
+  fi
 ' _ SRC < "$WORK/sources.txt"
 COMPILE_RC=$?
 set -e
@@ -84,14 +105,15 @@ if [ "$COMPILE_RC" -ne 0 ]; then
   exit 1
 fi
 
-# Link in sorted-source order with the old link flags verbatim.
-OBJECTS=""
-while IFS= read -r src; do
-  OBJECTS="$OBJECTS $WORK/obj/$(basename "$src" .m).o"
+# Link in sorted-source order with the old link flags
+# verbatim. Objects ride positional parameters, never a
+# word-split string (r2 m6).
+set --
+while IFS= read -r name; do
+  set -- "$@" "$WORK/obj/$(basename "$name" .m).o"
 done < "$WORK/sources.txt"
 START="$(date +%s)"
-# shellcheck disable=SC2086
-if ! $CLANG -arch arm64 \
+if ! "$CLANG" -arch arm64 \
   -isysroot "$SDK" \
   -miphoneos-version-min=15.0 \
   -O2 \
@@ -107,7 +129,7 @@ if ! $CLANG -arch arm64 \
   -lz \
   -lSystem \
   -install_name '@rpath/LCAppUpdater.dylib' \
-  $OBJECTS \
+  "$@" \
   -o "$OUT" 2>"$WORK/link.log"; then
   cat "$WORK/link.log" >&2
   if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
@@ -120,8 +142,7 @@ echo "Link step: $(( $(date +%s) - START ))s"
 
 # D12: checksum sidecar next to the dylib. Mandatory:
 # a missing/empty sidecar fails the build (E-m9).
-# shellcheck disable=SC2086
-(cd "$(dirname "$OUT")" && $SHA256_CMD "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+(cd "$(dirname "$OUT")" && sha256_file "$(basename "$OUT")" > "$(basename "$OUT").sha256")
 if [ ! -s "$OUT.sha256" ]; then
   echo "error: checksum sidecar missing or empty: $OUT.sha256" >&2
   exit 1

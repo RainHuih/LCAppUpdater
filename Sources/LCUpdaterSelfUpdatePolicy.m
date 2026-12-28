@@ -374,3 +374,19 @@ BOOL LCUpdaterPathHasNoSymlinkComponentsBelowRoot(NSString *path,
     }
     return YES;
 }
+
+NSString *LCUpdaterReplaceResidueSuffix(NSString *name) {
+    if (![name isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    if ([name hasSuffix:@".signing-quarantine"]) {
+        return @".signing-quarantine";
+    }
+    if ([name hasSuffix:@".rollback"]) {
+        return @".rollback";
+    }
+    if ([name hasSuffix:@".tmp"]) {
+        return @".tmp";
+    }
+    return nil;
+}

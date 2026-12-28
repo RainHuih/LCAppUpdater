@@ -138,4 +138,17 @@ BOOL LCUpdaterPathHasNoSymlinkComponentsBelowRoot(
     NSString * _Nullable path,
     NSString * _Nullable root);
 
+
+/// Replace-residue suffix for a file name, or nil when the
+/// name is not self-update residue: ".signing-quarantine",
+/// ".rollback" or ".tmp" (checked in that order — a
+/// quarantine name also ends in neither of the others, but
+/// the sweep's stale-age choice keys off the exact suffix).
+/// Name classification only; whether a residue file is
+/// stale enough to sweep stays with the engine's stat
+/// checks. Moved out of SelfUpdate for host tests
+/// (route-E r2 M4).
+NSString * _Nullable LCUpdaterReplaceResidueSuffix(
+    NSString * _Nullable name);
+
 NS_ASSUME_NONNULL_END

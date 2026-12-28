@@ -1,15 +1,46 @@
 // Host tests for UI-language error mapping.
 #import <Foundation/Foundation.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #import "LCUpdaterLocalization.h"
 
 static int failures = 0;
+
+// Route-E r2 m7: the language override lives in the real
+// standardUserDefaults (that is what the code under test
+// reads), so restore it on every exit path we can reach —
+// normal return, exit(), and TERM/INT from the test
+// runner's timeout — not only at the end of main. A
+// SIGKILL still leaves residue; nothing can prevent that.
+static NSString *gSavedLanguage = nil;
+static BOOL gHadSavedLanguage = NO;
+static void RestoreLanguageOverride(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if (gHadSavedLanguage) {
+        [defaults setObject:gSavedLanguage
+                     forKey:LCUpdaterLanguageDefaultsKey];
+    } else {
+        [defaults removeObjectForKey:LCUpdaterLanguageDefaultsKey];
+    }
+    [defaults synchronize];
+}
+static void RestoreAndReraise(int sig) {
+    RestoreLanguageOverride();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
 #define CHECK(cond, name) do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", name); failures++; } } while (0)
 
 int main(void) {
     @autoreleasepool {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         NSString *saved = [defaults stringForKey:LCUpdaterLanguageDefaultsKey];
+        gSavedLanguage = saved;
+        gHadSavedLanguage = saved != nil;
+        atexit(RestoreLanguageOverride);
+        signal(SIGTERM, RestoreAndReraise);
+        signal(SIGINT, RestoreAndReraise);
 
         [defaults setObject:@"en" forKey:LCUpdaterLanguageDefaultsKey];
         NSError *offline = [NSError errorWithDomain:NSURLErrorDomain

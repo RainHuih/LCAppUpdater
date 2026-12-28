@@ -868,6 +868,61 @@ int main(void) {
             @{@"Foo.dylib": @1, @"foo.dylib": @2}, @"FOO.dylib") == nil,
         @"registry key case-only lookup");
 
+    // Delete side (route-E r2 M3): every case/NFC variant
+    // except the exact spelling is removed, ambiguous
+    // double variants included, so a deleted binding cannot
+    // resurrect from its variant on the next read/sync.
+    {
+        NSMutableDictionary *reg = [@{
+            @"Foo.dylib": @1, @"foo.DYLIB": @2,
+            @"Bar.dylib": @3, @"global/Foo.dylib": @4,
+        } mutableCopy];
+        BOOL removed = LCUpdaterDeleteRegistryPathVariants(
+            reg, @"Foo.dylib");
+        failures += LCExpect(
+            removed && reg.count == 3 &&
+            [reg[@"Foo.dylib"] isEqual:@1] &&
+            reg[@"foo.DYLIB"] == nil &&
+            [reg[@"Bar.dylib"] isEqual:@3] &&
+            [reg[@"global/Foo.dylib"] isEqual:@4],
+            @"delete variants keeps exact, drops case variant only");
+        failures += LCExpect(
+            !LCUpdaterDeleteRegistryPathVariants(reg, @"Foo.dylib") &&
+            reg.count == 3,
+            @"delete variants is a no-op once variants are gone");
+        // Ambiguous pair with no exact key: both go (the
+        // lookup side refuses to guess; leaving either would
+        // resurrect the binding).
+        NSMutableDictionary *amb = [@{
+            @"Foo.dylib": @1, @"foo.dylib": @2, @"Bar.dylib": @3,
+        } mutableCopy];
+        failures += LCExpect(
+            LCUpdaterDeleteRegistryPathVariants(amb, @"FOO.dylib") &&
+            amb.count == 1 && amb[@"Bar.dylib"] != nil,
+            @"delete variants removes ambiguous double variant");
+        // NFC/NFD twin is a variant of the exact NFC key.
+        NSMutableDictionary *nfc = [@{
+            @"Caf\u00e9.dylib": @1, @"Cafe\u0301.dylib": @2,
+        } mutableCopy];
+        failures += LCExpect(
+            LCUpdaterDeleteRegistryPathVariants(
+                nfc, @"Caf\u00e9.dylib") &&
+            nfc.count == 1 && nfc[@"Caf\u00e9.dylib"] != nil,
+            @"delete variants removes NFC/NFD twin");
+        // Unrelated keys (incl. .disabled sibling) untouched;
+        // nil/empty inputs remove nothing.
+        NSMutableDictionary *sib = [@{
+            @"Foo.dylib": @1, @"Foo.dylib.disabled": @2,
+        } mutableCopy];
+        failures += LCExpect(
+            !LCUpdaterDeleteRegistryPathVariants(sib, @"Foo.dylib") &&
+            sib.count == 2 &&
+            !LCUpdaterDeleteRegistryPathVariants(nil, @"Foo.dylib") &&
+            !LCUpdaterDeleteRegistryPathVariants(sib, @"") &&
+            !LCUpdaterDeleteRegistryPathVariants(sib, nil),
+            @"delete variants leaves siblings, nil/empty no-op");
+    }
+
     // Manual move root/global/UIAddOns: unique basename
     // fallback, ambiguous same-name never guesses, exact
     // path hit means no fallback needed.

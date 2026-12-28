@@ -640,26 +640,8 @@ static BOOL LCTweakMigrateDictionaryPrefix(
     return changed;
 }
 
-/// Deletes every case/normalization variant of relativePath
-/// except the exact spelling (ambiguous variants included:
-/// LCUpdaterRegistryKeyForPath refuses to guess among them,
-/// which used to leave ghost entries beside the new exact
-/// one). Returns YES when anything was removed.
-static BOOL LCTweakDeletePathVariants(NSMutableDictionary *dict,
-                                      NSString *relativePath) {
-    NSString *targetKey = LCTweakNameKey(relativePath);
-    BOOL changed = NO;
-    for (id existing in dict.allKeys) {
-        if ([existing isKindOfClass:[NSString class]] &&
-            ![existing isEqualToString:relativePath] &&
-            [LCTweakNameKey((NSString *)existing)
-                isEqualToString:targetKey]) {
-            [dict removeObjectForKey:existing];
-            changed = YES;
-        }
-    }
-    return changed;
-}
+// LCUpdaterDeleteRegistryPathVariants lives in
+// LCUpdaterTweakState (host-tested, route-E r2 M3).
 
 /// Whole-file read caps for local imports, matching the
 /// validators downstream (Mach-O dylib cap, .deb cap):
@@ -1926,7 +1908,7 @@ static NSString * const LCUpdaterTweakOriginalSHA256DefaultsKey = @"LCAppUpdater
     [[self sharedStateLock] lock];
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSMutableDictionary *all = [self mutableOriginalPayloadHashes];
-    LCTweakDeletePathVariants(all, relativePath);
+    LCUpdaterDeleteRegistryPathVariants(all, relativePath);
     all[relativePath] = sha;
     [defaults setObject:all forKey:LCUpdaterTweakOriginalSHA256DefaultsKey];
     [[self sharedStateLock] unlock];
@@ -2031,7 +2013,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     }
     [[self sharedStateLock] lock];
     NSMutableDictionary *all = [self mutableDebMemberNames];
-    LCTweakDeletePathVariants(all, relativePath);
+    LCUpdaterDeleteRegistryPathVariants(all, relativePath);
     all[relativePath] = memberName;
     [[NSUserDefaults standardUserDefaults]
         setObject:all
@@ -3185,7 +3167,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     NSMutableDictionary *moved = [registry mutableCopy];
     id entry = moved[orphanKey];
     [moved removeObjectForKey:orphanKey];
-    LCTweakDeletePathVariants(moved, relativePath);
+    LCUpdaterDeleteRegistryPathVariants(moved, relativePath);
     moved[relativePath] = entry;
     [self saveRegistry:moved];
     // Original payload hash and .deb member name follow
@@ -3368,7 +3350,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     // Drop every case-only variant key (ambiguous ones too)
     // so the entry lives under the file's current spelling
     // exactly once.
-    LCTweakDeletePathVariants(registry, relativePath);
+    LCUpdaterDeleteRegistryPathVariants(registry, relativePath);
     registry[relativePath] = [source dictionaryValue];
     [self saveRegistry:registry];
     [[self sharedStateLock] unlock];
@@ -3437,7 +3419,7 @@ static NSString * const LCUpdaterTweakDebMembersDefaultsKey =
     // ones included: removing only the unique match (or
     // nothing, when ambiguous) left a variant binding that
     // resurrected the source on the next read/sync collect.
-    LCTweakDeletePathVariants(registry, relativePath);
+    LCUpdaterDeleteRegistryPathVariants(registry, relativePath);
     [registry removeObjectForKey:relativePath];
     [self saveRegistry:registry];
     [[self sharedStateLock] unlock];

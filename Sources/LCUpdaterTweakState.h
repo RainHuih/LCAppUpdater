@@ -72,6 +72,17 @@ FOUNDATION_EXPORT NSString * _Nullable LCUpdaterRegistryKeyForPath(
     NSDictionary * _Nullable registry,
     NSString * _Nullable relativePath);
 
+/// Deletes every case/normalization variant of relativePath
+/// from a mutable registry except the exact spelling
+/// (ambiguous variants included: LCUpdaterRegistryKeyForPath
+/// refuses to guess among them, which used to leave ghost
+/// entries beside the new exact one that resurrected on the
+/// next read/sync). Returns YES when anything was removed.
+/// Pure dictionary logic; nil/empty inputs remove nothing.
+FOUNDATION_EXPORT BOOL LCUpdaterDeleteRegistryPathVariants(
+    NSMutableDictionary * _Nullable registry,
+    NSString * _Nullable relativePath);
+
 /// Unique basename match for a manually moved tweak: the file
 /// was moved outside the app (root/global/UIAddOns/folder), so
 /// its path key misses but exactly one registry entry carries

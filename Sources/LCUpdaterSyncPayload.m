@@ -2358,3 +2358,15 @@ NSDictionary<NSString *, id> *LCUpdaterSyncKnownFieldsValue(
     }
     return value;
 }
+
+BOOL LCUpdaterSyncGistIDValid(NSString *gistID) {
+    if (![gistID isKindOfClass:[NSString class]] ||
+        !gistID.length || gistID.length > 64) {
+        return NO;
+    }
+    NSCharacterSet *allowed = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"];
+    return [gistID rangeOfCharacterFromSet:[allowed invertedSet]].location ==
+           NSNotFound;
+}
