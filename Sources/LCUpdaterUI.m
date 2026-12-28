@@ -173,31 +173,112 @@ void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
                  LCUpdaterCardBottomInset(view),
                  CGRectGetHeight(view.bounds));
 }
-CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
-    CGFloat total = 0;
-    UIView *previous = nil;
-    for (UIView *row in stack.arrangedSubviews) {
-        if (row.hidden) { continue; }
-        if (previous) {
-            total += [stack customSpacingAfterView:previous];
+/// Explicit height floor from the view's own height
+/// constraints (>= or == constant), 0 when none.
+static CGFloat LCUpdaterExplicitHeight(UIView *view) {
+    CGFloat floor = 0;
+    for (NSLayoutConstraint *constraint in view.constraints) {
+        if (constraint.firstItem == view &&
+            constraint.firstAttribute ==
+                NSLayoutAttributeHeight &&
+            !constraint.secondItem &&
+            constraint.relation !=
+                NSLayoutRelationLessThanOrEqual) {
+            floor = MAX(floor, constraint.constant);
         }
-        CGFloat rowHeight;
-        if ([row isKindOfClass:[UITextView class]] &&
-            CGRectGetHeight(row.bounds) > 0) {
-            // Scrollable notes: height is constraint-driven;
-            // fitting returns the full text height instead.
-            rowHeight = CGRectGetHeight(row.bounds);
-        } else {
-            rowHeight = ceil([row systemLayoutSizeFittingSize:
-                CGSizeMake(width, UILayoutFittingCompressedSize.height)
-                withHorizontalFittingPriority:UILayoutPriorityRequired
-                verticalFittingPriority:UILayoutPriorityFittingSizeLevel]
-                .height);
-        }
-        total += rowHeight;
-        previous = row;
     }
-    return total;
+    return floor;
+}
+/// Intrinsic height of one row, ignoring every constraint
+/// outside the row itself. Frame/fitting measures lied on
+/// device for scroll-pinned stacks (Restart Required and
+/// the IPA prompt, Hui 2026-12-28 screenshots): the stack
+/// is pinned top+bottom to the scroll content guide, so
+/// in the first tall layout pass its frame stretched to
+/// the scroll height, the fitting cache locked that huge
+/// total in, and the detent stayed near full-screen with
+/// the buttons behind the keyboard. sizeThatFits: reads
+/// text/font only and cannot be pulled by the stack.
+static CGFloat LCUpdaterRowIntrinsicHeight(UIView *row,
+                                           CGFloat width) {
+    CGFloat explicit = LCUpdaterExplicitHeight(row);
+    if ([row isKindOfClass:[UITextView class]] &&
+        CGRectGetHeight(row.bounds) > 0) {
+        // Scrollable notes: height is constraint-driven;
+        // fitting returns the full text height instead.
+        return MAX(explicit, CGRectGetHeight(row.bounds));
+    }
+    if ([row isKindOfClass:[UIStackView class]]) {
+        UIStackView *stack = (UIStackView *)row;
+        CGFloat total = 0;
+        UIView *previous = nil;
+        for (UIView *child in stack.arrangedSubviews) {
+            if (child.hidden) { continue; }
+            CGFloat childHeight =
+                LCUpdaterRowIntrinsicHeight(child, width);
+            if (stack.axis ==
+                UILayoutConstraintAxisHorizontal) {
+                total = MAX(total, childHeight);
+            } else {
+                if (previous) {
+                    total += [stack
+                        customSpacingAfterView:previous];
+                }
+                total += childHeight;
+            }
+            previous = child;
+        }
+        return MAX(explicit, total);
+    }
+    if ([row isKindOfClass:[UILabel class]] ||
+        [row isKindOfClass:[UITextField class]] ||
+        [row isKindOfClass:[UIButton class]] ||
+        [row isKindOfClass:[UISegmentedControl class]] ||
+        [row isKindOfClass:[UIActivityIndicatorView class]] ||
+        [row isKindOfClass:[UIImageView class]]) {
+        CGFloat fitting = ceil([row sizeThatFits:
+            CGSizeMake(width, CGFLOAT_MAX)].height);
+        return MAX(explicit, fitting);
+    }
+    // Plain container row (icon row, input card, buy row):
+    // tallest subview plus its top/bottom pin constants.
+    CGFloat total = explicit;
+    for (UIView *sub in row.subviews) {
+        if (sub.hidden) { continue; }
+        CGFloat padding = 0;
+        for (NSLayoutConstraint *constraint
+             in row.constraints) {
+            if (constraint.firstItem == sub &&
+                constraint.secondItem == row &&
+                constraint.firstAttribute ==
+                    NSLayoutAttributeTop) {
+                padding += constraint.constant;
+            } else if (constraint.firstItem == sub &&
+                constraint.secondItem == row &&
+                constraint.firstAttribute ==
+                    NSLayoutAttributeBottom) {
+                padding -= constraint.constant;
+            }
+        }
+        total = MAX(total, padding +
+            LCUpdaterRowIntrinsicHeight(sub, width));
+    }
+    if (total > 0) {
+        return total;
+    }
+    CGSize intrinsic = row.intrinsicContentSize;
+    if (intrinsic.height > 0 &&
+        intrinsic.height != UIViewNoIntrinsicMetric) {
+        return ceil(intrinsic.height);
+    }
+    return ceil([row systemLayoutSizeFittingSize:
+        CGSizeMake(width, UILayoutFittingCompressedSize.height)
+        withHorizontalFittingPriority:UILayoutPriorityRequired
+        verticalFittingPriority:UILayoutPriorityFittingSizeLevel]
+        .height);
+}
+CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
+    return ceil(LCUpdaterRowIntrinsicHeight(stack, width));
 }
 
 void LCUpdaterLogDetentResolve(NSString *name, CGFloat height,
@@ -206,21 +287,12 @@ void LCUpdaterLogDetentResolve(NSString *name, CGFloat height,
                  name, height, maximum);
 }
 CGFloat LCUpdaterStackFrameHeight(UIStackView *stack, CGFloat width) {
-    // Ground truth: the laid-out frame. Every card stack is
-    // top-pinned with only a bottom ceiling (or pinned to a
-    // scroll view's content guide), so its frame height is
-    // exactly the content height even inside a taller sheet.
-    // Row-by-row fitting still inflated on device (Confirm
-    // detent hit the large maximum, Download hit its 260
-    // cap, both with a large blank; Hui 2026-12-28 on
-    // 6a5ceac): arranged rows carry stack-generated
-    // constraints to the stack, and fitting a row in place
-    // lets those external constraints pull the fitted
-    // height toward the stack/sheet height.
-    CGFloat frameHeight = CGRectGetHeight(stack.bounds);
-    if (frameHeight > 0) {
-        return ceil(frameHeight);
-    }
+    // Frame height is NOT ground truth for scroll-pinned
+    // stacks: pinned top+bottom to the content guide, the
+    // frame stretches to the scroll height in a tall first
+    // layout pass and the fitting cache locked it in
+    // (Restart Required / IPA prompt near full-screen,
+    // Hui 2026-12-28). Intrinsic measure only.
     return LCUpdaterStackContentHeight(stack, width);
 }
 CGFloat LCUpdaterStackNaturalHeight(UIViewController *controller,
@@ -542,6 +614,12 @@ static NSString *LCUpdaterFittingCacheKey(
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 8;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
+    // Rows hug intrinsic height: a taller detent leaves
+    // blank below the content, never inside a label.
+    for (UIView *row in rows) {
+        [row setContentHuggingPriority:UILayoutPriorityRequired
+                               forAxis:UILayoutConstraintAxisVertical];
+    }
     _contentStack = stack;
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -599,6 +677,8 @@ static NSString *LCUpdaterFittingCacheKey(
         constraintEqualToAnchor:
             self.view.keyboardLayoutGuide.topAnchor
                        constant:-12];
+    _buttonsKeyboardBottom.priority =
+        UILayoutPriorityRequired - 1;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:safe.topAnchor constant:12],
         [scroll.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
@@ -642,6 +722,22 @@ static NSString *LCUpdaterFittingCacheKey(
         self.sheetPresentationController.prefersGrabberVisible = YES;
         self.sheetPresentationController.preferredCornerRadius = 28;
         LCUpdaterApplySolidSheetBackground(self);
+    }
+    // Pre-measure so the detent resolver's first read is
+    // the content height, not the half-screen fallback
+    // (which then had to shrink in). Layout remeasures at
+    // the real width/safe inset and invalidates if off.
+    CGFloat preWidth = CGRectGetWidth(self.view.bounds);
+    if (preWidth > 0) {
+        CGFloat buttonHeight = LCScaledValue(48);
+        CGFloat buttonsHeight = _buttons.count <= 2
+            ? buttonHeight
+            : _buttons.count * buttonHeight +
+                  (_buttons.count - 1) * 8;
+        self.preferredContentSize = CGSizeMake(preWidth,
+            12 + LCUpdaterStackContentHeight(
+                     _contentStack, preWidth - 32) +
+                12 + buttonsHeight + 12);
     }
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(keyboardFrameChanged:)
@@ -687,8 +783,19 @@ static NSString *LCUpdaterFittingCacheKey(
         overlap > self.view.safeAreaInsets.bottom;
     _buttonsKeyboardBottom.constant =
         keyboardUp ? -12 + clampDelta : -12;
-    _buttonsKeyboardBottom.active = keyboardUp;
-    _buttonsBottom.active = !keyboardUp;
+    // Deactivate the losing anchor first and keep the
+    // keyboard anchor below required priority: activating
+    // it while the rest anchor was still on made two
+    // required bottom anchors conflict, Auto Layout broke
+    // one, and the buttons stayed behind the keyboard
+    // (IPA prompt, Hui 2026-12-28).
+    if (keyboardUp) {
+        _buttonsBottom.active = NO;
+        _buttonsKeyboardBottom.active = YES;
+    } else {
+        _buttonsKeyboardBottom.active = NO;
+        _buttonsBottom.active = YES;
+    }
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];

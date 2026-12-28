@@ -175,6 +175,10 @@
         [rows addObject:buyRow];
     }
     _stack = [[UIStackView alloc] initWithArrangedSubviews:rows];
+    for (UIView *row in rows) {
+        [row setContentHuggingPriority:UILayoutPriorityRequired
+                               forAxis:UILayoutConstraintAxisVertical];
+    }
     _stack.axis = UILayoutConstraintAxisVertical;
     _stack.alignment = UIStackViewAlignmentFill;
     _stack.spacing = 8;
@@ -275,6 +279,8 @@
             constraintEqualToAnchor:
                 self.view.keyboardLayoutGuide.topAnchor
                            constant:-12];
+    _buttonsKeyboardBottom.priority =
+        UILayoutPriorityRequired - 1;
         [[NSNotificationCenter defaultCenter]
             addObserver:self
                selector:@selector(keyboardFrameChanged:)
@@ -320,8 +326,19 @@
     BOOL keyboardUp = overlap > self.view.safeAreaInsets.bottom;
     _buttonsKeyboardBottom.constant =
         keyboardUp ? -12 + clampDelta : -12;
-    _buttonsKeyboardBottom.active = keyboardUp;
-    _buttonsBottom.active = !keyboardUp;
+    // Deactivate the losing anchor first and keep the
+    // keyboard anchor below required priority: activating
+    // it while the rest anchor was still on made two
+    // required bottom anchors conflict, Auto Layout broke
+    // one, and the buttons stayed behind the keyboard
+    // (IPA prompt, Hui 2026-12-28).
+    if (keyboardUp) {
+        _buttonsBottom.active = NO;
+        _buttonsKeyboardBottom.active = YES;
+    } else {
+        _buttonsKeyboardBottom.active = NO;
+        _buttonsBottom.active = YES;
+    }
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];

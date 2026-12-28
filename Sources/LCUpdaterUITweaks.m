@@ -9504,6 +9504,10 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     _contentStack.axis = UILayoutConstraintAxisVertical;
     _contentStack.spacing = 8;
     _contentStack.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIView *row in _contentStack.arrangedSubviews) {
+        [row setContentHuggingPriority:UILayoutPriorityRequired
+                               forAxis:UILayoutConstraintAxisVertical];
+    }
     [_contentStack setCustomSpacing:16 afterView:title];
     [_contentStack setCustomSpacing:8 afterView:_kindControl];
     // Scrollable content (route-D M3, mirroring Unlock):
@@ -9559,6 +9563,8 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
     _buttonsKeyboardBottom = [buttons.bottomAnchor
         constraintEqualToAnchor:
             self.view.keyboardLayoutGuide.topAnchor constant:-12];
+    _buttonsKeyboardBottom.priority =
+        UILayoutPriorityRequired - 1;
     NSLayoutConstraint *buttonsWidth = [buttons.widthAnchor
         constraintEqualToAnchor:safe.widthAnchor constant:-32];
     buttonsWidth.priority = UILayoutPriorityDefaultHigh;
@@ -9693,8 +9699,19 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
         MAX(0, minBottomY - (keyboardTopY - 12));
     _buttonsKeyboardBottom.constant =
         keyboardUp ? -12 + clampDelta : -12;
-    _buttonsKeyboardBottom.active = keyboardUp;
-    _buttonsBottom.active = !keyboardUp;
+    // Deactivate the losing anchor first and keep the
+    // keyboard anchor below required priority: activating
+    // it while the rest anchor was still on made two
+    // required bottom anchors conflict, Auto Layout broke
+    // one, and the buttons stayed behind the keyboard
+    // (IPA prompt, Hui 2026-12-28).
+    if (keyboardUp) {
+        _buttonsBottom.active = NO;
+        _buttonsKeyboardBottom.active = YES;
+    } else {
+        _buttonsKeyboardBottom.active = NO;
+        _buttonsBottom.active = YES;
+    }
     [UIView animateWithDuration:0.25 animations:^{
         [self.view layoutIfNeeded];
     }];
