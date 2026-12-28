@@ -18,8 +18,10 @@
 > and back up your data first.
 
 Inject `LCAppUpdater.dylib` into
-[LiveContainer](https://github.com/LiveContainer/LiveContainer) **itself**;
-it overlays the native Sources page with four tabs —
+[LiveContainer](https://github.com/LiveContainer/LiveContainer) **itself**.
+On LiveContainer 3.8.17+ it loads from `Tweaks/UIAddOns` and gets its
+own official **Update** tab; on older LiveContainer it overlays the
+native Sources page instead. Either way it provides four tabs —
 **Installed / Sources / Tweaks / Settings** — and hands installs off to
 LiveContainer's native flow. Latest stable: **2.0.1** · iOS 15+, arm64 · MIT.
 
@@ -66,8 +68,12 @@ LiveContainer's native flow. Latest stable: **2.0.1** · iOS 15+, arm64 · MIT.
    management once to create the folder, then move the dylib in via
    the Files app) and enable it there. It gets its own **Update**
    tab; no developer option needed. Upgrading from an older install?
-   The plugin copies itself into `UIAddOns` automatically on first
-   launch under the new LiveContainer.
+   A copy in the legacy Tweaks root copies itself into `UIAddOns`
+   automatically on first launch under the new LiveContainer.
+   Exception: a copy already running from `global/` or an app
+   subfolder is left alone (migrating it would load the plugin
+   twice) — move that copy into `UIAddOns` manually once and
+   delete the old one.
 3. **Older LiveContainer:** import it into the **global** Tweaks root
    (not an app subfolder), tap **Sign**, then LiveContainer
    **Settings** → tap the version number **5 times** → Developer
@@ -118,10 +124,13 @@ GitHub reports for the release asset (missing digest = no install);
 there is no separate publisher signature, so trust rests on TLS plus
 this repository. Each release ships `LCAppUpdater.dylib.sha256` for
 manual verification (`shasum -a 256 -c`). Sources are third-party JSON
-fetched over HTTP(S) (plain HTTP is allowed; tweak sources warn) without
-content signatures — treat them as untrusted
+fetched over HTTP(S) without content signatures — treat them as untrusted
 input: structure, size, and download integrity are validated, but a
-compromised source can still list wrong metadata. The bundled XOR
+compromised source can still list wrong metadata. Plain HTTP is
+restricted: public-host tweak sources over HTTP are refused outright
+(HTTPS required; only provably local addresses — LAN, loopback,
+`.local` — may use HTTP, after an explicit confirmation), and public
+app-archive downloads over HTTP are upgraded to HTTPS. The bundled XOR
 keystream for encrypted sources is obfuscation, not encryption.
 
 ## Acknowledgements

@@ -16,8 +16,10 @@
 > 个人项目，仅供备份与参考，不承诺兼容性、稳定性与长期维护。使用风险自负，请先备份数据。
 
 将 `LCAppUpdater.dylib` 注入 [LiveContainer](https://github.com/LiveContainer/LiveContainer)
-自身，覆盖其原生软件源页，提供四个标签页：**已安装 / 软件源 / 插件 / 设置**。
-安装仍走 LiveContainer 原生流程。最新稳定版 **2.0.1**，iOS 15+，arm64，MIT。
+自身。LiveContainer 3.8.17+ 上它从 `Tweaks/UIAddOns` 加载，拥有独立的官方
+**Update** 标签页；旧版 LiveContainer 上则覆盖原生软件源页。两种入口都提供
+四个标签页：**已安装 / 软件源 / 插件 / 设置**，安装仍走 LiveContainer
+原生流程。最新稳定版 **2.0.1**，iOS 15+，arm64，MIT。
 
 ## 功能
 
@@ -46,8 +48,10 @@
 2. **LiveContainer 3.8.17+（推荐）**：放进 `Documents/Tweaks/UIAddOns/`
    （先打开一次 LiveContainer 的插件管理页创建该文件夹，再用文件 App
    移入 dylib）并在那里启用。插件有独立的 **Update** 标签页，无需开发者
-   选项。从旧版升级时，插件会在新版 LiveContainer 首次启动时自动复制
-   到 `UIAddOns`。
+   选项。从旧版升级时，位于旧版插件根目录的副本会在新版 LiveContainer
+   首次启动时自动复制到 `UIAddOns`。例外：已在 `global/` 或应用子文件夹
+   中运行的副本不会自动迁移（迁移会导致插件加载两次），需手动移入
+   `UIAddOns` 一次并删除旧副本。
 3. **旧版 LiveContainer**：导入到**全局**插件根目录（不要放进应用子
    文件夹），点**签名**，再到 LiveContainer **设置** → 连点底部版本号
    **5 次** → 开发者设置 → 开启**将插件加载到 LiveContainer 自身**。
@@ -88,8 +92,11 @@ sh Tests/run_tests.sh    # 单元测试
 自更新仅安装 SHA-256 与 GitHub 发布资产摘要一致的 dylib（无摘要则不安装）；
 无独立发布者签名，信任基于 TLS 与本仓库。每个 Release 附带
 `LCAppUpdater.dylib.sha256` 供手动校验（`shasum -a 256 -c`）。
-内置与用户软件源均为第三方 HTTP(S) JSON（明文 HTTP 允许，插件源会警告），无内容签名，请按不可信输入对待：
+内置与用户软件源均为第三方 HTTP(S) JSON，无内容签名，请按不可信输入对待：
 插件校验结构、大小与下载完整性，但被攻陷的源仍可列出错误元数据。
+明文 HTTP 受限制：公网插件源使用 HTTP 会被直接拒绝（必须用 HTTPS；
+仅可证为本地的地址——局域网、回环、`.local`——可在明确确认后使用
+HTTP），公网应用归档的 HTTP 下载会被升级为 HTTPS。
 加密源的 XOR 密钥流只是混淆，不是加密。
 
 ## 致谢

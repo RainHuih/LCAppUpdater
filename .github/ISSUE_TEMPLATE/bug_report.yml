@@ -14,7 +14,7 @@ body:
     attributes:
       label: LCAppUpdater version
       description: Exact version, including any beta suffix（请填写完整版本号，包括 beta 后缀）.
-      placeholder: "e.g. 2.0.1 or 2.1-beta.1"
+      placeholder: "e.g. 2.0.1 or 2.1-beta.11"
     validations:
       required: true
 
@@ -23,7 +23,7 @@ body:
     attributes:
       label: LiveContainer version
       description: Version of the LiveContainer build LCAppUpdater is injected into（LCAppUpdater 所注入的 LiveContainer 版本）.
-      placeholder: "e.g. 3.5.1"
+      placeholder: "e.g. 3.8.17 Nightly or 3.7.0"
     validations:
       required: true
 
@@ -42,6 +42,8 @@ body:
       label: Install method
       description: How LiveContainer / LCAppUpdater was installed. If none of these fit, pick "Other / Not sure" and explain under Additional context（安装方式；如不符合请选择 Other 并在下方说明）.
       options:
+        - "LiveContainer 3.8.17+: LCAppUpdater in Tweaks/UIAddOns (official Update tab)"
+        - "Older LiveContainer: LCAppUpdater in global Tweaks root (Sources overlay)"
         - LiveContainer via AltStore / SideStore, LCAppUpdater release dylib
         - LiveContainer via TrollStore, LCAppUpdater release dylib
         - LCAppUpdater via self-update (stable channel)
@@ -72,7 +74,7 @@ body:
       label: Steps to reproduce
       description: Minimal steps from a fresh LiveContainer launch, if possible. Name the tab and the exact taps（复现步骤；请写明所在标签页和具体操作）.
       placeholder: |
-        1. Open LiveContainer and open the Sources tab (or tap the dock fallback button if it is shown)
+        1. Open LiveContainer and open the Update tab (3.8.17+ UIAddOns) or the Sources tab overlay (older LiveContainer)
         2. Go to the Installed tab
         3. ...
     validations:
@@ -98,7 +100,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: "Open LCAppUpdater **Settings > Data > Export Diagnostics** (or View Log), reproduce the problem, then share the redacted diagnostics here. Please review the log before posting and remove anything private (tokens, personal URLs)（在 设置 > 诊断 中查看日志；粘贴前请检查并移除 token 等隐私信息）."
+      description: "Open LCAppUpdater **Settings > Diagnostics > Export Diagnostics** (or View Log), reproduce the problem, then share the redacted diagnostics here. Please review the log before posting and remove anything private (tokens, personal URLs)（在 设置 > 诊断 中查看日志；粘贴前请检查并移除 token 等隐私信息）."
       placeholder: "Paste the relevant diagnostics log lines here, or write 'No relevant log lines' if there are none."
       render: text
     validations:

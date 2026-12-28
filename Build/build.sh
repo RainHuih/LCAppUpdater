@@ -20,6 +20,18 @@ cleanup() {
   exit "$rc"
 }
 trap cleanup EXIT
+# E-m9: the .sha256 sidecar is part of the deliverable
+# (self-update verifies against it); fail before compiling
+# when no checksum tool exists instead of silently
+# shipping a dylib without one.
+if command -v shasum >/dev/null 2>&1; then
+  SHA256_CMD="shasum -a 256"
+elif command -v sha256sum >/dev/null 2>&1; then
+  SHA256_CMD="sha256sum"
+else
+  echo "error: neither shasum nor sha256sum found; cannot write the .sha256 sidecar" >&2
+  exit 1
+fi
 SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 OUT="${1:-$ROOT/dist/LCAppUpdater.dylib}"
 
@@ -106,10 +118,15 @@ fi
 [ -s "$WORK/link.log" ] && cat "$WORK/link.log" >&2
 echo "Link step: $(( $(date +%s) - START ))s"
 
-# D12: checksum sidecar next to the dylib.
-if command -v shasum >/dev/null 2>&1; then
-  (cd "$(dirname "$OUT")" && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+# D12: checksum sidecar next to the dylib. Mandatory:
+# a missing/empty sidecar fails the build (E-m9).
+# shellcheck disable=SC2086
+(cd "$(dirname "$OUT")" && $SHA256_CMD "$(basename "$OUT")" > "$(basename "$OUT").sha256")
+if [ ! -s "$OUT.sha256" ]; then
+  echo "error: checksum sidecar missing or empty: $OUT.sha256" >&2
+  exit 1
 fi
+echo "Sidecar $OUT.sha256"
 echo "Built $OUT"
 file "$OUT"
 xcrun lipo -info "$OUT"

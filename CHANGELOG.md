@@ -6,6 +6,45 @@ Chinese, kept in the language they were originally written in.
 
 [English README](README.md) · [简体中文 README](README.zh-CN.md)
 
+## Unreleased
+
+- EN: Dev builds after 2.1-beta.11: global tweak folder
+  support (host + guest injection scope, cross-scope
+  duplicate detection), orphan binding transfer prompts
+  when a tweak file moves, install-to-folder picker for
+  imports, Search/Import entry merge, and dialog cards
+  that size to their content. A second full-code review
+  round (147 findings: 10 blocking / 48 major / 89 minor,
+  fixed in 6 batches) hardened cloud sync (unreadable
+  entries no longer tombstone, clock-clamp freeze,
+  purge anti-rollback), tweak state (cross-scope deb
+  duplicates, journal identity checks), downloads and
+  archives (identity keys, staged-park journal, bounded
+  source parsing), self-update (fat-dylib provenance,
+  post-sign binding), UI (card fitting, toast, spacing,
+  VoiceOver), tests (comment-proof source anchors,
+  orchestration sequence tests, parallel runner with
+  per-test timeouts and ASan/UBSan on the big suites),
+  localization (14 missing keys translated, 50 dead keys
+  removed), and docs. Reserved, not yet implemented:
+  a unified "Download IPA from URL" entry (Browse/
+  Installed, plus .ipa/.tipa detection in tweak import).
+- 中文：2.1-beta.11 之后的 Dev 改动：global 插件文件夹适配
+  （宿主+客体注入范围、跨范围重复检测）、插件文件移动后的
+  孤儿绑定转移提示、导入时安装选文件夹、Search/Import
+  入口合并、弹窗卡片贴内容高度。第二轮全代码 review
+  （147 条：blocking 10 / major 48 / minor 89，分 6 批修完）
+  加固云同步（读不懂条目不再发 tombstone、时钟钳制冻结、
+  purge 防重放）、插件状态（跨范围 deb 重复、journal 身份
+  校验）、下载与归档（身份键、staged park journal、软件源
+  解析有界化）、自更新（fat dylib 来源校验、签名后绑定）、
+  界面（卡片贴合、toast、间距、VoiceOver）、测试（防注释
+  假绿的源码锚点、编排序列测试、并行 runner 带单测超时与
+  大测试 ASan/UBSan）、本地化（补译 14 个缺失 key、删除
+  50 个死 key）与文档。预留未实施：统一的「从 URL 下载
+  IPA」入口（Browse/Installed，及插件导入识别
+  .ipa/.tipa）。
+
 ## 2.1-beta.11
 
 - EN: LiveContainer 3.8.17 Nightly support (#39): the plugin

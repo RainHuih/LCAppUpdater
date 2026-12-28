@@ -77,6 +77,51 @@ int main(void) {
         CHECK([LCUpdaterLocalizedErrorMessage(foreign) isEqualToString:
                @"无法完成此操作。"], "foreign text generic in Chinese UI");
 
+        // Batch 6 sweep: keys added by batches 2/3/5 and the
+        // route-E m1 gaps render Chinese (not English fallback),
+        // placeholders intact.
+        CHECK([LCLocalized(@"The tweak's backups could not be moved, so the change was cancelled.")
+                  isEqualToString:@"插件备份无法移动，更改已取消。"],
+              "batch6 move-backup failure Chinese");
+        CHECK([LCLocalizedFormat(@"%@ (Tweaks: %lu)", @"Foo", (unsigned long)3)
+                  isEqualToString:@"Foo（插件：3）"],
+              "batch6 tweaks count Chinese");
+        CHECK([LCLocalized(@"Delete Enabled Copy and Replace")
+                  isEqualToString:@"删除已启用副本并替换"],
+              "batch6 duplicate delete Chinese");
+        CHECK([LCLocalizedFormat(@"Skipped over limit: %lu", (unsigned long)2)
+                  isEqualToString:@"超出上限跳过：2"],
+              "batch6 skipped-over-limit Chinese");
+        CHECK([LCLocalized(@"Source payload is too complex to parse safely.")
+                  isEqualToString:@"软件源内容过于复杂，无法安全解析。"],
+              "batch6 payload-too-complex Chinese");
+        CHECK([LCLocalized(@"Floating menu for LiveContainer")
+                  isEqualToString:@"LiveContainer 悬浮菜单"],
+              "batch6 recommended description Chinese");
+
+        // Batch 7 direct IPA link entry keys render Chinese.
+        CHECK([LCLocalized(@"Download IPA from URL")
+                  isEqualToString:@"从链接下载 IPA"],
+              "batch7 download IPA from URL Chinese");
+        CHECK([LCLocalized(@"Paste a direct download link for an .ipa file.")
+                  isEqualToString:@"粘贴 .ipa 文件的直链。"],
+              "batch7 paste direct link Chinese");
+        CHECK([LCLocalized(@"Paste a download link for a .dylib, .deb, or .ipa.")
+                  isEqualToString:@"粘贴 .dylib、.deb 或 .ipa 的下载链接。"],
+              "batch7 tweaks paste link Chinese");
+        CHECK([LCLocalized(@"Download") isEqualToString:@"下载"] &&
+              [LCLocalized(@"Direct Link") isEqualToString:@"直链"],
+              "batch7 download/direct link Chinese");
+        CHECK([LCLocalized(@"This link is not a supported IPA download link.")
+                  isEqualToString:@"这个链接不是受支持的 IPA 下载链接。"],
+              "batch7 unsupported link Chinese");
+        CHECK([LCLocalized(@"The downloaded file is not a readable IPA. It was not handed to LiveContainer.")
+                  isEqualToString:@"下载的文件不是可读的 IPA，未交给 LiveContainer。"],
+              "batch7 unreadable IPA Chinese");
+        CHECK([LCLocalized(@"The page closed before the download could start. Paste the link again.")
+                  isEqualToString:@"页面已关闭，下载未能开始，请重新粘贴链接。"],
+              "batch7 host-gone feedback Chinese");
+
         if (saved) {
             [defaults setObject:saved forKey:LCUpdaterLanguageDefaultsKey];
         } else {
