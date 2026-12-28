@@ -320,10 +320,11 @@ static void LCUpdaterStorageDeleteItems(
     self.tableView.estimatedRowHeight = 62;
     LCApplyCardSectionInset(self.tableView);
     // Room for the pinned Clean Selected bar (44 button +
-    // 10+10 padding + 16 clearance above the bar).
-    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 80, 0);
+    // 8 top padding + 16 clearance above the bar, less the
+    // 24 the button sits into the safe area, see below).
+    self.tableView.contentInset = UIEdgeInsetsMake(0, 0, 56, 0);
     self.tableView.verticalScrollIndicatorInsets =
-        UIEdgeInsetsMake(0, 0, 80, 0);
+        UIEdgeInsetsMake(0, 0, 56, 0);
     _selected = [NSMutableSet set];
     _collapsedGroups = [NSMutableSet set];
     _refreshItem = [[UIBarButtonItem alloc]
@@ -398,8 +399,13 @@ static void LCUpdaterStorageDeleteItems(
             constraintLessThanOrEqualToConstant:340],
         cleanWidth,
         [_cleanButton.heightAnchor constraintEqualToConstant:44],
+        // +16 into the safe area: the floating tab capsule
+        // sits well below the safe-area bottom on iOS 26, so
+        // safe-8 left a large blank gap above the capsule
+        // (Hui screenshot 2026-12-28). 24 lower still clears
+        // the capsule and the home indicator.
         [_cleanButton.bottomAnchor
-            constraintEqualToAnchor:safe.bottomAnchor constant:-8],
+            constraintEqualToAnchor:safe.bottomAnchor constant:16],
     ]];
     [self updateCleanButton];
 }
@@ -1192,24 +1198,24 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
                 constraintEqualToAnchor:content.leadingAnchor
                                constant:16],
             [size.topAnchor constraintEqualToAnchor:title.bottomAnchor
-                                           constant:2],
+                                           constant:4],
             [size.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
             [subtitle.topAnchor constraintEqualToAnchor:size.bottomAnchor
-                                               constant:2],
+                                               constant:4],
             [subtitle.leadingAnchor
                 constraintEqualToAnchor:title.leadingAnchor],
             [subtitle.trailingAnchor
                 constraintLessThanOrEqualToAnchor:content.trailingAnchor
                                          constant:-16],
             [bar.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor
-                                          constant:12],
+                                          constant:8],
             [bar.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
             [bar.trailingAnchor
                 constraintEqualToAnchor:content.trailingAnchor
                                constant:-16],
             [bar.heightAnchor constraintEqualToConstant:8],
             [legend.topAnchor constraintEqualToAnchor:bar.bottomAnchor
-                                             constant:6],
+                                             constant:4],
             [legend.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
             [legend.trailingAnchor
                 constraintEqualToAnchor:bar.trailingAnchor],
@@ -1509,7 +1515,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (indexPath.section == 0) {
-        return LCScaledValue(142);
+        return LCScaledValue(150);
     }
     return indexPath.row == 0 ? LCScaledValue(50)
                               : LCScaledValue(62);
@@ -1518,7 +1524,7 @@ static UIImageView *LCStorageIcon(UITableViewCell *cell, NSInteger tag) {
 - (CGFloat)tableView:(UITableView *)tableView
     estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     // Estimates must match the fixed heights: a flat 62
-    // estimate against the 142 header shifted contentSize
+    // estimate against the 150 header shifted contentSize
     // when the header re-entered, overlapping cards while
     // scrolling back up.
     return [self tableView:tableView
