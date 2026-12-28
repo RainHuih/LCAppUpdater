@@ -65,6 +65,19 @@ static void LCUpdaterSigField(LCUpdaterSigState *sig, NSString *value) {
     // "a\0b" and "a\0c" signed identically and a display
     // change past the NUL deduped away.
     NSData *utf8 = [value dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8) {
+        // No UTF-8 form (unpaired surrogate): signing the
+        // empty byte string aliased it with @"" and with every
+        // other unencodable value. Sign the UTF-16 units with
+        // a distinct marker instead.
+        NSData *utf16 =
+            [value dataUsingEncoding:NSUTF16LittleEndianEncoding];
+        LCUpdaterSigRaw(sig, @"u16:");
+        LCUpdaterSigInteger(sig, (NSInteger)utf16.length);
+        LCUpdaterSigBytes(sig, utf16.bytes, utf16.length);
+        LCUpdaterSigRaw(sig, @";");
+        return;
+    }
     LCUpdaterSigInteger(sig, (NSInteger)utf8.length);
     LCUpdaterSigBytes(sig, utf8.bytes, utf8.length);
     LCUpdaterSigRaw(sig, @";");
@@ -120,6 +133,37 @@ static void LCUpdaterSigVersion(LCUpdaterSigState *sig,
     LCUpdaterSigBool(sig, version.prerelease);
     LCUpdaterSigBool(sig, version.isGitHub);
     LCUpdaterSigField(sig, version.displayVersion);
+    LCUpdaterSigField(sig, version.declaredBundleIdentifier);
+}
+
+// Per-version subhash cached by object identity, like the
+// per-app cache below: match allVersions re-signs versions
+// already hashed via the library, and progressive publishes
+// reuse the same version objects.
+static uint64_t LCUpdaterSigVersionHash(LCSourceVersion *version) {
+    static NSMapTable<LCSourceVersion *, NSNumber *> *cache;
+    static NSObject *cacheLock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMapTable weakToStrongObjectsMapTable];
+        cacheLock = [[NSObject alloc] init];
+    });
+    @synchronized (cacheLock) {
+        NSNumber *hit = [cache objectForKey:version];
+        if (hit) { return hit.unsignedLongLongValue; }
+    }
+    LCUpdaterSigState sub = {14695981039346656037ULL};
+    LCUpdaterSigVersion(&sub, version);
+    @synchronized (cacheLock) {
+        [cache setObject:@(sub.hash) forKey:version];
+    }
+    return sub.hash;
+}
+static void LCUpdaterSigVersionCached(LCUpdaterSigState *sig,
+                                      LCSourceVersion *version) {
+    if (!version) { LCUpdaterSigRaw(sig, @"<nil>;"); return; }
+    uint64_t h = LCUpdaterSigVersionHash(version);
+    LCUpdaterSigBytes(sig, &h, sizeof(h));
 }
 static void LCUpdaterSigSourceApp(LCUpdaterSigState *sig, LCSourceApp *app) {
     if (!app) {
@@ -141,7 +185,7 @@ static void LCUpdaterSigSourceApp(LCUpdaterSigState *sig, LCSourceApp *app) {
     LCUpdaterSigField(sig, app.gitHubFullName);
     LCUpdaterSigCount(sig, @"versions", app.versions.count);
     for (LCSourceVersion *version in app.versions ?: @[]) {
-        LCUpdaterSigVersion(sig, version);
+        LCUpdaterSigVersionCached(sig, version);
     }
     // latestVersion is normally an element of versions
     // (firstObject, or the aggregate winner): hashing it
@@ -157,7 +201,7 @@ static void LCUpdaterSigSourceApp(LCUpdaterSigState *sig, LCSourceApp *app) {
         LCUpdaterSigInteger(sig, (NSInteger)latestIndex);
     } else {
         LCUpdaterSigRaw(sig, @"<latest>");
-        LCUpdaterSigVersion(sig, app.latestVersion);
+        LCUpdaterSigVersionCached(sig, app.latestVersion);
     }
 }
 static void LCUpdaterSigInstalled(LCUpdaterSigState *sig,
@@ -211,15 +255,39 @@ static void LCUpdaterSigSourceAppCached(LCUpdaterSigState *sig,
 static void LCUpdaterSigMatch(LCUpdaterSigState *sig, LCAppUpdateMatch *match) {
     LCUpdaterSigInstalled(sig, match.installed);
     LCUpdaterSigSourceAppCached(sig, match.sourceApp);
+    // Every version, not just the count: a same-count swap
+    // (a version's URL/date/declared bundle changed) is a
+    // display change the count alone deduped away.
     LCUpdaterSigCount(sig, @"allVersions", match.allVersions.count);
-    // Resolution identity/state only: its target/metadata
-    // sources are library apps already hashed above.
+    for (LCSourceVersion *version in match.allVersions ?: @[]) {
+        LCUpdaterSigVersionCached(sig, version);
+    }
+    // Resolution state plus the coherent metadata copied into
+    // it: the metadata fields are what Installed/Updates
+    // render, and they can change while state/keys stay put.
     LCUpdaterTargetResolution *res = match.targetResolution;
     LCUpdaterSigInteger(sig, res.state);
     LCUpdaterSigBool(sig, res.hasAllowedDownload);
     LCUpdaterSigBool(sig, res.hasUpdate);
     LCUpdaterSigField(sig, res.targetSourceKey);
+    LCUpdaterSigField(sig, res.metadataSourceKey);
     LCUpdaterSigField(sig, res.targetIdentity);
+    LCUpdaterSigField(sig, res.metadataName);
+    LCUpdaterSigField(sig, res.metadataBundleIdentifier);
+    LCUpdaterSigField(sig, res.metadataDeveloperName);
+    LCUpdaterSigURL(sig, res.metadataIconURL);
+    LCUpdaterSigField(sig, res.metadataSubtitle);
+    LCUpdaterSigField(sig, res.metadataAppDescription);
+    LCUpdaterSigField(sig, res.metadataSourceName);
+    LCUpdaterSigURL(sig, res.metadataSourceURL);
+    LCUpdaterSigBool(sig, res.metadataIsGitHub);
+    LCUpdaterSigField(sig, res.metadataGitHubFullName);
+    LCUpdaterTargetCandidate *candidate = res.targetCandidate;
+    LCUpdaterSigField(sig, candidate.version);
+    LCUpdaterSigField(sig, candidate.buildVersion);
+    LCUpdaterSigDate(sig, candidate.releaseDate);
+    LCUpdaterSigURL(sig, candidate.downloadURL);
+    LCUpdaterSigBool(sig, candidate.downloadRejected);
     LCUpdaterSigRaw(sig, @"<lockedSourceApp>");
     LCUpdaterSigSourceAppCached(sig, match.lockedSourceApp);
     LCUpdaterSigBool(sig, match.hasUpdate);
@@ -249,6 +317,17 @@ static void LCUpdaterSigStatuses(LCUpdaterSigState *sig, NSString *section,
         // dedupe away as "no display change", or reach the
         // visible-row reload with a shrunk row count.
         LCUpdaterSigBool(sig, status.hasTweakReleaseAssets);
+        LCUpdaterSigURL(sig, status.iconURL);
+        LCUpdaterSigField(sig, status.errorMessageKey);
+        LCUpdaterSigCount(sig, @"errorArgs",
+                          status.errorMessageArguments.count);
+        for (id argument in status.errorMessageArguments ?: @[]) {
+            LCUpdaterSigField(sig, [argument description]);
+        }
+        LCUpdaterSigBool(sig, status.payloadSuccessfullyFetched);
+        LCUpdaterSigField(sig, status.unlockedUDIDHash);
+        LCUpdaterSigField(sig, status.error.domain);
+        LCUpdaterSigInteger(sig, status.error.code);
         // Apps themselves are hashed once via library;
         // hashing them again per status doubled the cost.
         LCUpdaterSigCount(sig, @"statusApps", status.apps.count);

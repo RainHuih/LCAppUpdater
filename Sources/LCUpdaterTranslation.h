@@ -296,12 +296,17 @@ NSString *LCUpdaterTranslationAuthoritativeKeyStore(
 BOOL LCUpdaterTranslationKeychainReadIsRetryable(NSInteger status);
 
 /// Provider error text with every one of `secrets` (the
-/// user's own stored API keys) replaced by "***", exact
-/// and percent-encoded spellings, secrets shorter than 4
-/// characters ignored. Applied before truncation, so a
-/// key straddling the length cap cannot leak its prefix
-/// (B2-m4: a gateway echoing the full key in its error
-/// message must not reach UI/breaker/alert storage).
+/// user's own stored API keys) replaced by "***": exact,
+/// JSON/\u-escaped, percent-encoded (either hex case,
+/// partial forms judged decoded), base64 (standard and
+/// URL-safe, padded or not, folded, embedded at any
+/// offset judged decoded) and hex spellings; secrets
+/// shorter than 4 characters ignored. Applied before
+/// truncation, so a key straddling the length cap cannot
+/// leak its prefix (a gateway echoing the key in its
+/// error message must not reach UI/breaker/alert
+/// storage). Also applied to translated text and model
+/// ids, which a gateway could likewise echo the key into.
 NSString *LCUpdaterTranslationScrubbedProviderErrorText(
     NSString * _Nullable text,
     NSArray<NSString *> * _Nullable secrets);
@@ -338,10 +343,17 @@ BOOL LCUpdaterTranslationIsRedirectStatus(NSInteger status);
 /// replay cookies to the configured endpoint.
 NSURLSessionConfiguration *LCUpdaterTranslationSessionConfiguration(void);
 
-/// Chat-completions request body for one chunk. OpenAI-preset
-/// reasoning models (o-series, gpt-5 family) reject a custom
-/// temperature and require max_completion_tokens, so those get
-/// neither temperature nor max_tokens. Gemini models (any
+/// Chat-completions request body for one chunk. OpenAI
+/// reasoning models (o-series, gpt-5 family, any provider:
+/// any "/"-separated segment of the id carrying the family
+/// prefix, so custom-gateway "o3-mini" and "openai/gpt-5"
+/// count; the id is sent verbatim) reject a custom
+/// temperature and require max_completion_tokens, so those
+/// get neither temperature nor max_tokens, plus
+/// reasoning_effort "low" and a doubled budget. A
+/// same-named non-reasoning model rejects that shape and
+/// the bounded downgrade negotiates it down. Gemini
+/// models (any
 /// "/"-separated segment of the model id starting with
 /// "gemini", any provider/gateway; the id is sent verbatim
 /// apart from the models/gemini normalization) count thinking
@@ -358,8 +370,12 @@ NSDictionary *LCUpdaterTranslationRequestBody(
 /// text and the body that was sent, returns a copy with the
 /// offending parameter removed/swapped (temperature and
 /// reasoning_effort dropped; max_tokens <->
-/// max_completion_tokens), or nil when the
-/// error names no parameter this body carries. Callers retry
+/// max_completion_tokens), or — when the token parameter's
+/// value exceeds the model/gateway output cap — with the
+/// value reduced (explicit cap parsed from the error when
+/// present, otherwise halved, floor 256) under the same
+/// name. Nil when the error names no parameter this body
+/// carries. Callers retry
 /// at most LCUpdaterTranslationDowngradeBudget() times and
 /// only with a changed body, so a gateway cannot loop the
 /// client into unbounded requests.
@@ -507,10 +523,16 @@ typedef NS_ENUM(NSInteger, LCUpdaterTranslationFailureClass) {
     /// Ordinary failure: no breaker.
     LCUpdaterTranslationFailureClassNone = 0,
     /// Account/config error (bad key, exhausted balance /
-    /// quota, suspended/expired account): 5-minute cooldown.
-    /// HTTP 401/402 always; HTTP 403 only with account
-    /// wording (a plain forbidden must not trip it); 200
-    /// error bodies by auth/payment phrases. Phrase needles
+    /// quota, suspended/expired account, wrong base path):
+    /// 5-minute cooldown. HTTP 401/402/404/405 always (the
+    /// parameter downgrade only runs on 400/422, so a 404
+    /// has no downgrade path to protect); HTTP 403 only
+    /// with account wording (a plain forbidden must not
+    /// trip it); 200 error bodies by auth/payment phrases,
+    /// including parameter-shape rejections (the chunk
+    /// path downgrades before consulting the breaker, so
+    /// those only trip once negotiation is exhausted).
+    /// Phrase needles
     /// only — bare "balance" ("load balancer"),
     /// "insufficient" ("insufficient capacity") and
     /// "billing"/"quota" never match.
@@ -536,6 +558,38 @@ BOOL LCUpdaterTranslationBreakerSuccessClears(
 /// Whether a failure is an account error (see above).
 BOOL LCUpdaterTranslationFailureIsAccountError(
     NSString * _Nullable errorMessage);
+
+/// Whether a chunk failure should trip the breaker, given
+/// whether a parameter downgrade was already attempted
+/// for the chunk: classified failures always; a 422
+/// still failing after a downgrade attempt, and a
+/// 400/200-body failure with parameter-shape wording,
+/// are proven permanent config errors, as is a
+/// token-value-too-large rejection at the downgrade
+/// floor. Content outcomes (content filter/safety/
+/// refusal, input/context length, truncation/empty/
+/// invalid) never trip: a content-type 400 landing
+/// after a downgrade must not silence every other row.
+BOOL LCUpdaterTranslationFailureShouldTripBreaker(
+    NSString * _Nullable errorMessage,
+    BOOL downgradeAttempted);
+
+/// Retry-After header value as a delay in seconds
+/// (integer or HTTP-date relative to `now`; 0 when
+/// absent/unparseable/past, clamped to one hour). The
+/// breaker cooldown and auto-retry delay honour it via
+/// a "(Retry-After: Ns)" marker in the failure message.
+NSTimeInterval LCUpdaterTranslationRetryAfterDelay(
+    NSString * _Nullable headerValue,
+    NSDate * _Nullable now);
+
+/// Queue-full re-auto delay for the Nth consecutive
+/// queue-full arming (0-based): 5 s doubling to a 60 s
+/// cap, so a long-full queue backs off instead of waking
+/// every row every 5 seconds, without count-capping
+/// (burning) rows that would translate once it drains.
+NSTimeInterval LCUpdaterTranslationQueueFullAutoRetryDelay(
+    NSUInteger consecutiveQueueFull);
 
 /// Alert coalescing for manual translation failures: returns
 /// YES once per normalized failure class + fingerprint
@@ -586,10 +640,12 @@ void LCUpdaterTranslationReleaseFailureAlert(
 BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
     NSString * _Nullable errorMessage);
 /// Minimum delay before re-auto after such a failure
-/// (queue full / config-changed 5 s, breaker the full
-/// cooldown + 1 s; 0 when not retryable). Guards the
-/// immediate row-reload reconfiguration from looping on a
-/// fail-fast rejection.
+/// (config-changed 5 s; queue full backing off 5 s -> 60 s
+/// over consecutive armings, reset by a success or config
+/// change; breaker the full cooldown + 1 s, honouring a
+/// provider Retry-After marker in the message; 0 when not
+/// retryable). Guards the immediate row-reload
+/// reconfiguration from looping on a fail-fast rejection.
 NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
     NSString * _Nullable errorMessage);
 

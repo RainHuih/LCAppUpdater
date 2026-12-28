@@ -7,6 +7,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Security/Security.h>
 #import <stdlib.h>
+#import <math.h>
 
 static NSString * const kKeychainService = @"LCAppUpdater";
 static NSString * const kKeychainAccount = @"TranslationAPIKey";
@@ -159,6 +160,12 @@ static NSMutableDictionary<NSString *, NSDictionary *>
 static const NSUInteger kMaxAccountBreakers = 8;
 static NSMutableDictionary<NSString *, NSDate *>
     *LCRecentFailureAlerts;
+/// Consecutive queue-full auto-retry armings (guarded by
+/// LCTranslationFailureLock): drives the queue-full
+/// backoff below. Reset by a chunk success, a config
+/// change, or 120 seconds without a queue-full arming.
+static NSUInteger LCQueueFullStreak;
+static NSDate *LCQueueFullStreakAt;
 
 // Config epoch + in-flight request registry. Every effective
 // config change through the setters (disable, key delete/
@@ -477,6 +484,17 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
     if (status == 401 || status == 402) {
         return LCUpdaterTranslationFailureClassAccount;
     }
+    // 404/405 are permanent config errors for this
+    // endpoint (wrong base path / method not allowed on
+    // it): every row fails identically, and the parameter
+    // downgrade only runs on 400/422, so no downgrade path
+    // is lost by tripping here. Bare NOT_FOUND /
+    // does-not-exist wording on a 404 trips for the same
+    // reason; the same wording in a 200 body (no status)
+    // still needs the model context below.
+    if (status == 404 || status == 405) {
+        return LCUpdaterTranslationFailureClassAccount;
+    }
     // Phrase needles only. Bare "balance" matched "load
     // balancer", bare "insufficient" matched "insufficient
     // capacity", bare "billing"/"quota" matched unrelated
@@ -546,9 +564,51 @@ LCUpdaterTranslationFailureClassify(NSString *errorMessage) {
              @"is not found for api version",
              @"invalid argument", @"invalid auth key",
              @"invalid_auth_key", @"model is not supported",
-             @"unsupported model"]) {
+             @"unsupported model",
+             // Parameter-shape rejections: the chunk path
+             // downgrades BEFORE consulting the breaker, so
+             // classifying these permanent only takes effect
+             // once the downgrade is exhausted or impossible
+             // — exactly when every later row would otherwise
+             // re-pay the full negotiation. It also gives
+             // the stored breaker message the account
+             // auto-retry delay/cap instead of none.
+             @"unsupported parameter", @"unsupported_parameter",
+             @"unknown parameter", @"unrecognized parameter",
+             @"unexpected parameter", @"unknown field",
+             @"unrecognized field", @"unexpected field",
+             @"unknown name", @"cannot find field",
+             @"invalid parameter", @"request shape"]) {
         if ([lower containsString:needle]) {
             return LCUpdaterTranslationFailureClassAccount;
+        }
+    }
+    // A named request parameter plus shape wording
+    // ("max_tokens is too large", "'temperature' is not
+    // supported", "reasoning_effort is not allowed"):
+    // parameter-shape rejection, classified permanent for
+    // the same reason as the needles above — the chunk
+    // path downgrades first, so this only bites once
+    // negotiation is exhausted, and it gives the stored
+    // breaker message the account auto-retry delay/alert
+    // window instead of none. A bare parameter name in
+    // prose (no shape wording) does not trip.
+    BOOL namesParameter =
+        [lower containsString:@"max_tokens"] ||
+        [lower containsString:@"max_completion_tokens"] ||
+        [lower containsString:@"temperature"] ||
+        [lower containsString:@"reasoning_effort"];
+    if (namesParameter) {
+        for (NSString *needle in @[
+                 @"unsupported", @"not supported",
+                 @"does not support", @"unknown",
+                 @"unrecognized", @"unexpected", @"invalid",
+                 @"too large", @"too high", @"greater than",
+                 @"exceed", @"maximum", @"at most",
+                 @"not allowed", @"upper bound"]) {
+            if ([lower containsString:needle]) {
+                return LCUpdaterTranslationFailureClassAccount;
+            }
         }
     }
     // OpenAI: HTTP 404 "The model `x` does not exist or you
@@ -582,6 +642,178 @@ BOOL LCUpdaterTranslationFailureIsAccountError(
         NSString *errorMessage) {
     return LCUpdaterTranslationFailureClassify(errorMessage) ==
         LCUpdaterTranslationFailureClassAccount;
+}
+
+/// Whether this failure should trip the breaker, given
+/// whether a parameter downgrade was already attempted
+/// for the chunk. Classified failures always trip. A
+/// 422 still failing after a downgrade attempt is a
+/// proven permanent config error (422 is a validation
+/// verdict on the request shape), and a 400/200-body
+/// failure trips only with parameter-shape wording:
+/// the old any-wording rule let a content-type 400
+/// (content filter, input too long) that happened to
+/// land after a downgrade silence every row for the
+/// cooldown, though other rows' content would succeed.
+/// Content outcomes (filter/safety/refusal, input or
+/// context length, truncation/empty/invalid-response)
+/// never trip, whatever the status.
+BOOL LCUpdaterTranslationFailureShouldTripBreaker(
+        NSString *errorMessage, BOOL downgradeAttempted) {
+    if (!errorMessage.length) {
+        return NO;
+    }
+    if (LCUpdaterTranslationFailureClassify(errorMessage) !=
+        LCUpdaterTranslationFailureClassNone) {
+        return YES;
+    }
+    NSInteger status = LCFailureHTTPStatus(errorMessage);
+    if (!downgradeAttempted) {
+        // Token value already at the floor the downgrade
+        // will not go below: no downgrade was possible,
+        // but the rejection is still proven permanent.
+        NSString *lower = errorMessage.lowercaseString;
+        BOOL tokenTooLarge =
+            ([lower containsString:@"max_tokens"] ||
+             [lower containsString:@"max_completion_tokens"]) &&
+            ([lower containsString:@"too large"] ||
+             [lower containsString:@"greater than"] ||
+             [lower containsString:@"exceed"] ||
+             [lower containsString:@"maximum"] ||
+             [lower containsString:@"at most"]);
+        return tokenTooLarge &&
+            (status == 0 || status == 400 || status == 422);
+    }
+    if (status != 0 && status != 400 && status != 422) {
+        return NO;
+    }
+    if ([errorMessage isEqualToString:
+             @"Translation truncated (output limit reached)"] ||
+        [errorMessage isEqualToString:
+             LCLocalized(@"Empty translation")] ||
+        [errorMessage isEqualToString:
+             LCLocalized(@"Invalid response")]) {
+        return NO;
+    }
+    NSString *lower = errorMessage.lowercaseString;
+    // Content verdicts are per-text, not per-config: this
+    // row's content being refused or too long says
+    // nothing about the next row.
+    for (NSString *needle in @[
+             @"content_filter", @"content filter",
+             @"content policy", @"content_policy",
+             @"safety", @"moderation", @"refusal",
+             @"refused", @"harmful", @"input too long",
+             @"prompt too long", @"input length",
+             @"context length", @"context window",
+             @"maximum context", @"too many tokens",
+             @"request too large", @"payload too large"]) {
+        if ([lower containsString:needle]) {
+            return NO;
+        }
+    }
+    if (status == 422) {
+        return YES;
+    }
+    // 400 / 200 error body: only parameter-shape wording
+    // proves the config, not the content, is the problem.
+    for (NSString *needle in @[
+             @"parameter", @"max_tokens",
+             @"max_completion_tokens", @"temperature",
+             @"reasoning_effort", @"unknown field",
+             @"unrecognized field", @"unexpected field",
+             @"extra fields", @"additional properties",
+             @"request shape", @"invalid argument",
+             @"unsupported", @"not supported",
+             @"does not support"]) {
+        if ([lower containsString:needle]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Retry-After header value as a delay in seconds: a
+/// non-negative integer, or an HTTP-date relative to
+/// `now`. 0 when absent/unparseable/past; clamped to one
+/// hour so a hostile/broken gateway cannot silence
+/// translation for a day. The breaker cooldown and the
+/// auto-retry delay both honour it (see the marker the
+/// chunk path appends to the failure message).
+NSTimeInterval LCUpdaterTranslationRetryAfterDelay(
+        NSString *headerValue, NSDate *now) {
+    NSString *value = [headerValue
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!value.length) {
+        return 0;
+    }
+    NSScanner *scanner = [NSScanner scannerWithString:value];
+    double seconds = 0;
+    if ([scanner scanDouble:&seconds] && scanner.isAtEnd) {
+        if (seconds <= 0) {
+            return 0;
+        }
+        return MIN((NSTimeInterval)seconds, 3600);
+    }
+    // Created per call: NSDateFormatter is not
+    // thread-safe and chunk completions run concurrently;
+    // a 429 with an HTTP-date is rare enough to pay it.
+    // All three HTTP-date forms (IMF-fixdate, RFC 850,
+    // asctime): gateways in the wild emit each.
+    NSDate *date = nil;
+    for (NSString *format in @[
+             @"EEE, dd MMM yyyy HH:mm:ss zzz",
+             @"EEEE, dd-MMM-yy HH:mm:ss zzz",
+             @"EEE MMM d HH:mm:ss yyyy",
+         ]) {
+        NSDateFormatter *formatter =
+            [[NSDateFormatter alloc] init];
+        formatter.locale = [NSLocale
+            localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.timeZone =
+            [NSTimeZone timeZoneWithAbbreviation:@"GMT"];
+        formatter.dateFormat = format;
+        date = [formatter dateFromString:value];
+        if (date) {
+            break;
+        }
+    }
+    if (!date) {
+        return 0;
+    }
+    NSTimeInterval delay =
+        [date timeIntervalSinceDate:now ?: [NSDate date]];
+    if (delay <= 0) {
+        return 0;
+    }
+    return MIN(delay, 3600);
+}
+
+/// "(Retry-After: Ns)" marker value in a failure message,
+/// or -1 when absent. The chunk path appends it when the provider
+/// sent the header, so the stored breaker message and
+/// the UI auto-retry delay (which only see the message)
+/// wait the provider's interval instead of the fixed
+/// 60 seconds. Clamped like the header parse: provider
+/// text spoofing the marker can only delay its own
+/// auto-retry, bounded.
+static NSTimeInterval LCRetryAfterMarkerDelay(
+        NSString *errorMessage) {
+    NSRange marker = [errorMessage
+        rangeOfString:@"(Retry-After: "
+              options:NSBackwardsSearch];
+    if (marker.location == NSNotFound) {
+        return -1;
+    }
+    NSString *rest = [errorMessage
+        substringFromIndex:marker.location + marker.length];
+    NSScanner *scanner = [NSScanner scannerWithString:rest];
+    double seconds = 0;
+    if (![scanner scanDouble:&seconds] || seconds < 0) {
+        return -1;
+    }
+    return MIN((NSTimeInterval)seconds, 3600);
 }
 
 /// Normalized alert fingerprint: lowercase, volatile detail
@@ -702,6 +934,8 @@ BOOL LCUpdaterTranslationConsumeFailureAlert(
 void LCUpdaterTranslationClearFailureAlertState(void) {
     [LCTranslationFailureLock() lock];
     [LCRecentFailureAlerts removeAllObjects];
+    LCQueueFullStreak = 0;
+    LCQueueFullStreakAt = nil;
     [LCTranslationFailureLock() unlock];
 }
 
@@ -724,6 +958,8 @@ void LCUpdaterTranslationReleaseFailureAlert(
     }
     [LCTranslationFailureLock() unlock];
 }
+
+static BOOL LCIsQueueFullFailure(NSString *errorMessage);
 
 BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
         NSString *errorMessage) {
@@ -748,11 +984,35 @@ BOOL LCUpdaterTranslationFailureAllowsAutoRetry(
         [errorMessage isEqualToString:@"翻译配置已变更"]) {
         return YES;
     }
+    return LCIsQueueFullFailure(errorMessage);
+}
+
+static BOOL LCIsQueueFullFailure(NSString *errorMessage) {
     return [errorMessage isEqualToString:
                 @"Translation queue is full, try again later"] ||
         [errorMessage isEqualToString:LCLocalized(
             @"Translation queue is full, try again later")] ||
         [errorMessage isEqualToString:@"翻译队列已满，请稍后重试"];
+}
+
+/// Queue-full re-auto delay for the Nth consecutive
+/// queue-full arming (0-based): 5s doubling to a 60s cap.
+/// Queue-full/config-changed armings are deliberately not
+/// count-capped (a long queue legitimately drains over
+/// minutes, and burning the row would lose its
+/// translation), but a fixed 5s wakeup per row against a
+/// black-holed gateway was unbounded main-thread churn;
+/// backoff bounds the rate without burning rows, and
+/// staggers a page of queued rows instead of waking them
+/// in lockstep.
+NSTimeInterval LCUpdaterTranslationQueueFullAutoRetryDelay(
+        NSUInteger consecutiveQueueFull) {
+    NSTimeInterval delay = 5;
+    for (NSUInteger i = 0;
+         i < consecutiveQueueFull && delay < 60; i++) {
+        delay = MIN(delay * 2, 60);
+    }
+    return delay;
 }
 
 NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
@@ -772,12 +1032,40 @@ NSTimeInterval LCUpdaterTranslationAutoRetryDelay(
     switch (LCUpdaterTranslationFailureClassify(errorMessage)) {
         case LCUpdaterTranslationFailureClassAccount:
             return kAccountErrorCooldown + 1;
-        case LCUpdaterTranslationFailureClassRateLimit:
-            return kRateLimitCooldown + 1;
+        case LCUpdaterTranslationFailureClassRateLimit: {
+            // Provider Retry-After (marker in the message)
+            // replaces the fixed cooldown, shorter or
+            // longer: waking at 61s against a 1-hour
+            // Retry-After only burned the auto-retry cap
+            // on fail-fast breaker rejections.
+            NSTimeInterval retryAfter =
+                LCRetryAfterMarkerDelay(errorMessage);
+            return (retryAfter >= 0 ? retryAfter
+                                    : kRateLimitCooldown) + 1;
+        }
         case LCUpdaterTranslationFailureClassNone:
         default:
-            return 5;
+            break;
     }
+    if (LCIsQueueFullFailure(errorMessage)) {
+        NSDate *now = [NSDate date];
+        [LCTranslationFailureLock() lock];
+        if (!LCQueueFullStreakAt ||
+            [now timeIntervalSinceDate:LCQueueFullStreakAt] >
+                120) {
+            LCQueueFullStreak = 0;
+        }
+        NSTimeInterval delay =
+            LCUpdaterTranslationQueueFullAutoRetryDelay(
+                LCQueueFullStreak);
+        LCQueueFullStreak++;
+        LCQueueFullStreakAt = now;
+        [LCTranslationFailureLock() unlock];
+        return delay;
+    }
+    // Config-changed: re-auto promptly under the new
+    // config; the loop risk there is user-driven.
+    return 5;
 }
 
 NSUInteger LCUpdaterTranslationMaxBreakerAutoRetries(void) {
@@ -834,7 +1122,8 @@ static NSString *LCAccountBreakerMessageFor(NSString *fingerprint) {
 }
 
 static void LCTripAccountBreaker(NSString *fingerprint,
-                                 NSString *message) {
+                                 NSString *message,
+                                 NSTimeInterval retryAfter) {
     if (!fingerprint || !message.length) {
         return;
     }
@@ -842,7 +1131,9 @@ static void LCTripAccountBreaker(NSString *fingerprint,
         LCUpdaterTranslationFailureClassify(message);
     NSTimeInterval cooldown =
         failureClass == LCUpdaterTranslationFailureClassRateLimit
-            ? kRateLimitCooldown
+            ? (retryAfter >= 0
+                   ? MIN(retryAfter, 3600)
+                   : kRateLimitCooldown)
             : kAccountErrorCooldown;
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:cooldown];
     [LCTranslationFailureLock() lock];
@@ -940,6 +1231,9 @@ static void LCClearAccountBreaker(NSString *fingerprint,
         return;
     }
     [LCTranslationFailureLock() lock];
+    // A success proves the queue is draining.
+    LCQueueFullStreak = 0;
+    LCQueueFullStreakAt = nil;
     NSDate *trippedAt =
         LCAccountBreakers[fingerprint][@"trippedAt"];
     if (LCUpdaterTranslationBreakerSuccessClears(
@@ -2714,6 +3008,47 @@ static BOOL LCIsHTTPSuccess(NSInteger status) {
     return status >= 200 && status < 300;
 }
 
+/// Provider Retry-After delay from a response, -1 when
+/// absent/unparseable. An explicit "0" (or fractional
+/// short delay) is a real instruction to retry now, not
+/// an absent header: returning 0 for both made the
+/// breaker impose its fixed 60s anyway. Header-name
+/// lookup is case-insensitive (allHeaderFields
+/// canonicalization varies by gateway/proxy).
+static NSTimeInterval LCRetryAfterFromResponse(
+        NSURLResponse *response) {
+    if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+        return -1;
+    }
+    NSDictionary *headers =
+        ((NSHTTPURLResponse *)response).allHeaderFields;
+    for (id key in headers) {
+        if ([key isKindOfClass:[NSString class]] &&
+            [(NSString *)key caseInsensitiveCompare:
+                @"Retry-After"] == NSOrderedSame &&
+            [headers[key] isKindOfClass:[NSString class]]) {
+            NSTimeInterval delay =
+                LCUpdaterTranslationRetryAfterDelay(
+                    headers[key], [NSDate date]);
+            if (delay > 0) {
+                return delay;
+            }
+            NSString *value = [headers[key]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet
+                        whitespaceAndNewlineCharacterSet]];
+            NSScanner *scanner =
+                [NSScanner scannerWithString:value ?: @""];
+            double numeric = 0;
+            return ([scanner scanDouble:&numeric] &&
+                    scanner.isAtEnd && numeric >= 0)
+                ? 0
+                : -1;
+        }
+    }
+    return -1;
+}
+
 #pragma mark - Response parsing
 
 static id LCParseJSON(NSData *data) {
@@ -2750,31 +3085,437 @@ static NSString *LCTruncatedProviderError(NSString *detail) {
     return LCTruncatedText(detail, kMaxProviderErrorCharacters);
 }
 
-NSString *LCUpdaterTranslationScrubbedProviderErrorText(
-        NSString *text, NSArray<NSString *> *secrets) {
-    if (!text.length) {
-        return text ?: @"";
+/// Every spelling of an exact secret a provider/gateway
+/// error echo could carry: verbatim, JSON-escaped,
+/// \u-escaped (non-ASCII style and full, either hex
+/// case), percent-encoded (unreserved-allowed and
+/// alphanumeric-only and every-byte, either hex case),
+/// base64 (standard/URL-safe, padded or not, folded),
+/// and hex. Mirrors the diagnostics spellings; the two
+/// modules cannot share code without a link dependency
+/// the host tests do not carry.
+static NSArray<NSString *> *LCProviderSecretSpellings(
+        NSString *secret) {
+    NSMutableSet<NSString *> *spellings = [NSMutableSet set];
+    [spellings addObject:secret];
+    NSData *json = [NSJSONSerialization
+        dataWithJSONObject:@[secret] options:0 error:nil];
+    if (json) {
+        NSString *encoded = [[NSString alloc] initWithData:json
+            encoding:NSUTF8StringEncoding];
+        if (encoded.length > 4) {
+            NSString *body = [encoded substringWithRange:
+                NSMakeRange(2, encoded.length - 4)];
+            [spellings addObject:body];
+            [spellings addObject:
+                [body stringByReplacingOccurrencesOfString:@"/"
+                                                withString:@"\\/"]];
+        }
     }
-    NSString *result = text;
+    NSMutableString *unicode = [NSMutableString string];
+    NSMutableString *unicodeFull = [NSMutableString string];
+    NSMutableString *unicodeFullUpper = [NSMutableString string];
+    for (NSUInteger i = 0; i < secret.length; i++) {
+        unichar c = [secret characterAtIndex:i];
+        if (c < 0x20 || c > 0x7E || c == '"' || c == '\\') {
+            [unicode appendFormat:@"\\u%04x", c];
+        } else {
+            [unicode appendFormat:@"%C", c];
+        }
+        [unicodeFull appendFormat:@"\\u%04x", c];
+        [unicodeFullUpper appendFormat:@"\\u%04X", c];
+    }
+    [spellings addObject:unicode];
+    [spellings addObject:unicodeFull];
+    [spellings addObject:unicodeFullUpper];
+    for (NSCharacterSet *allowed in @[
+             [NSCharacterSet characterSetWithCharactersInString:
+                 @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                 @"abcdefghijklmnopqrstuvwxyz0123456789-._~"],
+             [NSCharacterSet alphanumericCharacterSet]]) {
+        NSString *percent = [secret
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                allowed];
+        if (!percent.length) {
+            continue;
+        }
+        [spellings addObject:percent];
+        NSMutableString *percentLower =
+            [NSMutableString stringWithCapacity:percent.length];
+        for (NSUInteger i = 0; i < percent.length; i++) {
+            unichar c = [percent characterAtIndex:i];
+            if (c == '%' && i + 2 < percent.length) {
+                [percentLower appendFormat:@"%%%@",
+                    [[percent substringWithRange:
+                        NSMakeRange(i + 1, 2)] lowercaseString]];
+                i += 2;
+            } else {
+                [percentLower appendFormat:@"%C", c];
+            }
+        }
+        [spellings addObject:percentLower];
+    }
+    NSData *utf8 = [secret dataUsingEncoding:NSUTF8StringEncoding];
+    if (utf8.length) {
+        const unsigned char *bytes = utf8.bytes;
+        NSMutableString *percentAll = [NSMutableString string];
+        NSMutableString *percentAllLower = [NSMutableString string];
+        NSMutableString *hexLower = [NSMutableString string];
+        NSMutableString *hexUpper = [NSMutableString string];
+        for (NSUInteger i = 0; i < utf8.length; i++) {
+            [percentAll appendFormat:@"%%%02X", bytes[i]];
+            [percentAllLower appendFormat:@"%%%02x", bytes[i]];
+            [hexLower appendFormat:@"%02x", bytes[i]];
+            [hexUpper appendFormat:@"%02X", bytes[i]];
+        }
+        [spellings addObject:percentAll];
+        [spellings addObject:percentAllLower];
+        if (secret.length >= 8) {
+            [spellings addObject:hexLower];
+            [spellings addObject:hexUpper];
+        }
+        NSString *base64 = [utf8 base64EncodedStringWithOptions:0];
+        if (base64.length) {
+            NSString *urlSafe = [[base64
+                stringByReplacingOccurrencesOfString:@"+"
+                                          withString:@"-"]
+                stringByReplacingOccurrencesOfString:@"/"
+                                          withString:@"_"];
+            NSMutableArray<NSString *> *candidates =
+                [NSMutableArray array];
+            for (NSString *candidate in @[base64, urlSafe]) {
+                [candidates addObject:candidate];
+                NSUInteger end = candidate.length;
+                while (end > 0 &&
+                       [candidate characterAtIndex:end - 1] == '=') {
+                    end--;
+                }
+                if (end >= 4 && end < candidate.length) {
+                    [candidates addObject:
+                        [candidate substringToIndex:end]];
+                }
+            }
+            for (NSString *candidate in candidates) {
+                [spellings addObject:candidate];
+                for (NSNumber *width in @[@64, @76]) {
+                    if (candidate.length <=
+                            width.unsignedIntegerValue) {
+                        continue;
+                    }
+                    for (NSString *newline in @[@"\n", @"\r\n"]) {
+                        NSMutableString *folded =
+                            [NSMutableString string];
+                        NSUInteger offset = 0;
+                        while (offset < candidate.length) {
+                            NSUInteger chunk = MIN(
+                                width.unsignedIntegerValue,
+                                candidate.length - offset);
+                            if (offset) {
+                                [folded appendString:newline];
+                            }
+                            [folded appendString:
+                                [candidate substringWithRange:
+                                    NSMakeRange(offset, chunk)]];
+                            offset += chunk;
+                        }
+                        [spellings addObject:folded];
+                    }
+                }
+            }
+        }
+    }
+    return [spellings allObjects];
+}
+
+static BOOL LCDataContainsSecret(NSData *data,
+                                 NSArray<NSString *> *secrets) {
+    if (!data.length) {
+        return NO;
+    }
     for (id secret in secrets ?: @[]) {
         if (![secret isKindOfClass:[NSString class]] ||
             [(NSString *)secret length] < 4) {
             continue;
         }
-        result = [result stringByReplacingOccurrencesOfString:secret
-                                                   withString:@"***"];
-        // Percent-encoded echo (key in a reflected URL):
-        // encode everything outside the unreserved set.
-        NSString *encoded = [(NSString *)secret
-            stringByAddingPercentEncodingWithAllowedCharacters:
-                [NSCharacterSet characterSetWithCharactersInString:
-                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                    @"abcdefghijklmnopqrstuvwxyz0123456789-._~"]];
-        if (encoded.length && ![encoded isEqualToString:secret]) {
+        NSData *needle = [(NSString *)secret
+            dataUsingEncoding:NSUTF8StringEncoding];
+        if (needle.length &&
+            [data rangeOfData:needle options:0
+                        range:NSMakeRange(0, data.length)]
+                    .location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// One token judged by its decoded form: partial
+/// percent-encoding, partial \u escapes, and
+/// base64/hex embedding at any offset have no enumerable
+/// spelling, but decoding the token and searching for
+/// the exact secret catches all of them.
+static BOOL LCTokenDecodesToSecret(
+        NSString *token, NSArray<NSString *> *secrets) {
+    // Fast path for ordinary prose tokens (the common case
+    // in a long translation): no percent/\u encoding to
+    // undo and too short to be an encoded blob. A plain
+    // exact secret was already removed by the spelling
+    // pass before this token pass runs.
+    BOOL encodedForm = [token containsString:@"%"] ||
+        [token containsString:@"\\u"] ||
+        [token containsString:@"\\U"];
+    if (!encodedForm && token.length < 16) {
+        return NO;
+    }
+    NSString *decoded = token;
+    for (NSUInteger round = 0; round < 4; round++) {
+        NSString *next =
+            [decoded stringByRemovingPercentEncoding];
+        if (!next || [next isEqualToString:decoded]) {
+            break;
+        }
+        decoded = next;
+    }
+    if ([decoded containsString:@"\\u"] ||
+        [decoded containsString:@"\\U"]) {
+        NSMutableString *unescaped =
+            [NSMutableString stringWithCapacity:decoded.length];
+        NSUInteger i = 0;
+        while (i < decoded.length) {
+            unichar c = [decoded characterAtIndex:i];
+            if (c == '\\' && i + 5 < decoded.length &&
+                ([decoded characterAtIndex:i + 1] == 'u' ||
+                 [decoded characterAtIndex:i + 1] == 'U')) {
+                NSString *hex = [decoded substringWithRange:
+                    NSMakeRange(i + 2, 4)];
+                NSScanner *scanner =
+                    [NSScanner scannerWithString:hex];
+                unsigned int value = 0;
+                if ([scanner scanHexInt:&value] &&
+                    scanner.isAtEnd) {
+                    [unescaped appendFormat:@"%C",
+                        (unichar)value];
+                    i += 6;
+                    continue;
+                }
+            }
+            [unescaped appendFormat:@"%C", c];
+            i++;
+        }
+        decoded = unescaped;
+    }
+    for (id secret in secrets ?: @[]) {
+        if ([secret isKindOfClass:[NSString class]] &&
+            [(NSString *)secret length] >= 4 &&
+            [decoded containsString:secret]) {
+            return YES;
+        }
+    }
+    if (token.length < 16 || token.length > 16384) {
+        return NO;
+    }
+    // Candidate spellings to decode: the token itself, its
+    // maximal encoded-alphabet runs (trailing punctuation
+    // and separators like ':'/',' fall away), and the
+    // suffix after a short name prefix glued on with
+    // '='/'-'/'_' ("k=<base64>", "token-<hex>"): the
+    // whole-token decode fails on the mid-string '=',
+    // which is exactly how a gateway echoes a key back.
+    // A candidate only counts when its decoding actually
+    // contains a known secret, so extra candidates cannot
+    // scrub prose. Prefix length is bounded (a name, not
+    // half the blob), keeping the candidate count small.
+    NSMutableArray<NSString *> *candidates =
+        [NSMutableArray arrayWithObject:token];
+    NSCharacterSet *encodedChars = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            @"abcdefghijklmnopqrstuvwxyz0123456789+/=_-"];
+    for (NSString *run in [token
+             componentsSeparatedByCharactersInSet:
+                 [encodedChars invertedSet]]) {
+        if (run.length >= 16 && ![candidates containsObject:run]) {
+            [candidates addObject:run];
+        }
+    }
+    for (NSString *base in [candidates copy]) {
+        NSUInteger scan = MIN(base.length, (NSUInteger)33);
+        for (NSUInteger i = 1; i < scan; i++) {
+            unichar c = [base characterAtIndex:i];
+            if (c != '=' && c != '-' && c != '_') {
+                continue;
+            }
+            NSString *suffix =
+                [base substringFromIndex:i + 1];
+            if (suffix.length >= 16 &&
+                ![candidates containsObject:suffix]) {
+                [candidates addObject:suffix];
+            }
+        }
+    }
+    static NSRegularExpression *hexRegex;
+    static dispatch_once_t hexOnce;
+    dispatch_once(&hexOnce, ^{
+        hexRegex = [NSRegularExpression
+            regularExpressionWithPattern:@"^[0-9A-Fa-f]+$"
+                                 options:0 error:nil];
+    });
+    static NSRegularExpression *base64Regex;
+    static dispatch_once_t base64Once;
+    dispatch_once(&base64Once, ^{
+        base64Regex = [NSRegularExpression
+            regularExpressionWithPattern:
+                @"^[A-Za-z0-9+/=_-]+$" options:0 error:nil];
+    });
+    for (NSString *candidate in candidates) {
+        if (candidate.length < 16 ||
+            candidate.length > 16384) {
+            continue;
+        }
+        // Hex candidate.
+        if (candidate.length % 2 == 0 && hexRegex &&
+            [hexRegex firstMatchInString:candidate options:0
+                range:NSMakeRange(0, candidate.length)]) {
+            NSMutableData *bytes = [NSMutableData
+                dataWithCapacity:candidate.length / 2];
+            BOOL valid = YES;
+            for (NSUInteger i = 0;
+                 i + 1 < candidate.length; i += 2) {
+                NSScanner *scanner = [NSScanner
+                    scannerWithString:[candidate
+                        substringWithRange:NSMakeRange(i, 2)]];
+                unsigned int value = 0;
+                if (![scanner scanHexInt:&value] ||
+                    !scanner.isAtEnd) {
+                    valid = NO;
+                    break;
+                }
+                unsigned char byte = (unsigned char)value;
+                [bytes appendBytes:&byte length:1];
+            }
+            if (valid && LCDataContainsSecret(bytes, secrets)) {
+                return YES;
+            }
+        }
+        // Base64 candidate (standard or URL-safe, padded
+        // or not).
+        if (base64Regex &&
+            [base64Regex firstMatchInString:candidate options:0
+                range:NSMakeRange(0, candidate.length)]) {
+            NSString *standard = [[candidate
+                stringByReplacingOccurrencesOfString:@"-"
+                                          withString:@"+"]
+                stringByReplacingOccurrencesOfString:@"_"
+                                          withString:@"/"];
+            NSUInteger remainder = standard.length % 4;
+            if (remainder != 1) {
+                if (remainder) {
+                    standard = [standard
+                        stringByPaddingToLength:
+                            standard.length + (4 - remainder)
+                        withString:@"=" startingAtIndex:0];
+                }
+                NSData *data = [[NSData alloc]
+                    initWithBase64EncodedString:standard
+                                        options:0];
+                if (LCDataContainsSecret(data, secrets)) {
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+static NSString *LCScrubbedTextWithSpellings(
+    NSString *text, NSArray<NSString *> *spellings,
+    NSArray<NSString *> *usable);
+
+/// Usable secrets + their spellings, generated once per
+/// scrub batch (error detail + 3 metadata fields, model
+/// ids): spelling generation is the expensive part.
+static void LCUsableSecretsAndSpellings(
+        NSArray<NSString *> *secrets,
+        NSArray<NSString *> **usableOut,
+        NSArray<NSString *> **spellingsOut) {
+    NSMutableArray<NSString *> *usable = [NSMutableArray array];
+    for (id secret in secrets ?: @[]) {
+        if ([secret isKindOfClass:[NSString class]] &&
+            [(NSString *)secret length] >= 4) {
+            [usable addObject:secret];
+        }
+    }
+    NSMutableArray<NSString *> *spellings =
+        [NSMutableArray array];
+    for (NSString *secret in usable) {
+        [spellings addObjectsFromArray:
+            LCProviderSecretSpellings(secret)];
+    }
+    *usableOut = usable;
+    *spellingsOut = spellings;
+}
+
+NSString *LCUpdaterTranslationScrubbedProviderErrorText(
+        NSString *text, NSArray<NSString *> *secrets) {
+    if (!text.length) {
+        return text ?: @"";
+    }
+    NSArray<NSString *> *usable = nil;
+    NSArray<NSString *> *spellings = nil;
+    LCUsableSecretsAndSpellings(secrets, &usable,
+                                &spellings);
+    if (!usable.count) {
+        return text;
+    }
+    return LCScrubbedTextWithSpellings(text, spellings,
+                                       usable);
+}
+
+/// Scrub with precomputed spellings (ParseModels checks
+/// up to 1,000 ids against the same secrets; regenerating
+/// spellings per id would dominate the fetch).
+static NSString *LCScrubbedTextWithSpellings(
+        NSString *text, NSArray<NSString *> *spellings,
+        NSArray<NSString *> *usable) {
+    NSString *result = text;
+    for (NSString *spelling in spellings) {
+        if (spelling.length >= 4) {
             result = [result
-                stringByReplacingOccurrencesOfString:encoded
+                stringByReplacingOccurrencesOfString:spelling
                                           withString:@"***"];
         }
+    }
+    // Token decode pass for the partial/offset forms no
+    // spelling enumeration covers.
+    static NSRegularExpression *tokenRegex;
+    static dispatch_once_t tokenOnce;
+    dispatch_once(&tokenOnce, ^{
+        tokenRegex = [NSRegularExpression
+            regularExpressionWithPattern:@"[^\\s<>\"']+"
+                                 options:0 error:nil];
+    });
+    if (tokenRegex) {
+        NSMutableString *scrubbed = [NSMutableString string];
+        NSUInteger cursor = 0;
+        for (NSTextCheckingResult *match in
+                 [tokenRegex matchesInString:result options:0
+                    range:NSMakeRange(0, result.length)]) {
+            NSRange range = match.range;
+            if (range.location < cursor) {
+                continue;
+            }
+            NSString *token = [result substringWithRange:range];
+            if (!LCTokenDecodesToSecret(token, usable)) {
+                continue;
+            }
+            [scrubbed appendString:[result substringWithRange:
+                NSMakeRange(cursor, range.location - cursor)]];
+            [scrubbed appendString:@"***"];
+            cursor = range.location + range.length;
+        }
+        [scrubbed appendString:
+            [result substringFromIndex:cursor]];
+        result = scrubbed;
     }
     return result;
 }
@@ -2783,8 +3524,9 @@ NSString *LCUpdaterTranslationScrubbedProviderErrorText(
 /// bounded text, or nil. Strings and numbers only (Gemini
 /// sends a numeric code plus a string status; OpenAI sends
 /// string code/type); nested/array values are not detail.
-static NSString *LCProviderErrorField(id value,
-                                      NSArray<NSString *> *secrets) {
+static NSString *LCProviderErrorField(
+        id value, NSArray<NSString *> *spellings,
+        NSArray<NSString *> *usable) {
     if ([value isKindOfClass:[NSString class]]) {
         NSString *trimmed = LCTrimmed(value);
         if (!trimmed) {
@@ -2793,8 +3535,11 @@ static NSString *LCProviderErrorField(id value,
         // B2-m4: scrub before the 128-char cut, or a key
         // straddling it leaks its prefix.
         return LCTruncatedText(
-            LCUpdaterTranslationScrubbedProviderErrorText(
-                trimmed, secrets),
+            usable.count
+                ? LCScrubbedTextWithSpellings(trimmed,
+                                              spellings,
+                                              usable)
+                : trimmed,
             128);
     }
     if ([value isKindOfClass:[NSNumber class]]) {
@@ -2862,14 +3607,21 @@ static NSString *LCAPIErrorMessage(NSDictionary *parsed) {
     // detail and metadata before any truncation.
     NSArray<NSString *> *ownKeys =
         LCUpdaterTranslationAllStoredAPIKeys();
-    if (detail) {
-        detail = LCUpdaterTranslationScrubbedProviderErrorText(
-            detail, ownKeys);
+    NSArray<NSString *> *usable = nil;
+    NSArray<NSString *> *spellings = nil;
+    LCUsableSecretsAndSpellings(ownKeys, &usable,
+                                &spellings);
+    if (detail && usable.count) {
+        detail = LCScrubbedTextWithSpellings(detail,
+                                             spellings,
+                                             usable);
     }
     NSMutableArray<NSString *> *meta = [NSMutableArray array];
     for (NSString *key in @[@"code", @"status", @"type"]) {
-        NSString *value = LCProviderErrorField(fields[key], ownKeys) ?:
-            LCProviderErrorField(parsed[key], ownKeys);
+        NSString *value = LCProviderErrorField(
+            fields[key], spellings, usable) ?:
+            LCProviderErrorField(parsed[key], spellings,
+                                 usable);
         // A field repeating the message adds nothing.
         if (value.length && ![value isEqualToString:detail]) {
             [meta addObject:[NSString stringWithFormat:
@@ -3109,6 +3861,13 @@ NSString *LCUpdaterTranslationParseResponse(NSData *data,
         }
         return nil;
     }
+    if (text) {
+        // A gateway echoing the user's key as (part of)
+        // the translation must not carry it into the UI
+        // or the plaintext translation cache.
+        text = LCUpdaterTranslationScrubbedProviderErrorText(
+            text, LCUpdaterTranslationAllStoredAPIKeys());
+    }
     if (!text && errorMessage) {
         *errorMessage = LCLocalized(@"Empty translation");
     }
@@ -3161,6 +3920,16 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
     // and handed to the model picker.
     NSMutableArray<NSString *> *models = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSArray<NSString *> *ownKeys =
+        LCUpdaterTranslationAllStoredAPIKeys();
+    NSMutableArray<NSString *> *ownSpellings =
+        [NSMutableArray array];
+    for (NSString *secret in ownKeys) {
+        if (secret.length >= 4) {
+            [ownSpellings addObjectsFromArray:
+                LCProviderSecretSpellings(secret)];
+        }
+    }
     for (id entry in (NSArray *)entries) {
         if (models.count >= kMaxModelCount) {
             break;
@@ -3169,6 +3938,15 @@ NSArray<NSString *> *LCUpdaterTranslationParseModels(NSData *data,
             continue;
         }
         NSString *modelId = LCNormalizedModelID(LCTrimmed(entry[@"id"]));
+        // A gateway echoing the user's key as a model id:
+        // drop it, or selecting it would persist the key
+        // as the model value (defaults + config backup).
+        if (modelId.length && ownSpellings.count &&
+            ![LCScrubbedTextWithSpellings(modelId, ownSpellings,
+                                          ownKeys)
+                isEqualToString:modelId]) {
+            continue;
+        }
         if (modelId.length &&
             modelId.length <= kMaxModelIDCharacters &&
             ![seen containsObject:modelId]) {
@@ -3902,17 +4680,30 @@ BOOL LCUpdaterTranslationConsumeSplitBudget(
 
 /// OpenAI reasoning families (o1/o3/o4, gpt-5): reject a
 /// custom temperature and require max_completion_tokens
-/// instead of max_tokens. Prefix match on the model id, so
-/// dated/mini variants are covered; omitting temperature is
-/// always safe, and the bounded downgrade below covers any
-/// gateway/model this misses.
+/// instead of max_tokens. Any "/"-separated segment of
+/// the id may carry the family prefix, mirroring the
+/// Gemini test below: custom gateways list the same
+/// models bare ("o3-mini") or prefixed
+/// ("openai/gpt-5"), and restricting the reasoning shape
+/// to the OpenAI preset left those on temperature 0 +
+/// max_tokens 4096, where reasoning tokens ate the
+/// budget into split-retries. A same-named non-reasoning
+/// model on a custom gateway rejects the shape and the
+/// bounded downgrade strips/swaps it (remembered per
+/// config), so widening is safe. The id is sent verbatim.
 static BOOL LCIsOpenAIReasoningModel(NSString *model) {
-    NSString *lower = LCTrimmed(model).lowercaseString;
-    for (NSString *prefix in @[@"o1", @"o3", @"o4", @"gpt-5"]) {
-        if ([lower isEqualToString:prefix] ||
-            [lower hasPrefix:[prefix stringByAppendingString:@"-"]] ||
-            [lower hasPrefix:[prefix stringByAppendingString:@"."]]) {
-            return YES;
+    for (NSString *segment in
+             [LCTrimmed(model).lowercaseString
+                 componentsSeparatedByString:@"/"]) {
+        for (NSString *prefix in @[@"o1", @"o3", @"o4",
+                                    @"gpt-5"]) {
+            if ([segment isEqualToString:prefix] ||
+                [segment hasPrefix:
+                    [prefix stringByAppendingString:@"-"]] ||
+                [segment hasPrefix:
+                    [prefix stringByAppendingString:@"."]]) {
+                return YES;
+            }
         }
     }
     return NO;
@@ -3963,6 +4754,10 @@ static BOOL LCIsGeminiModel(NSString *model) {
 NSDictionary *LCUpdaterTranslationRequestBody(
         NSString *provider, NSString *model,
         NSString *targetLanguage, NSString *chunk) {
+    // Provider no longer gates the parameter shape (see
+    // LCIsOpenAIReasoningModel); kept in the signature
+    // for callers/tests that capture it.
+    (void)provider;
     NSMutableDictionary *body = [@{
         @"model": LCSanitizedText(LCNormalizedModelID(model)) ?: @"",
         @"messages": @[
@@ -3982,8 +4777,7 @@ NSDictionary *LCUpdaterTranslationRequestBody(
     // Generous output budget per chunk; chunks are capped at
     // ~4000 source characters so this never truncates a
     // faithful translation on mainstream providers.
-    if ([provider isEqualToString:@"openai"] &&
-        LCIsOpenAIReasoningModel(model)) {
+    if (LCIsOpenAIReasoningModel(model)) {
         // Reasoning models: no temperature (only the default
         // is accepted), max_completion_tokens not max_tokens.
         // Reasoning tokens count against that budget (same
@@ -4033,6 +4827,31 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
          [lower containsString:@"temperature"]) ||
         (body[@"reasoning_effort"] &&
          [lower containsString:@"reasoning_effort"]);
+    // Value-too-large is a different rejection from
+    // unsupported-name: the parameter is accepted, its
+    // value exceeds the model/gateway output cap. The
+    // old downgrade only swapped the name at the same
+    // value, so max_tokens <-> max_completion_tokens
+    // ping-ponged until the budget burned. Detect it
+    // here so it also passes the gate below (its wording
+    // often carries no unsupported/invalid phrase).
+    NSString *tokenKey = body[@"max_tokens"]
+        ? @"max_tokens"
+        : (body[@"max_completion_tokens"]
+               ? @"max_completion_tokens" : nil);
+    BOOL tokenValueTooLarge = tokenKey &&
+        [lower containsString:tokenKey] &&
+        ([lower containsString:@"too large"] ||
+         [lower containsString:@"too high"] ||
+         [lower containsString:@"greater than"] ||
+         [lower containsString:@"exceeds"] ||
+         [lower containsString:@"exceed"] ||
+         [lower containsString:@"maximum"] ||
+         [lower containsString:@"at most"] ||
+         [lower containsString:@"less than or equal"] ||
+         [lower containsString:@"upper bound"] ||
+         [lower containsString:@"over the limit"] ||
+         [lower containsString:@"must be <="]);
     BOOL unsupported =
         [lower containsString:@"unsupported"] ||
         [lower containsString:@"not supported"] ||
@@ -4059,22 +4878,92 @@ NSDictionary *LCUpdaterTranslationDowngradedBody(
         // is too broad (invalid api key/model); it only counts
         // when the error names a field this body carries, and
         // the strip/swap below still requires that same field.
-        ([lower containsString:@"invalid"] && namesBodyField);
+        ([lower containsString:@"invalid"] && namesBodyField) ||
+        tokenValueTooLarge;
     if (!unsupported) {
         return nil;
     }
     NSMutableDictionary *downgraded = [body mutableCopy];
     BOOL changed = NO;
+    if (tokenValueTooLarge &&
+        [body[tokenKey] isKindOfClass:[NSNumber class]]) {
+        NSInteger current =
+            ((NSNumber *)body[tokenKey]).integerValue;
+        NSInteger reduced = 0;
+        // Explicit cap in the error ("maximum allowed is
+        // 2048", "at most 2048", "<= 2048", "2048 or
+        // less") wins over halving; only a plausible cap
+        // below the current value counts, so model-name
+        // digits elsewhere in the text cannot shrink the
+        // budget to nothing.
+        for (NSString *pattern in @[
+                 @"(?:maximum|max value|at most|"
+                 @"less than or equal to|<=|upper bound|"
+                 @"limit)[^0-9.;]{0,24}([0-9]{2,6})(?![0-9])",
+                 @"([0-9]{2,6}) or less"]) {
+            NSRegularExpression *regex = [NSRegularExpression
+                regularExpressionWithPattern:pattern
+                                     options:
+                                         NSRegularExpressionCaseInsensitive
+                                       error:nil];
+            // Scan every match, not just the first: an
+            // earlier unrelated number ("maximum context
+            // 512, maximum allowed 384") must not shadow
+            // the real cap, and a match whose intervening
+            // words name the input/context/prompt is not
+            // an output cap at all.
+            for (NSTextCheckingResult *match in [regex
+                     matchesInString:lower options:0
+                               range:NSMakeRange(
+                                         0, lower.length)]) {
+                if (match.numberOfRanges <= 1) {
+                    continue;
+                }
+                NSString *between = [lower substringWithRange:
+                    NSMakeRange(match.range.location,
+                                [match rangeAtIndex:1].location -
+                                    match.range.location)];
+                if ([between containsString:@"context"] ||
+                    [between containsString:@"input"] ||
+                    [between containsString:@"prompt"]) {
+                    continue;
+                }
+                NSInteger candidate = [lower
+                    substringWithRange:[match rangeAtIndex:1]]
+                    .integerValue;
+                if (candidate >= 128 && candidate < current) {
+                    reduced = candidate;
+                    break;
+                }
+            }
+            if (reduced) {
+                break;
+            }
+        }
+        if (!reduced && current > 256) {
+            // Floor 256, as documented: halving 300 to
+            // 150 truncated faithful translations into
+            // split-retries for no benefit.
+            reduced = MAX(current / 2, 256);
+        }
+        if (reduced && reduced < current) {
+            // Keep the parameter name: it was accepted,
+            // only the value was rejected.
+            downgraded[tokenKey] = @(reduced);
+            changed = YES;
+        }
+    }
     // Token parameter first: OpenAI's max_tokens rejection
     // names both parameters ("Use 'max_completion_tokens'
     // instead"), so the parameter the body actually carries
     // decides the swap direction.
-    if (body[@"max_tokens"] &&
+    if (!tokenValueTooLarge && body[@"max_tokens"] &&
         [lower containsString:@"max_tokens"]) {
         downgraded[@"max_completion_tokens"] = body[@"max_tokens"];
         [downgraded removeObjectForKey:@"max_tokens"];
         changed = YES;
-    } else if (body[@"max_completion_tokens"] &&
+    } else if (!tokenValueTooLarge &&
+               body[@"max_completion_tokens"] &&
                [lower containsString:@"max_completion_tokens"]) {
         // No "and max_tokens unnamed" guard: the rejection
         // that names BOTH ("max_completion_tokens is not
@@ -4614,8 +5503,30 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                                  downgraded, completion);
                 return;
             }
-            if (accountOrRate) {
-                LCTripAccountBreaker(configFingerprint, failure);
+            // Trip on classified failures, and on any
+            // 400/422 still failing after a downgrade
+            // attempt (proven permanent for this config,
+            // whatever the wording): otherwise every row
+            // re-pays the negotiation. Retry-After rides
+            // in the message so breaker cooldown and the
+            // UI auto-retry delay honour the provider.
+            BOOL downgradeAttempted =
+                pendingDowngradeShape != nil ||
+                downgradesRemaining <
+                    LCUpdaterTranslationDowngradeBudget();
+            NSTimeInterval retryAfter =
+                LCRetryAfterFromResponse(response);
+            if (retryAfter >= 0 &&
+                LCUpdaterTranslationFailureClassify(failure) ==
+                    LCUpdaterTranslationFailureClassRateLimit) {
+                failure = [failure stringByAppendingFormat:
+                    @" (Retry-After: %gs)", retryAfter];
+            }
+            if (accountOrRate ||
+                LCUpdaterTranslationFailureShouldTripBreaker(
+                    failure, downgradeAttempted)) {
+                LCTripAccountBreaker(configFingerprint, failure,
+                                     retryAfter);
             }
             releaseOnce();
             completion(nil, failure);
@@ -4661,11 +5572,27 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
                 return;
             }
             // Account/rate-limit wording reported in a 200
-            // error body trips the breaker too; truncation
-            // never matches.
-            if (LCUpdaterTranslationFailureClassify(parseError) !=
-                LCUpdaterTranslationFailureClassNone) {
-                LCTripAccountBreaker(configFingerprint, parseError);
+            // error body trips the breaker too, as does a
+            // body still failing after a downgrade attempt;
+            // truncation never matches either.
+            BOOL downgradeAttempted =
+                pendingDowngradeShape != nil ||
+                downgradesRemaining <
+                    LCUpdaterTranslationDowngradeBudget();
+            NSTimeInterval retryAfter =
+                LCRetryAfterFromResponse(response);
+            NSString *failureMessage = parseError;
+            if (retryAfter >= 0 &&
+                LCUpdaterTranslationFailureClassify(parseError) ==
+                    LCUpdaterTranslationFailureClassRateLimit) {
+                failureMessage = [parseError
+                    stringByAppendingFormat:
+                        @" (Retry-After: %gs)", retryAfter];
+            }
+            if (LCUpdaterTranslationFailureShouldTripBreaker(
+                    failureMessage, downgradeAttempted)) {
+                LCTripAccountBreaker(configFingerprint,
+                                     failureMessage, retryAfter);
             }
             BOOL truncated = [parseError isEqualToString:
                 @"Translation truncated (output limit reached)"];
@@ -4723,7 +5650,8 @@ static void LCTranslateChunk(NSString *chunk, NSURL *endpoint,
             }
             NSString *failure = truncated
                 ? LCLocalized(parseError)
-                : (parseError ?: LCLocalized(@"Empty translation"));
+                : (failureMessage ?:
+                       LCLocalized(@"Empty translation"));
             releaseOnce();
             completion(nil, failure);
             return;

@@ -226,7 +226,7 @@ static BOOL LCIsSensitiveKey(NSString *key, NSString *kind) {
         exact = [NSSet setWithArray:@[
             @"auth", @"bearer", @"session", @"jwt", @"pat", @"otp",
             @"totp", @"csrf", @"xsrf", @"pin", @"seed",
-            @"pwd", @"pass", @"passcode",
+            @"pwd", @"pass", @"passcode", @"private",
         ]];
         fragments = @[
             @"token", @"udid", @"unlock", @"password", @"passwd", @"secret",
@@ -506,13 +506,16 @@ static BOOL LCStringContainsURLCredential(NSString *string,
     return LCStringContainsURLCredentialDepth(string, kind, 0);
 }
 
-/// YES when a dictionary KEY itself carries a credential: a
-/// URL with userinfo/sensitive parameters used as a key, or a
-/// recognizable bare credential (provider key / token prefixes,
-/// a JWT, a PEM header). Sensitive key NAMES are handled by
-/// LCIsSensitiveKey; this covers the credential riding in the
-/// key string while its value looks innocent.
-static BOOL LCKeyCarriesCredential(NSString *key, NSString *kind) {
+/// YES when a string itself is a recognizable bare credential:
+/// a URL with userinfo/sensitive parameters, or a provider key /
+/// token prefix, a JWT, a PEM header. Applied to dictionary
+/// keys AND string values: a credential parked under an
+/// innocent field name ({"key": "ghp_…"}, {"value":
+/// "Bearer …"}) is still a credential. Sensitive key NAMES
+/// are handled by LCIsSensitiveKey. The one exception is the
+/// translation apiKey value, the credential the user chose to
+/// sync; the caller exempts exactly that field.
+static BOOL LCStringCarriesBareCredential(NSString *key, NSString *kind) {
     if (LCStringContainsURLCredential(key, kind)) {
         return YES;
     }
@@ -526,8 +529,23 @@ static BOOL LCKeyCarriesCredential(NSString *key, NSString *kind) {
              @"xoxb-", @"xoxp-", @"xoxa-", @"xoxs-", @"AIza",
              @"-----begin", @"bearer ",
          ]) {
-        if ([lower hasPrefix:prefix.lowercaseString] &&
-            trimmed.length > prefix.length + 8) {
+        // Real tokens are long; the floor keeps a short
+        // identity string that merely starts with a prefix
+        // (a repo owner named sk-…) from reading as one.
+        // A value containing whitespace is prose starting
+        // with the prefix (a follow note "sk-… is …"), not
+        // a bare token — except "Bearer <token>" and the
+        // PEM header, whose spaces are part of the form.
+        BOOL prose = [trimmed
+            rangeOfCharacterFromSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                         .location != NSNotFound &&
+            ![prefix isEqualToString:@"bearer "] &&
+            ![prefix isEqualToString:@"-----begin"];
+        if (!prose &&
+            [lower hasPrefix:prefix.lowercaseString] &&
+            trimmed.length > prefix.length + 8 &&
+            trimmed.length >= 20) {
             return YES;
         }
     }
@@ -545,15 +563,29 @@ static BOOL LCKeyCarriesCredential(NSString *key, NSString *kind) {
 
 /// Recursive JSON-value sanitizer. Sets *ok to NO (and returns nil)
 /// for non-JSON values or cap violations; sensitive dictionary keys
-/// are stripped silently at any depth.
+/// are stripped silently at any depth. A nil return with *ok still
+/// YES means "strip this member": an NSNull, or a bare-credential
+/// string under an innocent field name in a whole-package store.
+/// `fieldKey` is the dictionary key this value sat under (nil at
+/// the top level and inside arrays), for the translation apiKey
+/// exemption.
 static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
+                                     NSString *_Nullable fieldKey,
                                      NSUInteger depth, BOOL *ok) {
     if (depth > LCUpdaterSyncMaxValueDepth) {
         *ok = NO;
         return nil;
     }
     if ([value isKindOfClass:[NSNull class]]) {
-        return [NSNull null];
+        // NSNull is not a property-list type: an entry carrying
+        // it (a future version's cleared field, or a crafted
+        // payload) crashed apply's NSUserDefaults write and
+        // re-crashed every round, the poison entry already
+        // pushed back to the cloud. Strip nulls instead: a
+        // null field means "cleared", which absence already
+        // expresses. Dictionary/array handling below drops
+        // null members; a bare null value reads as absent.
+        return nil;
     }
     if ([value isKindOfClass:[NSString class]]) {
         NSString *string = (NSString *)value;
@@ -570,6 +602,30 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
         if (LCStringContainsURLCredential(string, kind)) {
             *ok = NO;
             return nil;
+        }
+        // Bare credential under an innocent name, in the kinds
+        // collect copies whole-package from a store (tweak /
+        // binding / follow / ignored) or the translation blob's
+        // future fields: strip the field, like a sensitive name.
+        // Constructed kinds (source/repo/disabled/order) carry
+        // identity fields a prefix scan would false-positive on
+        // (a GitHub owner literally named sk-…), and collect
+        // builds them field by field, so no credential field can
+        // ride along. The translation apiKey is exempt: it is
+        // the one credential the user chose to sync.
+        BOOL wholePackage =
+            [kind isEqualToString:LCUpdaterSyncKindTweakSource] ||
+            [kind isEqualToString:LCUpdaterSyncKindBinding] ||
+            [kind isEqualToString:LCUpdaterSyncKindFollow] ||
+            [kind isEqualToString:LCUpdaterSyncKindIgnored] ||
+            [kind isEqualToString:LCUpdaterSyncKindTranslation];
+        BOOL allowedAPIKey =
+            [kind isEqualToString:LCUpdaterSyncKindTranslation] &&
+            fieldKey &&
+            [LCNormalizedKey(fieldKey) isEqualToString:@"apikey"];
+        if (wholePackage && !allowedAPIKey &&
+            LCStringCarriesBareCredential(string, kind)) {
+            return nil; // strip, *ok stays YES
         }
         return value;
     }
@@ -589,11 +645,14 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
         }
         NSMutableArray *sanitized = [NSMutableArray arrayWithCapacity:array.count];
         for (id element in array) {
-            id clean = LCSanitizedValue(element, kind, depth + 1, ok);
+            id clean =
+                LCSanitizedValue(element, kind, nil, depth + 1, ok);
             if (!*ok) {
                 return nil;
             }
-            [sanitized addObject:clean ?: [NSNull null]];
+            if (clean) {
+                [sanitized addObject:clean];
+            }
         }
         return [sanitized copy];
     }
@@ -612,12 +671,16 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
                 return nil;
             }
             if (LCIsSensitiveKey((NSString *)key, kind) ||
-                LCKeyCarriesCredential((NSString *)key, kind)) {
+                LCStringCarriesBareCredential((NSString *)key, kind)) {
                 continue;
             }
-            id clean = LCSanitizedValue(dictionary[key], kind, depth + 1, ok);
+            id clean = LCSanitizedValue(dictionary[key], kind,
+                                        (NSString *)key, depth + 1, ok);
             if (!*ok) {
                 return nil;
+            }
+            if (!clean) {
+                continue; // stripped member (null / bare credential)
             }
             // One canonical spelling for the translation key:
             // api_key / ApiKey collapse to apiKey, and an exact
@@ -631,7 +694,7 @@ static id _Nullable LCSanitizedValue(id _Nullable value, NSString *kind,
                 }
                 outKey = @"apiKey";
             }
-            sanitized[outKey] = clean ?: [NSNull null];
+            sanitized[outKey] = clean;
         }
         return [sanitized copy];
     }
@@ -896,7 +959,8 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
         return nil;
     }
     BOOL ok = YES;
-    id cleanValue = LCSanitizedValue(dictionary[@"value"], kind, 1, &ok);
+    id cleanValue =
+        LCSanitizedValue(dictionary[@"value"], kind, nil, 1, &ok);
     if (!ok || !LCValueMatchesKindSchema(cleanValue, kind)) {
         return nil;
     }
@@ -905,7 +969,7 @@ static NSDictionary<NSString *, id> *_Nullable LCSanitizedEntryInternal(
     if (derivedID.length) {
         sanitized[@"id"] = derivedID;
     }
-    sanitized[@"value"] = cleanValue ?: [NSNull null];
+    sanitized[@"value"] = cleanValue;
     return [sanitized copy];
 }
 
@@ -965,6 +1029,13 @@ static NSString *_Nullable LCDroppedEntryKey(id _Nullable rawEntry) {
     NSString *entryID = [entry[@"id"] isKindOfClass:[NSString class]]
                             ? entry[@"id"]
                             : nil;
+    // Sanitization trims ids; the dropped key must name the
+    // same identity or the overlap check compares a spaced
+    // local id against the remote's trimmed one and can
+    // quarantine an entry that actually overlaps.
+    entryID = [entryID
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!kind.length || !entryID.length ||
         [kind rangeOfCharacterFromSet:
                   [NSCharacterSet controlCharacterSet]]
@@ -1288,22 +1359,26 @@ BOOL LCUpdaterSyncHTTPSURLReplacesHTTP(NSString *_Nullable existing,
 BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
                                          BOOL hasSnapshot,
                                          BOOL deferring,
+                                         BOOL changedFromBaseline,
                                          long long entryStamp,
                                          long long snapshotStamp) {
-    // Any differing fresh entry under deferral re-stamps,
-    // even when its deferral stamp already beats the merged
-    // snapshot: that stamp is last-synced+1 (deferChanged)
-    // or epoch 1 (deferUnseen), not the edit's real time.
-    // Keeping it when it happened to exceed the snapshot
-    // pushed a stale or far-future stamp for an edit made
-    // during the round-trip, losing to (or forever beating)
-    // intervening edits. The caller re-stamps to
-    // MAX(now, snapshot + 1), capped. hasSnapshot / stamps
-    // stay in the signature for the caller's snapshot math.
+    // A differing fresh entry under deferral re-stamps only
+    // when it also changed from the initial collect (the
+    // baseline): that is an edit made during the round-trip,
+    // whose deferral stamp (epoch 1 / last-synced+1) is not
+    // its real time. A fresh entry identical to the baseline
+    // that merely differs from the merged snapshot is the
+    // pre-existing local value that already lost the initial
+    // merge to the cloud copy; restamping it crowned the
+    // loser and pushed it back over the intervening cloud
+    // edit (or resurrecting tombstone) on the converge round.
+    // The caller re-stamps to MAX(now, snapshot + 1), capped.
+    // hasSnapshot / stamps stay in the signature for the
+    // caller's snapshot math.
     (void)hasSnapshot;
     (void)entryStamp;
     (void)snapshotStamp;
-    return differs && deferring;
+    return differs && deferring && changedFromBaseline;
 }
 
 NSInteger LCUpdaterSyncHTTPStatusForDelegate(NSInteger status,
@@ -1312,9 +1387,10 @@ NSInteger LCUpdaterSyncHTTPStatusForDelegate(NSInteger status,
     return (hasError || tooLarge) ? 0 : status;
 }
 
-LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
+static LCUpdaterSyncMergeResult *LCMergeEntriesInternal(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
-    NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now) {
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries,
+    NSDate *now, BOOL pruneExpiredTombstones) {
     double nowEpoch = [now isKindOfClass:[NSDate class]]
                           ? [now timeIntervalSince1970]
                           : [[NSDate date] timeIntervalSince1970];
@@ -1415,14 +1491,30 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
 
     // Prune expired tombstones after winner selection, so an
     // expired tombstone still beats (and then removes) an older
-    // live entry present in the same merge.
+    // live entry present in the same merge. Parsing a remote
+    // payload does NOT prune: the engine merges the parsed
+    // entries against local ones afterwards, and an expired
+    // tombstone pruned at parse time never got to beat the
+    // local live entry it deleted, resurrecting it. The
+    // local+remote merge prunes after winning, as here.
     NSMutableArray<NSDictionary<NSString *, id> *> *merged =
         [NSMutableArray arrayWithCapacity:winners.count];
     NSUInteger pruned = 0;
     long long tombstoneCutoff = nowSeconds - (long long)LCUpdaterSyncTombstoneRetention;
     for (NSDictionary<NSString *, id> *entry in winners.allValues) {
         BOOL isTombstone = [entry[@"deleted"] boolValue];
-        if (isTombstone && [entry[@"updatedAt"] longLongValue] < tombstoneCutoff) {
+        // The translation singleton tombstone is the
+        // anti-rollback record for purged API keys: pruning
+        // it after retention let a replayed pre-purge
+        // envelope resurrect the keys. One entry, kept
+        // indefinitely; a legitimate re-add stamped after
+        // it still wins the merge.
+        BOOL antiRollback =
+            [entry[@"kind"]
+                isEqualToString:LCUpdaterSyncKindTranslation];
+        if (pruneExpiredTombstones && isTombstone &&
+            !antiRollback &&
+            [entry[@"updatedAt"] longLongValue] < tombstoneCutoff) {
             pruned++;
             continue;
         }
@@ -1478,6 +1570,112 @@ LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     return result;
 }
 
+
+LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
+    NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries,
+    NSDate *now) {
+    return LCMergeEntriesInternal(localEntries, remoteEntries, now, YES);
+}
+
+LCUpdaterSyncMergeResult *LCUpdaterSyncResultByFreezingClampedStamps(
+    LCUpdaterSyncMergeResult *result,
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *metaRecords) {
+    if (!result || !result.clockClamped || !metaRecords.count) {
+        return result;
+    }
+    NSMutableArray<NSDictionary<NSString *, id> *> *entries =
+        [NSMutableArray arrayWithCapacity:result.entries.count];
+    BOOL changed = NO;
+    for (NSDictionary<NSString *, id> *entry in result.entries) {
+        long long stamp = [entry[@"updatedAt"] longLongValue];
+        NSDictionary<NSString *, id> *record = nil;
+        if (stamp >= result.clockClampLimit) {
+            NSString *key = [NSString
+                stringWithFormat:@"%@\n%@", entry[@"kind"], entry[@"id"]];
+            id candidate = metaRecords[key];
+            record = [candidate isKindOfClass:[NSDictionary class]]
+                         ? candidate
+                         : nil;
+        }
+        long long frozen = 0;
+        if (record) {
+            id recordStamp = record[@"t"];
+            long long recordTime =
+                ([recordStamp isKindOfClass:[NSNumber class]] &&
+                 !LCSyncPayloadIsBoolNumber((NSNumber *)recordStamp))
+                    ? [(NSNumber *)recordStamp longLongValue]
+                    : 0;
+            BOOL sameState;
+            if ([entry[@"deleted"] boolValue]) {
+                // A tombstone has no value identity: del
+                // state alone cannot distinguish this
+                // deletion from an earlier one whose
+                // resurrect this device never synced.
+                // Require the same deleting device at
+                // least; a same-device delete-resurrect-
+                // redelete under clock skew + offline
+                // remains indistinguishable and can still
+                // freeze to the old bound (documented
+                // residual, needs a deletion generation
+                // in the protocol to close).
+                sameState =
+                    LCUpdaterSyncSafeBoolValue(record[@"del"], NO) &&
+                    [record[@"d"] isKindOfClass:[NSString class]] &&
+                    [record[@"d"] isEqualToString:
+                        entry[@"deviceId"] ?: @""];
+            } else {
+                NSString *json = [[NSString alloc]
+                    initWithData:LCCanonicalJSON(
+                                     @{@"v" : entry[@"value"]
+                                                  ?: [NSNull null]})
+                        encoding:NSUTF8StringEncoding];
+                NSString *hash =
+                    json.length ? LCSyncSHA256Hex(json) : nil;
+                sameState = hash.length &&
+                            [hash isEqualToString:record[@"h"] ?: @""];
+            }
+            if (sameState && recordTime > 0 && recordTime < stamp) {
+                frozen = recordTime;
+            }
+        }
+        if (frozen > 0) {
+            NSMutableDictionary *copy = [entry mutableCopy];
+            copy[@"updatedAt"] = @(frozen);
+            [entries addObject:[copy copy]];
+            changed = YES;
+        } else {
+            [entries addObject:entry];
+        }
+    }
+    if (!changed) {
+        return result;
+    }
+    LCUpdaterSyncMergeResult *frozenResult =
+        [[LCUpdaterSyncMergeResult alloc] initInternal];
+    frozenResult.entries = [entries copy];
+    frozenResult.clockClamped = result.clockClamped;
+    frozenResult.clampedEntryCount = result.clampedEntryCount;
+    frozenResult.clockClampLimit = result.clockClampLimit;
+    frozenResult.droppedEntryCount = result.droppedEntryCount;
+    frozenResult.droppedLocalEntryCount =
+        result.droppedLocalEntryCount;
+    frozenResult.droppedRemoteEntryCount =
+        result.droppedRemoteEntryCount;
+    frozenResult.droppedOverCapEntryCount =
+        result.droppedOverCapEntryCount;
+    frozenResult.droppedLocalDescriptors =
+        result.droppedLocalDescriptors;
+    frozenResult.droppedRemoteDescriptors =
+        result.droppedRemoteDescriptors;
+    frozenResult.droppedLocalKeys = result.droppedLocalKeys;
+    frozenResult.droppedLocalUnreadableCount =
+        result.droppedLocalUnreadableCount;
+    frozenResult.droppedLocalValueCanonicalJSONs =
+        result.droppedLocalValueCanonicalJSONs;
+    frozenResult.prunedTombstoneCount = result.prunedTombstoneCount;
+    return frozenResult;
+}
 
 static NSString *LCEntryKeyForEntry(NSDictionary<NSString *, id> *entry) {
     return [NSString stringWithFormat:@"%@\n%@", entry[@"kind"], entry[@"id"]];
@@ -1612,6 +1810,14 @@ NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(
     }
     LCUpdaterSyncMergeResult *merged =
         LCUpdaterSyncMergeEntries(entries, nil, updatedAt);
+    // Fail closed like the parse side: silently truncating
+    // invalid or over-cap entries here would write the
+    // deletion of those entries to the cloud copy. Callers
+    // pass already-sanitized merged entries, so a drop means
+    // a contract violation upstream, not user data to trim.
+    if (merged.droppedEntryCount > 0) {
+        return nil;
+    }
     return @{
         @"v" : @1,
         @"deviceId" : cleanDeviceID,
@@ -1663,8 +1869,11 @@ LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(
                           @"Sync payload has too many entries.");
         return nil;
     }
-    // Empty local side: parse = sanitize + clamp + dedupe + prune.
-    return LCUpdaterSyncMergeEntries(nil, (NSArray *)entries, now);
+    // Empty local side: parse = sanitize + clamp + dedupe.
+    // Expired tombstones are retained here so they can still
+    // beat a local live entry in the engine's merge; that
+    // merge prunes them after winning.
+    return LCMergeEntriesInternal(nil, (NSArray *)entries, now, NO);
 }
 
 #pragma mark - Sync policy helpers
@@ -2008,9 +2217,13 @@ NSDictionary<NSString *, id> *LCUpdaterSyncKnownFieldsValue(
                 [value[field] isKindOfClass:[NSString class]]
                     ? value[field]
                     : nil;
-            // Collect drops over-long language / detail-sort
-            // values; the projection must drop them too or
-            // apply (which clears them) mismatches forever.
+            // Collect cannot reproduce over-long language /
+            // detail-sort values (future spellings); the
+            // projection drops them too, and apply preserves
+            // the local field instead of clearing it, so the
+            // pair reads as a clean apply and the graft in
+            // the engine carries the future value through
+            // pushes instead of a later edit deleting it.
             NSUInteger limit = [field isEqualToString:@"language"]
                                    ? 32
                                    : ([field isEqualToString:

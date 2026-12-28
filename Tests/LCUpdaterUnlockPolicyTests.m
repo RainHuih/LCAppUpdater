@@ -522,6 +522,34 @@ int main(void) {
         Check(LCUpdaterParseUnlockResponse(
             JSON(@"{\"code\":\"1\",\"msg\":\"ok\"}"), &message),
             @"string code 1 succeeds");
+        // Strict numeric 1 only: JSON true (BOOL-typed,
+        // integerValue 1) and 1.9 (truncates to 1) are not
+        // the success code, even with a success msg — an
+        // explicit code decides.
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":true,\"msg\":\"解锁成功\"}"), &message),
+            @"bool code true fails");
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":false,\"msg\":\"解锁成功\"}"), &message),
+            @"bool code false fails");
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":1.9,\"msg\":\"解锁成功\"}"), &message),
+            @"code 1.9 fails");
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":0.5,\"msg\":\"解锁成功\"}"), &message),
+            @"code 0.5 fails");
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":2,\"msg\":\"解锁成功\"}"), &message),
+            @"code 2 fails");
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":-1,\"msg\":\"解锁成功\"}"), &message),
+            @"code -1 fails");
+        Check(LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":1.0,\"msg\":\"解锁成功\"}"), &message),
+            @"code 1.0 succeeds");
+        Check(!LCUpdaterParseUnlockResponse(
+            JSON(@"{\"code\":\"1.0\",\"msg\":\"解锁成功\"}"), &message),
+            @"string code 1.0 fails");
         // Msg-only servers: anchored exact success only.
         Check(LCUpdaterParseUnlockResponse(
             JSON(@"{\"msg\":\"解锁成功\"}"), &message), @"msg-only 解锁成功");

@@ -3,6 +3,8 @@
 
 #import "LCUpdaterUnlockPolicy.h"
 
+#include <string.h>
+
 static BOOL LCUpdaterLockValueIsTrue(id value) {
     if ([value isKindOfClass:[NSNumber class]]) {
         return [(NSNumber *)value boolValue];
@@ -623,6 +625,23 @@ BOOL LCUpdaterUnlockRedirectIsAllowed(NSURL *originalURL, NSURL *redirectURL) {
     return YES;
 }
 
+/// Strict numeric-1 check for the redeem `code` field. JSON
+/// true arrives as a BOOL-typed NSNumber whose integerValue
+/// is 1, and 1.9 truncates to 1 — neither is the protocol's
+/// success code, so both must fail: a server using `code`
+/// for anything but this protocol (bool flag, error number)
+/// must not read as unlocked. Exact 1 / 1.0 pass; the
+/// double comparison is exact at this magnitude, and NaN /
+/// infinity never equal 1.
+static BOOL LCUpdaterUnlockCodeIsStrictOne(NSNumber *code) {
+    const char *type = [code objCType];
+    if (strcmp(type, @encode(BOOL)) == 0 ||
+        strcmp(type, "c") == 0) {
+        return NO;
+    }
+    return [code doubleValue] == 1.0;
+}
+
 static BOOL LCUpdaterUnlockMessageIsNegated(NSString *message) {
     NSString *lower = message.lowercaseString ?: @"";
     for (NSString *negation in @[@"不成功", @"未成功", @"没有成功",
@@ -672,11 +691,12 @@ BOOL LCUpdaterParseUnlockResponseWithStatus(NSData *data,
     if (statusCode >= 200 && statusCode < 300 && dict) {
         id code = dict[@"code"];
         if (code != nil && ![code isKindOfClass:[NSNull class]]) {
-            // An explicit code decides: only 1 / "1" succeeds, and a
+            // An explicit code decides: only strict numeric
+            // 1 / "1" succeeds (true and 1.9 do not), and a
             // negated message overrides even that contradiction.
             BOOL codeSuccess = NO;
             if ([code isKindOfClass:[NSNumber class]]) {
-                codeSuccess = [(NSNumber *)code integerValue] == 1;
+                codeSuccess = LCUpdaterUnlockCodeIsStrictOne(code);
             } else if ([code isKindOfClass:[NSString class]]) {
                 codeSuccess = [LCUpdaterTrimmed(code) isEqualToString:@"1"];
             }

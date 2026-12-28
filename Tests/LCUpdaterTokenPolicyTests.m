@@ -41,6 +41,14 @@ int main(void) {
                   LCUpdaterTokenWriteActionNeedsPlaintextConsent,
               "gate keychain failure without consent saves nothing");
 
+        // Clear retryable: a failed Keychain delete keeps
+        // the cache retryable so the next read retries the
+        // delete in-process; success caches definitively.
+        CHECK(LCUpdaterTokenClearCacheRetryable(NO),
+              "clear delete failure stays retryable");
+        CHECK(!LCUpdaterTokenClearCacheRetryable(YES),
+              "clear delete success caches");
+
         if (failures) {
             NSLog(@"%d token policy test(s) failed", failures);
             return 1;

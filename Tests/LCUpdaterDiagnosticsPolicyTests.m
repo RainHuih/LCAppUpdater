@@ -644,6 +644,63 @@ int main(void) {
                   isEqualToString:encodedOnce],
               "encoded-form scrub idempotent");
 
+        // Hex, folded base64, partial \u, and encoded
+        // tokens judged decoded (offset embedding).
+        NSString *hexScrubbed =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value 68756e7465723268756e74657232 and "
+                @"68756E7465723268756E74657232 end",
+                @[exactSecret]);
+        CHECK(!LCContains(hexScrubbed, @"68756"),
+              "hex exact secret scrubbed either case");
+        NSString *longSecret =
+            @"hunter2hunter2hunter2hunter2hunter2hunter2"
+            @"hunter2hunter2";
+        NSString *foldedReal =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"aHVudGVyMmh1bnRlcjJodW50ZXIyaHVudGVyMmh1"
+                @"bnRlcjJodW50ZXIyaHVudGVy\n"
+                @"Mmh1bnRlcjI=",
+                @[longSecret]);
+        CHECK(!LCContains(foldedReal, @"aHVudGVy") &&
+              !LCContains(foldedReal, @"Mmh1bnRlcjI="),
+              "folded base64 exact secret scrubbed");
+        NSString *partialUnicode =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value hunter2hunter\\u0032 end",
+                @[exactSecret]);
+        CHECK(!LCContains(partialUnicode, @"hunter2"),
+              "partial unicode escape scrubbed");
+        NSString *offsetBase64 =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value eHhodW50ZXIyaHVudGVyMnl5 end",
+                @[exactSecret]);
+        CHECK(!LCContains(offsetBase64, @"eHhodW50"),
+              "offset-embedded base64 secret scrubbed");
+        NSString *encodedProseNoSecret =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value aGVsbG8gd29ybGQ= and "
+                @"48656c6c6f576f726c64 end",
+                @[exactSecret]);
+        CHECK(LCContains(encodedProseNoSecret, @"aGVsbG8gd29ybGQ=") &&
+              LCContains(encodedProseNoSecret, @"48656c6c6f576f726c64"),
+              "encoded prose without secret preserved");
+        // Offset-embedded encoded secret behind a name=
+        // prefix (the common echo shape) scrubs too, while
+        // the same prefix on encoded prose stays.
+        NSString *prefixedOffset =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value k=eHhodW50ZXIyaHVudGVyMnl5 end",
+                @[exactSecret]);
+        CHECK(!LCContains(prefixedOffset, @"eHhodW50"),
+              "prefixed offset-embedded base64 secret scrubbed");
+        NSString *prefixedProse =
+            LCUpdaterDiagnosticsScrubbedTextWithSecrets(
+                @"value k=aGVsbG8gd29ybGQ= end",
+                @[exactSecret]);
+        CHECK(LCContains(prefixedProse, @"k=aGVsbG8gd29ybGQ="),
+              "prefixed encoded prose preserved");
+
         // Compound/camel code names and array values.
         NSString *compoundCode = LCUpdaterDiagnosticsScrubbedText(
             @"error_code: ERR123456 status-code: 404 "

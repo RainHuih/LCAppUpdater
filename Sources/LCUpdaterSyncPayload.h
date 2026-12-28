@@ -224,13 +224,17 @@ BOOL LCUpdaterSyncHTTPSURLReplacesHTTP(NSString *_Nullable existing,
 /// (to MAX(now, snapshot + 1), capped, by the caller): under
 /// deferUnseen/deferChanged its deferral stamp (epoch 1 /
 /// last-synced+1) is for pre-existing local state, not for an
-/// edit made during the round-trip. That holds even when the
-/// deferral stamp already beats the snapshot — it is still
-/// not the edit's real time — and for a differing entry with
-/// NO merged snapshot, which is new since the merge.
+/// edit made during the round-trip. `changedFromBaseline`
+/// distinguishes the two: the fresh entry must also differ
+/// from the initial collect that fed the merge. A fresh entry
+/// identical to that baseline but different from the merged
+/// snapshot already lost the initial merge to the cloud copy;
+/// restamping it would crown the loser and push the stale
+/// local value back over the intervening cloud edit.
 BOOL LCUpdaterSyncFreshEntryNeedsRestamp(BOOL differs,
                                          BOOL hasSnapshot,
                                          BOOL deferring,
+                                         BOOL changedFromBaseline,
                                          long long entryStamp,
                                          long long snapshotStamp);
 
@@ -246,6 +250,24 @@ NSInteger LCUpdaterSyncHTTPStatusForDelegate(NSInteger status,
 LCUpdaterSyncMergeResult *LCUpdaterSyncMergeEntries(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable localEntries,
     NSArray<NSDictionary<NSString *, id> *> *_Nullable remoteEntries, NSDate *now);
+
+/// A copy of a parse result with clock-clamped stamps frozen
+/// at the bound first recorded in `metaRecords` (the engine's
+/// meta store: "kind\\nid" -> {t, h, del?}). Re-clamping a
+/// skewed peer's far-future stamp to a moving now+skew bound
+/// every round, while the equality check skipped pushing the
+/// clamped stamp back, let that entry suppress local edits
+/// indefinitely: each round its bound moved ahead of the
+/// edit. When the meta record for the same key carries the
+/// same value hash (or the same deleted state) at an earlier
+/// stamp, that stamp is the first-seen bound and the entry
+/// keeps it, so a local edit stamped just past it wins.
+/// Entries without a matching record keep the parse bound;
+/// the next round's meta then freezes them.
+LCUpdaterSyncMergeResult *LCUpdaterSyncResultByFreezingClampedStamps(
+    LCUpdaterSyncMergeResult *result,
+    NSDictionary<NSString *, NSDictionary<NSString *, id> *> *_Nullable
+        metaRecords);
 
 /// YES when two entry arrays hold the same sanitized entries,
 /// regardless of order. Used to verify a pushed copy by reading
@@ -284,14 +306,19 @@ NSUInteger LCUpdaterSyncConflictLossCount(
 /// { v: 1, deviceId, updatedAt (epoch seconds), entries: [...] }.
 /// Entries are sanitized, deduplicated by the merge rules and
 /// expired tombstones pruned relative to `updatedAt`.
-/// Returns nil for an invalid deviceId or timestamp.
+/// Returns nil for an invalid deviceId or timestamp, and when
+/// sanitization would drop any entry (invalid or over the cap):
+/// writing the truncated set would delete those entries from
+/// the cloud copy, so the write fails closed instead.
 NSDictionary<NSString *, id> *_Nullable LCUpdaterSyncPayloadDictionary(
     NSArray<NSDictionary<NSString *, id> *> *_Nullable entries, NSString *deviceId,
     NSDate *updatedAt);
 
 /// Parses a decrypted remote payload dictionary. Entries are
-/// treated as remote: sanitized, clock-clamped against `now`,
-/// deduplicated and pruned. Returns nil with an error for a
+/// treated as remote: sanitized, clock-clamped against `now`
+/// and deduplicated. Expired tombstones are retained so they
+/// can still beat a local live entry in the subsequent merge,
+/// which prunes them after winning. Returns nil with an error for a
 /// structurally invalid payload or one over the entry cap;
 /// individually invalid entries are dropped and counted instead.
 LCUpdaterSyncMergeResult *_Nullable LCUpdaterSyncParsePayloadDictionary(

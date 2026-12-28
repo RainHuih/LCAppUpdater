@@ -22,3 +22,8 @@ LCUpdaterTokenWriteAction LCUpdaterTokenWriteDecision(
         ? LCUpdaterTokenWriteActionPlaintextConsented
         : LCUpdaterTokenWriteActionNeedsPlaintextConsent;
 }
+
+BOOL LCUpdaterTokenClearCacheRetryable(
+        BOOL keychainDeleteSucceeded) {
+    return !keychainDeleteSucceeded;
+}

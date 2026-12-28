@@ -109,6 +109,51 @@ int main(void) {
         failures += LCExpect(
             !LCUpdaterDevRowVisible(NO, YES, @"rainhuih", empty),
             "fetched empty list governs");
+        // Already-enabled always shows the row (it carries
+        // the off switch), even for a revoked stranger with
+        // an empty list and no token: hiding it would strand
+        // the account on the Dev channel.
+        failures += LCExpect(
+            LCUpdaterDevRowVisible(YES, NO, @"mallory", empty),
+            "row visible dev on revoked stranger");
+
+        // Cache expiry: a cached list is trusted only within
+        // the max age, so revocation lands even if every
+        // refetch keeps failing; expiry drops to the owner
+        // fallback (nil list), never locks the owner out.
+        failures += LCExpect(
+            !LCUpdaterDevWhitelistCacheUsable(nil, now),
+            "cache unusable no fetch stamp");
+        failures += LCExpect(
+            LCUpdaterDevWhitelistCacheUsable(now, now),
+            "cache usable fresh");
+        failures += LCExpect(
+            LCUpdaterDevWhitelistCacheUsable(
+                [now dateByAddingTimeInterval:-29 * 24 * 3600], now),
+            "cache usable 29 days");
+        failures += LCExpect(
+            LCUpdaterDevWhitelistCacheUsable(
+                [now dateByAddingTimeInterval:-30 * 24 * 3600], now),
+            "cache usable at max age");
+        failures += LCExpect(
+            !LCUpdaterDevWhitelistCacheUsable(
+                [now dateByAddingTimeInterval:-30 * 24 * 3600 - 60],
+                now),
+            "cache expired past max age");
+        failures += LCExpect(
+            !LCUpdaterDevWhitelistCacheUsable(
+                [now dateByAddingTimeInterval:-365 * 24 * 3600], now),
+            "cache expired year old");
+        // Future stamps: small skew tolerated, far-future
+        // (clock moved back) untrustworthy.
+        failures += LCExpect(
+            LCUpdaterDevWhitelistCacheUsable(
+                [now dateByAddingTimeInterval:3600], now),
+            "cache usable small future skew");
+        failures += LCExpect(
+            !LCUpdaterDevWhitelistCacheUsable(
+                [now dateByAddingTimeInterval:7 * 3600], now),
+            "cache unusable far future stamp");
 
         if (failures) {
             fprintf(stderr, "%d failures\n", failures);

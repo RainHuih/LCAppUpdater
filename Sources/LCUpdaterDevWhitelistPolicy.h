@@ -11,9 +11,12 @@
 // account still needs repo access + a token to download.
 //
 // Failure handling is fail-open for the owner only: a fetch
-// failure falls back to the last cached list, and with no
-// cache at all to the hardcoded owner, so a gist outage can
-// never lock Hui out of his own Dev channel. A successfully
+// failure falls back to the last cached list while that
+// cache is still usable (see LCUpdaterDevWhitelistCacheUsable),
+// and with no usable cache to the hardcoded owner, so a gist
+// outage can never lock Hui out of his own Dev channel —
+// but a removed account cannot keep the Dev row forever on
+// a stale cache when fetches keep failing. A successfully
 // fetched list governs as-is.
 
 #import <Foundation/Foundation.h>
@@ -51,11 +54,27 @@ BOOL LCUpdaterDevWhitelistFetchDue(NSDate * _Nullable lastSuccess,
                                    NSDate * _Nullable lastAttempt,
                                    NSDate *now);
 
+/// Whether a cached list fetched at `fetchedAt` may still be
+/// trusted at `now` when refetching fails. Bounded both
+/// ways: older than the max cache age (30 days) is expired —
+/// revocation must eventually take effect even if the gist
+/// stays unreachable — and a fetch stamp far in the future
+/// (clock moved back beyond skew tolerance) is untrustworthy.
+/// No fetch stamp at all is never usable. Expiry only drops
+/// to the owner fallback, never locks the owner out.
+BOOL LCUpdaterDevWhitelistCacheUsable(NSDate * _Nullable fetchedAt,
+                                      NSDate *now);
+
 /// Effective Dev-row visibility. `users` is the best known
-/// list (fresh or cached), nil when none was ever fetched:
-/// then only the owner fallback matches. A token is always
-/// required (the private repo needs it); an already-enabled
-/// Dev channel always shows the row so it can be turned off.
+/// list (fresh or usable cache), nil when none is available:
+/// then only the owner fallback matches. A token is required
+/// to newly enable (the private repo needs it). An
+/// already-enabled Dev channel always shows the row,
+/// whitelist or not: the row carries the off switch, and
+/// hiding it would strand a revoked account on the Dev
+/// channel with no way back. The row is only a UI gate —
+/// downloading still needs the private repo's ACL + token,
+/// which is the actual access control.
 BOOL LCUpdaterDevRowVisible(BOOL devChannelEnabled,
                             BOOL hasToken,
                             NSString * _Nullable account,
@@ -63,7 +82,9 @@ BOOL LCUpdaterDevRowVisible(BOOL devChannelEnabled,
 
 /// Best known whitelist, fetching synchronously when due.
 /// Call off-main only (Settings entry-summary refresh does).
-/// Returns nil when no list has ever been fetched.
+/// Returns nil when no list was ever fetched or the cached
+/// list has expired and refetching failed (owner fallback
+/// then applies in LCUpdaterDevRowVisible).
 NSSet<NSString *> * _Nullable LCUpdaterDevWhitelistUsers(void);
 
 NS_ASSUME_NONNULL_END

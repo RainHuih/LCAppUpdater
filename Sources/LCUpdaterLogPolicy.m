@@ -3,13 +3,17 @@
 
 #import "LCUpdaterLogPolicy.h"
 
-NSString *LCUpdaterLogRedactedLine(NSString *line,
-                                   NSString *token,
-                                   NSString *homePath) {
+NSString *LCUpdaterLogRedactedLineWithSecrets(
+        NSString *line, NSArray<NSString *> *secrets,
+        NSString *homePath) {
     NSString *redacted = line ?: @"";
-    if (token.length > 5) {
-        redacted = [redacted stringByReplacingOccurrencesOfString:token
-                                                       withString:@"***"];
+    for (id secret in secrets ?: @[]) {
+        if ([secret isKindOfClass:[NSString class]] &&
+            [(NSString *)secret length] > 5) {
+            redacted = [redacted
+                stringByReplacingOccurrencesOfString:secret
+                                          withString:@"***"];
+        }
     }
     // Compile the redaction patterns once, not per log line.
     // A pattern that fails to compile is skipped (nil entry
@@ -32,7 +36,7 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
               @"$1***"],
             // JSON fields: "token": "value" (either quote
             // style), including compound names.
-            @[@"(?i)([\"'](?:[^\"'\\r\\n]*(?:token|password|passwd|secret|api[_-]?key|authorization|cookie|session[_-]?id|udid|signature|unlock[_-]?code)[^\"'\\r\\n]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key)(?:[_-][A-Za-z0-9]+)*)[\"']\\s*:\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*\\2",
+            @[@"(?i)([\"'](?:[^\"'\\r\\n]*(?:token|password|passwd|secret|api[_-]?key|access[_-]?key|authorization|cookie|session[_-]?id|udid|signature|unlock[_-]?code)[^\"'\\r\\n]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key|auth|pwd|pass|sid|otp|pin|csrf|bearer)(?:[_-][A-Za-z0-9]+)*)[\"']\\s*:\\s*)([\"'])(?:\\\\.|(?!\\2)[^\\\\\\r\\n])*\\2",
               @"$1$2***$2"],
             // URL userinfo: scheme://user:pass@host.
             @[@"\\b([A-Za-z][A-Za-z0-9+.-]*://)[^/\\s@]+@",
@@ -44,6 +48,20 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
             @[@"gh[pousr]_[A-Za-z0-9]{8,}", @"***"],
             @[@"github_pat_[A-Za-z0-9_]{8,}", @"***"],
             @[@"(?i)Basic\\s+[A-Za-z0-9+/=]{8,}", @"***"],
+            // Shapes the diagnostics table already knew and
+            // the write-time table did not: a bare key in a
+            // log line survived until export.
+            @[@"\\bAIza[0-9A-Za-z_-]{20,}\\b", @"***"],
+            @[@"\\bgsk_[A-Za-z0-9]{12,}\\b", @"***"],
+            @[@"\\bhf_[A-Za-z0-9]{12,}\\b", @"***"],
+            @[@"\\bxai-[A-Za-z0-9]{12,}\\b", @"***"],
+            @[@"\\bglpat-[A-Za-z0-9_-]{12,}\\b", @"***"],
+            @[@"\\bnpm_[A-Za-z0-9]{12,}\\b", @"***"],
+            @[@"\\b(?:AKIA|ASIA)[0-9A-Z]{12,}\\b", @"***"],
+            @[@"\\bxox[baprs]-[A-Za-z0-9-]{10,}\\b", @"***"],
+            @[@"\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b",
+              @"***"],
+            @[@"\\b\\d{8,10}:[A-Za-z0-9_-]{30,}\\b", @"***"],
             // Assignments, quoted value first (spaces inside),
             // then bare value with ':' or '='. A comma inside
             // the value is part of it (token=abc,def), while
@@ -60,11 +78,23 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
             // signature (X-Amz-Signature) and unlockCode as
             // compound cores, Bearer case-insensitive — the
             // Diagnostics table already covered all of
-            // these; the log table did not.
-            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential|signature|unlock[_-]?code)[A-Za-z0-9_-]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key)(?:[_-][A-Za-z0-9]+)*|code))(\\s*[:=]\\s*)([\\\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
+            // these; the log table did not. Same for
+            // auth/pwd/pass/sid/otp/pin/csrf/bearer= as
+            // separator-bounded components (author= stays
+            // readable: auth is not a free core) and
+            // accessKey/accessKeyId via the access-key core.
+            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account|access)[_-]?key|session|udid|authorization|cookie|credential|signature|unlock[_-]?code)[A-Za-z0-9_-]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key|auth|pwd|pass|sid|otp|pin|csrf|bearer)(?:[_-][A-Za-z0-9]+)*|code))(\\s*[:=]\\s*)([\\\"'])(?:\\\\.|(?!\\3)[^\\\\\\r\\n])*\\3",
               @"$1$2$3***$3"],
-            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account)[_-]?key|session|udid|authorization|cookie|credential|signature|unlock[_-]?code)[A-Za-z0-9_-]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key)(?:[_-][A-Za-z0-9]+)*|code))(\\s*[:=]\\s*)[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
+            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:token|password|passwd|secret|api[_-]?key|(?:private|signing|master|encryption|license|consumer|ssh|activation|product|account|access)[_-]?key|session|udid|authorization|cookie|credential|signature|unlock[_-]?code)[A-Za-z0-9_-]*|(?:[A-Za-z0-9]+[_-])*(?:sig|key|auth|pwd|pass|sid|otp|pin|csrf|bearer)(?:[_-][A-Za-z0-9]+)*|code))(\\s*[:=]\\s*)(?![\\\"']\\*\\*\\*[\\\"'])[^\\s,;&\\]}]+(?:,[^\\s,;&\\]}]+)*",
               @"$1$2***"],
+            // Multi-word unquoted password/passphrase/
+            // passcode: the assignment pass above took only
+            // the first word, leaving the rest readable;
+            // the rest of the line is the value, as in the
+            // diagnostics table. A quoted "***" value is
+            // already safe and keeps the rest of its line.
+            @[@"(?i)\\b((?:[A-Za-z0-9_-]*(?:password|passphrase|passcode)[A-Za-z0-9_-]*)\\s*[:=]\\s*)(?:\\*\\*\\*[ \t]+[^\\r\\n]+|(?![\\\"'])(?!\\*\\*\\*[\\\"'])\\S[^\\r\\n]*)",
+              @"$1***"],
             // E-mail addresses.
             @[@"\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b",
               @"***"],
@@ -107,6 +137,13 @@ NSString *LCUpdaterLogRedactedLine(NSString *line,
                                                        withString:@"~"];
     }
     return redacted;
+}
+
+NSString *LCUpdaterLogRedactedLine(NSString *line,
+                                   NSString *token,
+                                   NSString *homePath) {
+    return LCUpdaterLogRedactedLineWithSecrets(
+        line, token ? @[token] : nil, homePath);
 }
 
 NSData *LCUpdaterLogDataAfterTrimming(NSData *existing,

@@ -73,20 +73,31 @@ NSArray<NSString *> *LCUpdaterGitHubTokenAllStoredCopies(void);
 /// explicitly — fallback storage must never be silent.
 BOOL LCUpdaterGitHubTokenStoredInFallback(void);
 
-/// Device UDID storage: Keychain only, never plaintext
-/// UserDefaults. A legacy plaintext copy under
-/// LCAppUpdaterDeviceUDID / LCAppUpdaterPendingDeviceUDID
-/// is migrated on first read and the defaults copy is
-/// deleted whether or not the Keychain write succeeded
-/// (the value is kept in the in-memory cache for this
-/// process; a UDID is re-enterable, a plaintext copy in
-/// every defaults backup is not). Writes with a nil/empty
-/// value clear the Keychain item and any legacy copy.
-/// The pending UDID is the not-yet-proven submit value
-/// kept only to prefill the Unlock dialog.
+/// Device UDID storage: Keychain only; new writes never
+/// go to plaintext UserDefaults. A legacy plaintext copy
+/// under LCAppUpdaterDeviceUDID /
+/// LCAppUpdaterPendingDeviceUDID is migrated on first
+/// read and the defaults copy is deleted only once the
+/// Keychain holds the same value: a failed migration (or
+/// a transient Keychain read failure) keeps the defaults
+/// copy and retries on the next read, rather than
+/// destroying the only copy — so a plaintext legacy copy
+/// can survive until the Keychain recovers. Writes with
+/// a nil/empty value clear the Keychain item and any
+/// legacy copy; a clear whose Keychain delete fails
+/// leaves an empty tombstone, reports cleared, and
+/// retries the delete on the next read in-process. The
+/// pending UDID is the not-yet-proven submit value kept
+/// only to prefill the Unlock dialog.
 NSString * _Nullable LCUpdaterDeviceUDIDRead(void);
 void LCUpdaterDeviceUDIDWrite(NSString * _Nullable udid);
 NSString * _Nullable LCUpdaterPendingDeviceUDIDRead(void);
 void LCUpdaterPendingDeviceUDIDWrite(NSString * _Nullable udid);
+
+/// Every stored copy of both UDIDs (device + pending,
+/// Keychain and legacy defaults, including a copy left
+/// behind a clear tombstone), for diagnostics/log
+/// exact-secret removal only. Never rendered.
+NSArray<NSString *> *LCUpdaterDeviceUDIDAllStoredCopies(void);
 
 NS_ASSUME_NONNULL_END

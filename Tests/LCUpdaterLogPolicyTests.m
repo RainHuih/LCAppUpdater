@@ -113,7 +113,7 @@ int main(void) {
               @"x-api-key assignment redacted");
         CHECK([LCUpdaterLogRedactedLine(
                   @"accessToken=\"leak value7\" end", nil, nil)
-                  isEqualToString:@"accessToken=*** end"],
+                  isEqualToString:@"accessToken=\"***\" end"],
               @"quoted compound assignment redacted");
         CHECK([LCUpdaterLogRedactedLine(
                   @"decode=DEC123456 barcode=123456 end", nil, nil)
@@ -158,6 +158,74 @@ int main(void) {
                   isEqualToString:
                       @"signal=keep1 monkey=keep2 keyboard=keep3 author=Jane"],
               @"B3-M3 lookalike assignments preserved");
+        // Write-time table aligned with diagnostics:
+        // auth/pwd/pass/sid/otp/pin/csrf/bearer= and
+        // accessKey/accessKeyId assignments, bare shapes,
+        // multi-word passwords, exact secrets list.
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"GET https://h.example/a?auth=FAKEVALUE1&x=1",
+                  nil, nil)
+                  isEqualToString:
+                      @"GET https://h.example/a?auth=***&x=1"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"X-Auth: FAKEVALUE2 end", nil, nil)
+                  isEqualToString:@"X-Auth: *** end"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"pwd=FAKEVALUE3 pass=FAKEVALUE4 sid=FAKEVALUE5 "
+                  @"otp=123456 pin=4321 csrf=FAKEVALUE6 "
+                  @"bearer=FAKEVALUE7 end", nil, nil)
+                  isEqualToString:
+                      @"pwd=*** pass=*** sid=*** otp=*** "
+                      @"pin=*** csrf=*** bearer=*** end"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"accessKey=FAKEVALUE8 accessKeyId=FAKEVALUE9 "
+                  @"end", nil, nil)
+                  isEqualToString:
+                      @"accessKey=*** accessKeyId=*** end"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"{\"auth\": \"FAKEVALUE10\", "
+                  @"\"accessKey\": \"FAKEVALUE11\"}", nil, nil)
+                  isEqualToString:
+                      @"{\"auth\": \"***\", "
+                      @"\"accessKey\": \"***\"}"],
+              @"auth/pwd/pass/sid/otp/pin/csrf/bearer/accessKey "
+              @"redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"author=Jane passport=valid signal=keep end",
+                  nil, nil)
+                  isEqualToString:
+                      @"author=Jane passport=valid signal=keep end"],
+              @"auth/pass lookalikes preserved");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"keys AIzaFAKEFAKEFAKEFAKEFAKE12 "
+                  @"gsk_FAKEFAKEFAKE12 hf_FAKEFAKEFAKE12 "
+                  @"xai-FAKEFAKEFAKE12 glpat-FAKEFAKEFAKE12 "
+                  @"AKIAFAKEFAKEFAKE12 "
+                  @"xoxb-FAKEFAKEFAKE12 end", nil, nil)
+                  isEqualToString:@"keys *** *** *** *** *** "
+                      @"*** *** end"],
+              @"bare provider key shapes redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"jwt eyJFAKEFAKE1.eyJFAKEFAKE2.FAKEFAKEFAKE3 "
+                  @"end", nil, nil)
+                  isEqualToString:@"jwt *** end"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"bot 123456789:FAKEFAKEFAKEFAKEFAKEFAKEFAKE12 "
+                  @"end", nil, nil)
+                  isEqualToString:@"bot *** end"],
+              @"jwt and telegram shapes redacted");
+        CHECK([LCUpdaterLogRedactedLine(
+                  @"password: word1 word2 word3", nil, nil)
+                  isEqualToString:@"password: ***"] &&
+              [LCUpdaterLogRedactedLine(
+                  @"password=\"word1 word2\" tail", nil, nil)
+                  isEqualToString:@"password=\"***\" tail"],
+              @"multi-word password redacted whole");
+        CHECK([LCUpdaterLogRedactedLineWithSecrets(
+                  @"key FAKEKEY-1234 udid FAKEUDID-5678 end",
+                  @[@"FAKEKEY-1234", @"FAKEUDID-5678"], nil)
+                  isEqualToString:@"key *** udid *** end"],
+              @"exact secrets list redacted at write time");
         // Trimming: fits / exact fit keep everything.
         NSData *log = [@"aaaa\nbbbb\ncccc\ndddd\n"
             dataUsingEncoding:NSUTF8StringEncoding];

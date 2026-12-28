@@ -20,8 +20,11 @@
 //   patterns. Exact secret values the caller knows (saved token,
 //   translation key, device UDID) can be passed in and are removed
 //   first in every spelling: verbatim, JSON/\u-escaped,
-//   percent-encoded (either hex case) and base64 (standard and
-//   URL-safe, padded or not).
+//   percent-encoded (either hex case), base64 (standard and
+//   URL-safe, padded or not, folded), hex, and partially
+//   \u-escaped forms; base64/hex tokens are also judged by
+//   their decoded bytes, so a secret embedded at any offset
+//   inside a longer encoded blob is removed whole.
 // - Settings are filtered through the config-backup whitelist the
 //   caller supplies, then sanitized recursively; a key that merely
 //   looks like a credential is dropped even if whitelisted, so a

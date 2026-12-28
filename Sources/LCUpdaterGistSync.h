@@ -196,16 +196,22 @@ static inline BOOL LCUpdaterGistSyncCleanupComplete(
 /// With other candidates listed in this account (or the
 /// account proven to be the sync account), a successful
 /// untruncated listing plus 404 means the copy was deleted
-/// (e.g. by hand in GitHub). Without either, 404 cannot
-/// distinguish deleted from wrong account — but requiring
-/// listed candidates unconditionally made disable-delete
-/// never complete after the user deleted every copy by
-/// hand, which is exactly the state it must recognize.
+/// (e.g. by hand in GitHub). When no sync account id was
+/// ever recorded there is nothing for the current account
+/// to contradict, and the same 404 + listing is accepted:
+/// requiring listed candidates unconditionally made
+/// disable-delete never complete after the user deleted
+/// every copy by hand on a device that never recorded its
+/// account id, which is exactly the state it must
+/// recognize. With a recorded account id that the token
+/// does not match, 404 still proves nothing.
 static inline BOOL LCUpdaterGistSyncProbe404ProvesGone(
     BOOL accountProvenSame, NSUInteger listedCandidateCount,
-    BOOL listingTruncated, BOOL listingSucceeded) {
+    BOOL listingTruncated, BOOL listingSucceeded,
+    BOOL storedAccountKnown) {
     return listingSucceeded && !listingTruncated &&
-           (accountProvenSame || listedCandidateCount > 0);
+           (accountProvenSame || listedCandidateCount > 0 ||
+            !storedAccountKnown);
 }
 
 /// Account provenance from the stored GitHub account id and

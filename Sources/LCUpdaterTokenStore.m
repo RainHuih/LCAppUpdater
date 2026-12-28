@@ -122,7 +122,14 @@ NSString *LCUpdaterGitHubTokenRead(void) {
             // Never resurrect a cleared token. Retry the delete;
             // keep the tombstone until it succeeds.
             OSStatus deleteStatus = errSecSuccess;
-            if (LCKeychainDeleteToken(&deleteStatus)) {
+            BOOL deleted = LCKeychainDeleteToken(&deleteStatus);
+            // A still-failing delete must stay retryable:
+            // caching this nil as definitive pinned the
+            // surviving Keychain copy for the whole process
+            // and the promised next-read retry never ran.
+            retryable =
+                LCUpdaterTokenClearCacheRetryable(deleted);
+            if (deleted) {
                 [defaults removeObjectForKey:LCUpdaterGitHubTokenDefaultsKey];
                             logLine = @"GitHub token: cleared Keychain copy left by an earlier failed delete";
             } else if (!gLoggedTransientFailure) {
@@ -196,10 +203,19 @@ LCUpdaterTokenWriteResult LCUpdaterGitHubTokenWrite(NSString *token,
         if (!trimmed) {
             gCachedToken = nil;
             gCacheLoaded = YES;
-            gCacheRetryable = NO;
-            gLoggedTransientFailure = NO;
             OSStatus status = errSecSuccess;
-            if (LCKeychainDeleteToken(&status)) {
+            BOOL deleted = LCKeychainDeleteToken(&status);
+            // Failed delete: the tombstone below only stops
+            // resurrection; the cache must stay retryable so
+            // the next read retries the delete in-process
+            // (the header contract), not just next launch.
+            gCacheRetryable =
+                LCUpdaterTokenClearCacheRetryable(deleted);
+            // The write's own log line already reports a
+            // failed delete; suppress the read-retry's
+            // duplicate until a retry succeeds.
+            gLoggedTransientFailure = !deleted;
+            if (deleted) {
                 [defaults removeObjectForKey:LCUpdaterGitHubTokenDefaultsKey];
             } else {
                 [defaults setObject:@"" forKey:LCUpdaterGitHubTokenDefaultsKey];
@@ -391,12 +407,20 @@ static BOOL gDeviceUDIDRetryable;
 static __strong NSString *gCachedPendingDeviceUDID;
 static BOOL gPendingDeviceUDIDLoaded;
 static BOOL gPendingDeviceUDIDRetryable;
+// Log-once guards for retryable UDID failures, mirroring
+// the token's gLoggedTransientFailure: a retryable read
+// re-resolves on every call (source fetch calls it often),
+// and an unguarded log per call flooded the 256KB log and
+// rotated real diagnostics away. Reset on a clean resolve.
+static BOOL gDeviceUDIDLoggedFailure;
+static BOOL gPendingDeviceUDIDLoggedFailure;
 
 static NSString *LCUDIDRead(NSString *account,
                             NSString *legacyKey,
                             __strong NSString **cache,
                             BOOL *loaded,
-                            BOOL *retryable) {
+                            BOOL *retryable,
+                            BOOL *loggedFailure) {
     @synchronized (LCUDIDLock()) {
         if (*loaded && !*retryable) {
             return *cache;
@@ -430,11 +454,17 @@ static NSString *LCUDIDRead(NSString *account,
             // Never resurrect a cleared UDID. Retry the
             // delete; keep the tombstone until it succeeds.
             OSStatus deleteStatus = errSecSuccess;
-            if (LCKeychainWriteAccount(account, nil,
-                                       &deleteStatus)) {
+            BOOL deleted = LCKeychainWriteAccount(
+                account, nil, &deleteStatus);
+            retry = LCUpdaterTokenClearCacheRetryable(deleted);
+            if (deleted) {
                 [defaults removeObjectForKey:legacyKey];
-            } else {
-                retry = YES;
+            } else if (!*loggedFailure) {
+                *loggedFailure = YES;
+                LCUpdaterLog(
+                    @"Device UDID: Keychain delete still "
+                    @"failing (OSStatus %d); UDID stays cleared",
+                    (int)deleteStatus);
             }
             resolved = nil;
         } else if (legacy) {
@@ -456,6 +486,14 @@ static NSString *LCUDIDRead(NSString *account,
                 // a copy we could not read, do not delete
                 // legacy; retry on the next read.
                 retry = YES;
+                if (!*loggedFailure) {
+                    *loggedFailure = YES;
+                    LCUpdaterLog(
+                        @"Device UDID: Keychain read failed "
+                        @"(OSStatus %d); defaults copy kept "
+                        @"for retry",
+                        (int)readStatus);
+                }
             } else {
                 OSStatus writeStatus = errSecSuccess;
                 if (LCKeychainWriteAccount(account, legacy,
@@ -463,11 +501,14 @@ static NSString *LCUDIDRead(NSString *account,
                     [defaults removeObjectForKey:legacyKey];
                 } else {
                     retry = YES;
-                    LCUpdaterLog(
-                        @"Device UDID: Keychain migration "
-                        @"failed (OSStatus %d); defaults "
-                        @"copy kept for retry",
-                        (int)writeStatus);
+                    if (!*loggedFailure) {
+                        *loggedFailure = YES;
+                        LCUpdaterLog(
+                            @"Device UDID: Keychain migration "
+                            @"failed (OSStatus %d); defaults "
+                            @"copy kept for retry",
+                            (int)writeStatus);
+                    }
                 }
             }
         } else {
@@ -482,11 +523,17 @@ static NSString *LCUDIDRead(NSString *account,
                 // caching this nil as loaded lost the UDID
                 // for the whole process. Retry next read.
                 retry = YES;
-                LCUpdaterLog(
-                    @"Device UDID: Keychain read failed "
-                    @"(OSStatus %d); will retry on next read",
-                    (int)readStatus);
+                if (!*loggedFailure) {
+                    *loggedFailure = YES;
+                    LCUpdaterLog(
+                        @"Device UDID: Keychain read failed "
+                        @"(OSStatus %d); will retry on next read",
+                        (int)readStatus);
+                }
             }
+        }
+        if (!retry) {
+            *loggedFailure = NO;
         }
         *cache = [resolved copy];
         *loaded = YES;
@@ -500,7 +547,8 @@ static void LCUDIDWrite(NSString *account,
                         NSString *value,
                         __strong NSString **cache,
                         BOOL *loaded,
-                        BOOL *retryable) {
+                        BOOL *retryable,
+                        BOOL *loggedFailure) {
     NSString *trimmed = [value
         stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -521,6 +569,9 @@ static void LCUDIDWrite(NSString *account,
             // resurrected next launch (LCUDIDRead retries
             // the delete and keeps reporting cleared).
             [defaults setObject:@"" forKey:legacyKey];
+            // The read-retry's duplicate stays suppressed
+            // until a retry succeeds.
+            *loggedFailure = YES;
             LCUpdaterLog(
                 @"Device UDID: Keychain delete failed "
                 @"(OSStatus %d); clear tombstone saved",
@@ -541,7 +592,17 @@ static void LCUDIDWrite(NSString *account,
         }
         *cache = [trimmed copy];
         *loaded = YES;
-        *retryable = NO;
+        // A clear whose delete failed stays retryable so
+        // the next read retries the delete in-process
+        // (tombstone branch above). A non-clear write
+        // failure must NOT be retryable: re-resolving
+        // would drop the in-memory value for the stale
+        // stored copy.
+        *retryable = !trimmed &&
+            LCUpdaterTokenClearCacheRetryable(written);
+        if (written) {
+            *loggedFailure = NO;
+        }
     }
 }
 
@@ -549,14 +610,16 @@ NSString *LCUpdaterDeviceUDIDRead(void) {
     return LCUDIDRead(kDeviceUDIDAccount,
                       kLegacyDeviceUDIDDefaultsKey,
                       &gCachedDeviceUDID, &gDeviceUDIDLoaded,
-                      &gDeviceUDIDRetryable);
+                      &gDeviceUDIDRetryable,
+                      &gDeviceUDIDLoggedFailure);
 }
 
 void LCUpdaterDeviceUDIDWrite(NSString *udid) {
     LCUDIDWrite(kDeviceUDIDAccount,
                 kLegacyDeviceUDIDDefaultsKey, udid,
                 &gCachedDeviceUDID, &gDeviceUDIDLoaded,
-                &gDeviceUDIDRetryable);
+                &gDeviceUDIDRetryable,
+                &gDeviceUDIDLoggedFailure);
 }
 
 NSString *LCUpdaterPendingDeviceUDIDRead(void) {
@@ -564,7 +627,8 @@ NSString *LCUpdaterPendingDeviceUDIDRead(void) {
                       kLegacyPendingDeviceUDIDDefaultsKey,
                       &gCachedPendingDeviceUDID,
                       &gPendingDeviceUDIDLoaded,
-                      &gPendingDeviceUDIDRetryable);
+                      &gPendingDeviceUDIDRetryable,
+                      &gPendingDeviceUDIDLoggedFailure);
 }
 
 void LCUpdaterPendingDeviceUDIDWrite(NSString *udid) {
@@ -572,5 +636,50 @@ void LCUpdaterPendingDeviceUDIDWrite(NSString *udid) {
                 kLegacyPendingDeviceUDIDDefaultsKey, udid,
                 &gCachedPendingDeviceUDID,
                 &gPendingDeviceUDIDLoaded,
-                &gPendingDeviceUDIDRetryable);
+                &gPendingDeviceUDIDRetryable,
+                &gPendingDeviceUDIDLoggedFailure);
+}
+
+NSArray<NSString *> *LCUpdaterDeviceUDIDAllStoredCopies(void) {
+    // Raw stores, not the resolving reads: a clear whose
+    // Keychain delete failed leaves the copy behind a
+    // tombstone and the read reports nil, but diagnostics
+    // exact-secret removal must still know the value.
+    // Includes the pending UDID, whose Keychain copy the
+    // diagnostics collector previously missed (it only
+    // checked the legacy defaults keys).
+    NSMutableSet<NSString *> *copies = [NSMutableSet set];
+    @synchronized (LCUDIDLock()) {
+        for (NSString *account in @[kDeviceUDIDAccount,
+                                     kPendingDeviceUDIDAccount]) {
+            NSString *keychain =
+                LCKeychainReadAccount(account, NULL);
+            if (keychain.length) {
+                [copies addObject:keychain];
+            }
+        }
+        NSUserDefaults *defaults =
+            [NSUserDefaults standardUserDefaults];
+        for (NSString *legacyKey in
+                 @[kLegacyDeviceUDIDDefaultsKey,
+                   kLegacyPendingDeviceUDIDDefaultsKey]) {
+            id raw = [defaults objectForKey:legacyKey];
+            if ([raw isKindOfClass:[NSString class]]) {
+                NSString *trimmed = [(NSString *)raw
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet
+                            whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length) {
+                    [copies addObject:trimmed];
+                }
+            }
+        }
+        if (gCachedDeviceUDID.length) {
+            [copies addObject:gCachedDeviceUDID];
+        }
+        if (gCachedPendingDeviceUDID.length) {
+            [copies addObject:gCachedPendingDeviceUDID];
+        }
+    }
+    return [copies allObjects];
 }

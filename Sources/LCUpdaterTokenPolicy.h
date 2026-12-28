@@ -26,4 +26,13 @@ typedef NS_ENUM(NSInteger, LCUpdaterTokenWriteAction) {
 LCUpdaterTokenWriteAction LCUpdaterTokenWriteDecision(
     BOOL keychainWriteSucceeded, BOOL allowPlaintext);
 
+/// Whether a cleared secret's cache entry must stay
+/// retryable: a failed Keychain delete leaves the stored
+/// copy behind a defaults tombstone, so the next read must
+/// re-resolve (and retry the delete) instead of serving
+/// the cached nil for the whole process lifetime. A
+/// successful delete is definitive and caches normally.
+BOOL LCUpdaterTokenClearCacheRetryable(
+    BOOL keychainDeleteSucceeded);
+
 NS_ASSUME_NONNULL_END

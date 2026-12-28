@@ -255,12 +255,41 @@ int main(void) {
               [ordinaryBody[@"max_tokens"] isEqual:@4096] &&
               ordinaryBody[@"max_completion_tokens"] == nil,
               "openai ordinary body unchanged");
+        // Custom-gateway reasoning models get the reasoning
+        // shape up front too (bare or gateway-prefixed id,
+        // any provider): leaving them on max_tokens 4096
+        // let reasoning tokens eat the budget into
+        // split-retries. A same-named non-reasoning model
+        // rejects the shape and the downgrade negotiates.
         NSDictionary *customBody = LCUpdaterTranslationRequestBody(
             @"custom", @"o3-mini", @"English", @"notes");
-        CHECK([customBody[@"temperature"] isEqual:@0] &&
-              customBody[@"max_tokens"] != nil,
-              "custom reasoning-named model unchanged up front "
-              "(downgrade negotiates instead)");
+        CHECK(customBody[@"temperature"] == nil &&
+              customBody[@"max_tokens"] == nil &&
+              [customBody[@"reasoning_effort"]
+                  isEqualToString:@"low"] &&
+              [customBody[@"max_completion_tokens"]
+                  isEqual:@8192],
+              "custom o3-mini reasoning-shaped up front");
+        NSDictionary *prefixedReasoningBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @"openai/gpt-5", @"English", @"notes");
+        CHECK(prefixedReasoningBody[@"temperature"] == nil &&
+              [prefixedReasoningBody[@"max_completion_tokens"]
+                  isEqual:@8192] &&
+              [prefixedReasoningBody[@"model"]
+                  isEqualToString:@"openai/gpt-5"],
+              "openai/gpt-5 reasoning-shaped, id verbatim");
+        NSDictionary *lookalikeBody =
+            LCUpdaterTranslationRequestBody(
+                @"custom", @"acme/myo3-mini", @"English",
+                @"notes");
+        CHECK([lookalikeBody[@"temperature"] isEqual:@0] &&
+              [lookalikeBody[@"max_tokens"] isEqual:@4096],
+              "reasoning lookalike segment stays ordinary");
+        NSDictionary *gpt50Body = LCUpdaterTranslationRequestBody(
+            @"custom", @"gpt-50", @"English", @"notes");
+        CHECK([gpt50Body[@"max_tokens"] isEqual:@4096],
+              "gpt-50 is not gpt-5 family");
         NSDictionary *deepseekBody =
             LCUpdaterTranslationRequestBody(
                 @"deepseek", @"deepseek-chat", @"English",
@@ -344,6 +373,10 @@ int main(void) {
               "Models/Gemini normalized segment lowercase");
 
         // --- Bounded unsupported-parameter downgrade ---
+        // Ordinary custom body for the negotiation tests
+        // (customBody above is reasoning-shaped now).
+        customBody = LCUpdaterTranslationRequestBody(
+            @"custom", @"some-model", @"English", @"notes");
         NSDictionary *downgradedTemp =
             LCUpdaterTranslationDowngradedBody(
                 @"Unsupported parameter: 'temperature' is not "
@@ -486,17 +519,85 @@ int main(void) {
                   @"Unknown field: reasoning_effort",
                   geminiBody)[@"reasoning_effort"] == nil,
               "downgrade strips field on unknown-field");
-        // Bare Google statuses do not trip the breaker (the
-        // downgrade above is the fix); the specific
-        // model-not-found wording still does.
+        // Value too large: reduce the value under the same
+        // name instead of swapping names at the same value
+        // (the old ping-pong burned the whole budget).
+        NSDictionary *reducedCap =
+            LCUpdaterTranslationDowngradedBody(
+                @"Invalid parameter: max_tokens 4096 is "
+                @"greater than the maximum allowed 2048",
+                customBody);
+        CHECK(reducedCap &&
+              [reducedCap[@"max_tokens"] isEqual:@2048] &&
+              reducedCap[@"max_completion_tokens"] == nil,
+              "downgrade parses explicit cap, keeps name");
+        NSDictionary *reducedHalf =
+            LCUpdaterTranslationDowngradedBody(
+                @"max_tokens value is too large for this model",
+                customBody);
+        CHECK(reducedHalf &&
+              [reducedHalf[@"max_tokens"] isEqual:@2048] &&
+              reducedHalf[@"max_completion_tokens"] == nil,
+              "downgrade halves value without explicit cap");
+        NSDictionary *reducedCompletion =
+            LCUpdaterTranslationDowngradedBody(
+                @"max_completion_tokens exceeds the maximum "
+                @"of 1024",
+                reasoningBody);
+        CHECK(reducedCompletion &&
+              [reducedCompletion[@"max_completion_tokens"]
+                  isEqual:@1024] &&
+              reducedCompletion[@"max_tokens"] == nil,
+              "downgrade reduces max_completion_tokens");
+        NSDictionary *floorBody = @{
+            @"model": @"m", @"max_tokens": @256,
+            @"messages": @[]};
+        CHECK(LCUpdaterTranslationDowngradedBody(
+                  @"max_tokens is too large", floorBody) == nil,
+              "downgrade floor: no reduction at 256");
+        NSDictionary *nearFloorBody = @{
+            @"model": @"m", @"max_tokens": @300,
+            @"messages": @[]};
+        CHECK([LCUpdaterTranslationDowngradedBody(
+                   @"max_tokens is too large", nearFloorBody)
+                   [@"max_tokens"] isEqual:@256],
+              "downgrade floor: 300 halves to floor 256, not 150");
+        // An unrelated earlier number must not shadow the
+        // real explicit cap.
+        CHECK([LCUpdaterTranslationDowngradedBody(
+                   @"max_tokens is too large; maximum context "
+                   @"512 tokens, maximum allowed 384",
+                   customBody)[@"max_tokens"] isEqual:@384],
+              "downgrade explicit cap skips context number");
+        // Unsupported-name still swaps at the same value.
+        NSDictionary *swapKeptValue =
+            LCUpdaterTranslationDowngradedBody(
+                @"Unsupported parameter: 'max_tokens'",
+                customBody);
+        CHECK([swapKeptValue[@"max_completion_tokens"]
+                  isEqual:@4096],
+              "unsupported name swaps, value kept");
+        // Bare Google INVALID_ARGUMENT on 400 does not trip
+        // (the downgrade above is the fix). A 404/405 is a
+        // permanent endpoint config error and the downgrade
+        // never runs on it, so bare NOT_FOUND trips too —
+        // otherwise a wrong base path re-failed per row.
         CHECK(LCUpdaterTranslationFailureClassify(
                   @"HTTP 400: INVALID_ARGUMENT") ==
                   LCUpdaterTranslationFailureClassNone,
               "bare invalid_argument does not trip breaker");
         CHECK(LCUpdaterTranslationFailureClassify(
                   @"HTTP 404: NOT_FOUND") ==
-                  LCUpdaterTranslationFailureClassNone,
-              "bare not_found does not trip breaker");
+                  LCUpdaterTranslationFailureClassAccount,
+              "bare 404 not_found trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 405: Method Not Allowed") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "405 trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 404: ") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "generic 404 trips breaker");
         CHECK(LCUpdaterTranslationFailureClassify(
                   @"HTTP 404: model_not_found") ==
                   LCUpdaterTranslationFailureClassAccount,
@@ -528,13 +629,63 @@ int main(void) {
                   @"to access the Anthropic API.") ==
                   LCUpdaterTranslationFailureClassAccount,
               "balance-too-low trips breaker");
-        // The gated does-not-exist needle stays narrow: no
-        // model context, no trip.
+        // Does-not-exist on a 404 trips by status; the same
+        // wording in a 200 body without model context
+        // stays narrow (no status, no trip).
         CHECK(LCUpdaterTranslationFailureClassify(
                   @"HTTP 404: the requested resource does not "
                   @"exist") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "404 does-not-exist trips breaker");
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"the requested resource does not exist") ==
                   LCUpdaterTranslationFailureClassNone,
-              "bare does-not-exist does not trip breaker");
+              "200-body bare does-not-exist does not trip");
+        // Parameter-shape rejections classify permanent:
+        // the chunk downgrades first, so this only bites
+        // once negotiation is exhausted/impossible.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: unsupported_parameter: "
+                  @"temperature") ==
+                  LCUpdaterTranslationFailureClassAccount,
+              "unsupported_parameter classifies permanent");
+        // Downgrade-exhausted failures trip only on
+        // parameter-shape evidence (422, or shape wording
+        // on 400/200): a content-type 400 landing after a
+        // downgrade must not silence every other row.
+        CHECK(LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 400: bad request shape", YES) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 400: bad request shape", NO) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"weird gateway rejection", YES) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 400: weird gateway rejection", YES) &&
+              LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 422: weird gateway rejection", YES) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 400: content_filter triggered", YES) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 422: input too long for context "
+                  @"length", YES) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 500: server error", YES) &&
+              !LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"Translation truncated (output limit "
+                  @"reached)", YES),
+              "downgrade-exhausted trips breaker on shape only");
+        // Shape failures classify permanent, so the stored
+        // breaker message carries the account auto-retry
+        // delay instead of none.
+        CHECK(LCUpdaterTranslationFailureClassify(
+                  @"HTTP 400: max_tokens is too large") ==
+                  LCUpdaterTranslationFailureClassAccount &&
+              LCUpdaterTranslationFailureAllowsAutoRetry(
+                  @"HTTP 400: max_tokens is too large"),
+              "token-too-large classifies account with wakeup");
+        CHECK(LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 400: max_tokens is too large", NO),
+              "token-too-large at floor trips breaker");
 
         // --- Parse: happy paths ---
         NSString *error = nil;
@@ -1082,6 +1233,32 @@ int main(void) {
                   @"short abc stays", @[@"abc"])
                   isEqualToString:@"short abc stays"],
               "provider error text scrubs own key exact+encoded");
+        // Encoded echoes: lowercase/partial percent, base64
+        // (standalone and embedded at an offset), hex, and
+        // partial \u escapes all scrub.
+        NSString *fakeKey = @"FAKEKEY-1234+abc";
+        for (NSString *echo in @[
+                 @"k=FAKEKEY-1234%2babc",
+                 @"k=FAKEKEY%2D1234%2Babc",
+                 @"k=RkFLRUtFWS0xMjM0K2FiYw==",
+                 @"k=eHhGQUtFS0VZLTEyMzQrYWJjeXk=",
+                 @"k=46414b454b45592d313233342b616263",
+                 @"k=FAKEKEY-1234+\\u0061bc",
+                 @"k=\\u0046\\u0041\\u004b\\u0045\\u004b\\u0045"
+                 @"\\u0059\\u002d\\u0031\\u0032\\u0033\\u0034"
+                 @"\\u002b\\u0061\\u0062\\u0063"]) {
+            NSString *scrubbed =
+                LCUpdaterTranslationScrubbedProviderErrorText(
+                    [@"bad " stringByAppendingString:echo],
+                    @[fakeKey]);
+            CHECK([scrubbed isEqualToString:@"bad k=***"] ||
+                  [scrubbed isEqualToString:@"bad ***"],
+                  "provider error encoded echo scrubbed");
+        }
+        CHECK([LCUpdaterTranslationScrubbedProviderErrorText(
+                  @"model gpt-4o-mini is fine", @[fakeKey])
+                  isEqualToString:@"model gpt-4o-mini is fine"],
+              "provider error prose preserved");
 
         // --- Defaults-based behaviour (snapshot + restore) ---
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -1765,6 +1942,57 @@ int main(void) {
         CHECK(LCUpdaterTranslationAutoRetryDelay(
                   @"HTTP 429: too many requests") > 60,
               "rate-limit retry delay covers cooldown");
+        // Retry-After: integer, HTTP-date, clamp, garbage;
+        // the marker in the failure message drives the
+        // auto-retry delay both ways.
+        NSDate *now = [NSDate dateWithTimeIntervalSince1970:
+            1767225600]; // 2026-01-01 00:00:00 UTC
+        CHECK(LCUpdaterTranslationRetryAfterDelay(@"120", now)
+                  == 120 &&
+              LCUpdaterTranslationRetryAfterDelay(@"0", now)
+                  == 0 &&
+              LCUpdaterTranslationRetryAfterDelay(@"99999", now)
+                  == 3600 &&
+              LCUpdaterTranslationRetryAfterDelay(@"soon", now)
+                  == 0 &&
+              LCUpdaterTranslationRetryAfterDelay(nil, now)
+                  == 0,
+              "retry-after integer parse + clamp");
+        CHECK(LCUpdaterTranslationRetryAfterDelay(
+                  @"Thu, 01 Jan 2026 01:00:00 GMT", now) == 3600,
+              "retry-after http-date parse");
+        CHECK(LCUpdaterTranslationRetryAfterDelay(@"1.5", now)
+                  == 1.5 &&
+              LCUpdaterTranslationRetryAfterDelay(
+                  @"Thursday, 01-Jan-26 01:00:00 GMT", now)
+                  == 3600 &&
+              LCUpdaterTranslationRetryAfterDelay(
+                  @"Thu Jan 01 01:00:00 2026", now) == 3600,
+              "retry-after fractional + rfc850/asctime dates");
+        CHECK(LCUpdaterTranslationAutoRetryDelay(
+                  @"HTTP 429: slow down (Retry-After: 3600s)")
+                  == 3601 &&
+              LCUpdaterTranslationAutoRetryDelay(
+                  @"HTTP 429: slow down (Retry-After: 5s)")
+                  == 6 &&
+              LCUpdaterTranslationAutoRetryDelay(
+                  @"HTTP 429: slow down (Retry-After: 0s)")
+                  == 1,
+              "retry-after marker drives auto-retry delay");
+        // Queue-full backoff: 5s doubling to 60s cap.
+        CHECK(LCUpdaterTranslationQueueFullAutoRetryDelay(0)
+                  == 5 &&
+              LCUpdaterTranslationQueueFullAutoRetryDelay(1)
+                  == 10 &&
+              LCUpdaterTranslationQueueFullAutoRetryDelay(2)
+                  == 20 &&
+              LCUpdaterTranslationQueueFullAutoRetryDelay(3)
+                  == 40 &&
+              LCUpdaterTranslationQueueFullAutoRetryDelay(4)
+                  == 60 &&
+              LCUpdaterTranslationQueueFullAutoRetryDelay(99)
+                  == 60,
+              "queue-full backoff doubles to cap");
         CHECK(LCUpdaterTranslationFailureAllowsAutoRetry(
                   @"Translation configuration changed"),
               "config-changed allows auto retry under new config");

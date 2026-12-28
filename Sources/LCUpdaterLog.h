@@ -1,10 +1,13 @@
 // LCAppUpdater — lightweight diagnostics log (1.5.16, Livebox idea).
 // Copyright (c) 2026 LCAppUpdater contributors. MIT License.
 //
-// Appends timestamped lines to Caches/LCAppUpdater.log. The GitHub token
-// (when set) is redacted to "***" and the home directory is shown as "~",
-// so the log is safe to export. The file is capped (~256 KB, oldest half
-// dropped) so it cannot grow without bound.
+// Appends timestamped lines to Caches/LCAppUpdater.log. Exact stored
+// secrets (GitHub token copies, translation keys, device/pending
+// UDIDs) and generic credential shapes are redacted to "***" at
+// write time and the home directory is shown as "~", so the raw log
+// file itself — not just the diagnostics export — is safe to share.
+// The file is capped (~256 KB, oldest half dropped) so it cannot
+// grow without bound.
 
 #import <Foundation/Foundation.h>
 

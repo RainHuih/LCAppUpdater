@@ -649,8 +649,7 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
         assessment.acceptable = NO;
         return assessment;
     }
-    NSUInteger length = password.length;
-    if (length > kSyncCryptoMaxPasswordCharacters) {
+    if (password.length > kSyncCryptoMaxPasswordCharacters) {
         // Reject before the O(n^2) repeat scan and set building:
         // a pasted megabyte must not stall the strength readout.
         assessment.score = 0;
@@ -659,6 +658,26 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
         assessment.acceptable = NO;
         return assessment;
     }
+    // Length in grapheme clusters, not UTF-16 units: eight
+    // emoji are 16 unichars but eight characters of entropy,
+    // and a ZWJ family sequence is one character however many
+    // scalars it joins. Counting unichars let both clear the
+    // 16-character class exemption at a fraction of the
+    // intended strength.
+    __block NSUInteger length = 0;
+    [password enumerateSubstringsInRange:NSMakeRange(0, password.length)
+                                 options:
+                                     NSStringEnumerationByComposedCharacterSequences
+                              usingBlock:^(NSString *substring,
+                                           NSRange substringRange,
+                                           NSRange enclosingRange,
+                                           BOOL *stop) {
+                                  (void)substring;
+                                  (void)substringRange;
+                                  (void)enclosingRange;
+                                  (void)stop;
+                                  length++;
+                              }];
     BOOL hasLower = NO, hasUpper = NO, hasDigit = NO, hasSymbol = NO;
     NSCharacterSet *lowerSet = [NSCharacterSet lowercaseLetterCharacterSet];
     NSCharacterSet *upperSet = [NSCharacterSet uppercaseLetterCharacterSet];
@@ -666,10 +685,21 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
     NSMutableCharacterSet *symbolSet =
         [[NSCharacterSet punctuationCharacterSet] mutableCopy];
     [symbolSet formUnionWithCharacterSet:[NSCharacterSet symbolCharacterSet]];
-    NSMutableSet<NSNumber *> *unique = [NSMutableSet set];
-    for (NSUInteger i = 0; i < length; i++) {
+    NSMutableSet<NSString *> *unique = [NSMutableSet set];
+    [password enumerateSubstringsInRange:NSMakeRange(0, password.length)
+                                 options:
+                                     NSStringEnumerationByComposedCharacterSequences
+                              usingBlock:^(NSString *substring,
+                                           NSRange substringRange,
+                                           NSRange enclosingRange,
+                                           BOOL *stop) {
+                                  (void)substringRange;
+                                  (void)enclosingRange;
+                                  (void)stop;
+                                  [unique addObject:substring];
+                              }];
+    for (NSUInteger i = 0; i < password.length; i++) {
         unichar c = [password characterAtIndex:i];
-        [unique addObject:@(c)];
         if ([lowerSet characterIsMember:c]) {
             hasLower = YES;
         } else if ([upperSet characterIsMember:c]) {
@@ -687,7 +717,7 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
     // Pure digits means every character is a digit, not just the
     // only class present (spaces would otherwise slip through).
     if (pureDigits) {
-        for (NSUInteger i = 0; i < length; i++) {
+        for (NSUInteger i = 0; i < password.length; i++) {
             if (![digitSet characterIsMember:[password characterAtIndex:i]]) {
                 pureDigits = NO;
                 break;
@@ -720,7 +750,7 @@ LCUpdaterSyncPasswordAssessment *LCUpdaterSyncAssessPassword(NSString *_Nullable
         issues |= LCUpdaterSyncPasswordIssueCommonPassword;
         [codes addObject:@"commonPassword"];
     }
-    if (length > kSyncCryptoMaxPasswordCharacters) {
+    if (password.length > kSyncCryptoMaxPasswordCharacters) {
         issues |= LCUpdaterSyncPasswordIssueTooLong;
         [codes addObject:@"tooLong"];
     }

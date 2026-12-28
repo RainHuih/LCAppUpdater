@@ -1435,18 +1435,23 @@ static void TestReviewFixes20261227(void) {
 
     // Fresh-entry restamp: a differing entry with no merged
     // snapshot is new since the merge and must re-stamp.
-    CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, YES, 1, 0),
+    CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, YES, YES, 1, 0),
           "deferUnseen new entry restamps");
     CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(
-              YES, YES, YES, 1, kSyncTestNow),
+              YES, YES, YES, YES, 1, kSyncTestNow),
           "deferring differing entry restamps");
     CHECK(LCUpdaterSyncFreshEntryNeedsRestamp(
-              YES, YES, YES, kSyncTestNow + 10, kSyncTestNow),
+              YES, YES, YES, YES, kSyncTestNow + 10, kSyncTestNow),
           "deferChanged stamp past snapshot still restamps");
-    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, NO, 1, 0),
+    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(YES, NO, NO, YES, 1, 0),
           "non-deferring new entry keeps stamp");
-    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(NO, NO, YES, 1, 0),
+    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(NO, NO, YES, YES, 1, 0),
           "unchanged entry does not restamp");
+    // The baseline-identical loser of the initial merge must
+    // not restamp over the cloud winner.
+    CHECK(!LCUpdaterSyncFreshEntryNeedsRestamp(
+              YES, YES, YES, NO, 1, kSyncTestNow),
+          "baseline-identical loser does not restamp");
 
     // HTTP delegate status: error/tooLarge void the response.
     CHECK(LCUpdaterSyncHTTPStatusForDelegate(200, NO, NO) == 200,
@@ -2079,17 +2084,149 @@ static void TestSyncMajorMinor20261227(void) {
     // provable in the proven sync account, never on a
     // truncated or failed listing, and not in an unproven
     // account with nothing listed.
-    CHECK(LCUpdaterGistSyncProbe404ProvesGone(YES, 0, NO, YES),
+    CHECK(LCUpdaterGistSyncProbe404ProvesGone(YES, 0, NO, YES, YES),
           "probe 404 proves gone in proven account");
-    CHECK(LCUpdaterGistSyncProbe404ProvesGone(NO, 1, NO, YES),
+    CHECK(LCUpdaterGistSyncProbe404ProvesGone(NO, 1, NO, YES, YES),
           "probe 404 proves gone with listed candidates");
-    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(NO, 0, NO, YES),
+    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(NO, 0, NO, YES, YES),
           "probe 404 unproven account empty listing");
-    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(YES, 0, YES, YES),
+    CHECK(LCUpdaterGistSyncProbe404ProvesGone(NO, 0, NO, YES, NO),
+          "probe 404 no recorded account empty listing proves gone");
+    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(YES, 0, YES, YES, NO),
           "probe 404 truncated listing proves nothing");
-    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(YES, 1, NO, NO),
+    CHECK(!LCUpdaterGistSyncProbe404ProvesGone(YES, 1, NO, NO, NO),
           "probe 404 failed listing proves nothing");
 }
+
+static void TestBatch1a20261228(void) {
+    NSDate *now = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)kSyncTestNow];
+    long long day = 24 * 60 * 60;
+
+    // NSNull members are stripped, never carried into apply's
+    // NSUserDefaults write.
+    NSDictionary *clean = LCUpdaterSyncSanitizedEntry(Entry(
+        @"tweakSource", @"example.com/repo", kSyncTestNow, @"device-a",
+        @{@"kind" : @"direct", @"url" : @"https://example.com/repo",
+          @"note" : [NSNull null],
+          @"tags" : @[ @"a", [NSNull null], @"b" ]}));
+    CHECK((clean != nil && clean[@"value"][@"note"] == nil &&
+           [clean[@"value"][@"tags"] isEqualToArray:@[ @"a", @"b" ]]),
+          "NSNull members stripped from tweak value");
+    CHECK(LCUpdaterSyncSanitizedEntry(Entry(
+              @"follow", @"com.example.app", kSyncTestNow, @"device-a",
+              @{@"x" : [NSNull null]})) == nil,
+          "follow value of only NSNull dropped, not applied");
+
+    // Bare credentials under innocent names are stripped from
+    // whole-package stores; the translation apiKey survives.
+    clean = LCUpdaterSyncSanitizedEntry(Entry(
+        @"binding", @"com.example.app", kSyncTestNow, @"device-a",
+        @{@"kind" : @"direct", @"key" : @"ghp_0123456789abcdef",
+          @"value" : @"Bearer 0123456789abcdef",
+          @"private" : @"0123456789abcdef"}));
+    CHECK(clean != nil && clean[@"value"][@"key"] == nil &&
+              clean[@"value"][@"value"] == nil &&
+              clean[@"value"][@"private"] == nil &&
+              [clean[@"value"][@"kind"] isEqualToString:@"direct"],
+          "bare credential values stripped under innocent names");
+    clean = LCUpdaterSyncSanitizedEntry(Entry(
+        @"translation", @"translation", kSyncTestNow, @"device-a",
+        @{@"enabled" : @YES, @"provider" : @"openai",
+          @"providers" : @{@"openai" : @{
+              @"apiKey" : @"sk-0123456789abcdef"}}}));
+    CHECK([clean[@"value"][@"providers"][@"openai"][@"apiKey"]
+              isEqualToString:@"sk-0123456789abcdef"],
+          "translation apiKey exempt from bare credential strip");
+
+    // Dropped local key trims like the sanitizer.
+    LCUpdaterSyncMergeResult *result = LCUpdaterSyncMergeEntries(
+        @[ Entry(@"follow", @" com.example.app ", kSyncTestNow,
+                 @"device-a", @{@"x" : [NSNull null]}) ],
+        nil, now);
+    CHECK(result.droppedLocalEntryCount == 1 &&
+              [result.droppedLocalKeys
+                  containsObject:@"follow\ncom.example.app"],
+          "dropped local key trimmed to sanitized identity");
+
+    // Parse retains an expired tombstone so it can beat the
+    // local live entry in the engine merge, which prunes it.
+    NSDictionary *ancientLive = Entry(
+        @"source", @"s9", kSyncTestNow - 400 * day, @"device-a",
+        @{@"url" : @"https://z.example"});
+    NSString *ancientID = LCUpdaterSyncSanitizedEntry(ancientLive)[@"id"];
+    NSDictionary *payload = @{
+        @"v" : @1, @"deviceId" : @"device-b",
+        @"updatedAt" : @(kSyncTestNow),
+        @"entries" : @[ Tombstone(@"source", ancientID,
+                                  kSyncTestNow - 366 * day, @"device-b") ],
+    };
+    LCUpdaterSyncMergeResult *parsed =
+        LCUpdaterSyncParsePayloadDictionary(payload, now, NULL);
+    CHECK(parsed.entries.count == 1 &&
+              [parsed.entries[0][@"deleted"] boolValue],
+          "parse retains expired tombstone");
+    result = LCUpdaterSyncMergeEntries(@[ ancientLive ], parsed.entries, now);
+    CHECK(result.entries.count == 0 && result.prunedTombstoneCount == 1,
+          "expired tombstone beats local live then prunes");
+
+    // PayloadDictionary fails closed on dropped entries.
+    CHECK(LCUpdaterSyncPayloadDictionary(
+              @[ Entry(@"unknownKind", @"x", kSyncTestNow, @"device-a", @1) ],
+              @"device-a", now) == nil,
+          "payload dictionary nil when an entry would drop");
+
+    // Clamped stamp freezes at the first-seen meta bound.
+    NSDictionary *future = Entry(@"repo", @"r9", kSyncTestNow + 30 * day,
+                                 @"device-b",
+                                 @{@"owner" : @"z", @"repo" : @"r9"});
+    result = LCUpdaterSyncMergeEntries(nil, @[ future ], now);
+    NSDictionary *winner = FindEntry(result.entries, @"repo", @"z/r9");
+    CHECK([winner[@"updatedAt"] longLongValue] == kSyncTestNow + 3600,
+          "skewed entry clamped to now+1h before freeze");
+    NSDictionary *futureTombstone =
+        Tombstone(@"repo", @"z/r9", kSyncTestNow + 30 * day, @"device-b");
+    LCUpdaterSyncMergeResult *clampedTombstone =
+        LCUpdaterSyncMergeEntries(nil, @[ futureTombstone ], now);
+    NSDictionary *meta = @{
+        @"repo\nz/r9" : @{@"t" : @(kSyncTestNow), @"del" : @YES},
+    };
+    LCUpdaterSyncMergeResult *frozen =
+        LCUpdaterSyncResultByFreezingClampedStamps(clampedTombstone, meta);
+    CHECK([frozen.entries[0][@"updatedAt"] longLongValue] == kSyncTestNow,
+          "clamped tombstone frozen at first-seen meta bound");
+    NSDictionary *wrongMeta = @{
+        @"repo\nz/r9" : @{@"t" : @(kSyncTestNow), @"h" : @"00"},
+    };
+    frozen = LCUpdaterSyncResultByFreezingClampedStamps(
+        clampedTombstone, wrongMeta);
+    CHECK([frozen.entries[0][@"updatedAt"] longLongValue] ==
+              kSyncTestNow + 3600,
+          "clamped stamp not frozen without matching meta state");
+
+    // Password length counts grapheme clusters: eight emoji
+    // are eight characters, not sixteen.
+    NSString *emoji = @"\U0001F600\U0001F601\U0001F602\U0001F923"
+                      @"\U0001F60A\U0001F60D\U0001F914\U0001F634";
+    CHECK(!LCUpdaterSyncAssessPassword(emoji).isAcceptable &&
+              (LCUpdaterSyncAssessPassword(emoji).issues &
+               LCUpdaterSyncPasswordIssueTooShort) != 0,
+          "eight emoji do not clear the 16-character exemption");
+    NSMutableString *emoji16 = [NSMutableString string];
+    NSArray *faces = @[ @"\U0001F600", @"\U0001F601", @"\U0001F602",
+                        @"\U0001F923", @"\U0001F60A", @"\U0001F60D",
+                        @"\U0001F914", @"\U0001F634" ];
+    for (NSString *face in faces) {
+        [emoji16 appendString:face];
+        [emoji16 appendString:face];
+    }
+    // Sixteen graphemes but a tiled repeat of eight: the
+    // repeat check may reject it; length alone must not be
+    // the reason (no tooShort issue).
+    CHECK((LCUpdaterSyncAssessPassword(emoji16).issues &
+           LCUpdaterSyncPasswordIssueTooShort) == 0,
+          "sixteen emoji graphemes pass the length floor");
+}
+
 
 int main(void) {
     @autoreleasepool {
@@ -2107,6 +2244,7 @@ int main(void) {
         TestGistSyncEngineDecisions();
         TestSyncHardening20261227();
         TestSyncMajorMinor20261227();
+        TestBatch1a20261228();
         if (failures) {
             NSLog(@"%d sync test(s) failed", failures);
             return 1;

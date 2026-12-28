@@ -625,6 +625,261 @@ static NSString *LCDiagnosticsRedactPercentEncodedInText(
     return result;
 }
 
+/// Decode \uXXXX escapes in a token (partial escapes
+/// included: "sk-\u0061bc…" decodes to the secret even
+/// though neither the exact spelling nor the sk- shape
+/// regex matches the escaped form). Non-\u text passes
+/// through unchanged.
+static NSString *LCDiagnosticsUnicodeDecoded(NSString *token) {
+    if (![token containsString:@"\\u"] &&
+        ![token containsString:@"\\U"]) {
+        return token;
+    }
+    NSMutableString *decoded =
+        [NSMutableString stringWithCapacity:token.length];
+    NSUInteger i = 0;
+    while (i < token.length) {
+        unichar c = [token characterAtIndex:i];
+        if (c == '\\' && i + 5 < token.length &&
+            ([token characterAtIndex:i + 1] == 'u' ||
+             [token characterAtIndex:i + 1] == 'U')) {
+            NSString *hex = [token substringWithRange:
+                NSMakeRange(i + 2, 4)];
+            NSScanner *scanner =
+                [NSScanner scannerWithString:hex];
+            unsigned int value = 0;
+            if ([scanner scanHexInt:&value] &&
+                scanner.isAtEnd) {
+                [decoded appendFormat:@"%C", (unichar)value];
+                i += 6;
+                continue;
+            }
+        }
+        [decoded appendFormat:@"%C", c];
+        i++;
+    }
+    return decoded;
+}
+
+/// Partially \u-escaped forms, judged decoded like the
+/// percent-encoded pass above: a token whose decoding
+/// carries a credential (or an exact secret) is removed
+/// whole; escaped prose is left untouched.
+static NSString *LCDiagnosticsRedactUnicodeEscapedInText(
+        NSString *text, NSArray<NSString *> *secrets) {
+    if (![text containsString:@"\\u"] &&
+        ![text containsString:@"\\U"]) {
+        return text;
+    }
+    NSRegularExpression *regex = LCDiagnosticsRegex(
+        @"[^\\s<>\"']*\\\\[uU][0-9A-Fa-f]{4}[^\\s<>\"']*", 0);
+    if (!regex) {
+        return text;
+    }
+    NSMutableString *result = [NSMutableString string];
+    NSUInteger cursor = 0;
+    for (NSTextCheckingResult *match in
+             [regex matchesInString:text options:0
+                              range:NSMakeRange(0, text.length)]) {
+        NSRange range = match.range;
+        if (range.location < cursor) {
+            continue;
+        }
+        NSString *token = [text substringWithRange:range];
+        NSString *decoded = LCDiagnosticsUnicodeDecoded(token);
+        if ([decoded isEqualToString:token] ||
+            !LCDiagnosticsDecodedLooksSensitive(decoded,
+                                                secrets)) {
+            continue;
+        }
+        [result appendString:[text substringWithRange:
+            NSMakeRange(cursor, range.location - cursor)]];
+        [result appendString:@"***"];
+        cursor = range.location + range.length;
+    }
+    [result appendString:[text substringFromIndex:cursor]];
+    return result;
+}
+
+static BOOL LCDiagnosticsDataContainsSecret(
+        NSData *data, NSArray<NSString *> *secrets) {
+    if (!data.length) {
+        return NO;
+    }
+    for (id secret in secrets ?: @[]) {
+        if (![secret isKindOfClass:[NSString class]] ||
+            [(NSString *)secret length] < 4) {
+            continue;
+        }
+        NSData *needle = [(NSString *)secret
+            dataUsingEncoding:NSUTF8StringEncoding];
+        if (needle.length &&
+            [data rangeOfData:needle options:0
+                        range:NSMakeRange(0, data.length)]
+                    .location != NSNotFound) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Base64 (standard or URL-safe, padded or not, folded
+/// across lines) and hex tokens judged by their decoded
+/// bytes: a secret embedded at any offset inside a longer
+/// encoded blob has no enumerable spelling, but decoding
+/// the token and searching for the exact secret catches
+/// every offset. Only tokens whose decoding actually
+/// contains a known secret are replaced, so ordinary
+/// hashes/model ids that merely look encoded stay.
+static NSString *LCDiagnosticsRedactEncodedTokensInText(
+        NSString *text, NSArray<NSString *> *secrets) {
+    BOOL anySecret = NO;
+    for (id secret in secrets ?: @[]) {
+        if ([secret isKindOfClass:[NSString class]] &&
+            [(NSString *)secret length] >= 4) {
+            anySecret = YES;
+            break;
+        }
+    }
+    if (!anySecret) {
+        return text;
+    }
+    // Folded multi-line blocks first (PEM-style 64-column
+    // wrapping breaks the single-token spelling), then
+    // single tokens.
+    for (NSString *pattern in @[
+             @"(?m)^[A-Za-z0-9+/=_-]{16,}"
+             @"(?:\\r?\\n[A-Za-z0-9+/=_-]{4,})+",
+             @"[A-Za-z0-9][A-Za-z0-9+/=_-]{15,}"]) {
+        NSRegularExpression *regex =
+            LCDiagnosticsRegex(pattern, 0);
+        if (!regex) {
+            continue;
+        }
+        NSMutableString *result = [NSMutableString string];
+        NSUInteger cursor = 0;
+        for (NSTextCheckingResult *match in
+                 [regex matchesInString:text options:0
+                                  range:NSMakeRange(
+                                      0, text.length)]) {
+            NSRange range = match.range;
+            if (range.location < cursor ||
+                range.length > 16384) {
+                continue;
+            }
+            NSString *token = [text substringWithRange:range];
+            NSString *compact = [[token
+                stringByReplacingOccurrencesOfString:@"\r"
+                                          withString:@""]
+                stringByReplacingOccurrencesOfString:@"\n"
+                                          withString:@""];
+            // Candidates: the token, plus the suffix after
+            // a short name prefix glued on with '='/'-'/'_'
+            // ("k=<base64>"): the whole-token decode fails
+            // on the mid-string '=', which is how an echo
+            // usually carries the blob. A candidate counts
+            // only when its decoding contains a known
+            // secret, so prose with the same prefix stays.
+            NSMutableArray<NSString *> *candidates =
+                [NSMutableArray arrayWithObject:compact];
+            NSUInteger scan =
+                MIN(compact.length, (NSUInteger)33);
+            for (NSUInteger i = 1; i < scan; i++) {
+                unichar c = [compact characterAtIndex:i];
+                if (c != '=' && c != '-' && c != '_') {
+                    continue;
+                }
+                NSString *suffix =
+                    [compact substringFromIndex:i + 1];
+                if (suffix.length >= 16 &&
+                    ![candidates containsObject:suffix]) {
+                    [candidates addObject:suffix];
+                }
+            }
+            BOOL sensitive = NO;
+            static NSRegularExpression *hexRegex;
+            static dispatch_once_t hexOnce;
+            dispatch_once(&hexOnce, ^{
+                hexRegex = [NSRegularExpression
+                    regularExpressionWithPattern:
+                        @"^[0-9A-Fa-f]+$" options:0 error:nil];
+            });
+            for (NSString *candidate in candidates) {
+                if (sensitive) {
+                    break;
+                }
+                // Hex decoding (byte-aligned, any offset).
+                if (candidate.length % 2 == 0 && hexRegex &&
+                    [hexRegex firstMatchInString:candidate
+                                         options:0
+                                           range:NSMakeRange(
+                                               0,
+                                               candidate.length)]) {
+                    NSMutableData *bytes =
+                        [NSMutableData dataWithCapacity:
+                            candidate.length / 2];
+                    BOOL valid = YES;
+                    for (NSUInteger i = 0;
+                         i + 1 < candidate.length; i += 2) {
+                        NSString *pair = [candidate
+                            substringWithRange:
+                                NSMakeRange(i, 2)];
+                        NSScanner *scanner =
+                            [NSScanner scannerWithString:pair];
+                        unsigned int value = 0;
+                        if (![scanner scanHexInt:&value] ||
+                            !scanner.isAtEnd) {
+                            valid = NO;
+                            break;
+                        }
+                        unsigned char byte =
+                            (unsigned char)value;
+                        [bytes appendBytes:&byte length:1];
+                    }
+                    sensitive = valid &&
+                        LCDiagnosticsDataContainsSecret(
+                            bytes, secrets);
+                }
+                if (!sensitive) {
+                    NSString *standard = [[candidate
+                        stringByReplacingOccurrencesOfString:@"-"
+                                                  withString:@"+"]
+                        stringByReplacingOccurrencesOfString:@"_"
+                                                  withString:@"/"];
+                    NSUInteger remainder = standard.length % 4;
+                    if (remainder == 1) {
+                        continue;
+                    }
+                    if (remainder) {
+                        standard = [standard
+                            stringByPaddingToLength:
+                                standard.length +
+                                    (4 - remainder)
+                            withString:@"="
+                       startingAtIndex:0];
+                    }
+                    NSData *decoded = [[NSData alloc]
+                        initWithBase64EncodedString:standard
+                                            options:0];
+                    sensitive =
+                        LCDiagnosticsDataContainsSecret(
+                            decoded, secrets);
+                }
+            }
+            if (!sensitive) {
+                continue;
+            }
+            [result appendString:[text substringWithRange:
+                NSMakeRange(cursor, range.location - cursor)]];
+            [result appendString:@"***"];
+            cursor = range.location + range.length;
+        }
+        [result appendString:[text substringFromIndex:cursor]];
+        text = result;
+    }
+    return text;
+}
+
 /// Every spelling of an exact secret that could appear in text:
 /// verbatim, JSON-escaped, slash-escaped, \u-escaped, and
 /// percent-encoded. Removal-only; never rendered.
@@ -709,18 +964,65 @@ static NSArray<NSString *> *LCDiagnosticsSecretSpellings(
                                           withString:@"-"]
                 stringByReplacingOccurrencesOfString:@"/"
                                           withString:@"_"];
+            NSMutableArray<NSString *> *candidates =
+                [NSMutableArray array];
             for (NSString *candidate in @[base64, urlSafe]) {
-                [spellings addObject:candidate];
+                [candidates addObject:candidate];
                 NSUInteger end = candidate.length;
                 while (end > 0 &&
                        [candidate characterAtIndex:end - 1] == '=') {
                     end--;
                 }
                 if (end >= 4 && end < candidate.length) {
-                    [spellings addObject:
+                    [candidates addObject:
                         [candidate substringToIndex:end]];
                 }
             }
+            for (NSString *candidate in candidates) {
+                [spellings addObject:candidate];
+                // Folded spellings (PEM 64-column, MIME
+                // 76-column, LF or CRLF): the continuous
+                // spelling never appears in wrapped text.
+                for (NSNumber *width in @[@64, @76]) {
+                    if (candidate.length <=
+                            width.unsignedIntegerValue) {
+                        continue;
+                    }
+                    for (NSString *newline in @[@"\n", @"\r\n"]) {
+                        NSMutableString *folded =
+                            [NSMutableString string];
+                        NSUInteger offset = 0;
+                        while (offset < candidate.length) {
+                            NSUInteger chunk = MIN(
+                                width.unsignedIntegerValue,
+                                candidate.length - offset);
+                            if (offset) {
+                                [folded appendString:newline];
+                            }
+                            [folded appendString:
+                                [candidate substringWithRange:
+                                    NSMakeRange(offset, chunk)]];
+                            offset += chunk;
+                        }
+                        [spellings addObject:folded];
+                    }
+                }
+            }
+        }
+        // Hex spellings, either case. Only for secrets
+        // long enough that the hex form cannot collide
+        // with an unrelated short hex string.
+        if (secret.length >= 8) {
+            NSMutableString *hexLower =
+                [NSMutableString stringWithCapacity:utf8.length * 2];
+            NSMutableString *hexUpper =
+                [NSMutableString stringWithCapacity:utf8.length * 2];
+            for (NSUInteger i = 0; i < utf8.length; i++) {
+                [hexLower appendFormat:@"%02x", bytes[i]];
+                [hexUpper appendFormat:@"%02X", bytes[i]];
+            }
+            [spellings addObject:hexLower];
+            [spellings addObject:hexUpper];
         }
     }
     return [spellings allObjects];
@@ -778,6 +1080,13 @@ NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
     // Whole percent-encoded URLs/assignments have no literal
     // separators for the passes above; judge them decoded.
     result = LCDiagnosticsRedactPercentEncodedInText(result, secrets);
+    // Partially \u-escaped forms and encoded tokens
+    // (base64/hex at any offset, folded base64) judged by
+    // their decoded form, like the percent pass.
+    result = LCDiagnosticsRedactUnicodeEscapedInText(result,
+                                                     secrets);
+    result = LCDiagnosticsRedactEncodedTokensInText(result,
+                                                    secrets);
     NSString *name = LCDiagnosticsCredentialNamePattern();
     // Authorization headers, any scheme (Bearer/Basic/Digest/
     // Token/custom), with or without the colon.

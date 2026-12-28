@@ -5,6 +5,8 @@
 #import "LCUpdaterCore.h"
 #import "LCUpdaterService.h"
 #import "LCUpdaterLogPolicy.h"
+#import "LCUpdaterTokenStore.h"
+#import "LCUpdaterTranslation.h"
 #import <fcntl.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -42,10 +44,42 @@ NSURL *LCUpdaterLogFileURL(void) {
     return [[NSURL fileURLWithPath:dir] URLByAppendingPathComponent:@"LCAppUpdater.log"];
 }
 
+/// Exact secrets for write-time redaction: every stored
+/// GitHub token copy, every translation key, and both
+/// UDIDs (pending included). Previously only the current
+/// GitHub token was known here, so the other exact values
+/// survived in the raw log file until export-time
+/// scrubbing. Collected on the log queue only and cached
+/// for 30 seconds: the translation-key collection reads
+/// five Keychain items, which must not run per log line,
+/// and a UDID read that logs its own failure must not
+/// re-enter collection for its own line. A key rotated
+/// inside the window is covered by the generic shapes
+/// until the next refresh; the export scrub always uses
+/// a fresh collection.
+static NSArray<NSString *> *LCUpdaterLogExactSecrets(void) {
+    static NSArray<NSString *> *cached;
+    static NSDate *cachedAt;
+    NSDate *now = [NSDate date];
+    if (cached && cachedAt &&
+        [now timeIntervalSinceDate:cachedAt] < 30) {
+        return cached;
+    }
+    NSMutableSet<NSString *> *secrets = [NSMutableSet set];
+    [secrets addObjectsFromArray:
+        LCUpdaterGitHubTokenAllStoredCopies() ?: @[]];
+    [secrets addObjectsFromArray:
+        LCUpdaterTranslationAllStoredAPIKeys() ?: @[]];
+    [secrets addObjectsFromArray:
+        LCUpdaterDeviceUDIDAllStoredCopies() ?: @[]];
+    cached = [secrets allObjects];
+    cachedAt = now;
+    return cached;
+}
+
 static NSString *LCUpdaterLogRedacted(NSString *line) {
-    return LCUpdaterLogRedactedLine(
-        line,
-        [[LCUpdaterService sharedService] gitHubToken],
+    return LCUpdaterLogRedactedLineWithSecrets(
+        line, LCUpdaterLogExactSecrets(),
         LCUpdaterHomePath());
 }
 

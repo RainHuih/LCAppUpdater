@@ -220,7 +220,8 @@ BOOL LCUpdaterUnlockRedirectIsAllowed(NSURL * _Nullable originalURL,
                                       NSURL * _Nullable redirectURL);
 
 /// Parse a redeem response with its HTTP status. Success requires a
-/// 2xx status AND an explicit success code (1 / "1"), or — when the
+/// 2xx status AND an explicit success code (strict numeric 1 / "1";
+/// JSON true and 1.9 do not count), or — when the
 /// server sends no code at all — an anchored exact success message
 /// ("解锁成功", "success", …). Negations such as 不成功 / 未成功 /
 /// unsuccessful never count, and a non-1 code always fails.

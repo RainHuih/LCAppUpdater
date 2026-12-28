@@ -100,6 +100,18 @@ static NSString *const kSyncGistIncludeUIPrefsKey = @"LCAppUpdaterSyncIncludeUIP
 /// would re-rotate on every round).
 static NSString *const kSyncGistTranslationPurgeKey =
     @"LCAppUpdaterSyncTranslationPurgePending";
+/// Stamp of the last translation purge that landed. Kept
+/// after the pending marker clears so collect keeps
+/// emitting the purge tombstone: without it, replaying a
+/// pre-purge envelope (gist revision / backup written back
+/// by a token holder) resurrected the purged keys, the
+/// live entry winning unopposed once the layer was
+/// excluded and no tombstone was emitted anymore. Cleared
+/// when a live translation entry stamped after it lands
+/// (keys legitimately re-added), or with the rest of the
+/// sync state on a proven delete.
+static NSString *const kSyncGistTranslationPurgedAtKey =
+    @"LCAppUpdaterSyncTranslationPurgedAt";
 /// Quarantined local entries {entryKey: valueHash}: an
 /// unchanged quarantined entry must not read as a genuine
 /// edit every round (infinite auto-sync loop).
@@ -329,6 +341,48 @@ static NSString *LCEntryKey(NSString *kind, NSString *entryID) {
     return [NSString stringWithFormat:@"%@\n%@", kind, entryID];
 }
 
+/// Deep copy with NSNull members removed. The sanitizer
+/// already strips nulls from synced entries; this is the
+/// apply-side belt for values that reach defaults without
+/// passing it (grafted future fields): NSNull is not a
+/// property-list type and NSUserDefaults throws on it.
+static id LCValueByStrippingNulls(id value) {
+    if ([value isKindOfClass:[NSDictionary class]]) {
+        NSMutableDictionary *result = [NSMutableDictionary dictionary];
+        for (id key in (NSDictionary *)value) {
+            id clean = LCValueByStrippingNulls(value[key]);
+            if (clean) {
+                result[key] = clean;
+            }
+        }
+        return [result copy];
+    }
+    if ([value isKindOfClass:[NSArray class]]) {
+        NSMutableArray *result = [NSMutableArray array];
+        for (id element in (NSArray *)value) {
+            id clean = LCValueByStrippingNulls(element);
+            if (clean) {
+                [result addObject:clean];
+            }
+        }
+        return [result copy];
+    }
+    return [value isKindOfClass:[NSNull class]] ? nil : value;
+}
+
+/// The identity collect/apply/meta agree on for tweak paths
+/// and bundle ids: trimmed and lowercased, matching the
+/// sanitizer's trim + lowercase binding. Collecting the
+/// untrimmed spelling made one store item two identities
+/// (collect/meta vs sanitized merge), duplicating registry
+/// entries and restamping every round.
+static NSString *LCTrimmedLowercaseID(NSString *entryID) {
+    return [entryID
+               stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        .lowercaseString;
+}
+
 static BOOL LCIsValidGistId(NSString *_Nullable gistId) {
     if (!gistId.length || gistId.length > 64) {
         return NO;
@@ -543,6 +597,14 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (NSMutableDictionary<NSString *, NSDictionary *> *)
     collectRawValuesWithIncompleteKinds:
         (NSMutableSet<NSString *> *_Nullable)incompleteKinds
+                 includeExcludedLayers:(BOOL)includeExcludedLayers;
+- (NSMutableDictionary<NSString *, NSDictionary *> *)
+    collectRawValuesWithIncompleteKinds:
+        (NSMutableSet<NSString *> *_Nullable)incompleteKinds
+                       unreadableKeys:
+                           (NSMutableSet<NSString *> *_Nullable)unreadableKeys
+                      unreadableKinds:
+                          (NSMutableSet<NSString *> *_Nullable)unreadableKinds
                  includeExcludedLayers:(BOOL)includeExcludedLayers;
 - (NSMutableDictionary<NSString *, NSDictionary *> *)loadMeta;
 - (void)captureExcludedLayerBaseline;
@@ -1565,6 +1627,33 @@ didCompleteWithError:(NSError *_Nullable)error {
     collectRawValuesWithIncompleteKinds:
         (NSMutableSet<NSString *> *_Nullable)incompleteKinds
                  includeExcludedLayers:(BOOL)includeExcludedLayers {
+    return [self collectRawValuesWithIncompleteKinds:incompleteKinds
+                                      unreadableKeys:nil
+                                     unreadableKinds:nil
+                              includeExcludedLayers:includeExcludedLayers];
+}
+
+/// As above, additionally reporting local entries this build
+/// cannot read faithfully: `unreadableKeys` for entries whose
+/// identity is known (a future tweak kind, a non-dictionary
+/// binding value, a non-JSON value), `unreadableKinds` for
+/// store items whose identity cannot even be derived (a
+/// non-string source, a repo without owner/repo). Callers
+/// must not read their absence from the collected values as
+/// a user deletion: collect's vanished loop skips them
+/// instead of tombstoning, and apply preserves the local
+/// item instead of overwriting/deleting it. Silently
+/// skipping them here turned a downgrade (newer format on
+/// disk, older build syncing) into a deletion pushed to
+/// every device.
+- (NSMutableDictionary<NSString *, NSDictionary *> *)
+    collectRawValuesWithIncompleteKinds:
+        (NSMutableSet<NSString *> *_Nullable)incompleteKinds
+                       unreadableKeys:
+                           (NSMutableSet<NSString *> *_Nullable)unreadableKeys
+                      unreadableKinds:
+                          (NSMutableSet<NSString *> *_Nullable)unreadableKinds
+                 includeExcludedLayers:(BOOL)includeExcludedLayers {
     NSUserDefaults *defaults = [self defaults];
     NSMutableDictionary *values = [NSMutableDictionary dictionary];
     void (^add)(NSString *, NSString *, id) =
@@ -1575,6 +1664,11 @@ didCompleteWithError:(NSError *_Nullable)error {
                              [NSCharacterSet controlCharacterSet]]
                         .location != NSNotFound ||
                 !LCCanonicalJSONString(@{@"v" : value})) {
+                if (entryID.length) {
+                    [unreadableKeys addObject:LCEntryKey(kind, entryID)];
+                } else {
+                    [unreadableKinds addObject:kind];
+                }
                 return;
             }
             NSString *key = LCEntryKey(kind, entryID);
@@ -1602,6 +1696,11 @@ didCompleteWithError:(NSError *_Nullable)error {
              [defaults arrayForKey:LCUpdaterJSONSourceDefaultsKey]) ?: @[]) {
         NSString *url = LCSyncSafeString(item);
         if (!url.length) {
+            if (item && ![item isKindOfClass:[NSString class]]) {
+                // A future source format this build cannot
+                // derive an id from: not a deletion.
+                [unreadableKinds addObject:LCUpdaterSyncKindSource];
+            }
             continue;
         }
         NSString *canonical = LCUpdaterCanonicalJSONSourceKey(url);
@@ -1651,6 +1750,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *owner = LCSyncSafeString(repo[@"owner"]);
         NSString *name = LCSyncSafeString(repo[@"repo"]);
         if (!owner.length || !name.length) {
+            if (item) {
+                [unreadableKinds addObject:LCUpdaterSyncKindRepo];
+            }
             continue;
         }
         NSMutableDictionary *value = [NSMutableDictionary dictionary];
@@ -1694,6 +1796,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *kind = LCSyncSafeString(source[@"kind"]);
         if (!source ||
             ![@[ @"github", @"direct", @"deb" ] containsObject:kind ?: @""]) {
+            [unreadableKeys
+                addObject:LCEntryKey(LCUpdaterSyncKindTweakSource,
+                                     LCTrimmedLowercaseID(path))];
             continue;
         }
         NSMutableDictionary *value = [NSMutableDictionary dictionary];
@@ -1708,11 +1813,13 @@ didCompleteWithError:(NSError *_Nullable)error {
             [value[@"followed"] boolValue]) {
             [value removeObjectForKey:@"ignored"];
         }
-        // Lowercase id: the registry binds paths
-        // case-insensitively, and the sanitizer lowercases
-        // tweak ids, so collect/meta/apply must agree on the
-        // one identity instead of tombstoning a case variant.
-        add(LCUpdaterSyncKindTweakSource, path.lowercaseString, value);
+        // Trimmed lowercase id: the registry binds paths
+        // case-insensitively, and the sanitizer trims and
+        // lowercases tweak ids, so collect/meta/apply must
+        // agree on the one identity instead of tombstoning a
+        // case/space variant.
+        add(LCUpdaterSyncKindTweakSource,
+            LCTrimmedLowercaseID(path), value);
     }
 
     // Bindings / followed / ignored: one entry per bundle ID.
@@ -1728,7 +1835,11 @@ didCompleteWithError:(NSError *_Nullable)error {
              [store.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
             NSDictionary *value = LCSyncSafeDictionary(store[bundleID]);
             if (value) {
-                add(kind, bundleID.lowercaseString, value);
+                add(kind, LCTrimmedLowercaseID(bundleID), value);
+            } else if (store[bundleID]) {
+                [unreadableKeys
+                    addObject:LCEntryKey(kind,
+                                         LCTrimmedLowercaseID(bundleID))];
             }
         }
     }
@@ -1740,6 +1851,9 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (disabledKey.length) {
             add(LCUpdaterSyncKindDisabledSources, LCSHA256Hex(disabledKey),
                 @{@"key" : disabledKey});
+        } else if (item && ![item isKindOfClass:[NSString class]]) {
+            [unreadableKinds
+                addObject:LCUpdaterSyncKindDisabledSources];
         }
     }
 
@@ -1956,10 +2070,46 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                         genuineKeys
                                             incompleteKinds:
                                                 (NSMutableSet<NSString *> *_Nullable)
-                                                    incompleteKinds {
+                                                    incompleteKinds
+                                              unreadableKeys:
+                                                  (NSSet<NSString *> *_Nullable *_Nullable)
+                                                      unreadableKeysOut
+                                             unreadableKinds:
+                                                 (NSSet<NSString *> *_Nullable *_Nullable)
+                                                     unreadableKindsOut {
     NSMutableSet *incomplete = incompleteKinds ?: [NSMutableSet set];
-    NSDictionary *values = [self collectRawValuesWithIncompleteKinds:incomplete
-                                              includeExcludedLayers:NO];
+    NSMutableSet<NSString *> *unreadableKeys = [NSMutableSet set];
+    NSMutableSet<NSString *> *unreadableKinds = [NSMutableSet set];
+    NSMutableDictionary *values = [self
+        collectRawValuesWithIncompleteKinds:incomplete
+                             unreadableKeys:unreadableKeys
+                            unreadableKinds:unreadableKinds
+                     includeExcludedLayers:NO];
+    // An unreadable source/repo is missing from the collected
+    // order lists through no user action; collecting the
+    // stripped order would push its id out of the synced
+    // order (and ping-pong with devices that append it
+    // back). Omit the order entry entirely this round: the
+    // remote order rides through the merge, and the vanished
+    // loop below skips the order record for the same reason.
+    BOOL hasUnreadableOrderedIdentity =
+        [unreadableKinds containsObject:LCUpdaterSyncKindSource] ||
+        [unreadableKinds containsObject:LCUpdaterSyncKindRepo];
+    if (!hasUnreadableOrderedIdentity) {
+        for (NSString *key in unreadableKeys) {
+            if ([key hasPrefix:[LCUpdaterSyncKindSource
+                                    stringByAppendingString:@"\n"]] ||
+                [key hasPrefix:[LCUpdaterSyncKindRepo
+                                    stringByAppendingString:@"\n"]]) {
+                hasUnreadableOrderedIdentity = YES;
+                break;
+            }
+        }
+    }
+    if (hasUnreadableOrderedIdentity) {
+        [values removeObjectForKey:LCEntryKey(LCUpdaterSyncKindOrder,
+                                              @"order")];
+    }
     NSDictionary *meta = [self loadMeta];
     NSString *device = [self deviceId];
     long long now = (long long)[[NSDate date] timeIntervalSince1970];
@@ -2088,6 +2238,11 @@ didCompleteWithError:(NSError *_Nullable)error {
         } else if (!record && deferUnseen) {
             updatedAt = 1;
             changed = YES;
+            // First-join local state losing to the cloud copy
+            // is a conflict loss worth warning about, like an
+            // edit made while sync was off; without this the
+            // overwrite was silent.
+            genuineEdit = YES;
         } else if (record && deferChanged) {
             // Edited while sync was off (hash differs from meta,
             // or resurrected after a synced deletion — del+live
@@ -2131,6 +2286,18 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSString *entryID = [key substringFromIndex:separator.location + 1];
         if (![includedKinds containsObject:kind] ||
             [incomplete containsObject:kind]) {
+            continue;
+        }
+        // Present locally but unreadable by this build (future
+        // format after a downgrade, a corrupted store cell):
+        // its absence from `values` is not a user deletion.
+        // Tombstoning it pushed the deletion to every device;
+        // skip it so the cloud entry rides through the merge
+        // and apply preserves the local item.
+        if ([unreadableKeys containsObject:key] ||
+            [unreadableKinds containsObject:kind] ||
+            (hasUnreadableOrderedIdentity &&
+             [kind isEqualToString:LCUpdaterSyncKindOrder])) {
             continue;
         }
         long long updatedAt;
@@ -2233,6 +2400,44 @@ didCompleteWithError:(NSError *_Nullable)error {
             [genuineKeys addObject:LCEntryKey(
                 LCUpdaterSyncKindTranslation, @"translation")];
         }
+    } else {
+        // Anti-rollback: a purge that already landed keeps
+        // emitting its tombstone (not dirty/genuine — the
+        // cloud copy normally already holds it, and a
+        // replayed pre-purge envelope changes the ETag, so
+        // the fast path cannot skip past it). A local live
+        // entry stamped after the purge is a legitimate
+        // re-add and supersedes it; an untouched deferred
+        // entry (epoch 1 / just past the carried state at or
+        // before the purge stamp) does not.
+        id purgedAtStored = [[self defaults]
+            objectForKey:kSyncGistTranslationPurgedAtKey];
+        long long purgedAt =
+            [purgedAtStored isKindOfClass:[NSNumber class]]
+                ? LCUpdaterSyncPurgeStamp(
+                      [purgedAtStored longLongValue], now)
+                : 0;
+        if (purgedAt > 1) {
+            BOOL superseded = NO;
+            for (NSDictionary *entry in entries) {
+                if ([entry[@"kind"]
+                        isEqualToString:LCUpdaterSyncKindTranslation] &&
+                    ![entry[@"deleted"] boolValue] &&
+                    [entry[@"updatedAt"] longLongValue] > purgedAt) {
+                    superseded = YES;
+                    break;
+                }
+            }
+            if (!superseded) {
+                [entries addObject:@{
+                    @"kind" : LCUpdaterSyncKindTranslation,
+                    @"id" : @"translation",
+                    @"updatedAt" : @(purgedAt),
+                    @"deviceId" : device,
+                    @"deleted" : @YES,
+                }];
+            }
+        }
     }
     if (dirty) {
         *dirty = changed;
@@ -2240,7 +2445,40 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (genuineDirty) {
         *genuineDirty = genuineChanged;
     }
+    // Baseline unreadable state for prepareFinal: an entry
+    // unreadable at the baseline collect and readable at
+    // the fresh collect is pre-existing local state, not a
+    // round-trip creation, and must not restamp over the
+    // cloud copy. Kept separate from incompleteKinds:
+    // folding it in would skip the whole kind on
+    // apply/saveMeta.
+    if (unreadableKeysOut) {
+        *unreadableKeysOut = [unreadableKeys copy];
+    }
+    if (unreadableKindsOut) {
+        *unreadableKindsOut = [unreadableKinds copy];
+    }
     return entries;
+}
+
+- (NSArray<NSDictionary *> *)collectLocalEntriesDeferUnseen:(BOOL)deferUnseen
+                                               deferChanged:(BOOL)deferChanged
+                                                      dirty:(BOOL *_Nullable)dirty
+                                               genuineDirty:(BOOL *_Nullable)genuineDirty
+                                                genuineKeys:
+                                                    (NSMutableSet<NSString *> *_Nullable)
+                                                        genuineKeys
+                                            incompleteKinds:
+                                                (NSMutableSet<NSString *> *_Nullable)
+                                                    incompleteKinds {
+    return [self collectLocalEntriesDeferUnseen:deferUnseen
+                                   deferChanged:deferChanged
+                                          dirty:dirty
+                                   genuineDirty:genuineDirty
+                                    genuineKeys:genuineKeys
+                                incompleteKinds:incompleteKinds
+                                 unreadableKeys:NULL
+                                unreadableKinds:NULL];
 }
 
 /// The layer set for the operation in flight. The pin taken
@@ -2502,8 +2740,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             return result;
         };
 
+    // Local items this build cannot read (future format,
+    // corrupted cell) are preserved exactly: a merged live
+    // entry must not overwrite them and a tombstone must not
+    // delete data apply does not understand. The post-apply
+    // verification flags the mismatch and collect defers.
+    NSMutableSet<NSString *> *unreadableKeys = [NSMutableSet set];
+    NSMutableSet<NSString *> *unreadableKinds = [NSMutableSet set];
     NSString *beforeHash = LCValueHash([self
         collectRawValuesWithIncompleteKinds:nil
+                             unreadableKeys:unreadableKeys
+                            unreadableKinds:unreadableKinds
                      includeExcludedLayers:NO]) ?: @"";
     [self beginOwnWrite];
 
@@ -2611,7 +2858,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSMutableDictionary<NSString *, NSDictionary *>
             *currentByLower = [NSMutableDictionary dictionary];
         for (NSString *candidate in current) {
-            NSString *lower = candidate.lowercaseString;
+            NSString *lower = LCTrimmedLowercaseID(candidate);
             if (!currentByLower[lower]) {
                 currentByLower[lower] =
                     LCSyncSafeDictionary(current[candidate])
@@ -2630,14 +2877,21 @@ didCompleteWithError:(NSError *_Nullable)error {
                 continue;
             }
             NSString *path = entry[@"id"];
-            NSMutableDictionary *source = [value mutableCopy];
+            if ([unreadableKeys
+                    containsObject:LCEntryKey(
+                                       LCUpdaterSyncKindTweakSource,
+                                       LCTrimmedLowercaseID(path))]) {
+                continue; // preserve the unreadable local source
+            }
+            NSMutableDictionary *source =
+                [LCValueByStrippingNulls(value) mutableCopy];
             if ([source[@"followed"] isKindOfClass:[NSNumber class]] &&
                 [source[@"followed"] boolValue]) {
                 [source removeObjectForKey:@"ignored"];
             }
             NSDictionary *local = LCSyncSafeDictionary(current[path]);
             if (!local) {
-                local = currentByLower[path.lowercaseString];
+                local = currentByLower[LCTrimmedLowercaseID(path)];
                 if (local.count == 0) {
                     local = nil;
                 }
@@ -2679,7 +2933,7 @@ didCompleteWithError:(NSError *_Nullable)error {
             }
             result[path] = source;
             [syncedPaths addObject:path];
-            [syncedLower addObject:path.lowercaseString];
+            [syncedLower addObject:LCTrimmedLowercaseID(path)];
         }
         for (NSString *path in current) {
             // Tombstone ids are lowercase (collect/sanitizer);
@@ -2687,13 +2941,17 @@ didCompleteWithError:(NSError *_Nullable)error {
             // the tombstone and preserved (resurrected) an
             // unlinked binding whose file name has capitals.
             NSString *key = LCEntryKey(LCUpdaterSyncKindTweakSource,
-                                       path.lowercaseString);
+                                       LCTrimmedLowercaseID(path));
             BOOL synced = [syncedPaths containsObject:path] ||
-                [syncedLower containsObject:path.lowercaseString];
+                [syncedLower containsObject:LCTrimmedLowercaseID(path)];
             // A live entry with an unusable kind was skipped
             // above and never entered syncedPaths; it must not
-            // delete the local source by naming its key.
-            if (LCUpdaterGistSyncApplyPreservesLocal(
+            // delete the local source by naming its key. An
+            // unreadable local source survives even a
+            // tombstone: apply does not delete what it cannot
+            // read.
+            if ([unreadableKeys containsObject:key] ||
+                LCUpdaterGistSyncApplyPreservesLocal(
                     synced, [tombstoneKeys containsObject:key])) {
                 result[path] = current[path];
             }
@@ -2719,20 +2977,29 @@ didCompleteWithError:(NSError *_Nullable)error {
             NSMutableSet<NSString *> *syncedIDs = [NSMutableSet set];
             for (NSDictionary *entry in liveByKind[kind] ?: @[]) {
                 NSDictionary *value = LCSyncSafeDictionary(entry[@"value"]);
-                if (value) {
-                    result[entry[@"id"]] = value;
+                if (value &&
+                    ![unreadableKeys
+                        containsObject:LCEntryKey(
+                                           kind,
+                                           LCTrimmedLowercaseID(
+                                               entry[@"id"]))]) {
+                    result[entry[@"id"]] =
+                        LCValueByStrippingNulls(value);
                     [syncedIDs addObject:entry[@"id"]];
                 }
             }
             NSDictionary *current =
                 LCSyncSafeDictionary([defaults dictionaryForKey:stores[kind]]);
             for (NSString *bundleID in current) {
-                NSString *lower = bundleID.lowercaseString;
+                NSString *lower = LCTrimmedLowercaseID(bundleID);
                 NSString *key = LCEntryKey(kind, lower);
                 // syncedIDs only holds entries whose value
                 // was a usable dictionary; a narrowed entry
                 // naming this id preserves the local item.
-                if (LCUpdaterGistSyncApplyPreservesLocal(
+                // An unreadable local item survives even a
+                // tombstone.
+                if ([unreadableKeys containsObject:key] ||
+                    LCUpdaterGistSyncApplyPreservesLocal(
                         [syncedIDs containsObject:lower],
                         [tombstoneKeys containsObject:key])) {
                     result[bundleID] = current[bundleID];
@@ -3006,10 +3273,22 @@ didCompleteWithError:(NSError *_Nullable)error {
     if (!value[@"language"] ||
         LCSyncSafeString(value[@"language"])) {
         NSString *language = LCSyncSafeString(value[@"language"]);
-        [self setDefaultsObject:(language.length && language.length <= 32)
-                                    ? language
-                                    : nil
-                         forKey:LCUpdaterLanguageDefaultsKey];
+        // An over-long language is a future spelling this
+        // build cannot reproduce: preserve the local field
+        // (like an unknown enum) instead of clearing it, or
+        // the next local prefs edit pushed the deletion back
+        // over the future value. A known-length value, or an
+        // absent field against a known-length local value,
+        // still applies/clears normally.
+        NSString *localLanguage =
+            [[self defaults] stringForKey:LCUpdaterLanguageDefaultsKey];
+        if (language.length && language.length <= 32) {
+            [self setDefaultsObject:language
+                             forKey:LCUpdaterLanguageDefaultsKey];
+        } else if (!language && localLanguage.length <= 32) {
+            [self setDefaultsObject:nil
+                             forKey:LCUpdaterLanguageDefaultsKey];
+        }
     }
     if ((!value[@"entryMode"] ||
          LCSyncSafeString(value[@"entryMode"])) &&
@@ -3051,11 +3330,15 @@ didCompleteWithError:(NSError *_Nullable)error {
         LCSyncSafeString(value[@"sourceDetailSort"])) {
         NSString *detailSort =
             LCSyncSafeString(value[@"sourceDetailSort"]);
-        [self setDefaultsObject:(detailSort.length &&
-                                 detailSort.length <= 64)
-                                    ? detailSort
-                                    : nil
-                         forKey:kSyncGistSourceDetailSortKey];
+        NSString *localDetailSort =
+            [[self defaults] stringForKey:kSyncGistSourceDetailSortKey];
+        if (detailSort.length && detailSort.length <= 64) {
+            [self setDefaultsObject:detailSort
+                             forKey:kSyncGistSourceDetailSortKey];
+        } else if (!detailSort && localDetailSort.length <= 64) {
+            [self setDefaultsObject:nil
+                             forKey:kSyncGistSourceDetailSortKey];
+        }
     }
     id archiveKeep = value[@"archiveKeep"];
     if ([archiveKeep isKindOfClass:[NSNumber class]] &&
@@ -3126,6 +3409,25 @@ didCompleteWithError:(NSError *_Nullable)error {
         NSMutableDictionary *grafted =
             [LCUpdaterSyncValueByPreservingUnknownFields(
                 value, remoteValue, knownKeys) mutableCopy];
+        if ([kind isEqualToString:LCUpdaterSyncKindUIPrefs]) {
+            // Over-long language/detail-sort are future
+            // spellings collect cannot reproduce; when the
+            // merged blob lacks the field (untouched here),
+            // graft the remote future value through the push
+            // instead of letting a local edit of another
+            // field delete it. A known-length local choice
+            // present in the blob still wins.
+            for (NSString *field in @[ @"language",
+                                       @"sourceDetailSort" ]) {
+                NSUInteger limit =
+                    [field isEqualToString:@"language"] ? 32 : 64;
+                NSString *remoteField =
+                    LCSyncSafeString(remoteValue[field]);
+                if (!grafted[field] && remoteField.length > limit) {
+                    grafted[field] = remoteField;
+                }
+            }
+        }
         if ([kind isEqualToString:LCUpdaterSyncKindTranslation]) {
             NSDictionary *providers =
                 LCSyncSafeDictionary(grafted[@"providers"]);
@@ -3860,6 +4162,14 @@ didCompleteWithError:(NSError *_Nullable)error {
 - (NSArray<NSDictionary *> *)applyAndSaveMeta:(NSArray<NSDictionary *> *)merged
                                 deferUnseen:(BOOL)deferUnseen
                                deferChanged:(BOOL)deferChanged
+                            baselineEntries:
+                                (NSArray<NSDictionary *> *_Nullable)baselineEntries
+                     baselineIncompleteKinds:
+                         (NSSet<NSString *> *_Nullable)baselineIncompleteKinds
+                      baselineUnreadableKeys:
+                          (NSSet<NSString *> *_Nullable)baselineUnreadableKeys
+                     baselineUnreadableKinds:
+                         (NSSet<NSString *> *_Nullable)baselineUnreadableKinds
                               incompleteKinds:(NSSet<NSString *> *)incompleteKinds
                                      mismatch:(BOOL *_Nullable)mismatch {
     // Split-phase: the heavy fresh collect + restamp compare
@@ -3886,6 +4196,10 @@ didCompleteWithError:(NSError *_Nullable)error {
             prepareFinalEntriesFromMerged:merged
                               deferUnseen:deferUnseen
                              deferChanged:deferChanged
+                          baselineEntries:baselineEntries
+                   baselineIncompleteKinds:baselineIncompleteKinds
+                    baselineUnreadableKeys:baselineUnreadableKeys
+                   baselineUnreadableKinds:baselineUnreadableKinds
                           incompleteKinds:incomplete];
         __block BOOL applied = NO;
         __block BOOL mismatched = NO;
@@ -3916,6 +4230,10 @@ didCompleteWithError:(NSError *_Nullable)error {
         final = [self applyAndSaveMetaOnMainQueue:merged
                                       deferUnseen:deferUnseen
                                      deferChanged:deferChanged
+                                  baselineEntries:baselineEntries
+                           baselineIncompleteKinds:baselineIncompleteKinds
+                            baselineUnreadableKeys:baselineUnreadableKeys
+                           baselineUnreadableKinds:baselineUnreadableKinds
                                   incompleteKinds:incompleteKinds
                                          mismatch:&mismatched];
     }];
@@ -3925,12 +4243,40 @@ didCompleteWithError:(NSError *_Nullable)error {
     return final;
 }
 
+- (NSArray<NSDictionary *> *)applyAndSaveMeta:(NSArray<NSDictionary *> *)merged
+                                deferUnseen:(BOOL)deferUnseen
+                               deferChanged:(BOOL)deferChanged
+                            baselineEntries:
+                                (NSArray<NSDictionary *> *_Nullable)baselineEntries
+                     baselineIncompleteKinds:
+                         (NSSet<NSString *> *_Nullable)baselineIncompleteKinds
+                              incompleteKinds:(NSSet<NSString *> *)incompleteKinds
+                                     mismatch:(BOOL *_Nullable)mismatch {
+    return [self applyAndSaveMeta:merged
+                     deferUnseen:deferUnseen
+                    deferChanged:deferChanged
+                 baselineEntries:baselineEntries
+          baselineIncompleteKinds:baselineIncompleteKinds
+           baselineUnreadableKeys:nil
+          baselineUnreadableKinds:nil
+                   incompleteKinds:incompleteKinds
+                          mismatch:mismatch];
+}
+
 /// Fresh collect + restamp + merge. Any queue (collect is
 /// defaults/Keychain reads; translation via snapshot).
 - (NSArray<NSDictionary *> *)
     prepareFinalEntriesFromMerged:(NSArray<NSDictionary *> *)merged
                       deferUnseen:(BOOL)deferUnseen
                      deferChanged:(BOOL)deferChanged
+                  baselineEntries:
+                      (NSArray<NSDictionary *> *_Nullable)baselineEntries
+           baselineIncompleteKinds:
+               (NSSet<NSString *> *_Nullable)baselineIncompleteKinds
+            baselineUnreadableKeys:
+                (NSSet<NSString *> *_Nullable)baselineUnreadableKeys
+           baselineUnreadableKinds:
+               (NSSet<NSString *> *_Nullable)baselineUnreadableKinds
                   incompleteKinds:(NSMutableSet *)incomplete {
     NSArray *fresh = [self collectLocalEntriesDeferUnseen:deferUnseen
                                              deferChanged:deferChanged
@@ -3939,25 +4285,66 @@ didCompleteWithError:(NSError *_Nullable)error {
                                           genuineKeys:nil
                                           incompleteKinds:incomplete];
     // An entry edited during the round-trip differs from the
-    // merged snapshot; deferral stamps (epoch 1 / last-synced+1)
-    // are for pre-existing local state, not for an edit the user
-    // just made, so re-stamp differing fresh entries now.
+    // merged snapshot AND from the baseline collect that fed
+    // the merge; deferral stamps (epoch 1 / last-synced+1) are
+    // for pre-existing local state, not for an edit the user
+    // just made, so re-stamp those. A fresh entry identical to
+    // the baseline that differs from the snapshot is the
+    // pre-existing local value that already lost the initial
+    // merge: restamping it crowned the loser and pushed the
+    // stale value (or its tombstone) back over the cloud edit
+    // that had just won.
     NSMutableDictionary<NSString *, NSDictionary *> *mergedByKey =
         [NSMutableDictionary dictionary];
     for (NSDictionary *entry in merged) {
         mergedByKey[LCEntryKey(entry[@"kind"], entry[@"id"])] = entry;
     }
+    NSMutableDictionary<NSString *, NSDictionary *> *baselineByKey =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in baselineEntries ?: @[]) {
+        baselineByKey[LCEntryKey(entry[@"kind"], entry[@"id"])] = entry;
+    }
     long long now = (long long)[[NSDate date] timeIntervalSince1970];
     NSMutableArray *adjusted = [NSMutableArray arrayWithCapacity:fresh.count];
     for (NSDictionary *entry in fresh) {
-        NSDictionary *snapshot =
-            mergedByKey[LCEntryKey(entry[@"kind"], entry[@"id"])];
+        NSString *key = LCEntryKey(entry[@"kind"], entry[@"id"]);
+        NSDictionary *snapshot = mergedByKey[key];
+        NSDictionary *baseline = baselineByKey[key];
         BOOL differs = !snapshot ||
             [entry[@"deleted"] boolValue] !=
                 [snapshot[@"deleted"] boolValue] ||
             (![entry[@"deleted"] boolValue] &&
              ![LCCanonicalJSONString(entry[@"value"])
                  isEqualToString:LCCanonicalJSONString(snapshot[@"value"])]);
+        BOOL changedFromBaseline;
+        if (!baselineEntries) {
+            // No baseline recorded: keep the old behavior
+            // rather than dropping a during-round-trip edit.
+            changedFromBaseline = YES;
+        } else if (baseline) {
+            changedFromBaseline =
+                [entry[@"deleted"] boolValue] !=
+                    [baseline[@"deleted"] boolValue] ||
+                (![entry[@"deleted"] boolValue] &&
+                 ![LCCanonicalJSONString(entry[@"value"])
+                     isEqualToString:
+                         LCCanonicalJSONString(baseline[@"value"])]);
+        } else {
+            // Absent from the baseline: created during the
+            // round-trip, unless it was unreadable at the
+            // baseline collect (incomplete kind, or a
+            // per-entry/per-kind unreadable store cell for
+            // tweak/binding/follow/ignored) and is merely
+            // readable now — that pre-existing value must
+            // still lose to the cloud copy it never merged
+            // against, not restamp to now over it.
+            changedFromBaseline =
+                ![baselineIncompleteKinds
+                    containsObject:entry[@"kind"]] &&
+                ![baselineUnreadableKinds
+                    containsObject:entry[@"kind"]] &&
+                ![baselineUnreadableKeys containsObject:key];
+        }
         // No snapshot at all means the entry is new since the
         // merge (created during the round-trip): it must
         // re-stamp too. Comparing its epoch-1 deferral stamp
@@ -3966,7 +4353,7 @@ didCompleteWithError:(NSError *_Nullable)error {
         // later tombstone/edit from another device.
         if (LCUpdaterSyncFreshEntryNeedsRestamp(
                 differs, snapshot != nil,
-                deferUnseen || deferChanged,
+                deferUnseen || deferChanged, changedFromBaseline,
                 [entry[@"updatedAt"] longLongValue],
                 [snapshot[@"updatedAt"] longLongValue])) {
             NSMutableDictionary *restamped = [entry mutableCopy];
@@ -4015,6 +4402,14 @@ didCompleteWithError:(NSError *_Nullable)error {
     applyAndSaveMetaOnMainQueue:(NSArray<NSDictionary *> *)merged
                     deferUnseen:(BOOL)deferUnseen
                    deferChanged:(BOOL)deferChanged
+                baselineEntries:
+                    (NSArray<NSDictionary *> *_Nullable)baselineEntries
+         baselineIncompleteKinds:
+             (NSSet<NSString *> *_Nullable)baselineIncompleteKinds
+          baselineUnreadableKeys:
+              (NSSet<NSString *> *_Nullable)baselineUnreadableKeys
+         baselineUnreadableKinds:
+             (NSSet<NSString *> *_Nullable)baselineUnreadableKinds
                 incompleteKinds:(NSSet<NSString *> *)incompleteKinds
                        mismatch:(BOOL *_Nullable)mismatch {
     NSMutableSet *incomplete =
@@ -4023,6 +4418,10 @@ didCompleteWithError:(NSError *_Nullable)error {
         prepareFinalEntriesFromMerged:merged
                           deferUnseen:deferUnseen
                          deferChanged:deferChanged
+                      baselineEntries:baselineEntries
+               baselineIncompleteKinds:baselineIncompleteKinds
+                baselineUnreadableKeys:baselineUnreadableKeys
+               baselineUnreadableKinds:baselineUnreadableKinds
                       incompleteKinds:incomplete];
     [self applyMergedEntries:final incompleteKinds:incomplete];
     BOOL mismatched =
@@ -4662,7 +5061,8 @@ didCompleteWithError:(NSError *_Nullable)error {
         if (probe == 404 &&
             LCUpdaterGistSyncProbe404ProvesGone(
                 provenance == LCUpdaterGistSyncAccountSame,
-                keepListed ? 1 : 0, truncated, YES)) {
+                keepListed ? 1 : 0, truncated, YES,
+                [self storedAccountId] != nil)) {
             [deleted addObject:expectedId];
         } else if (probe == 200 &&
                    [allowed containsObject:expectedId] &&
@@ -5016,6 +5416,15 @@ didCompleteWithError:(NSError *_Nullable)error {
                                                                 error:NULL]
                             : nil;
     if (!plaintext) {
+        // Fail-closed with a diagnosable trace: count only,
+        // never entry values (the payload builder dropped
+        // an entry an upstream contract said could not
+        // exist; without this the sync just fails generic
+        // forever with nothing to inspect).
+        LCUpdaterLog(@"Cloud Sync envelope build failed: "
+                     @"payload %@, %lu entries",
+                     payload ? @"unserializable" : @"rejected",
+                     (unsigned long)entries.count);
         if (message) {
             *message = kSyncGistMsgGeneric;
         }
@@ -5083,7 +5492,16 @@ didCompleteWithError:(NSError *_Nullable)error {
         }
         return nil;
     }
-    return parsed;
+    // Freeze clock-clamped stamps at the first-seen bound
+    // recorded in meta, so a skewed peer's far-future entry
+    // does not re-clamp to a moving now+1h bound each round
+    // and suppress local edits indefinitely (the clamped
+    // stamp is never pushed back when the merge equals the
+    // parsed remote, so the cloud original stays skewed).
+    return parsed.clockClamped
+               ? LCUpdaterSyncResultByFreezingClampedStamps(
+                     parsed, [self loadMeta])
+               : parsed;
 }
 
 /// Salt/iterations an envelope was written under (for deriving
@@ -6109,6 +6527,28 @@ token:token
     id stored = [[self defaults]
         objectForKey:kSyncGistTranslationPurgeKey];
     if (!stored) {
+        // No pending purge: a landed purge's anti-rollback
+        // stamp clears once a live entry stamped after it
+        // has landed (keys legitimately re-added).
+        id purgedAtStored = [[self defaults]
+            objectForKey:kSyncGistTranslationPurgedAtKey];
+        long long purgedAt =
+            [purgedAtStored isKindOfClass:[NSNumber class]]
+                ? [purgedAtStored longLongValue]
+                : 0;
+        if (purgedAt > 1) {
+            for (NSDictionary *entry in entries) {
+                if ([entry[@"kind"]
+                        isEqualToString:LCUpdaterSyncKindTranslation] &&
+                    ![entry[@"deleted"] boolValue] &&
+                    [entry[@"updatedAt"] longLongValue] > purgedAt) {
+                    [self setDefaultsObject:nil
+                                     forKey:
+                                         kSyncGistTranslationPurgedAtKey];
+                    break;
+                }
+            }
+        }
         return;
     }
     // Compare against the capped stamp collect actually
@@ -6145,6 +6585,21 @@ token:token
     }
     [self setDefaultsObject:nil
                      forKey:kSyncGistTranslationPurgeKey];
+    // Remember the landed purge stamp for anti-rollback
+    // (collect keeps emitting its tombstone), unless a live
+    // entry stamped after it already superseded the purge.
+    BOOL superseded = NO;
+    for (NSDictionary *entry in entries) {
+        if ([entry[@"kind"]
+                isEqualToString:LCUpdaterSyncKindTranslation] &&
+            ![entry[@"deleted"] boolValue] &&
+            [entry[@"updatedAt"] longLongValue] > purgeAt) {
+            superseded = YES;
+            break;
+        }
+    }
+    [self setDefaultsObject:superseded || purgeAt <= 1 ? nil : @(purgeAt)
+                     forKey:kSyncGistTranslationPurgedAtKey];
 }
 
 /// Entries with the translation layer purged: any live
@@ -6227,6 +6682,9 @@ token:token
                iterations:(NSUInteger)iterations
               deferUnseen:(BOOL)deferUnseen
              deferChanged:(BOOL)deferChanged
+          baselineEntries:(NSArray<NSDictionary *> *_Nullable)baselineEntries
+   baselineUnreadableKeys:(NSSet<NSString *> *_Nullable)baselineUnreadableKeys
+  baselineUnreadableKinds:(NSSet<NSString *> *_Nullable)baselineUnreadableKinds
           incompleteKinds:(NSMutableSet<NSString *> *)incomplete
                outGistId:(NSString *_Nullable *_Nullable)outGistId
                  outETag:(NSString *_Nullable *_Nullable)outETag
@@ -6238,6 +6696,18 @@ token:token
                   message:(NSString *_Nullable *_Nullable)message {
     NSArray<NSDictionary *> *currentMerged = merged;
     NSArray<NSDictionary *> *currentRemote = remoteEntries;
+    // The initial collect that fed `merged`, plus the kinds
+    // unreadable at that collect: prepareFinal compares the
+    // fresh collect against this baseline to tell an edit
+    // made during the round-trip from a pre-existing local
+    // value that already lost the initial merge.
+    NSArray<NSDictionary *> *currentBaseline = baselineEntries;
+    NSSet<NSString *> *baselineIncomplete =
+        [incomplete copy] ?: [NSSet set];
+    NSSet<NSString *> *currentBaselineUnreadableKeys =
+        baselineUnreadableKeys;
+    NSSet<NSString *> *currentBaselineUnreadableKinds =
+        baselineUnreadableKinds;
     NSString *currentGistId = gistId;
     NSString *currentETag = etag;
     BOOL currentForce = force;
@@ -6465,6 +6935,10 @@ token:token
             [self applyAndSaveMeta:currentMerged
                        deferUnseen:deferUnseen
                       deferChanged:deferChanged
+                   baselineEntries:currentBaseline
+            baselineIncompleteKinds:baselineIncomplete
+             baselineUnreadableKeys:currentBaselineUnreadableKeys
+            baselineUnreadableKinds:currentBaselineUnreadableKinds
                    incompleteKinds:incomplete
                           mismatch:&mismatched];
         appliedOnce = YES;
@@ -6654,13 +7128,17 @@ token:token
         if (overwritten) {
             NSMutableSet<NSString *> *freshIncomplete = [NSMutableSet set];
             NSMutableSet<NSString *> *freshGenuine = [NSMutableSet set];
+            NSSet<NSString *> *freshUnreadableKeys = nil;
+            NSSet<NSString *> *freshUnreadableKinds = nil;
             NSArray<NSDictionary *> *local =
                 [self collectLocalEntriesDeferUnseen:NO
                                         deferChanged:NO
                                                dirty:NULL
                                         genuineDirty:NULL
                                          genuineKeys:freshGenuine
-                                     incompleteKinds:freshIncomplete];
+                                     incompleteKinds:freshIncomplete
+                                      unreadableKeys:&freshUnreadableKeys
+                                     unreadableKinds:&freshUnreadableKinds];
             [incomplete setSet:freshIncomplete];
             LCUpdaterSyncMergeResult *remerged = LCUpdaterSyncMergeEntries(
                 local, overwrittenRemote, [NSDate date]);
@@ -6701,6 +7179,10 @@ token:token
                           remerged.entries
                                                    fromRemote:
                                                        overwrittenRemote];
+            currentBaseline = local;
+            baselineIncomplete = [freshIncomplete copy];
+            currentBaselineUnreadableKeys = freshUnreadableKeys;
+            currentBaselineUnreadableKinds = freshUnreadableKinds;
             currentRemote = overwrittenRemote;
             currentETag = overwrittenETag;
             currentForce = NO;
@@ -6782,13 +7264,17 @@ token:token
         }
         NSMutableSet<NSString *> *freshIncomplete = [NSMutableSet set];
         NSMutableSet<NSString *> *freshGenuine = [NSMutableSet set];
+        NSSet<NSString *> *freshUnreadableKeys = nil;
+        NSSet<NSString *> *freshUnreadableKinds = nil;
         NSArray<NSDictionary *> *local =
             [self collectLocalEntriesDeferUnseen:NO
                                     deferChanged:NO
                                            dirty:NULL
                                     genuineDirty:NULL
                                  genuineKeys:freshGenuine
-                                 incompleteKinds:freshIncomplete];
+                                 incompleteKinds:freshIncomplete
+                                  unreadableKeys:&freshUnreadableKeys
+                                 unreadableKinds:&freshUnreadableKinds];
         [incomplete setSet:freshIncomplete];
         LCUpdaterSyncMergeResult *remerged =
             LCUpdaterSyncMergeEntries(local, freshRemote, [NSDate date]);
@@ -6823,6 +7309,10 @@ token:token
             [self entriesByPreservingFutureFieldsInMerged:
                       remerged.entries
                                                fromRemote:freshRemote];
+        currentBaseline = local;
+        baselineIncomplete = [freshIncomplete copy];
+        currentBaselineUnreadableKeys = freshUnreadableKeys;
+        currentBaselineUnreadableKinds = freshUnreadableKinds;
         currentRemote = remote.notFound ? nil : freshRemote;
         currentForce = freshForce;
         // Meta now exists and reflects `final`; deferral stamps
@@ -6831,6 +7321,52 @@ token:token
         deferChanged = NO;
     }
     return NO; // Unreachable: round 2 returns.
+}
+
+- (BOOL)pushApplyConverge:(NSArray<NSDictionary *> *)merged
+            remoteEntries:(NSArray<NSDictionary *> *_Nullable)remoteEntries
+                    force:(BOOL)force
+                     token:token
+                   gistId:(NSString *_Nullable)gistId
+                     etag:(NSString *_Nullable)etag
+                  keyData:(NSData *)keyData
+                     salt:(NSData *)salt
+               iterations:(NSUInteger)iterations
+              deferUnseen:(BOOL)deferUnseen
+             deferChanged:(BOOL)deferChanged
+          baselineEntries:(NSArray<NSDictionary *> *_Nullable)baselineEntries
+          incompleteKinds:(NSMutableSet<NSString *> *)incomplete
+               outGistId:(NSString *_Nullable *_Nullable)outGistId
+                 outETag:(NSString *_Nullable *_Nullable)outETag
+                 mismatch:(BOOL *_Nullable)mismatch
+             clockClamped:(BOOL *_Nullable)clockClamped
+              genuineKeys:(NSSet<NSString *> *_Nullable)genuineKeys
+           conflictLosses:(NSUInteger *_Nullable)conflictLosses
+                  warning:(NSString *_Nullable *_Nullable)warning
+                  message:(NSString *_Nullable *_Nullable)message {
+    return [self pushApplyConverge:merged
+                     remoteEntries:remoteEntries
+                             force:force
+                             token:token
+                            gistId:gistId
+                              etag:etag
+                           keyData:keyData
+                              salt:salt
+                        iterations:iterations
+                       deferUnseen:deferUnseen
+                      deferChanged:deferChanged
+                   baselineEntries:baselineEntries
+            baselineUnreadableKeys:nil
+           baselineUnreadableKinds:nil
+                   incompleteKinds:incomplete
+                        outGistId:outGistId
+                          outETag:outETag
+                          mismatch:mismatch
+                      clockClamped:clockClamped
+                       genuineKeys:genuineKeys
+                    conflictLosses:conflictLosses
+                           warning:warning
+                           message:message];
 }
 
 #pragma mark Persisted sync state
@@ -6949,6 +7485,8 @@ token:token
     NSArray *localEntries = nil;
     NSMutableSet *incomplete = [NSMutableSet set];
     NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
+    NSSet<NSString *> *baselineUnreadableKeys = nil;
+    NSSet<NSString *> *baselineUnreadableKinds = nil;
     BOOL dirty = YES;
     if (!metaEmpty) {
         localEntries = [self collectLocalEntriesDeferUnseen:NO
@@ -6956,7 +7494,9 @@ token:token
                                                       dirty:&dirty
                                                       genuineDirty:NULL
                                             genuineKeys:genuineKeys
-                                            incompleteKinds:incomplete];
+                                            incompleteKinds:incomplete
+                                             unreadableKeys:&baselineUnreadableKeys
+                                            unreadableKinds:&baselineUnreadableKinds];
     }
     LCSyncRemote *remote = nil;
     NSString *failure = nil;
@@ -7098,7 +7638,9 @@ token:token
                                            dirty:NULL
                                            genuineDirty:NULL
                                  genuineKeys:genuineKeys
-                                 incompleteKinds:incomplete];
+                                 incompleteKinds:incomplete
+                                  unreadableKeys:&baselineUnreadableKeys
+                                 unreadableKinds:&baselineUnreadableKinds];
     }
     LCUpdaterSyncMergeResult *merged =
         LCUpdaterSyncMergeEntries(localEntries, remoteEntries, [NSDate date]);
@@ -7137,6 +7679,9 @@ token:token
                       iterations:_keyIterations
                      deferUnseen:deferUnseenJoin && !remote.notFound
                     deferChanged:NO
+                 baselineEntries:localEntries
+          baselineUnreadableKeys:baselineUnreadableKeys
+         baselineUnreadableKinds:baselineUnreadableKinds
                  incompleteKinds:incomplete
                       outGistId:&outGistId
                         outETag:&outETag
@@ -7262,13 +7807,17 @@ token:token
             // still be overwritten by the re-merge; genuine keys
             // feed that conflict-loss count, as in performSync.
             NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
+            NSSet<NSString *> *baselineUnreadableKeys = nil;
+            NSSet<NSString *> *baselineUnreadableKinds = nil;
             NSArray *local =
                 [strongSelf collectLocalEntriesDeferUnseen:NO
                                               deferChanged:NO
                                                      dirty:NULL
                                               genuineDirty:NULL
                                            genuineKeys:genuineKeys
-                                           incompleteKinds:incomplete];
+                                           incompleteKinds:incomplete
+                                            unreadableKeys:&baselineUnreadableKeys
+                                           unreadableKinds:&baselineUnreadableKinds];
             LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
                 local, @[], [NSDate date]);
             NSString *quarantineWarning = nil;
@@ -7328,6 +7877,9 @@ token:token
                                         LCUpdaterSyncDefaultPBKDF2Iterations
                                    deferUnseen:NO
                                   deferChanged:NO
+                               baselineEntries:local
+                        baselineUnreadableKeys:baselineUnreadableKeys
+                       baselineUnreadableKinds:baselineUnreadableKinds
                                incompleteKinds:incomplete
                                     outGistId:&outGistId
                                       outETag:&outETag
@@ -7456,13 +8008,17 @@ token:token
         // a local edit overwritten by the cloud copy must not be
         // silent just because it arrived via enable.
         NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
+        NSSet<NSString *> *baselineUnreadableKeys = nil;
+        NSSet<NSString *> *baselineUnreadableKinds = nil;
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:deferUnseen
                                                  deferChanged:deferChanged
                                                  dirty:NULL
                                                  genuineDirty:NULL
                                        genuineKeys:genuineKeys
-                                       incompleteKinds:incomplete];
+                                       incompleteKinds:incomplete
+                                        unreadableKeys:&baselineUnreadableKeys
+                                       unreadableKinds:&baselineUnreadableKinds];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, remoteEntries, [NSDate date]);
         NSString *quarantineWarning = nil;
@@ -7538,6 +8094,9 @@ token:token
                                 iterations:iterations
                                deferUnseen:NO
                               deferChanged:NO
+                           baselineEntries:local
+                    baselineUnreadableKeys:baselineUnreadableKeys
+                   baselineUnreadableKinds:baselineUnreadableKinds
                            incompleteKinds:incomplete
                                 outGistId:&outGistId
                                   outETag:&outETag
@@ -7757,13 +8316,17 @@ token:token
         // sat open (or while sync was off) that the cloud copy
         // overwrites must not be silent.
         NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
+        NSSet<NSString *> *baselineUnreadableKeys = nil;
+        NSSet<NSString *> *baselineUnreadableKinds = nil;
         NSArray *local = [strongSelf
             collectLocalEntriesDeferUnseen:strongSelf->_pendingDeferUnseen
                               deferChanged:strongSelf->_pendingDeferChanged
                                      dirty:NULL
                               genuineDirty:NULL
                            genuineKeys:genuineKeys
-                           incompleteKinds:incomplete];
+                           incompleteKinds:incomplete
+                            unreadableKeys:&baselineUnreadableKeys
+                           unreadableKinds:&baselineUnreadableKinds];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, remoteEntries, [NSDate date]);
         clockClamped = clockClamped || merged.clockClamped;
@@ -7804,6 +8367,9 @@ token:token
                                 iterations:strongSelf->_pendingKeyIterations
                                deferUnseen:strongSelf->_pendingDeferUnseen
                               deferChanged:strongSelf->_pendingDeferChanged
+                           baselineEntries:local
+                    baselineUnreadableKeys:baselineUnreadableKeys
+                   baselineUnreadableKinds:baselineUnreadableKinds
                            incompleteKinds:incomplete
                                 outGistId:&outGistId
                                   outETag:&outETag
@@ -7895,6 +8461,12 @@ token:token
                               salt:(NSData *)salt
                         iterations:(NSUInteger)iterations
                        deferUnseen:(BOOL)deferUnseen
+                   baselineEntries:
+                       (NSArray<NSDictionary *> *_Nullable)baselineEntries
+            baselineUnreadableKeys:
+                (NSSet<NSString *> *_Nullable)baselineUnreadableKeys
+           baselineUnreadableKinds:
+               (NSSet<NSString *> *_Nullable)baselineUnreadableKinds
                    incompleteKinds:(NSMutableSet<NSString *> *)incomplete
                       clockClamped:(BOOL *_Nullable)clockClamped
                        genuineKeys:(NSSet<NSString *> *_Nullable)genuineKeys
@@ -7925,6 +8497,9 @@ token:token
                       iterations:iterations
                      deferUnseen:deferUnseen
                     deferChanged:NO
+                 baselineEntries:baselineEntries
+          baselineUnreadableKeys:baselineUnreadableKeys
+         baselineUnreadableKinds:baselineUnreadableKinds
                  incompleteKinds:incomplete
                       outGistId:&outGistId
                         outETag:&outETag
@@ -8188,13 +8763,17 @@ token:token
         // performSync: rotating the password must not silently
         // overwrite a local edit the cloud copy beats.
         NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
+        NSSet<NSString *> *baselineUnreadableKeys = nil;
+        NSSet<NSString *> *baselineUnreadableKinds = nil;
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:deferUnseen
                                                  deferChanged:NO
                                                  dirty:NULL
                                                  genuineDirty:NULL
                                        genuineKeys:genuineKeys
-                                       incompleteKinds:incomplete];
+                                       incompleteKinds:incomplete
+                                        unreadableKeys:&baselineUnreadableKeys
+                                       unreadableKinds:&baselineUnreadableKinds];
         LCUpdaterSyncMergeResult *merged = LCUpdaterSyncMergeEntries(
             local, remoteEntries, [NSDate date]);
         NSString *quarantineWarning = nil;
@@ -8226,6 +8805,9 @@ token:token
                                 iterations:
                                     LCUpdaterSyncDefaultPBKDF2Iterations
                                deferUnseen:deferUnseen
+                           baselineEntries:local
+                    baselineUnreadableKeys:baselineUnreadableKeys
+                   baselineUnreadableKinds:baselineUnreadableKinds
                            incompleteKinds:incomplete
                               clockClamped:&clockClamped
                                genuineKeys:genuineKeys
@@ -8417,13 +8999,17 @@ token:token
             return;
         }
         NSMutableSet<NSString *> *genuineKeys = [NSMutableSet set];
+        NSSet<NSString *> *baselineUnreadableKeys = nil;
+        NSSet<NSString *> *baselineUnreadableKinds = nil;
         NSArray *local =
             [strongSelf collectLocalEntriesDeferUnseen:NO
                                           deferChanged:NO
                                                  dirty:NULL
                                           genuineDirty:NULL
                                        genuineKeys:genuineKeys
-                                       incompleteKinds:incomplete];
+                                       incompleteKinds:incomplete
+                                        unreadableKeys:&baselineUnreadableKeys
+                                       unreadableKinds:&baselineUnreadableKinds];
         LCUpdaterSyncMergeResult *merged =
             LCUpdaterSyncMergeEntries(local, carryOver, [NSDate date]);
         NSString *quarantineWarning = nil;
@@ -8456,6 +9042,9 @@ token:token
                                 iterations:
                                     LCUpdaterSyncDefaultPBKDF2Iterations
                                deferUnseen:NO
+                           baselineEntries:local
+                    baselineUnreadableKeys:baselineUnreadableKeys
+                   baselineUnreadableKinds:baselineUnreadableKinds
                            incompleteKinds:incomplete
                               clockClamped:NULL
                                genuineKeys:genuineKeys
@@ -8529,7 +9118,15 @@ token:token
             NSString *failure = nil;
             NSString *token = [strongSelf tokenOrMessage:&failure];
             NSString *gistId = strongSelf.gistId;
-            BOOL complete = token != nil;
+            // Never enabled here and nothing recorded: there
+            // is no copy of this device's to delete, token or
+            // not. Reporting DeleteFailed for a no-op left
+            // the state unclearable.
+            BOOL nothingToDelete =
+                !gistId && ![strongSelf hasSyncedBefore] &&
+                ![strongSelf pendingCleanupGistIds].count &&
+                ![strongSelf knownSyncGistIds].count;
+            BOOL complete = token != nil || nothingToDelete;
             if (!gistId && [strongSelf hasSyncedBefore]) {
                 complete = NO;
             }
@@ -8622,7 +9219,8 @@ token:token
                 } else if (probe == 404 &&
                            LCUpdaterGistSyncProbe404ProvesGone(
                                accountSame, candidateIds.count,
-                               truncated, listingSucceeded)) {
+                               truncated, listingSucceeded,
+                               [strongSelf storedAccountId] != nil)) {
                     storedProvenGone = YES;
                     [provenDeletedIds addObject:gistId];
                 } else {
@@ -8703,7 +9301,8 @@ token:token
                     if (probe == 404 &&
                         LCUpdaterGistSyncProbe404ProvesGone(
                             accountSame, candidateIds.count,
-                            truncated, listingSucceeded)) {
+                            truncated, listingSucceeded,
+                            [strongSelf storedAccountId] != nil)) {
                         [provenDeletedIds addObject:expectedId];
                     } else if (probe == 200 &&
                                [allowedIds containsObject:expectedId] &&
@@ -8761,6 +9360,8 @@ token:token
             // entry in a new account with no warning.
             [[strongSelf defaults]
                 removeObjectForKey:kSyncGistTranslationPurgeKey];
+            [[strongSelf defaults]
+                removeObjectForKey:kSyncGistTranslationPurgedAtKey];
             [[strongSelf defaults]
                 removeObjectForKey:kSyncGistQuarantineKey];
             strongSelf->_autoSyncFailures = 0;
