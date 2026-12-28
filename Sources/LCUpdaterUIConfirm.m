@@ -903,10 +903,10 @@ static void LCUpdaterPresentConfirmSheetAttempt(
                         CGFloat height = weakSheet.preferredContentSize.height;
                         LCUpdaterLogDetentResolve(@"Confirm", height,
                             context.maximumDetentValue);
-                        if (height <= 0) {
-                            return context.maximumDetentValue * 0.5;
-                        }
-                        return MIN(height, context.maximumDetentValue);
+                        return MIN(LCUpdaterSanitizedCardHeight(
+                                       height,
+                                       context.maximumDetentValue * 0.5),
+                                   context.maximumDetentValue);
                     }];
             sheet.sheetPresentationController.detents = @[detent];
             sheet.sheetPresentationController

@@ -86,7 +86,14 @@ typedef NS_OPTIONS(NSUInteger, LCUpdaterStorageProtection) {
 /// One file considered for cleanup, reduced to what the policy
 /// needs. `bundleIdentifier`/`version` are only set for archives.
 @interface LCUpdaterStorageItem : NSObject
+/// Identity (for archive items the folded path key):
+/// grouping/protection/duplicate comparisons only.
 @property (nonatomic, copy) NSString *path;
+/// Original on-disk spelling for file-system operations;
+/// defaults to `path`. Archive items carry the folded key
+/// in `path`, so deleting/hashing through `path` failed
+/// containment on every file (Storage clean freed 0).
+@property (nonatomic, copy, nullable) NSString *fileSystemPath;
 @property (nonatomic, assign) int64_t size;
 @property (nonatomic, strong, nullable) NSDate *modifiedDate;
 @property (nonatomic, copy, nullable) NSString *bundleIdentifier;

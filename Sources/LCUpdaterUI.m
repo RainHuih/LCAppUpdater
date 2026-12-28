@@ -164,6 +164,11 @@ NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view) {
     }
     return view.safeAreaLayoutGuide.bottomAnchor;
 }
+CGFloat LCUpdaterSanitizedCardHeight(CGFloat height,
+                                     CGFloat fallback) {
+    return isfinite(height) && height > 0 && height <= 10000
+        ? height : fallback;
+}
 void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
                          CGFloat content, UIView *view) {
     LCUpdaterLog(@"CardFit %@ detent=%.0f content=%.0f "
@@ -216,19 +221,33 @@ static CGFloat LCUpdaterRowIntrinsicHeight(UIView *row,
             if (child.hidden) { continue; }
             CGFloat childHeight =
                 LCUpdaterRowIntrinsicHeight(child, width);
+            childHeight = LCUpdaterSanitizedCardHeight(
+                childHeight, 0);
             if (stack.axis ==
                 UILayoutConstraintAxisHorizontal) {
                 total = MAX(total, childHeight);
             } else {
                 if (previous) {
-                    total += [stack
+                    // No custom spacing set reads back as
+                    // UIStackViewSpacingUseDefault (FLT_MAX),
+                    // not stack.spacing: adding it made every
+                    // CardAlert/Download total FLT_MAX and the
+                    // detent clamped to full-screen (device
+                    // log CardFit detent=FLT_MAX, 2026-12-28).
+                    CGFloat spacing = [stack
                         customSpacingAfterView:previous];
+                    total += spacing ==
+                            UIStackViewSpacingUseDefault
+                        ? stack.spacing
+                        : LCUpdaterSanitizedCardHeight(
+                              spacing, stack.spacing);
                 }
                 total += childHeight;
             }
             previous = child;
         }
-        return MAX(explicit, total);
+        return LCUpdaterSanitizedCardHeight(
+            MAX(explicit, total), explicit);
     }
     if ([row isKindOfClass:[UILabel class]] ||
         [row isKindOfClass:[UITextField class]] ||
@@ -238,7 +257,8 @@ static CGFloat LCUpdaterRowIntrinsicHeight(UIView *row,
         [row isKindOfClass:[UIImageView class]]) {
         CGFloat fitting = ceil([row sizeThatFits:
             CGSizeMake(width, CGFLOAT_MAX)].height);
-        return MAX(explicit, fitting);
+        return LCUpdaterSanitizedCardHeight(
+            MAX(explicit, fitting), explicit);
     }
     // Plain container row (icon row, input card, buy row):
     // tallest subview plus its top/bottom pin constants.
@@ -264,21 +284,25 @@ static CGFloat LCUpdaterRowIntrinsicHeight(UIView *row,
             LCUpdaterRowIntrinsicHeight(sub, width));
     }
     if (total > 0) {
-        return total;
+        return LCUpdaterSanitizedCardHeight(total, explicit);
     }
     CGSize intrinsic = row.intrinsicContentSize;
     if (intrinsic.height > 0 &&
         intrinsic.height != UIViewNoIntrinsicMetric) {
-        return ceil(intrinsic.height);
+        return LCUpdaterSanitizedCardHeight(
+            ceil(intrinsic.height), explicit);
     }
-    return ceil([row systemLayoutSizeFittingSize:
-        CGSizeMake(width, UILayoutFittingCompressedSize.height)
-        withHorizontalFittingPriority:UILayoutPriorityRequired
-        verticalFittingPriority:UILayoutPriorityFittingSizeLevel]
-        .height);
+    return LCUpdaterSanitizedCardHeight(
+        ceil([row systemLayoutSizeFittingSize:
+            CGSizeMake(width, UILayoutFittingCompressedSize.height)
+            withHorizontalFittingPriority:UILayoutPriorityRequired
+            verticalFittingPriority:UILayoutPriorityFittingSizeLevel]
+            .height),
+        explicit);
 }
 CGFloat LCUpdaterStackContentHeight(UIStackView *stack, CGFloat width) {
-    return ceil(LCUpdaterRowIntrinsicHeight(stack, width));
+    return LCUpdaterSanitizedCardHeight(
+        ceil(LCUpdaterRowIntrinsicHeight(stack, width)), 0);
 }
 
 void LCUpdaterLogDetentResolve(NSString *name, CGFloat height,
@@ -759,10 +783,9 @@ static NSString *LCUpdaterFittingCacheKey(
                         ? strongSelf->_fitHeight : 0;
                     LCUpdaterLogDetentResolve(@"CardAlert", height,
                         context.maximumDetentValue);
-                    return height > 0
-                        ? MIN(height, context.maximumDetentValue)
-                        : MIN(LCScaledValue(240),
-                              context.maximumDetentValue);
+                    return MIN(LCUpdaterSanitizedCardHeight(
+                                   height, LCScaledValue(240)),
+                               context.maximumDetentValue);
                 }]];
         self.sheetPresentationController
             .selectedDetentIdentifier = @"LCUpdaterCardAlertFit";
@@ -1789,11 +1812,13 @@ void LCUpdaterPresentWaitingAlertAttempt(UIViewController *host,
                                 ? LCUpdaterCardBottomInset(
                                       weakAlert.view)
                                 : 0;
-                            return MIN(height > 0 ? height : LCScaledValue(200),
+                            return MIN(LCUpdaterSanitizedCardHeight(
+                                           height, LCScaledValue(200)),
                                        MIN(LCScaledValue(260) + safeBottom,
                                            context.maximumDetentValue));
                         }
-                        return MIN(height > 0 ? height : LCScaledValue(240),
+                        return MIN(LCUpdaterSanitizedCardHeight(
+                                       height, LCScaledValue(240)),
                                    context.maximumDetentValue);
                     }]];
             alert.sheetPresentationController
@@ -8116,13 +8141,11 @@ static void LCUpdaterPresentDownloadProgressAttemptImpl(
                         CGFloat height = weakCard.preferredContentSize.height;
                         LCUpdaterLogDetentResolve(@"Download", height,
                             context.maximumDetentValue);
-                        if (height <= 0) {
-                            return LCScaledValue(240);
-                        }
                         CGFloat safeBottom = weakCard.isViewLoaded
                             ? LCUpdaterCardBottomInset(weakCard.view)
                             : 0;
-                        return MIN(height,
+                        return MIN(LCUpdaterSanitizedCardHeight(
+                                       height, LCScaledValue(240)),
                                    MIN(LCScaledValue(320) + safeBottom,
                                        context.maximumDetentValue));
                     }];

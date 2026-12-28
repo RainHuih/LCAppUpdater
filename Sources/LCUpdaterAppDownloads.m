@@ -203,6 +203,11 @@ NSError *LCUpdaterArchiveRemovalError(NSError *rawError) {
             return LCUpdaterArchiveDeleteError(LCUpdaterAppDownloadsDeleteErrorPermissionDenied,
                                                LCLocalized(@"You do not have permission to delete this IPA file. Check its permissions and try again."),
                                                rawError);
+        case LCUpdaterArchiveDeleteFailureIdentityMismatch:
+            // Containment/identity/swap refusal, not permissions.
+            return LCUpdaterArchiveDeleteError(LCUpdaterAppDownloadsDeleteErrorFailed,
+                                               LCLocalized(@"This IPA file changed or its path no longer matches the download record, so it was not deleted. Refresh the list and try again."),
+                                               rawError);
         case LCUpdaterArchiveDeleteFailureOther:
         case LCUpdaterArchiveDeleteFailureNone:
         default: {
@@ -221,15 +226,16 @@ NSError *LCUpdaterArchiveRemovalError(NSError *rawError) {
 /// archive into two identities and exempt/scan lookups
 /// missed designated backups (route-A part2 M2). Every
 /// producer and consumer of archive path keys goes
-/// through here, so the folded form is consistent; on
-/// the case-insensitive archive volume it also still
-/// opens the same file where a key is used as a path.
+/// through here, so the folded form is consistent. A key
+/// is identity only, never a file-system path: containment
+/// matching is case-sensitive and the archive directory
+/// has uppercase components, so key-as-path failed every
+/// contained check/delete (manual delete, Clear All,
+/// prune, Storage clean; Hui 2026-12-28). File-system
+/// operations take the original spelling, or resolve a
+/// stored key via LCUpdaterResolveContainedPathForIdentityKey.
 NSString *LCUpdaterArchivePathKey(NSString *path) {
-    return path.length
-        ? path.stringByStandardizingPath
-              .precomposedStringWithCanonicalMapping
-              .lowercaseString
-        : @"";
+    return LCUpdaterArchivePathIdentityKey(path);
 }
 
 NSString *LCUpdaterArchiveFileNameKey(NSString *fileName) {
@@ -986,8 +992,10 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
             continue;
         }
         NSString *path = LCUpdaterArchivePathKey(key);
-        if (!LCUpdaterPathIsContainedInDirectory(
-                path, archiveDir, YES)) {
+        // Stored keys are folded identity; containment takes
+        // the resolved on-disk spelling.
+        if (!LCUpdaterResolveContainedPathForIdentityKey(
+                path, archiveDir)) {
             continue;
         }
         NSDate *expiry = [NSDate dateWithTimeIntervalSince1970:
@@ -1212,8 +1220,8 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     for (NSString *path in
          _inFlightExemptionExpiries.allKeys) {
         NSDate *expiry = _inFlightExemptionExpiries[path];
-        if (!LCUpdaterPathIsContainedInDirectory(
-                path, archiveDir, YES)) {
+        if (!LCUpdaterResolveContainedPathForIdentityKey(
+                path, archiveDir)) {
             [self removeInFlightExemptionForPath:path];
             continue;
         }
@@ -1305,12 +1313,14 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
     for (LCUpdaterArchivedIPA *item in archives) {
         NSString *effectiveBundle =
             LCUpdaterEffectiveBundleForArchivedIPA(item);
-        [entries addObject:
+        LCUpdaterArchivePlanEntry *entry =
             [LCUpdaterArchivePlanEntry
                 entryWithPath:LCUpdaterArchivePathKey(item.filePath)
                      groupKey:effectiveBundle.length
                          ? effectiveBundle : item.appName
-                         size:item.size]];
+                         size:item.size];
+        entry.fileSystemPath = item.filePath;
+        [entries addObject:entry];
     }
     return LCUpdaterPlanArchivePruning(
                entries, keep, LCUpdaterAppArchiveMaxBytes,
@@ -1392,8 +1402,11 @@ static NSDictionary *LCUpdaterArchiveFileFingerprint(NSString *path);
                                   error:(nullable NSError *)error {
     NSString *key = LCUpdaterArchivePathKey(path);
     if (!key.length) return;
+    NSString *fsPath =
+        LCUpdaterResolveContainedPathForIdentityKey(
+            key, [self archiveDirectory]);
     [self setBackupDeletePending:YES
-                     forFileName:key.lastPathComponent];
+                     forFileName:(fsPath ?: path).lastPathComponent];
     NSUInteger attempts = MIN(
         _pruneRetryAttempts[key].unsignedIntegerValue + 1, 20);
     _pruneRetryAttempts[key] = @(attempts);
@@ -1642,8 +1655,11 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
         if (!handoff.fileFingerprint.count) {
             continue;
         }
-        NSDictionary *fingerprint =
-            LCUpdaterArchiveFileFingerprint(path);
+        NSString *fsPath =
+            LCUpdaterResolveContainedPathForIdentityKey(
+                path, archiveDir);
+        NSDictionary *fingerprint = fsPath
+            ? LCUpdaterArchiveFileFingerprint(fsPath) : nil;
         if (fingerprint &&
             !LCUpdaterIndexEntryFingerprintMatches(
                 handoff.fileFingerprint, fingerprint) &&
@@ -1716,8 +1732,38 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
                 return NO;
             }
             NSError *rawError = nil;
-            if (LCUpdaterRemoveContainedRegularFile(
-                    key, [self archiveDirectory], &rawError) ||
+            NSString *fsPath =
+                LCUpdaterPathIsContainedInDirectory(
+                    path.stringByStandardizingPath,
+                    [self archiveDirectory], YES)
+                ? path.stringByStandardizingPath
+                : LCUpdaterResolveContainedPathForIdentityKey(
+                      key, [self archiveDirectory]);
+            if (!fsPath) {
+                // No contained spelling: truly missing cleans
+                // up below; present-but-unsafe (symlink,
+                // identity mismatch) must not silently
+                // succeed and drop the index over a live file.
+                struct stat presentStat;
+                if (lstat(path.stringByStandardizingPath
+                              .fileSystemRepresentation,
+                          &presentStat) == 0) {
+                    rawError = [NSError
+                        errorWithDomain:NSPOSIXErrorDomain
+                                   code:EPERM userInfo:nil];
+                    [self recordPruneDeleteFailureForPath:key
+                                                    error:rawError];
+                    LCUpdaterLog(
+                        @"Pre-update backup delete refused "
+                        @"(containment identity mismatch): %@",
+                        fileName);
+                    return NO;
+                }
+            }
+            if ((fsPath &&
+                 LCUpdaterRemoveContainedRegularFile(
+                    fsPath, [self archiveDirectory], &rawError)) ||
+                !fsPath ||
                 LCUpdaterClassifyArchiveDeleteError(rawError) ==
                     LCUpdaterArchiveDeleteFailureNotFound) {
                 [self removeArchiveIndexForFileName:fileName];
@@ -1793,7 +1839,9 @@ static BOOL LCUpdaterIndexEntryFingerprintMatches(
         LCUpdaterBackupDesignationsPending(records, now);
     LCUpdaterStaleBackupIndexAction action =
         LCUpdaterStaleBackupIndexActionFor(
-            LCUpdaterPathIsContainedInDirectory(key, archiveDir, YES),
+            LCUpdaterPathIsContainedInDirectory(
+                destinationPath.stringByStandardizingPath,
+                archiveDir, YES),
             pending);
     if (action == LCUpdaterStaleBackupIndexProtect) {
         return YES;
@@ -3120,8 +3168,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 // pruning applies again. Without this the
                 // backup was stranded in Downloads forever.
                 [self reevaluateBackupRetentionForFileName:
-                          key.lastPathComponent
-                                                      path:key];
+                          path.lastPathComponent
+                                                      path:path];
             }
             [self postChangeNotification];
         }
@@ -3359,7 +3407,9 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // identity so strict matching can confirm this install
         // (and release its backup) instead of stranding both.
         if (!handoff.declaredVersion.length) {
-            LCUpdaterIPAInfo *info = LCUpdaterReadIPAInfo(key);
+            LCUpdaterIPAInfo *info = LCUpdaterReadIPAInfo(
+                LCUpdaterResolveContainedPathForIdentityKey(
+                    key, archiveDir) ?: key);
             if (info.version.length) {
                 handoff.declaredVersion = targetVersion;
                 handoff.declaredBuild = targetBuild;
@@ -3575,10 +3625,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // flow: if this install fails, the archive stays for
         // retry/rollback; confirmation re-records the flag.
         [self setBackupDeletePending:NO
-                         forFileName:key.lastPathComponent];
+                         forFileName:path.lastPathComponent];
         handoff.fileFingerprint =
-            LCUpdaterArchiveFileFingerprint(key);
-        LCUpdaterIPAInfo *info = LCUpdaterReadIPAInfo(key);
+            LCUpdaterArchiveFileFingerprint(
+                path.stringByStandardizingPath);
+        LCUpdaterIPAInfo *info = LCUpdaterReadIPAInfo(
+            path.stringByStandardizingPath);
         if (info.version.length) {
             handoff.targetVersion = info.version;
             handoff.targetBuild = info.buildVersion;
@@ -4515,7 +4567,12 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         // only the file exemption ends at finish/completion.
         BOOL aliasRecordPending =
             [self aliasRecordPendingForHandoff:handoff atDate:now];
-        if (!LCUpdaterPathIsContainedInDirectory(path, archiveDir, YES)) {
+        // `path` is the folded identity key; every
+        // file-system use below takes the resolved spelling.
+        NSString *fsPath =
+            LCUpdaterResolveContainedPathForIdentityKey(
+                path, archiveDir);
+        if (!fsPath) {
             if (aliasRecordPending) {
                 // Archive gone (finished keep-0 delete, manual
                 // delete) but the alias recording is still
@@ -4878,7 +4935,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (handoff.fileFingerprint.count &&
             !LCUpdaterIndexEntryFingerprintMatches(
                 handoff.fileFingerprint,
-                LCUpdaterArchiveFileFingerprint(path))) {
+                LCUpdaterArchiveFileFingerprint(fsPath))) {
             if (!aliasRecordPending) {
                 [_handoffs removeObjectForKey:path];
             }
@@ -4902,7 +4959,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
         if (!confirmPinned) {
             handoff.lastDeleteAttempt = now;
             removed = LCUpdaterRemoveContainedRegularFile(
-                path, archiveDir, &rawError);
+                fsPath, archiveDir, &rawError);
         }
         [_cacheLock unlock];
         if (confirmPinned) {
@@ -5056,7 +5113,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     // later round retries, instead of burning
                     // forVersion=nil + actualTarget=YES.
                     LCUpdaterIPAInfo *info =
-                        LCUpdaterReadIPAInfo(updatePath);
+                        LCUpdaterReadIPAInfo(
+                            [archiveDir
+                                stringByAppendingPathComponent:
+                                    record.updateFile]);
                     if (LCUpdaterBackupDesignationMigrateLegacyTarget(
                             record, info.version,
                             info.buildVersion) &&
@@ -5175,6 +5235,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                 if (keep == 0 && afterRemoval.count == 0) {
                     NSString *backupPath =
                         LCUpdaterArchivePathKey(item.filePath);
+                    NSString *backupFSPath = item.filePath;
                     // Cross-protection: this file may itself be
                     // a pending rollback/install handoff target.
                     // Deleting it on backup confirmation while
@@ -5199,7 +5260,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
                     } else {
                         NSError *rawError = nil;
                         if (LCUpdaterRemoveContainedRegularFile(
-                                backupPath, archiveDir, &rawError)) {
+                                backupFSPath, archiveDir, &rawError)) {
                             [self removeArchiveIndexForFileName:
                                 item.fileName];
                             if (![self aliasRecordPendingForHandoff:
@@ -5294,7 +5355,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     for (LCUpdaterArchivedIPA *item in
          (keep == 0 ? deletePendingBackups : @[])) {
         if (![self reevaluateBackupRetentionForFileName:item.fileName
-                                                    path:LCUpdaterArchivePathKey(item.filePath)]) {
+                                                    path:item.filePath]) {
             NSDictionary *entry =
                 [self.archiveStore indexEntryForFileName:item.fileName];
             NSString *key = LCUpdaterArchivePathKey(item.filePath);
@@ -5391,8 +5452,8 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
             // already deleted) polls at marker cadence.
             handoffPending = YES;
             if (!handoff.installInProgress &&
-                LCUpdaterPathIsContainedInDirectory(
-                    handoff.path, archiveDir, YES) &&
+                LCUpdaterResolveContainedPathForIdentityKey(
+                    handoff.path, archiveDir) &&
                 (!handoff.lastDeleteAttempt ||
                  [now timeIntervalSinceDate:
                       handoff.lastDeleteAttempt] >=

@@ -304,6 +304,14 @@ void LCUpdaterLogDetentResolve(NSString *name, CGFloat height, CGFloat maximum);
 /// bottom; older sheets reach the screen bottom and keep the
 /// safe-area inset.
 CGFloat LCUpdaterCardBottomInset(UIView *view);
+/// Detent-height defense: a measured height that is
+/// non-finite, non-positive or absurd (>10000, e.g. the
+/// FLT_MAX UIStackViewSpacingUseDefault sentinel leaking
+/// into a total) falls back instead of clamping to the
+/// maximum detent (full-screen card). Legit long content
+/// still clamps to the maximum at the resolver.
+CGFloat LCUpdaterSanitizedCardHeight(CGFloat height,
+                                    CGFloat fallback);
 NSLayoutYAxisAnchor *LCUpdaterCardBottomAnchor(UIView *view);
 void LCUpdaterLogCardFit(NSString *name, CGFloat detent,
                          CGFloat content, UIView *view);

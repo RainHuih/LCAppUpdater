@@ -423,6 +423,7 @@ int main(void) {
     NSError *ebusy = [NSError errorWithDomain:NSPOSIXErrorDomain code:EBUSY userInfo:nil];
     NSError *eacces = [NSError errorWithDomain:NSPOSIXErrorDomain code:EACCES userInfo:nil];
     NSError *erofs = [NSError errorWithDomain:NSPOSIXErrorDomain code:EROFS userInfo:nil];
+    NSError *eperm = [NSError errorWithDomain:NSPOSIXErrorDomain code:EPERM userInfo:nil];
     NSError *cocoaMissing = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil];
     NSError *cocoaPermission = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileWriteNoPermissionError userInfo:nil];
     NSError *cocoaLocked = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileLockingError userInfo:nil];
@@ -435,6 +436,7 @@ int main(void) {
         { ebusy, LCUpdaterArchiveDeleteFailureBusy, @"EBUSY is busy" },
         { eacces, LCUpdaterArchiveDeleteFailurePermissionDenied, @"EACCES is permission denied" },
         { erofs, LCUpdaterArchiveDeleteFailurePermissionDenied, @"EROFS is permission denied" },
+        { eperm, LCUpdaterArchiveDeleteFailureIdentityMismatch, @"EPERM is identity mismatch, not permission" },
         { cocoaMissing, LCUpdaterArchiveDeleteFailureNotFound, @"Cocoa missing-file error is not-found" },
         { cocoaPermission, LCUpdaterArchiveDeleteFailurePermissionDenied, @"Cocoa permission error is permission denied" },
         { cocoaLocked, LCUpdaterArchiveDeleteFailureBusy, @"Cocoa locking error is busy" },
@@ -508,6 +510,59 @@ int main(void) {
     failures += LCExpect(removedRegular && !removedMissing &&
                          LCUpdaterClassifyArchiveDeleteError(removeError) == LCUpdaterArchiveDeleteFailureNotFound,
                          @"archive removal deletes a regular file and reports missing retries as ENOENT");
+
+    // Regression (Hui 2026-12-28): the folded identity key
+    // used as a file-system path. Uppercase archive dir +
+    // mixed-case file name: containment of the key fails
+    // (case-sensitive prefix) and must classify as identity
+    // mismatch, never not-found/permission; resolving the
+    // key back to the on-disk spelling deletes for real.
+    NSString *mixedArchive = [archiveRoot
+        stringByAppendingPathComponent:@"Origin_MixedCase_1.0.ipa"];
+    LCWriteText(mixedArchive, @"mixed-ipa");
+    NSString *mixedKey = LCUpdaterArchivePathIdentityKey(mixedArchive);
+    NSError *containedError = nil;
+    BOOL keyContained = LCUpdaterPathIsContainedInDirectoryWithError(
+        mixedKey, archiveRoot, YES, &containedError);
+    failures += LCExpect(!keyContained &&
+                         LCUpdaterClassifyArchiveDeleteError(containedError) ==
+                             LCUpdaterArchiveDeleteFailureIdentityMismatch &&
+                         [fm fileExistsAtPath:mixedArchive],
+                         @"folded identity key is not contained and classifies as identity mismatch");
+    NSString *resolvedMixed =
+        LCUpdaterResolveContainedPathForIdentityKey(mixedKey, archiveRoot);
+    failures += LCExpect([resolvedMixed isEqualToString:
+                              mixedArchive.stringByStandardizingPath] &&
+                         LCUpdaterResolveContainedPathForIdentityKey(
+                             LCUpdaterArchivePathIdentityKey(
+                                 [archiveRoot stringByAppendingPathComponent:
+                                     @"NoSuchFile.ipa"]),
+                             archiveRoot) == nil &&
+                         LCUpdaterResolveContainedPathForIdentityKey(
+                             LCUpdaterArchivePathIdentityKey(outsideSentinel),
+                             archiveRoot) == nil,
+                         @"identity key resolves to on-disk spelling; missing/outside keys resolve nil");
+    // A handoff record persisted with the folded key as its
+    // path (pre-fix builds) still restores, resolved.
+    NSDictionary *keyRecord = @{
+        @"path": mixedKey,
+        @"bundleIdentifier": @"app.example",
+        @"handoffDate": @1000,
+        @"completed": @YES,
+    };
+    NSString *keyParsedPath = nil;
+    BOOL keyParsed = LCUpdaterParseInstallHandoffRecord(
+        keyRecord, archiveRoot, &keyParsedPath, NULL, NULL);
+    failures += LCExpect(keyParsed &&
+                         [keyParsedPath isEqualToString:
+                              mixedArchive.stringByStandardizingPath],
+                         @"handoff record persisted as identity key restores resolved");
+    removeError = nil;
+    failures += LCExpect(
+        LCUpdaterRemoveContainedRegularFile(resolvedMixed, archiveRoot,
+                                            &removeError) &&
+            ![fm fileExistsAtPath:mixedArchive],
+        @"resolved identity-key path deletes the mixed-case archive");
 
     NSDictionary *validRecord = @{
         @"path": nestedArchive,

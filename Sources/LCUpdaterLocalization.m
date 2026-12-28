@@ -1171,6 +1171,7 @@ static NSDictionary<NSString *, NSString *> *LCUpdaterChineseStrings(void) {
             // and entry mode.
             @"Unable to Delete IPA": @"无法删除 IPA",
             @"You do not have permission to delete this IPA file. Check its permissions and try again.": @"没有权限删除该 IPA 文件。请检查文件权限后重试。",
+            @"This IPA file changed or its path no longer matches the download record, so it was not deleted. Refresh the list and try again.": @"该 IPA 文件已变化，或其路径与下载记录不再匹配，因此未删除。请刷新列表后重试。",
 
         // ============================================================
         // MARK: - Errors

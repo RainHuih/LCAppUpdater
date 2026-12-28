@@ -598,10 +598,9 @@ static void LCUpdaterPresentUnlockCardAttempt(UIViewController *host,
                         CGFloat height = weakCard.preferredContentSize.height;
                         LCUpdaterLogDetentResolve(@"Unlock", height,
                             context.maximumDetentValue);
-                        if (height <= 0) {
-                            return MIN(LCScaledValue(480), context.maximumDetentValue);
-                        }
-                        return MIN(height, context.maximumDetentValue);
+                        return MIN(LCUpdaterSanitizedCardHeight(
+                                       height, LCScaledValue(480)),
+                                   context.maximumDetentValue);
                     }];
             card.sheetPresentationController.detents = @[detent];
             card.sheetPresentationController

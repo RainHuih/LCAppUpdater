@@ -13,6 +13,7 @@
                   protection:(LCUpdaterStorageProtection)protection {
     LCUpdaterStorageItem *item = [[LCUpdaterStorageItem alloc] init];
     item.path = path ?: @"";
+    item.fileSystemPath = path ?: @"";
     item.size = size;
     item.modifiedDate = modifiedDate;
     item.bundleIdentifier = bundleIdentifier;
@@ -131,6 +132,7 @@ static NSArray<LCUpdaterStorageItem *> *LCUpdaterStorageDedupedItems(
             bundleIdentifier:existing.bundleIdentifier
                      version:existing.version
                   protection:existing.protection];
+            copy.fileSystemPath = existing.fileSystemPath;
             copy.buildVersion = existing.buildVersion;
             copy.sha256 = existing.sha256;
             copy.inode = existing.inode;

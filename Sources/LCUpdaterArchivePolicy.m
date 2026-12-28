@@ -503,9 +503,12 @@ static int LCUpdaterOpenContainedParent(NSString *path,
     return parentFd;
 }
 
-BOOL LCUpdaterPathIsContainedInDirectory(NSString *path,
-                                         NSString *rootDirectory,
-                                         BOOL requireRegularFile) {
+BOOL LCUpdaterPathIsContainedInDirectoryWithError(
+        NSString *path, NSString *rootDirectory,
+        BOOL requireRegularFile, NSError **error) {
+    if (error) {
+        *error = nil;
+    }
     NSString *leaf = nil;
     struct stat leafStat;
     memset(&leafStat, 0, sizeof(leafStat));
@@ -513,10 +516,75 @@ BOOL LCUpdaterPathIsContainedInDirectory(NSString *path,
                                                 requireRegularFile,
                                                 &leaf, &leafStat);
     if (parentFd < 0) {
+        LCUpdaterSetPOSIXError(error, errno);
         return NO;
     }
     close(parentFd);
     return YES;
+}
+
+BOOL LCUpdaterPathIsContainedInDirectory(NSString *path,
+                                         NSString *rootDirectory,
+                                         BOOL requireRegularFile) {
+    return LCUpdaterPathIsContainedInDirectoryWithError(
+        path, rootDirectory, requireRegularFile, nil);
+}
+
+NSString *LCUpdaterArchivePathIdentityKey(NSString *path) {
+    return [path isKindOfClass:[NSString class]] && path.length
+        ? path.stringByStandardizingPath
+              .precomposedStringWithCanonicalMapping
+              .lowercaseString
+        : @"";
+}
+
+NSString *LCUpdaterResolveContainedPathForIdentityKey(
+        NSString *identityKey, NSString *rootDirectory) {
+    if (![identityKey isKindOfClass:[NSString class]] ||
+        ![rootDirectory isKindOfClass:[NSString class]] ||
+        !identityKey.length || !rootDirectory.length) {
+        return nil;
+    }
+    NSString *key = LCUpdaterArchivePathIdentityKey(identityKey);
+    NSString *rootKey = LCUpdaterArchivePathIdentityKey(rootDirectory);
+    NSString *prefix = [rootKey stringByAppendingString:@"/"];
+    if (![key hasPrefix:prefix]) {
+        return nil;
+    }
+    NSString *relative = [key substringFromIndex:prefix.length];
+    NSArray<NSString *> *components =
+        [relative componentsSeparatedByString:@"/"];
+    if (!components.count) {
+        return nil;
+    }
+    // Walk the listing component by component: the key's
+    // spelling is folded, so only the directory itself can
+    // say how the entry is actually spelled. A component
+    // with no folded match means the named file is not
+    // there (missing, or never under this root).
+    NSString *current = rootDirectory.stringByStandardizingPath;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *component in components) {
+        if (!LCUpdaterPathComponentIsSafe(component)) {
+            return nil;
+        }
+        NSString *match = nil;
+        for (NSString *name in
+             [fm contentsOfDirectoryAtPath:current error:nil] ?: @[]) {
+            if ([LCUpdaterArchivePathIdentityKey(name)
+                    isEqualToString:component]) {
+                match = name;
+                break;
+            }
+        }
+        if (!match) {
+            return nil;
+        }
+        current = [current stringByAppendingPathComponent:match];
+    }
+    return LCUpdaterPathIsContainedInDirectory(
+               current, rootDirectory, YES)
+        ? current : nil;
 }
 
 /// Park a quarantined file under a visible recovered name
@@ -1503,6 +1571,7 @@ BOOL LCUpdaterFileLooksLikeIPAArchive(NSString *path) {
                          size:(int64_t)size {
     LCUpdaterArchivePlanEntry *entry = [[LCUpdaterArchivePlanEntry alloc] init];
     entry.path = path ?: @"";
+    entry.fileSystemPath = path ?: @"";
     entry.groupKey = groupKey ?: @"";
     entry.size = size;
     return entry;
@@ -1526,14 +1595,7 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
     // real archives early. Dedupe first (newest occurrence
     // wins, size takes the max), then group and total.
     NSString *(^pathKey)(NSString *) = ^NSString *(NSString *path) {
-        // NFC + lowercase, matching LCUpdaterArchivePathKey:
-        // case-only or NFC/NFD spelling differences name the
-        // same file on the archive volume (part2 M2).
-        return path.length
-            ? path.stringByStandardizingPath
-                  .precomposedStringWithCanonicalMapping
-                  .lowercaseString
-            : @"";
+        return LCUpdaterArchivePathIdentityKey(path);
     };
     NSMutableSet<NSString *> *protectedKeys = [NSMutableSet set];
     for (id path in protectedPaths ?: [NSSet set]) {
@@ -1566,6 +1628,7 @@ NSArray<LCUpdaterArchivePlanEntry *> *LCUpdaterPlanArchivePruning(
                                  size:entry.size];
                 // The merged entry deletes the existing
                 // path, so it carries that scan identity.
+                merged.fileSystemPath = existing.fileSystemPath;
                 merged.fileInode = existing.fileInode;
                 merged.fileMtimeSec = existing.fileMtimeSec;
                 merged.fileMtimeNsec = existing.fileMtimeNsec;
@@ -2018,9 +2081,20 @@ BOOL LCUpdaterParseInstallHandoffRecordEx2(
         return NO;
     }
     NSString *path = [(NSString *)rawPath stringByStandardizingPath];
-    if (![path isAbsolutePath] ||
-        !LCUpdaterPathIsContainedInDirectory(path, archiveDirectory, YES)) {
+    if (![path isAbsolutePath]) {
         return NO;
+    }
+    if (!LCUpdaterPathIsContainedInDirectory(path, archiveDirectory, YES)) {
+        // Records persisted by builds that stored the folded
+        // identity key as the path: resolve it back to the
+        // on-disk spelling instead of dropping every handoff
+        // at relaunch (containment prefix is case-sensitive,
+        // the key is all-lowercase).
+        path = LCUpdaterResolveContainedPathForIdentityKey(
+            path, archiveDirectory);
+        if (!path) {
+            return NO;
+        }
     }
 
     id rawTimestamp = dict[@"handoffDate"];
@@ -3125,8 +3199,12 @@ LCUpdaterArchiveDeleteFailure LCUpdaterClassifyArchiveDeleteError(NSError *error
                 case ETXTBSY:
 #endif
                     return LCUpdaterArchiveDeleteFailureBusy;
-                case EACCES:
                 case EPERM:
+                    // Internal containment/identity/swap code
+                    // (see the enum): never a permissions
+                    // problem the user can fix.
+                    return LCUpdaterArchiveDeleteFailureIdentityMismatch;
+                case EACCES:
                 case EROFS:
                     return LCUpdaterArchiveDeleteFailurePermissionDenied;
                 default:

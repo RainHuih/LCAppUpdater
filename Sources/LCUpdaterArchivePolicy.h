@@ -54,6 +54,42 @@ FOUNDATION_EXPORT BOOL LCUpdaterPathIsContainedInDirectory(
     NSString * _Nullable rootDirectory,
     BOOL requireRegularFile);
 
+/// As above, reporting the POSIX reason (ENOENT = truly
+/// missing; EPERM = containment/identity mismatch, e.g. a
+/// folded identity key passed where a file-system path was
+/// required; ELOOP = symlink). Callers must not read every
+/// NO as "already gone".
+FOUNDATION_EXPORT BOOL LCUpdaterPathIsContainedInDirectoryWithError(
+    NSString * _Nullable path,
+    NSString * _Nullable rootDirectory,
+    BOOL requireRegularFile,
+    NSError * _Nullable * _Nullable error);
+
+/// Archive path IDENTITY key: standardized, NFC, lowercased.
+/// Identity only — never a file-system path. The archive
+/// directory contains uppercase components
+/// (Documents/LCAppUpdaterDownloads), so a key fails the
+/// case-sensitive containment prefix match and, on a
+/// case-sensitive volume, names a different (or no) file.
+/// Every file-system operation takes the original spelling;
+/// a stored key is turned back into one only through
+/// LCUpdaterResolveContainedPathForIdentityKey below.
+FOUNDATION_EXPORT NSString *LCUpdaterArchivePathIdentityKey(
+    NSString * _Nullable path);
+
+/// Resolve a stored identity key to the actual on-disk
+/// spelling of the contained file it names, by matching
+/// each component below `rootDirectory` case/NFC-folded
+/// against the directory listing. Returns nil when the key
+/// does not name a file under the root (truly missing, or
+/// an identity that never belonged there) — the two are
+/// distinguished from a present file by the caller having
+/// an original path to cross-check.
+FOUNDATION_EXPORT NSString * _Nullable
+LCUpdaterResolveContainedPathForIdentityKey(
+    NSString * _Nullable identityKey,
+    NSString * _Nullable rootDirectory);
+
 /// Remove a regular file strictly contained in `rootDirectory` using a
 /// component-wise, no-symlink directory-fd walk followed by unlinkat.
 /// Symlinks, non-regular entries and paths outside the root fail closed;
@@ -141,7 +177,11 @@ FOUNDATION_EXPORT void LCUpdaterParseArchiveFileName(NSString * _Nullable fileNa
 
 /// One archive entry, newest-first, fed to the pruning planner.
 @interface LCUpdaterArchivePlanEntry : NSObject
+/// Identity key (folded): grouping/protection comparisons.
 @property (nonatomic, copy) NSString *path;
+/// Original on-disk spelling for file-system operations;
+/// defaults to `path` for entries built from a real path.
+@property (nonatomic, copy, nullable) NSString *fileSystemPath;
 @property (nonatomic, copy) NSString *groupKey;
 @property (nonatomic, assign) int64_t size;
 /// Scan-time identity the delete must bind to (see
@@ -729,7 +769,14 @@ typedef NS_ENUM(NSInteger, LCUpdaterArchiveDeleteFailure) {
     LCUpdaterArchiveDeleteFailureNotFound,
     LCUpdaterArchiveDeleteFailureBusy,
     LCUpdaterArchiveDeleteFailurePermissionDenied,
-    LCUpdaterArchiveDeleteFailureOther
+    LCUpdaterArchiveDeleteFailureOther,
+    /// Internal EPERM: containment/identity mismatch (folded
+    /// key used as a path, symlink, swapped/changed file,
+    /// unknown inode) — NOT a permission problem. Reporting
+    /// it as PermissionDenied sent users to check file
+    /// permissions for a path-identity bug (Clear All,
+    /// Hui 2026-12-28).
+    LCUpdaterArchiveDeleteFailureIdentityMismatch
 };
 
 /// Classify an NSFileManager deletion error, including wrapped POSIX errors.

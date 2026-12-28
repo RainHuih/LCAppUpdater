@@ -9614,9 +9614,9 @@ static UIView *LCMakeTweakSummaryHeader(CGFloat width,
                         ? strongSelf->_fitHeight : 0;
                     LCUpdaterLogDetentResolve(@"SourceEditor",
                         height, context.maximumDetentValue);
-                    return height > 0
-                        ? MIN(height, context.maximumDetentValue)
-                        : LCScaledValue(320);
+                    return MIN(LCUpdaterSanitizedCardHeight(
+                                   height, LCScaledValue(320)),
+                               context.maximumDetentValue);
                 }]];
         sheet.selectedDetentIdentifier = @"LCUpdaterSourceFit";
     } else {
