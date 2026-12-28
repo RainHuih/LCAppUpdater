@@ -656,7 +656,9 @@ int main(void) {
         CHECK(LCUpdaterTranslationFailureShouldTripBreaker(
                   @"HTTP 400: bad request shape", YES) &&
               !LCUpdaterTranslationFailureShouldTripBreaker(
-                  @"HTTP 400: bad request shape", NO) &&
+                  @"HTTP 400: parameter rejected", NO) &&
+              LCUpdaterTranslationFailureShouldTripBreaker(
+                  @"HTTP 400: parameter rejected", YES) &&
               !LCUpdaterTranslationFailureShouldTripBreaker(
                   @"weird gateway rejection", YES) &&
               !LCUpdaterTranslationFailureShouldTripBreaker(

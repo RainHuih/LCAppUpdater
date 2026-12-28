@@ -1024,7 +1024,20 @@ static NSArray<NSString *> *LCDiagnosticsSecretSpellings(
             [spellings addObject:hexUpper];
         }
     }
-    return [spellings allObjects];
+    // Longest first: an unpadded base64 spelling is a
+    // prefix of the padded one, and replacing it first
+    // would leave the padding behind. Set order is
+    // unspecified, so sort explicitly.
+    return [[spellings allObjects]
+        sortedArrayUsingComparator:^NSComparisonResult(
+            NSString *a, NSString *b) {
+            if (a.length != b.length) {
+                return a.length > b.length
+                           ? NSOrderedAscending
+                           : NSOrderedDescending;
+            }
+            return [a compare:b];
+        }];
 }
 
 NSString *LCUpdaterDiagnosticsScrubbedTextWithSecrets(
