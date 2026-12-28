@@ -175,6 +175,25 @@ static BOOL LCDescriptionExceedsCollapsedLines(
     }
     return self;
 }
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    // Multiline label intrinsic height is computed at
+    // preferredMaxLayoutWidth, not at the width
+    // constraint: without this the expanded (0-line)
+    // notes label can report its collapsed height and
+    // the row never grows (ExpandDiag 2026-12-28:
+    // toggle+reload executed, visual height unchanged).
+    CGFloat width = _notesLabel.bounds.size.width;
+    if (width > 1.0 &&
+        fabs(_notesLabel.preferredMaxLayoutWidth - width) > 0.5) {
+        _notesLabel.preferredMaxLayoutWidth = width;
+    }
+    CGFloat metaWidth = _metaLabel.bounds.size.width;
+    if (metaWidth > 1.0 &&
+        fabs(_metaLabel.preferredMaxLayoutWidth - metaWidth) > 0.5) {
+        _metaLabel.preferredMaxLayoutWidth = metaWidth;
+    }
+}
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
     [super traitCollectionDidChange:previousTraitCollection];
     // Beta badge: re-derive font + pill radius at the new
@@ -3586,9 +3605,30 @@ typedef struct {
 /// same stamp; AutomaticDimension otherwise (and
 /// willDisplay records it). Self-sizing every row on
 /// every reload was the scroll/reload measurement churn.
+/// Expanded version rows bypass the height cache
+/// entirely: willDisplay during the animated reloadRows
+/// records the pre-animation (collapsed) bounds under
+/// the post-toggle stamp, and every later height query
+/// then returns that collapsed height — toggle and
+/// reload execute, the row never grows (ExpandDiag
+/// 2026-12-28). Expanded rows are few; self-size them.
+- (BOOL)isExpandedVersionIndexPath:(NSIndexPath *)indexPath {
+    if ([self sectionKindAtIndex:indexPath.section] !=
+            LCUpdaterVersionsSectionVersions ||
+        _versions.count == 0) {
+        return NO;
+    }
+    NSInteger versionIndex =
+        [self versionIndexForDisplayRow:indexPath.row];
+    return versionIndex >= 0 &&
+        [_expandedRows containsObject:@(versionIndex)];
+}
 - (CGFloat)tableView:(UITableView *)tableView
     heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
+    if ([self isExpandedVersionIndexPath:indexPath]) {
+        return UITableViewAutomaticDimension;
+    }
     NSNumber *cached = [self cachedHeightForIndexPath:indexPath];
     return cached ? cached.doubleValue
                   : UITableViewAutomaticDimension;
@@ -3599,6 +3639,23 @@ typedef struct {
     (void)tableView;
     CGFloat height = cell.bounds.size.height;
     if (height < 1.0) {
+        return;
+    }
+    if ([self sectionKindAtIndex:indexPath.section] ==
+            LCUpdaterVersionsSectionVersions) {
+        LCUpdaterLog(@"ExpandDiag willDisplay section=%ld "
+                     @"row=%ld height=%.1f expanded=%d anim=%d",
+                     (long)indexPath.section, (long)indexPath.row,
+                     height,
+                     [self isExpandedVersionIndexPath:indexPath],
+                     _rowAnimationInFlight);
+    }
+    // Never record a height mid row-animation (bounds are
+    // the pre-animation height) or for an expanded row
+    // (bypasses the cache; a recorded collapsed height
+    // would poison the collapse direction too).
+    if (_rowAnimationInFlight ||
+        [self isExpandedVersionIndexPath:indexPath]) {
         return;
     }
     uint64_t stamp = [self rowHeightStampHash];
@@ -3621,6 +3678,9 @@ typedef struct {
 - (CGFloat)tableView:(UITableView *)tableView
     estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
     (void)tableView;
+    if ([self isExpandedVersionIndexPath:indexPath]) {
+        return LCScaledValue(320);
+    }
     NSNumber *cached = [self cachedHeightForIndexPath:indexPath];
     if (cached) {
         return cached.doubleValue;
@@ -4210,6 +4270,14 @@ typedef struct {
     // is approximated by length so short notes show no expand button.
     [cell setNotesExpanded:expanded
                    hasMore:previewTruncated || notesText.length > 180];
+    if (expanded) {
+        LCUpdaterLog(@"ExpandDiag configure row=%ld "
+                     @"notesLen=%lu renderedLen=%lu lines=%ld",
+                     (long)versionIndex,
+                     (unsigned long)notesText.length,
+                     (unsigned long)notes.length,
+                     (long)cell.notesLabel.numberOfLines);
+    }
     __weak typeof(self) weakSelfForExpand = self;
     NSInteger expandRow = versionIndex;
     cell.expandHandler = ^{
@@ -4670,9 +4738,45 @@ typedef struct {
     } else {
         [_expandedRows addObject:key];
     }
-    LCUpdaterLog(@"ExpandDiag toggle row=%ld %d->%d",
-                 (long)versionIndex, wasExpanded, !wasExpanded);
+    NSInteger section = [self versionsSectionIndex];
+    CGFloat heightBefore = 0;
+    if (section >= 0 && self.isViewLoaded) {
+        NSInteger displayRow = versionIndex;
+        if ([self versionsCollapsed]) {
+            displayRow = (NSInteger)[[self collapsedVersionIndexes]
+                indexOfObject:@(versionIndex)];
+        }
+        if (displayRow != NSNotFound && displayRow >= 0) {
+            heightBefore = [self.tableView
+                rectForRowAtIndexPath:
+                    [NSIndexPath indexPathForRow:displayRow
+                                       inSection:section]]
+                .size.height;
+        }
+    }
+    LCUpdaterLog(@"ExpandDiag toggle row=%ld %d->%d "
+                 @"heightBefore=%.1f",
+                 (long)versionIndex, wasExpanded, !wasExpanded,
+                 heightBefore);
     [self reloadVersionRow:versionIndex animated:YES];
+    if (section >= 0 && self.isViewLoaded) {
+        NSInteger displayRow = versionIndex;
+        if ([self versionsCollapsed]) {
+            displayRow = (NSInteger)[[self collapsedVersionIndexes]
+                indexOfObject:@(versionIndex)];
+        }
+        if (displayRow != NSNotFound && displayRow >= 0) {
+            LCUpdaterLog(@"ExpandDiag toggle row=%ld "
+                         @"heightAfter=%.1f",
+                         (long)versionIndex,
+                         [self.tableView
+                             rectForRowAtIndexPath:
+                                 [NSIndexPath
+                                     indexPathForRow:displayRow
+                                           inSection:section]]
+                             .size.height);
+        }
+    }
 }
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
