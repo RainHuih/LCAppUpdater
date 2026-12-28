@@ -754,8 +754,9 @@ static NSString *LCUpdaterFittingCacheKey(
             [UISheetPresentationControllerDetent
                 customDetentWithIdentifier:@"LCUpdaterCardAlertFit"
                 resolver:^CGFloat(id<UISheetPresentationControllerDetentResolutionContext> context) {
-                    CGFloat height = weakSelf
-                        ? weakSelf->_fitHeight : 0;
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    CGFloat height = strongSelf
+                        ? strongSelf->_fitHeight : 0;
                     LCUpdaterLogDetentResolve(@"CardAlert", height,
                         context.maximumDetentValue);
                     return height > 0
